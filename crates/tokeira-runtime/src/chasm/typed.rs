@@ -11,7 +11,7 @@
 //! closure here (not on the object-safe `Engine` trait) is what makes that loop
 //! possible.
 
-use std::marker::PhantomData;
+use std::{marker::PhantomData, sync::Arc};
 
 use prost::Message as _;
 use tokeira_chasm::{
@@ -31,21 +31,48 @@ use super::{
 /// `C`'s archetype id from the engine registry, (de)serializes `C::Data` at the
 /// node boundary, and runs the caller's typed closures inside a transition.
 #[derive(Debug)]
-pub struct TypedEngine<'e, C> {
-    engine: &'e ChasmEngine,
+pub struct TypedEngine<C> {
+    engine: Arc<ChasmEngine>,
     _marker: PhantomData<fn() -> C>,
 }
 
-impl<'e, C> TypedEngine<'e, C>
+impl<C> TypedEngine<C>
 where
     C: EngineComponent + RootComponent + SearchAttributeProvider + VisibilityContributor,
 {
     /// Wrap an engine for component-typed access.
-    pub fn new(engine: &'e ChasmEngine) -> Self {
+    pub fn new(engine: Arc<ChasmEngine>) -> Self {
         Self {
             engine,
             _marker: PhantomData,
         }
+    }
+
+    /// `C`'s archetype id, which registration fixed at engine build; an
+    /// unregistered `C` is a wiring defect, not a caller error.
+    fn archetype_id(&self) -> Result<u32, ChasmError> {
+        self.engine.registry().archetype_id(C::FQN).ok_or_else(|| {
+            ChasmError::Internal(format!("archetype `{}` is not registered", C::FQN))
+        })
+    }
+
+    /// Resolve the current run for a business id into a root reference, so a caller
+    /// that did not perform the start — or restarted since — can reach the
+    /// execution again. Reads the authoritative current-run pointer, never the
+    /// visibility projection. The current run may already be closed: the pointer
+    /// follows the latest run for the id whatever its lifecycle, so read the state
+    /// before assuming a live one. `None` when no run was ever started for the id
+    /// under `C`'s archetype, or the current run was deleted. `namespace_id` is the
+    /// string an [`ExecutionKey`] carries.
+    pub async fn reference(
+        &self,
+        namespace_id: &str,
+        business_id: &str,
+    ) -> Result<Option<ComponentRef>, ChasmError> {
+        let archetype_id = self.archetype_id()?;
+        self.engine
+            .current_reference(namespace_id, archetype_id, business_id)
+            .await
     }
 
     /// Start a new execution rooted at a `C` carrying `data` (Requirement 6.1).
@@ -56,9 +83,7 @@ where
         request_id: Option<String>,
         policy: BusinessIdPolicy,
     ) -> Result<StartOutcome, ChasmError> {
-        let archetype_id = self.engine.registry().archetype_id(C::FQN).ok_or_else(|| {
-            ChasmError::Internal(format!("archetype `{}` is not registered", C::FQN))
-        })?;
+        let archetype_id = self.archetype_id()?;
         // Capture the creating transition's visibility snapshot from the initial
         // component before encoding, so a started-but-not-yet-updated execution is
         // still listable (Requirement 10.2).
@@ -73,6 +98,44 @@ where
                 request_id,
                 policy,
                 visibility,
+            })
+            .await
+    }
+
+    /// Create and initialize a root in one atomic start transaction. The initializer
+    /// runs only when policy admits a new run; returning an existing request/run
+    /// never repeats it. A rejected initializer persists neither root nor pointer.
+    /// A fenced create can re-run the initializer on pristine input up to the
+    /// retry bound, so it must stage effects through the context rather than
+    /// perform external effects. Staged tasks dispatch only after a winning commit.
+    pub async fn start_with(
+        &self,
+        key: ExecutionKey,
+        data: C::Data,
+        request_id: Option<String>,
+        policy: BusinessIdPolicy,
+        mut initialize: impl FnMut(&mut C, &mut dyn MutableContext) -> Result<(), ChasmError> + Send,
+    ) -> Result<StartOutcome, ChasmError> {
+        let archetype_id = self.archetype_id()?;
+        let request = StartRequest {
+            key,
+            archetype_id,
+            data: data.encode_to_vec(),
+            request_id,
+            policy,
+            visibility: None,
+        };
+        self.engine
+            .start_with_initializer(request, move |request, ctx| {
+                let data = C::Data::decode(request.data.as_slice()).map_err(|error| {
+                    ChasmError::Validation(format!("decode initial component: {error}"))
+                })?;
+                let mut component = C::from_data(data);
+                initialize(&mut component, ctx)?;
+                let lifecycle = component.lifecycle_state(ctx);
+                request.visibility = component.visibility_snapshot();
+                request.data = component.into_data().encode_to_vec();
+                Ok(lifecycle)
             })
             .await
     }
@@ -117,6 +180,7 @@ where
                 new_root_data,
                 new_lifecycle: lifecycle,
                 tasks,
+                resolved: ctx.take_resolved_tasks(),
                 search_attributes,
                 visibility,
             };
@@ -158,9 +222,7 @@ where
             Ok(_) | Err(ChasmError::BusinessIdConflict(_)) => {}
             Err(other) => return Err(other),
         }
-        let archetype_id = self.engine.registry().archetype_id(C::FQN).ok_or_else(|| {
-            ChasmError::Internal(format!("archetype `{}` is not registered", C::FQN))
-        })?;
+        let archetype_id = self.archetype_id()?;
         // `update` reads the live state by execution key; the VT fields of this
         // reference are placeholders it does not consult.
         let reference = ComponentRef::new(
@@ -196,7 +258,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Barrier};
 
     use tokeira_chasm::{
         BusinessIdPolicy, ChasmError, Component, Context, ContextMetadata, ExecutionKey,
@@ -309,15 +371,65 @@ mod tests {
         }
     }
 
+    struct CounterEffect;
+    impl tokeira_chasm::SideEffectTaskHandler for CounterEffect {
+        type Component = Counter;
+        type Task = crate::chasm::test_support::Work<true>;
+        fn validate(
+            &self,
+            _: &Counter,
+            _: &Self::Task,
+            _: &dyn Context,
+        ) -> tokeira_chasm::TaskValidity {
+            tokeira_chasm::TaskValidity::Valid
+        }
+        fn on_outcome(
+            &self,
+            _: &mut Counter,
+            _: &Self::Task,
+            _: &tokeira_chasm::TaskOutcome,
+            _: &mut dyn MutableContext,
+        ) -> Result<(), ChasmError> {
+            Ok(())
+        }
+    }
+    struct CounterPure;
+    impl tokeira_chasm::PureTaskHandler for CounterPure {
+        type Component = Counter;
+        type Task = crate::chasm::test_support::Work<false>;
+        fn validate(
+            &self,
+            _: &Counter,
+            _: &Self::Task,
+            _: &dyn Context,
+        ) -> tokeira_chasm::TaskValidity {
+            tokeira_chasm::TaskValidity::Valid
+        }
+        fn execute(
+            &self,
+            _: &mut Counter,
+            _: &Self::Task,
+            _: &mut dyn MutableContext,
+        ) -> Result<(), ChasmError> {
+            Ok(())
+        }
+    }
+
     struct Fixture {
-        engine: ChasmEngine,
+        engine: Arc<ChasmEngine>,
         dispatch: Arc<CollectingDispatchSink>,
         visibility: Arc<CollectingVisibilitySink>,
     }
 
     fn fixture() -> Fixture {
         let mut builder = Registry::builder();
-        builder.register::<Counter>("test").expect("register");
+        builder
+            .register_root::<Counter>("test")
+            .expect("register")
+            .register_reserved_side_effect_task("test", 11, CounterEffect)
+            .unwrap()
+            .register_reserved_pure_task("test", 20, CounterPure)
+            .unwrap();
         let registry = Arc::new(builder.build());
         let dispatch = Arc::new(CollectingDispatchSink::default());
         let visibility = Arc::new(CollectingVisibilitySink::default());
@@ -333,7 +445,7 @@ mod tests {
             max_commit_retries: 8,
         });
         Fixture {
-            engine,
+            engine: Arc::new(engine),
             dispatch,
             visibility,
         }
@@ -344,9 +456,238 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn atomic_start_initializes_tasks_once_and_rejection_writes_nothing() {
+        let fx = fixture();
+        let typed = TypedEngine::<Counter>::new(fx.engine.clone());
+        let rejected = typed
+            .start_with(
+                key(),
+                CounterData::default(),
+                Some("request".into()),
+                BusinessIdPolicy::default(),
+                |component, ctx| {
+                    component.data.counter = 9;
+                    ctx.add_task(TaskKind::SideEffect, 11, vec![], None)?;
+                    Err(ChasmError::FailedPrecondition("attach rejected".into()))
+                },
+            )
+            .await;
+        assert!(matches!(rejected, Err(ChasmError::FailedPrecondition(_))));
+        assert!(fx.engine.root_node(&key()).await.unwrap().is_none());
+        let id = fx.engine.registry().archetype_id(Counter::FQN).unwrap();
+        assert!(
+            fx.engine
+                .current_run("ns", id, "counter-1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(fx.dispatch.dispatched.lock().unwrap().is_empty());
+
+        let created = typed
+            .start_with(
+                key(),
+                CounterData::default(),
+                Some("request".into()),
+                BusinessIdPolicy::default(),
+                |component, ctx| {
+                    component.data.counter = 7;
+                    ctx.add_task(TaskKind::SideEffect, 11, vec![], None)?;
+                    ctx.add_task(TaskKind::Pure, 20, vec![], Some(9_000))
+                },
+            )
+            .await
+            .unwrap();
+        assert!(created.created);
+        assert_eq!(
+            created
+                .reference
+                .execution_versioned_transition
+                .transition_count,
+            1
+        );
+        assert_eq!(fx.engine.armed_timer(&key()), Some(9_000));
+        assert_eq!(fx.dispatch.dispatched.lock().unwrap().len(), 1);
+        assert_eq!(
+            typed
+                .read(&created.reference, |component, _| Ok(component
+                    .data
+                    .counter))
+                .await
+                .unwrap(),
+            7
+        );
+        let existing = typed
+            .start_with(
+                ExecutionKey::new("ns", "counter-1", "different-run"),
+                CounterData::default(),
+                Some("request".into()),
+                BusinessIdPolicy::default(),
+                |_, _| panic!("idempotent start must not initialize again"),
+            )
+            .await
+            .unwrap();
+        assert!(!existing.created);
+        assert_eq!(
+            existing.reference.execution_key,
+            created.reference.execution_key
+        );
+        assert_eq!(fx.dispatch.dispatched.lock().unwrap().len(), 1);
+    }
+
+    async fn racing_starts(
+        same_request: bool,
+        conflict: tokeira_chasm::BusinessIdConflictPolicy,
+        superseding: bool,
+        close_on_start: bool,
+    ) {
+        let fx = fixture();
+        if superseding {
+            TypedEngine::<Counter>::new(fx.engine.clone())
+                .start_with(
+                    key(),
+                    CounterData::default(),
+                    Some("old-request".into()),
+                    BusinessIdPolicy::default(),
+                    |component, _| {
+                        component.data.done = true;
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let barrier = Arc::new(Barrier::new(2));
+        let mut starts = Vec::new();
+        for run in ["one", "two"] {
+            let engine = fx.engine.clone();
+            let barrier = barrier.clone();
+            starts.push(tokio::spawn(async move {
+                TypedEngine::<Counter>::new(engine)
+                    .start_with(
+                        ExecutionKey::new("ns", "counter-1", run),
+                        CounterData::default(),
+                        Some(if same_request { "same-request" } else { run }.into()),
+                        BusinessIdPolicy {
+                            conflict,
+                            reuse: if close_on_start {
+                                tokeira_chasm::BusinessIdReusePolicy::RejectDuplicate
+                            } else {
+                                tokeira_chasm::BusinessIdReusePolicy::AllowDuplicate
+                            },
+                        },
+                        move |component, ctx| {
+                            barrier.wait();
+                            component.data.counter = 42;
+                            component.data.done = close_on_start;
+                            ctx.add_task(TaskKind::SideEffect, 11, vec![], None)
+                        },
+                    )
+                    .await
+            }));
+        }
+        let first = starts.remove(0).await.unwrap();
+        let second = starts.remove(0).await.unwrap();
+        let (winner, loser) = if first.as_ref().is_ok_and(|outcome| outcome.created) {
+            (first.unwrap(), second)
+        } else {
+            (second.unwrap(), first)
+        };
+        assert!(winner.created);
+        if same_request
+            || (!close_on_start && conflict == tokeira_chasm::BusinessIdConflictPolicy::UseExisting)
+        {
+            let loser = loser.unwrap();
+            assert!(!loser.created);
+            assert_eq!(
+                winner.reference.execution_key,
+                loser.reference.execution_key
+            );
+        } else if conflict == tokeira_chasm::BusinessIdConflictPolicy::TerminateExisting
+            && !close_on_start
+        {
+            assert!(matches!(loser, Err(ChasmError::Unsupported(_))));
+        } else {
+            assert!(
+                matches!(loser, Err(ChasmError::BusinessIdAlreadyStarted { run_id, request_id, .. }) if run_id == winner.reference.execution_key.run_id && request_id == run_id)
+            );
+        }
+        assert_eq!(
+            winner
+                .reference
+                .execution_versioned_transition
+                .transition_count,
+            1
+        );
+        let loser_run = if winner.reference.execution_key.run_id == "one" {
+            "two"
+        } else {
+            "one"
+        };
+        assert!(matches!(
+            fx.engine
+                .read_component(&ExecutionKey::new("ns", "counter-1", loser_run))
+                .await,
+            Err(ChasmError::ExecutionNotFound)
+        ));
+        assert_eq!(
+            TypedEngine::<Counter>::new(fx.engine.clone())
+                .read(&winner.reference, |component, _| Ok(component.data.counter))
+                .await
+                .unwrap(),
+            42
+        );
+        assert_eq!(fx.dispatch.dispatched.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_atomic_starts_with_same_request_return_one_initialized_run() {
+        racing_starts(
+            true,
+            tokeira_chasm::BusinessIdConflictPolicy::Fail,
+            false,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_starts_re_evaluate_conflict_policy_for_winner() {
+        for policy in [
+            tokeira_chasm::BusinessIdConflictPolicy::Fail,
+            tokeira_chasm::BusinessIdConflictPolicy::UseExisting,
+            tokeira_chasm::BusinessIdConflictPolicy::TerminateExisting,
+        ] {
+            racing_starts(false, policy, false, false).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_starts_re_evaluate_reuse_policy_for_closed_winner() {
+        racing_starts(
+            false,
+            tokeira_chasm::BusinessIdConflictPolicy::UseExisting,
+            false,
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_superseding_starts_fence_the_observed_run() {
+        racing_starts(
+            false,
+            tokeira_chasm::BusinessIdConflictPolicy::Fail,
+            true,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn start_update_read_round_trip() {
         let fx = fixture();
-        let typed = TypedEngine::<Counter>::new(&fx.engine);
+        let typed = TypedEngine::<Counter>::new(fx.engine.clone());
         let reference = typed
             .start(
                 key(),
@@ -383,7 +724,7 @@ mod tests {
     #[tokio::test]
     async fn side_effect_task_is_dispatched_post_commit() {
         let fx = fixture();
-        let typed = TypedEngine::<Counter>::new(&fx.engine);
+        let typed = TypedEngine::<Counter>::new(fx.engine.clone());
         let reference = typed
             .start(
                 key(),
@@ -397,7 +738,7 @@ mod tests {
         typed
             .update(&reference, |c, ctx| {
                 c.data.counter += 1;
-                ctx.add_task(TaskKind::SideEffect, 11, vec![7], None)?;
+                ctx.add_task(TaskKind::SideEffect, 11, vec![], None)?;
                 Ok(())
             })
             .await
@@ -414,7 +755,7 @@ mod tests {
     #[tokio::test]
     async fn pure_task_arms_single_timer() {
         let fx = fixture();
-        let typed = TypedEngine::<Counter>::new(&fx.engine);
+        let typed = TypedEngine::<Counter>::new(fx.engine.clone());
         let reference = typed
             .start(
                 key(),
@@ -439,7 +780,7 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_close_blocks_further_mutation() {
         let fx = fixture();
-        let typed = TypedEngine::<Counter>::new(&fx.engine);
+        let typed = TypedEngine::<Counter>::new(fx.engine.clone());
         let reference = typed
             .start(
                 key(),
@@ -472,7 +813,7 @@ mod tests {
     #[tokio::test]
     async fn poll_advances_then_empties() {
         let fx = fixture();
-        let typed = TypedEngine::<Counter>::new(&fx.engine);
+        let typed = TypedEngine::<Counter>::new(fx.engine.clone());
         let reference = typed
             .start(
                 key(),
@@ -522,7 +863,7 @@ mod tests {
     #[tokio::test]
     async fn delete_removes_execution_and_visibility_is_recorded() {
         let fx = fixture();
-        let typed = TypedEngine::<Counter>::new(&fx.engine);
+        let typed = TypedEngine::<Counter>::new(fx.engine.clone());
         let reference = typed
             .start(
                 key(),
@@ -555,9 +896,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reference_resolves_the_current_run_from_the_pointer() {
+        let fx = fixture();
+        let typed = TypedEngine::<Counter>::new(fx.engine.clone());
+        assert_eq!(typed.reference("ns", "counter-1").await.unwrap(), None);
+
+        let started = typed
+            .start(
+                key(),
+                CounterData::default(),
+                Some("req-1".to_owned()),
+                BusinessIdPolicy::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            typed.reference("ns", "counter-1").await.unwrap(),
+            Some(started.reference.clone())
+        );
+
+        // A later commit moves the resolved reference with the execution clock, so
+        // the one minted at start reads as stale against it.
+        let (_, updated) = typed
+            .update(&started.reference, |c, _ctx| {
+                c.data.counter += 1;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let resolved = typed
+            .reference("ns", "counter-1")
+            .await
+            .unwrap()
+            .expect("current run");
+        assert_eq!(resolved, updated.reference);
+        assert!(
+            started
+                .reference
+                .is_stale(&resolved.execution_versioned_transition)
+        );
+
+        // Another id, or the same id under another archetype, resolves nothing.
+        assert_eq!(typed.reference("ns", "counter-2").await.unwrap(), None);
+        assert_eq!(
+            fx.engine
+                .current_reference("ns", 999, "counter-1")
+                .await
+                .unwrap(),
+            None
+        );
+
+        fx.engine.delete_execution(&key()).await.unwrap();
+        assert_eq!(typed.reference("ns", "counter-1").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn reference_follows_a_superseding_run() {
+        let fx = fixture();
+        let typed = TypedEngine::<Counter>::new(fx.engine.clone());
+        let first = typed
+            .start_with(
+                key(),
+                CounterData::default(),
+                None,
+                BusinessIdPolicy::default(),
+                |c, _ctx| {
+                    c.data.done = true;
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            typed.reference("ns", "counter-1").await.unwrap(),
+            Some(first.reference)
+        );
+
+        // The closed run stays current until a new start supersedes it.
+        let second = typed
+            .start(
+                ExecutionKey::new("ns", "counter-1", "run-2"),
+                CounterData::default(),
+                None,
+                BusinessIdPolicy::default(),
+            )
+            .await
+            .unwrap();
+        assert!(second.created);
+        let resolved = typed
+            .reference("ns", "counter-1")
+            .await
+            .unwrap()
+            .expect("superseding run");
+        assert_eq!(resolved.execution_key.run_id, "run-2");
+        assert_eq!(resolved, second.reference);
+    }
+
+    #[tokio::test]
     async fn update_with_start_creates_then_mutates() {
         let fx = fixture();
-        let typed = TypedEngine::<Counter>::new(&fx.engine);
+        let typed = TypedEngine::<Counter>::new(fx.engine.clone());
         let (_r, outcome) = typed
             .update_with_start(key(), CounterData::default(), None, |c, _ctx| {
                 c.data.counter += 5;

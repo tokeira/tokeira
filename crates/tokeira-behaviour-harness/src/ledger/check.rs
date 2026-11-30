@@ -11,8 +11,26 @@ use std::{
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use syn::{Attribute, Expr, Lit, Meta, parse::Parser};
+use tokeira_behaviour_model::catalog::{Evidence, RuleCatalog};
 
 use super::{Ledger, LedgerError, Verdict, invalid};
+
+/// A case key alone cannot establish calibration before corpus storage exists.
+/// Corpus provenance and replay validation belong to the corpus consumer.
+pub fn check_calibration(catalog: &RuleCatalog, corpus_exists: bool) -> Result<(), LedgerError> {
+    if !corpus_exists
+        && let Some(rule) = catalog
+            .rules
+            .iter()
+            .find(|r| matches!(r.evidence, Evidence::Calibrated { .. }))
+    {
+        return Err(invalid(format!(
+            "{} claims calibration before the corpus exists",
+            rule.key
+        )));
+    }
+    Ok(())
+}
 
 /// Exact nextest selection for the named comparisons, deduplicated and sorted.
 /// Shared comparisons run once even when they substantiate several rules.

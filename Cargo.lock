@@ -8569,6 +8569,7 @@ dependencies = [
 name = "tokeira-behaviour-harness"
 version = "0.8.0"
 dependencies = [
+ "anyhow",
  "proc-macro2",
  "proptest",
  "prost",

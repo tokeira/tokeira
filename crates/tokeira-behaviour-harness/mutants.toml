@@ -1,0 +1,12 @@
+# Only named decision comparisons judge mutants; other package tests cannot
+# conceal a missing oracle. The runner derives file/function filters from scope.
+test_tool = "nextest"
+test_workspace = false
+copy_target = false
+copy_vcs = false
+cap_lints = true
+additional_cargo_args = ["--locked"]
+additional_cargo_test_args = ["--profile", "behaviour-ledger", "--run-ignored", "all", "--lib", "--fail-fast"]
+minimum_test_timeout = 60
+timeout_multiplier = 3
+sharding = "slice"

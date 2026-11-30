@@ -77,7 +77,7 @@
       "counterparts": [
         {
           "path": "crates/tokeira-runtime/src/activity_timeout.rs",
-          "item": "scan_activity_timeouts_once"
+          "item": "scan_activity_timeouts_at"
         },
         {
           "path": "crates/tokeira-runtime/src/runtime/activity.rs",
@@ -655,7 +655,7 @@
       "counterparts": [
         {
           "path": "crates/tokeira-runtime/src/activity_timeout.rs",
-          "item": "scan_activity_timeouts_once"
+          "item": "scan_activity_timeouts_at"
         }
       ],
       "tests": [

@@ -10,7 +10,7 @@ lint, compile, nextest, documentation, and offline link checks to pass.
 
 ## Stage 2: Model crate and activity decisions
 
-- [ ] 2. Establish the independent model and the first decision oracles.
+- [x] 2. Establish the independent model and the first decision oracles.
   - [x] 2.1. Add the pure `tokeira-behaviour-model` crate with upstream request/value types, a rule catalog, typed observable state, and explicit model-support classification. Keep runtime, kernel, edge, storage, and compatibility policy out of its dependency graph. Reference functions originate here.
     _Requirements: 2.1, 2.2, 2.4._
   - [x] 2.2. Define source citations and a tag-derived source index with file lengths and content/range digests. Verify every range against v1.31.0 and carry evidence per decision row. Add Property 4 tests, including invalid ranges, wrong tags, altered digests, and forbidden dependencies.
@@ -21,9 +21,9 @@ lint, compile, nextest, documentation, and offline link checks to pass.
     _Requirements: 2.4, 2.5, 2.6, 7.1, 7.2, 16.1._
   - [x] 2.5. Create the planned `docs/conformance/behavioural-ledger.md` with RPC, decision, and area rows. Define the four decision verdicts, the source-only label, provenance, reasons, and generated/manual cell boundaries. Add Property 15 tests for stable rendering, stale evidence, and ignored-difference handling.
     _Requirements: 11.1, 11.2, 11.3, 11.4._
-  - [ ] 2.6. Add local mutation execution for the activity decision modules and retain surviving mutants as gaps. Keep model changes separate from engine corrections; record any resulting decision evidence in the ledger.
+  - [x] 2.6. Add local mutation execution for the activity decision modules and retain surviving mutants as gaps. Keep model changes separate from engine corrections; record any resulting decision evidence in the ledger.
     _Requirements: 2.1, 10.4, 11.3._
-  - [ ] 2.7. Checkpoint: validate rule citations, independent dependencies, decision boundaries, and ledger rendering. No provisional result may claim calibrated behavioural coverage.
+  - [x] 2.7. Checkpoint: validate rule citations, independent dependencies, decision boundaries, and ledger rendering. No provisional result may claim calibrated behavioural coverage.
     _Requirements: 2.2, 2.3, 2.4, 2.5, 11.4._
 
 ## Stage 3: Harness core and first area

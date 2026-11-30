@@ -29,7 +29,10 @@ observation.
 
 `rules.json` records the ordered branches, their input domains and observable
 outputs, and evidence for every branch. Ordinary rules await corpus calibration;
-passing implementation tests do not calibrate them. `activity.retry-window` awaits
+passing implementation tests or caught mutations do not calibrate them. The
+[harness ledger check](../tokeira-behaviour-harness/README.md) rejects catalog
+calibration claims until its `corpus/v1.31.0/` directory exists; a case key alone
+is insufficient. `activity.retry-window` awaits
 calibration; only `activity.retry-expiration-equality` covers the unrecordable exact
 instant at which the next attempt starts at expiration. `activity.timeout-due` is
 also source-only, scoped to exact clock boundaries and submillisecond precision.

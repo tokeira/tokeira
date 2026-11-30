@@ -1,8 +1,9 @@
 //! Reproducible decision, RPC, and area evidence, with explicit gaps.
 //!
 //! Hand-maintained claims and run observations are separate. Rendering can show
-//! stale data safely, but check mode rejects it. No decision result supplies RPC
-//! scenario coverage or calibrates the independent catalog.
+//! stale data safely. Stale rule evidence needs new comparisons; stale mutation
+//! evidence only needs a page refresh. No decision result supplies RPC scenario
+//! coverage or calibrates the independent catalog.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,12 +13,14 @@ use tokeira_behaviour_model::catalog::{Rule, RuleCatalog};
 
 mod check;
 mod junit;
+pub mod mutation;
+mod mutation_source;
 mod render;
 mod surface;
 
-pub use check::{check_profile_filter, check_sources, comparison_filter};
+pub use check::{check_calibration, check_profile_filter, check_sources, comparison_filter};
 pub use junit::record_run;
-pub use render::{refresh_page, render_page};
+pub use render::{refresh_page, render_mutations, render_page};
 
 #[cfg(test)]
 mod tests;

@@ -165,6 +165,9 @@ live DSQL and embedded snapshot recovery are outside its evidence.
   activity model and a [behavioural ledger](../conformance/behavioural-ledger.md) with executed
   decision comparisons, source citations, correction commits and explicit branch gaps. These
   comparisons are provisional; the two source-only boundary rules retain their catalog reasons.
+  Local mutation evidence measures the named comparisons’ sensitivity and retains survivors as
+  oracle gaps unless equivalence is explained. It supplies no calibrated behavioural coverage;
+  the ledger check rejects catalog calibration claims before the corpus directory exists.
   All 121 target RPCs and eight newer wire methods are enumerated separately, with no scenario,
   corpus or Tier 2 evidence imported yet. Direct-service scenarios, the scripted worker,
   interleavings, corpus calibration and the state-aware coverage gate remain outstanding.

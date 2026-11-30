@@ -1,0 +1,3360 @@
+{
+  "version": 1,
+  "areas": [
+    {
+      "area": "workflow-activities",
+      "functions": [
+        {
+          "file": "crates/tokeira-edge/src/grpc/translate.rs",
+          "function": "activity_retry_classification",
+          "decisions": [
+            "activity.retryability"
+          ],
+          "reason": "Catalog counterpart."
+        },
+        {
+          "file": "crates/tokeira-edge/src/grpc/translate.rs",
+          "function": "activity_retry_policy_with_defaults",
+          "decisions": [
+            "activity.policy-defaults"
+          ],
+          "reason": "Catalog counterpart."
+        },
+        {
+          "file": "crates/tokeira-edge/src/grpc/translate.rs",
+          "function": "invalid_activity_duration",
+          "decisions": [
+            "activity.policy-validation"
+          ],
+          "reason": "Determines command rejection from defaulted policy validation before checking activity timeouts."
+        },
+        {
+          "file": "crates/tokeira-edge/src/grpc/translate.rs",
+          "function": "proto_duration_value",
+          "decisions": [
+            "activity.policy-defaults",
+            "activity.policy-validation",
+            "activity.retryability"
+          ],
+          "reason": "Computes saturating DurationValue for default detection, disabled-policy intervals and requested retry delays."
+        },
+        {
+          "file": "crates/tokeira-edge/src/grpc/translate.rs",
+          "function": "validate_activity_durations",
+          "decisions": [
+            "activity.policy-validation"
+          ],
+          "reason": "Computes the timeout rejection consumed by invalid_activity_duration after policy validation."
+        },
+        {
+          "file": "crates/tokeira-edge/src/grpc/translate.rs",
+          "function": "validate_activity_retry_policy",
+          "decisions": [
+            "activity.policy-validation"
+          ],
+          "reason": "Catalog counterpart; preserves the ordered validation result and accepted policy."
+        },
+        {
+          "file": "crates/tokeira-edge/src/grpc/translate.rs",
+          "function": "validate_and_cap_proto_duration",
+          "decisions": [
+            "activity.policy-validation"
+          ],
+          "reason": "Computes sign rejection, error precedence and caps for policy intervals and activity timeouts."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+          "function": "ActivityTimeoutCheck::predates_observation",
+          "decisions": [
+            "activity.completion-time",
+            "activity.timeout-due",
+            "activity.timeout-result",
+            "activity.timeout-selection"
+          ],
+          "reason": "Determines whether a lane image can reject a scanner observation."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+          "function": "ActivityTimeoutCheck::validate",
+          "decisions": [
+            "activity.completion-time",
+            "activity.timeout-due",
+            "activity.timeout-result",
+            "activity.timeout-selection"
+          ],
+          "reason": "Rechecks the observed attempt and timeout against the committing state."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+          "function": "ActivityTrackingEntry::heartbeat_for_activity",
+          "decisions": [
+            "activity.completion-time",
+            "activity.timeout-due",
+            "activity.timeout-result",
+            "activity.timeout-selection"
+          ],
+          "reason": "Selects heartbeat provenance belonging to the current attempt."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+          "function": "ActivityTrackingEntry::refresh_from_activity",
+          "decisions": [
+            "activity.completion-time",
+            "activity.timeout-due",
+            "activity.timeout-result",
+            "activity.timeout-selection"
+          ],
+          "reason": "Recovers timeout anchors and options from authoritative activity state."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+          "function": "TrackedActivity::adopt",
+          "decisions": [
+            "activity.completion-time",
+            "activity.timeout-due",
+            "activity.timeout-result",
+            "activity.timeout-selection"
+          ],
+          "reason": "Rejects older committed images before updating timeout anchors."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+          "function": "activity_timeout_due_at",
+          "decisions": [
+            "activity.completion-time",
+            "activity.timeout-due",
+            "activity.timeout-result",
+            "activity.timeout-selection"
+          ],
+          "reason": "Selects the earliest cached deadline that makes an activity eligible for scanning."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+          "function": "evaluate_activity_timeout_with_heartbeat",
+          "decisions": [
+            "activity.completion-time",
+            "activity.timeout-due",
+            "activity.timeout-result",
+            "activity.timeout-selection"
+          ],
+          "reason": "Catalog counterpart."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+          "function": "proto_timeout_type",
+          "decisions": [
+            "activity.completion-time",
+            "activity.timeout-due",
+            "activity.timeout-failure",
+            "activity.timeout-result",
+            "activity.timeout-selection"
+          ],
+          "reason": "Determines timeout tie ordering and the failure enum."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+          "function": "scan_activity_timeouts_at",
+          "decisions": [
+            "activity.completion-time",
+            "activity.timeout-due",
+            "activity.timeout-result",
+            "activity.timeout-selection"
+          ],
+          "reason": "Catalog counterpart."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+          "function": "terminal_timeout_failure",
+          "decisions": [
+            "activity.completion-time",
+            "activity.timeout-due",
+            "activity.timeout-failure",
+            "activity.timeout-result",
+            "activity.timeout-selection"
+          ],
+          "reason": "Builds the converted or original timeout failure and preserves heartbeat details."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+          "function": "timeout_failure_payload",
+          "decisions": [
+            "activity.completion-time",
+            "activity.timeout-due",
+            "activity.timeout-failure",
+            "activity.timeout-result",
+            "activity.timeout-selection"
+          ],
+          "reason": "Builds the timeout failure retained during retry."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+          "function": "timeout_tick",
+          "decisions": [
+            "activity.completion-time",
+            "activity.timeout-due",
+            "activity.timeout-result",
+            "activity.timeout-selection"
+          ],
+          "reason": "Computes millisecond deadline precision before the due comparison."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+          "function": "timeout_type_name",
+          "decisions": [
+            "activity.completion-time",
+            "activity.timeout-due",
+            "activity.timeout-failure",
+            "activity.timeout-result",
+            "activity.timeout-selection"
+          ],
+          "reason": "Determines the timeout failure message for retry bookkeeping and terminal outcomes."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+          "function": "tracked_activity_due_at",
+          "decisions": [
+            "activity.completion-time",
+            "activity.timeout-due",
+            "activity.timeout-result",
+            "activity.timeout-selection"
+          ],
+          "reason": "Supplies the tracked deadline used to select and order scanner candidates."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/retry.rs",
+          "function": "ActivityFailure::is_retryable",
+          "decisions": [
+            "activity.retryability"
+          ],
+          "reason": "Catalog counterpart."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/retry.rs",
+          "function": "ActivityFailure::is_schedule_timeout",
+          "decisions": [
+            "activity.retry-precedence"
+          ],
+          "reason": "Identifies the schedule-timeout branch before retry budget evaluation."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/retry.rs",
+          "function": "compute_retry_backoff",
+          "decisions": [
+            "activity.exponential-interval"
+          ],
+          "reason": "Catalog counterpart."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/retry.rs",
+          "function": "evaluate_activity_retry",
+          "decisions": [
+            "activity.retry-delay",
+            "activity.retry-expiration-equality",
+            "activity.retry-window"
+          ],
+          "reason": "Catalog counterpart."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/retry.rs",
+          "function": "integer_retry_power",
+          "decisions": [
+            "activity.exponential-interval"
+          ],
+          "reason": "Computes the exponential factor and multiplication order used by compute_retry_backoff."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+          "function": "TokeiraRuntime<R>::cancel_activity_task_inner",
+          "decisions": [
+            "activity.cancel-response"
+          ],
+          "reason": "Catalog counterpart."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+          "function": "TokeiraRuntime<R>::fail_activity_task_inner",
+          "decisions": [
+            "activity.completion-time",
+            "activity.retry-delay"
+          ],
+          "reason": "Catalog counterpart."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+          "function": "TokeiraRuntime<R>::record_activity_heartbeat_inner",
+          "decisions": [
+            "activity.heartbeat-cancel"
+          ],
+          "reason": "Catalog counterpart."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+          "function": "TokeiraRuntime<R>::retry_activity_task",
+          "decisions": [
+            "activity.completion-time",
+            "activity.retry-delay"
+          ],
+          "reason": "Supplies worker-failure provenance to the shared retry commit."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+          "function": "TokeiraRuntime<R>::validate_activity_token",
+          "decisions": [
+            "activity.cancel-response",
+            "activity.completion-time",
+            "activity.retry-delay"
+          ],
+          "reason": "Validates the attempt and scheduled event used by failure and cancellation counterparts."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+          "function": "activity_backoff_interval_seconds",
+          "decisions": [
+            "activity.retry-precedence"
+          ],
+          "reason": "Computes the failed attempt backoff input used by failure-time pause rules."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+          "function": "activity_retry_decision",
+          "decisions": [
+            "activity.retry-precedence"
+          ],
+          "reason": "Catalog counterpart."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+          "function": "commit_activity_retry",
+          "decisions": [
+            "activity.completion-time",
+            "activity.retry-precedence"
+          ],
+          "reason": "Rechecks cancel, pause and budget precedence and records completion-time provenance."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+          "function": "ensure_run_open",
+          "decisions": [
+            "activity.cancel-response",
+            "activity.heartbeat-cancel",
+            "activity.retry-precedence"
+          ],
+          "reason": "Rejects closed-run activity outcomes before retry, cancel or heartbeat processing."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+          "function": "exhausted_reason_to_retry_state",
+          "decisions": [
+            "activity.retry-precedence",
+            "activity.timeout-result"
+          ],
+          "reason": "Determines the observable retry state for terminal failures and timeouts."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+          "function": "TokeiraRuntime<R>::original_activity_options",
+          "decisions": [
+            "activity.options-reschedule"
+          ],
+          "reason": "Recovers the policy used by options restoration before recalculating a retry schedule."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+          "function": "TokeiraRuntime<R>::update_activity_options",
+          "decisions": [
+            "activity.options-reschedule"
+          ],
+          "reason": "Catalog counterpart."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+          "function": "patched_retry_policy",
+          "decisions": [
+            "activity.options-reschedule"
+          ],
+          "reason": "Computes the updated policy used by options rescheduling."
+        }
+      ],
+      "unmutated": [
+        {
+          "file": "crates/tokeira-kernel/src/kernel.rs",
+          "function": "apply_workflow_command: RequestCancelActivity",
+          "decisions": [
+            "activity.cancel-command"
+          ],
+          "reason": "cargo-mutants selects whole functions: only 2 of 665 mutants in apply_workflow_command affect this arm."
+        }
+      ],
+      "notes": [
+        {
+          "mutant": {
+            "file": "crates/tokeira-edge/src/grpc/translate.rs",
+            "function": "invalid_activity_duration",
+            "mutation": "replace invalid_activity_duration -> Option<String> with None",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "The comparisons call policy defaulting and validation directly; they do not pin command rejection when invalid_activity_duration receives an invalid policy or timeout field."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-edge/src/grpc/translate.rs",
+            "function": "invalid_activity_duration",
+            "mutation": "replace invalid_activity_duration -> Option<String> with Some(\"xyzzy\".into())",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "The named comparisons do not exercise activity command admission, so always rejecting valid commands with the replacement message is not observed."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-edge/src/grpc/translate.rs",
+            "function": "invalid_activity_duration",
+            "mutation": "replace invalid_activity_duration -> Option<String> with Some(String::new())",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "The named comparisons do not exercise activity command admission, so always rejecting valid commands with an empty message is not observed."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-edge/src/grpc/translate.rs",
+            "function": "proto_duration_value",
+            "mutation": "replace < with <= in proto_duration_value",
+            "occurrence": 1
+          },
+          "equivalent": true,
+          "reason": "The edit differs only when seconds is zero. Multiplication then yields zero and adding an i32 nanos field cannot overflow i64, so the changed overflow fallback is never selected."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-edge/src/grpc/translate.rs",
+            "function": "validate_activity_durations",
+            "mutation": "replace validate_activity_durations -> Result<(), ProtoConversionError> with Ok(())",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "The named policy comparisons call defaulting and policy validation directly. They do not pin rejection of invalid ScheduleToClose, ScheduleToStart, StartToClose or Heartbeat durations through activity command admission (chasm/lib/activity/validator.go:149-159 @ v1.31.0)."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-edge/src/grpc/translate.rs",
+            "function": "validate_and_cap_proto_duration",
+            "mutation": "replace > with >= in validate_and_cap_proto_duration",
+            "occurrence": 2
+          },
+          "equivalent": false,
+          "reason": "Negative whole-second durations with zero nanos are not pinned by an explicit comparison. This edit changes their error from negative duration to mismatched signs; the generated domains can reach them but did not distinguish the edit in this run. The original order matches common/primitives/timestamp/duration.go:73-80 @ v1.31.0."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "ActivityTimeoutCheck::predates_observation",
+            "mutation": "replace ActivityTimeoutCheck::predates_observation -> bool with true",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "Every timeout submission reloads instead of using an equal or newer lane cache. The comparisons do not pin reuse of that cache or the extra read-failure path introduced by unconditional reload."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "ActivityTimeoutCheck::validate",
+            "mutation": "replace ActivityTimeoutCheck::validate -> Result<(), ActivityTimeoutRejection> with Ok(())",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "The comparisons do not race a captured timeout against a resolved activity, a closed run, a new attempt, a replacement scheduled event, a pause or a moved deadline before commit; accepting every observation is therefore unobserved."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "ActivityTimeoutCheck::validate",
+            "mutation": "replace || with && in ActivityTimeoutCheck::validate",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "With an unchanged due deadline, this edit requires both attempt and scheduled-event mismatches to reject. The comparisons do not change only one of those identities between observation and commit."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "ActivityTimeoutCheck::validate",
+            "mutation": "replace || with && in ActivityTimeoutCheck::validate",
+            "occurrence": 2
+          },
+          "equivalent": false,
+          "reason": "A scheduled-event mismatch on an unpaused activity no longer independently rejects the observation. The comparisons do not replace the scheduled event while retaining the attempt and due timeout before commit."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "ActivityTimeoutCheck::validate",
+            "mutation": "replace || with && in ActivityTimeoutCheck::validate",
+            "occurrence": 3
+          },
+          "equivalent": false,
+          "reason": "For an unpaused activity with matching identity, a changed deadline or timeout kind no longer rejects the observation. The comparisons do not advance a heartbeat or alter timeout options between observation and commit."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "ActivityTrackingEntry::heartbeat_for_activity",
+            "mutation": "replace >= with < in ActivityTrackingEntry::heartbeat_for_activity",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "A heartbeat after the current start is discarded and a preceding heartbeat is admitted. The latter is clamped to start by the evaluator; the comparisons do not pin the lost extension from a heartbeat later than start (service/history/workflow/timer_sequence.go:341-351 @ v1.31.0)."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "ActivityTrackingEntry::heartbeat_for_activity",
+            "mutation": "replace ActivityTrackingEntry::heartbeat_for_activity -> Option<OffsetDateTime> with None",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "The comparisons do not pin heartbeat_for_activity extending the current attempt deadline after a later heartbeat. Direct deadline comparisons supply heartbeat time themselves, and scanner comparisons do not require an extension beyond the start time."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "ActivityTrackingEntry::refresh_from_activity",
+            "mutation": "replace ActivityTrackingEntry::refresh_from_activity with ()",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "The comparisons do not pin repair of stale cached start, schedule, options and heartbeat anchors after an authoritative reload. Full-pass evaluation obtains most anchors directly from durable state, masking the missing cache refresh and its later wake-up effects."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "TrackedActivity::adopt",
+            "mutation": "replace > with < in TrackedActivity::adopt",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "The edit rejects newer committed images and permits older ones to overwrite cached anchors. The comparisons do not interleave out-of-order image delivery with deadline-driven scanning."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "TrackedActivity::adopt",
+            "mutation": "replace > with == in TrackedActivity::adopt",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "The edit accepts an older committed image and rejects an equal one. The comparisons do not pin rejection of out-of-order images or refreshing a cache from the same image after an update that carries no image sequence."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "TrackedActivity::adopt",
+            "mutation": "replace > with >= in TrackedActivity::adopt",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "The equal-image branch now refuses refresh. Tracking also has anchor updates that carry no image sequence, so equivalence is not established; the comparisons do not pin a same-sequence refresh after such an update."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "TrackedActivity::adopt",
+            "mutation": "replace TrackedActivity::adopt -> bool with false",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "Always refusing adoption leaves cached anchors and the image sequence unchanged. The comparisons do not pin propagation of a newer committed image into tracking or the resulting automatic wake."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "TrackedActivity::adopt",
+            "mutation": "replace TrackedActivity::adopt -> bool with true",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "Always reporting adoption without applying the image leaves cached anchors unchanged while allowing refresh bookkeeping to advance. The comparisons do not inspect these cached anchors or the resulting wake-up."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "activity_timeout_due_at",
+            "mutation": "replace > with < in activity_timeout_due_at",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "Positive configured timeouts disappear from cached deadline selection and negative ones become eligible. Full-pass comparisons do not pin the cached wake for a positive timeout or exclusion of nonpositive cached timeouts."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "activity_timeout_due_at",
+            "mutation": "replace > with == in activity_timeout_due_at",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "Cached deadline selection accepts only zero timeouts instead of positive ones. The comparisons use full passes and do not pin deadline-driven wake-ups or absence of zero-duration wakes."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "activity_timeout_due_at",
+            "mutation": "replace > with >= in activity_timeout_due_at",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "A cached Some(ZERO) timeout becomes an immediate wake candidate. Full-pass comparisons do not pin the absence of that wake; the authoritative evaluator still rejects zero durations."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "activity_timeout_due_at",
+            "mutation": "replace activity_timeout_due_at -> Option<OffsetDateTime> with None",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "Returning no cached deadline suppresses deadline-driven wake-ups. The comparisons invoke full reconciliation passes, which reload entries regardless of their cached deadline, and do not pin the next automatic wake."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "evaluate_activity_timeout_with_heartbeat",
+            "mutation": "replace > with >= in evaluate_activity_timeout_with_heartbeat",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "The direct evaluator accepts Some(ZERO) as an active timer. Named comparisons represent unset timeouts as None and positive timeouts as Some; they do not pin explicit zero-duration state, which creates no timer in service/history/workflow/timer_sequence.go:243-245,268-270,305-307,335-338 @ v1.31.0."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "scan_activity_timeouts_at",
+            "mutation": "delete ! in scan_activity_timeouts_at",
+            "occurrence": 3
+          },
+          "equivalent": false,
+          "reason": "A newly loaded run image is cached only at its last selected activity, so earlier activities cannot share it. The comparisons do not pin read reuse across several activities of one run or reuse of a failed load."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "scan_activity_timeouts_at",
+            "mutation": "replace && with || in scan_activity_timeouts_at",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "A pending deadline can now select an entry before it is due, and an already-attempted due entry can be selected again. The comparisons do not pin these selection cases or their extra run reads."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "scan_activity_timeouts_at",
+            "mutation": "replace += with *= in scan_activity_timeouts_at",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "The retry-submission counter remains zero instead of advancing. The comparisons do not expire enough retryable activities in one pass to pin max_timeouts_per_scan."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "scan_activity_timeouts_at",
+            "mutation": "replace += with *= in scan_activity_timeouts_at",
+            "occurrence": 2
+          },
+          "equivalent": false,
+          "reason": "The terminal-submission counter remains zero instead of advancing. The comparisons do not expire enough terminal activities in one pass to pin max_timeouts_per_scan."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "scan_activity_timeouts_at",
+            "mutation": "replace <= with > in scan_activity_timeouts_at",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "Deadline-only selection admits future entries and excludes due ones. The comparisons explicitly begin full passes, whose refresh obligations bypass this deadline branch."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "scan_activity_timeouts_at",
+            "mutation": "replace == with != in scan_activity_timeouts_at",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "The per-run read cache removes entries before their last use and retains the last read instead. The comparisons do not pin one read per run when several activities share a pass, including reuse of a failed read."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "scan_activity_timeouts_at",
+            "mutation": "replace || with && in scan_activity_timeouts_at",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "A refresh obligation now also needs a pending due deadline. Named scanner comparisons use due entries or observe only durable outcomes; they do not pin a full-pass repair of a future or missing cached deadline."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "scan_activity_timeouts_at",
+            "mutation": "replace || with && in scan_activity_timeouts_at",
+            "occurrence": 2
+          },
+          "equivalent": false,
+          "reason": "A resolved-target rejection now requires two mutually exclusive downcast types, leaving the tracking entry on the failure path. The comparisons do not let a terminal timeout lose to a concurrent resolution and then inspect conditional entry removal."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "timeout_tick",
+            "mutation": "replace * with + in timeout_tick",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "Both evaluator operands undergo the same increasing transformation, preserving their ordering. The comparisons do not pin the cached wake-up timestamp against the untransformed scanner clock, including dates before the Unix epoch; timeout_tick must return a timestamp floored to milliseconds (service/history/queues/queue_scheduled.go:286-300 @ v1.31.0)."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+            "function": "tracked_activity_due_at",
+            "mutation": "replace tracked_activity_due_at -> Option<OffsetDateTime> with None",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "Returning no tracked deadline suppresses automatic timeout wake-ups and changes cached deadline ordering. The comparisons force full passes and do not pin either behaviour."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/retry.rs",
+            "function": "compute_retry_backoff",
+            "mutation": "replace > with >= in compute_retry_backoff",
+            "occurrence": 1
+          },
+          "equivalent": true,
+          "reason": "The only additional branch is computed equal to maximum, where assigning maximum writes the same Duration. All returned backoffs are unchanged."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+            "function": "TokeiraRuntime<R>::record_activity_heartbeat_inner",
+            "mutation": "delete ! in TokeiraRuntime<R>::record_activity_heartbeat_inner",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "Named heartbeat comparisons pass no worker identity. They do not pin updating RetryLastWorkerIdentity for a nonempty identity or preserving it for an empty identity (service/history/api/recordactivitytaskheartbeat/api.go:77-80 @ v1.31.0)."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+            "function": "TokeiraRuntime<R>::record_activity_heartbeat_inner",
+            "mutation": "delete field cancel_requested from struct ActivityHeartbeatOutcome expression in TokeiraRuntime<R>::record_activity_heartbeat_inner",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "Using only the durable response flag drops a cancellation visible solely in newer tracking state. The comparisons set cancellation before the heartbeat and do not interleave cancellation with the heartbeat commit and reply."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+            "function": "TokeiraRuntime<R>::record_activity_heartbeat_inner",
+            "mutation": "delete match arm CommitResult::Applied{new_state} in TokeiraRuntime<R>::record_activity_heartbeat_inner",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "Deleting the Applied arm skips adoption of the heartbeat commit into timeout tracking. The comparisons inspect cancellation but do not pin propagation of the committed heartbeat timestamp to cached deadlines."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+            "function": "TokeiraRuntime<R>::record_activity_heartbeat_inner",
+            "mutation": "replace += with *= in TokeiraRuntime<R>::record_activity_heartbeat_inner",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "Multiplication leaves the initially zero conflict counter at zero, so repeated conflicts never consume a positive retry budget. The comparisons inject no heartbeat conflict sequence."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+            "function": "TokeiraRuntime<R>::record_activity_heartbeat_inner",
+            "mutation": "replace += with -= in TokeiraRuntime<R>::record_activity_heartbeat_inner",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "Subtracting from the initial zero conflict counter underflows on the first allowed retry. The comparisons inject no heartbeat commit conflict."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+            "function": "TokeiraRuntime<R>::record_activity_heartbeat_inner",
+            "mutation": "replace >= with < in TokeiraRuntime<R>::record_activity_heartbeat_inner",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "The conflict branch now exhausts before an allowed retry, and can pass an already-exhausted budget. The comparisons inject no heartbeat commit conflict to pin either boundary."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+            "function": "TokeiraRuntime<R>::record_activity_heartbeat_inner",
+            "mutation": "replace || with && in TokeiraRuntime<R>::record_activity_heartbeat_inner",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "Requiring both flags suppresses cancellation when durable state requests it but tracking is missing or stale, or when tracking alone has a later request. The comparisons keep those flags aligned."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+            "function": "activity_backoff_interval_seconds",
+            "mutation": "replace < with <= in activity_backoff_interval_seconds",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "Attempt two now has no BackoffInterval. The comparisons do not evaluate a failure-time BackoffInterval pause rule on the second attempt."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+            "function": "activity_backoff_interval_seconds",
+            "mutation": "replace < with == in activity_backoff_interval_seconds",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "Attempt one now supplies an interval and attempt two supplies none. The comparisons do not pin either boundary through a failure-time BackoffInterval pause rule."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+            "function": "activity_backoff_interval_seconds",
+            "mutation": "replace < with > in activity_backoff_interval_seconds",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "Attempt one now supplies an interval and attempts above two supply none. The comparisons do not pin first-attempt absence or later-attempt values through a BackoffInterval pause rule."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+            "function": "activity_backoff_interval_seconds",
+            "mutation": "replace activity_backoff_interval_seconds -> Option<i64> with None",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "Always returning no BackoffInterval prevents failure-time pause predicates from matching later attempts. The comparisons use explicit pauses and no workflow rule that tests BackoffInterval."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+            "function": "activity_backoff_interval_seconds",
+            "mutation": "replace activity_backoff_interval_seconds -> Option<i64> with Some(-1)",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "A constant -1 replaces both absent first-attempt input and later measured intervals. The comparisons use no failure-time BackoffInterval rule to distinguish either case."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+            "function": "activity_backoff_interval_seconds",
+            "mutation": "replace activity_backoff_interval_seconds -> Option<i64> with Some(0)",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "A constant zero makes the first-attempt value present and loses later measured intervals. The comparisons do not pin first-attempt absence or later values through a BackoffInterval pause rule (service/history/workflow/matcher/activity_evaluator.go:245-252 @ v1.31.0)."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+            "function": "activity_backoff_interval_seconds",
+            "mutation": "replace activity_backoff_interval_seconds -> Option<i64> with Some(1)",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "A constant one replaces both absent first-attempt input and later measured intervals. The comparisons use no failure-time BackoffInterval rule to distinguish either case."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+            "function": "commit_activity_retry",
+            "mutation": "delete ! in commit_activity_retry",
+            "occurrence": 2
+          },
+          "equivalent": false,
+          "reason": "The pause condition now reverses which enqueue effect enters the transition. Canonical activity dispatch is derived from next_state, so delivery and parked-state assertions do not pin the transition audit's enqueue effect for paused versus unpaused retries."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+            "function": "commit_activity_retry",
+            "mutation": "replace += with *= in commit_activity_retry",
+            "occurrence": 2
+          },
+          "equivalent": false,
+          "reason": "Multiplication leaves the initially zero conflict counter at zero, so repeated conflicts never consume a positive retry budget. The comparisons inject no activity retry conflict sequence."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+            "function": "commit_activity_retry",
+            "mutation": "replace += with -= in commit_activity_retry",
+            "occurrence": 2
+          },
+          "equivalent": false,
+          "reason": "Subtracting from the initial zero conflict counter underflows on the first allowed retry. The comparisons inject no activity retry commit conflict."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+            "function": "commit_activity_retry",
+            "mutation": "replace >= with < in commit_activity_retry",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "The conflict branch now exhausts before an allowed retry, and can pass an already-exhausted budget. The comparisons inject no retry-commit conflict to pin either boundary."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+            "function": "commit_activity_retry",
+            "mutation": "replace || with && in commit_activity_retry",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "The retry reload now rejects only when both attempt and scheduled-event identity differ. The comparisons do not change just one identity between the initial failure decision and retry commit."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+            "function": "ensure_run_open",
+            "mutation": "replace ensure_run_open -> Result<()> with Ok(())",
+            "occurrence": 1
+          },
+          "equivalent": false,
+          "reason": "The comparisons do not submit an activity heartbeat, retry or cancellation response against a closed run that still retains pending activity state. The original rejection matches service/history/api/recordactivitytaskheartbeat/api.go:51-53 @ v1.31.0."
+        },
+        {
+          "mutant": {
+            "file": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+            "function": "TokeiraRuntime<R>::update_activity_options",
+            "mutation": "replace > with >= in TokeiraRuntime<R>::update_activity_options",
+            "occurrence": 1
+          },
+          "equivalent": true,
+          "reason": "The edit adds only attempt one to the outer condition. backoff_for already returns zero for every attempt at most one, so new_backoff.is_positive() is false and the chosen schedule cannot change."
+        }
+      ],
+      "runs": [
+        {
+          "cargo_mutants": "27.1.0",
+          "outcomes_digest": "27e6ba7dce4e7b894b8686ce0b9c7c70c6cb133338c8a1e06c3e7ad9458cae22",
+          "mutants": [
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "TokeiraRuntime<R>::retry_activity_task",
+                "mutation": "replace TokeiraRuntime<R>::retry_activity_task -> Result<ActivityRetryOutcome> with Ok(Default::default())",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "8889c1201b619127ec1d44f94a9c5bced77e675c759de60c8563d8f13a9fad1c"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "commit_activity_retry",
+                "mutation": "delete ! in commit_activity_retry",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "61af52ec981034e84822e74528191672a5c4ad2f6feb9c81d7a75a86c9112f0c"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "commit_activity_retry",
+                "mutation": "delete ! in commit_activity_retry",
+                "occurrence": 2
+              },
+              "outcome": "missed",
+              "source_digest": "61af52ec981034e84822e74528191672a5c4ad2f6feb9c81d7a75a86c9112f0c"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "commit_activity_retry",
+                "mutation": "replace != with == in commit_activity_retry",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "61af52ec981034e84822e74528191672a5c4ad2f6feb9c81d7a75a86c9112f0c"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "commit_activity_retry",
+                "mutation": "replace != with == in commit_activity_retry",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "61af52ec981034e84822e74528191672a5c4ad2f6feb9c81d7a75a86c9112f0c"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "commit_activity_retry",
+                "mutation": "replace != with == in commit_activity_retry",
+                "occurrence": 3
+              },
+              "outcome": "caught",
+              "source_digest": "61af52ec981034e84822e74528191672a5c4ad2f6feb9c81d7a75a86c9112f0c"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "commit_activity_retry",
+                "mutation": "replace && with || in commit_activity_retry",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "61af52ec981034e84822e74528191672a5c4ad2f6feb9c81d7a75a86c9112f0c"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "commit_activity_retry",
+                "mutation": "replace += with *= in commit_activity_retry",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "61af52ec981034e84822e74528191672a5c4ad2f6feb9c81d7a75a86c9112f0c"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "commit_activity_retry",
+                "mutation": "replace += with -= in commit_activity_retry",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "61af52ec981034e84822e74528191672a5c4ad2f6feb9c81d7a75a86c9112f0c"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "commit_activity_retry",
+                "mutation": "replace += with -= in commit_activity_retry",
+                "occurrence": 2
+              },
+              "outcome": "missed",
+              "source_digest": "61af52ec981034e84822e74528191672a5c4ad2f6feb9c81d7a75a86c9112f0c"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "commit_activity_retry",
+                "mutation": "replace >= with < in commit_activity_retry",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "61af52ec981034e84822e74528191672a5c4ad2f6feb9c81d7a75a86c9112f0c"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "commit_activity_retry",
+                "mutation": "replace commit_activity_retry -> Result<ActivityRetryOutcome> with Ok(Default::default())",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "61af52ec981034e84822e74528191672a5c4ad2f6feb9c81d7a75a86c9112f0c"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "commit_activity_retry",
+                "mutation": "replace match guard !paused with false in commit_activity_retry",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "61af52ec981034e84822e74528191672a5c4ad2f6feb9c81d7a75a86c9112f0c"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "commit_activity_retry",
+                "mutation": "replace match guard !paused with true in commit_activity_retry",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "61af52ec981034e84822e74528191672a5c4ad2f6feb9c81d7a75a86c9112f0c"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "commit_activity_retry",
+                "mutation": "replace || with && in commit_activity_retry",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "61af52ec981034e84822e74528191672a5c4ad2f6feb9c81d7a75a86c9112f0c"
+            }
+          ]
+        },
+        {
+          "cargo_mutants": "27.1.0",
+          "outcomes_digest": "2d85e4f78fe6ed99a409a972e47c8319be8fdad78314e323684e8c0c4d7885a6",
+          "mutants": [
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "activity_backoff_interval_seconds",
+                "mutation": "replace - with + in activity_backoff_interval_seconds",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "37849bf3491d77431ede2e79d1d67e440bac335ee2183402981a25e99c355305"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "activity_backoff_interval_seconds",
+                "mutation": "replace - with / in activity_backoff_interval_seconds",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "37849bf3491d77431ede2e79d1d67e440bac335ee2183402981a25e99c355305"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "activity_backoff_interval_seconds",
+                "mutation": "replace < with <= in activity_backoff_interval_seconds",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "37849bf3491d77431ede2e79d1d67e440bac335ee2183402981a25e99c355305"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "activity_backoff_interval_seconds",
+                "mutation": "replace < with == in activity_backoff_interval_seconds",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "37849bf3491d77431ede2e79d1d67e440bac335ee2183402981a25e99c355305"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "activity_backoff_interval_seconds",
+                "mutation": "replace < with > in activity_backoff_interval_seconds",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "37849bf3491d77431ede2e79d1d67e440bac335ee2183402981a25e99c355305"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "activity_backoff_interval_seconds",
+                "mutation": "replace activity_backoff_interval_seconds -> Option<i64> with None",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "37849bf3491d77431ede2e79d1d67e440bac335ee2183402981a25e99c355305"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "activity_backoff_interval_seconds",
+                "mutation": "replace activity_backoff_interval_seconds -> Option<i64> with Some(-1)",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "37849bf3491d77431ede2e79d1d67e440bac335ee2183402981a25e99c355305"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "activity_backoff_interval_seconds",
+                "mutation": "replace activity_backoff_interval_seconds -> Option<i64> with Some(0)",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "37849bf3491d77431ede2e79d1d67e440bac335ee2183402981a25e99c355305"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "activity_backoff_interval_seconds",
+                "mutation": "replace activity_backoff_interval_seconds -> Option<i64> with Some(1)",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "37849bf3491d77431ede2e79d1d67e440bac335ee2183402981a25e99c355305"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "commit_activity_retry",
+                "mutation": "replace += with *= in commit_activity_retry",
+                "occurrence": 2
+              },
+              "outcome": "missed",
+              "source_digest": "61af52ec981034e84822e74528191672a5c4ad2f6feb9c81d7a75a86c9112f0c"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+                "function": "TokeiraRuntime<R>::update_activity_options",
+                "mutation": "replace && with || in TokeiraRuntime<R>::update_activity_options",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "5297ee087d2dfa78a335a3f57161c99a7f8fb69997d00debd81c41bcf0eb166b"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+                "function": "TokeiraRuntime<R>::update_activity_options",
+                "mutation": "replace <= with > in TokeiraRuntime<R>::update_activity_options",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "5297ee087d2dfa78a335a3f57161c99a7f8fb69997d00debd81c41bcf0eb166b"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+                "function": "TokeiraRuntime<R>::update_activity_options",
+                "mutation": "replace > with < in TokeiraRuntime<R>::update_activity_options",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "5297ee087d2dfa78a335a3f57161c99a7f8fb69997d00debd81c41bcf0eb166b"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+                "function": "TokeiraRuntime<R>::update_activity_options",
+                "mutation": "replace > with == in TokeiraRuntime<R>::update_activity_options",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "5297ee087d2dfa78a335a3f57161c99a7f8fb69997d00debd81c41bcf0eb166b"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+                "function": "TokeiraRuntime<R>::update_activity_options",
+                "mutation": "replace TokeiraRuntime<R>::update_activity_options -> Result<CommitResult> with Ok(Default::default())",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "5297ee087d2dfa78a335a3f57161c99a7f8fb69997d00debd81c41bcf0eb166b"
+            }
+          ]
+        },
+        {
+          "cargo_mutants": "27.1.0",
+          "outcomes_digest": "49690f0f205187bcc01ac95157d82e94b66739aa271c7d377bb222e0d49b977e",
+          "mutants": [
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "proto_timeout_type",
+                "mutation": "replace proto_timeout_type -> enums_proto::TimeoutType with Default::default()",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "97a5852aa088e4f0225fa0d251ee3e5e39d7d978699e8bd035ce1475623dd3ec"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "scan_activity_timeouts_at",
+                "mutation": "replace != with == in scan_activity_timeouts_at",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "9cfa397dc0de2a39c274dcc31dd0fed612bd447de5f7e96acc84de270b9843c1"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "scan_activity_timeouts_at",
+                "mutation": "replace && with || in scan_activity_timeouts_at",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "9cfa397dc0de2a39c274dcc31dd0fed612bd447de5f7e96acc84de270b9843c1"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "scan_activity_timeouts_at",
+                "mutation": "replace += with *= in scan_activity_timeouts_at",
+                "occurrence": 2
+              },
+              "outcome": "missed",
+              "source_digest": "9cfa397dc0de2a39c274dcc31dd0fed612bd447de5f7e96acc84de270b9843c1"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "scan_activity_timeouts_at",
+                "mutation": "replace += with -= in scan_activity_timeouts_at",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "9cfa397dc0de2a39c274dcc31dd0fed612bd447de5f7e96acc84de270b9843c1"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "scan_activity_timeouts_at",
+                "mutation": "replace == with != in scan_activity_timeouts_at",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "9cfa397dc0de2a39c274dcc31dd0fed612bd447de5f7e96acc84de270b9843c1"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "scan_activity_timeouts_at",
+                "mutation": "replace || with && in scan_activity_timeouts_at",
+                "occurrence": 2
+              },
+              "outcome": "missed",
+              "source_digest": "9cfa397dc0de2a39c274dcc31dd0fed612bd447de5f7e96acc84de270b9843c1"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "terminal_timeout_failure",
+                "mutation": "replace terminal_timeout_failure -> Payload with Default::default()",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "eff44935c3bc2eede496566867cec4aa9e7fe7fb9e4bbeb5752aac910e397895"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "timeout_failure_payload",
+                "mutation": "delete field failure_info from struct failure_proto::Failure expression in timeout_failure_payload",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "f068b3749a63a5506c3bc6645adbd99274203d50eb05372e741645ca38c2aeda"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "timeout_failure_payload",
+                "mutation": "delete field message from struct failure_proto::Failure expression in timeout_failure_payload",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "f068b3749a63a5506c3bc6645adbd99274203d50eb05372e741645ca38c2aeda"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "timeout_failure_payload",
+                "mutation": "delete field source from struct failure_proto::Failure expression in timeout_failure_payload",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "f068b3749a63a5506c3bc6645adbd99274203d50eb05372e741645ca38c2aeda"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "timeout_failure_payload",
+                "mutation": "delete field timeout_type from struct failure_proto::TimeoutFailureInfo expression in timeout_failure_payload",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "f068b3749a63a5506c3bc6645adbd99274203d50eb05372e741645ca38c2aeda"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "timeout_failure_payload",
+                "mutation": "replace timeout_failure_payload -> Payload with Default::default()",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "f068b3749a63a5506c3bc6645adbd99274203d50eb05372e741645ca38c2aeda"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "timeout_type_name",
+                "mutation": "replace timeout_type_name -> &'static str with \"\"",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "b854ae016062f783de1156cefc4f6c84435c2738c1ea9bfdac7a6035d05bbffe"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "timeout_type_name",
+                "mutation": "replace timeout_type_name -> &'static str with \"xyzzy\"",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "b854ae016062f783de1156cefc4f6c84435c2738c1ea9bfdac7a6035d05bbffe"
+            }
+          ]
+        },
+        {
+          "cargo_mutants": "27.1.0",
+          "outcomes_digest": "514f23769cf3f43fe79c6b94ed2756f424cb6228df2ce74ff37b18383a44e323",
+          "mutants": [
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+                "function": "TokeiraRuntime<R>::original_activity_options",
+                "mutation": "replace TokeiraRuntime<R>::original_activity_options -> Result<std::collections::BTreeMap<String, tokeira_kernel::ActivityOriginalOptions>> with Ok(BTreeMap::from_iter([(\"xyzzy\".into(), Default::default())]))",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "beb3babc46fbc9064e4dc33a07f110661e1c67013557d2dc9d8a23f039a61bdc"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+                "function": "TokeiraRuntime<R>::original_activity_options",
+                "mutation": "replace TokeiraRuntime<R>::original_activity_options -> Result<std::collections::BTreeMap<String, tokeira_kernel::ActivityOriginalOptions>> with Ok(BTreeMap::from_iter([(String::new(), Default::default())]))",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "beb3babc46fbc9064e4dc33a07f110661e1c67013557d2dc9d8a23f039a61bdc"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+                "function": "TokeiraRuntime<R>::original_activity_options",
+                "mutation": "replace TokeiraRuntime<R>::original_activity_options -> Result<std::collections::BTreeMap<String, tokeira_kernel::ActivityOriginalOptions>> with Ok(BTreeMap::new())",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "beb3babc46fbc9064e4dc33a07f110661e1c67013557d2dc9d8a23f039a61bdc"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+                "function": "TokeiraRuntime<R>::update_activity_options",
+                "mutation": "replace > with >= in TokeiraRuntime<R>::update_activity_options",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "5297ee087d2dfa78a335a3f57161c99a7f8fb69997d00debd81c41bcf0eb166b"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+                "function": "patched_retry_policy",
+                "mutation": "replace patched_retry_policy -> Result<Option<tokeira_types::RetryPolicy>> with Ok(None)",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "62b84d260e2170c9ad3f4b14ff0c90159bf9a92fd9c84df90daefd3ab0da280e"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+                "function": "patched_retry_policy",
+                "mutation": "replace patched_retry_policy -> Result<Option<tokeira_types::RetryPolicy>> with Ok(Some(Default::default()))",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "62b84d260e2170c9ad3f4b14ff0c90159bf9a92fd9c84df90daefd3ab0da280e"
+            }
+          ]
+        },
+        {
+          "cargo_mutants": "27.1.0",
+          "outcomes_digest": "648155b40f3fae1dff9087370e719611eef106468ca1aa1e837dd7d95a656df6",
+          "mutants": [
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "proto_duration_value",
+                "mutation": "replace < with == in proto_duration_value",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "790ad597c1c9763174c784ba0447de22e4fb260c9d1ce8a150962e0b1e71d17c"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "proto_duration_value",
+                "mutation": "replace proto_duration_value -> Option<time::Duration> with None",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "790ad597c1c9763174c784ba0447de22e4fb260c9d1ce8a150962e0b1e71d17c"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "proto_duration_value",
+                "mutation": "replace proto_duration_value -> Option<time::Duration> with Some(Default::default())",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "790ad597c1c9763174c784ba0447de22e4fb260c9d1ce8a150962e0b1e71d17c"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace * with + in validate_and_cap_proto_duration",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace * with / in validate_and_cap_proto_duration",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace + with * in validate_and_cap_proto_duration",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace + with - in validate_and_cap_proto_duration",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace < with <= in validate_and_cap_proto_duration",
+                "occurrence": 3
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace < with <= in validate_and_cap_proto_duration",
+                "occurrence": 4
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace < with == in validate_and_cap_proto_duration",
+                "occurrence": 3
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace < with == in validate_and_cap_proto_duration",
+                "occurrence": 4
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace < with > in validate_and_cap_proto_duration",
+                "occurrence": 3
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace < with > in validate_and_cap_proto_duration",
+                "occurrence": 4
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace > with >= in validate_and_cap_proto_duration",
+                "occurrence": 2
+              },
+              "outcome": "missed",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace || with && in validate_and_cap_proto_duration",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            }
+          ]
+        },
+        {
+          "cargo_mutants": "27.1.0",
+          "outcomes_digest": "710c26fe80b3cffa7a97bfd25892002de104eea2a593a40fa2d6cd471fa58da3",
+          "mutants": [
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "terminal_timeout_failure",
+                "mutation": "delete field cause from struct failure_proto::Failure expression in terminal_timeout_failure",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "eff44935c3bc2eede496566867cec4aa9e7fe7fb9e4bbeb5752aac910e397895"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "terminal_timeout_failure",
+                "mutation": "delete field failure_info from struct failure_proto::Failure expression in terminal_timeout_failure",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "eff44935c3bc2eede496566867cec4aa9e7fe7fb9e4bbeb5752aac910e397895"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "terminal_timeout_failure",
+                "mutation": "delete field message from struct failure_proto::Failure expression in terminal_timeout_failure",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "eff44935c3bc2eede496566867cec4aa9e7fe7fb9e4bbeb5752aac910e397895"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "terminal_timeout_failure",
+                "mutation": "delete field source from struct failure_proto::Failure expression in terminal_timeout_failure",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "eff44935c3bc2eede496566867cec4aa9e7fe7fb9e4bbeb5752aac910e397895"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "ActivityFailure::is_retryable",
+                "mutation": "delete ! in ActivityFailure::is_retryable",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "b4ad6fa25f3c149057f15ace3ada34b6dd936ff68155aaa99e04de82300bc176"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "ActivityFailure::is_retryable",
+                "mutation": "delete ! in ActivityFailure::is_retryable",
+                "occurrence": 2
+              },
+              "outcome": "unviable",
+              "source_digest": "b4ad6fa25f3c149057f15ace3ada34b6dd936ff68155aaa99e04de82300bc176"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "ActivityFailure::is_retryable",
+                "mutation": "delete ! in ActivityFailure::is_retryable",
+                "occurrence": 3
+              },
+              "outcome": "caught",
+              "source_digest": "b4ad6fa25f3c149057f15ace3ada34b6dd936ff68155aaa99e04de82300bc176"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "ActivityFailure::is_retryable",
+                "mutation": "delete ! in ActivityFailure::is_retryable",
+                "occurrence": 4
+              },
+              "outcome": "caught",
+              "source_digest": "b4ad6fa25f3c149057f15ace3ada34b6dd936ff68155aaa99e04de82300bc176"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "ActivityFailure::is_retryable",
+                "mutation": "delete match arm Ok(TimeoutType::Heartbeat) in ActivityFailure::is_retryable",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "b4ad6fa25f3c149057f15ace3ada34b6dd936ff68155aaa99e04de82300bc176"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "ActivityFailure::is_retryable",
+                "mutation": "delete match arm Ok(TimeoutType::StartToClose) in ActivityFailure::is_retryable",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "b4ad6fa25f3c149057f15ace3ada34b6dd936ff68155aaa99e04de82300bc176"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "ActivityFailure::is_retryable",
+                "mutation": "replace && with || in ActivityFailure::is_retryable",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "b4ad6fa25f3c149057f15ace3ada34b6dd936ff68155aaa99e04de82300bc176"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "ActivityFailure::is_retryable",
+                "mutation": "replace == with != in ActivityFailure::is_retryable",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "b4ad6fa25f3c149057f15ace3ada34b6dd936ff68155aaa99e04de82300bc176"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "ActivityFailure::is_retryable",
+                "mutation": "replace ActivityFailure::is_retryable -> bool with false",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "b4ad6fa25f3c149057f15ace3ada34b6dd936ff68155aaa99e04de82300bc176"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "ActivityFailure::is_retryable",
+                "mutation": "replace ActivityFailure::is_retryable -> bool with true",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "b4ad6fa25f3c149057f15ace3ada34b6dd936ff68155aaa99e04de82300bc176"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "ActivityFailure::is_schedule_timeout",
+                "mutation": "replace ActivityFailure::is_schedule_timeout -> bool with true",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "eff118261935564323f4ff508ae31c821d5c42bfb3640bc0a77522407a7af70f"
+            }
+          ]
+        },
+        {
+          "cargo_mutants": "27.1.0",
+          "outcomes_digest": "71659ba531dc1f896e368890f40475990f4bc8573938072f26c1731f765fbe71",
+          "mutants": [
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "compute_retry_backoff",
+                "mutation": "delete ! in compute_retry_backoff",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "2b44a8eef38c863dd9efbce7d70aea2a859b9bbd5e737a933561e9a47018126b"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "compute_retry_backoff",
+                "mutation": "replace && with || in compute_retry_backoff",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "2b44a8eef38c863dd9efbce7d70aea2a859b9bbd5e737a933561e9a47018126b"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "compute_retry_backoff",
+                "mutation": "replace && with || in compute_retry_backoff",
+                "occurrence": 2
+              },
+              "outcome": "unviable",
+              "source_digest": "2b44a8eef38c863dd9efbce7d70aea2a859b9bbd5e737a933561e9a47018126b"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "compute_retry_backoff",
+                "mutation": "replace * with + in compute_retry_backoff",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "2b44a8eef38c863dd9efbce7d70aea2a859b9bbd5e737a933561e9a47018126b"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "compute_retry_backoff",
+                "mutation": "replace * with / in compute_retry_backoff",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "2b44a8eef38c863dd9efbce7d70aea2a859b9bbd5e737a933561e9a47018126b"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "compute_retry_backoff",
+                "mutation": "replace <= with > in compute_retry_backoff",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "2b44a8eef38c863dd9efbce7d70aea2a859b9bbd5e737a933561e9a47018126b"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "compute_retry_backoff",
+                "mutation": "replace > with < in compute_retry_backoff",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "2b44a8eef38c863dd9efbce7d70aea2a859b9bbd5e737a933561e9a47018126b"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "compute_retry_backoff",
+                "mutation": "replace > with == in compute_retry_backoff",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "2b44a8eef38c863dd9efbce7d70aea2a859b9bbd5e737a933561e9a47018126b"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "compute_retry_backoff",
+                "mutation": "replace > with >= in compute_retry_backoff",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "2b44a8eef38c863dd9efbce7d70aea2a859b9bbd5e737a933561e9a47018126b"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "compute_retry_backoff",
+                "mutation": "replace compute_retry_backoff -> Duration with Default::default()",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "2b44a8eef38c863dd9efbce7d70aea2a859b9bbd5e737a933561e9a47018126b"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "compute_retry_backoff",
+                "mutation": "replace || with && in compute_retry_backoff",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "2b44a8eef38c863dd9efbce7d70aea2a859b9bbd5e737a933561e9a47018126b"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "integer_retry_power",
+                "mutation": "replace != with == in integer_retry_power",
+                "occurrence": 1
+              },
+              "outcome": "timeout",
+              "source_digest": "ccd5841bbba7de80440ab25ba2129edaee5ed7b7fc44fe503490ba0e1075530f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "integer_retry_power",
+                "mutation": "replace integer_retry_power -> f64 with -1.0",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "ccd5841bbba7de80440ab25ba2129edaee5ed7b7fc44fe503490ba0e1075530f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "integer_retry_power",
+                "mutation": "replace integer_retry_power -> f64 with 0.0",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "ccd5841bbba7de80440ab25ba2129edaee5ed7b7fc44fe503490ba0e1075530f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "integer_retry_power",
+                "mutation": "replace integer_retry_power -> f64 with 1.0",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "ccd5841bbba7de80440ab25ba2129edaee5ed7b7fc44fe503490ba0e1075530f"
+            }
+          ]
+        },
+        {
+          "cargo_mutants": "27.1.0",
+          "outcomes_digest": "87d0e0df93d155554be85f1f84f65569d9bbf5feedd9fd971c8dd3f9d469f398",
+          "mutants": [
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace && with || in validate_and_cap_proto_duration",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace && with || in validate_and_cap_proto_duration",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace < with <= in validate_and_cap_proto_duration",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace < with <= in validate_and_cap_proto_duration",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace < with == in validate_and_cap_proto_duration",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace < with == in validate_and_cap_proto_duration",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace < with > in validate_and_cap_proto_duration",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace < with > in validate_and_cap_proto_duration",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace > with < in validate_and_cap_proto_duration",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace > with < in validate_and_cap_proto_duration",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace > with == in validate_and_cap_proto_duration",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace > with == in validate_and_cap_proto_duration",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace > with >= in validate_and_cap_proto_duration",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace validate_and_cap_proto_duration -> Result<time::Duration, &'static str> with Ok(Default::default())",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_and_cap_proto_duration",
+                "mutation": "replace || with && in validate_and_cap_proto_duration",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "f45eb09b808334bd06add6ee7f8a5656b0b79d0d4fee0f9bbc28d380f1e01121"
+            }
+          ]
+        },
+        {
+          "cargo_mutants": "27.1.0",
+          "outcomes_digest": "959061de6084f51eb65ef6181c2f909720e63ae454404035bdbdde2601808f6a",
+          "mutants": [
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "ActivityTrackingEntry::heartbeat_for_activity",
+                "mutation": "replace >= with < in ActivityTrackingEntry::heartbeat_for_activity",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "7802c4de1f1c513ba0429e95c0b417c7ee3e58c39e75989eb25c0f05f1a00369"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "ActivityTrackingEntry::heartbeat_for_activity",
+                "mutation": "replace ActivityTrackingEntry::heartbeat_for_activity -> Option<OffsetDateTime> with None",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "7802c4de1f1c513ba0429e95c0b417c7ee3e58c39e75989eb25c0f05f1a00369"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "ActivityTrackingEntry::heartbeat_for_activity",
+                "mutation": "replace ActivityTrackingEntry::heartbeat_for_activity -> Option<OffsetDateTime> with Some(Default::default())",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "7802c4de1f1c513ba0429e95c0b417c7ee3e58c39e75989eb25c0f05f1a00369"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "ActivityTrackingEntry::refresh_from_activity",
+                "mutation": "replace ActivityTrackingEntry::refresh_from_activity with ()",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "d9e3d07ce788d7f7ad2ef8037f7d992fc362feeea5caa75d564beec437eadc3c"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "TrackedActivity::adopt",
+                "mutation": "replace > with < in TrackedActivity::adopt",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "18b602ddaa71d0c72082a7112ad6f2141a28eb9b5d22006841f0ba7d29f39b49"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "TrackedActivity::adopt",
+                "mutation": "replace > with == in TrackedActivity::adopt",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "18b602ddaa71d0c72082a7112ad6f2141a28eb9b5d22006841f0ba7d29f39b49"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "TrackedActivity::adopt",
+                "mutation": "replace > with >= in TrackedActivity::adopt",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "18b602ddaa71d0c72082a7112ad6f2141a28eb9b5d22006841f0ba7d29f39b49"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "TrackedActivity::adopt",
+                "mutation": "replace TrackedActivity::adopt -> bool with false",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "18b602ddaa71d0c72082a7112ad6f2141a28eb9b5d22006841f0ba7d29f39b49"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "TrackedActivity::adopt",
+                "mutation": "replace TrackedActivity::adopt -> bool with true",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "18b602ddaa71d0c72082a7112ad6f2141a28eb9b5d22006841f0ba7d29f39b49"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "activity_timeout_due_at",
+                "mutation": "replace > with < in activity_timeout_due_at",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "c3cdeed318fca00f8c8d9cec71d07e8f7594d87ee1986eb8e197a31ab7996b20"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "activity_timeout_due_at",
+                "mutation": "replace > with == in activity_timeout_due_at",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "c3cdeed318fca00f8c8d9cec71d07e8f7594d87ee1986eb8e197a31ab7996b20"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "activity_timeout_due_at",
+                "mutation": "replace > with >= in activity_timeout_due_at",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "c3cdeed318fca00f8c8d9cec71d07e8f7594d87ee1986eb8e197a31ab7996b20"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "activity_timeout_due_at",
+                "mutation": "replace activity_timeout_due_at -> Option<OffsetDateTime> with None",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "c3cdeed318fca00f8c8d9cec71d07e8f7594d87ee1986eb8e197a31ab7996b20"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "activity_timeout_due_at",
+                "mutation": "replace activity_timeout_due_at -> Option<OffsetDateTime> with Some(Default::default())",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "c3cdeed318fca00f8c8d9cec71d07e8f7594d87ee1986eb8e197a31ab7996b20"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "tracked_activity_due_at",
+                "mutation": "replace tracked_activity_due_at -> Option<OffsetDateTime> with None",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "dc9eda90cebd6fbbad1b95a9791e634444a51beb121d45208f71a134e64da210"
+            }
+          ]
+        },
+        {
+          "cargo_mutants": "27.1.0",
+          "outcomes_digest": "9621fcdc9abfc6b691bd2d1b8496a644c608e97247cacb334502d7564df43304",
+          "mutants": [
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "invalid_activity_duration",
+                "mutation": "replace invalid_activity_duration -> Option<String> with None",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "4a292ccd002a2a8e7ae525b2f425aa30b2f2ba839848ce1eb6c36aab3ae20031"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "invalid_activity_duration",
+                "mutation": "replace invalid_activity_duration -> Option<String> with Some(\"xyzzy\".into())",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "4a292ccd002a2a8e7ae525b2f425aa30b2f2ba839848ce1eb6c36aab3ae20031"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "invalid_activity_duration",
+                "mutation": "replace invalid_activity_duration -> Option<String> with Some(String::new())",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "4a292ccd002a2a8e7ae525b2f425aa30b2f2ba839848ce1eb6c36aab3ae20031"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_activity_retry_policy",
+                "mutation": "delete ! in validate_activity_retry_policy",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "0ec8fcf6570438b12a5d16587550f115038389abbff2c3454e5ad6a0983c8dd5"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_activity_retry_policy",
+                "mutation": "replace && with || in validate_activity_retry_policy",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "0ec8fcf6570438b12a5d16587550f115038389abbff2c3454e5ad6a0983c8dd5"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_activity_retry_policy",
+                "mutation": "replace < with <= in validate_activity_retry_policy",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "0ec8fcf6570438b12a5d16587550f115038389abbff2c3454e5ad6a0983c8dd5"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_activity_retry_policy",
+                "mutation": "replace < with <= in validate_activity_retry_policy",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "0ec8fcf6570438b12a5d16587550f115038389abbff2c3454e5ad6a0983c8dd5"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_activity_retry_policy",
+                "mutation": "replace < with <= in validate_activity_retry_policy",
+                "occurrence": 3
+              },
+              "outcome": "caught",
+              "source_digest": "0ec8fcf6570438b12a5d16587550f115038389abbff2c3454e5ad6a0983c8dd5"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_activity_retry_policy",
+                "mutation": "replace < with == in validate_activity_retry_policy",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "0ec8fcf6570438b12a5d16587550f115038389abbff2c3454e5ad6a0983c8dd5"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_activity_retry_policy",
+                "mutation": "replace < with == in validate_activity_retry_policy",
+                "occurrence": 3
+              },
+              "outcome": "caught",
+              "source_digest": "0ec8fcf6570438b12a5d16587550f115038389abbff2c3454e5ad6a0983c8dd5"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_activity_retry_policy",
+                "mutation": "replace < with > in validate_activity_retry_policy",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "0ec8fcf6570438b12a5d16587550f115038389abbff2c3454e5ad6a0983c8dd5"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_activity_retry_policy",
+                "mutation": "replace < with > in validate_activity_retry_policy",
+                "occurrence": 3
+              },
+              "outcome": "caught",
+              "source_digest": "0ec8fcf6570438b12a5d16587550f115038389abbff2c3454e5ad6a0983c8dd5"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "timeout_tick",
+                "mutation": "replace * with + in timeout_tick",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "0c5fc0b329d455ec17c27b4e575f02e245a320b32b435edc3ce18fce96ce1e97"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "timeout_tick",
+                "mutation": "replace * with / in timeout_tick",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "0c5fc0b329d455ec17c27b4e575f02e245a320b32b435edc3ce18fce96ce1e97"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "timeout_tick",
+                "mutation": "replace timeout_tick -> OffsetDateTime with Default::default()",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "0c5fc0b329d455ec17c27b4e575f02e245a320b32b435edc3ce18fce96ce1e97"
+            }
+          ]
+        },
+        {
+          "cargo_mutants": "27.1.0",
+          "outcomes_digest": "a059a5d11b733c4852b0b34d1b14cc01f9b45a941912254acde36d30264a0e4f",
+          "mutants": [
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "ActivityFailure::is_schedule_timeout",
+                "mutation": "replace ActivityFailure::is_schedule_timeout -> bool with false",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "eff118261935564323f4ff508ae31c821d5c42bfb3640bc0a77522407a7af70f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "evaluate_activity_retry",
+                "mutation": "delete ! in evaluate_activity_retry",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "6e5c14da25677db22e3e67067cef351db044e8b110b83e6bf3b4da1513d24dd0"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "evaluate_activity_retry",
+                "mutation": "delete match arm ActivityFailure::Application{next_retry_delay:Some(delay), ..} in evaluate_activity_retry",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "6e5c14da25677db22e3e67067cef351db044e8b110b83e6bf3b4da1513d24dd0"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "evaluate_activity_retry",
+                "mutation": "replace && with || in evaluate_activity_retry",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "6e5c14da25677db22e3e67067cef351db044e8b110b83e6bf3b4da1513d24dd0"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "evaluate_activity_retry",
+                "mutation": "replace && with || in evaluate_activity_retry",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "6e5c14da25677db22e3e67067cef351db044e8b110b83e6bf3b4da1513d24dd0"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "evaluate_activity_retry",
+                "mutation": "replace && with || in evaluate_activity_retry",
+                "occurrence": 3
+              },
+              "outcome": "unviable",
+              "source_digest": "6e5c14da25677db22e3e67067cef351db044e8b110b83e6bf3b4da1513d24dd0"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "evaluate_activity_retry",
+                "mutation": "replace <= with > in evaluate_activity_retry",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "6e5c14da25677db22e3e67067cef351db044e8b110b83e6bf3b4da1513d24dd0"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "evaluate_activity_retry",
+                "mutation": "replace > with < in evaluate_activity_retry",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "6e5c14da25677db22e3e67067cef351db044e8b110b83e6bf3b4da1513d24dd0"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "evaluate_activity_retry",
+                "mutation": "replace > with < in evaluate_activity_retry",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "6e5c14da25677db22e3e67067cef351db044e8b110b83e6bf3b4da1513d24dd0"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "evaluate_activity_retry",
+                "mutation": "replace > with == in evaluate_activity_retry",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "6e5c14da25677db22e3e67067cef351db044e8b110b83e6bf3b4da1513d24dd0"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "evaluate_activity_retry",
+                "mutation": "replace > with == in evaluate_activity_retry",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "6e5c14da25677db22e3e67067cef351db044e8b110b83e6bf3b4da1513d24dd0"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "evaluate_activity_retry",
+                "mutation": "replace > with >= in evaluate_activity_retry",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "6e5c14da25677db22e3e67067cef351db044e8b110b83e6bf3b4da1513d24dd0"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "evaluate_activity_retry",
+                "mutation": "replace > with >= in evaluate_activity_retry",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "6e5c14da25677db22e3e67067cef351db044e8b110b83e6bf3b4da1513d24dd0"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "evaluate_activity_retry",
+                "mutation": "replace >= with < in evaluate_activity_retry",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "6e5c14da25677db22e3e67067cef351db044e8b110b83e6bf3b4da1513d24dd0"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "evaluate_activity_retry",
+                "mutation": "replace evaluate_activity_retry -> RetryDecision with Default::default()",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "6e5c14da25677db22e3e67067cef351db044e8b110b83e6bf3b4da1513d24dd0"
+            }
+          ]
+        },
+        {
+          "cargo_mutants": "27.1.0",
+          "outcomes_digest": "c82512bc67366da3a85b225b9087a93668d049ba650fe382739d3210ca93b5bc",
+          "mutants": [
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "TokeiraRuntime<R>::record_activity_heartbeat_inner",
+                "mutation": "delete ! in TokeiraRuntime<R>::record_activity_heartbeat_inner",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "ae7cd8aa2127a41cab2f9889ca03f7073c117cd336ac4780a5c927ec4ec6de9f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "TokeiraRuntime<R>::record_activity_heartbeat_inner",
+                "mutation": "delete field cancel_requested from struct ActivityHeartbeatOutcome expression in TokeiraRuntime<R>::record_activity_heartbeat_inner",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "ae7cd8aa2127a41cab2f9889ca03f7073c117cd336ac4780a5c927ec4ec6de9f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "TokeiraRuntime<R>::record_activity_heartbeat_inner",
+                "mutation": "delete match arm CommitResult::Applied{new_state} in TokeiraRuntime<R>::record_activity_heartbeat_inner",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "ae7cd8aa2127a41cab2f9889ca03f7073c117cd336ac4780a5c927ec4ec6de9f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "TokeiraRuntime<R>::record_activity_heartbeat_inner",
+                "mutation": "replace != with == in TokeiraRuntime<R>::record_activity_heartbeat_inner",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "ae7cd8aa2127a41cab2f9889ca03f7073c117cd336ac4780a5c927ec4ec6de9f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "TokeiraRuntime<R>::record_activity_heartbeat_inner",
+                "mutation": "replace != with == in TokeiraRuntime<R>::record_activity_heartbeat_inner",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "ae7cd8aa2127a41cab2f9889ca03f7073c117cd336ac4780a5c927ec4ec6de9f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "TokeiraRuntime<R>::record_activity_heartbeat_inner",
+                "mutation": "replace != with == in TokeiraRuntime<R>::record_activity_heartbeat_inner",
+                "occurrence": 3
+              },
+              "outcome": "caught",
+              "source_digest": "ae7cd8aa2127a41cab2f9889ca03f7073c117cd336ac4780a5c927ec4ec6de9f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "TokeiraRuntime<R>::record_activity_heartbeat_inner",
+                "mutation": "replace += with *= in TokeiraRuntime<R>::record_activity_heartbeat_inner",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "ae7cd8aa2127a41cab2f9889ca03f7073c117cd336ac4780a5c927ec4ec6de9f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "TokeiraRuntime<R>::record_activity_heartbeat_inner",
+                "mutation": "replace += with -= in TokeiraRuntime<R>::record_activity_heartbeat_inner",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "ae7cd8aa2127a41cab2f9889ca03f7073c117cd336ac4780a5c927ec4ec6de9f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "TokeiraRuntime<R>::record_activity_heartbeat_inner",
+                "mutation": "replace >= with < in TokeiraRuntime<R>::record_activity_heartbeat_inner",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "ae7cd8aa2127a41cab2f9889ca03f7073c117cd336ac4780a5c927ec4ec6de9f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "TokeiraRuntime<R>::record_activity_heartbeat_inner",
+                "mutation": "replace || with && in TokeiraRuntime<R>::record_activity_heartbeat_inner",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "ae7cd8aa2127a41cab2f9889ca03f7073c117cd336ac4780a5c927ec4ec6de9f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "TokeiraRuntime<R>::validate_activity_token",
+                "mutation": "replace != with == in TokeiraRuntime<R>::validate_activity_token",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "9a33342aedbe0bc68c7cb4d8cb3d9e367a48332324966c8ae718749d0871d2c9"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "TokeiraRuntime<R>::validate_activity_token",
+                "mutation": "replace != with == in TokeiraRuntime<R>::validate_activity_token",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "9a33342aedbe0bc68c7cb4d8cb3d9e367a48332324966c8ae718749d0871d2c9"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "TokeiraRuntime<R>::validate_activity_token",
+                "mutation": "replace != with == in TokeiraRuntime<R>::validate_activity_token",
+                "occurrence": 3
+              },
+              "outcome": "caught",
+              "source_digest": "9a33342aedbe0bc68c7cb4d8cb3d9e367a48332324966c8ae718749d0871d2c9"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "TokeiraRuntime<R>::validate_activity_token",
+                "mutation": "replace TokeiraRuntime<R>::validate_activity_token -> Result<(tokeira_kernel::ActivityState, Option<RetryPolicy>, ShardId)> with Ok((Default::default(), None, Default::default()))",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "9a33342aedbe0bc68c7cb4d8cb3d9e367a48332324966c8ae718749d0871d2c9"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "TokeiraRuntime<R>::validate_activity_token",
+                "mutation": "replace TokeiraRuntime<R>::validate_activity_token -> Result<(tokeira_kernel::ActivityState, Option<RetryPolicy>, ShardId)> with Ok((Default::default(), Some(Default::default()), Default::default()))",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "9a33342aedbe0bc68c7cb4d8cb3d9e367a48332324966c8ae718749d0871d2c9"
+            }
+          ]
+        },
+        {
+          "cargo_mutants": "27.1.0",
+          "outcomes_digest": "c93ccfb7bee86e3a0b62c7fb394d469b84b62a2cea23b17403fa627e5c617d2c",
+          "mutants": [
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "integer_retry_power",
+                "mutation": "replace & with ^ in integer_retry_power",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "ccd5841bbba7de80440ab25ba2129edaee5ed7b7fc44fe503490ba0e1075530f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "integer_retry_power",
+                "mutation": "replace & with | in integer_retry_power",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "ccd5841bbba7de80440ab25ba2129edaee5ed7b7fc44fe503490ba0e1075530f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "integer_retry_power",
+                "mutation": "replace *= with += in integer_retry_power",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "ccd5841bbba7de80440ab25ba2129edaee5ed7b7fc44fe503490ba0e1075530f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "integer_retry_power",
+                "mutation": "replace *= with += in integer_retry_power",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "ccd5841bbba7de80440ab25ba2129edaee5ed7b7fc44fe503490ba0e1075530f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "integer_retry_power",
+                "mutation": "replace *= with /= in integer_retry_power",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "ccd5841bbba7de80440ab25ba2129edaee5ed7b7fc44fe503490ba0e1075530f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "integer_retry_power",
+                "mutation": "replace *= with /= in integer_retry_power",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "ccd5841bbba7de80440ab25ba2129edaee5ed7b7fc44fe503490ba0e1075530f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "integer_retry_power",
+                "mutation": "replace == with != in integer_retry_power",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "ccd5841bbba7de80440ab25ba2129edaee5ed7b7fc44fe503490ba0e1075530f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/retry.rs",
+                "function": "integer_retry_power",
+                "mutation": "replace >>= with <<= in integer_retry_power",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "ccd5841bbba7de80440ab25ba2129edaee5ed7b7fc44fe503490ba0e1075530f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "TokeiraRuntime<R>::cancel_activity_task_inner",
+                "mutation": "replace TokeiraRuntime<R>::cancel_activity_task_inner -> Result<CommitResult> with Ok(Default::default())",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "dbe304a7c41e2c92a58ab17418e9d4076af8ac2218695698e47f309e3067a83c"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "TokeiraRuntime<R>::fail_activity_task_inner",
+                "mutation": "replace TokeiraRuntime<R>::fail_activity_task_inner -> Result<()> with Ok(())",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "966b535c7dc2ce27774b0bd63947030648aab22cddcf59176e8b272db1c4377d"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "TokeiraRuntime<R>::record_activity_heartbeat_inner",
+                "mutation": "replace TokeiraRuntime<R>::record_activity_heartbeat_inner -> Result<ActivityHeartbeatOutcome> with Ok(Default::default())",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "ae7cd8aa2127a41cab2f9889ca03f7073c117cd336ac4780a5c927ec4ec6de9f"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "activity_retry_decision",
+                "mutation": "delete ! in activity_retry_decision",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "a91503bec373a78e70b0283f78245d5437f36b783d10b6e22f1d4f3f5c63b290"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "activity_retry_decision",
+                "mutation": "replace activity_retry_decision -> ActivityRetryDecision with Default::default()",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "a91503bec373a78e70b0283f78245d5437f36b783d10b6e22f1d4f3f5c63b290"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "ensure_run_open",
+                "mutation": "replace ensure_run_open -> Result<()> with Ok(())",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "d1f55fb7f74b6819fc89cac0b2663760f8a6f2dada20bfd2fcc7d81a8ad6cc39"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/runtime/activity.rs",
+                "function": "exhausted_reason_to_retry_state",
+                "mutation": "replace exhausted_reason_to_retry_state -> RetryState with Default::default()",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "4870e03d9fce05f8c1fd0c69c5a4adf7d6bf0b825915ea3060161bf898c242a3"
+            }
+          ]
+        },
+        {
+          "cargo_mutants": "27.1.0",
+          "outcomes_digest": "d8b2564fb9a7ceab04454650b1572758f3089180b670b9aae401efc89767d46f",
+          "mutants": [
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "ActivityTimeoutCheck::predates_observation",
+                "mutation": "delete ! in ActivityTimeoutCheck::predates_observation",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "d2042010fe85bc69206def4b267c1c6ea47bcb57af68210665ba731315566ddb"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "ActivityTimeoutCheck::predates_observation",
+                "mutation": "replace ActivityTimeoutCheck::predates_observation -> bool with false",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "d2042010fe85bc69206def4b267c1c6ea47bcb57af68210665ba731315566ddb"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "ActivityTimeoutCheck::predates_observation",
+                "mutation": "replace ActivityTimeoutCheck::predates_observation -> bool with true",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "d2042010fe85bc69206def4b267c1c6ea47bcb57af68210665ba731315566ddb"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "ActivityTimeoutCheck::validate",
+                "mutation": "replace != with == in ActivityTimeoutCheck::validate",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "a78be8c276ba4f397ecb4f1cf9bec7a8560db0c0ed086ff87da72bcdc9dd33b9"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "ActivityTimeoutCheck::validate",
+                "mutation": "replace ActivityTimeoutCheck::validate -> Result<(), ActivityTimeoutRejection> with Ok(())",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "a78be8c276ba4f397ecb4f1cf9bec7a8560db0c0ed086ff87da72bcdc9dd33b9"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "ActivityTimeoutCheck::validate",
+                "mutation": "replace || with && in ActivityTimeoutCheck::validate",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "a78be8c276ba4f397ecb4f1cf9bec7a8560db0c0ed086ff87da72bcdc9dd33b9"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "ActivityTimeoutCheck::validate",
+                "mutation": "replace || with && in ActivityTimeoutCheck::validate",
+                "occurrence": 2
+              },
+              "outcome": "missed",
+              "source_digest": "a78be8c276ba4f397ecb4f1cf9bec7a8560db0c0ed086ff87da72bcdc9dd33b9"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "ActivityTimeoutCheck::validate",
+                "mutation": "replace || with && in ActivityTimeoutCheck::validate",
+                "occurrence": 3
+              },
+              "outcome": "missed",
+              "source_digest": "a78be8c276ba4f397ecb4f1cf9bec7a8560db0c0ed086ff87da72bcdc9dd33b9"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "evaluate_activity_timeout_with_heartbeat",
+                "mutation": "replace <= with > in evaluate_activity_timeout_with_heartbeat",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "cabe177b67696d816705c92c16eead55ccf6646e614301c95605c70e13b7285b"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "evaluate_activity_timeout_with_heartbeat",
+                "mutation": "replace > with < in evaluate_activity_timeout_with_heartbeat",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "cabe177b67696d816705c92c16eead55ccf6646e614301c95605c70e13b7285b"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "evaluate_activity_timeout_with_heartbeat",
+                "mutation": "replace > with == in evaluate_activity_timeout_with_heartbeat",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "cabe177b67696d816705c92c16eead55ccf6646e614301c95605c70e13b7285b"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "evaluate_activity_timeout_with_heartbeat",
+                "mutation": "replace > with >= in evaluate_activity_timeout_with_heartbeat",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "cabe177b67696d816705c92c16eead55ccf6646e614301c95605c70e13b7285b"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "evaluate_activity_timeout_with_heartbeat",
+                "mutation": "replace evaluate_activity_timeout_with_heartbeat -> Option<TimeoutViolation> with None",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "cabe177b67696d816705c92c16eead55ccf6646e614301c95605c70e13b7285b"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "evaluate_activity_timeout_with_heartbeat",
+                "mutation": "replace evaluate_activity_timeout_with_heartbeat -> Option<TimeoutViolation> with Some(Default::default())",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "cabe177b67696d816705c92c16eead55ccf6646e614301c95605c70e13b7285b"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "tracked_activity_due_at",
+                "mutation": "replace tracked_activity_due_at -> Option<OffsetDateTime> with Some(Default::default())",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "dc9eda90cebd6fbbad1b95a9791e634444a51beb121d45208f71a134e64da210"
+            }
+          ]
+        },
+        {
+          "cargo_mutants": "27.1.0",
+          "outcomes_digest": "df69ef3f69d09844c1c9898e3f8178352367b2144b5250a6b21a447bfa2a4d8b",
+          "mutants": [
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "activity_retry_classification",
+                "mutation": "delete match arm Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(info)) in activity_retry_classification",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "274b88e627d2ebf821f3491cb51ca23965c06af48ff7a89e66267f6506581cab"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "activity_retry_classification",
+                "mutation": "delete match arm Some(failure_proto::failure::FailureInfo::CanceledFailureInfo(_)) in activity_retry_classification",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "274b88e627d2ebf821f3491cb51ca23965c06af48ff7a89e66267f6506581cab"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "activity_retry_classification",
+                "mutation": "delete match arm Some(failure_proto::failure::FailureInfo::ServerFailureInfo(info)) in activity_retry_classification",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "274b88e627d2ebf821f3491cb51ca23965c06af48ff7a89e66267f6506581cab"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "activity_retry_classification",
+                "mutation": "delete match arm Some(failure_proto::failure::FailureInfo::TerminatedFailureInfo(_)) in activity_retry_classification",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "274b88e627d2ebf821f3491cb51ca23965c06af48ff7a89e66267f6506581cab"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "activity_retry_classification",
+                "mutation": "delete match arm Some(failure_proto::failure::FailureInfo::TimeoutFailureInfo(info)) in activity_retry_classification",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "274b88e627d2ebf821f3491cb51ca23965c06af48ff7a89e66267f6506581cab"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "activity_retry_classification",
+                "mutation": "replace activity_retry_classification -> ActivityFailure with Default::default()",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "274b88e627d2ebf821f3491cb51ca23965c06af48ff7a89e66267f6506581cab"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "activity_retry_policy_with_defaults",
+                "mutation": "replace == with != in activity_retry_policy_with_defaults",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "031f0481add0b0df7495cf08388be7fbd0243a6ea6c1f0743b4ef72524ea9c09"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "activity_retry_policy_with_defaults",
+                "mutation": "replace activity_retry_policy_with_defaults -> proto_common::RetryPolicy with Default::default()",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "031f0481add0b0df7495cf08388be7fbd0243a6ea6c1f0743b4ef72524ea9c09"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "proto_duration_value",
+                "mutation": "replace < with <= in proto_duration_value",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "790ad597c1c9763174c784ba0447de22e4fb260c9d1ce8a150962e0b1e71d17c"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "proto_duration_value",
+                "mutation": "replace < with > in proto_duration_value",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "790ad597c1c9763174c784ba0447de22e4fb260c9d1ce8a150962e0b1e71d17c"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_activity_durations",
+                "mutation": "replace validate_activity_durations -> Result<(), ProtoConversionError> with Ok(())",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "491465147ecd15335c2aef2da180437de303867ff5dcbfd356e45e5e56d35b8a"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_activity_retry_policy",
+                "mutation": "replace < with == in validate_activity_retry_policy",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "0ec8fcf6570438b12a5d16587550f115038389abbff2c3454e5ad6a0983c8dd5"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_activity_retry_policy",
+                "mutation": "replace < with > in validate_activity_retry_policy",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "0ec8fcf6570438b12a5d16587550f115038389abbff2c3454e5ad6a0983c8dd5"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_activity_retry_policy",
+                "mutation": "replace == with != in validate_activity_retry_policy",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "0ec8fcf6570438b12a5d16587550f115038389abbff2c3454e5ad6a0983c8dd5"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-edge/src/grpc/translate.rs",
+                "function": "validate_activity_retry_policy",
+                "mutation": "replace validate_activity_retry_policy -> Result<RetryPolicy, ProtoConversionError> with Ok(Default::default())",
+                "occurrence": 1
+              },
+              "outcome": "unviable",
+              "source_digest": "0ec8fcf6570438b12a5d16587550f115038389abbff2c3454e5ad6a0983c8dd5"
+            }
+          ]
+        },
+        {
+          "cargo_mutants": "27.1.0",
+          "outcomes_digest": "eff1b9b891a9e7f468978f87c3216c330648c1a6390478bbec7d0d14b60223c5",
+          "mutants": [
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "ActivityTimeoutCheck::validate",
+                "mutation": "replace != with == in ActivityTimeoutCheck::validate",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "a78be8c276ba4f397ecb4f1cf9bec7a8560db0c0ed086ff87da72bcdc9dd33b9"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "ActivityTimeoutCheck::validate",
+                "mutation": "replace != with == in ActivityTimeoutCheck::validate",
+                "occurrence": 3
+              },
+              "outcome": "caught",
+              "source_digest": "a78be8c276ba4f397ecb4f1cf9bec7a8560db0c0ed086ff87da72bcdc9dd33b9"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "scan_activity_timeouts_at",
+                "mutation": "delete ! in scan_activity_timeouts_at",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "9cfa397dc0de2a39c274dcc31dd0fed612bd447de5f7e96acc84de270b9843c1"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "scan_activity_timeouts_at",
+                "mutation": "delete ! in scan_activity_timeouts_at",
+                "occurrence": 2
+              },
+              "outcome": "caught",
+              "source_digest": "9cfa397dc0de2a39c274dcc31dd0fed612bd447de5f7e96acc84de270b9843c1"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "scan_activity_timeouts_at",
+                "mutation": "delete ! in scan_activity_timeouts_at",
+                "occurrence": 3
+              },
+              "outcome": "missed",
+              "source_digest": "9cfa397dc0de2a39c274dcc31dd0fed612bd447de5f7e96acc84de270b9843c1"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "scan_activity_timeouts_at",
+                "mutation": "delete ! in scan_activity_timeouts_at",
+                "occurrence": 4
+              },
+              "outcome": "caught",
+              "source_digest": "9cfa397dc0de2a39c274dcc31dd0fed612bd447de5f7e96acc84de270b9843c1"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "scan_activity_timeouts_at",
+                "mutation": "delete ! in scan_activity_timeouts_at",
+                "occurrence": 5
+              },
+              "outcome": "caught",
+              "source_digest": "9cfa397dc0de2a39c274dcc31dd0fed612bd447de5f7e96acc84de270b9843c1"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "scan_activity_timeouts_at",
+                "mutation": "replace && with || in scan_activity_timeouts_at",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "9cfa397dc0de2a39c274dcc31dd0fed612bd447de5f7e96acc84de270b9843c1"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "scan_activity_timeouts_at",
+                "mutation": "replace += with *= in scan_activity_timeouts_at",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "9cfa397dc0de2a39c274dcc31dd0fed612bd447de5f7e96acc84de270b9843c1"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "scan_activity_timeouts_at",
+                "mutation": "replace += with -= in scan_activity_timeouts_at",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "9cfa397dc0de2a39c274dcc31dd0fed612bd447de5f7e96acc84de270b9843c1"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "scan_activity_timeouts_at",
+                "mutation": "replace <= with > in scan_activity_timeouts_at",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "9cfa397dc0de2a39c274dcc31dd0fed612bd447de5f7e96acc84de270b9843c1"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "scan_activity_timeouts_at",
+                "mutation": "replace == with != in scan_activity_timeouts_at",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "9cfa397dc0de2a39c274dcc31dd0fed612bd447de5f7e96acc84de270b9843c1"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "scan_activity_timeouts_at",
+                "mutation": "replace >= with < in scan_activity_timeouts_at",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "9cfa397dc0de2a39c274dcc31dd0fed612bd447de5f7e96acc84de270b9843c1"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "scan_activity_timeouts_at",
+                "mutation": "replace scan_activity_timeouts_at with ()",
+                "occurrence": 1
+              },
+              "outcome": "caught",
+              "source_digest": "9cfa397dc0de2a39c274dcc31dd0fed612bd447de5f7e96acc84de270b9843c1"
+            },
+            {
+              "mutant": {
+                "file": "crates/tokeira-runtime/src/activity_timeout.rs",
+                "function": "scan_activity_timeouts_at",
+                "mutation": "replace || with && in scan_activity_timeouts_at",
+                "occurrence": 1
+              },
+              "outcome": "missed",
+              "source_digest": "9cfa397dc0de2a39c274dcc31dd0fed612bd447de5f7e96acc84de270b9843c1"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

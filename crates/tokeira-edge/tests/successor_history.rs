@@ -101,7 +101,9 @@ proptest! {
             prop_assert_eq!(attrs.memo, Some(memo_from_domain(&start.memo)));
             prop_assert_eq!(attrs.search_attributes, Some(search_attributes_from_domain(&start.search_attributes)));
             prop_assert_eq!(attrs.cron_schedule, "@every 2s");
-            let expected_failure = match kind { 1 => None, 3 | 4 => Some(Failure { message: "workflow timeout".into(), failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo { timeout_type: tokeira_proto::enums::TimeoutType::StartToClose as i32, ..Default::default() })), ..Default::default() }), _ => Some(failure) };
+            // NewTimeoutFailure identifies the server on retry and cron successors
+            // (common/failure/failure.go:36-46; service/history/timer_queue_active_task_executor.go:680,743-753 @ v1.31.0).
+            let expected_failure = match kind { 1 => None, 3 | 4 => Some(Failure { message: "workflow timeout".into(), source: "Server".into(), failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo { timeout_type: tokeira_proto::enums::TimeoutType::StartToClose as i32, ..Default::default() })), ..Default::default() }), _ => Some(failure) };
             prop_assert_eq!(attrs.continued_failure, expected_failure);
             let expected_result = match kind { 0 => None, 1 => Some(result), _ => start.last_completion_result };
             prop_assert_eq!(attrs.last_completion_result, expected_result.as_ref().map(payloads_from_domain));

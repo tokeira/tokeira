@@ -642,7 +642,10 @@ fn timeout_failure(heartbeat: bool) -> Payload {
     } else {
         TimeoutType::StartToClose
     };
+    // Paused retries keep NewTimeoutFailure's origin just like scheduled retries
+    // (common/failure/failure.go:36-46 @ v1.31.0).
     failure_to_payload(&Failure {
+        source: "Server".into(),
         message: format!(
             "activity {} timeout",
             if heartbeat {

@@ -4503,9 +4503,12 @@ fn fake_continued_as_new_event(
             if !attrs.new_execution_run_id.is_empty() =>
         {
             new_attrs.new_execution_run_id = attrs.new_execution_run_id.clone();
-            // failure.NewTimeoutFailure("workflow timeout", START_TO_CLOSE).
+            // The compatibility view preserves NewTimeoutFailure's server origin
+            // (service/history/api/get_history_util.go:624-627;
+            // common/failure/failure.go:36-46 @ v1.31.0).
             new_attrs.failure = Some(failure_proto::Failure {
                 message: "workflow timeout".to_string(),
+                source: "Server".into(),
                 failure_info: Some(failure_proto::failure::FailureInfo::TimeoutFailureInfo(
                     failure_proto::TimeoutFailureInfo {
                         timeout_type: enums::TimeoutType::StartToClose as i32,
@@ -7697,6 +7700,42 @@ mod tests {
     use tokeira_kernel::state::WorkflowVersioningInfo;
     use tokeira_proto::public::temporal::api::{filter::v1 as filter, taskqueue::v1 as taskqueue};
     use tokeira_types::RunKey;
+
+    #[test]
+    fn timed_out_continued_as_new_view_carries_server_failure() {
+        // Old clients see the same server-origin timeout as successors
+        // (service/history/api/get_history_util.go:624-627;
+        // common/failure/failure.go:36-46 @ v1.31.0).
+        let event = tokeira_proto::history::HistoryEvent {
+            event_type: enums::EventType::WorkflowExecutionTimedOut as i32,
+            attributes: Some(tokeira_proto::history::history_event::Attributes::WorkflowExecutionTimedOutEventAttributes(
+                tokeira_proto::history::WorkflowExecutionTimedOutEventAttributes {
+                    new_execution_run_id: "successor".into(),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let view = fake_continued_as_new_event(&event).unwrap();
+        let Some(tokeira_proto::history::history_event::Attributes::WorkflowExecutionContinuedAsNewEventAttributes(attrs)) = view.attributes else {
+            panic!("continued-as-new view");
+        };
+        assert_eq!(attrs.new_execution_run_id, "successor");
+        assert_eq!(
+            attrs.failure,
+            Some(failure_proto::Failure {
+                message: "workflow timeout".into(),
+                source: "Server".into(),
+                failure_info: Some(failure_proto::failure::FailureInfo::TimeoutFailureInfo(
+                    failure_proto::TimeoutFailureInfo {
+                        timeout_type: enums::TimeoutType::StartToClose as i32,
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            })
+        );
+    }
 
     #[test]
     fn heartbeat_wire_message_progress_is_independent_of_translated_commands() {

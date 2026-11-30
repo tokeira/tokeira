@@ -43,7 +43,7 @@ use tokeira_kernel::{
 };
 use tokeira_observability::OutcomeLabel;
 use tokeira_proto::{
-    conversions::common::{failure_to_payload, payloads_from_domain},
+    conversions::common::{failure_to_payload, payload_to_failure, payloads_from_domain},
     public::temporal::api::{enums::v1 as enums_proto, failure::v1 as failure_proto},
 };
 use tokeira_storage::RunRepository;
@@ -1069,6 +1069,7 @@ pub(crate) async fn scan_activity_timeouts_at<R: RunRepository + 'static>(
                             violation,
                             converted,
                             activity.heartbeat_details.as_ref(),
+                            activity.last_failure.as_ref(),
                         )),
                     },
                     worker_identity: None,
@@ -1159,6 +1160,9 @@ fn proto_timeout_type(violation: TimeoutViolation) -> enums_proto::TimeoutType {
 fn timeout_failure_payload(violation: TimeoutViolation) -> Payload {
     failure_to_payload(&failure_proto::Failure {
         message: format!("activity {} timeout", timeout_type_name(violation)),
+        // Server-generated timeouts identify their origin even when retained
+        // only for retry bookkeeping (common/failure/failure.go:36-46 @ v1.31.0).
+        source: "Server".into(),
         failure_info: Some(failure_proto::failure::FailureInfo::TimeoutFailureInfo(
             failure_proto::TimeoutFailureInfo {
                 timeout_type: proto_timeout_type(violation) as i32,
@@ -1179,6 +1183,7 @@ fn terminal_timeout_failure(
     violation: TimeoutViolation,
     converted_to_schedule_to_close: bool,
     last_heartbeat_details: Option<&Payloads>,
+    last_failure: Option<&Payload>,
 ) -> Payload {
     let (message, timeout_type) = if converted_to_schedule_to_close {
         (
@@ -1194,6 +1199,12 @@ fn terminal_timeout_failure(
     };
     failure_to_payload(&failure_proto::Failure {
         message,
+        source: "Server".into(), // common/failure/failure.go:36-46 @ v1.31.0.
+        // The terminal timeout must retain the preceding attempt's failure,
+        // including on ScheduleToClose conversion; the current timeout has not
+        // replaced RetryLastFailure (AddActivityTaskTimedOutEvent,
+        // service/history/workflow/mutable_state_impl.go:4327 @ v1.31.0).
+        cause: last_failure.map(|failure| Box::new(payload_to_failure(failure))),
         failure_info: Some(failure_proto::failure::FailureInfo::TimeoutFailureInfo(
             failure_proto::TimeoutFailureInfo {
                 timeout_type: timeout_type as i32,

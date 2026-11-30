@@ -173,6 +173,52 @@ async fn start_task(
     )
 }
 
+#[tokio::test(start_paused = true)]
+async fn timed_out_successor_carries_server_failure() {
+    // Retry and cron receive the same timeout failure (timer_queue_active_task_executor.go:680,743-753;
+    // common/failure/failure.go:36-46 @ v1.31.0).
+    for retry in [true, false] {
+        let runtime = runtime().await;
+        let mut start = request(vec![1]);
+        start.workflow_run_timeout = Some(Duration::seconds(5));
+        if !retry {
+            start.retry_policy = None;
+            start.cron_schedule = Some("@every 2s".into());
+        }
+        runtime.start_workflow(start.clone()).await.unwrap();
+        timeout_at(
+            &runtime,
+            &start,
+            start.now + Duration::seconds(5),
+            WorkflowTimeoutViolation::RunTimeout,
+        )
+        .await;
+        let (_, event) = successor(&runtime, &start).await.unwrap();
+        let HistoryEventKind::WorkflowExecutionStartedV2 {
+            continued_failure: Some(failure),
+            ..
+        } = event.kind
+        else {
+            panic!("successor start with timeout failure");
+        };
+        let failure = Failure::decode(failure.data.as_slice()).unwrap();
+        assert_eq!(
+            failure,
+            Failure {
+                message: "workflow timeout".into(),
+                source: "Server".into(),
+                failure_info: Some(FailureInfo::TimeoutFailureInfo(
+                    tokeira_proto::failure::TimeoutFailureInfo {
+                        timeout_type: tokeira_proto::enums::TimeoutType::StartToClose as i32,
+                        ..Default::default()
+                    }
+                )),
+                ..Default::default()
+            }
+        );
+    }
+}
+
 async fn timeout_at(
     runtime: &TokeiraRuntime<InMemoryStore>,
     request: &StartRequest,

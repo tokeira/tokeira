@@ -28,6 +28,12 @@ struct Fixture {
 
 impl Fixture {
     async fn new(policy: Option<RetryPolicy>, heartbeat: bool) -> Self {
+        let mut fixture = Self::scheduled(policy, heartbeat).await;
+        fixture.next_attempt().await;
+        fixture
+    }
+
+    async fn scheduled(policy: Option<RetryPolicy>, heartbeat: bool) -> Self {
         let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
         let repo = Arc::new(Repo::with_inner(
             InMemoryStore::default().with_clock(clock.clone()),
@@ -70,22 +76,17 @@ impl Fixture {
         completion.request.received_at = completion.now;
         completion.commands = vec![command];
         runtime.complete_workflow_task(completion).await.unwrap();
-        let activity_queue = QueueKey {
-            task_kind: TaskKind::Activity,
-            task_queue: TaskQueueName("activities".into()),
-            ..queue.clone()
+        let LoadedRun::Existing(state) = repo.load_run(first.run_key).await.unwrap() else {
+            panic!("run");
         };
-        let offer = runtime
-            .activity_broker
-            .try_claim_activity_offer(&activity_queue, first.run_key, "cancel-retry")
-            .await
-            .unwrap();
-        let token = runtime
-            .start_activity_task_offer(offer, WorkerIdentity("worker".into()))
-            .await
-            .unwrap()
-            .unwrap()
-            .token;
+        let activity = &state.activities["cancel-retry"];
+        let token = ActivityTaskToken {
+            run_key: first.run_key,
+            activity_id: activity.activity_id.clone(),
+            schedule_event_id: activity.schedule_event_id,
+            attempt: activity.attempt,
+            shard_epoch: ShardEpoch::ZERO,
+        };
         Self {
             repo,
             runtime,
@@ -642,7 +643,10 @@ fn timeout_failure(heartbeat: bool) -> Payload {
     } else {
         TimeoutType::StartToClose
     };
+    // Paused retries keep NewTimeoutFailure's origin just like scheduled retries
+    // (common/failure/failure.go:36-46 @ v1.31.0).
     failure_to_payload(&Failure {
+        source: "Server".into(),
         message: format!(
             "activity {} timeout",
             if heartbeat {

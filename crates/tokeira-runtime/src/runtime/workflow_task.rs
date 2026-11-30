@@ -2619,6 +2619,10 @@ fn retry_successor_versioning_info(
 pub(crate) fn workflow_run_timeout_failure() -> tokeira_types::Payload {
     tokeira_proto::conversions::common::failure_to_payload(&Failure {
         message: "workflow timeout".to_string(),
+        // Retry and cron successors receive NewTimeoutFailure's server origin
+        // (service/history/timer_queue_active_task_executor.go:680,743-753;
+        // common/failure/failure.go:36-46 @ v1.31.0).
+        source: "Server".into(),
         failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
             timeout_type: tokeira_proto::enums::TimeoutType::StartToClose as i32,
             ..Default::default()

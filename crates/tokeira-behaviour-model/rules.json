@@ -1093,6 +1093,232 @@
       }
     },
     {
+      "key": "activity.timeout-failure",
+      "area": "workflow-activities",
+      "input_domain": "Fired timeout type, retained or terminal outcome with RetryState, optional heartbeat details and last recorded failure.",
+      "precondition": "Processed non-stale timer; successful retry/state access. Last recorded failure is already subject to upstream retention and truncation; those rules are outside this decision.",
+      "observable_outputs": "Failure message, source, timeout type, heartbeat details and cause.",
+      "rows": [
+        {
+          "transition": "Retained: activity <Type> timeout with source Server and the fired type; no heartbeat details or cause.",
+          "citations": [
+            {
+              "function": "NewTimeoutFailure",
+              "path": "common/failure/failure.go",
+              "start": 11,
+              "end": 12,
+              "tag": "v1.31.0",
+              "source_digest": "c4cc259329dd6cacf86ca7881f89149e8c4f8f6e708212d88803e6b13a0a0966",
+              "range_digest": "d335477650d18f8bf7d88f566022bc0054b505829c08a1aa0a2ddbfa2dfbeddc"
+            },
+            {
+              "function": "NewTimeoutFailure",
+              "path": "common/failure/failure.go",
+              "start": 36,
+              "end": 46,
+              "tag": "v1.31.0",
+              "source_digest": "c4cc259329dd6cacf86ca7881f89149e8c4f8f6e708212d88803e6b13a0a0966",
+              "range_digest": "1a44666069ca74ce16b298573e4c697e4f7c303ae061761693d63cba6b011baa"
+            },
+            {
+              "function": "FailureReasonActivityTimeout",
+              "path": "common/util.go",
+              "start": 94,
+              "end": 95,
+              "tag": "v1.31.0",
+              "source_digest": "19dae1c2229b6787467997770088f15faefcffdd5cdec90c39b6127631ddb14b",
+              "range_digest": "4c7b0609c75d6ad71ece1ffdf22cebdc127afad46dd59d22a6c79f5e9aa17ec5"
+            },
+            {
+              "function": "processSingleActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 300,
+              "end": 302,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "87e727a94d37339ac7be6da3dfd515823f410ca4e866bd6c8c5b9fa8842420d6"
+            },
+            {
+              "function": "processSingleActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 334,
+              "end": 341,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "e6f264e2808a89fbd1d2f641ad6cf4b0f58821b8fbd4383125c09bebe8d2ab79"
+            },
+            {
+              "function": "updateActivityInfoForRetries",
+              "path": "service/history/workflow/mutable_state_impl.go",
+              "start": 6360,
+              "end": 6377,
+              "tag": "v1.31.0",
+              "source_digest": "bd06d0b11f5ca74f1250cdbac1841a43ad98f408bbc996ddba54e1512fd12d83",
+              "range_digest": "9b59140082848c64c3e8b068ca6ef96ca8a7e7908bbe00d34ded904341e04eaf"
+            },
+            {
+              "function": "UpdateActivityInfoForRetries",
+              "path": "service/history/workflow/activity.go",
+              "start": 63,
+              "end": 82,
+              "tag": "v1.31.0",
+              "source_digest": "7c6b533591437292b773e9acbadf61766ac6eec49e98316b225fd476e8f2d427",
+              "range_digest": "c3b6a2b6014488f82fb324878da09d65c5c3eaa88a6a9a5b8e4e6cea50f6e930"
+            }
+          ]
+        },
+        {
+          "transition": "Terminal with RetryState other than Timeout: preserve the activity <Type> timeout message and fired type, with source Server.",
+          "citations": [
+            {
+              "function": "NewTimeoutFailure",
+              "path": "common/failure/failure.go",
+              "start": 11,
+              "end": 12,
+              "tag": "v1.31.0",
+              "source_digest": "c4cc259329dd6cacf86ca7881f89149e8c4f8f6e708212d88803e6b13a0a0966",
+              "range_digest": "d335477650d18f8bf7d88f566022bc0054b505829c08a1aa0a2ddbfa2dfbeddc"
+            },
+            {
+              "function": "NewTimeoutFailure",
+              "path": "common/failure/failure.go",
+              "start": 36,
+              "end": 46,
+              "tag": "v1.31.0",
+              "source_digest": "c4cc259329dd6cacf86ca7881f89149e8c4f8f6e708212d88803e6b13a0a0966",
+              "range_digest": "1a44666069ca74ce16b298573e4c697e4f7c303ae061761693d63cba6b011baa"
+            },
+            {
+              "function": "FailureReasonActivityTimeout",
+              "path": "common/util.go",
+              "start": 94,
+              "end": 95,
+              "tag": "v1.31.0",
+              "source_digest": "19dae1c2229b6787467997770088f15faefcffdd5cdec90c39b6127631ddb14b",
+              "range_digest": "4c7b0609c75d6ad71ece1ffdf22cebdc127afad46dd59d22a6c79f5e9aa17ec5"
+            },
+            {
+              "function": "processSingleActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 300,
+              "end": 302,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "87e727a94d37339ac7be6da3dfd515823f410ca4e866bd6c8c5b9fa8842420d6"
+            },
+            {
+              "function": "processSingleActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 307,
+              "end": 316,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "5c03858720669ac506034a89bf400c3603c892082d4b2166fc2d1bc5b85292ec"
+            }
+          ]
+        },
+        {
+          "transition": "Terminal Timeout except ScheduleToStart: use the insufficient retry time message and ScheduleToClose type, with source Server.",
+          "citations": [
+            {
+              "function": "processSingleActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 307,
+              "end": 316,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "5c03858720669ac506034a89bf400c3603c892082d4b2166fc2d1bc5b85292ec"
+            },
+            {
+              "function": "NewTimeoutFailure",
+              "path": "common/failure/failure.go",
+              "start": 36,
+              "end": 46,
+              "tag": "v1.31.0",
+              "source_digest": "c4cc259329dd6cacf86ca7881f89149e8c4f8f6e708212d88803e6b13a0a0966",
+              "range_digest": "1a44666069ca74ce16b298573e4c697e4f7c303ae061761693d63cba6b011baa"
+            }
+          ]
+        },
+        {
+          "transition": "Terminal Timeout for ScheduleToStart: preserve activity ScheduleToStart timeout and ScheduleToStart type, with source Server.",
+          "citations": [
+            {
+              "function": "NewTimeoutFailure",
+              "path": "common/failure/failure.go",
+              "start": 11,
+              "end": 12,
+              "tag": "v1.31.0",
+              "source_digest": "c4cc259329dd6cacf86ca7881f89149e8c4f8f6e708212d88803e6b13a0a0966",
+              "range_digest": "d335477650d18f8bf7d88f566022bc0054b505829c08a1aa0a2ddbfa2dfbeddc"
+            },
+            {
+              "function": "NewTimeoutFailure",
+              "path": "common/failure/failure.go",
+              "start": 36,
+              "end": 46,
+              "tag": "v1.31.0",
+              "source_digest": "c4cc259329dd6cacf86ca7881f89149e8c4f8f6e708212d88803e6b13a0a0966",
+              "range_digest": "1a44666069ca74ce16b298573e4c697e4f7c303ae061761693d63cba6b011baa"
+            },
+            {
+              "function": "FailureReasonActivityTimeout",
+              "path": "common/util.go",
+              "start": 94,
+              "end": 95,
+              "tag": "v1.31.0",
+              "source_digest": "19dae1c2229b6787467997770088f15faefcffdd5cdec90c39b6127631ddb14b",
+              "range_digest": "4c7b0609c75d6ad71ece1ffdf22cebdc127afad46dd59d22a6c79f5e9aa17ec5"
+            },
+            {
+              "function": "processSingleActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 300,
+              "end": 302,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "87e727a94d37339ac7be6da3dfd515823f410ca4e866bd6c8c5b9fa8842420d6"
+            },
+            {
+              "function": "processSingleActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 307,
+              "end": 316,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "5c03858720669ac506034a89bf400c3603c892082d4b2166fc2d1bc5b85292ec"
+            }
+          ]
+        },
+        {
+          "transition": "Every terminal failure carries the last heartbeat details and the recorded RetryLastFailure as cause, or no cause when absent.",
+          "citations": [
+            {
+              "function": "processSingleActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 341,
+              "end": 355,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "6acc1f98396f39825ed29a21503481487d34ce7c9731bfdb9068fb9d00148131"
+            },
+            {
+              "function": "AddActivityTaskTimedOutEvent",
+              "path": "service/history/workflow/mutable_state_impl.go",
+              "start": 4327,
+              "end": 4338,
+              "tag": "v1.31.0",
+              "source_digest": "bd06d0b11f5ca74f1250cdbac1841a43ad98f408bbc996ddba54e1512fd12d83",
+              "range_digest": "266bf3c0df99ff74f785581cecfd34eeb24fc9a66530719e1bbec74480d5575d"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "awaiting-calibration"
+      }
+    },
+    {
       "key": "activity.cancel-command",
       "area": "workflow-activities",
       "input_domain": "Pending activity, started status, cancel-requested bit, buffered finish.",

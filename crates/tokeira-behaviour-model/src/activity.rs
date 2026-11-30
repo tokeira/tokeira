@@ -7,9 +7,9 @@
 
 use prost_types::Duration;
 use tokeira_proto::{
-    common::RetryPolicy,
+    common::{Payloads, RetryPolicy},
     enums::{RetryState, TimeoutType},
-    failure::{Failure, failure::FailureInfo},
+    failure::{Failure, TimeoutFailureInfo, failure::FailureInfo},
 };
 
 /// Protobuf duration converted to the saturated signed nanosecond domain used by Go.
@@ -478,6 +478,70 @@ pub fn timeout_disposition(
             },
             state,
         ),
+    }
+}
+
+/// Whether a processed timeout is retained as retry bookkeeping or closes the activity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeoutFailureOutcome {
+    /// A successful retry retains only this attempt's timeout failure.
+    Retained,
+    /// The event records heartbeat details and the previously retained failure.
+    Terminal(RetryState),
+}
+
+/// Failure recorded for a processed activity timeout, after the retry decision.
+///
+/// `last_failure` is the already recorded RetryLastFailure, including any upstream
+/// truncation; this function does not decide retries or truncate failures.
+/// Retention discards heartbeat details and causes; terminal events preserve both.
+/// `common/failure/failure.go:11,36-46`,
+/// `service/history/timer_queue_active_task_executor.go:300-316,334-355` and
+/// `service/history/workflow/mutable_state_impl.go:4327 @ v1.31.0`.
+pub fn timeout_failure(
+    fired: TimeoutType,
+    outcome: TimeoutFailureOutcome,
+    heartbeat_details: Option<&Payloads>,
+    last_failure: Option<&Failure>,
+) -> Failure {
+    // These are the public message spellings, not the protobuf enum names:
+    // enums/v1/workflow.pb.go:726-740 @ go.temporal.io/api v1.62.8, pinned by
+    // v1.31.0's go.mod. The dependency citation is outside the source index.
+    let name = match fired {
+        TimeoutType::Unspecified => "Unspecified",
+        TimeoutType::StartToClose => "StartToClose",
+        TimeoutType::ScheduleToStart => "ScheduleToStart",
+        TimeoutType::ScheduleToClose => "ScheduleToClose",
+        TimeoutType::Heartbeat => "Heartbeat",
+    };
+    let terminal = matches!(outcome, TimeoutFailureOutcome::Terminal(_));
+    let converted = outcome == TimeoutFailureOutcome::Terminal(RetryState::Timeout)
+        && fired != TimeoutType::ScheduleToStart;
+    Failure {
+        message: if converted {
+            "Not enough time to schedule next retry before activity ScheduleToClose timeout, giving up retrying".into()
+        } else {
+            format!("activity {name} timeout")
+        },
+        source: "Server".into(),
+        cause: if terminal {
+            last_failure.cloned().map(Box::new)
+        } else {
+            None
+        },
+        failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
+            timeout_type: if converted {
+                TimeoutType::ScheduleToClose
+            } else {
+                fired
+            } as i32,
+            last_heartbeat_details: if terminal {
+                heartbeat_details.cloned()
+            } else {
+                None
+            },
+        })),
+        ..Default::default()
     }
 }
 

@@ -503,6 +503,278 @@ proptest! {
     }
 }
 
+const TIMEOUT_FAILURE_CASES: [(TimeoutType, u8); 12] = [
+    (TimeoutType::StartToClose, 0),
+    (TimeoutType::Heartbeat, 0),
+    (TimeoutType::StartToClose, 1),
+    (TimeoutType::Heartbeat, 1),
+    (TimeoutType::StartToClose, 2),
+    (TimeoutType::Heartbeat, 2),
+    (TimeoutType::ScheduleToClose, 2),
+    (TimeoutType::ScheduleToStart, 2),
+    (TimeoutType::StartToClose, 3),
+    (TimeoutType::Heartbeat, 3),
+    (TimeoutType::ScheduleToClose, 3),
+    (TimeoutType::ScheduleToStart, 3),
+];
+
+fn assert_timeout_failure(actual: &Failure, expected: &Failure) {
+    assert_eq!(actual.message, expected.message, "message");
+    assert_eq!(actual.source, expected.source, "source");
+    let Some(FailureInfo::TimeoutFailureInfo(actual_info)) = &actual.failure_info else {
+        panic!("actual timeout info: {actual:?}");
+    };
+    let Some(FailureInfo::TimeoutFailureInfo(expected_info)) = &expected.failure_info else {
+        panic!("model timeout info: {expected:?}");
+    };
+    assert_eq!(actual_info.timeout_type, expected_info.timeout_type, "type");
+    assert_eq!(
+        actual_info.last_heartbeat_details, expected_info.last_heartbeat_details,
+        "heartbeat details"
+    );
+    assert_eq!(actual.cause, expected.cause, "cause");
+    assert_eq!(actual, expected, "complete failure");
+}
+
+async fn timeout_failure_case(case: usize, prior: u8, details: u8, bytes: Vec<u8>) {
+    let (kind, outcome) = TIMEOUT_FAILURE_CASES[case];
+    let started = matches!(kind, TimeoutType::StartToClose | TimeoutType::Heartbeat);
+    let mut f = Fixture::scheduled(Some(policy()), kind == TimeoutType::Heartbeat).await;
+    let heartbeat = match details {
+        0 => None,
+        1 => Some(tokeira_proto::common::Payloads::default()),
+        _ => Some(tokeira_proto::common::Payloads {
+            payloads: vec![tokeira_proto::common::Payload {
+                metadata: [("encoding".into(), b"binary/plain".to_vec())].into(),
+                data: bytes.clone(),
+                ..Default::default()
+            }],
+        }),
+    };
+    if prior != 0 || started {
+        f.next_attempt().await;
+        f.runtime
+            .record_activity_heartbeat(
+                f.token.clone(),
+                heartbeat
+                    .as_ref()
+                    .map(tokeira_proto::conversions::common::payloads_to_domain),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let previous = match prior {
+        0 => None,
+        1 => {
+            let failure = Failure {
+                message: "earlier application failure".into(),
+                source: "worker".into(),
+                stack_trace: "original stack".into(),
+                cause: Some(Box::new(Failure {
+                    message: "inner cause".into(),
+                    ..Default::default()
+                })),
+                failure_info: Some(FailureInfo::ApplicationFailureInfo(
+                    ApplicationFailureInfo {
+                        r#type: "retryable".into(),
+                        details: Some(tokeira_proto::common::Payloads {
+                            payloads: vec![tokeira_proto::common::Payload {
+                                data: bytes,
+                                ..Default::default()
+                            }],
+                        }),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            };
+            f.runtime
+                .fail_activity_task(
+                    f.token.clone(),
+                    failure_to_payload(&failure),
+                    crate::retry::ActivityFailure::Application {
+                        error_type: "retryable".into(),
+                        non_retryable: false,
+                        next_retry_delay: None,
+                    },
+                    None,
+                    None,
+                    RequestContext::unattributed(f.runtime.clock.now()),
+                )
+                .await
+                .unwrap();
+            Some(failure)
+        }
+        _ => {
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            f.scan().await;
+            let fired = if kind == TimeoutType::Heartbeat {
+                TimeoutType::Heartbeat
+            } else {
+                TimeoutType::StartToClose
+            };
+            Some(model::timeout_failure(
+                fired,
+                model::TimeoutFailureOutcome::Retained,
+                heartbeat.as_ref(),
+                None,
+            ))
+        }
+    };
+    let pending = f.state().await.activities[&f.token.activity_id].clone();
+    assert_eq!(
+        pending.last_failure.as_ref().map(payload_to_failure),
+        previous
+    );
+    if prior != 0 && started {
+        f.next_attempt().await;
+    }
+    let attempt = f.state().await.activities[&f.token.activity_id].attempt;
+    let mut p = policy();
+    if outcome == 1 {
+        p.maximum_attempts = attempt;
+    }
+    if outcome == 2 && started {
+        p.initial_interval = Duration::seconds(30);
+    }
+    let effective_policy = (outcome != 3).then_some(p);
+    let now = f.runtime.clock.now();
+    f.runtime
+        .update_activity_options(
+            f.token.run_key,
+            UpdateActivitiesOptionsRequest {
+                target: ActivityControlTarget::Id(f.token.activity_id.clone()),
+                task_queue: FieldChange::Unchanged,
+                schedule_to_close_timeout: FieldChange::Unchanged,
+                schedule_to_start_timeout: FieldChange::Set(
+                    (kind == TimeoutType::ScheduleToStart).then_some(Duration::seconds(2)),
+                ),
+                start_to_close_timeout: FieldChange::Set(
+                    (kind == TimeoutType::StartToClose).then_some(Duration::seconds(1)),
+                ),
+                heartbeat_timeout: FieldChange::Set(
+                    (kind == TimeoutType::Heartbeat).then_some(Duration::seconds(1)),
+                ),
+                retry_policy: ActivityRetryPolicyPatch {
+                    replacement: FieldChange::Set(effective_policy.clone()),
+                    ..Default::default()
+                },
+                priority: tokeira_kernel::ActivityPriorityPatch::Unchanged,
+                restore_original_options: false,
+                request: RequestContext::unattributed(now),
+                now,
+            },
+        )
+        .await
+        .unwrap();
+    let before = f.state().await.activities[&f.token.activity_id].clone();
+    let fire_at = match kind {
+        TimeoutType::ScheduleToClose => before.scheduled_at + Duration::seconds(20),
+        TimeoutType::ScheduleToStart => {
+            before.current_attempt_scheduled_at.unwrap() + Duration::seconds(2)
+        }
+        _ => before.started_at.unwrap() + Duration::seconds(1),
+    };
+    if fire_at > f.runtime.clock.now() {
+        tokio::time::advance(
+            std::time::Duration::try_from(fire_at - f.runtime.clock.now()).unwrap(),
+        )
+        .await;
+    }
+    let raw = model::timeout_failure(kind, model::TimeoutFailureOutcome::Retained, None, None);
+    let retry = model::retry(
+        &model::RetryInput {
+            policy: effective_policy.as_ref().map(wire_policy),
+            attempt: attempt as i32,
+            expiration: Some((before.scheduled_at + Duration::seconds(20)).unix_timestamp_nanos()),
+            ..Default::default()
+        },
+        Some(&raw),
+        f.runtime.clock.now().unix_timestamp_nanos(),
+    );
+    let expected_outcome = match retry {
+        model::RetryDecision::After(_) => model::TimeoutFailureOutcome::Retained,
+        model::RetryDecision::Stop(state) => model::TimeoutFailureOutcome::Terminal(state),
+        other => panic!("unexpected retry: {other:?}"),
+    };
+    assert_eq!(
+        expected_outcome,
+        match outcome {
+            0 => model::TimeoutFailureOutcome::Retained,
+            1 => model::TimeoutFailureOutcome::Terminal(WireRetry::MaximumAttemptsReached),
+            2 => model::TimeoutFailureOutcome::Terminal(WireRetry::Timeout),
+            _ => model::TimeoutFailureOutcome::Terminal(WireRetry::RetryPolicyNotSet),
+        }
+    );
+    // The cause is whichever failure is recorded when the timer fires. A started
+    // attempt keeps the earlier failure through an options update, as in v1.31.0
+    // (service/history/api/updateactivityoptions/api.go:389-405); what an update
+    // to a scheduled attempt keeps is a separate rule.
+    let recorded = before.last_failure.as_ref().map(payload_to_failure);
+    if started {
+        assert_eq!(recorded, previous);
+    }
+    let expected = model::timeout_failure(
+        kind,
+        expected_outcome,
+        heartbeat.as_ref(),
+        recorded.as_ref(),
+    );
+    f.scan().await;
+    let events = f.terminal_events().await;
+    let actual = match expected_outcome {
+        model::TimeoutFailureOutcome::Retained => {
+            assert!(events.is_empty(), "{events:?}");
+            let pending = f.state().await.activities[&f.token.activity_id].clone();
+            assert_eq!(pending.attempt, attempt + 1);
+            payload_to_failure(pending.last_failure.as_ref().expect("retry failure"))
+        }
+        model::TimeoutFailureOutcome::Terminal(state) => {
+            let [
+                HistoryEventKind::ActivityTaskTimedOut {
+                    failure: Some(failure),
+                    retry_state,
+                    ..
+                },
+            ] = events.as_slice()
+            else {
+                panic!("one terminal timeout: {events:?}");
+            };
+            assert_eq!(*retry_state, kernel_retry_state(state));
+            assert!(
+                !f.state()
+                    .await
+                    .activities
+                    .contains_key(&f.token.activity_id)
+            );
+            payload_to_failure(failure)
+        }
+    };
+    discovery_tests::stop(&f.runtime).await;
+    assert_timeout_failure(&actual, &expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn model_timeout_failure_table() {
+    for (case, (kind, _)) in TIMEOUT_FAILURE_CASES.iter().enumerate() {
+        for prior in 0..3 {
+            for details in 0..3 {
+                if prior == 0
+                    && matches!(
+                        kind,
+                        TimeoutType::ScheduleToStart | TimeoutType::ScheduleToClose
+                    )
+                    && details != 0
+                {
+                    continue;
+                }
+                timeout_failure_case(case, prior, details, vec![0, 255, 17]).await;
+            }
+        }
+    }
+}
+
 async fn timeout_result_case(
     has_policy: bool,
     cancel: bool,
@@ -875,6 +1147,16 @@ async fn model_cancel_command_table() {
 
 proptest! {
     #![proptest_config(ProptestConfig { cases: 100, failure_persistence: None, ..ProptestConfig::default() })]
+    // Feature: conformance-harness, Property 10. Retained and terminal timeout failures preserve every observed field.
+    #[test]
+    fn model_timeout_failure_generated(case in 0usize..12, prior in 0u8..3, details in 0u8..3, bytes in prop::collection::vec(any::<u8>(), 0..32)) {
+        let kind = TIMEOUT_FAILURE_CASES[case].0;
+        let details = if prior == 0 && matches!(kind, TimeoutType::ScheduleToStart | TimeoutType::ScheduleToClose) { 0 } else { details };
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            tokio::time::pause();
+            timeout_failure_case(case, prior, details, bytes).await;
+        });
+    }
     // Feature: conformance-harness, Property 10. Timeout retry states and final types match the same decision.
     #[test]
     fn model_timeout_result_generated(policy in any::<bool>(), cancel in any::<bool>(), excluded in any::<bool>(), exhausted in any::<bool>(), heartbeat in any::<bool>(), expires in any::<bool>()) {

@@ -3,7 +3,7 @@
 use proptest::prelude::*;
 use tokeira_behaviour_model::activity::*;
 use tokeira_proto::{
-    common::RetryPolicy,
+    common::{Payload, Payloads, RetryPolicy},
     enums::{RetryState, TimeoutType},
     failure::{ApplicationFailureInfo, Failure, TimeoutFailureInfo, failure::FailureInfo},
 };
@@ -20,6 +20,132 @@ fn application(delay: Option<i64>) -> Failure {
             },
         )),
         ..Default::default()
+    }
+}
+
+#[test]
+fn timeout_failure_retained_omits_details_and_cause() {
+    let details = Payloads {
+        payloads: vec![Payload {
+            data: vec![0, 255],
+            ..Default::default()
+        }],
+    };
+    let previous = application(Some(7));
+    for (kind, name) in [
+        (TimeoutType::StartToClose, "StartToClose"),
+        (TimeoutType::ScheduleToStart, "ScheduleToStart"),
+        (TimeoutType::ScheduleToClose, "ScheduleToClose"),
+        (TimeoutType::Heartbeat, "Heartbeat"),
+        (TimeoutType::Unspecified, "Unspecified"),
+    ] {
+        assert_eq!(
+            timeout_failure(
+                kind,
+                TimeoutFailureOutcome::Retained,
+                Some(&details),
+                Some(&previous)
+            ),
+            Failure {
+                message: format!("activity {name} timeout"),
+                source: "Server".into(),
+                failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
+                    timeout_type: kind as i32,
+                    last_heartbeat_details: None,
+                })),
+                ..Default::default()
+            }
+        );
+    }
+}
+
+#[test]
+fn timeout_failure_terminal_branches_preserve_details_and_prior_failure() {
+    let details = Payloads {
+        payloads: vec![Payload {
+            data: vec![0, 255],
+            ..Default::default()
+        }],
+    };
+    let previous_timeout = Failure {
+        message: "activity Heartbeat timeout".into(),
+        source: "Server".into(),
+        failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
+            timeout_type: TimeoutType::Heartbeat as i32,
+            last_heartbeat_details: None,
+        })),
+        ..Default::default()
+    };
+    for (fired, state, kind, message) in [
+        (
+            TimeoutType::StartToClose,
+            RetryState::MaximumAttemptsReached,
+            TimeoutType::StartToClose,
+            "activity StartToClose timeout",
+        ),
+        (
+            TimeoutType::Heartbeat,
+            RetryState::RetryPolicyNotSet,
+            TimeoutType::Heartbeat,
+            "activity Heartbeat timeout",
+        ),
+        (
+            TimeoutType::ScheduleToClose,
+            RetryState::CancelRequested,
+            TimeoutType::ScheduleToClose,
+            "activity ScheduleToClose timeout",
+        ),
+        (
+            TimeoutType::ScheduleToStart,
+            RetryState::Timeout,
+            TimeoutType::ScheduleToStart,
+            "activity ScheduleToStart timeout",
+        ),
+        (
+            TimeoutType::StartToClose,
+            RetryState::Timeout,
+            TimeoutType::ScheduleToClose,
+            "Not enough time to schedule next retry before activity ScheduleToClose timeout, giving up retrying",
+        ),
+        (
+            TimeoutType::Heartbeat,
+            RetryState::Timeout,
+            TimeoutType::ScheduleToClose,
+            "Not enough time to schedule next retry before activity ScheduleToClose timeout, giving up retrying",
+        ),
+        (
+            TimeoutType::ScheduleToClose,
+            RetryState::Timeout,
+            TimeoutType::ScheduleToClose,
+            "Not enough time to schedule next retry before activity ScheduleToClose timeout, giving up retrying",
+        ),
+    ] {
+        for heartbeat in [None, Some(Payloads::default()), Some(details.clone())] {
+            for cause in [
+                None,
+                Some(application(Some(7))),
+                Some(previous_timeout.clone()),
+            ] {
+                assert_eq!(
+                    timeout_failure(
+                        fired,
+                        TimeoutFailureOutcome::Terminal(state),
+                        heartbeat.as_ref(),
+                        cause.as_ref()
+                    ),
+                    Failure {
+                        message: message.into(),
+                        source: "Server".into(),
+                        cause: cause.map(Box::new),
+                        failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
+                            timeout_type: kind as i32,
+                            last_heartbeat_details: heartbeat.clone(),
+                        })),
+                        ..Default::default()
+                    }
+                );
+            }
+        }
     }
 }
 

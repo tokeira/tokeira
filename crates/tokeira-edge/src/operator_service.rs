@@ -360,7 +360,7 @@ impl OperatorService {
         let delay = namespace_delete_delay(req.namespace_delete_delay);
         let response_name = deleted_name.clone();
         let clock = self.interceptors.clock().clone();
-        tokio::spawn(async move {
+        self.interceptors.spawn_request(async move {
             if let Err(error) = config.deletion.reclaim_namespace_runs(namespace_id).await {
                 // Retaining the tombstone makes incomplete reclaim observable and lets an
                 // operator retry. Removing it after a partial purge would falsely report

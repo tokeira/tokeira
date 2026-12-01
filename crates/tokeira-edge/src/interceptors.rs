@@ -1108,6 +1108,9 @@ pub(crate) fn cross_namespace_commands_enabled() -> bool {
 
 #[derive(Clone)]
 pub struct EdgeInterceptors {
+    #[cfg(feature = "test-support")]
+    task_owner: Option<tokeira_runtime::RuntimeShutdownHandle>,
+    identities: Arc<dyn tokeira_types::IdentitySource>,
     request_ids: Arc<dyn RequestIdGenerator>,
     authenticator: Arc<dyn Authenticator>,
     namespaces: Arc<dyn NamespaceCache>,
@@ -1125,6 +1128,27 @@ impl std::fmt::Debug for EdgeInterceptors {
 }
 
 impl EdgeInterceptors {
+    /// Keep deferred request work inside the fixture's cancellation/join boundary.
+    /// Production construction leaves its existing detached lifetime unchanged.
+    #[cfg(feature = "test-support")]
+    pub fn with_task_owner(mut self, owner: tokeira_runtime::RuntimeShutdownHandle) -> Self {
+        self.task_owner = Some(owner);
+        self
+    }
+
+    /// Keep deferred handler work in the fixture boundary, when one is installed.
+    pub(crate) fn spawn_request<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        #[cfg(feature = "test-support")]
+        if let Some(owner) = &self.task_owner {
+            return owner.spawn(future);
+        }
+        tokio::spawn(future)
+    }
+
     /// Select only metadata required by the configured authenticator.
     pub(crate) fn forwarding_headers(&self, headers: &HeaderMap) -> HeaderMap {
         self.authenticator.forwarding_headers(headers)
@@ -1136,6 +1160,9 @@ impl EdgeInterceptors {
         namespaces: Arc<dyn NamespaceCache>,
     ) -> Self {
         Self {
+            identities: Arc::new(tokeira_types::RandomIdentities),
+            #[cfg(feature = "test-support")]
+            task_owner: None,
             request_ids,
             authenticator,
             namespaces,
@@ -1146,6 +1173,9 @@ impl EdgeInterceptors {
 
     pub fn permissive(namespaces: Arc<dyn NamespaceCache>) -> Self {
         Self {
+            identities: Arc::new(tokeira_types::RandomIdentities),
+            #[cfg(feature = "test-support")]
+            task_owner: None,
             request_ids: Arc::new(UuidRequestIdGenerator),
             authenticator: Arc::new(AllowAllAuthenticator),
             namespaces,
@@ -1161,6 +1191,9 @@ impl EdgeInterceptors {
         principal_attribution: bool,
     ) -> Self {
         Self {
+            identities: Arc::new(tokeira_types::RandomIdentities),
+            #[cfg(feature = "test-support")]
+            task_owner: None,
             request_ids: Arc::new(UuidRequestIdGenerator),
             authenticator,
             namespaces,
@@ -1174,6 +1207,23 @@ impl EdgeInterceptors {
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Share one explicit source with the runtime, including ingress request IDs.
+    pub fn with_identity_source(
+        mut self,
+        identities: Arc<dyn tokeira_types::IdentitySource>,
+    ) -> Self {
+        self.request_ids = Arc::new(crate::request_id::SourceRequestIdGenerator(
+            identities.clone(),
+        ));
+        self.identities = identities;
+        self
+    }
+
+    /// Source used for server-generated identities within this stack.
+    pub fn identities(&self) -> &Arc<dyn tokeira_types::IdentitySource> {
+        &self.identities
     }
 
     /// The edge's clock.

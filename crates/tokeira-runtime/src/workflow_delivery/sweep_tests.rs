@@ -637,3 +637,34 @@ proptest! {
         })?;
     }
 }
+
+#[cfg(feature = "test-support")]
+#[tokio::test(start_paused = true)]
+async fn manual_sticky_iteration_keeps_the_next_page_cursor() {
+    let repo = Arc::new(InMemoryStore::default());
+    let clock = clock();
+    let delivery = node(
+        repo.clone(),
+        &(0..8).map(ShardId).collect::<Vec<_>>(),
+        clock.clone(),
+    );
+    let acquisition = delivery.acquisition(ShardId(0)).unwrap();
+    for key in 100..165 {
+        seed(&repo, key, clock.as_ref(), sender::TOTAL).await;
+    }
+    delivery.sweeps.started.lock().unwrap().insert(
+        ShardId(0),
+        SweepHome {
+            generation: acquisition.generation,
+            last_query: None,
+        },
+    );
+    let before = repo.snapshot().await.unwrap();
+    let mut pass = HomeSweep::default();
+    assert_eq!(pass.run_once(&delivery, &acquisition).await, Some(PERIOD));
+    assert_eq!(pass.cursor, Some(RunKey(uuid::Uuid::from_u128(163))));
+    assert_eq!(pass.run_once(&delivery, &acquisition).await, Some(PERIOD));
+    assert_eq!(pass.cursor, None);
+    assert_eq!(repo.snapshot().await.unwrap(), before);
+    stop(&delivery).await;
+}

@@ -55,6 +55,8 @@ tokeira-chasm = { path = "../tokeira-chasm", version = "0.8.0" }
 prost = "0.14"
 
 [features]
+# Exposes manually driven construction and a clock for deterministic fixtures.
+test-support = ["tokeira-types/test-support", "tokio/test-util"]
 # Opt-in acquisition checks on an operator-provided ephemeral DSQL cluster.
 dsql-integration = ["tokeira-storage/dsql-integration"]
 # Compiles the dynamic-override read seam (`conformance`) into the wired

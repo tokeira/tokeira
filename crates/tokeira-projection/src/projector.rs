@@ -498,13 +498,7 @@ where
             return;
         };
         let cancel = home.cancel.child_token();
-        let projector = Projector {
-            log: self.log.clone(),
-            sink: (self.sink)(),
-            partition_id: partition,
-            fanout: self.fanout,
-            page_size: self.page_size,
-        };
+        let projector = self.projector(partition);
         let task = tokio::spawn({
             let cancel = cancel.clone();
             async move { projector.run(cancel).await }
@@ -517,6 +511,18 @@ where
                 task,
             },
         );
+    }
+
+    /// The projector for `partition`. Built in one place so that a stack whose
+    /// passes are run by hand projects exactly as the supervisor's projectors do.
+    pub fn projector(&self, partition: u32) -> Projector<L, S> {
+        Projector {
+            log: self.log.clone(),
+            sink: (self.sink)(),
+            partition_id: partition,
+            fanout: self.fanout,
+            page_size: self.page_size,
+        }
     }
 }
 

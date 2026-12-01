@@ -31,7 +31,6 @@ use tokeira_types::{
     WorkflowType,
 };
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 use crate::{StartWorkflowResult, TokeiraRuntime};
 
@@ -1162,7 +1161,12 @@ pub async fn handle_due_action<R>(
         OverlapDecision::CancelOther(workflows) => {
             // Cancel is best-effort and asynchronous: clear the running set and
             // let the next action start once those runs actually wind down.
-            cancel_workflows(runtime, &workflows, schedule_request_context(now)).await;
+            cancel_workflows(
+                runtime,
+                &workflows,
+                schedule_request_context(now, runtime.identities().as_ref()),
+            )
+            .await;
             let _ = store.update(namespace_id, schedule_id, &[], |current| {
                 current.info.running_workflows.clear();
             });
@@ -1170,7 +1174,12 @@ pub async fn handle_due_action<R>(
         OverlapDecision::TerminateOther(workflows) => {
             // Terminate is immediate, so unlike Cancel we start the new action
             // in the same pass once the prior runs are torn down.
-            terminate_workflows(runtime, &workflows, schedule_request_context(now)).await;
+            terminate_workflows(
+                runtime,
+                &workflows,
+                schedule_request_context(now, runtime.identities().as_ref()),
+            )
+            .await;
             let _ = store.update(namespace_id, schedule_id, &[], |current| {
                 current.info.running_workflows.clear();
             });
@@ -1324,7 +1333,7 @@ where
         nominal_time,
         entry.policies.keep_original_workflow_id,
     );
-    let run_id = RunId::new();
+    let run_id = RunId(runtime.identities().next_uuid());
     let run_key = RunKey::derive(namespace_id, &workflow_id, run_id);
     let request = StartRequest {
         advice_policy: crate::runtime::continue_as_new_advice_policy(),
@@ -1384,7 +1393,7 @@ where
         last_completion_result: entry.last_completion_result.clone(),
         first_run_started_at: None,
         request: RequestContext {
-            request_id: RequestId(Uuid::new_v4().to_string()),
+            request_id: RequestId(runtime.identities().next_uuid().to_string()),
             caller_identity: Some("schedule-engine".to_string()),
             principal: None,
             received_at: actual_time,
@@ -1530,9 +1539,12 @@ pub async fn terminate_workflows<R>(
     }
 }
 
-fn schedule_request_context(now: OffsetDateTime) -> RequestContext {
+fn schedule_request_context(
+    now: OffsetDateTime,
+    identities: &dyn tokeira_types::IdentitySource,
+) -> RequestContext {
     RequestContext {
-        request_id: RequestId(Uuid::new_v4().to_string()),
+        request_id: RequestId(identities.next_uuid().to_string()),
         caller_identity: Some("schedule-engine".to_string()),
         principal: None,
         received_at: now,

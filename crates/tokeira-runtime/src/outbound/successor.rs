@@ -18,7 +18,8 @@ use crate::{
     timeout::WorkflowTimeoutTrackingState, wft_timeout::WftTimeoutTrackingState,
 };
 
-struct Recovery<R> {
+/// Executes durable outbound obligations through the same publication graph as live commits.
+pub(crate) struct Recovery<R> {
     repo: Arc<R>,
     publisher: RuntimeDispatchPublisher<R>,
     owner: Arc<RwLock<ShardOwner>>,
@@ -235,4 +236,33 @@ pub(crate) async fn run<R: RunRepository + 'static>(
         shutdown,
     });
     driver::run(repo, executor, owner, cancel, clock).await;
+}
+
+/// The manual driver uses the same executor as production successor recovery.
+#[cfg(feature = "test-support")]
+pub(crate) fn manual_pass<R: RunRepository + 'static>(
+    repo: Arc<R>,
+    publisher: RuntimeDispatchPublisher<R>,
+    owner: Arc<RwLock<ShardOwner>>,
+    workflow_timeouts: WorkflowTimeoutTrackingState,
+    wft_timeouts: WftTimeoutTrackingState,
+    shutdown: crate::RuntimeShutdownHandle,
+) -> driver::OutboundPass<R, Recovery<R>> {
+    let clock = publisher.clock.clone();
+    let executor = Arc::new(Recovery {
+        repo: repo.clone(),
+        publisher,
+        owner: owner.clone(),
+        workflow_timeouts,
+        wft_timeouts,
+        shutdown: shutdown.clone(),
+    });
+    driver::OutboundPass::new(
+        repo,
+        executor,
+        owner,
+        shutdown.cancellation_token(),
+        clock,
+        Some(shutdown),
+    )
 }

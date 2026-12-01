@@ -76,7 +76,9 @@ impl<R: RunRepository + 'static> WorkflowDelivery<R> {
                 generation: acquisition.generation,
                 last_query: None,
             });
-        let _task = self.shutdown.spawn(run(self.clone(), acquisition));
+        if !self.shutdown.is_manual() {
+            let _task = self.shutdown.spawn(run(self.clone(), acquisition));
+        }
     }
 
     fn active(&self, acquisition: &ShardAcquisition) -> bool {
@@ -299,31 +301,112 @@ async fn run<R: RunRepository + 'static>(
         _ = shutdown.cancelled() => {},
         _ = home.retired() => {},
         _ = async {
-            let mut cursor = None;
-            let mut failures = 0u32;
+            let mut pass = HomeSweep::default();
             loop {
                 // Replacement restarts traversal, but does not reset the home's
                 // query rate. Keep pacing even across rapid reacquisitions.
                 let last_query = delivery.sweeps.started.lock().expect("sticky sweep lock poisoned")
                     .get(&acquisition.shard_id).and_then(|home| home.last_query);
                 if let Some(at) = last_query { tokio::time::sleep_until(at + PERIOD).await; }
-                let permit = delivery.sweeps.capacity.acquire().await.expect("sticky capacity stays open");
-                if let Some(home) = delivery.sweeps.started.lock().expect("sticky sweep lock poisoned").get_mut(&acquisition.shard_id) {
-                    if home.generation != acquisition.generation { return; }
-                    home.last_query = Some(Instant::now());
-                }
-                // Individual reads are bounded, but a whole page may take longer
-                // than one second. Timing out the whole page could starve its tail.
-                let result = page(&delivery, &acquisition, &mut cursor).await;
-                drop(permit);
-                match result {
-                    Ok(()) => { failures = 0; },
-                    _ => { failures = (failures + 1).min(5); skipped("incomplete"); },
-                }
-                // Completion-based pacing is conservative: never two page
-                // queries within a second, even after a slow or refused page.
-                tokio::time::sleep(PERIOD * (1 << failures)).await;
+                let Some(pause) = pass.run_once(&delivery, &acquisition).await else { return; };
+                tokio::time::sleep(pause).await;
             }
         } => {},
+    }
+}
+
+/// Page progress survives incomplete reads; backoff belongs to the same home.
+#[derive(Default)]
+struct HomeSweep {
+    cursor: Option<RunKey>,
+    failures: u32,
+}
+
+impl HomeSweep {
+    async fn run_once<R: RunRepository + 'static>(
+        &mut self,
+        delivery: &WorkflowDelivery<R>,
+        acquisition: &ShardAcquisition,
+    ) -> Option<Duration> {
+        let permit = delivery
+            .sweeps
+            .capacity
+            .acquire()
+            .await
+            .expect("sticky capacity stays open");
+        if let Some(home) = delivery
+            .sweeps
+            .started
+            .lock()
+            .expect("sticky sweep lock poisoned")
+            .get_mut(&acquisition.shard_id)
+        {
+            if home.generation != acquisition.generation {
+                return None;
+            }
+            home.last_query = Some(Instant::now());
+        }
+        // Individual reads are bounded, but a whole page may take longer
+        // than one second. Timing out the whole page could starve its tail.
+        let result = page(delivery, acquisition, &mut self.cursor).await;
+        drop(permit);
+        match result {
+            Ok(()) => {
+                self.failures = 0;
+            }
+            _ => {
+                self.failures = (self.failures + 1).min(5);
+                skipped("incomplete");
+            }
+        }
+        // Completion-based pacing is conservative: never two page
+        // queries within a second, even after a slow or refused page.
+        Some(PERIOD * (1 << self.failures))
+    }
+}
+
+/// Manual sweeps retain one cursor per repaired acquisition, as the drivers do.
+#[cfg(feature = "test-support")]
+pub(crate) struct StickyPass<R> {
+    delivery: Arc<WorkflowDelivery<R>>,
+    homes: BTreeMap<ShardId, (u64, HomeSweep)>,
+}
+
+#[cfg(feature = "test-support")]
+impl<R: RunRepository + 'static> StickyPass<R> {
+    /// Retain independent cursors for acquisitions without starting their sweep tasks.
+    pub(crate) fn new(delivery: Arc<WorkflowDelivery<R>>) -> Self {
+        Self {
+            delivery,
+            homes: BTreeMap::new(),
+        }
+    }
+
+    /// Advance one page per active acquisition, forgetting progress only on replacement.
+    pub(crate) async fn run_once(&mut self) {
+        let acquisitions = {
+            let owner = self
+                .delivery
+                .homes
+                .owner
+                .read()
+                .expect("shard owner lock poisoned");
+            owner
+                .active_shards()
+                .filter_map(|home| owner.acquisition(home))
+                .collect::<Vec<_>>()
+        };
+        self.homes.retain(|home, (generation, _)| {
+            acquisitions
+                .iter()
+                .any(|a| a.shard_id == *home && a.generation == *generation)
+        });
+        for acquisition in acquisitions {
+            let (_, pass) = self
+                .homes
+                .entry(acquisition.shard_id)
+                .or_insert_with(|| (acquisition.generation, HomeSweep::default()));
+            pass.run_once(&self.delivery, &acquisition).await;
+        }
     }
 }

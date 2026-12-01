@@ -325,18 +325,55 @@ pub(crate) async fn run_workflow_timeout_scanner<R: tokeira_storage::RunReposito
     cancel: CancellationToken,
     clock: Arc<dyn Clock>,
 ) {
-    let mut full = crate::deadline_wake::FullPass::new(config.scan_interval, clock.now());
+    let mut pass = WorkflowTimeoutPass::new(config.scan_interval, clock.now());
     loop {
         let now = clock.now();
-        let delay = workflow_timeout_scan_delay(&tracking, now, full.remaining(now));
+        let delay = workflow_timeout_scan_delay(&tracking, now, pass.full.remaining(now));
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = tokio::time::sleep(delay) => {},
             _ = tracking.wake.notify.notified() => {}
         }
+        pass.run_once(
+            &repo,
+            &tracking,
+            &lanes,
+            lane_count,
+            &shard_owner,
+            &config,
+            clock.as_ref(),
+        )
+        .await;
+    }
+}
+
+/// Carries full-scan progression between bounded deadline wakes.
+pub(crate) struct WorkflowTimeoutPass {
+    full: crate::deadline_wake::FullPass,
+}
+
+impl WorkflowTimeoutPass {
+    /// Anchor fallback reconciliation once; early deadline wakes do not reset it.
+    pub(crate) fn new(period: std::time::Duration, now: OffsetDateTime) -> Self {
+        Self {
+            full: crate::deadline_wake::FullPass::new(period, now),
+        }
+    }
+
+    /// Reconcile active shards and await timeout submissions before the next pass.
+    pub(crate) async fn run_once<R: tokeira_storage::RunRepository + 'static>(
+        &mut self,
+        repo: &Arc<R>,
+        tracking: &WorkflowTimeoutTrackingState,
+        lanes: &[LaneHandle],
+        lane_count: usize,
+        shard_owner: &Arc<RwLock<ShardOwner>>,
+        config: &WorkflowTimeoutScannerConfig,
+        clock: &dyn Clock,
+    ) {
         let now = clock.now();
         tracking.wake.start_scan(now);
-        if full.start(now) {
+        if self.full.start(now) {
             tracking.inner.begin_full_pass(false);
         }
 
@@ -348,15 +385,15 @@ pub(crate) async fn run_workflow_timeout_scanner<R: tokeira_storage::RunReposito
         for shard_id in active_shards {
             runtime_metrics::record_scanner_tick("workflow_timeout", shard_id.0);
             scan_workflow_timeouts_once(
-                &tracking,
+                tracking,
                 Some(shard_id),
-                &config,
+                config,
                 clock.now(),
                 |entry, violation, now| {
                     runtime_metrics::record_scanner_dispatched("workflow_timeout", shard_id.0);
                     submit_workflow_timeout(
                         repo.clone(),
-                        lanes.clone(),
+                        lanes.to_vec(),
                         lane_count,
                         entry,
                         violation,
@@ -412,7 +449,7 @@ pub(crate) async fn submit_workflow_timeout<R: tokeira_storage::RunRepository + 
         });
         if let Some(backoff) = retry_backoff {
             retry_selected = true;
-            new_execution_run_id = Some(tokeira_types::RunId::new());
+            new_execution_run_id = Some(tokeira_types::RunId(lane.identities.next_uuid()));
             successor_plan = Some(SuccessorPlan::Retry {
                 started,
                 timing: SuccessorTiming { now, backoff },
@@ -428,7 +465,7 @@ pub(crate) async fn submit_workflow_timeout<R: tokeira_storage::RunRepository + 
             );
             let backoff =
                 crate::schedule::cron_backoff_for_next_schedule(schedule, scheduled_time, now)?;
-            new_execution_run_id = Some(tokeira_types::RunId::new());
+            new_execution_run_id = Some(tokeira_types::RunId(lane.identities.next_uuid()));
             successor_plan = Some(SuccessorPlan::Cron {
                 started,
                 timing: SuccessorTiming { now, backoff },

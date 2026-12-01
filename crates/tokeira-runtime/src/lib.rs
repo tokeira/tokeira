@@ -66,6 +66,7 @@ pub use activity_delivery::{
 };
 mod activity_eligibility;
 mod activity_offers;
+pub mod construction;
 pub mod deadline;
 pub mod scanner;
 pub mod schedule;
@@ -76,8 +77,10 @@ mod signal_limits;
 pub mod speculative_timer;
 pub mod task_ordering;
 pub mod task_queue_config;
-#[cfg(test)]
-mod test_clock;
+#[cfg(feature = "test-support")]
+pub use runtime::manual;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_clock;
 pub mod timeout;
 pub mod update;
 pub mod wft_timeout;

@@ -232,7 +232,7 @@ where
         let required_barrier = state.last_event_id;
 
         let (response_tx, response_rx) = oneshot::channel();
-        let query_id = Uuid::new_v4().to_string();
+        let query_id = self.identities.next_uuid().to_string();
         let origin = WorkerTaskOrigin::from_queue_key(
             &queue,
             state.task_queue.clone(),

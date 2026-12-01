@@ -1303,7 +1303,7 @@ where
                     request_eager_execution: true,
                     ..
                 } => {
-                    let request_id = Uuid::new_v4();
+                    let request_id = self.identities.next_uuid();
                     req.eager_activities
                         .request_ids
                         .insert(activity_id.clone(), request_id);
@@ -1803,7 +1803,7 @@ where
             };
             let cron = CronContinuation {
                 failure_retry_state,
-                new_run_id: RunId::new(),
+                new_run_id: RunId(self.identities.next_uuid()),
                 first_workflow_task_backoff: backoff,
                 input: started.input.clone(),
                 cron_schedule: schedule.to_owned(),
@@ -1877,7 +1877,7 @@ where
             }
         }
         Some(RetryContinuation::Retry {
-            new_run_id: RunId::new(),
+            new_run_id: RunId(self.identities.next_uuid()),
         })
     }
 
@@ -2085,7 +2085,7 @@ where
         let request = StartWorkflowTaskRequest {
             logical_seq: offered.logical_seq,
             worker_identity: worker_identity.clone(),
-            request_id: uuid::Uuid::new_v4().to_string(),
+            request_id: self.identities.next_uuid().to_string(),
             history_size_bytes: target.history_size_bytes,
             advice_policy: continue_as_new_advice_policy(),
             deployment_transition: target.deployment_transition.clone(),

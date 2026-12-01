@@ -76,3 +76,12 @@ later through `tokeira-proto`.
 - HTTP JSON codec glue
 - concrete authz policies from `tokeira-auth`
 - concrete namespace metadata backed by storage/projection
+
+## Stack-owned identities
+
+The shared engine builder installs one identity source into `EdgeInterceptors`.
+Its adapter uses the existing `RequestIdGenerator` injection point and preserves
+caller-supplied IDs without consuming entropy. Workflow/standalone starts,
+successor command IDs, reset IDs, queries and server-generated request IDs use
+that same source. Ordinary constructors use random UUIDs; the engine's
+`test-support` construction can provide an isolated seeded sequence.

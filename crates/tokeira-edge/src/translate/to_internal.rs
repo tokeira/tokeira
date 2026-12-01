@@ -54,8 +54,18 @@ pub fn start_request(
     context: &EdgeContext,
     now: OffsetDateTime,
 ) -> StartRequest {
+    start_request_with_identities(req, context, now, &tokeira_types::RandomIdentities)
+}
+
+/// Allocate a run only when the caller supplied none, using the owning stack source.
+pub(crate) fn start_request_with_identities(
+    req: StartWorkflowExecutionRequest,
+    context: &EdgeContext,
+    now: OffsetDateTime,
+    identities: &dyn tokeira_types::IdentitySource,
+) -> StartRequest {
     let now = req.now.unwrap_or(now);
-    let run_id = req.run_id.unwrap_or_default();
+    let run_id = req.run_id.unwrap_or_else(|| RunId(identities.next_uuid()));
     let namespace_id = namespace_id_for(&req.namespace);
     let workflow_id = WorkflowId(req.workflow_id);
     let task_queue = TaskQueueName(req.task_queue);
@@ -165,7 +175,17 @@ pub fn signal_with_start_request(
     context: &EdgeContext,
     now: OffsetDateTime,
 ) -> SignalWithStartRequest {
-    let run_id = RunId::new();
+    signal_with_start_request_with_identities(req, context, now, &tokeira_types::RandomIdentities)
+}
+
+/// Keep a signal-with-start run in the same allocation sequence as ordinary starts.
+pub(crate) fn signal_with_start_request_with_identities(
+    req: crate::translate::SignalWithStartWorkflowExecutionRequest,
+    context: &EdgeContext,
+    now: OffsetDateTime,
+    identities: &dyn tokeira_types::IdentitySource,
+) -> SignalWithStartRequest {
+    let run_id = RunId(identities.next_uuid());
     let namespace_id = namespace_id_for(&req.namespace);
     let workflow_id = WorkflowId(req.workflow_id);
     let task_queue = TaskQueueName(req.task_queue);
@@ -615,9 +635,19 @@ pub fn reset_request(
     context: &EdgeContext,
     now: OffsetDateTime,
 ) -> ResetRequest {
+    reset_request_with_identities(req, context, now, &tokeira_types::RandomIdentities)
+}
+
+/// Allocate the reset successor before it enters the deterministic kernel.
+pub(crate) fn reset_request_with_identities(
+    req: ResetWorkflowExecutionRequest,
+    context: &EdgeContext,
+    now: OffsetDateTime,
+    identities: &dyn tokeira_types::IdentitySource,
+) -> ResetRequest {
     ResetRequest {
         fork_event_id: req.workflow_task_finish_event_id,
-        new_run_id: RunId::new(),
+        new_run_id: RunId(identities.next_uuid()),
         reapply_exclude_signal: req.reapply_exclude_signal,
         reapply_exclude_update: req.reapply_exclude_update,
         post_reset_versioning_overrides: req

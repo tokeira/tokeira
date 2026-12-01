@@ -270,7 +270,7 @@ where
                         new_state.task_queue.clone(),
                         tokeira_types::WorkerTaskClass::Query,
                     );
-                    tokio::spawn(async move {
+                    let _query = self.runtime_shutdown.spawn_request(async move {
                         for query in unblocked {
                             broker
                                 .publish_query_task(crate::query::QueryTask {

@@ -26,6 +26,10 @@ struct RuntimeShutdownInner {
     cancel: CancellationToken,
     tracker: TaskTracker,
     component_cancellations: Mutex<Vec<CancellationToken>>,
+    #[cfg(feature = "test-support")]
+    manual: bool,
+    #[cfg(feature = "test-support")]
+    aborts: Mutex<Vec<tokio::task::AbortHandle>>,
 }
 
 impl RuntimeShutdownHandle {
@@ -36,8 +40,40 @@ impl RuntimeShutdownHandle {
                 cancel: CancellationToken::new(),
                 tracker: TaskTracker::new(),
                 component_cancellations: Mutex::new(Vec::new()),
+                #[cfg(feature = "test-support")]
+                manual: false,
+                #[cfg(feature = "test-support")]
+                aborts: Mutex::new(Vec::new()),
             }),
         }
+    }
+
+    /// Construct an abortable owner for a stack driven explicitly by a fixture.
+    /// Production uses cooperative shutdown so committed effects can finish.
+    #[cfg(feature = "test-support")]
+    pub fn manual() -> Self {
+        let mut handle = Self::new();
+        Arc::get_mut(&mut handle.inner)
+            .expect("new owner has no clones")
+            .manual = true;
+        handle
+    }
+
+    /// Whether periodic drivers are disabled for this stack.
+    pub(crate) fn is_manual(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        {
+            self.inner.manual
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            false
+        }
+    }
+
+    /// Keep child work in the join boundary even when a parent JoinSet unwinds.
+    pub(crate) fn tracked<F: Future>(&self, future: F) -> impl Future<Output = F::Output> + use<F> {
+        self.inner.tracker.track_future(future)
     }
 
     /// Master cancellation token for loops owned directly by the caller.
@@ -52,7 +88,73 @@ impl RuntimeShutdownHandle {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
+        #[cfg(feature = "test-support")]
+        if self.inner.manual {
+            // Registration and cancellation share a lock: a concurrent spawn
+            // cannot miss shutdown's abort snapshot and outlive the owner.
+            let mut aborts = self
+                .inner
+                .aborts
+                .lock()
+                .expect("task registry lock poisoned");
+            let owner = self.clone();
+            let task = self.inner.tracker.spawn(async move {
+                let _panic = CancelOnPanic(owner);
+                future.await
+            });
+            aborts.retain(|task| !task.is_finished());
+            aborts.push(task.abort_handle());
+            if self.inner.cancel.is_cancelled() {
+                task.abort();
+            }
+            return task;
+        }
         self.inner.tracker.spawn(future)
+    }
+
+    /// Register a child whose result is consumed by a stateful pass.
+    pub(crate) fn spawn_in<F, T>(
+        &self,
+        tasks: &mut tokio::task::JoinSet<T>,
+        future: F,
+    ) -> tokio::task::AbortHandle
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        #[cfg(feature = "test-support")]
+        if self.inner.manual {
+            let mut aborts = self
+                .inner
+                .aborts
+                .lock()
+                .expect("task registry lock poisoned");
+            let owner = self.clone();
+            let task = tasks.spawn(self.tracked(async move {
+                let _panic = CancelOnPanic(owner);
+                future.await
+            }));
+            aborts.retain(|task| !task.is_finished());
+            if self.inner.cancel.is_cancelled() {
+                task.abort();
+            }
+            aborts.push(task.clone());
+            return task;
+        }
+        tasks.spawn(self.tracked(future))
+    }
+
+    /// Own a previously detached request-side task only in manual construction.
+    pub(crate) fn spawn_request<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        if self.is_manual() {
+            self.spawn(future)
+        } else {
+            tokio::spawn(future)
+        }
     }
 
     /// Adopt a task that an existing component constructor already spawned.
@@ -68,6 +170,30 @@ impl RuntimeShutdownHandle {
     where
         T: Send + 'static,
     {
+        #[cfg(feature = "test-support")]
+        if self.inner.manual {
+            let mut aborts = self
+                .inner
+                .aborts
+                .lock()
+                .expect("task registry lock poisoned");
+            let abort = task.abort_handle();
+            if self.inner.cancel.is_cancelled() {
+                abort.abort();
+            }
+            aborts.retain(|task| !task.is_finished());
+            aborts.push(abort);
+            let owner = self.clone();
+            // The join witness itself must survive cancellation; aborting it
+            // would detach the adopted child before its guards have been dropped.
+            return self.inner.tracker.spawn(async move {
+                let result = task.await;
+                if result.as_ref().is_err_and(|error| error.is_panic()) {
+                    owner.begin_shutdown();
+                }
+                result
+            });
+        }
         self.spawn(task)
     }
 
@@ -89,6 +215,18 @@ impl RuntimeShutdownHandle {
     pub fn begin_shutdown(&self) {
         self.inner.tracker.close();
         self.inner.cancel.cancel();
+        #[cfg(feature = "test-support")]
+        if self.inner.manual {
+            for task in self
+                .inner
+                .aborts
+                .lock()
+                .expect("task registry lock poisoned")
+                .iter()
+            {
+                task.abort();
+            }
+        }
         let cancellations = self
             .inner
             .component_cancellations
@@ -117,9 +255,27 @@ impl RuntimeShutdownHandle {
         })
     }
 
+    /// Join an abortable fixture owner without advancing a deadline clock.
+    #[cfg(feature = "test-support")]
+    pub async fn join(&self) {
+        self.inner.tracker.wait().await;
+    }
+
     /// Number of tracked tasks that have not completed.
     pub fn remaining_tasks(&self) -> usize {
         self.inner.tracker.len()
+    }
+}
+
+#[cfg(feature = "test-support")]
+struct CancelOnPanic(RuntimeShutdownHandle);
+
+#[cfg(feature = "test-support")]
+impl Drop for CancelOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.begin_shutdown();
+        }
     }
 }
 
@@ -178,5 +334,44 @@ mod tests {
             shutdown.wait(Instant::now()).await,
             Err(RuntimeShutdownError::DeadlineExceeded { remaining_tasks: 1 })
         );
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod manual_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Live(Arc<AtomicUsize>);
+    impl Drop for Live {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_owner_joins_adopted_and_nested_tasks_after_a_panic() {
+        let owner = RuntimeShutdownHandle::manual();
+        let alive = Arc::new(AtomicUsize::new(2));
+        let guard = Live(alive.clone());
+        let adopted = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        let adopted = owner.track_join(adopted);
+        let guard = Live(alive.clone());
+        let mut children = tokio::task::JoinSet::new();
+        owner.spawn_in(&mut children, async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        owner.spawn_in(&mut children, async {
+            panic!("nested failure");
+        });
+        while children.join_next().await.is_some() {}
+        owner.join().await;
+        assert!(adopted.await.unwrap().unwrap_err().is_cancelled());
+        assert_eq!(alive.load(Ordering::SeqCst), 0);
+        assert_eq!(owner.remaining_tasks(), 0);
     }
 }

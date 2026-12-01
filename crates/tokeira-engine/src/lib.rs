@@ -3058,6 +3058,8 @@ enum ConstructedStack {
 }
 
 struct EmbeddedStack {
+    #[cfg(any(test, feature = "test-support"))]
+    manual: Option<Box<manual::ManualStack>>,
     component_visibility_store: chasm_extensions::VisibilityQueryStore,
     chasm_engine: Arc<tokeira_runtime::chasm::ChasmEngine>,
     registry: Arc<tokeira_chasm::Registry>,
@@ -3478,6 +3480,7 @@ async fn build_dsql_stack(
         peer,
         // DSQL stores judge their deadlines on the host's clock.
         system_clock(),
+        tokeira_runtime::construction::RuntimeConstruction::default(),
     )
     .await
 }
@@ -3515,9 +3518,34 @@ async fn build_in_memory_stack(
     peer: Option<tokeira_edge::grpc::workflow_offer::PeerOfferEndpoint>,
     clock: Arc<dyn Clock>,
 ) -> Result<ConstructedStack> {
+    build_in_memory_stack_with_construction(
+        transport,
+        effective_config,
+        store,
+        recover_self_assigned_shard,
+        extensions,
+        peer,
+        clock,
+        tokeira_runtime::construction::RuntimeConstruction::default(),
+    )
+    .await
+}
+
+async fn build_in_memory_stack_with_construction(
+    transport: StackTransport,
+    effective_config: Arc<TokeiraConfig>,
+    store: InMemoryStore,
+    recover_self_assigned_shard: bool,
+    extensions: ChasmExtensions,
+    peer: Option<tokeira_edge::grpc::workflow_offer::PeerOfferEndpoint>,
+    clock: Arc<dyn Clock>,
+    construction: tokeira_runtime::construction::RuntimeConstruction,
+) -> Result<ConstructedStack> {
     // Every handle on the store below is cloned from this one, so the store
     // judges its deadlines on the node's clock.
-    let store = store.with_clock(clock.clone());
+    let store = store
+        .with_clock(clock.clone())
+        .with_identity_source(construction.identities().clone());
     let visibility_store = InMemoryVisibilityStore::default();
     let chasm_node_repo: Arc<dyn tokeira_storage::ChasmNodeRepository> =
         Arc::new(tokeira_storage::InMemoryChasmNodeStore::new());
@@ -3554,6 +3582,7 @@ async fn build_in_memory_stack(
         extensions,
         peer,
         clock,
+        construction,
     )
     .await
 }
@@ -3750,6 +3779,7 @@ async fn build_service_stack_with_storage<R, L, S, V, F>(
     extensions: ChasmExtensions,
     peer: Option<tokeira_edge::grpc::workflow_offer::PeerOfferEndpoint>,
     clock: Arc<dyn Clock>,
+    construction: tokeira_runtime::construction::RuntimeConstruction,
 ) -> Result<ConstructedStack>
 where
     R: LeaseRepository + RunRepository + 'static,
@@ -3758,6 +3788,8 @@ where
     V: VisibilityStore + Clone + 'static,
     F: Fn() -> S + Clone + Send + Sync + 'static,
 {
+    let background = construction.background_enabled();
+    let identities = construction.identities().clone();
     // Construction spawns scanners and may seed an Active home. No runtime
     // may exist until every physical legacy row has reached its execution home.
     tokeira_storage::prepare_execution_placement(run_repository.as_ref()).await?;
@@ -3780,7 +3812,9 @@ where
     // it from its seed; every other node mints a fresh one.
     let node_id = match &transport {
         StackTransport::Provided { node_id, .. } => *node_id,
-        StackTransport::Network(_) | StackTransport::Embedded => IncarnationId::new(),
+        StackTransport::Network(_) | StackTransport::Embedded => {
+            IncarnationId(identities.next_uuid())
+        }
     };
     let advertised_addr = match transport {
         StackTransport::Network(addr) => addr,
@@ -3818,9 +3852,10 @@ where
     // The Nexus endpoint store is the single source of truth shared by runtime
     // dispatch resolution and the OperatorService endpoint-admin CRUD. Seeded empty;
     // endpoints are created at runtime via `CreateNexusEndpoint`.
-    let nexus_store = build_nexus_endpoint_store(
+    let nexus_store = build_nexus_endpoint_store_with_identities(
         namespaces.as_ref(),
         HashMap::<String, BootstrapNexusEndpointConfig>::new(),
+        identities.clone(),
     )
     .await?;
     let nexus_registry = NexusEndpointRegistry::new(nexus_store.clone());
@@ -3953,7 +3988,7 @@ where
     let chasm_nexus_config = nexus_completion_deps.config.clone();
 
     let worker_compute_deployment_repository = worker_deployment_repository.clone();
-    let runtime = TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
+    let runtime = TokeiraRuntime::new_with_construction(
         repo.clone(),
         runtime_config.lane_count,
         runtime_config.lane,
@@ -3977,6 +4012,7 @@ where
             namespaces: namespaces.clone(),
         }) as Arc<dyn NexusNamespaceResolver>),
         clock.clone(),
+        construction,
     )
     // The edge always exposes Worker Deployment v2 RPCs. Wiring the
     // repository here keeps their registry durable for both in-memory and
@@ -4005,7 +4041,11 @@ where
     // Every sender and verifier judges token freshness on this runtime's clock.
     let peer = peer.map(|peer| Arc::new(peer.with_clock(runtime.clock().clone())));
     let runtime_tasks = runtime.shutdown_handle();
-    let engine_tasks = RuntimeShutdownHandle::new();
+    let engine_tasks = if background {
+        RuntimeShutdownHandle::new()
+    } else {
+        runtime_tasks.clone()
+    };
     let mut startup_guard = StackStartupGuard::new(runtime_tasks.clone(), engine_tasks.clone());
     let background_cancel = engine_tasks.cancellation_token();
 
@@ -4070,18 +4110,19 @@ where
             }
         })
     });
-    let task_queue_config_refresh = task_queue_config_store
-        .clone()
-        .spawn_refresh(background_cancel.clone());
-    let _task_queue_config_refresh = engine_tasks.track_join(task_queue_config_refresh);
-    let _worker_task_provenance_cleanup = spawn_worker_task_provenance_cleanup(
-        &engine_tasks,
-        worker_task_provenance.clone(),
-        background_cancel.clone(),
-        clock.clone(),
-    );
-
-    let _worker_compute_service = if effective_config.policy.worker_compute.enabled {
+    if background {
+        let task_queue_config_refresh = task_queue_config_store
+            .clone()
+            .spawn_refresh(background_cancel.clone());
+        let _task_queue_config_refresh = engine_tasks.track_join(task_queue_config_refresh);
+        let _worker_task_provenance_cleanup = spawn_worker_task_provenance_cleanup(
+            &engine_tasks,
+            worker_task_provenance.clone(),
+            background_cancel.clone(),
+            clock.clone(),
+        );
+    }
+    let _worker_compute_service = if background && effective_config.policy.worker_compute.enabled {
         let controller_repository = worker_compute_repository
             .clone()
             .context("worker-compute enabled without a controller repository")?;
@@ -4171,23 +4212,30 @@ where
     if let Some(membership_client) = membership_client {
         let _membership_client = engine_tasks.track_join(membership_client);
     }
-    let schedule_engine = run_schedule_engine(
-        schedule_store.clone(),
-        runtime.clone(),
-        ScheduleEngineConfig::default(),
-        background_cancel.clone(),
-    );
-    let _schedule_engine = engine_tasks.track_join(schedule_engine);
-
+    if background {
+        let schedule_engine = run_schedule_engine(
+            schedule_store.clone(),
+            runtime.clone(),
+            ScheduleEngineConfig::default(),
+            background_cancel.clone(),
+        );
+        let _schedule_engine = engine_tasks.track_join(schedule_engine);
+    }
     let authorization = build_authorization_stack(&effective_config).await?;
-    let interceptors = Arc::new(
-        EdgeInterceptors::configured(
-            namespaces.clone(),
-            authorization.grpc,
-            authorization.principal_attribution,
-        )
-        .with_clock(clock.clone()),
-    );
+    let interceptors = EdgeInterceptors::configured(
+        namespaces.clone(),
+        authorization.grpc,
+        authorization.principal_attribution,
+    )
+    .with_clock(clock.clone())
+    .with_identity_source(identities.clone());
+    #[cfg(any(test, feature = "test-support"))]
+    let interceptors = if background {
+        interceptors
+    } else {
+        interceptors.with_task_owner(engine_tasks.clone())
+    };
+    let interceptors = Arc::new(interceptors);
     let router: Arc<dyn tokeira_edge::EdgeRouter> = if let Some(controller_endpoint) =
         effective_config
             .infrastructure
@@ -4323,9 +4371,29 @@ where
             }
         },
     };
-    let _projectors = engine_tasks.spawn(projectors.run(background_cancel.clone()));
+    let mut projectors = Some(projectors);
+    if background {
+        let _projectors = engine_tasks.spawn(
+            projectors
+                .take()
+                .expect("projector constructed once")
+                .run(background_cancel.clone()),
+        );
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    let manual_passes = if background {
+        None
+    } else {
+        Some(manual::ManualPasses::new(
+            runtime.manual_passes(),
+            projectors.take().expect("manual projector retained"),
+            task_queue_config_store.clone(),
+            background_cancel.clone(),
+        ))
+    };
 
-    let nexus_http_waiters = tokeira_edge::nexus_http::NexusHttpWaiterRegistry::default();
+    let nexus_http_waiters = tokeira_edge::nexus_http::NexusHttpWaiterRegistry::default()
+        .with_identity_source(identities.clone());
     let workflow_service =
         WorkflowService::new_with_stores_and_buffered_queries_and_history_wait_registry(
             runtime_adapter.clone(),
@@ -4511,7 +4579,8 @@ where
                     activity_config,
                     DEFAULT_MAX_ID_LENGTH,
                 )
-                .with_visibility(visibility.clone()),
+                .with_visibility(visibility.clone())
+                .with_identity_source(identities.clone()),
             ))
             .map_err(registry_start_error)?;
         multiplexer
@@ -4550,20 +4619,24 @@ where
             .await
             .context("failed to rebuild CHASM outboxes before serving")?;
         check_rebuilt_outboxes(rebuild_stats)?;
-        spawn_outbox_rebuild(&engine_tasks, rebuild, background_cancel.clone());
+        if background {
+            spawn_outbox_rebuild(&engine_tasks, rebuild, background_cancel.clone());
+        }
         // Spawn the visibility repair scanner (Req 10.11): a committed transition can
         // never permanently lack a projection — the scanner rebuilds each execution's
         // snapshot from authoritative node state and re-applies it iff-newer. This is
         // the AGENTS-3 sweeper shape (derived effect reconstructed from authoritative
         // state), the durability backstop for the best-effort post-commit write (24.2).
-        spawn_visibility_repair(
-            &engine_tasks,
-            repair_nodes,
-            Arc::new(projection_sink()),
-            registry.clone(),
-            effective_config.infrastructure.placement.partition_count,
-            background_cancel.clone(),
-        );
+        if background {
+            spawn_visibility_repair(
+                &engine_tasks,
+                repair_nodes,
+                Arc::new(projection_sink()),
+                registry.clone(),
+                effective_config.infrastructure.placement.partition_count,
+                background_cancel.clone(),
+            );
+        }
         // Spawn the CHASM timer sweeper (`chasm-activity-timeouts-and-retry`): nothing
         // else fires armed activity timeouts. A conformance harness must keep it ready
         // even when the boot-time default is off, because the corpus enables
@@ -4571,7 +4644,7 @@ where
         // the configured gate; registered extension libraries also need generic timers.
         let sweeper_forced =
             harness::installed().is_some_and(|hooks| hooks.force_chasm_timer_sweeper);
-        if standalone_enabled || sweeper_forced || has_extensions {
+        if background && (standalone_enabled || sweeper_forced || has_extensions) {
             spawn_chasm_timer_sweeper(
                 &engine_tasks,
                 sweeper_engine,
@@ -4633,7 +4706,18 @@ where
     let (incoming, bound_addr): (ServedIncoming, SocketAddr) = match transport {
         StackTransport::Embedded => {
             startup_guard.disarm();
+            #[cfg(any(test, feature = "test-support"))]
+            let manual = manual_passes.map(|passes| {
+                Box::new(manual::ManualStack {
+                    workflow: workflow_grpc.clone(),
+                    operator: operator_grpc.clone(),
+                    passes,
+                    tasks: manual::TaskOwner::new(runtime_tasks.clone()),
+                })
+            });
             return Ok(ConstructedStack::Embedded(EmbeddedStack {
+                #[cfg(any(test, feature = "test-support"))]
+                manual,
                 component_visibility_store: chasm_extensions::VisibilityQueryStore(Arc::new(
                     visibility_query_store,
                 )),
@@ -5016,11 +5100,25 @@ fn wire_coverage_out_path() -> PathBuf {
 /// seeded endpoint is visible to admin reads. Worker targets resolve the namespace
 /// name to its id up front (failing if the namespace is unknown), storing both so
 /// reads echo the name and dispatch routes on the id.
+#[cfg(test)]
 async fn build_nexus_endpoint_store(
     namespaces: &dyn NamespaceCache,
     configs: HashMap<String, BootstrapNexusEndpointConfig>,
 ) -> Result<Arc<InMemoryNexusEndpointStore>> {
-    let store = Arc::new(InMemoryNexusEndpointStore::new());
+    build_nexus_endpoint_store_with_identities(
+        namespaces,
+        configs,
+        Arc::new(tokeira_types::RandomIdentities),
+    )
+    .await
+}
+
+async fn build_nexus_endpoint_store_with_identities(
+    namespaces: &dyn NamespaceCache,
+    configs: HashMap<String, BootstrapNexusEndpointConfig>,
+    identities: Arc<dyn tokeira_types::IdentitySource>,
+) -> Result<Arc<InMemoryNexusEndpointStore>> {
+    let store = Arc::new(InMemoryNexusEndpointStore::new().with_identity_source(identities));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as i64)
@@ -7308,3 +7406,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod manual;

@@ -64,6 +64,7 @@ impl<R: RunRepository + 'static> ActivityDiscovery<R> {
         slices: &mut tokio::task::JoinSet<()>,
         cancel: &CancellationToken,
         now: Instant,
+        shutdown: Option<&crate::RuntimeShutdownHandle>,
     ) -> bool {
         let Some((key, home, mut pass)) = self.registry.select(now, self.clock.now()) else {
             return false;
@@ -74,7 +75,7 @@ impl<R: RunRepository + 'static> ActivityDiscovery<R> {
         let cancel = cancel.clone();
         let retired = pass.cancel.clone();
         let clock = self.clock.clone();
-        slices.spawn(async move {
+        let task = async move {
             let outcome = tokio::select! {
                 _ = cancel.cancelled() => SliceOutcome::Cancelled,
                 _ = retired.cancelled() => SliceOutcome::Cancelled,
@@ -85,7 +86,12 @@ impl<R: RunRepository + 'static> ActivityDiscovery<R> {
                 }
             };
             registry.complete(&key, outcome, pass, Instant::now());
-        });
+        };
+        if let Some(shutdown) = shutdown {
+            shutdown.spawn_in(slices, task);
+        } else {
+            slices.spawn(task);
+        }
         true
     }
 }

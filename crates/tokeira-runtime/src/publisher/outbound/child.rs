@@ -200,7 +200,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             // Registry observations are selected against this exact source
             // sequence. An OCC loser never sends its uncommitted candidate.
             let candidate = ChildStartSeed {
-                child_run_id: RunId::new(),
+                child_run_id: RunId(self.identities.next_uuid()),
                 request_id: RequestId(format!(
                     "child-start:{}:{initiating_event}",
                     source.run_key.0

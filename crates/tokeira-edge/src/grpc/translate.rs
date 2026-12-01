@@ -2814,6 +2814,15 @@ pub(crate) fn disable_eager_activity_for_buggy_clients(
 pub fn respond_completed_request_to_edge(
     req: workflowservice::RespondWorkflowTaskCompletedRequest,
 ) -> Result<RespondWorkflowTaskCompletedRequest, ProtoConversionError> {
+    respond_completed_request_to_edge_with_identities(req, &tokeira_types::RandomIdentities)
+}
+
+/// Translate command allocations through the stack source without changing validation order.
+#[allow(deprecated)] // Wire compatibility still reads the legacy completion fields.
+pub(crate) fn respond_completed_request_to_edge_with_identities(
+    req: workflowservice::RespondWorkflowTaskCompletedRequest,
+    identities: &dyn tokeira_types::IdentitySource,
+) -> Result<RespondWorkflowTaskCompletedRequest, ProtoConversionError> {
     let wire_completion_empty = req.commands.is_empty() && req.messages.is_empty();
     // Index messages by ID so ProtocolMessage commands can
     // look up their corresponding message body. The original request order
@@ -2836,7 +2845,8 @@ pub fn respond_completed_request_to_edge(
     let mut commands: Vec<(WorkflowCommand, CommandPayloadSizes)> = Vec::new();
     for cmd in req.commands {
         let sizes = command_payload_sizes(&cmd);
-        match proto_command_to_workflow_command(cmd, &request_namespace) {
+        match proto_command_to_workflow_command_with_identities(cmd, &request_namespace, identities)
+        {
             Ok(WorkflowCommand::ProtocolMessage { message_id, .. }) => {
                 // Resolve the body from the messages index. A command
                 // referencing an ABSENT message id cannot be resolved here, so
@@ -5457,6 +5467,19 @@ pub fn proto_command_to_workflow_command(
     cmd: command::Command,
     default_namespace: &str,
 ) -> Result<WorkflowCommand, ProtoConversionError> {
+    proto_command_to_workflow_command_with_identities(
+        cmd,
+        default_namespace,
+        &tokeira_types::RandomIdentities,
+    )
+}
+
+/// Allocate command-owned successors and Nexus IDs outside the deterministic kernel.
+pub(crate) fn proto_command_to_workflow_command_with_identities(
+    cmd: command::Command,
+    default_namespace: &str,
+    identities: &dyn tokeira_types::IdentitySource,
+) -> Result<WorkflowCommand, ProtoConversionError> {
     use command::command::Attributes;
 
     if let Some(invalid) = invalid_command_duration(cmd.attributes.as_ref()) {
@@ -5613,7 +5636,7 @@ pub fn proto_command_to_workflow_command(
                 .unwrap_or_default();
             let backoff = proto_duration_to_time(attrs.backoff_start_interval.as_ref());
             let command = WorkflowCommand::ContinueAsNew {
-                new_run_id: RunId::new(),
+                new_run_id: RunId(identities.next_uuid()),
                 workflow_type: WorkflowType(
                     attrs
                         .workflow_type
@@ -5765,7 +5788,7 @@ pub fn proto_command_to_workflow_command(
         }
         Some(Attributes::ScheduleNexusOperationCommandAttributes(attrs)) => {
             Ok(WorkflowCommand::ScheduleNexusOperation {
-                operation_id: Uuid::new_v4().to_string(),
+                operation_id: identities.next_uuid().to_string(),
                 endpoint: attrs.endpoint,
                 service: attrs.service,
                 operation: attrs.operation,
@@ -7360,6 +7383,14 @@ pub enum MultiOperationRequestError {
 pub fn multi_operation_request_to_edge(
     req: workflowservice::ExecuteMultiOperationRequest,
 ) -> Result<EdgeExecuteMultiOperationRequest, MultiOperationRequestError> {
+    multi_operation_request_to_edge_with_identities(req, &tokeira_types::RandomIdentities)
+}
+
+/// Use the ingress stack source for an omitted update ID in the compound request.
+pub(crate) fn multi_operation_request_to_edge_with_identities(
+    req: workflowservice::ExecuteMultiOperationRequest,
+    identities: &dyn tokeira_types::IdentitySource,
+) -> Result<EdgeExecuteMultiOperationRequest, MultiOperationRequestError> {
     use workflowservice::execute_multi_operation_request::operation::Operation;
 
     // Shape gate: exactly `[StartWorkflow, UpdateWorkflow]`, in this order
@@ -7481,7 +7512,7 @@ pub fn multi_operation_request_to_edge(
                     if dto.update_id.is_empty() {
                         // Mirror standalone update: an empty update id gets a
                         // fresh UUIDv4 at admission.
-                        dto.update_id = Uuid::new_v4().to_string();
+                        dto.update_id = identities.next_uuid().to_string();
                     }
                     dto.namespace = namespace.clone();
                     update = Some(dto);

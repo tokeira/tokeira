@@ -54,7 +54,7 @@ use crate::{
     },
     fairness::{DeliveryMetrics, FairnessState, run_control_loop},
     heartbeat::{InMemoryHeartbeatStore, spawn_heartbeat_maintenance},
-    lane::{LaneConfig, LaneHandle, SubmitReservation, spawn_lane_with_id},
+    lane::{LaneConfig, LaneHandle, SubmitReservation},
     membership::{
         ConnectionBudgetApplier, HeartbeatInputs, MembershipClient, MembershipConfig,
         MembershipShardLifecycle,
@@ -299,6 +299,18 @@ pub struct PartitionHome {
 /// See `docs/crates/runtime.md` for the full
 /// orchestration flow and module map.
 pub struct TokeiraRuntime<R> {
+    /// All descendants share this allocation sequence; no source is reconstructed on a path.
+    pub(crate) identities: Arc<dyn tokeira_types::IdentitySource>,
+    #[cfg(feature = "test-support")]
+    /// Prevent duplicate cursor owners from driving the same runtime independently.
+    pub(crate) manual_passes_taken: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "test-support")]
+    /// Explicit passes reuse the constructor settings after driver spawning is omitted.
+    pub(crate) pass_configs: (
+        TimerScannerConfig,
+        WorkflowTimeoutScannerConfig,
+        ActivityTimeoutScannerConfig,
+    ),
     workflow_delivery: Arc<crate::workflow_delivery::WorkflowDelivery<R>>,
     activity_delivery: Arc<crate::activity_delivery::ActivityDelivery>,
     /// Shared handle to the durable run repository.
@@ -831,10 +843,57 @@ where
         // pass the system clock; a simulation passes one that follows its own time.
         clock: Arc<dyn Clock>,
     ) -> Self {
+        Self::new_with_construction(
+            repo,
+            lane_count,
+            config,
+            timer_config,
+            workflow_timeout_config,
+            activity_timeout_config,
+            nexus_timeout_config,
+            nexus_registry,
+            nexus_client,
+            nexus_completion,
+            shard_count,
+            owner_identity,
+            node_endpoint,
+            seed_default_shard,
+            namespace_resolver,
+            clock,
+            crate::construction::RuntimeConstruction::default(),
+        )
+    }
+
+    /// Construct the same serving graph with an explicit startup policy.
+    /// Placement preparation must complete before this call, as with [`Self::new`].
+    pub fn new_with_construction(
+        repo: Arc<R>,
+        lane_count: usize,
+        config: LaneConfig,
+        timer_config: TimerScannerConfig,
+        workflow_timeout_config: WorkflowTimeoutScannerConfig,
+        activity_timeout_config: ActivityTimeoutScannerConfig,
+        nexus_timeout_config: NexusTimeoutScannerConfig,
+        nexus_registry: NexusEndpointRegistry,
+        nexus_client: Arc<dyn NexusHttpClient>,
+        nexus_completion: NexusCompletionDeps,
+        shard_count: u32,
+        owner_identity: String,
+        node_endpoint: String,
+        seed_default_shard: bool,
+        // Resolves originator namespace names for the External-endpoint outbound metric;
+        // wired by the server bootstrap, `None` for the simpler constructors and tests.
+        namespace_resolver: Option<Arc<dyn NexusNamespaceResolver>>,
+        // The clock deadlines are stamped and judged by. The simpler constructors
+        // pass the system clock; a simulation passes one that follows its own time.
+        clock: Arc<dyn Clock>,
+        construction: crate::construction::RuntimeConstruction,
+    ) -> Self {
         assert!(
             repo.placement_ready() && repo.outbound_ready(),
             "prepare_execution_placement and outbound-recovery preparation must complete before runtime construction"
         );
+        let identities = construction.identities;
         let shard_count = shard_count.max(1);
         let shard_owner = Arc::new(RwLock::new(ShardOwner::new(shard_count)));
         let homes = Arc::new(crate::discovery::PlacementQueueHomes {
@@ -842,7 +901,8 @@ where
             counts: RwLock::new((shard_count, shard_count)),
         });
         let broker = InMemoryBroker::with_discovery(homes.clone()).with_clock(clock.clone());
-        let activity_broker = InMemoryActivityBroker::with_discovery(homes.clone());
+        let activity_broker = InMemoryActivityBroker::with_discovery(homes.clone())
+            .with_identity_source(identities.clone());
         let activity_discovery = crate::activity_discovery::ActivityDiscoveryRegistry::default();
         let discovery = (crate::discovery::DiscoveryRegistry::default(), homes);
         let needs_recovery = seed_default_shard && !repo.recovery_is_empty();
@@ -860,12 +920,20 @@ where
             config: nexus_completion_config,
             scanner: completion_callback_scanner_config,
         } = nexus_completion;
-        let nexus_task_broker = NexusTaskBroker::default();
         let update_registry = UpdateRegistry::new();
         let buffered_queries = BufferedQueryRegistry::default();
         let worker_registry = WorkerRegistry::default();
         let worker_deployment_registry = Arc::new(RwLock::new(None));
-        let runtime_shutdown = RuntimeShutdownHandle::new();
+        let runtime_shutdown = construction.tasks;
+        let background = !runtime_shutdown.is_manual();
+        let nexus_task_broker =
+            NexusTaskBroker::default().with_stack(identities.clone(), runtime_shutdown.clone());
+        #[cfg(feature = "test-support")]
+        let pass_configs = (
+            timer_config.clone(),
+            workflow_timeout_config.clone(),
+            activity_timeout_config.clone(),
+        );
         let workflow_delivery = crate::workflow_delivery::WorkflowDelivery::new(
             repo.clone(),
             worker_deployment_registry.clone(),
@@ -910,11 +978,14 @@ where
         // installed into the WFT-timeout tracking so the lane's post-commit hook
         // arms/disarms them through the handle it already holds (spec
         // speculative-wft R.2).
-        wft_timeout_tracking.set_speculative(crate::speculative_timer::SpeculativeTimerSet::new(
-            shared_lanes.clone(),
-            lane_count,
-            clock.clone(),
-        ));
+        wft_timeout_tracking.set_speculative(
+            crate::speculative_timer::SpeculativeTimerSet::new(
+                shared_lanes.clone(),
+                lane_count,
+                clock.clone(),
+            )
+            .with_owner(runtime_shutdown.clone()),
+        );
         #[cfg(test)]
         let publication_failure = Arc::new(Mutex::new(None));
         let outbound_wake = Arc::new(tokio::sync::Notify::new());
@@ -944,6 +1015,7 @@ where
                 )
                 .with_workflow_delivery(workflow_delivery.clone())
                 .with_activity_delivery(activity_delivery.clone())
+                .with_identity_source(identities.clone())
                 .with_outbound_wake(outbound_wake.clone())
                 .with_namespace_resolver(namespace_resolver.clone())
                 .with_worker_deployment_registry(worker_deployment_registry.clone())
@@ -954,7 +1026,7 @@ where
                     publisher.publication_failure = publication_failure.clone();
                     publisher
                 };
-                spawn_lane_with_id(
+                crate::lane::spawn_lane_owned(
                     lane_id,
                     BasicKernel,
                     repo.clone(),
@@ -969,6 +1041,10 @@ where
                     config.clone(),
                     clock.clone(),
                     activation_slots.clone(),
+                    runtime_shutdown
+                        .is_manual()
+                        .then(|| runtime_shutdown.clone()),
+                    identities.clone(),
                 )
             })
             .collect();
@@ -989,19 +1065,21 @@ where
         completion_callback_tracking.set_shutdown(runtime_shutdown.clone());
         let timer_scanner_cancel = CancellationToken::new();
         runtime_shutdown.register_cancellation(timer_scanner_cancel.clone());
-        let timer_scanner_handle = Some(runtime_shutdown.spawn(run_timer_scanner(
-            repo.clone(),
-            lanes.clone(),
-            lane_count,
-            shard_owner.clone(),
-            timer_config,
-            timer_scanner_cancel.clone(),
-            clock.clone(),
-        )));
+        let timer_scanner_handle = background.then(|| {
+            runtime_shutdown.spawn(run_timer_scanner(
+                repo.clone(),
+                lanes.clone(),
+                lane_count,
+                shard_owner.clone(),
+                timer_config,
+                timer_scanner_cancel.clone(),
+                clock.clone(),
+            ))
+        });
         let workflow_timeout_scanner_cancel = CancellationToken::new();
         runtime_shutdown.register_cancellation(workflow_timeout_scanner_cancel.clone());
-        let workflow_timeout_scanner_handle =
-            Some(runtime_shutdown.spawn(run_workflow_timeout_scanner(
+        let workflow_timeout_scanner_handle = background.then(|| {
+            runtime_shutdown.spawn(run_workflow_timeout_scanner(
                 repo.clone(),
                 workflow_timeout_tracking.clone(),
                 lanes.clone(),
@@ -1010,22 +1088,25 @@ where
                 workflow_timeout_config,
                 workflow_timeout_scanner_cancel.clone(),
                 clock.clone(),
-            )));
+            ))
+        });
         let wft_timeout_scanner_cancel = CancellationToken::new();
         runtime_shutdown.register_cancellation(wft_timeout_scanner_cancel.clone());
-        let wft_timeout_scanner_handle = Some(runtime_shutdown.spawn(run_wft_timeout_scanner(
-            wft_timeout_tracking.clone(),
-            lanes.clone(),
-            lane_count,
-            shard_owner.clone(),
-            WftTimeoutScannerConfig::default(),
-            wft_timeout_scanner_cancel.clone(),
-            clock.clone(),
-        )));
+        let wft_timeout_scanner_handle = background.then(|| {
+            runtime_shutdown.spawn(run_wft_timeout_scanner(
+                wft_timeout_tracking.clone(),
+                lanes.clone(),
+                lane_count,
+                shard_owner.clone(),
+                WftTimeoutScannerConfig::default(),
+                wft_timeout_scanner_cancel.clone(),
+                clock.clone(),
+            ))
+        });
         let activity_timeout_scanner_cancel = CancellationToken::new();
         runtime_shutdown.register_cancellation(activity_timeout_scanner_cancel.clone());
-        let activity_timeout_scanner_handle =
-            Some(runtime_shutdown.spawn(run_activity_timeout_scanner(
+        let activity_timeout_scanner_handle = background.then(|| {
+            runtime_shutdown.spawn(run_activity_timeout_scanner(
                 ActivityRetryDeps {
                     repo: repo.clone(),
                     shard_owner: shard_owner.clone(),
@@ -1043,42 +1124,51 @@ where
                 lane_count,
                 activity_timeout_config,
                 activity_timeout_scanner_cancel.clone(),
-            )));
+            ))
+        });
         let (purger, purger_queue) = crate::purge::RunPurger::new();
-        let _purger_task = runtime_shutdown.spawn(crate::purge::run_purger(
-            repo.clone(),
-            purger_queue,
-            runtime_shutdown.cancellation_token(),
-        ));
+        if background {
+            let _purger_task = runtime_shutdown.spawn(crate::purge::run_purger(
+                repo.clone(),
+                purger_queue,
+                runtime_shutdown.cancellation_token(),
+            ));
+        }
         let control_loop_cancel = CancellationToken::new();
         runtime_shutdown.register_cancellation(control_loop_cancel.clone());
-        let control_loop_handle = Some(runtime_shutdown.spawn(run_control_loop(
-            delivery_metrics.clone(),
-            fairness_state.clone(),
-            control_loop_cancel.clone(),
-        )));
+        let control_loop_handle = background.then(|| {
+            runtime_shutdown.spawn(run_control_loop(
+                delivery_metrics.clone(),
+                fairness_state.clone(),
+                control_loop_cancel.clone(),
+            ))
+        });
         let heartbeat_maintenance_cancel = CancellationToken::new();
         runtime_shutdown.register_cancellation(heartbeat_maintenance_cancel.clone());
-        let heartbeat_maintenance_task = spawn_heartbeat_maintenance(
-            heartbeat_store.clone(),
-            heartbeat_maintenance_cancel.clone(),
-            clock.clone(),
-        );
-        let heartbeat_maintenance_handle = Some(runtime_shutdown.spawn(async move {
-            let _ = heartbeat_maintenance_task.await;
-        }));
+        let heartbeat_maintenance_handle = background.then(|| {
+            let task = spawn_heartbeat_maintenance(
+                heartbeat_store.clone(),
+                heartbeat_maintenance_cancel.clone(),
+                clock.clone(),
+            );
+            runtime_shutdown.spawn(async move {
+                let _ = task.await;
+            })
+        });
         let nexus_timeout_scanner_cancel = CancellationToken::new();
         runtime_shutdown.register_cancellation(nexus_timeout_scanner_cancel.clone());
-        let nexus_timeout_scanner_handle = Some(runtime_shutdown.spawn(run_nexus_timeout_scanner(
-            repo.clone(),
-            nexus_timeout_tracking.clone(),
-            lanes.clone(),
-            lane_count,
-            shard_owner.clone(),
-            nexus_timeout_config,
-            nexus_timeout_scanner_cancel.clone(),
-            clock.clone(),
-        )));
+        let nexus_timeout_scanner_handle = background.then(|| {
+            runtime_shutdown.spawn(run_nexus_timeout_scanner(
+                repo.clone(),
+                nexus_timeout_tracking.clone(),
+                lanes.clone(),
+                lane_count,
+                shard_owner.clone(),
+                nexus_timeout_config,
+                nexus_timeout_scanner_cancel.clone(),
+                clock.clone(),
+            ))
+        });
         // The completion-callback scanner re-fires `BackingOff` callbacks. It reuses the
         // publisher's delivery path, so it gets its own publisher handle (mirrors how the
         // lanes each hold one) wired to the same lanes + tracking index.
@@ -1100,6 +1190,7 @@ where
         )
         .with_workflow_delivery(workflow_delivery.clone())
         .with_activity_delivery(activity_delivery.clone())
+        .with_identity_source(identities.clone())
         .with_outbound_wake(outbound_wake.clone())
         .with_namespace_resolver(namespace_resolver.clone())
         .with_worker_deployment_registry(worker_deployment_registry.clone())
@@ -1110,27 +1201,30 @@ where
             publisher.publication_failure = publication_failure;
             publisher
         };
-        let _successor_recovery = runtime_shutdown.spawn(crate::outbound::successor::run(
-            repo.clone(),
-            completion_scanner_publisher.clone(),
-            shard_owner.clone(),
-            workflow_timeout_tracking.clone(),
-            wft_timeout_tracking.clone(),
-            runtime_shutdown.cancellation_token(),
-            runtime_shutdown.clone(),
-        ));
+        if background {
+            let _successor_recovery = runtime_shutdown.spawn(crate::outbound::successor::run(
+                repo.clone(),
+                completion_scanner_publisher.clone(),
+                shard_owner.clone(),
+                workflow_timeout_tracking.clone(),
+                wft_timeout_tracking.clone(),
+                runtime_shutdown.cancellation_token(),
+                runtime_shutdown.clone(),
+            ));
+        }
         let completion_callback_scanner_cancel = CancellationToken::new();
         runtime_shutdown.register_cancellation(completion_callback_scanner_cancel.clone());
-        let completion_callback_scanner_handle =
-            Some(runtime_shutdown.spawn(run_completion_callback_scanner(
+        let completion_callback_scanner_handle = background.then(|| {
+            runtime_shutdown.spawn(run_completion_callback_scanner(
                 repo.clone(),
                 completion_callback_tracking.clone(),
                 completion_scanner_publisher.clone(),
                 shard_owner.clone(),
                 completion_callback_scanner_config,
                 completion_callback_scanner_cancel.clone(),
-            )));
-        {
+            ))
+        });
+        if background {
             let registry = &discovery.0;
             let cancel = CancellationToken::new();
             runtime_shutdown.register_cancellation(cancel.clone());
@@ -1165,14 +1259,21 @@ where
             ));
         }
         let disposal_wake = Arc::new(tokio::sync::Notify::new());
-        let _disposal = runtime_shutdown.spawn(crate::legacy_workflow_backlog::run_disposal(
-            repo.clone(),
-            shard_owner.clone(),
-            disposal_wake.clone(),
-            runtime_shutdown.cancellation_token(),
-        ));
+        if background {
+            let _disposal = runtime_shutdown.spawn(crate::legacy_workflow_backlog::run_disposal(
+                repo.clone(),
+                shard_owner.clone(),
+                disposal_wake.clone(),
+                runtime_shutdown.cancellation_token(),
+            ));
+        }
         runtime_shutdown.close_registration();
         let runtime = Self {
+            identities,
+            #[cfg(feature = "test-support")]
+            pass_configs,
+            #[cfg(feature = "test-support")]
+            manual_passes_taken: std::sync::atomic::AtomicBool::new(false),
             enable_activity_eager_execution: false,
             activity_discovery,
             repo,
@@ -1233,6 +1334,11 @@ where
             runtime.start_seeded_recovery(startup_tx);
         }
         runtime
+    }
+
+    /// Identity source shared with this stack's edge and derived publishers.
+    pub fn identities(&self) -> &Arc<dyn tokeira_types::IdentitySource> {
+        &self.identities
     }
 
     /// The clock this runtime stamps and judges deadlines with. The edge and
@@ -1327,13 +1433,15 @@ where
         *self
             .worker_deployment_registry
             .write()
-            .expect("worker deployment registry lock poisoned") =
-            Some(DeploymentRegistry::with_clock_and_repositories(
+            .expect("worker deployment registry lock poisoned") = Some(
+            DeploymentRegistry::with_clock_and_repositories(
                 repository.clone(),
                 self.repo.clone(),
                 self.worker_registry.clone(),
                 self.clock.clone(),
-            ));
+            )
+            .with_identity_source(self.identities.clone()),
+        );
         self.worker_deployment_repository = Some(repository);
         self
     }
@@ -4836,3 +4944,7 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 mod sticky_recovery_tests;
+
+#[cfg(feature = "test-support")]
+#[path = "../manual.rs"]
+pub mod manual;

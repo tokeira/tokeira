@@ -33,7 +33,7 @@ use crate::{
 };
 
 pub(crate) mod sender;
-mod sweep;
+pub(crate) mod sweep;
 #[cfg(test)]
 mod tests;
 use sender::PublicationSource;

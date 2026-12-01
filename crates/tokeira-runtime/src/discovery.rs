@@ -690,10 +690,69 @@ pub(crate) async fn run_discovery<R: RunRepository + 'static>(
     activity: crate::activity_discovery::ActivityDiscovery<R>,
     cancel: CancellationToken,
 ) {
-    let source = Arc::new(source);
-    let mut slices = tokio::task::JoinSet::new();
-    let mut prefer_activity = true;
+    let mut pass = DiscoveryPass::new(source, registry, broker, activity, cancel, None);
     loop {
+        pass.run_once().await;
+        tokio::select! {
+            _ = pass.cancel.cancelled() => break,
+            _ = pass.registry.wake.notified() => {},
+            _ = pass.activity.registry.wake.notified() => {},
+            _ = pass.broker.offer_capacity_changed() => { pass.registry.capacity_returned(Instant::now()); },
+            _ = pass.activity.broker.offer_capacity_changed() => { pass.activity.registry.capacity_returned(Instant::now()); },
+            _ = pass.slices.join_next(), if !pass.slices.is_empty() => {},
+            _ = tokio::time::sleep(DISCOVERY_PERIOD) => {},
+        }
+    }
+    pass.slices.abort_all();
+    while pass.slices.join_next().await.is_some() {}
+}
+
+/// Shared workflow/activity admission retains fairness and in-flight slices.
+pub(crate) struct DiscoveryPass<R> {
+    source: Arc<WorkflowSource<R>>,
+    registry: DiscoveryRegistry,
+    broker: InMemoryBroker,
+    activity: crate::activity_discovery::ActivityDiscovery<R>,
+    cancel: CancellationToken,
+    slices: tokio::task::JoinSet<()>,
+    prefer_activity: bool,
+    shutdown: Option<crate::RuntimeShutdownHandle>,
+}
+
+impl<R: RunRepository + 'static> DiscoveryPass<R> {
+    /// Start with the production activity preference and no admitted slices.
+    pub(crate) fn new(
+        source: WorkflowSource<R>,
+        registry: DiscoveryRegistry,
+        broker: InMemoryBroker,
+        activity: crate::activity_discovery::ActivityDiscovery<R>,
+        cancel: CancellationToken,
+        shutdown: Option<crate::RuntimeShutdownHandle>,
+    ) -> Self {
+        Self {
+            source: Arc::new(source),
+            registry,
+            broker,
+            activity,
+            cancel,
+            slices: tokio::task::JoinSet::new(),
+            prefer_activity: true,
+            shutdown,
+        }
+    }
+
+    /// Retire stale offers and admit bounded slices using the retained alternating preference.
+    pub(crate) async fn run_once(&mut self) {
+        let Self {
+            source,
+            registry,
+            broker,
+            activity,
+            cancel,
+            slices,
+            prefer_activity,
+            shutdown,
+        } = self;
         let now = Instant::now();
         broker.expire_offers(now).await;
         activity.broker.expire_offers(now).await;
@@ -704,24 +763,24 @@ pub(crate) async fn run_discovery<R: RunRepository + 'static>(
             activity.broker.retire_offers(&home, &queue).await;
         }
         while slices.len() < CONCURRENT_QUERIES {
-            if prefer_activity && activity.try_spawn(&mut slices, &cancel, now) {
-                prefer_activity = false;
+            if *prefer_activity && activity.try_spawn(slices, cancel, now, shutdown.as_ref()) {
+                *prefer_activity = false;
                 continue;
             }
             let Some((key, home, mut pass)) = registry.select(now) else {
-                if activity.try_spawn(&mut slices, &cancel, now) {
-                    prefer_activity = false;
+                if activity.try_spawn(slices, cancel, now, shutdown.as_ref()) {
+                    *prefer_activity = false;
                     continue;
                 }
                 break;
             };
-            prefer_activity = true;
+            *prefer_activity = true;
             let source = source.clone();
             let registry = registry.clone();
             let broker = broker.clone();
             let cancel = cancel.clone();
             let retired = pass.cancel.clone();
-            slices.spawn(async move {
+            let task = async move {
                 let outcome = tokio::select! {
                     _ = cancel.cancelled() => SliceOutcome::Cancelled,
                     _ = retired.cancelled() => SliceOutcome::Cancelled,
@@ -732,20 +791,45 @@ pub(crate) async fn run_discovery<R: RunRepository + 'static>(
                     }
                 };
                 registry.complete(&key, outcome, pass, Instant::now());
-            });
-        }
-        tokio::select! {
-            _ = cancel.cancelled() => break,
-            _ = registry.wake.notified() => {},
-            _ = activity.registry.wake.notified() => {},
-            _ = broker.offer_capacity_changed() => { registry.capacity_returned(Instant::now()); },
-            _ = activity.broker.offer_capacity_changed() => { activity.registry.capacity_returned(Instant::now()); },
-            _ = slices.join_next(), if !slices.is_empty() => {},
-            _ = tokio::time::sleep(DISCOVERY_PERIOD) => {},
+            };
+            if let Some(shutdown) = shutdown {
+                shutdown.spawn_in(slices, task);
+            } else {
+                slices.spawn(task);
+            }
         }
     }
-    slices.abort_all();
-    while slices.join_next().await.is_some() {}
+
+    /// Observe ready wake sources without waiting or advancing fixture time.
+    #[cfg(feature = "test-support")]
+    pub(crate) async fn advance(&mut self) {
+        {
+            let workflow_capacity = self.broker.offer_capacity_changed();
+            let activity_capacity = self.activity.broker.offer_capacity_changed();
+            let mut workflow_capacity = std::pin::pin!(workflow_capacity);
+            let mut activity_capacity = std::pin::pin!(activity_capacity);
+            std::future::poll_fn(|cx| {
+                if std::future::Future::poll(workflow_capacity.as_mut(), cx).is_ready() {
+                    self.registry.capacity_returned(Instant::now());
+                }
+                if std::future::Future::poll(activity_capacity.as_mut(), cx).is_ready() {
+                    self.activity.registry.capacity_returned(Instant::now());
+                }
+                std::task::Poll::Ready(())
+            })
+            .await;
+            // A completed slice frees an admission slot even if the caller did not
+            // explicitly join it between passes.
+            while self.slices.try_join_next().is_some() {}
+        }
+        self.run_once().await;
+    }
+
+    #[cfg(feature = "test-support")]
+    /// Drain admitted slices without turning completion into another admission pass.
+    pub(crate) async fn join(&mut self) {
+        while self.slices.join_next().await.is_some() {}
+    }
 }
 
 #[cfg(test)]

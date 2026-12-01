@@ -397,6 +397,7 @@ impl SideEffectExecutor for ActivityDispatchExecutor {
 /// Starts activities staged by any registered component. The return address
 /// names the parent's held task, making completion independent of process lifetime.
 pub struct StartActivityExecutor {
+    identities: Arc<dyn tokeira_types::IdentitySource>,
     engine: Weak<ChasmEngine>,
     config: ActivityConfig,
     max_id_length: usize,
@@ -417,6 +418,7 @@ impl StartActivityExecutor {
     /// Bind the shared start path and its validation limits.
     pub fn new(engine: Weak<ChasmEngine>, config: ActivityConfig, max_id_length: usize) -> Self {
         Self {
+            identities: Arc::new(tokeira_types::RandomIdentities),
             engine,
             config,
             max_id_length,
@@ -429,6 +431,15 @@ impl StartActivityExecutor {
     /// limits still apply. Registry read failures leave the staged task pending.
     pub fn with_visibility(mut self, visibility: Arc<dyn VisibilityApi>) -> Self {
         self.visibility = Some(visibility);
+        self
+    }
+
+    /// Use the same source as direct starts for component-created run IDs.
+    pub fn with_identity_source(
+        mut self,
+        identities: Arc<dyn tokeira_types::IdentitySource>,
+    ) -> Self {
+        self.identities = identities;
         self
     }
 
@@ -580,7 +591,7 @@ impl SideEffectExecutor for StartActivityExecutor {
                 StartActivity {
                     namespace_id: key.namespace_id.clone(),
                     activity_id: request.activity_id,
-                    run_id: uuid::Uuid::new_v4().to_string(),
+                    run_id: self.identities.next_uuid().to_string(),
                     activity_type: request.activity_type,
                     task_queue: request.task_queue,
                     input: request.input,

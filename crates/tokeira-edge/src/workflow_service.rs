@@ -206,9 +206,12 @@ pub struct DeploymentMutationOutcome<T> {
     pub view: T,
 }
 
-fn schedule_request_context(now: OffsetDateTime) -> RequestContext {
+fn schedule_request_context(
+    now: OffsetDateTime,
+    identities: &dyn tokeira_types::IdentitySource,
+) -> RequestContext {
     RequestContext {
-        request_id: RequestId(Uuid::new_v4().to_string()),
+        request_id: RequestId(identities.next_uuid().to_string()),
         caller_identity: Some("schedule-engine".to_string()),
         principal: None,
         received_at: now,
@@ -1622,6 +1625,11 @@ fn apply_matrix_capability_field(
 }
 
 impl WorkflowService {
+    /// Shared allocation source; callers pass generated values into pure commands.
+    pub(crate) fn identities(&self) -> &Arc<dyn tokeira_types::IdentitySource> {
+        self.interceptors.identities()
+    }
+
     /// The clock this service stamps admission times and deadlines with: the
     /// interceptors' clock, which also stamps every request's `received_at`.
     pub(crate) fn clock(&self) -> &Arc<dyn Clock> {
@@ -3489,7 +3497,7 @@ impl WorkflowService {
                     identity,
                     edge_context: ctx,
                 };
-                tokio::spawn(run_batch_operation(
+                self.interceptors.spawn_request(run_batch_operation(
                     self.batch_store.clone(),
                     self.clone(),
                     dispatch_ctx,
@@ -3765,7 +3773,7 @@ impl WorkflowService {
             .await
             .map_err(EdgeError::from)?;
         validate_reset_target(&history, fork_event_id)?;
-        let new_run_id = RunId::new();
+        let new_run_id = RunId(self.identities().next_uuid());
         let result = self
             .runtime
             .reset_workflow(
@@ -4088,7 +4096,10 @@ impl WorkflowService {
                                 external_initiator: None,
                                 external_initiated_event_id: 0,
                                 links: Vec::new(),
-                                request: schedule_request_context(actual_time),
+                                request: schedule_request_context(
+                                    actual_time,
+                                    self.identities().as_ref(),
+                                ),
                                 now: actual_time,
                             },
                         )
@@ -4107,7 +4118,10 @@ impl WorkflowService {
                                 details: Some(Payloads::default()),
                                 identity: "schedule-engine".to_string(),
                                 links: Vec::new(),
-                                request: schedule_request_context(actual_time),
+                                request: schedule_request_context(
+                                    actual_time,
+                                    self.identities().as_ref(),
+                                ),
                                 now: actual_time,
                             },
                         )
@@ -4146,7 +4160,7 @@ impl WorkflowService {
             nominal_time,
             entry.policies.keep_original_workflow_id,
         );
-        let run_id = RunId::new();
+        let run_id = RunId(self.identities().next_uuid());
         let run_key = RunKey::derive(namespace_id, &workflow_id, run_id);
         let request = StartRequest {
             run_key,
@@ -4205,7 +4219,7 @@ impl WorkflowService {
             continued_failure: entry.continued_failure.clone(),
             last_completion_result: entry.last_completion_result.clone(),
             first_run_started_at: None,
-            request: schedule_request_context(actual_time),
+            request: schedule_request_context(actual_time, self.identities().as_ref()),
             now: actual_time,
             client_cron_schedule: None,
             // Schedule actions are ordinary starts, not Workflow Cron starts
@@ -4371,7 +4385,7 @@ impl WorkflowService {
             .buffered_queries
             .drain_satisfied(run_key, observable_barrier)
         {
-            let query_id = Uuid::new_v4().to_string();
+            let query_id = self.identities().next_uuid().to_string();
             self.pending_queries
                 .insert(task_token, query_id.clone(), query.response_tx)
                 .await;
@@ -4536,7 +4550,7 @@ impl WorkflowService {
             "query-task:{}:{}:{}",
             query.queue.namespace_id.0,
             query.queue.task_queue.0,
-            Uuid::new_v4()
+            self.identities().next_uuid()
         )
         .into_bytes();
         self.pending_queries
@@ -4599,7 +4613,12 @@ impl WorkflowService {
 
                 ensure_local(self.router.route_workflow(&namespace, &workflow_id).await?)?;
 
-                let internal = to_internal::start_request(req, &ctx, self.clock().now());
+                let internal = to_internal::start_request_with_identities(
+                    req,
+                    &ctx,
+                    self.clock().now(),
+                    self.identities().as_ref(),
+                );
                 let pinned = self
                     .validate_pinned_override(
                         internal.namespace_id,
@@ -6385,7 +6404,7 @@ impl WorkflowService {
                     });
                 }
                 let request = RequestContext {
-                    request_id: RequestId(Uuid::new_v4().to_string()),
+                    request_id: RequestId(self.identities().next_uuid().to_string()),
                     caller_identity: (!req.identity.is_empty()).then(|| req.identity.clone()),
                     principal: ctx.event_principal(),
                     received_at: self.clock().now(),
@@ -6624,7 +6643,12 @@ impl WorkflowService {
                 // mutable state. Replace its explicit-only reduction with the
                 // state-aware sequence resolved above.
                 req.post_reset_versioning_overrides.clear();
-                let mut internal = to_internal::reset_request(req, &ctx, self.clock().now());
+                let mut internal = to_internal::reset_request_with_identities(
+                    req,
+                    &ctx,
+                    self.clock().now(),
+                    self.identities().as_ref(),
+                );
                 internal.post_reset_versioning_overrides = resolved_post_reset;
                 let outcome = self
                     .runtime
@@ -6674,8 +6698,12 @@ impl WorkflowService {
                         .route_workflow(&req.namespace, &req.workflow_id)
                         .await?,
                 )?;
-                let internal =
-                    to_internal::signal_with_start_request(req.clone(), &ctx, self.clock().now());
+                let internal = to_internal::signal_with_start_request_with_identities(
+                    req.clone(),
+                    &ctx,
+                    self.clock().now(),
+                    self.identities().as_ref(),
+                );
                 let pinned = self
                     .validate_pinned_override(
                         internal.namespace_id,
@@ -6768,7 +6796,12 @@ impl WorkflowService {
                 )?;
 
                 let workflow_id = req.start.workflow_id.clone();
-                let internal = to_internal::start_request(req.start, &ctx, self.clock().now());
+                let internal = to_internal::start_request_with_identities(
+                    req.start,
+                    &ctx,
+                    self.clock().now(),
+                    self.identities().as_ref(),
+                );
 
                 // Wait-policy defaulting mirrors standalone update
                 // (`update_workflow_execution` above): Unspecified waits for
@@ -6792,7 +6825,7 @@ impl WorkflowService {
                 // `caller_identity` (v1.31.0 records the update's identity on
                 // the admitted transport, not the start identity).
                 let update_request = RequestContext {
-                    request_id: tokeira_types::RequestId(uuid::Uuid::new_v4().to_string()),
+                    request_id: tokeira_types::RequestId(self.identities().next_uuid().to_string()),
                     caller_identity: req.update_identity,
                     principal: ctx.event_principal(),
                     received_at: self.clock().now(),
@@ -8374,7 +8407,7 @@ impl WorkflowService {
                 }
 
                 let update_id = if req.update_id.is_empty() {
-                    Uuid::new_v4().to_string()
+                    self.identities().next_uuid().to_string()
                 } else {
                     req.update_id
                 };
@@ -8399,7 +8432,7 @@ impl WorkflowService {
                 };
 
                 let request = RequestContext {
-                    request_id: tokeira_types::RequestId(uuid::Uuid::new_v4().to_string()),
+                    request_id: tokeira_types::RequestId(self.identities().next_uuid().to_string()),
                     caller_identity: None,
                     principal: ctx.event_principal(),
                     received_at: self.clock().now(),

@@ -55,6 +55,7 @@ pub struct SpeculativeTimerSet {
     lane_count: usize,
     /// The clock the speculative deadlines were stamped with.
     clock: Arc<dyn Clock>,
+    shutdown: Option<crate::RuntimeShutdownHandle>,
 }
 
 impl SpeculativeTimerSet {
@@ -68,7 +69,16 @@ impl SpeculativeTimerSet {
             lanes,
             lane_count,
             clock,
+            shutdown: None,
         }
+    }
+
+    /// Attach the stack owner so fixture shutdown also joins precise deadlines.
+    pub(crate) fn with_owner(mut self, shutdown: crate::RuntimeShutdownHandle) -> Self {
+        if shutdown.is_manual() {
+            self.shutdown = Some(shutdown);
+        }
+        self
     }
 
     /// Arm (or re-arm) the precise timer for a run's speculative task, replacing
@@ -90,7 +100,7 @@ impl SpeculativeTimerSet {
         let lanes = self.lanes.clone();
         let lane_count = self.lane_count;
         let clock = self.clock.clone();
-        tokio::spawn(async move {
+        let task = async move {
             tokio::select! {
                 _ = task_cancel.cancelled() => return,
                 _ = crate::deadline::sleep_until(clock.as_ref(), deadline) => {}
@@ -125,7 +135,12 @@ impl SpeculativeTimerSet {
                     }),
                 )
                 .await;
-        });
+        };
+        if let Some(shutdown) = &self.shutdown {
+            let _timer = shutdown.spawn(task);
+        } else {
+            tokio::spawn(task);
+        }
         if let Some(prev) = self
             .inner
             .lock()

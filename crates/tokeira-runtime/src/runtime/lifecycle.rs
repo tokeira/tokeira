@@ -1051,31 +1051,33 @@ where
                 expected_seq: state.transition_seq,
                 deleted_at: request.now,
             };
-            let outcome = tokio::spawn(async move {
-                let outcome = repo
-                    .delete_run_for_bundle(run_key, bundle, deletion, fence)
-                    .await
-                    .map_err(|error| crate::errors::lease_loss(error, &shard_owner));
-                // The purge writes none of the rows a repair reconciles, so it
-                // doesn't hold a recovery of the home up.
-                drop(write);
-                let outcome = outcome?;
-                if matches!(outcome, DeleteRunResult::Deleted { .. }) {
-                    if !purge_inline {
-                        purger.enqueue(run_key);
-                    } else if let Err(error) = repo.purge_run(run_key).await {
-                        tracing::warn!(
-                            ?error,
-                            run_key = ?run_key,
-                            "a deleted run's purge failed; the purger will finish it"
-                        );
-                        purger.enqueue(run_key);
+            let outcome = self
+                .runtime_shutdown
+                .spawn_request(async move {
+                    let outcome = repo
+                        .delete_run_for_bundle(run_key, bundle, deletion, fence)
+                        .await
+                        .map_err(|error| crate::errors::lease_loss(error, &shard_owner));
+                    // The purge writes none of the rows a repair reconciles, so it
+                    // doesn't hold a recovery of the home up.
+                    drop(write);
+                    let outcome = outcome?;
+                    if matches!(outcome, DeleteRunResult::Deleted { .. }) {
+                        if !purge_inline {
+                            purger.enqueue(run_key);
+                        } else if let Err(error) = repo.purge_run(run_key).await {
+                            tracing::warn!(
+                                ?error,
+                                run_key = ?run_key,
+                                "a deleted run's purge failed; the purger will finish it"
+                            );
+                            purger.enqueue(run_key);
+                        }
                     }
-                }
-                anyhow::Ok(outcome)
-            })
-            .await
-            .map_err(|error| anyhow!("workflow deletion task failed: {error}"))??;
+                    anyhow::Ok(outcome)
+                })
+                .await
+                .map_err(|error| anyhow!("workflow deletion task failed: {error}"))??;
             match outcome {
                 DeleteRunResult::Deleted { tombstone } => {
                     self.cleanup_deleted_run(run_key).await;
@@ -1302,7 +1304,8 @@ where
         run_key: RunKey,
         request: UnpauseActivitiesRequest,
     ) -> Result<CommitResult> {
-        let dispatch_at = jittered_dispatch_at(request.now, request.jitter);
+        let dispatch_at =
+            jittered_dispatch_at(request.now, request.jitter, self.identities.as_ref());
         self.submit(
             run_key,
             Command::UnpauseActivity(tokeira_kernel::UnpauseActivityRequest {
@@ -1333,7 +1336,8 @@ where
         } else {
             std::collections::BTreeMap::new()
         };
-        let dispatch_at = jittered_dispatch_at(request.now, request.jitter);
+        let dispatch_at =
+            jittered_dispatch_at(request.now, request.jitter, self.identities.as_ref());
         self.submit(
             run_key,
             Command::ResetActivity(tokeira_kernel::ResetActivityRequest {
@@ -1684,15 +1688,19 @@ fn apply_client_cron_signal_backoff(request: &mut SignalWithStartRequest) -> Res
 /// when a positive jitter window is supplied, matching v1.31.0's
 /// `scheduleTime = now + rand.Int63n(jitter)` for unpause/reset
 /// (`service/history/workflow/activity.go:368-370 @ v1.31.0`). The publisher then
-/// holds the offer until this instant. Entropy comes from a fresh v4 UUID's
-/// bytes, so no extra dependency is pulled in; a zero or absent jitter (every
-/// current test) yields `now`, i.e. immediate dispatch.
-fn jittered_dispatch_at(now: OffsetDateTime, jitter: Option<Duration>) -> OffsetDateTime {
+/// holds the offer until this instant. Drawing from the stack source keeps reset
+/// and unpause scheduling reproducible alongside its identities; production
+/// retains UUID v4 entropy. Zero or absent jitter consumes no entropy.
+fn jittered_dispatch_at(
+    now: OffsetDateTime,
+    jitter: Option<Duration>,
+    identities: &dyn tokeira_types::IdentitySource,
+) -> OffsetDateTime {
     let Some(jitter) = jitter.filter(|jitter| jitter.is_positive()) else {
         return now;
     };
     let jitter_nanos = jitter.whole_nanoseconds().clamp(1, i128::from(i64::MAX)) as u128;
-    let bytes = uuid::Uuid::new_v4().into_bytes();
+    let bytes = identities.next_uuid().into_bytes();
     let entropy = u64::from_le_bytes(bytes[0..8].try_into().expect("16-byte uuid")) as u128;
     let offset_nanos = (entropy % jitter_nanos) as i64;
     deadline_after(now, Duration::nanoseconds(offset_nanos))
@@ -2246,4 +2254,26 @@ enum DuplicateOrder {
     /// The refusals stand, as for SignalWithStart's signal to a running run
     /// (`signal_with_start_workflow.go:273-300 @ v1.31.0`).
     AfterRefusals,
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod seeded_jitter_tests {
+    use super::*;
+    use tokeira_types::SeededIdentities;
+
+    #[test]
+    fn reset_and_unpause_jitter_share_a_reproducible_half_open_window() {
+        let first = SeededIdentities::new(42);
+        let second = SeededIdentities::new(42);
+        let now = OffsetDateTime::UNIX_EPOCH;
+        assert_eq!(jittered_dispatch_at(now, None, &first), now);
+        for _ in 0..100 {
+            let value = jittered_dispatch_at(now, Some(Duration::seconds(2)), &first);
+            assert_eq!(
+                value,
+                jittered_dispatch_at(now, Some(Duration::seconds(2)), &second)
+            );
+            assert!(value >= now && value < now + Duration::seconds(2));
+        }
+    }
 }

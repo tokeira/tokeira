@@ -466,18 +466,62 @@ pub(crate) async fn run_timer_scanner_with_submit<R, F, Fut>(
         .expect("shard owner lock poisoned")
         .timer_wake
         .clone();
-    let mut full = FullPass::new(config.scan_interval, clock.now());
-    let mut scans = BTreeMap::<ShardId, TimerScan>::new();
+    let mut pass = TimerPass::new(config.scan_interval, clock.now());
     loop {
+        let delay = pass.plan(&owner, clock.as_ref());
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = wake.wake.notify.notified() => continue,
+            _ = tokio::time::sleep(delay) => {}
+        }
+        pass.run_once(
+            repo.as_ref(),
+            &owner,
+            &config,
+            clock.as_ref(),
+            lane_count,
+            &submit,
+        )
+        .await;
+    }
+}
+
+/// Retains finite page traversal and failed rows across deadline-driven iterations.
+pub(crate) struct TimerPass {
+    full: FullPass,
+    scans: BTreeMap<ShardId, TimerScan>,
+}
+
+impl TimerPass {
+    /// Anchor fallback reconciliation once; early deadline wakes do not reset it.
+    pub(crate) fn new(period: std::time::Duration, now: OffsetDateTime) -> Self {
+        Self {
+            full: FullPass::new(period, now),
+            scans: BTreeMap::new(),
+        }
+    }
+
+    /// Refresh acquisition and publication hints before choosing the next bounded wait.
+    pub(crate) fn plan(
+        &mut self,
+        owner: &Arc<RwLock<ShardOwner>>,
+        clock: &dyn Clock,
+    ) -> std::time::Duration {
+        let wake = owner
+            .read()
+            .expect("shard owner lock poisoned")
+            .timer_wake
+            .clone();
         let now = clock.now();
         let revision = wake.wake.begin_plan();
         {
             // Ownership precedes the notification lock, as on commit/activation.
             // No storage I/O holds either lock.
             let owner = owner.read().expect("shard owner lock poisoned");
-            scans.retain(|_, scan| owner.acquisition_active(&scan.acquisition));
+            self.scans
+                .retain(|_, scan| owner.acquisition_active(&scan.acquisition));
             for shard in owner.active_shards() {
-                scans.entry(shard).or_insert_with(|| TimerScan {
+                self.scans.entry(shard).or_insert_with(|| TimerScan {
                     acquisition: owner.acquisition(shard).expect("active acquisition exists"),
                     after: None,
                     next: Some(now),
@@ -488,42 +532,60 @@ pub(crate) async fn run_timer_scanner_with_submit<R, F, Fut>(
             for (shard, due) in
                 std::mem::take(&mut *wake.changed.lock().expect("timer wake lock poisoned"))
             {
-                if let Some(scan) = scans.get_mut(&shard) {
+                if let Some(scan) = self.scans.get_mut(&shard) {
                     scan.restart = Some(scan.restart.map_or(due, |old| old.min(due)));
                 }
             }
         }
-        if full.start(now) {
-            for scan in scans.values_mut() {
+        if self.full.start(now) {
+            for scan in self.scans.values_mut() {
                 scan.after = None;
                 scan.next = Some(now);
                 scan.failed.clear();
             }
         }
-        let next = scans
+        let next = self
+            .scans
             .values()
             .flat_map(|scan| scan.next.into_iter().chain(scan.restart))
             .min();
-        let delay = next.map_or(full.remaining(now), |due| {
-            full.remaining(now)
+        let delay = next.map_or(self.full.remaining(now), |due| {
+            self.full
+                .remaining(now)
                 .min(std::time::Duration::try_from(due - now).unwrap_or_default())
         });
         // Stored dates can exceed the monotonic clock's range. A bounded
         // segment only replans; due checks still use the unchanged node clock.
-        let delay = wake.wake.plan(
+        wake.wake.plan(
             now,
             revision,
             delay.min(std::time::Duration::from_secs(86_400)),
-        );
-        tokio::select! {
-            _ = cancel.cancelled() => break,
-            _ = wake.wake.notify.notified() => continue,
-            _ = tokio::time::sleep(delay) => {}
-        }
+        )
+    }
+
+    /// Consume the planned page work, retaining failed rows and unvisited continuation.
+    pub(crate) async fn run_once<R, F, Fut>(
+        &mut self,
+        repo: &R,
+        owner: &Arc<RwLock<ShardOwner>>,
+        config: &TimerScannerConfig,
+        clock: &dyn Clock,
+        lane_count: usize,
+        submit: &F,
+    ) where
+        R: RunRepository + 'static,
+        F: Fn(DueTimer, OffsetDateTime) -> Fut,
+        Fut: Future<Output = Result<()>>,
+    {
+        let wake = owner
+            .read()
+            .expect("shard owner lock poisoned")
+            .timer_wake
+            .clone();
         let now = clock.now();
         wake.wake.start_scan(now);
         // A full-pass deadline is handled at the top so it resets every cursor.
-        for (shard, scan) in &mut scans {
+        for (shard, scan) in &mut self.scans {
             if !scan
                 .next
                 .into_iter()
@@ -588,7 +650,7 @@ pub(crate) async fn run_timer_scanner_with_submit<R, F, Fut>(
             }
             let acquisition = &scan.acquisition;
             let page = submit_due_page(
-                repo.as_ref(),
+                repo,
                 Some(*shard),
                 due_rows,
                 lane_count,
@@ -603,7 +665,7 @@ pub(crate) async fn run_timer_scanner_with_submit<R, F, Fut>(
                     }
                     active
                 },
-                &submit,
+                submit,
             )
             .await;
             scan.failed.extend(page.failed);

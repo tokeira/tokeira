@@ -123,3 +123,41 @@ proptest! {
         })?;
     }
 }
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn preparation_ids_share_the_stack_sequence_and_survive_retries() {
+    let (store, _, manifest) = fixture().await;
+    let snapshot = store.snapshot().await.unwrap();
+    let first = InMemoryStore::from_snapshot(&snapshot)
+        .unwrap()
+        .with_identity_source(Arc::new(tokeira_types::SeededIdentities::new(5)));
+    let second = InMemoryStore::from_snapshot(&snapshot)
+        .unwrap()
+        .with_identity_source(Arc::new(tokeira_types::SeededIdentities::new(5)));
+    let different = InMemoryStore::from_snapshot(&snapshot)
+        .unwrap()
+        .with_identity_source(Arc::new(tokeira_types::SeededIdentities::new(6)));
+    let a = first
+        .prepare_run_publication(Box::new(manifest.clone()), WriteFence::Unfenced)
+        .await
+        .unwrap();
+    let b = second
+        .prepare_run_publication(Box::new(manifest.clone()), WriteFence::Unfenced)
+        .await
+        .unwrap();
+    let c = different
+        .prepare_run_publication(Box::new(manifest.clone()), WriteFence::Unfenced)
+        .await
+        .unwrap();
+    assert_eq!(a, b);
+    assert_ne!(a.id, c.id);
+    assert_ne!(a.generation, c.generation);
+    assert_eq!(
+        first
+            .prepare_run_publication(Box::new(manifest), WriteFence::Unfenced)
+            .await
+            .unwrap(),
+        a
+    );
+}

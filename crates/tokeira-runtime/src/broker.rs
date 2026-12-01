@@ -148,6 +148,7 @@ impl std::fmt::Debug for InMemoryBroker {
 /// count matched offers until release or expiry; unmanaged fixtures keep only ready tasks.
 #[derive(Clone)]
 pub struct InMemoryActivityBroker {
+    identities: Arc<dyn tokeira_types::IdentitySource>,
     inner: Arc<Mutex<ActivityBrokerState>>,
     policy: Arc<BrokerPolicy>,
     queue_homes: Option<Arc<dyn QueueHomeProvider>>,
@@ -457,6 +458,7 @@ impl Default for InMemoryBroker {
 impl Default for InMemoryActivityBroker {
     fn default() -> Self {
         Self {
+            identities: Arc::new(tokeira_types::RandomIdentities),
             inner: Arc::new(Mutex::new(ActivityBrokerState::default())),
             policy: Arc::new(BrokerPolicy::default()),
             queue_homes: None,
@@ -2520,6 +2522,15 @@ impl InMemoryBroker {
 }
 
 impl InMemoryActivityBroker {
+    /// Share the node source because the start receipt becomes part of its token.
+    pub(crate) fn with_identity_source(
+        mut self,
+        identities: Arc<dyn tokeira_types::IdentitySource>,
+    ) -> Self {
+        self.identities = identities;
+        self
+    }
+
     /// Admission, take and cleanup share this lock; removing old tokens cannot
     /// erase a replacement admitted after the acquisition ended. A handed-off
     /// start retains its receipt identity and remains authoritative at the owner
@@ -3003,7 +3014,7 @@ impl InMemoryActivityBroker {
             self.policy.queue_metrics().record_dispatch(metric_key);
         }
         Some(crate::runtime::ActivityTaskOffer {
-            request_id: uuid::Uuid::new_v4(),
+            request_id: self.identities.next_uuid(),
             task: removed.task,
             execution_home: removed.execution_home,
             entered_at: removed.entered_at,
@@ -3469,7 +3480,7 @@ impl InMemoryActivityBroker {
                 None => None,
             };
             ActivityTakeOutcome::Ready(crate::runtime::ActivityTaskOffer {
-                request_id: uuid::Uuid::new_v4(),
+                request_id: self.identities.next_uuid(),
                 task: task.task,
                 execution_home: task.execution_home,
                 entered_at: task.entered_at,

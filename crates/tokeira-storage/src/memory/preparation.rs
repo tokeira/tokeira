@@ -107,7 +107,8 @@ impl InMemoryStore {
                 RecoveryError::InvalidPreparation("target run storage is already claimed").into(),
             );
         }
-        let token = PreparationToken::new(state, home, &manifest);
+        let token =
+            PreparationToken::with_identities(state, home, &manifest, self.identities.as_ref());
         store.preparations.insert(
             token.id,
             PreparationRecord {

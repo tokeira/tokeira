@@ -67,6 +67,8 @@ http = "1"
 temporalio-client = { version = "1.0.0", default-features = false, features = ["vendored-protox"], optional = true }
 
 [features]
+# Keeps deterministic fixture construction out of the serving binary.
+test-support = ["tokeira-runtime/test-support", "tokeira-edge/test-support"]
 # Unstable embedder surface; no semver compatibility promise.
 chasm-extensions = ["dep:tokeira-chasm-derive"]
 default = ["temporalio-client"]
@@ -90,6 +92,11 @@ proptest.workspace = true
 serde.workspace = true
 # The live attribute-copy check seeds and reads an operator-supplied cluster.
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "time", "uuid"] }
+# The manual-stack tests drive the runtime's passes and the edge's owned tasks,
+# so the test build turns their fixture support on. Path-only on purpose, like
+# the other crates' feature-enabling dev-dependencies.
+tokeira-edge = { path = "../tokeira-edge", features = ["test-support"] }
+tokeira-runtime = { path = "../tokeira-runtime", features = ["test-support"] }
 tonic-prost = "0.14"
 url.workspace = true
 uuid.workspace = true

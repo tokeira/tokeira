@@ -1231,13 +1231,10 @@ pub(crate) async fn run_activity_timeout_scanner<R>(
 ) where
     R: RunRepository + 'static,
 {
-    let mut next_full = deadline_after(
-        deps.clock.now(),
-        Duration::try_from(config.scan_interval).unwrap_or(Duration::MAX),
-    );
+    let mut pass = ActivityTimeoutPass::new(config.scan_interval, deps.clock.now());
     loop {
         let now = deps.clock.now();
-        let maximum = std::time::Duration::try_from(next_full - now).unwrap_or_default();
+        let maximum = std::time::Duration::try_from(pass.next_full - now).unwrap_or_default();
         let delay = deps
             .tracking
             .scan_delay(now, maximum.min(config.scan_interval));
@@ -1246,12 +1243,36 @@ pub(crate) async fn run_activity_timeout_scanner<R>(
             _ = tokio::time::sleep(delay) => {},
             _ = deps.tracking.wake.notify.notified() => {}
         }
+        pass.run_once(&deps, &lanes, lane_count, &config).await;
+    }
+}
 
+/// Timeout and eligibility share one cadence and the same active-shard ordering.
+pub(crate) struct ActivityTimeoutPass {
+    next_full: OffsetDateTime,
+}
+
+impl ActivityTimeoutPass {
+    /// Anchor fallback reconciliation once; early deadline wakes do not reset it.
+    pub(crate) fn new(period: std::time::Duration, now: OffsetDateTime) -> Self {
+        Self {
+            next_full: deadline_after(now, Duration::try_from(period).unwrap_or(Duration::MAX)),
+        }
+    }
+
+    /// Reconcile timeouts before eligibility for each active shard; neither runs ahead.
+    pub(crate) async fn run_once<R: RunRepository + 'static>(
+        &mut self,
+        deps: &ActivityRetryDeps<R>,
+        lanes: &[LaneHandle],
+        lane_count: usize,
+        config: &ActivityTimeoutScannerConfig,
+    ) {
         let woke = deps.clock.now();
         deps.tracking.wake.start_scan(woke);
-        if woke >= next_full {
+        if woke >= self.next_full {
             deps.tracking.begin_full_pass();
-            next_full = deadline_after(
+            self.next_full = deadline_after(
                 woke,
                 Duration::try_from(config.scan_interval).unwrap_or(Duration::MAX),
             );
@@ -1265,16 +1286,16 @@ pub(crate) async fn run_activity_timeout_scanner<R>(
         for shard_id in active_shards {
             runtime_metrics::record_scanner_tick("activity_timeout", shard_id.0);
             scan_activity_timeouts_at(
-                &deps,
+                deps,
                 Some(shard_id),
-                &lanes,
+                lanes,
                 lane_count,
-                &config,
+                config,
                 deps.clock.now(),
             )
             .await;
             crate::activity_eligibility::scan_activity_eligibility_once(
-                &deps,
+                deps,
                 shard_id,
                 deps.clock.now(),
             )

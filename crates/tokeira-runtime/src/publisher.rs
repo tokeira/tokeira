@@ -165,6 +165,7 @@ fn spawn_dispatch_owned<F>(
 /// [`DispatchPublisher`] that forwards dispatch ops to
 /// the runtime's in-memory brokers.
 pub struct RuntimeDispatchPublisher<R> {
+    identities: Arc<dyn tokeira_types::IdentitySource>,
     #[cfg(test)]
     pub(crate) publication_failure: Arc<Mutex<Option<tokeira_types::TaskKind>>>,
     workflow_delivery: Option<Arc<crate::workflow_delivery::WorkflowDelivery<R>>>,
@@ -208,6 +209,7 @@ impl<R> std::fmt::Debug for RuntimeDispatchPublisher<R> {
 impl<R> Clone for RuntimeDispatchPublisher<R> {
     fn clone(&self) -> Self {
         Self {
+            identities: self.identities.clone(),
             #[cfg(test)]
             publication_failure: self.publication_failure.clone(),
             workflow_delivery: self.workflow_delivery.clone(),
@@ -257,6 +259,7 @@ where
         delivery_metrics: DeliveryMetrics,
     ) -> Self {
         Self {
+            identities: Arc::new(tokeira_types::RandomIdentities),
             #[cfg(test)]
             publication_failure: Arc::new(Mutex::new(None)),
             workflow_delivery: None,
@@ -444,7 +447,16 @@ where
         self
     }
 
-    /// Read deadlines through `clock` instead of the system clock.
+    /// Share child-run allocation with the request-serving runtime.
+    pub(crate) fn with_identity_source(
+        mut self,
+        identities: Arc<dyn tokeira_types::IdentitySource>,
+    ) -> Self {
+        self.identities = identities;
+        self
+    }
+
+    /// Judge published deadlines against the same clock as the lanes.
     pub(crate) fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self

@@ -151,10 +151,21 @@ pub struct PreparationToken {
 }
 
 impl PreparationToken {
+    #[cfg(any(test, feature = "dsql"))]
     pub(crate) fn new(state: &WorkflowState, home: ShardId, manifest: &[u8]) -> Self {
+        Self::with_identities(state, home, manifest, &tokeira_types::RandomIdentities)
+    }
+
+    /// Allocate independent row and fencing identities while preserving manifest coordinates.
+    pub(crate) fn with_identities(
+        state: &WorkflowState,
+        home: ShardId,
+        manifest: &[u8],
+        identities: &dyn tokeira_types::IdentitySource,
+    ) -> Self {
         Self {
-            id: Uuid::new_v4(),
-            generation: Uuid::new_v4(),
+            id: identities.next_uuid(),
+            generation: identities.next_uuid(),
             target_run: state.run_key,
             run_id: state.run_id,
             started_at: state.started_at,

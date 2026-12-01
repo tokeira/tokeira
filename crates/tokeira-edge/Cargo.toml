@@ -84,6 +84,8 @@ path = "../tokeira-projection"
 version = "0.8.0"
 
 [features]
+# Shares per-stack deterministic fixture support with the runtime.
+test-support = ["tokeira-runtime/test-support"]
 dsql-integration = ["tokeira-storage/dsql-integration"]
 # Compiles the dynamic-override read seam into the admission sites
 # (`conformance::overrides`). The override registry itself is test-harness

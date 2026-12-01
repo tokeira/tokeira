@@ -115,6 +115,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// visible in tests and keeps the dev store aligned with the architecture docs.
 #[derive(Clone)]
 pub struct InMemoryStore {
+    identities: Arc<dyn tokeira_types::IdentitySource>,
     inner: Arc<Mutex<StoreState>>,
     placement_ready: Arc<AtomicBool>,
     /// Outbound readiness as last computed under `inner`'s lock. Runtime
@@ -668,6 +669,7 @@ impl InMemoryStore {
             outbound_ready: Arc::new(AtomicBool::new(outbound_ready)),
             lease_duration: None,
             clock: system_clock(),
+            identities: Arc::new(tokeira_types::RandomIdentities),
             renewal_stall: Arc::new(watch::Sender::new(false)),
             commit_concurrency_ceiling: None,
         }
@@ -690,8 +692,18 @@ impl InMemoryStore {
         self
     }
 
+    /// Share fixture entropy with the runtime before cloning store handles.
+    /// Preparation generations must remain independent of host randomness.
+    pub fn with_identity_source(
+        mut self,
+        identities: Arc<dyn tokeira_types::IdentitySource>,
+    ) -> Self {
+        self.identities = identities;
+        self
+    }
+
     /// Judge expiries and stamp reset successors with `clock` instead of the
-    /// system clock, for a harness that runs the store in simulated time.
+    /// system clock, for a fixture that runs the store in simulated time.
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
@@ -923,6 +935,7 @@ impl InMemoryStore {
             outbound_ready: Arc::new(AtomicBool::new(outbound_ready)),
             lease_duration: None,
             clock: system_clock(),
+            identities: Arc::new(tokeira_types::RandomIdentities),
             renewal_stall: Arc::new(watch::Sender::new(false)),
             commit_concurrency_ceiling: None,
         })

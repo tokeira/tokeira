@@ -127,8 +127,9 @@ pub(crate) enum NexusHttpWorkerOutcome {
 /// This registry is deliberately edge-owned and ephemeral. Dropping a caller
 /// removes only its waiter; it creates no durable workflow state and cannot
 /// complete an operation.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct NexusHttpWaiterRegistry {
+    identities: Arc<dyn tokeira_types::IdentitySource>,
     inner: Arc<Mutex<HashMap<String, oneshot::Sender<NexusHttpWorkerOutcome>>>>,
 }
 
@@ -140,9 +141,27 @@ impl std::fmt::Debug for NexusHttpWaiterRegistry {
     }
 }
 
+impl Default for NexusHttpWaiterRegistry {
+    fn default() -> Self {
+        Self {
+            inner: Arc::default(),
+            identities: Arc::new(tokeira_types::RandomIdentities),
+        }
+    }
+}
+
 impl NexusHttpWaiterRegistry {
+    /// Share opaque HTTP correlation IDs with this stack's allocation source.
+    pub fn with_identity_source(
+        mut self,
+        identities: Arc<dyn tokeira_types::IdentitySource>,
+    ) -> Self {
+        self.identities = identities;
+        self
+    }
+
     pub(crate) fn register(&self) -> NexusHttpWaiter {
-        let waiter_id = uuid::Uuid::new_v4().to_string();
+        let waiter_id = self.identities.next_uuid().to_string();
         let (sender, receiver) = oneshot::channel();
         self.lock().insert(waiter_id.clone(), sender);
         NexusHttpWaiter {

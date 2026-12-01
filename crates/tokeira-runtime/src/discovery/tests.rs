@@ -523,3 +523,48 @@ proptest! {
         });
     }
 }
+
+#[cfg(feature = "test-support")]
+#[tokio::test(start_paused = true)]
+async fn manual_discovery_waits_for_admission_and_joins_its_slice() {
+    let store = Arc::new(InMemoryStore::default());
+    let queue = queue();
+    let home = home(0);
+    let homes = Arc::new(Homes(Mutex::new(home.clone())));
+    let broker = InMemoryBroker::with_discovery(homes.clone());
+    let registry = DiscoveryRegistry::default();
+    let _guard = registry.register_poll(queue.clone(), home, Instant::now());
+    let item = transition(&queue, 0);
+    let key = item.next_state.run_key;
+    commit(&store, item).await;
+    let owner = Arc::new(RwLock::new(crate::shard::ShardOwner::new(1)));
+    let shutdown = crate::RuntimeShutdownHandle::manual();
+    let mut pass = DiscoveryPass::new(
+        WorkflowSource {
+            repo: store.clone(),
+            registry: Arc::new(RwLock::new(None)),
+        },
+        registry,
+        broker.clone(),
+        crate::activity_discovery::ActivityDiscovery {
+            source: Arc::new(crate::activity_discovery::ActivitySource {
+                repo: store,
+                registry: Arc::new(RwLock::new(None)),
+                owner,
+            }),
+            registry: crate::activity_discovery::ActivityDiscoveryRegistry::default(),
+            broker: crate::InMemoryActivityBroker::with_discovery(homes),
+            clock: Arc::new(crate::test_clock::TestClock::new()),
+        },
+        shutdown.cancellation_token(),
+        Some(shutdown.clone()),
+    );
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    assert!(broker.try_claim_workflow_task(&queue, key).await.is_none());
+    pass.advance().await;
+    pass.join().await;
+    assert!(broker.try_claim_workflow_task(&queue, key).await.is_some());
+    shutdown.begin_shutdown();
+    shutdown.join().await;
+    assert_eq!(shutdown.remaining_tasks(), 0);
+}

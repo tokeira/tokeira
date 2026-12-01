@@ -1203,8 +1203,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         }
         let mut request = request.into_inner();
         translate::disable_eager_activity_for_buggy_clients(&mut request, &headers);
-        let edge_req = translate::respond_completed_request_to_edge(request)
-            .map_err(proto_conversion_status)?;
+        let edge_req = translate::respond_completed_request_to_edge_with_identities(
+            request,
+            self.inner.identities().as_ref(),
+        )
+        .map_err(proto_conversion_status)?;
         debug!(
             num_commands = edge_req.commands.len(),
             num_query_results = edge_req.query_results.len(),
@@ -1742,8 +1745,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         // INVALID_ARGUMENT, per-operation failures return the structured
         // `MultiOperationExecutionFailure` (workflow_handler.go:718-726,
         // 766-785 @ v1.31.0).
-        let edge_req = translate::multi_operation_request_to_edge(request.into_inner())
-            .map_err(translate::multi_operation_request_error_to_status)?;
+        let edge_req = translate::multi_operation_request_to_edge_with_identities(
+            request.into_inner(),
+            self.inner.identities().as_ref(),
+        )
+        .map_err(translate::multi_operation_request_error_to_status)?;
         debug!(
             workflow_id = %edge_req.start.workflow_id,
             update_id = %edge_req.update.update_id,
@@ -3663,7 +3669,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 .map_err(proto_conversion_status)?;
         // The run id names this instance; the start request carries none, so the
         // server mints it (UUIDv4), mirroring run-id assignment for workflows.
-        let run_id = uuid::Uuid::new_v4().to_string();
+        let run_id = self.inner.identities().next_uuid().to_string();
         // Apply Temporal's retry-policy defaults once, here at the edge, and fold the
         // result into scalar fields on the activity state (the pure crate is
         // proto-free). Computed before `req.retry_policy` is moved into the opaque

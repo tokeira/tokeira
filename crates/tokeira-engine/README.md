@@ -8,6 +8,39 @@ listener, while `tokeirad` uses the same construction path with network transpor
 The crate is under active development and currently targets Temporal Server
 v1.31.0 behaviour.
 
+## Explicit background progress in tests
+
+With the `test-support` feature, `manual::build_manual_stack(clock, identities)`
+builds an isolated in-memory stack through the same service builder as the ordinary
+engine. It returns `WorkflowServiceGrpc`, `OperatorServiceGrpc`, retained pass
+handles and a task owner. Startup hydration and recovery finish before it returns.
+Execution lanes, direct service calls and per-item deadlines remain available;
+periodic background drivers are never started.
+
+The passes are timers, workflow timeouts, workflow-task timeouts, activity timeouts
+with eligibility, workflow/activity discovery, outbound delivery, sticky recovery,
+projection and task-queue policy refresh. `run_once()` advances one pass;
+`join_in_flight()` waits for discovery or outbound work already admitted by that
+pass. `bounds()` describes production's fallback wait and earlier wake sources.
+These are not uniform periods: timer/timeout passes use tracked deadlines,
+discovery also wakes on demand/capacity, and outbound delivery also wakes on row
+and retry deadlines or completed attempts. Projection runs immediately while
+productive, waits one second when idle, and backs off from 100 ms to one second
+on failure. Sticky recovery waits one second after completion, with failure
+backoff through 32 seconds and separate one-second storage-read deadlines.
+
+Use `tokeira_runtime::test_clock::TestClock` and a fresh
+`tokeira_types::SeededIdentities` per stack. A fixture controls Tokio time and must
+keep a runnable sentinel while requests are parked to prevent paused Tokio from
+auto-advancing. The identity source is shared explicitly with edge, runtime and
+memory storage; it does not use process-global or thread-local state.
+
+Call `tasks.cancel_and_join().await` before teardown completes. Dropping the owner
+cancels its tasks; retain `tasks.observer()` before a possible drop or unwind and
+await `observer.join()` afterward. An owned task panic cancels the whole manual
+stack. Production retains its existing cooperative shutdown and driver scheduling.
+The serving binary does not enable `test-support`.
+
 ## Connecting the Temporal Rust SDK
 
 ```rust,no_run

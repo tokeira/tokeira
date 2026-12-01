@@ -508,28 +508,36 @@ pub(crate) async fn run_wft_timeout_scanner(
         config,
         cancel,
         clock,
-        |entry, now| {
-            let lane = pick_lane_for_run_key(&lanes, lane_count, entry.run_key).clone();
-            async move {
-                let timeout_type = match entry.kind {
-                    WftTimeoutKind::StartToClose => WorkflowTaskTimeoutType::StartToClose,
-                    WftTimeoutKind::ScheduleToStart => WorkflowTaskTimeoutType::ScheduleToStart,
-                };
-                lane.submit(
-                    entry.run_key,
-                    Command::WorkflowTaskTimedOut(WorkflowTaskTimedOutRequest {
-                        logical_seq: entry.logical_seq,
-                        started_event_id: entry.started_event_id,
-                        timeout_type,
-                        now,
-                    }),
-                )
-                .await
-                .map(|_| ())
-            }
-        },
+        |entry, now| submit_wft_timeout(&lanes, lane_count, entry, now),
     )
     .await;
+}
+
+/// Shared lane submission keeps both drivers on the same fenced command path.
+pub(crate) fn submit_wft_timeout(
+    lanes: &[LaneHandle],
+    lane_count: usize,
+    entry: WftTimeoutEntry,
+    now: OffsetDateTime,
+) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
+    let lane = pick_lane_for_run_key(lanes, lane_count, entry.run_key).clone();
+    async move {
+        let timeout_type = match entry.kind {
+            WftTimeoutKind::StartToClose => WorkflowTaskTimeoutType::StartToClose,
+            WftTimeoutKind::ScheduleToStart => WorkflowTaskTimeoutType::ScheduleToStart,
+        };
+        lane.submit(
+            entry.run_key,
+            Command::WorkflowTaskTimedOut(WorkflowTaskTimedOutRequest {
+                logical_seq: entry.logical_seq,
+                started_event_id: entry.started_event_id,
+                timeout_type,
+                now,
+            }),
+        )
+        .await
+        .map(|_| ())
+    }
 }
 
 // Match the evaluator's inclusive schedule-to-start and zero-timeout boundaries,
@@ -591,18 +599,54 @@ async fn run_wft_timeout_scanner_with_submit<F, Fut>(
     F: FnMut(WftTimeoutEntry, OffsetDateTime) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
-    let mut full = crate::deadline_wake::FullPass::new(config.scan_interval, clock.now());
+    let mut pass = WftTimeoutPass::new(config.scan_interval, clock.now());
     loop {
         let now = clock.now();
-        let delay = wft_timeout_scan_delay(&tracking, now, full.remaining(now));
+        let delay = wft_timeout_scan_delay(&tracking, now, pass.full.remaining(now));
         tokio::select! {
             _ = cancel.cancelled() => break,
-            _ = tokio::time::sleep(delay) => {}
+            _ = tokio::time::sleep(delay) => {},
             _ = tracking.wake.notified() => {}
         }
+        pass.run_once(
+            &tracking,
+            &shard_owner,
+            &config,
+            clock.as_ref(),
+            &mut submit_timeout,
+        )
+        .await;
+    }
+}
+
+/// Retains attempted-entry reset cadence independently of the loop's waits.
+pub(crate) struct WftTimeoutPass {
+    full: crate::deadline_wake::FullPass,
+}
+
+impl WftTimeoutPass {
+    /// Anchor fallback reconciliation once; early deadline wakes do not reset it.
+    pub(crate) fn new(period: std::time::Duration, now: OffsetDateTime) -> Self {
+        Self {
+            full: crate::deadline_wake::FullPass::new(period, now),
+        }
+    }
+
+    /// Reset attempted entries only when due, then submit each active shard in order.
+    pub(crate) async fn run_once<F, Fut>(
+        &mut self,
+        tracking: &WftTimeoutTrackingState,
+        shard_owner: &Arc<RwLock<ShardOwner>>,
+        config: &WftTimeoutScannerConfig,
+        clock: &dyn Clock,
+        submit_timeout: &mut F,
+    ) where
+        F: FnMut(WftTimeoutEntry, OffsetDateTime) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
         let now = clock.now();
         tracking.start_scan(now);
-        if full.start(now) {
+        if self.full.start(now) {
             let mut inner = tracking.inner.lock().expect("inner lock poisoned");
             for tracked in inner.entries.values_mut() {
                 tracked.attempted = false;
@@ -616,9 +660,9 @@ async fn run_wft_timeout_scanner_with_submit<F, Fut>(
         for shard_id in active_shards {
             runtime_metrics::record_scanner_tick("wft_timeout", shard_id.0);
             scan_wft_timeouts_at(
-                &tracking,
+                tracking,
                 Some(shard_id),
-                &config,
+                config,
                 clock.now(),
                 |entry, now| {
                     runtime_metrics::record_scanner_dispatched("wft_timeout", shard_id.0);

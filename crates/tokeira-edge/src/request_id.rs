@@ -63,3 +63,38 @@ pub fn extract_or_generate(headers: &HeaderMap, generator: &dyn RequestIdGenerat
         .map(|value| RequestId::new(value.to_owned()))
         .unwrap_or_else(|| generator.generate())
 }
+
+/// Adapts a stack's identity source to the existing ingress request-id seam.
+#[derive(Debug)]
+pub struct SourceRequestIdGenerator(pub std::sync::Arc<dyn tokeira_types::IdentitySource>);
+
+impl RequestIdGenerator for SourceRequestIdGenerator {
+    fn generate(&self) -> RequestId {
+        RequestId(self.0.next_uuid().to_string())
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokeira_types::{IdentitySource, SeededIdentities};
+
+    #[test]
+    fn ingress_preserves_supplied_ids_without_consuming_stack_entropy() {
+        let source = Arc::new(SeededIdentities::new(8));
+        let expected = SeededIdentities::new(8);
+        let generator = SourceRequestIdGenerator(source);
+        let mut headers = HeaderMap::new();
+        headers.insert(REQUEST_ID_HEADER, "client-id".parse().unwrap());
+        assert_eq!(
+            extract_or_generate(&headers, &generator).as_str(),
+            "client-id"
+        );
+        headers.clear();
+        assert_eq!(
+            extract_or_generate(&headers, &generator).as_str(),
+            expected.next_uuid().to_string()
+        );
+    }
+}

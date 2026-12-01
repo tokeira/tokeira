@@ -432,8 +432,8 @@ struct NexusEndpointStoreState {
 /// In-memory [`NexusEndpointStore`] — the default-suite implementation (no live
 /// AWS/DSQL). Lock-protected like the matching table owner's `sync.RWMutex`, which
 /// serializes mutations to keep version authoring conflict-free.
-#[derive(Default)]
 pub struct InMemoryNexusEndpointStore {
+    identities: Arc<dyn tokeira_types::IdentitySource>,
     state: Mutex<NexusEndpointStoreState>,
 }
 
@@ -446,7 +446,25 @@ impl std::fmt::Debug for InMemoryNexusEndpointStore {
     }
 }
 
+impl Default for InMemoryNexusEndpointStore {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            identities: Arc::new(tokeira_types::RandomIdentities),
+        }
+    }
+}
+
 impl InMemoryNexusEndpointStore {
+    /// Use the stack's source for operator-created endpoint identities.
+    pub fn with_identity_source(
+        mut self,
+        identities: Arc<dyn tokeira_types::IdentitySource>,
+    ) -> Self {
+        self.identities = identities;
+        self
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -463,7 +481,7 @@ impl NexusEndpointStore for InMemoryNexusEndpointStore {
             return Err(NexusEndpointStoreError::DuplicateName(spec.name));
         }
         let record = NexusEndpointRecord {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: self.identities.next_uuid().to_string(),
             // version 1 = the table owner's create result (`entry.Version + 1` with a
             // 0 seed, `nexus_endpoint_manager.go:130 @ v1.31.0`).
             version: 1,
@@ -1175,6 +1193,8 @@ impl NexusQueueKey {
 
 #[derive(Clone)]
 pub struct NexusTaskBroker {
+    identities: Arc<dyn tokeira_types::IdentitySource>,
+    shutdown: Option<crate::RuntimeShutdownHandle>,
     inner: Arc<AsyncMutex<NexusBrokerState>>,
     config_store: Arc<RwLock<Arc<dyn TaskQueueConfigStore>>>,
     observation_sink: Arc<RwLock<Arc<dyn crate::DemandObservationSink>>>,
@@ -1199,6 +1219,8 @@ impl std::fmt::Debug for NexusTaskBroker {
 impl Default for NexusTaskBroker {
     fn default() -> Self {
         Self {
+            identities: Arc::new(tokeira_types::RandomIdentities),
+            shutdown: None,
             inner: Arc::new(AsyncMutex::new(NexusBrokerState::default())),
             config_store: Arc::new(RwLock::new(Arc::new(
                 InMemoryTaskQueueConfigStore::default(),
@@ -1289,6 +1311,19 @@ impl Drop for NexusWaiterGuard {
 }
 
 impl NexusTaskBroker {
+    /// Keep task-token identities and cancellation cleanup in the stack boundary.
+    pub(crate) fn with_stack(
+        mut self,
+        identities: Arc<dyn tokeira_types::IdentitySource>,
+        shutdown: crate::RuntimeShutdownHandle,
+    ) -> Self {
+        self.identities = identities;
+        if shutdown.is_manual() {
+            self.shutdown = Some(shutdown);
+        }
+        self
+    }
+
     /// Share the live volatile task-queue configuration store.
     pub fn set_task_queue_config_store(&self, store: Arc<dyn TaskQueueConfigStore>) {
         *self
@@ -1459,7 +1494,7 @@ impl NexusTaskBroker {
             }
         }
         let task_id = loop {
-            let candidate = uuid::Uuid::new_v4().to_string();
+            let candidate = self.identities.next_uuid().to_string();
             if !inner.outstanding.contains_key(&candidate) {
                 break candidate;
             }
@@ -1534,7 +1569,7 @@ impl NexusTaskBroker {
         waiter_id: String,
         request: NexusTaskRequest,
     ) -> NexusHttpDispatchLease {
-        let task_id = uuid::Uuid::new_v4().to_string();
+        let task_id = self.identities.next_uuid().to_string();
         let token = NexusTaskToken {
             namespace_id: namespace_id.0.to_string(),
             task_queue: task_queue.0.clone(),
@@ -1598,7 +1633,7 @@ impl NexusTaskBroker {
         claim_epoch: u64,
         request: NexusTaskRequest,
     ) -> NexusWorkerComputeDispatchLease {
-        let task_id = uuid::Uuid::new_v4().to_string();
+        let task_id = self.identities.next_uuid().to_string();
         let token = NexusTaskToken {
             namespace_id: namespace_id.0.to_string(),
             task_queue: task_queue.0.clone(),
@@ -2031,11 +2066,17 @@ impl Drop for NexusWorkerComputeDispatchLease {
         let action_id = self.action_id;
         let claim_epoch = self.claim_epoch;
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
+            let shutdown = broker.shutdown.clone();
+            let future = async move {
                 broker
                     .expire_worker_compute(&task_id, action_id, claim_epoch)
                     .await;
-            });
+            };
+            if let Some(shutdown) = shutdown {
+                let _cleanup = shutdown.spawn(future);
+            } else {
+                runtime.spawn(future);
+            }
         }
     }
 }
@@ -2060,9 +2101,15 @@ impl Drop for NexusHttpDispatchLease {
         };
         let broker = self.broker.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
+            let shutdown = broker.shutdown.clone();
+            let future = async move {
                 broker.expire_http(&task_id).await;
-            });
+            };
+            if let Some(shutdown) = shutdown {
+                let _cleanup = shutdown.spawn(future);
+            } else {
+                runtime.spawn(future);
+            }
         }
     }
 }

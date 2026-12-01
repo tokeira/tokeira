@@ -69,8 +69,9 @@ impl Attempt {
     }
 }
 
+/// A durable obligation whose executor owns its authoritative acknowledgement.
 #[derive(Clone, Debug)]
-pub(super) enum Work {
+pub(crate) enum Work {
     Operation(OperationRow),
     Intent(IntentDescriptor),
     Publication(tokeira_storage::PreparationToken),
@@ -98,7 +99,7 @@ impl Work {
 }
 
 #[async_trait]
-pub(super) trait Executor: Send + Sync + 'static {
+pub(crate) trait Executor: Send + Sync + 'static {
     fn wakeup(&self) -> Option<Arc<tokio::sync::Notify>> {
         None
     }
@@ -370,19 +371,86 @@ async fn run_with_interval<R: RunRepository + 'static, E: Executor>(
     interval: Duration,
 ) {
     let wakeup = executor.wakeup();
-    let mut discovery = Discovery::default();
-    let mut tasks = JoinSet::<Result<()>>::new();
-    let mut task_keys = HashMap::<Id, (Key, Stream, PageStart)>::new();
-    let mut home_in_flight = BTreeMap::<ShardId, usize>::new();
-    let mut busy = BTreeSet::new();
-    let mut retry = BTreeMap::<Key, Retry>::new();
-    // One skipped deadline per stream, plus the existing bounded retry slots.
-    // Each gate buys one targeted page, not another discovery round.
-    let mut row_deadlines = BTreeMap::<Stream, RowDeadline>::new();
+    let mut pass = OutboundPass::new(repo, executor, owner, cancel.clone(), clock, None);
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let deadline = (tasks.len() < MAX_IN_FLIGHT)
+        let deadline = pass.deadline();
+        let deadline_read = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            Some(result) = pass.tasks.join_next_with_id(), if !pass.tasks.is_empty() => {
+                pass.complete(result);
+                continue;
+            }
+            _ = tick.tick() => None,
+            _ = async { if let Some(wakeup) = &wakeup { wakeup.notified().await; } else { std::future::pending::<()>().await; } } => None,
+            source = async {
+                if let Some((due, source)) = deadline {
+                    tokio::time::sleep_until(due).await;
+                    source
+                } else { std::future::pending::<DeadlineSource>().await }
+            } => Some(source),
+        };
+        pass.run_once(deadline_read).await;
+    }
+    pass.tasks.abort_all();
+    while pass.tasks.join_next().await.is_some() {}
+}
+
+/// Retains finite discovery cursors, deadlines, retry gates and admitted attempts.
+pub(crate) struct OutboundPass<R, E> {
+    repo: Arc<R>,
+    executor: Arc<E>,
+    owner: Arc<RwLock<ShardOwner>>,
+    cancel: CancellationToken,
+    clock: Arc<dyn Clock>,
+    discovery: Discovery,
+    tasks: JoinSet<Result<()>>,
+    task_keys: HashMap<Id, (Key, Stream, PageStart)>,
+    home_in_flight: BTreeMap<ShardId, usize>,
+    busy: BTreeSet<Key>,
+    retry: BTreeMap<Key, Retry>,
+    row_deadlines: BTreeMap<Stream, RowDeadline>,
+    shutdown: Option<crate::RuntimeShutdownHandle>,
+}
+
+impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
+    /// Keep retry gates and admission accounting with the attempts they constrain.
+    pub(crate) fn new(
+        repo: Arc<R>,
+        executor: Arc<E>,
+        owner: Arc<RwLock<ShardOwner>>,
+        cancel: CancellationToken,
+        clock: Arc<dyn Clock>,
+        shutdown: Option<crate::RuntimeShutdownHandle>,
+    ) -> Self {
+        Self {
+            repo,
+            executor,
+            owner,
+            cancel,
+            clock,
+            discovery: Discovery::default(),
+            tasks: JoinSet::new(),
+            task_keys: HashMap::new(),
+            home_in_flight: BTreeMap::new(),
+            busy: BTreeSet::new(),
+            retry: BTreeMap::new(),
+            row_deadlines: BTreeMap::new(),
+            shutdown,
+        }
+    }
+
+    fn deadline(&self) -> Option<(Instant, DeadlineSource)> {
+        let Self {
+            tasks,
+            home_in_flight,
+            row_deadlines,
+            retry,
+            ..
+        } = self;
+        (tasks.len() < MAX_IN_FLIGHT)
             .then(|| {
                 let available =
                     |home| home_in_flight.get(&home).copied().unwrap_or(0) < MAX_PER_HOME;
@@ -398,50 +466,93 @@ async fn run_with_interval<R: RunRepository + 'static, E: Executor>(
                     )
                     .min_by_key(|(due, _)| *due)
             })
-            .flatten();
-        let deadline_read = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => break,
-            Some(result) = tasks.join_next_with_id(), if !tasks.is_empty() => {
-                let (id, outcome) = match result {
-                    Ok((id, Ok(()))) => (id, "advanced"),
-                    Ok((id, Err(error))) => (id, match error.downcast_ref::<tokeira_storage::RecoveryError>() {
-                        Some(tokeira_storage::RecoveryError::LegacyState(_) | tokeira_storage::RecoveryError::UnsupportedVersion { .. }
-                            | tokeira_storage::RecoveryError::InvalidIdentity { .. } | tokeira_storage::RecoveryError::InvalidPreparation(_)) => "blocked_by_data",
-                        Some(tokeira_storage::RecoveryError::Obsolete) => "obsolete",
-                        _ => "retrying",
-                    }),
-                    Err(error) => (error.id(), "retrying"),
-                };
-                crate::metrics::record_outbound_attempt(outcome);
-                let failed = outcome == "retrying" || outcome == "blocked_by_data";
-                if let Some((key, stream, after)) = task_keys.remove(&id) {
-                    let home = stream.0;
-                    let count = home_in_flight.get_mut(&home).expect("admitted home count exists");
-                    *count -= 1;
-                    if *count == 0 { home_in_flight.remove(&home); }
-                    busy.remove(&key);
-                    let failures = if failed { retry.get(&key).map_or(1, |retry| retry.failures.saturating_add(1).min(6)) } else { 0 };
-                    if retry.len() >= RETRY_SLOTS { retry.pop_first(); }
-                    let due = Instant::now() + Duration::from_secs(1 << failures);
-                    // Settled rows are normally gone. Retain their cooldown for
-                    // stale discovery snapshots, but leave any recheck to the tick.
-                    retry.insert(key, Retry { failures, stream, due, after, pending: failed });
-                    if failed { tracing::debug!("outbound attempt did not settle; committed obligation retained"); }
-                }
-                continue;
-            }
-            _ = tick.tick() => None,
-            _ = async { if let Some(wakeup) = &wakeup { wakeup.notified().await; } else { std::future::pending::<()>().await; } } => None,
-            source = async {
-                if let Some((due, source)) = deadline {
-                    tokio::time::sleep_until(due).await;
-                    source
-                } else { std::future::pending::<DeadlineSource>().await }
-            } => Some(source),
+            .flatten()
+    }
+
+    fn complete(&mut self, result: Result<(Id, Result<()>), tokio::task::JoinError>) {
+        let Self {
+            task_keys,
+            home_in_flight,
+            busy,
+            retry,
+            ..
+        } = self;
+        let (id, outcome) = match result {
+            Ok((id, Ok(()))) => (id, "advanced"),
+            Ok((id, Err(error))) => (
+                id,
+                match error.downcast_ref::<tokeira_storage::RecoveryError>() {
+                    Some(
+                        tokeira_storage::RecoveryError::LegacyState(_)
+                        | tokeira_storage::RecoveryError::UnsupportedVersion { .. }
+                        | tokeira_storage::RecoveryError::InvalidIdentity { .. }
+                        | tokeira_storage::RecoveryError::InvalidPreparation(_),
+                    ) => "blocked_by_data",
+                    Some(tokeira_storage::RecoveryError::Obsolete) => "obsolete",
+                    _ => "retrying",
+                },
+            ),
+            Err(error) => (error.id(), "retrying"),
         };
+        crate::metrics::record_outbound_attempt(outcome);
+        let failed = outcome == "retrying" || outcome == "blocked_by_data";
+        if let Some((key, stream, after)) = task_keys.remove(&id) {
+            let home = stream.0;
+            let count = home_in_flight
+                .get_mut(&home)
+                .expect("admitted home count exists");
+            *count -= 1;
+            if *count == 0 {
+                home_in_flight.remove(&home);
+            }
+            busy.remove(&key);
+            let failures = if failed {
+                retry
+                    .get(&key)
+                    .map_or(1, |retry| retry.failures.saturating_add(1).min(6))
+            } else {
+                0
+            };
+            if retry.len() >= RETRY_SLOTS {
+                retry.pop_first();
+            }
+            let due = Instant::now() + Duration::from_secs(1 << failures);
+            // Settled rows are normally gone. Retain their cooldown for
+            // stale discovery snapshots, but leave any recheck to the tick.
+            retry.insert(
+                key,
+                Retry {
+                    failures,
+                    stream,
+                    due,
+                    after,
+                    pending: failed,
+                },
+            );
+            if failed {
+                tracing::debug!("outbound attempt did not settle; committed obligation retained");
+            }
+        }
+    }
+
+    async fn run_once(&mut self, deadline_read: Option<DeadlineSource>) {
+        let Self {
+            repo,
+            executor,
+            owner,
+            cancel,
+            clock,
+            discovery,
+            tasks,
+            task_keys,
+            home_in_flight,
+            busy,
+            retry,
+            row_deadlines,
+            shutdown,
+        } = self;
         if deadline_read.is_none() {
-            discovery.refresh(&owner, executor.operation_kinds());
+            discovery.refresh(owner, executor.operation_kinds());
             row_deadlines.retain(|stream, _| discovery.streams.contains_key(stream));
             retry.retain(|_, retry| discovery.streams.contains_key(&retry.stream));
         }
@@ -476,7 +587,7 @@ async fn run_with_interval<R: RunRepository + 'static, E: Executor>(
             if remaining == 0 {
                 continue;
             }
-            let Some(attempt) = Attempt::capture(&owner, stream.0) else {
+            let Some(attempt) = Attempt::capture(owner, stream.0) else {
                 continue;
             };
             let cursor = match targeted.as_mut() {
@@ -553,20 +664,45 @@ async fn run_with_interval<R: RunRepository + 'static, E: Executor>(
                 let attempt = attempt.clone();
                 let token = cancel.clone();
                 let span = tracing::info_span!("runtime.outbound", tokeira.home = stream.0.0, ?key);
-                let handle = tasks.spawn(async move {
+                let future = async move {
                             tokio::select! {
                                 biased;
                                 _ = token.cancelled() => anyhow::bail!("outbound runtime stopped"),
                                 _ = attempt.acquisition.cancel.cancelled() => anyhow::bail!("outbound acquisition cancelled"),
                                 result = tokio::time::timeout(Duration::from_secs(60), executor.deliver(work, attempt.clone())) => result?,
                             }
-                        }.instrument(span));
+                        }.instrument(span);
+                let handle = if let Some(shutdown) = shutdown {
+                    shutdown.spawn_in(tasks, future)
+                } else {
+                    tasks.spawn(future)
+                };
                 busy.insert(key);
                 task_keys.insert(handle.id(), (key, stream, after));
                 *home_in_flight.entry(stream.0).or_default() += 1;
             }
         }
     }
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
+
+    /// Consume one completed attempt, due gate or fallback discovery iteration.
+    #[cfg(feature = "test-support")]
+    pub(crate) async fn advance(&mut self) {
+        if let Some(result) = self.tasks.try_join_next_with_id() {
+            self.complete(result);
+        } else {
+            let source = self
+                .deadline()
+                .filter(|(at, _)| *at <= Instant::now())
+                .map(|(_, source)| source);
+            self.run_once(source).await;
+        }
+    }
+
+    /// Await admitted deliveries without starting another discovery iteration.
+    #[cfg(feature = "test-support")]
+    pub(crate) async fn join(&mut self) {
+        while let Some(result) = self.tasks.join_next_with_id().await {
+            self.complete(result);
+        }
+    }
 }

@@ -188,6 +188,8 @@ pub trait DispatchPublisher: Send + Sync {
 /// [`LaneOverloaded`](crate::LaneOverloaded), and the caller backs off.
 #[derive(Clone, Debug)]
 pub struct LaneHandle {
+    /// Timeout submitters share this source with request-side successor allocation.
+    pub(crate) identities: Arc<dyn tokeira_types::IdentitySource>,
     lane_id: usize,
     /// Retry budget shared by command execution and outbound metadata updates.
     pub(crate) max_occ_retries: u32,
@@ -978,6 +980,7 @@ struct LaneContext<K, R, P> {
     config: LaneConfig,
     clock: Arc<dyn Clock>,
     shared: Arc<LaneShared>,
+    shutdown: Option<crate::RuntimeShutdownHandle>,
 }
 
 /// Spawn lane `lane_id`, whose activations each hold one of `slots`.
@@ -1010,6 +1013,52 @@ where
     R: RunRepository + Clone + 'static,
     P: DispatchPublisher + Clone + 'static,
 {
+    spawn_lane_owned(
+        lane_id,
+        kernel,
+        repo,
+        publisher,
+        shard_owner,
+        activity_tracking,
+        workflow_timeout_tracking,
+        wft_timeout_tracking,
+        nexus_timeout_tracking,
+        update_registry,
+        close_attempt_tracking,
+        config,
+        clock,
+        slots,
+        None,
+        Arc::new(tokeira_types::RandomIdentities),
+    )
+}
+
+/// Own dispatcher and activation destruction in fixtures while keeping the
+/// production dispatcher lifetime unchanged. All lane submissions share the
+/// stack identity source, including timeout-created successors.
+pub(crate) fn spawn_lane_owned<K, R, P>(
+    lane_id: usize,
+    kernel: K,
+    repo: R,
+    publisher: P,
+    shard_owner: Arc<RwLock<ShardOwner>>,
+    activity_tracking: crate::activity_timeout::ActivityTrackingState,
+    workflow_timeout_tracking: crate::timeout::WorkflowTimeoutTrackingState,
+    wft_timeout_tracking: crate::wft_timeout::WftTimeoutTrackingState,
+    nexus_timeout_tracking: crate::nexus::NexusTimeoutTrackingState,
+    update_registry: UpdateRegistry,
+    close_attempt_tracking: Arc<Mutex<HashSet<RunKey>>>,
+    config: LaneConfig,
+    clock: Arc<dyn Clock>,
+    slots: Arc<Semaphore>,
+    shutdown: Option<crate::RuntimeShutdownHandle>,
+    identities: Arc<dyn tokeira_types::IdentitySource>,
+) -> LaneHandle
+where
+    K: Kernel + Send + Sync + 'static,
+    R: RunRepository + Clone + 'static,
+    P: DispatchPublisher + Clone + 'static,
+{
     // Capacity one: a wake only says "look at the ready order", so one pending
     // wake covers any number of runs that became ready since the last look.
     let (wake, wake_rx) = mpsc::channel::<()>(1);
@@ -1030,9 +1079,15 @@ where
         config,
         clock,
         shared: shared.clone(),
+        shutdown: shutdown.clone(),
     });
-    tokio::spawn(dispatch(context, slots, wake_rx));
+    if let Some(shutdown) = shutdown {
+        let _dispatcher = shutdown.spawn(dispatch(context, slots, wake_rx));
+    } else {
+        tokio::spawn(dispatch(context, slots, wake_rx));
+    }
     LaneHandle {
+        identities,
         lane_id,
         max_occ_retries,
         shared,
@@ -1118,7 +1173,12 @@ async fn dispatch<K, R, P>(
                 }) else {
                     continue;
                 };
-                let handle = activations.spawn(activate(context.clone(), run_key, slot));
+                let future = activate(context.clone(), run_key, slot);
+                let handle = if let Some(shutdown) = &context.shutdown {
+                    shutdown.spawn_in(&mut activations, future)
+                } else {
+                    activations.spawn(future)
+                };
                 running.insert(handle.id(), run_key);
                 runtime_metrics::set_lane_queue_depth(context.lane_id, depth);
                 runtime_metrics::set_lane_active_activations(context.lane_id, active);
@@ -4446,6 +4506,7 @@ mod tests {
             shared: Arc::new(LaneShared::new(&LaneConfig::default(), test_shard_owner())),
             wake,
             identity_requests: Arc::default(),
+            identities: Arc::new(tokeira_types::RandomIdentities),
         }
     }
 

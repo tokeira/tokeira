@@ -790,7 +790,11 @@ mod tests {
         assert_eq!(coordinator.events(), vec!["validate", "shutdown"]);
     }
 
-    #[tokio::test]
+    // Warm-up checks the deadline on the real clock but waits for it on Tokio's.
+    // Paused, Tokio's clock jumps ahead only once no task can run, so a deadline
+    // that no scheduling stall can reach still ends warm-up promptly, and always
+    // after the refiller's first attempt.
+    #[tokio::test(start_paused = true)]
     async fn failed_creation_releases_one_slot_after_rate_admission() {
         let factory = Arc::new(FailingFactory::default());
         let coordinator = Arc::new(RecordingCoordinator::default());
@@ -803,7 +807,7 @@ mod tests {
             },
             factory,
             coordinator_trait,
-            Instant::now() + StdDuration::from_millis(20),
+            Instant::now() + StdDuration::from_secs(10),
         )
         .await;
 

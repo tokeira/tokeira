@@ -43,12 +43,33 @@ pub async fn build_manual_stack(
     clock: Arc<dyn Clock>,
     identities: Arc<dyn IdentitySource>,
 ) -> anyhow::Result<ManualStack> {
+    build_manual_stack_with_options(clock, identities, ManualOptions::default()).await
+}
+
+/// Explicit per-stack feature gates; infrastructure stays isolated in memory.
+#[derive(Clone, Debug, Default)]
+pub struct ManualOptions {
+    /// Enable completion-owned eager activity starts.
+    pub eager_activities: bool,
+    /// Build the standalone activity bridge with its timeout sweeper.
+    pub standalone_activities: bool,
+}
+
+/// Build through the production graph with explicit fixture feature selection.
+pub async fn build_manual_stack_with_options(
+    clock: Arc<dyn Clock>,
+    identities: Arc<dyn IdentitySource>,
+    options: ManualOptions,
+) -> anyhow::Result<ManualStack> {
+    let mut config = super::TokeiraConfig::default();
+    config.policy.compatibility.enable_activity_eager_execution = options.eager_activities;
+    config.policy.compatibility.enable_standalone_activities = options.standalone_activities;
     let owner = TaskOwner::new(RuntimeShutdownHandle::manual());
     let construction =
         tokeira_runtime::construction::RuntimeConstruction::manual(identities, owner.observer());
     let result = super::build_in_memory_stack_with_construction(
         super::StackTransport::Embedded,
-        Arc::new(super::TokeiraConfig::default()),
+        Arc::new(config),
         InMemoryStore::default(),
         false,
         super::ChasmExtensions::default(),
@@ -184,9 +205,30 @@ pub struct ManualPasses {
     pub projection: ManualPass,
     /// Task-queue policy refresh: fixed 1 s cadence after startup hydration.
     pub policy_refresh: ManualPass,
+    /// Reconstruct outboxes from authoritative nodes; 30 s fallback.
+    pub chasm_rebuild: Option<ManualPass>,
+    /// Repair visibility from authoritative nodes; 30 s fallback.
+    pub chasm_repair: Option<ManualPass>,
+    /// Due CHASM timers; available only when a configured feature uses them.
+    pub chasm_sweep: Option<ManualPass>,
 }
 
 impl ManualPasses {
+    /// Retain the already constructed scanners after startup's rebuild completes.
+    pub(super) fn attach_chasm(
+        &mut self,
+        rebuild: tokeira_runtime::chasm::OutboxRebuildScanner,
+        repair: tokeira_runtime::chasm::VisibilityRepairScanner,
+        sweeper: Option<tokeira_runtime::chasm::ChasmTimerSweeper>,
+    ) {
+        self.chasm_rebuild = Some(ManualPass(Box::new(ChasmRebuild(rebuild))));
+        self.chasm_repair = Some(ManualPass(Box::new(ChasmRepair(repair))));
+        self.chasm_sweep = sweeper.map(|sweeper| {
+            let pass = sweeper.manual_pass(super::CHASM_TIMER_SWEEP_INTERVAL);
+            ManualPass(Box::new(ChasmSweep { sweeper, pass }))
+        });
+    }
+
     /// Erase storage generics only after wiring every pass to the same constructed graph.
     pub(super) fn new<R, L, S, F, H>(
         passes: RuntimePasses<R>,
@@ -215,7 +257,60 @@ impl ManualPasses {
                 cancel,
             })),
             policy_refresh: ManualPass(Box::new(PolicyPass(policy))),
+            chasm_rebuild: None,
+            chasm_repair: None,
+            chasm_sweep: None,
         }
+    }
+}
+
+struct ChasmRebuild(tokeira_runtime::chasm::OutboxRebuildScanner);
+struct ChasmRepair(tokeira_runtime::chasm::VisibilityRepairScanner);
+struct ChasmSweep {
+    sweeper: tokeira_runtime::chasm::ChasmTimerSweeper,
+    pass: tokeira_runtime::chasm::ChasmSweepPass,
+}
+
+#[async_trait]
+impl Driver for ChasmRebuild {
+    fn bounds(&self) -> tokeira_runtime::manual::PassBounds {
+        tokeira_runtime::manual::PassBounds {
+            fallback: super::CHASM_REBUILD_INTERVAL,
+            wakeups: &[],
+            failure_backoff: None,
+        }
+    }
+    async fn run_once(&mut self) {
+        super::rebuild_outboxes_once(&self.0).await;
+    }
+}
+
+#[async_trait]
+impl Driver for ChasmRepair {
+    fn bounds(&self) -> tokeira_runtime::manual::PassBounds {
+        tokeira_runtime::manual::PassBounds {
+            fallback: super::VISIBILITY_REPAIR_INTERVAL,
+            wakeups: &[],
+            failure_backoff: None,
+        }
+    }
+    async fn run_once(&mut self) {
+        super::repair_visibility_once(&self.0).await;
+    }
+}
+
+#[async_trait]
+impl Driver for ChasmSweep {
+    fn bounds(&self) -> tokeira_runtime::manual::PassBounds {
+        tokeira_runtime::manual::PassBounds {
+            fallback: super::CHASM_TIMER_SWEEP_INTERVAL,
+            wakeups: &["armed timer deadline", "earlier timer publication"],
+            failure_backoff: None,
+        }
+    }
+    async fn run_once(&mut self) {
+        self.pass.plan(&self.sweeper);
+        self.pass.run_once(&self.sweeper).await;
     }
 }
 

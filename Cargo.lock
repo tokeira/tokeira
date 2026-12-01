@@ -8573,6 +8573,7 @@ dependencies = [
  "proc-macro2",
  "proptest",
  "prost",
+ "prost-reflect",
  "prost-types",
  "quick-xml",
  "serde",
@@ -8580,10 +8581,18 @@ dependencies = [
  "sha2 0.10.9",
  "syn 2.0.117",
  "thiserror 2.0.18",
+ "time",
  "tokeira-behaviour-model",
+ "tokeira-clock",
  "tokeira-compatibility",
+ "tokeira-edge",
+ "tokeira-engine",
  "tokeira-proto",
+ "tokeira-runtime",
+ "tokeira-types",
+ "tokio",
  "toml 0.8.23",
+ "tonic",
 ]
 
 [[package]]

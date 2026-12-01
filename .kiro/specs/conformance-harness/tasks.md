@@ -29,11 +29,11 @@ lint, compile, nextest, documentation, and offline link checks to pass.
 ## Stage 3: Harness core and first area
 
 - [ ] 3. Build deterministic execution around activities, workflow tasks, timers, and signals.
-  - [ ] 3.1. Add `tokeira-behaviour-harness` and the typed scenario/replay records. Implement setup, programs, Call, Poll, Respond, Heartbeat, Advance, Pass, Overlap, and Quiesce. Give every held call/task a finite lifecycle and validate all references.
+  - [x] 3.1. Add `tokeira-behaviour-harness` and the typed scenario/replay records. Implement setup, programs, Call, Poll, Respond, Heartbeat, Advance, Pass, Overlap, and Quiesce. Give every held call/task a finite lifecycle and validate all references.
     _Requirements: 1.1, 3.1, 3.4, 6.3._
-  - [ ] 3.2. Build `TestCluster` over the real service objects, runtime, kernel, in-memory repositories, and projection state. Invoke service traits directly with preserved request metadata and status details. Add complete history pagination and task ownership/teardown. Implement Property 7 isolation and failure-path tests.
+  - [x] 3.2. Build `TestCluster` over the real service objects, runtime, kernel, in-memory repositories, and projection state. Invoke service traits directly with preserved request metadata and status details. Add complete history pagination and task ownership/teardown. Implement Property 7 isolation and failure-path tests.
     _Requirements: 1.2, 1.3, 1.4, 1.5._
-  - [ ] 3.3. Add test-support exports for the injected clock and real single passes named in Design §5. Disable periodic loops and implicit paused-time advancement in the fixture. Include workflow-task timeouts, discovery, outbound, projection, CHASM repair/sweep/rebuild, and policy refresh as applicable.
+  - [x] 3.3. Add test-support exports for the injected clock and real single passes named in Design §5. Disable periodic loops and implicit paused-time advancement in the fixture. Include workflow-task timeouts, discovery, outbound, projection, CHASM repair/sweep/rebuild, and policy refresh as applicable.
     _Requirements: 4.1, 4.3, 7.5._
   - [ ] 3.4. Add the store-operation and notification-send hooks. Record stable task/operation identities, resource keys, invocation/return points, and applied commit order. Never park while holding a store lock. Implement choice vectors, bounded exhaustive schedules, and seeded priority sampling. Add Property 1 determinism tests, including permuted map insertion order and equal deadlines.
     _Requirements: 4.1, 4.2, 4.4, 4.5._

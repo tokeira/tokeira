@@ -1,25 +1,66 @@
 # Behavioural evidence harness
 
-This unpublished crate starts with the ledger because independent decision
-comparisons need a durable record before deterministic scenario execution exists.
-The next implementation stage adds typed scenarios and replay, the direct service
-fixture, scripted workers, scheduling and lifecycle checks. Recorded corpus
-calibration follows that work. This crate currently runs none of those layers.
+This unpublished crate contains scenario records, a direct fixture and the
+behavioural ledger. The fixture tests check execution mechanics and repeatability;
+they do not compare Tokeira with Temporal or contribute behavioural evidence.
 
-`src/ledger/` owns evidence types, JSON loading, JUnit and mutation import, source declaration
-checks, descriptor/catalog joins and stable Markdown rendering. The normal test in
-`tests/ledger.rs` checks the [ledger page](../../docs/conformance/behavioural-ledger.md).
-It runs in the workspace test job. Only development dependencies may reach this
-crate. It alone may have a normal dependency on the independent model; no
-production dependency chain may reach either crate.
+`src/scenario.rs`, `program.rs`, `rpc.rs` and `replay.rs` contain versioned scenario,
+worker-program and replay data. Records use strict JSON, with protobuf JSON for
+upstream messages. An explicit `$protobuf` byte escape preserves invalid or
+noncanonical well-known values needed by negative cases; decoding recursively
+rejects unknown wire fields too. Unknown versions, envelope fields and nested protobuf fields
+are rejected. The typed RPC vocabulary covers both complete public services and
+is checked against their descriptors. Programs retain upstream commands plus
+worker waiting, cancellation and attempt choices; responses are explicit until
+an interpreter supplies them.
 
-Implementation dependencies are the model, public descriptors and compatibility
-metadata, plus existing serialization, hashing, protobuf, XML, TOML and Rust token
-libraries. `proc-macro2` and `syn` inspect test attributes without confusing strings
-or comments for tests and without expanding property-test macros. `proptest` is a
-development dependency. The workspace `toml` crate reads the comparison profile.
-The local runner uses the existing `anyhow` dependency for command errors.
-Every dependency is already in the workspace lockfile.
+`src/cluster.rs` and `src/cluster/` compile only in the crate's test build. Their
+engine, runtime and identity support arrives through dev-dependencies. Ordinary
+workspace library builds therefore retain the production feature configuration.
+Every fixture uses the manual engine builder, a fresh seeded identity source,
+an injected TestClock and the builder's task owner. Namespace and search-attribute
+setup uses service requests; queues are materialized through UpdateTaskQueueConfig.
+Eager and standalone activities have explicit per-stack feature modes. Other
+named modes and Nexus queue setup fail as Input rather than silently defaulting.
+Setup identity bindings are explicit client values and consume no allocator draws.
+
+Calls dispatch directly through generated service traits with metadata and raw
+status details preserved. Calls send their remaining deadline through Tonic's
+grpc-timeout encoder by default. An explicit grpc-timeout metadata entry wins;
+setting send_deadline to false without that entry omits the header. The local
+call deadline always remains a backstop, and its expiry records FixtureDeadline
+as the reply source, distinct from Service replies. History reads retain every
+page and drain page tokens. Handles cannot be reused. Completed call results
+remain resolvable for the scenario; task tokens require a live, unconsumed task.
+Polls return independently of their held tasks' responses. Pending requests and
+held tasks have finite deadlines; NextDeadline considers only those obligations.
+Omitted execution timeouts use the setup default for direct starts,
+signal-with-start and the start operation inside ExecuteMultiOperation. Overlap
+children share a launch barrier; quiescence runs only its declared passes and
+advances within its finite bounds. Scheduler choices and fault choices remain
+empty without their instrumentation.
+
+The caller supplies a current-thread paused Tokio runtime. An owned runnable
+sentinel prevents idle auto-advance; clock checks detect any movement outside an
+Advance. A finite executor-poll watchdog can stop stuck infrastructure without
+moving time. Separate runtimes provide independent clock domains when two fixtures
+must advance independently in one process. Fixtures sharing a runtime share Tokio's
+time domain and detect advances made outside their own steps.
+
+Teardown calls cancel_and_join. A shutdown failure is attached to the original
+failure without replacing its class, message or context. Drop and unwind
+synchronously cancel; a retained observer must be joined afterward. All request
+futures, overlap work and the sentinel share the stack's owner. Tests include
+normal completion, invalid steps, unwind and drop with work pending. The
+generated isolation property runs 100 cases.
+
+`src/ledger/` owns evidence types, JSON loading, JUnit and mutation import, source
+declaration checks, descriptor/catalog joins and stable Markdown rendering. The
+normal test in `tests/ledger.rs` checks the
+[ledger page](../../docs/conformance/behavioural-ledger.md). Only development
+dependencies may reach this crate. It alone may have a normal dependency on the
+independent model; no production dependency chain may reach either crate.
+All dependency packages already exist in the workspace lockfile.
 
 ## Evidence and verdicts
 

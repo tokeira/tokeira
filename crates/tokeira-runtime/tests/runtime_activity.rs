@@ -1439,6 +1439,11 @@ async fn backoff_interval_rule_between_publication_and_start_pauses_durably() ->
 
     // Take the published attempt-2 offer WITHOUT starting it, then install
     // the rule — the exact window between publication and Started.
+    //
+    // An offer is only a delivery premise. The live scanner can read attempt
+    // 1's dispatch row before attempt 1's start commits and publish it after
+    // that offer is gone, so a stale attempt-1 offer may come first. A start
+    // would refuse it; this test never starts it, so pass over it.
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(10);
     let offer = loop {
         if let Some(offer) = runtime
@@ -1449,14 +1454,19 @@ async fn backoff_interval_rule_between_publication_and_start_pauses_durably() ->
             )
             .await?
         {
-            break offer;
+            if offer.task.attempt == 2 {
+                break offer;
+            }
+            assert_eq!(
+                offer.task.attempt, 1,
+                "only a stale attempt-1 offer may come before attempt 2"
+            );
         }
         assert!(
             tokio::time::Instant::now() < deadline,
             "attempt 2 offer must publish after its backoff"
         );
     };
-    assert_eq!(offer.task.attempt, 2);
     store
         .create_workflow_rule(
             namespace_id,

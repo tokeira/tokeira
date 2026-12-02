@@ -1,0 +1,405 @@
+//! Per-fixture observation contracts for storage and disposable work hints.
+//!
+//! Hook implementations own their decisions and records. These contracts expose
+//! no way to manufacture a successful store result or edit a transition. Task
+//! identity belongs to a scoped future; neither hooks nor counters are installed
+//! globally, so independent stacks may share an executor thread.
+
+use std::{
+    fmt,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tokeira_types::{NamespaceId, QueueKey, RunKey, ShardId, TransitionSeq};
+
+/// One child allocation in a task's ancestry, independent of executor task IDs.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TaskSegment {
+    /// Meaning assigned by the spawning component, such as a lane or a pass.
+    pub label: String,
+    /// Allocation order within the parent, starting at zero.
+    pub ordinal: u64,
+}
+
+/// Stable ancestry of a fixture task. Labels must not contain random identifiers.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TaskKey(pub Vec<TaskSegment>);
+
+impl TaskKey {
+    /// Start a separately owned task tree with a caller-chosen logical name.
+    pub fn root(label: impl Into<String>) -> Self {
+        Self(vec![TaskSegment {
+            label: label.into(),
+            ordinal: 0,
+        }])
+    }
+}
+
+/// Allocation state shared only by scopes belonging to one logical task.
+#[derive(Clone, Debug)]
+pub struct TaskIdentity(Arc<TaskIdentityInner>);
+
+#[derive(Debug)]
+struct TaskIdentityInner {
+    key: TaskKey,
+    tree: Arc<()>,
+    children: AtomicU64,
+    operations: AtomicU64,
+}
+
+tokio::task_local! {
+    // Tokio stores the value in the scoped future and restores the previous
+    // scope after each poll. This key carries identity, never a hook instance.
+    static TASK_IDENTITY: TaskIdentity;
+}
+
+fn next(counter: &AtomicU64) -> u64 {
+    counter
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            value.checked_add(1)
+        })
+        .expect("fixture identity counter exhausted")
+}
+
+impl TaskIdentity {
+    /// Begin allocation for an explicit task key, without process-wide state.
+    pub fn new(key: TaskKey) -> Self {
+        Self(Arc::new(TaskIdentityInner {
+            key,
+            tree: Arc::new(()),
+            children: AtomicU64::new(0),
+            operations: AtomicU64::new(0),
+        }))
+    }
+
+    /// Identity exposed in operation and hint observations.
+    pub fn key(&self) -> &TaskKey {
+        &self.0.key
+    }
+
+    /// Start an explicitly named scope belonging to this allocation tree.
+    /// Ownership identity is never serialized or used to derive the visible key.
+    pub fn with_key(&self, key: TaskKey) -> Self {
+        Self(Arc::new(TaskIdentityInner {
+            key,
+            tree: self.0.tree.clone(),
+            children: AtomicU64::new(0),
+            operations: AtomicU64::new(0),
+        }))
+    }
+
+    /// Equal visible keys in independent fixtures do not share allocation state.
+    pub fn shares_tree(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0.tree, &other.0.tree)
+    }
+
+    /// Allocate before spawning. Callers traversing unordered collections must
+    /// first establish a stable order; executor polling never allocates keys.
+    pub fn child(&self, label: impl Into<String>) -> Self {
+        let mut key = self.0.key.clone();
+        key.0.push(TaskSegment {
+            label: label.into(),
+            ordinal: next(&self.0.children),
+        });
+        self.with_key(key)
+    }
+
+    /// Allocate a call occurrence within this task, before entering a hook.
+    pub fn operation(&self) -> OperationKey {
+        OperationKey {
+            task: self.0.key.clone(),
+            ordinal: next(&self.0.operations),
+        }
+    }
+
+    /// Poll a future under this identity, preserving identity across migration
+    /// between executor threads and restoring an enclosing scope on return.
+    pub async fn scope<F: Future>(&self, future: F) -> F::Output {
+        TASK_IDENTITY.scope(self.clone(), future).await
+    }
+}
+
+/// Scope a caller-owned future under an explicit identity chosen by a fixture.
+pub async fn in_task<F: Future>(key: TaskKey, future: F) -> F::Output {
+    TaskIdentity::new(key).scope(future).await
+}
+
+/// The current future's identity, or `None` outside an explicitly owned scope.
+/// Instrumented operations must reject a missing identity rather than invent one.
+pub fn current_task() -> Option<TaskIdentity> {
+    TASK_IDENTITY.try_with(Clone::clone).ok()
+}
+
+/// A call occurrence is local to its task, so unrelated work cannot rename it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationKey {
+    /// Calling task's stable ancestry.
+    pub task: TaskKey,
+    /// Call order within that task, starting at zero.
+    pub ordinal: u64,
+}
+
+/// Shared names for store arguments and the work announced by a hint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResourceKey {
+    /// Authoritative workflow run.
+    Run(RunKey),
+    /// Exact physical task queue, including version routing.
+    Queue(QueueKey),
+    /// Namespace authority or namespace-scoped scan.
+    Namespace(NamespaceId),
+    /// Execution or queue home.
+    Shard(ShardId),
+    /// A row or component whose identity has no common typed key.
+    Named {
+        /// Stable resource domain, shared by the producer and consumer.
+        domain: String,
+        /// Canonical key within that domain, excluding mutable payloads.
+        key: String,
+    },
+}
+
+/// Durable authority affected by a write; one operation may affect several.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WriteDomain {
+    /// Workflow or CHASM state, history, and their derived rows.
+    RunState,
+    /// Ownership leases and fencing metadata.
+    Leases,
+    /// Projection images, visibility rows, and rollups.
+    Projections,
+    /// Namespace, routing, worker, or other control-plane state.
+    ControlPlane,
+}
+
+/// Store access classification independent of the method's return type.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StoreAccess {
+    /// Observation without durable mutation.
+    Read,
+    /// Write attempt against the listed authority domains.
+    Write(Vec<WriteDomain>),
+}
+
+/// Entry observation captured before the wrapped store can acquire a lock.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreCall {
+    /// Repository trait, not its implementation type.
+    pub repository: String,
+    /// Exact trait method.
+    pub method: String,
+    /// Stable calling identity and occurrence.
+    pub key: OperationKey,
+    /// Reads and write domains remain visible even when a fault prevents entry.
+    pub access: StoreAccess,
+    /// Resources named by the arguments; scans name their scope.
+    pub resources: Vec<ResourceKey>,
+}
+
+/// Faults that preserve a successful transition's contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StoreFault {
+    /// Refuse before applying, using the backend's serialization-failure result.
+    SerializationConflict,
+    /// Refuse before applying, using the backend's timeout error.
+    TimeoutBeforeApply,
+    /// Apply once, then replace the successful reply with a transport error.
+    AmbiguousAfterApply,
+}
+
+/// A hook may select a fault, but never a replacement successful result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StoreDecision {
+    /// Call the wrapped store unchanged.
+    Apply,
+    /// The wrapper validates whether this fault can occur for the method.
+    Fault(StoreFault),
+}
+
+/// The actual effect, independent of whether the caller received its reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StoreOutcome {
+    /// The operation succeeded; reads have no applied runs.
+    Applied,
+    /// An optimistic or serialization check refused the operation.
+    Conflict,
+    /// Previously applied work was recognized without applying again.
+    Duplicate,
+    /// Admission or identity validation refused the operation.
+    Refused,
+    /// The operation returned an error without a known successful application.
+    Error,
+}
+
+/// One participant actually written by a successful commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedRun {
+    /// Authoritative run identity.
+    pub run: RunKey,
+    /// Sequence committed by this operation, not a later observation.
+    pub transition_seq: TransitionSeq,
+}
+
+/// Completion recorded before control returns to the caller.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreCompletion {
+    /// Actual effect, including an application whose reply was lost.
+    pub outcome: StoreOutcome,
+    /// Every applied participant of an atomic multi-run operation.
+    pub applied_runs: Vec<AppliedRun>,
+    /// Injected fault, if the requested fault was valid for the operation.
+    pub fault: Option<StoreFault>,
+    /// Error returned to the caller; may accompany an applied effect.
+    pub returned_error: Option<String>,
+}
+
+/// Per-stack storage intervention. Entry may park; completion must not park.
+#[async_trait]
+pub trait StoreHook: Send + Sync + fmt::Debug {
+    /// Runs before touching the store. Implementations must not retain a store
+    /// lock while waiting for a selection or another task's progress.
+    async fn before(&self, call: &StoreCall) -> StoreDecision;
+
+    /// Observe the actual result before the calling task continues.
+    fn after(&self, call: &StoreCall, completion: &StoreCompletion);
+
+    /// Observe an inherently synchronous method. It cannot park or take a fault.
+    fn synchronous(&self, call: &StoreCall, completion: &StoreCompletion);
+}
+
+/// How a consumer re-discovers work when a notification is lost.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Rediscovery {
+    /// A steady-state pass consults durable authority again.
+    Pass(String),
+    /// A bounded waiter rechecks the condition independently of the hint.
+    Recheck(String),
+    /// Recovery exists, but only on acquisition rather than in a steady stack.
+    AcquisitionOnly(String),
+}
+
+/// A disposable notification and the durable work it announces.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hint {
+    /// Stable semantic kind, independent of the Tokio channel implementation.
+    pub kind: String,
+    /// Component, queue, run, or home receiving the notification.
+    pub recipient: ResourceKey,
+    /// Durable rows or deadline keys known at the sending site.
+    pub work: Vec<ResourceKey>,
+    /// Task making the original send, retained even for delayed delivery.
+    pub task: TaskKey,
+    /// Recovery obligation exposed to a fixture's progress checks.
+    pub rediscovery: Rediscovery,
+}
+
+/// An owned, single-use original send. Dropping it discards only the hint.
+pub struct HintDelivery(Box<dyn FnOnce() + Send + 'static>);
+
+impl fmt::Debug for HintDelivery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HintDelivery").finish_non_exhaustive()
+    }
+}
+
+impl HintDelivery {
+    /// Capture only the original send and its owned arguments. A delayed
+    /// delivery must not retain the sender's enclosing lock guard.
+    pub fn new(send: impl FnOnce() + Send + 'static) -> Self {
+        Self(Box::new(send))
+    }
+
+    /// Perform the original send now. Ownership prevents duplicate delivery.
+    pub fn deliver(self) {
+        (self.0)();
+    }
+}
+
+/// Per-stack, nonblocking delivery decision. Sending sites may hold locks.
+pub trait HintGate: Send + Sync + fmt::Debug {
+    /// Deliver inline, retain for later release, or drop `delivery`. Never wait
+    /// for another task: only storage entry points may park their callers.
+    fn send(&self, hint: Hint, delivery: HintDelivery);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, atomic::AtomicBool};
+
+    #[derive(Debug, Default)]
+    struct RetainingGate(Mutex<Vec<(Hint, HintDelivery)>>);
+
+    impl HintGate for RetainingGate {
+        fn send(&self, hint: Hint, delivery: HintDelivery) {
+            self.0.lock().unwrap().push((hint, delivery));
+        }
+    }
+
+    fn hint() -> Hint {
+        Hint {
+            kind: "history".into(),
+            recipient: ResourceKey::Named {
+                domain: "component".into(),
+                key: "history waiters".into(),
+            },
+            work: Vec::new(),
+            task: TaskKey::root("request"),
+            rediscovery: Rediscovery::Recheck("history poll".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn task_scopes_restore_parents_and_allocate_independent_children() {
+        let first = TaskIdentity::new(TaskKey::root("fixture"));
+        let second = TaskIdentity::new(TaskKey::root("fixture"));
+        assert_eq!(first.child("lane").key(), second.child("lane").key());
+        assert!(current_task().is_none());
+        first
+            .scope(async {
+                let child = first.child("pass");
+                child
+                    .scope(async {
+                        assert_eq!(current_task().unwrap().key(), child.key());
+                        assert_eq!(child.operation().ordinal, 0);
+                        assert_eq!(child.operation().ordinal, 1);
+                    })
+                    .await;
+                assert_eq!(current_task().unwrap().key(), first.key());
+                assert_eq!(first.operation().ordinal, 0);
+            })
+            .await;
+        assert!(current_task().is_none());
+    }
+
+    #[test]
+    fn retained_delivery_runs_once_on_release_and_dropped_delivery_never_runs() {
+        let gate = RetainingGate::default();
+        let delivered = Arc::new(AtomicBool::new(false));
+        let observed = delivered.clone();
+        gate.send(
+            hint(),
+            HintDelivery::new(move || observed.store(true, Ordering::Relaxed)),
+        );
+        assert!(!delivered.load(Ordering::Relaxed));
+        let (recorded, delivery) = gate.0.lock().unwrap().pop().unwrap();
+        assert_eq!(recorded, hint());
+        delivery.deliver();
+        assert!(delivered.load(Ordering::Relaxed));
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let observed = dropped.clone();
+        gate.send(
+            hint(),
+            HintDelivery::new(move || observed.store(true, Ordering::Relaxed)),
+        );
+        drop(gate.0.lock().unwrap().pop().unwrap());
+        assert!(!dropped.load(Ordering::Relaxed));
+    }
+}

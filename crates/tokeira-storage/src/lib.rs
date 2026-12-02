@@ -58,6 +58,8 @@ mod projection_accumulator_oracle;
 pub mod read_probe;
 pub mod recovery_index;
 pub mod schema_contract;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_hooks;
 #[cfg(test)]
 mod update_refusals_tests;
 pub mod value_parts;

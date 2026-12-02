@@ -67,6 +67,9 @@ pub use activity_delivery::{
 mod activity_eligibility;
 mod activity_offers;
 pub mod construction;
+/// Fixture-only store, notification, and task-identity contracts.
+#[cfg(feature = "test-support")]
+pub use tokeira_storage::test_hooks;
 pub mod deadline;
 pub mod scanner;
 pub mod schedule;

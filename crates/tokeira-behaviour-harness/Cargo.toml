@@ -28,6 +28,8 @@ toml.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+# Forwarding coverage inspects trait and implementation items, not only signatures.
+syn = { version = "2", features = ["full"] }
 tokio = { workspace = true, features = ["test-util"] }
 tonic.workspace = true
 time.workspace = true

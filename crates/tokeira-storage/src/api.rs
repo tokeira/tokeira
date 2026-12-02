@@ -3205,6 +3205,41 @@ impl<T> RunRepository for std::sync::Arc<T>
 where
     T: RunRepository + ?Sized,
 {
+    async fn read_history_to_end(
+        &self,
+        run_key: RunKey,
+        after_event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        (**self).read_history_to_end(run_key, after_event_id).await
+    }
+
+    async fn read_attributed_history_to_end(
+        &self,
+        run_key: RunKey,
+        after_event_id: i64,
+    ) -> Result<Vec<AttributedHistoryEvent>> {
+        (**self)
+            .read_attributed_history_to_end(run_key, after_event_id)
+            .await
+    }
+
+    async fn has_deployment_task_queue_pressure(
+        &self,
+        namespace_id: NamespaceId,
+        version: &WorkerDeploymentVersionKey,
+        task_queue: &VersionTaskQueue,
+        rate_window_start: OffsetDateTime,
+    ) -> Result<bool> {
+        (**self)
+            .has_deployment_task_queue_pressure(
+                namespace_id,
+                version,
+                task_queue,
+                rate_window_start,
+            )
+            .await
+    }
+
     fn commit_concurrency_ceiling(&self) -> Option<usize> {
         (**self).commit_concurrency_ceiling()
     }

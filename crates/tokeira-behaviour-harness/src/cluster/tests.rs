@@ -1,4 +1,6 @@
 //! Mechanics tests do not supply expected Temporal behaviour or ledger evidence.
+mod store_hooks;
+
 use super::*;
 use crate::{
     program::{

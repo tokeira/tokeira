@@ -23,7 +23,11 @@ use tokeira_engine::manual::{
     build_manual_stack_with_options,
 };
 use tokeira_proto::{common, history::HistoryEvent, taskqueue, workflowservice as api};
-use tokeira_runtime::{RuntimeShutdownHandle, test_clock::TestClock};
+use tokeira_runtime::{
+    RuntimeShutdownHandle,
+    test_clock::TestClock,
+    test_hooks::{StoreHook, TaskIdentity, TaskKey, TaskSegment, in_task},
+};
 use tokeira_types::SeededIdentities;
 use tokio::{
     sync::{Barrier, Mutex},
@@ -120,24 +124,40 @@ struct TestCluster {
     drain: DrainPolicy,
     completions: Vec<Observation>,
     context: FailureContext,
+    history_tasks: TaskIdentity,
 }
 
 impl TestCluster {
     async fn new(scenario: &Scenario, seed: u64) -> Result<Self, HarnessError> {
-        Self::build(scenario, seed).await.map_err(|mut error| {
-            error.context = Some(Box::new(FailureContext {
-                area: scenario.area.clone(),
-                case: scenario.key.clone(),
-                seed,
-                step: 0,
-                choices: vec![],
-                evidence: vec![],
-            }));
-            error
-        })
+        Self::with_store_hook(scenario, seed, None).await
     }
 
-    async fn build(scenario: &Scenario, seed: u64) -> Result<Self, HarnessError> {
+    async fn with_store_hook(
+        scenario: &Scenario,
+        seed: u64,
+        hook: Option<Arc<dyn StoreHook>>,
+    ) -> Result<Self, HarnessError> {
+        let key = task_key(scenario, seed, "construction", 0);
+        in_task(key, Box::pin(Self::build(scenario, seed, hook)))
+            .await
+            .map_err(|mut error| {
+                error.context = Some(Box::new(FailureContext {
+                    area: scenario.area.clone(),
+                    case: scenario.key.clone(),
+                    seed,
+                    step: 0,
+                    choices: vec![],
+                    evidence: vec![],
+                }));
+                error
+            })
+    }
+
+    async fn build(
+        scenario: &Scenario,
+        seed: u64,
+        hook: Option<Arc<dyn StoreHook>>,
+    ) -> Result<Self, HarnessError> {
         scenario.validate()?;
         if tokio::runtime::Handle::current().runtime_flavor()
             != tokio::runtime::RuntimeFlavor::CurrentThread
@@ -158,8 +178,12 @@ impl TestCluster {
         let options = ManualOptions {
             eager_activities: scenario.setup.mode.eager_activities,
             standalone_activities: scenario.setup.mode.standalone_activities,
+            store_hook: hook,
         };
-        let built = if options.eager_activities || options.standalone_activities {
+        let built = if options.eager_activities
+            || options.standalone_activities
+            || options.store_hook.is_some()
+        {
             drive(build_manual_stack_with_options(
                 clock.clone(),
                 identities,
@@ -223,6 +247,7 @@ impl TestCluster {
             steps: 0,
             drain: scenario.drain.clone(),
             completions: vec![],
+            history_tasks: TaskIdentity::new(task_key(scenario, seed, "observations", 0)),
             context: FailureContext {
                 area: scenario.area.clone(),
                 case: scenario.key.clone(),
@@ -714,7 +739,15 @@ impl TestCluster {
     }
 
     async fn step(&mut self, step: Step) -> Result<Observation, HarnessError> {
-        let result = drive(self.execute(step)).await;
+        let mut key = self.history_tasks.key().clone();
+        *key.0.last_mut().expect("fixture key has a scope") = TaskSegment {
+            label: "step".into(),
+            ordinal: u64::from(self.steps),
+        };
+        let result = self
+            .observer()
+            .scope_task(key, Box::pin(drive(self.execute(step))))
+            .await;
         match result {
             Ok(Ok(observation)) => Ok(observation),
             error => {
@@ -917,6 +950,19 @@ impl TestCluster {
         run_id: &str,
         page_size: i32,
     ) -> Result<HistoryRead, HarnessError> {
+        self.history_tasks
+            .child("history")
+            .scope(self.read_history(namespace, workflow_id, run_id, page_size))
+            .await
+    }
+
+    async fn read_history(
+        &self,
+        namespace: &str,
+        workflow_id: &str,
+        run_id: &str,
+        page_size: i32,
+    ) -> Result<HistoryRead, HarnessError> {
         if page_size <= 0 {
             return Err(input("history page size must be positive"));
         }
@@ -981,6 +1027,15 @@ impl TestCluster {
         }
         Ok(())
     }
+}
+
+fn task_key(scenario: &Scenario, seed: u64, label: &str, ordinal: u64) -> TaskKey {
+    let mut key = TaskKey::root(format!("{}:{}:{seed}", scenario.area, scenario.key));
+    key.0.push(TaskSegment {
+        label: label.into(),
+        ordinal,
+    });
+    key
 }
 
 fn response_kind(request: &RpcRequest) -> Option<TaskKind> {

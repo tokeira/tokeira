@@ -18,6 +18,9 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokeira_types::{NamespaceId, QueueKey, RunKey, ShardId, TransitionSeq};
 
+#[cfg(feature = "test-support")]
+pub mod repository;
+
 /// One child allocation in a task's ancestry, independent of executor task IDs.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TaskSegment {

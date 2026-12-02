@@ -155,7 +155,11 @@ async fn run(
                 });
             }
             while let Some(work) = state.take(Instant::now()) {
-                jobs.spawn(attempt(work, delivery.clone(), sink.clone()));
+                jobs.spawn(delivery.shutdown.scope_child(attempt(
+                    work,
+                    delivery.clone(),
+                    sink.clone(),
+                )));
             }
             state.next_wake()
         };

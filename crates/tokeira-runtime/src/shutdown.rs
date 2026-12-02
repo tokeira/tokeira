@@ -134,6 +134,27 @@ impl RuntimeShutdownHandle {
         self.inner.tracker.track_future(future)
     }
 
+    /// Carry identity into a child retained by an existing component JoinSet.
+    /// Its cancellation and join ownership stay with that component; production
+    /// receives the original future without an extra await or allocation.
+    pub(crate) fn scope_child<F: Future>(
+        &self,
+        future: F,
+    ) -> impl Future<Output = F::Output> + use<F> {
+        #[cfg(feature = "test-support")]
+        {
+            let identity = self.inner.manual.then(|| self.child_identity::<F>());
+            async move {
+                match identity {
+                    Some(identity) => identity.scope(future).await,
+                    None => future.await,
+                }
+            }
+        }
+        #[cfg(not(feature = "test-support"))]
+        future
+    }
+
     /// Master cancellation token for loops owned directly by the caller.
     pub fn cancellation_token(&self) -> CancellationToken {
         self.inner.cancel.clone()
@@ -401,6 +422,34 @@ mod tests {
 mod manual_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn component_children_keep_join_ownership_and_repeat_keys() {
+        async fn run() -> Vec<TaskKey> {
+            let owner = RuntimeShutdownHandle::manual();
+            owner
+                .scope_task(TaskKey::root("pass"), async {
+                    let mut children = tokio::task::JoinSet::new();
+                    for _ in 0..2 {
+                        children.spawn(owner.scope_child(async {
+                            current_task().expect("child identity").key().clone()
+                        }));
+                    }
+                    assert_eq!(owner.remaining_tasks(), 0);
+                    let mut keys = vec![];
+                    while let Some(key) = children.join_next().await {
+                        keys.push(key.unwrap());
+                    }
+                    keys.sort();
+                    keys
+                })
+                .await
+        }
+        let first = run().await;
+        assert_eq!(first, run().await);
+        assert_ne!(first[0], first[1]);
+        assert!(first.iter().all(|key| key.0[0].label == "pass"));
+    }
 
     struct Live(Arc<AtomicUsize>);
     impl Drop for Live {

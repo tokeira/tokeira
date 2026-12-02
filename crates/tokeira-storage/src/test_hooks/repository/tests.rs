@@ -97,6 +97,9 @@ fn assert_serialization(error: &anyhow::Error) {
         Some("40001")
     );
 }
+mod additional;
+mod compute;
+
 const FAULTS: [StoreFault; 3] = [
     StoreFault::SerializationConflict,
     StoreFault::TimeoutBeforeApply,

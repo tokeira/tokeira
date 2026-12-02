@@ -149,3 +149,91 @@ pub(super) fn activity_repair<T>(fault: StoreFault) -> Result<T> {
         raw(fault)
     }
 }
+
+pub(super) fn task_queue_config(fault: StoreFault) -> Result<crate::TaskQueueConfigCasResult> {
+    // dsql/task_queue_config.rs:100–105,150–153 maps a failed serialization to
+    // the same zero-row CAS result as a stale revision.
+    if fault == StoreFault::SerializationConflict {
+        Ok(crate::TaskQueueConfigCasResult::Conflict)
+    } else {
+        raw(fault)
+    }
+}
+
+pub(super) fn deployment(fault: StoreFault) -> Result<crate::DeploymentCasResult> {
+    // dsql/worker_deployment_repository.rs:174–186,239–251 normalizes write
+    // and commit serialization failures; transport causes remain SQLx errors.
+    if fault == StoreFault::SerializationConflict {
+        Ok(crate::DeploymentCasResult::Conflict)
+    } else {
+        raw(fault)
+    }
+}
+
+pub(super) fn provenance<T>(fault: StoreFault) -> Result<T> {
+    // dsql/worker_task_provenance.rs:139,183,219,228–236 erases every backend
+    // error into Unavailable, including 40001; DigestConflict is data validation.
+    Err(crate::WorkerTaskProvenanceError::Unavailable {
+        message: error(fault).to_string(),
+    }
+    .into())
+}
+
+pub(super) fn node(fault: StoreFault) -> Result<crate::NodePersistOutcome> {
+    // dsql/chasm_node.rs:579–586,707–714 uses this commit conflict for both
+    // dirty-node batches and atomic node/current-pointer creation.
+    if fault == StoreFault::SerializationConflict {
+        Ok(crate::NodePersistOutcome::Conflict {
+            reason: "dsql serialization failure at commit".into(),
+        })
+    } else {
+        raw(fault)
+    }
+}
+
+pub(super) fn controller_claim(
+    fault: StoreFault,
+) -> Result<Option<crate::ClaimedWorkerComputeController>> {
+    // dsql/worker_compute_repository.rs:765–776 makes a commit conflict an
+    // unclaimed controller; it does not fabricate a successful claim.
+    if fault == StoreFault::SerializationConflict {
+        Ok(None)
+    } else {
+        raw(fault)
+    }
+}
+
+pub(super) fn controller_commit(
+    fault: StoreFault,
+) -> Result<crate::WorkerComputeControllerCommitResult> {
+    // dsql/worker_compute_repository.rs:858–863 preserves the decision CAS shape.
+    if fault == StoreFault::SerializationConflict {
+        Ok(crate::WorkerComputeControllerCommitResult::Conflict)
+    } else {
+        raw(fault)
+    }
+}
+
+pub(super) fn action_claim(
+    fault: StoreFault,
+) -> Result<Vec<crate::ClaimedWorkerComputeProviderAction>> {
+    // dsql/worker_compute_repository.rs:1061–1066 returns an empty claim page
+    // when its commit loses serialization, so no provider work can start.
+    if fault == StoreFault::SerializationConflict {
+        Ok(Vec::new())
+    } else {
+        raw(fault)
+    }
+}
+
+pub(super) fn action_finalize(
+    fault: StoreFault,
+) -> Result<crate::WorkerComputeActionFinalizeResult> {
+    // dsql/worker_compute_repository.rs:1287–1292 treats a serialization loss
+    // as a stale delivery claim, preserving the action's fence.
+    if fault == StoreFault::SerializationConflict {
+        Ok(crate::WorkerComputeActionFinalizeResult::StaleClaim)
+    } else {
+        raw(fault)
+    }
+}

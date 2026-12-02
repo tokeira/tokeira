@@ -53,8 +53,8 @@ pub struct ManualOptions {
     pub eager_activities: bool,
     /// Build the standalone activity bridge with its timeout sweeper.
     pub standalone_activities: bool,
-    /// Observe run and lease calls beneath the history notifier. When supplied,
-    /// callers must scope construction, requests and passes under task keys.
+    /// Observe repository calls, with run/lease observation beneath the history
+    /// notifier. Callers must scope construction, requests and passes under task keys.
     pub store_hook: Option<Arc<dyn tokeira_storage::test_hooks::StoreHook>>,
 }
 

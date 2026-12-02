@@ -3568,23 +3568,24 @@ async fn build_in_memory_stack_with_construction(
     // Monomorphize only the instrumented branch with the adapter. In particular,
     // no-hook fixtures retain the production repository type and forwarding cost.
     macro_rules! build {
-        ($run_repository:expr) => {
+        ($run_repository:expr, $deployments:expr, $compute:expr, $queues:expr,
+         $provenance:expr, $log:expr, $chasm:expr) => {
             build_service_stack_with_storage(
                 transport,
                 effective_config,
                 $run_repository,
-                worker_deployment_repository,
-                worker_compute_repository,
-                Arc::new(store.clone()),
-                worker_task_provenance,
-                store,
+                $deployments,
+                $compute,
+                $queues,
+                $provenance,
+                $log,
                 visibility_store.clone(),
                 {
                     let visibility_store = visibility_store.clone();
                     move || VisibilitySink::new(visibility_store.clone())
                 },
                 None,
-                chasm_node_repo,
+                $chasm,
                 recover_self_assigned_shard,
                 // The in-memory store has no connection reservoir to budget.
                 Arc::new(NoopConnectionBudgetApplier),
@@ -3597,14 +3598,45 @@ async fn build_in_memory_stack_with_construction(
     }
     #[cfg(any(test, feature = "test-support"))]
     if let Some(hook) = construction.store_hook().cloned() {
+        let repository =
+            tokeira_storage::test_hooks::repository::HookedRepository::new(store, hook.clone());
+        let chasm = Arc::new(
+            tokeira_storage::test_hooks::repository::HookedRepository::new(
+                chasm_node_repo,
+                hook.clone(),
+            ),
+        );
+        let compute = worker_compute_repository.map(|repository| {
+            Arc::new(
+                tokeira_storage::test_hooks::repository::HookedRepository::new(
+                    repository,
+                    hook.clone(),
+                ),
+            ) as Arc<dyn WorkerComputeRepository>
+        });
         // Keep the additional monomorphization off the caller's stack; only
         // an instrumented fixture pays for boxing this construction future.
-        return Box::pin(build!(Arc::new(
-            tokeira_storage::test_hooks::repository::HookedRepository::new(store.clone(), hook,)
-        )))
+        return Box::pin(build!(
+            Arc::new(repository.clone()),
+            Arc::new(repository.clone()),
+            compute,
+            Arc::new(repository.clone()),
+            Arc::new(repository.clone()),
+            repository,
+            chasm
+        ))
         .await;
     }
-    build!(Arc::new(store.clone())).await
+    build!(
+        Arc::new(store.clone()),
+        worker_deployment_repository,
+        worker_compute_repository,
+        Arc::new(store.clone()),
+        worker_task_provenance,
+        store,
+        chasm_node_repo
+    )
+    .await
 }
 
 /// How often the visibility repair scanner sweeps committed executions to repair any

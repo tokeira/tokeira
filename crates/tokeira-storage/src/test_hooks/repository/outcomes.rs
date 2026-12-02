@@ -1,0 +1,147 @@
+//! Completions derive from returned states, never a racy follow-up load.
+
+use super::super::{AppliedRun, StoreCompletion, StoreOutcome};
+use crate::{
+    CommitResult, DeleteRunResult, LeaseFenceLost, LeaseOutcome, PairCommitResult, PlacementPage,
+    PublicationResult, WorkflowRuleCreateResult, WorkflowRuleDeleteResult,
+};
+use tokeira_kernel::WorkflowState;
+
+pub(super) fn completion(outcome: StoreOutcome) -> StoreCompletion {
+    StoreCompletion {
+        outcome,
+        applied_runs: Vec::new(),
+        fault: None,
+        returned_error: None,
+    }
+}
+pub(super) fn applied<T>(_: &T) -> StoreCompletion {
+    completion(StoreOutcome::Applied)
+}
+pub(super) fn error(error: &anyhow::Error) -> StoreCompletion {
+    let serialization = error
+        .downcast_ref::<sqlx::Error>()
+        .and_then(sqlx::Error::as_database_error)
+        .is_some_and(|error| error.code().as_deref() == Some("40001"));
+    completion(
+        if serialization
+            || error.is::<crate::WorkflowDispatchRepairConflict>()
+            || error.is::<crate::ActivityDispatchRepairConflict>()
+        {
+            StoreOutcome::Conflict
+        } else if error.is::<LeaseFenceLost>() {
+            StoreOutcome::Refused
+        } else {
+            StoreOutcome::Error
+        },
+    )
+}
+
+pub(super) fn changed(value: &bool) -> StoreCompletion {
+    completion(if *value {
+        StoreOutcome::Applied
+    } else {
+        StoreOutcome::Duplicate
+    })
+}
+pub(super) fn validated(value: &bool) -> StoreCompletion {
+    completion(if *value {
+        StoreOutcome::Applied
+    } else {
+        StoreOutcome::Refused
+    })
+}
+fn run(state: &WorkflowState) -> AppliedRun {
+    AppliedRun {
+        run: state.run_key,
+        transition_seq: state.transition_seq,
+    }
+}
+pub(super) fn commit(result: &CommitResult, noop: bool) -> StoreCompletion {
+    match result {
+        CommitResult::Applied { new_state } => {
+            let mut value = completion(StoreOutcome::Applied);
+            // A guarded no-op validates its read set but writes no new sequence
+            // (dsql/run_repository/commit.rs:122–134).
+            if !noop {
+                value.applied_runs.push(run(new_state));
+            }
+            value
+        }
+        CommitResult::Conflict { .. } => completion(StoreOutcome::Conflict),
+        CommitResult::Duplicate => completion(StoreOutcome::Duplicate),
+        CommitResult::CurrentExecutionConflict { .. } => completion(StoreOutcome::Refused),
+    }
+}
+pub(super) fn pair(result: &PairCommitResult) -> StoreCompletion {
+    match result {
+        PairCommitResult::Applied {
+            closing_state,
+            successor_state,
+        } => {
+            let mut value = completion(StoreOutcome::Applied);
+            value.applied_runs = vec![run(closing_state), run(successor_state)];
+            value
+        }
+        PairCommitResult::Conflict { .. } => completion(StoreOutcome::Conflict),
+        PairCommitResult::Duplicate => completion(StoreOutcome::Duplicate),
+        PairCommitResult::SizeRefused => completion(StoreOutcome::Refused),
+    }
+}
+pub(super) fn publication(result: &PublicationResult) -> StoreCompletion {
+    match result {
+        PublicationResult::Applied {
+            participants,
+            new_run,
+        } => {
+            let mut value = completion(StoreOutcome::Applied);
+            value.applied_runs = participants
+                .iter()
+                .chain(std::iter::once(new_run.as_ref()))
+                .map(run)
+                .collect();
+            value
+        }
+        PublicationResult::AlreadyPublished { .. } => completion(StoreOutcome::Duplicate),
+        PublicationResult::Conflict { .. } => completion(StoreOutcome::Conflict),
+    }
+}
+pub(super) fn delete(result: &DeleteRunResult) -> StoreCompletion {
+    match result {
+        DeleteRunResult::Deleted { tombstone } => {
+            let mut value = completion(StoreOutcome::Applied);
+            value.applied_runs.push(AppliedRun {
+                run: tombstone.run_key,
+                transition_seq: tombstone.transition_seq,
+            });
+            value
+        }
+        DeleteRunResult::NotFound => completion(StoreOutcome::Refused),
+        DeleteRunResult::Conflict { .. } => completion(StoreOutcome::Conflict),
+    }
+}
+pub(super) fn lease(result: &LeaseOutcome) -> StoreCompletion {
+    completion(match result {
+        LeaseOutcome::Acquired { .. } | LeaseOutcome::Renewed { .. } => StoreOutcome::Applied,
+        LeaseOutcome::Rejected { .. } => StoreOutcome::Refused,
+    })
+}
+pub(super) fn placement(result: &PlacementPage) -> StoreCompletion {
+    completion(match result {
+        PlacementPage::Committed(_) => StoreOutcome::Applied,
+        PlacementPage::Retry { .. } => StoreOutcome::Error,
+    })
+}
+pub(super) fn create_rule(result: &WorkflowRuleCreateResult) -> StoreCompletion {
+    completion(match result {
+        WorkflowRuleCreateResult::Created => StoreOutcome::Applied,
+        WorkflowRuleCreateResult::AlreadyExists => StoreOutcome::Duplicate,
+        WorkflowRuleCreateResult::LimitExceeded => StoreOutcome::Refused,
+    })
+}
+pub(super) fn delete_rule(result: &WorkflowRuleDeleteResult) -> StoreCompletion {
+    completion(match result {
+        WorkflowRuleDeleteResult::Deleted => StoreOutcome::Applied,
+        WorkflowRuleDeleteResult::NotFound => StoreOutcome::Refused,
+    })
+}

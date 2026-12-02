@@ -401,9 +401,13 @@ async fn run<R: RunRepository + 'static>(
                 });
             }
             while let Some(work) = state.take(Instant::now()) {
-                let delivery = delivery.clone();
+                let attempt_delivery = delivery.clone();
                 let sink = sink.clone();
-                jobs.spawn(async move { attempt(work, delivery, sink).await });
+                jobs.spawn(
+                    delivery
+                        .shutdown
+                        .scope_child(async move { attempt(work, attempt_delivery, sink).await }),
+                );
             }
             state.next_wake()
         };

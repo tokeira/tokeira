@@ -42,8 +42,9 @@ uuid.workspace = true
 
 [features]
 default = []
-# Opt-in read observation and explicitly armed test commit-conflict injection.
-test-support = []
+# Opt-in read observation and armed commit-conflict injection. Fixture hooks also
+# retain SQLx error classes without enabling the DSQL backend.
+test-support = ["dep:sqlx"]
 dsql = [
     "dep:async-channel",
     "dep:aurora-dsql-sqlx-connector",

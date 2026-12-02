@@ -53,6 +53,9 @@ pub struct ManualOptions {
     pub eager_activities: bool,
     /// Build the standalone activity bridge with its timeout sweeper.
     pub standalone_activities: bool,
+    /// Observe run and lease calls beneath the history notifier. When supplied,
+    /// callers must scope construction, requests and passes under task keys.
+    pub store_hook: Option<Arc<dyn tokeira_storage::test_hooks::StoreHook>>,
 }
 
 /// Build through the production graph with explicit fixture feature selection.
@@ -66,7 +69,8 @@ pub async fn build_manual_stack_with_options(
     config.policy.compatibility.enable_standalone_activities = options.standalone_activities;
     let owner = TaskOwner::new(RuntimeShutdownHandle::manual());
     let construction =
-        tokeira_runtime::construction::RuntimeConstruction::manual(identities, owner.observer());
+        tokeira_runtime::construction::RuntimeConstruction::manual(identities, owner.observer())
+            .with_store_hook(options.store_hook);
     let result = super::build_in_memory_stack_with_construction(
         super::StackTransport::Embedded,
         Arc::new(config),

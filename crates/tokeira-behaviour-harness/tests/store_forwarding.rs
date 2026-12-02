@@ -90,6 +90,12 @@ fn repository_adapters_forward_every_declared_method() {
         "HistoryNotifyingRepository",
         &declarations,
     );
+    for source in [
+        include_str!("../../tokeira-storage/src/test_hooks/repository/run.rs"),
+        include_str!("../../tokeira-storage/src/test_hooks/repository/lease.rs"),
+    ] {
+        assert_forwarding(source, "HookedRepository", &declarations);
+    }
 }
 
 #[test]

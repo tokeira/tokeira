@@ -12,7 +12,9 @@ cursor/full-scan state in pass values. Their waits still use tracked deadlines a
 notifications with bounded fallback scans. Activity timeout iterations also run
 eligibility for each active shard. Discovery retains workflow/activity fairness and
 in-flight slices; outbound retains discovery cursors, retry/deadline gates and
-in-flight deliveries. Sticky recovery retains page cursors and failure backoff.
+in-flight deliveries. CHASM timer sweeping also retains deadline planning and
+full-scan bookkeeping in one pass value shared with its autonomous loop; the
+existing full `sweep_once` operation remains available separately. Sticky recovery retains page cursors and failure backoff.
 
 The `test-support` feature exposes `test_clock::TestClock`, manual construction
 policy and retained `manual::RuntimePasses`. It exists so deterministic fixtures

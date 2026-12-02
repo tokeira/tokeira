@@ -46,6 +46,8 @@ pub use engine::{
 pub use executor::{DispatchMultiplexer, SideEffectExecutor};
 pub use rebuild::{OutboxRebuildScanner, RebuildFailure, RebuildStats};
 pub use repair::{RepairStats, SnapshotRebuilder, VisibilityRepairScanner};
+#[cfg(feature = "test-support")]
+pub use sweeper::ChasmSweepPass;
 pub use sweeper::{ChasmTimerSweeper, TimeoutEvaluator};
 pub use typed::TypedEngine;
 pub use visibility_adapter::ProjectionVisibilitySink;

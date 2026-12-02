@@ -19,7 +19,10 @@ periodic background drivers are never started.
 
 The passes are timers, workflow timeouts, workflow-task timeouts, activity timeouts
 with eligibility, workflow/activity discovery, outbound delivery, sticky recovery,
-projection and task-queue policy refresh. `run_once()` advances one pass;
+projection, task-queue policy refresh, CHASM rebuild and CHASM visibility repair.
+CHASM timer sweeping is retained only when standalone activities or extensions
+are enabled. Rebuild and repair retain the same scanners used by production;
+timer sweeping retains its full-scan deadline and scan-start bookkeeping. `run_once()` advances one pass;
 `join_in_flight()` waits for discovery or outbound work already admitted by that
 pass. `bounds()` describes production's fallback wait and earlier wake sources.
 These are not uniform periods: timer/timeout passes use tracked deadlines,
@@ -28,6 +31,10 @@ and retry deadlines or completed attempts. Projection runs immediately while
 productive, waits one second when idle, and backs off from 100 ms to one second
 on failure. Sticky recovery waits one second after completion, with failure
 backoff through 32 seconds and separate one-second storage-read deadlines.
+
+`manual::build_manual_stack_with_options` uses the same builder with explicit
+per-stack eager/standalone activity gates. Manual construction ignores global
+server harness hooks.
 
 Use `tokeira_runtime::test_clock::TestClock` and a fresh
 `tokeira_types::SeededIdentities` per stack. A fixture controls Tokio time and must

@@ -134,14 +134,19 @@ struct AuthorizationStack {
     principal_attribution: bool,
 }
 
-async fn build_authorization_stack(config: &TokeiraConfig) -> Result<AuthorizationStack> {
+async fn build_authorization_stack(
+    config: &TokeiraConfig,
+    hooks: bool,
+) -> Result<AuthorizationStack> {
     let Some(authorization) = config
         .policy
         .authorization
         .as_ref()
         .filter(|authorization| authorization.has_identity_source())
     else {
-        let grpc = harness::installed()
+        let grpc = hooks
+            .then(harness::installed)
+            .flatten()
             .and_then(|hooks| hooks.fallback_grpc_authenticator.clone())
             .unwrap_or_else(|| Arc::new(tokeira_edge::AllowAllAuthenticator));
         let stack = AuthorizationStack {
@@ -3639,19 +3644,16 @@ fn worker_task_provenance_cleanup_error_kind(
     }
 }
 
-/// Spawn the background visibility repair scanner: it reconstructs each committed
+/// Build the shared visibility repair scanner: it reconstructs each committed
 /// execution's snapshot from authoritative node state and re-applies it iff-newer, so
 /// a committed transition can never permanently lack a projection (Req 10.11). The
-/// snapshot rebuild uses the registered root adapters for every archetype. Runs immediately, then on an interval, until
-/// `cancel` fires.
-fn spawn_visibility_repair(
-    tasks: &RuntimeShutdownHandle,
+/// snapshot rebuild uses the registered root adapters for every archetype.
+fn build_visibility_repair(
     nodes: Arc<dyn tokeira_storage::ChasmNodeRepository>,
     sink: Arc<dyn tokeira_projection::ProjectionSink>,
     registry: Arc<tokeira_chasm::Registry>,
     partition_count: u32,
-    cancel: CancellationToken,
-) {
+) -> tokeira_runtime::chasm::VisibilityRepairScanner {
     let rebuild: tokeira_runtime::chasm::SnapshotRebuilder =
         Arc::new(move |archetype_id, bytes| {
             match registry.visibility_snapshot(archetype_id, bytes) {
@@ -3666,9 +3668,7 @@ fn spawn_visibility_repair(
                 }
             }
         });
-    let scanner =
-        tokeira_runtime::chasm::VisibilityRepairScanner::new(nodes, sink, rebuild, partition_count);
-    spawn_visibility_repair_scanner(tasks, scanner, cancel);
+    tokeira_runtime::chasm::VisibilityRepairScanner::new(nodes, sink, rebuild, partition_count)
 }
 
 /// Run `scanner`'s repair pass immediately, then on an interval, until `cancel`
@@ -3689,16 +3689,20 @@ fn spawn_visibility_repair_scanner(
                 _ = interval.tick() => {
                     tokio::select! {
                         _ = cancel.cancelled() => break,
-                        result = scanner.repair_once() => {
-                            if let Err(error) = result {
-                                tracing::warn!(?error, "visibility repair pass failed");
-                            }
-                        }
+                        () = repair_visibility_once(&scanner) => {}
                     }
                 }
             }
         }
     });
+}
+
+/// One repair pass. The background loop and a pass run by hand share it, so both
+/// handle a failed pass the same way.
+async fn repair_visibility_once(scanner: &tokeira_runtime::chasm::VisibilityRepairScanner) {
+    if let Err(error) = scanner.repair_once().await {
+        tracing::warn!(?error, "visibility repair pass failed");
+    }
 }
 
 /// Repeat the startup recovery pass so losing an in-memory delivery hint costs
@@ -3719,18 +3723,26 @@ fn spawn_outbox_rebuild(
                 _ = interval.tick() => {
                     tokio::select! {
                         _ = cancel.cancelled() => break,
-                        result = scanner.rebuild_once() => {
-                            match result {
-                                Ok(stats) if stats.unserviceable > 0 => tracing::error!(unserviceable = stats.unserviceable, first = ?stats.first_unserviceable, "CHASM rebuild isolated executions; healthy executions were rebuilt"),
-                                Ok(_) => {},
-                                Err(error) => tracing::warn!(?error, "CHASM outbox rebuild pass failed"),
-                            }
-                        }
+                        () = rebuild_outboxes_once(&scanner) => {}
                     }
                 }
             }
         }
     });
+}
+
+/// One periodic rebuild pass. The background loop and a pass run by hand share it,
+/// so both report isolated executions and a failed pass the same way.
+async fn rebuild_outboxes_once(scanner: &tokeira_runtime::chasm::OutboxRebuildScanner) {
+    match scanner.rebuild_once().await {
+        Ok(stats) if stats.unserviceable > 0 => tracing::error!(
+            unserviceable = stats.unserviceable,
+            first = ?stats.first_unserviceable,
+            "CHASM rebuild isolated executions; healthy executions were rebuilt"
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(?error, "CHASM outbox rebuild pass failed"),
+    }
 }
 
 /// The interval the CHASM timer sweeper ticks at. Activity timeouts (schedule-to-
@@ -3749,13 +3761,9 @@ const CHASM_TIMER_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::fro
 /// drive extension timers while the activity evaluator keeps its existing path.
 fn spawn_chasm_timer_sweeper(
     tasks: &RuntimeShutdownHandle,
-    engine: Arc<tokeira_runtime::chasm::ChasmEngine>,
-    evaluator: Arc<dyn tokeira_runtime::chasm::TimeoutEvaluator>,
-    archetype_id: u32,
+    sweeper: tokeira_runtime::chasm::ChasmTimerSweeper,
     cancel: CancellationToken,
 ) {
-    let sweeper = tokeira_runtime::chasm::ChasmTimerSweeper::new(engine)
-        .with_evaluator(archetype_id, evaluator);
     let _sweeper = tasks.spawn(async move {
         sweeper.run(CHASM_TIMER_SWEEP_INTERVAL, cancel).await;
     });
@@ -4221,7 +4229,7 @@ where
         );
         let _schedule_engine = engine_tasks.track_join(schedule_engine);
     }
-    let authorization = build_authorization_stack(&effective_config).await?;
+    let authorization = build_authorization_stack(&effective_config, background).await?;
     let interceptors = EdgeInterceptors::configured(
         namespaces.clone(),
         authorization.grpc,
@@ -4381,7 +4389,7 @@ where
         );
     }
     #[cfg(any(test, feature = "test-support"))]
-    let manual_passes = if background {
+    let mut manual_passes = if background {
         None
     } else {
         Some(manual::ManualPasses::new(
@@ -4462,7 +4470,11 @@ where
         .with_namespace_deletion(namespaces.clone(), Arc::new(workflow_service.clone()));
     let production_nexus_authorizer = authorization.nexus;
     let nexus_http_authorizer: Arc<dyn tokeira_edge::nexus_http::NexusHttpAuthorizer> =
-        match harness::installed().and_then(|hooks| hooks.wrap_nexus_http_authorizer.as_ref()) {
+        match background
+            .then(harness::installed)
+            .flatten()
+            .and_then(|hooks| hooks.wrap_nexus_http_authorizer.as_ref())
+        {
             Some(wrap) => wrap(production_nexus_authorizer),
             None => production_nexus_authorizer,
         };
@@ -4619,39 +4631,46 @@ where
             .await
             .context("failed to rebuild CHASM outboxes before serving")?;
         check_rebuilt_outboxes(rebuild_stats)?;
+        // The visibility repair scanner is the durability backstop for the best-effort
+        // post-commit projection write (24.2): the AGENTS-3 sweeper shape, a derived
+        // effect reconstructed from authoritative state.
+        let repair = build_visibility_repair(
+            repair_nodes,
+            Arc::new(projection_sink()),
+            registry.clone(),
+            effective_config.infrastructure.placement.partition_count,
+        );
+        // The CHASM timer sweeper (`chasm-activity-timeouts-and-retry`): nothing else
+        // fires armed activity timeouts. A conformance host must keep it ready even when
+        // the boot-time default is off, because the corpus enables
+        // `activity.enableStandalone` live after server startup. Production retains the
+        // configured gate; registered extension libraries also need generic timers. Only
+        // that host may force the gate: manual fixtures select configuration per stack
+        // and never read global hooks.
+        let sweeper_forced =
+            background && harness::installed().is_some_and(|hooks| hooks.force_chasm_timer_sweeper);
+        let sweeper = if standalone_enabled || sweeper_forced || has_extensions {
+            Some(
+                tokeira_runtime::chasm::ChasmTimerSweeper::new(sweeper_engine).with_evaluator(
+                    repair_archetype.context("activity CHASM archetype is not registered")?,
+                    activity_bridge.clone(),
+                ),
+            )
+        } else {
+            None
+        };
         if background {
             spawn_outbox_rebuild(&engine_tasks, rebuild, background_cancel.clone());
-        }
-        // Spawn the visibility repair scanner (Req 10.11): a committed transition can
-        // never permanently lack a projection — the scanner rebuilds each execution's
-        // snapshot from authoritative node state and re-applies it iff-newer. This is
-        // the AGENTS-3 sweeper shape (derived effect reconstructed from authoritative
-        // state), the durability backstop for the best-effort post-commit write (24.2).
-        if background {
-            spawn_visibility_repair(
-                &engine_tasks,
-                repair_nodes,
-                Arc::new(projection_sink()),
-                registry.clone(),
-                effective_config.infrastructure.placement.partition_count,
-                background_cancel.clone(),
-            );
-        }
-        // Spawn the CHASM timer sweeper (`chasm-activity-timeouts-and-retry`): nothing
-        // else fires armed activity timeouts. A conformance harness must keep it ready
-        // even when the boot-time default is off, because the corpus enables
-        // `activity.enableStandalone` live after server startup. Production retains
-        // the configured gate; registered extension libraries also need generic timers.
-        let sweeper_forced =
-            harness::installed().is_some_and(|hooks| hooks.force_chasm_timer_sweeper);
-        if background && (standalone_enabled || sweeper_forced || has_extensions) {
-            spawn_chasm_timer_sweeper(
-                &engine_tasks,
-                sweeper_engine,
-                activity_bridge.clone(),
-                repair_archetype.context("activity CHASM archetype is not registered")?,
-                background_cancel.clone(),
-            );
+            spawn_visibility_repair_scanner(&engine_tasks, repair, background_cancel.clone());
+            if let Some(sweeper) = sweeper {
+                spawn_chasm_timer_sweeper(&engine_tasks, sweeper, background_cancel.clone());
+            }
+        } else {
+            #[cfg(any(test, feature = "test-support"))]
+            manual_passes
+                .as_mut()
+                .expect("manual passes retained")
+                .attach_chasm(rebuild, repair, sweeper);
         }
         (
             WorkflowServiceGrpc::new(workflow_service.clone()).with_chasm_activity(activity_bridge),

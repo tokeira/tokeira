@@ -79,6 +79,54 @@ impl<R> RunRepository for HistoryNotifyingRepository<R>
 where
     R: RunRepository + Send + Sync + 'static,
 {
+    async fn read_history_to_end(
+        &self,
+        run_key: RunKey,
+        after_event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        self.inner
+            .read_history_to_end(run_key, after_event_id)
+            .await
+    }
+
+    async fn read_attributed_history_to_end(
+        &self,
+        run_key: RunKey,
+        after_event_id: i64,
+    ) -> Result<Vec<AttributedHistoryEvent>> {
+        self.inner
+            .read_attributed_history_to_end(run_key, after_event_id)
+            .await
+    }
+
+    async fn has_deployment_task_queue_pressure(
+        &self,
+        namespace_id: NamespaceId,
+        version: &WorkerDeploymentVersionKey,
+        task_queue: &tokeira_storage::VersionTaskQueue,
+        rate_window_start: OffsetDateTime,
+    ) -> Result<bool> {
+        self.inner
+            .has_deployment_task_queue_pressure(
+                namespace_id,
+                version,
+                task_queue,
+                rate_window_start,
+            )
+            .await
+    }
+
+    async fn backlog_stats_by_priority(
+        &self,
+        queue: &QueueKey,
+    ) -> Result<std::collections::BTreeMap<i16, tokeira_storage::BacklogBandStats>> {
+        self.inner.backlog_stats_by_priority(queue).await
+    }
+
+    async fn list_versioned_backlog_queue_keys(&self) -> Result<Vec<QueueKey>> {
+        self.inner.list_versioned_backlog_queue_keys().await
+    }
+
     fn commit_concurrency_ceiling(&self) -> Option<usize> {
         self.inner.commit_concurrency_ceiling()
     }

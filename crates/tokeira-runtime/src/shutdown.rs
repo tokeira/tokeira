@@ -12,6 +12,10 @@ use std::{
     time::Instant,
 };
 
+#[cfg(feature = "test-support")]
+use std::collections::BTreeMap;
+#[cfg(feature = "test-support")]
+use tokeira_storage::test_hooks::{TaskIdentity, TaskKey, current_task};
 use tokio::task::JoinHandle;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -30,6 +34,10 @@ struct RuntimeShutdownInner {
     manual: bool,
     #[cfg(feature = "test-support")]
     aborts: Mutex<Vec<tokio::task::AbortHandle>>,
+    #[cfg(feature = "test-support")]
+    task_root: Option<TaskIdentity>,
+    #[cfg(feature = "test-support")]
+    external_parents: Mutex<BTreeMap<TaskKey, TaskIdentity>>,
 }
 
 impl RuntimeShutdownHandle {
@@ -44,6 +52,10 @@ impl RuntimeShutdownHandle {
                 manual: false,
                 #[cfg(feature = "test-support")]
                 aborts: Mutex::new(Vec::new()),
+                #[cfg(feature = "test-support")]
+                task_root: None,
+                #[cfg(feature = "test-support")]
+                external_parents: Mutex::new(BTreeMap::new()),
             }),
         }
     }
@@ -53,10 +65,56 @@ impl RuntimeShutdownHandle {
     #[cfg(feature = "test-support")]
     pub fn manual() -> Self {
         let mut handle = Self::new();
-        Arc::get_mut(&mut handle.inner)
-            .expect("new owner has no clones")
-            .manual = true;
+        let inner = Arc::get_mut(&mut handle.inner).expect("new owner has no clones");
+        inner.manual = true;
+        inner.task_root = Some(TaskIdentity::new(TaskKey::root("stack")));
         handle
+    }
+
+    /// Scope a fixture-owned call under an explicit logical key. This does not
+    /// change cancellation ownership or spawn an extra executor task.
+    #[cfg(feature = "test-support")]
+    pub async fn scope_task<F: Future>(&self, key: TaskKey, future: F) -> F::Output {
+        assert!(
+            self.inner.manual,
+            "explicit task keys require manual construction"
+        );
+        self.inner
+            .task_root
+            .as_ref()
+            .expect("manual owner has a task root")
+            .with_key(key)
+            .scope(future)
+            .await
+    }
+
+    #[cfg(feature = "test-support")]
+    fn child_identity<F>(&self) -> TaskIdentity {
+        let root = self
+            .inner
+            .task_root
+            .as_ref()
+            .expect("manual owner has a task root");
+        let parent = match current_task() {
+            Some(parent) if parent.shares_tree(root) => parent,
+            Some(parent) => {
+                // A caller may drive two stacks from the same scoped future.
+                // Keep that caller's key, but allocate children independently
+                // in each owner so one fixture cannot rename another's tasks.
+                self.inner
+                    .external_parents
+                    .lock()
+                    .expect("task identity lock poisoned")
+                    .entry(parent.key().clone())
+                    .or_insert_with(|| root.with_key(parent.key().clone()))
+                    .clone()
+            }
+            None => root.clone(),
+        };
+        // The future's defining function supplies a stable label without
+        // executor IDs or a process-wide spawn counter. Allocation happens in
+        // the parent before the child can be polled.
+        parent.child(std::any::type_name::<F>())
     }
 
     /// Whether periodic drivers are disabled for this stack.
@@ -90,6 +148,7 @@ impl RuntimeShutdownHandle {
     {
         #[cfg(feature = "test-support")]
         if self.inner.manual {
+            let identity = self.child_identity::<F>();
             // Registration and cancellation share a lock: a concurrent spawn
             // cannot miss shutdown's abort snapshot and outlive the owner.
             let mut aborts = self
@@ -100,7 +159,7 @@ impl RuntimeShutdownHandle {
             let owner = self.clone();
             let task = self.inner.tracker.spawn(async move {
                 let _panic = CancelOnPanic(owner);
-                future.await
+                identity.scope(future).await
             });
             aborts.retain(|task| !task.is_finished());
             aborts.push(task.abort_handle());
@@ -124,6 +183,7 @@ impl RuntimeShutdownHandle {
     {
         #[cfg(feature = "test-support")]
         if self.inner.manual {
+            let identity = self.child_identity::<F>();
             let mut aborts = self
                 .inner
                 .aborts
@@ -132,7 +192,7 @@ impl RuntimeShutdownHandle {
             let owner = self.clone();
             let task = tasks.spawn(self.tracked(async move {
                 let _panic = CancelOnPanic(owner);
-                future.await
+                identity.scope(future).await
             }));
             aborts.retain(|task| !task.is_finished());
             if self.inner.cancel.is_cancelled() {

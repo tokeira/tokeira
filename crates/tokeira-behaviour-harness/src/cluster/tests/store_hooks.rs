@@ -135,7 +135,14 @@ async fn every_example_preserves_responses_and_records_repeatable_store_keys() {
                 assert!(!call.resources.is_empty(), "{}", call.method);
                 assert!(matches!(
                     call.repository.as_str(),
-                    "RunRepository" | "LeaseRepository"
+                    "RunRepository"
+                        | "LeaseRepository"
+                        | "ProjectionLog"
+                        | "TaskQueueConfigRepository"
+                        | "WorkerDeploymentRepository"
+                        | "WorkerTaskProvenanceStore"
+                        | "ChasmNodeRepository"
+                        | "WorkerComputeRepository"
                 ));
                 if let StoreAccess::Write(domains) = &call.access {
                     assert!(!domains.is_empty());

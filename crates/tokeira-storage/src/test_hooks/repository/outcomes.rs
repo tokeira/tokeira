@@ -27,6 +27,10 @@ pub(super) fn error(error: &anyhow::Error) -> StoreCompletion {
         if serialization
             || error.is::<crate::WorkflowDispatchRepairConflict>()
             || error.is::<crate::ActivityDispatchRepairConflict>()
+            || matches!(
+                error.downcast_ref::<crate::WorkerTaskProvenanceError>(),
+                Some(crate::WorkerTaskProvenanceError::DigestConflict)
+            )
         {
             StoreOutcome::Conflict
         } else if error.is::<LeaseFenceLost>() {

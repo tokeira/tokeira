@@ -20,6 +20,8 @@ use super::{
     StoreOutcome, current_task,
 };
 
+mod chasm;
+mod control_plane;
 mod faults;
 mod lease;
 mod outcomes;
@@ -27,9 +29,12 @@ mod resources;
 mod run;
 #[cfg(test)]
 mod tests;
+mod worker_compute;
 
 /// A per-stack adapter. It implements each supported repository trait separately,
-/// so one wrapped backend can retain both its run and lease roles.
+/// so one wrapped backend retains its run, lease and control-plane roles.
+/// CHASM and worker-compute implementations wrap an `Arc<R>`, preserving the
+/// builder's shared trait objects without adding production forwarding adapters.
 ///
 /// Install beneath notification adapters. Construct only when a hook is supplied;
 /// production and uninstrumented fixtures keep their original repository types.
@@ -108,6 +113,18 @@ impl<R> HookedRepository<R> {
         summarize: impl FnOnce(&T) -> StoreCompletion,
         failure: impl Fn(StoreFault) -> Result<T>,
     ) -> Result<T> {
+        self.invoke_mapped(call, operation, summarize, failure, std::convert::identity)
+            .await
+    }
+
+    async fn invoke_mapped<T>(
+        &self,
+        call: StoreCall,
+        operation: impl Future<Output = Result<T>>,
+        summarize: impl FnOnce(&T) -> StoreCompletion,
+        failure: impl Fn(StoreFault) -> Result<T>,
+        map_error: impl Fn(anyhow::Error) -> anyhow::Error,
+    ) -> Result<T> {
         // Constructing an async trait future does not poll it. In particular,
         // the backend cannot acquire its lock until the hook releases this wait.
         let decision = self.hook.before(&call).await;
@@ -124,11 +141,11 @@ impl<R> HookedRepository<R> {
                 && call.method == "validate_activity_start_observation"
                 && fault == StoreFault::SerializationConflict)
         {
-            let error = anyhow::Error::from(StoreHookError::InvalidFault {
+            let error = map_error(anyhow::Error::from(StoreHookError::InvalidFault {
                 repository: call.repository.clone(),
                 method: call.method.clone(),
                 fault,
-            });
+            }));
             let mut completion = outcomes::completion(StoreOutcome::Refused);
             completion.returned_error = Some(format!("{error:#}"));
             self.hook.after(&call, &completion);
@@ -137,7 +154,7 @@ impl<R> HookedRepository<R> {
         if let Some(fault @ (StoreFault::SerializationConflict | StoreFault::TimeoutBeforeApply)) =
             fault
         {
-            let result = failure(fault);
+            let result = failure(fault).map_err(&map_error);
             let mut completion =
                 outcomes::completion(if fault == StoreFault::SerializationConflict {
                     StoreOutcome::Conflict
@@ -149,7 +166,7 @@ impl<R> HookedRepository<R> {
             self.hook.after(&call, &completion);
             return result;
         }
-        let mut result = operation.await;
+        let mut result = operation.await.map_err(&map_error);
         let mut completion = match &result {
             Ok(value) => summarize(value),
             Err(error) => outcomes::error(error),
@@ -159,7 +176,7 @@ impl<R> HookedRepository<R> {
         if fault == Some(StoreFault::AmbiguousAfterApply)
             && completion.outcome == StoreOutcome::Applied
         {
-            result = failure(StoreFault::AmbiguousAfterApply);
+            result = failure(StoreFault::AmbiguousAfterApply).map_err(map_error);
         }
         completion.fault = fault;
         completion.returned_error = result.as_ref().err().map(|error| format!("{error:#}"));

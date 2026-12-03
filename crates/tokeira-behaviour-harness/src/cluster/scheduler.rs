@@ -1,0 +1,435 @@
+//! Store-boundary scheduling after all fixture work has stopped running.
+//!
+//! The executor may drain wakes in any order; only an empty runnable accounting
+//! set permits a choice. Store callbacks park outside backend locks. Hints retain
+//! their original inline delivery, and completions retain the backend's effects.
+
+use super::*;
+use std::{pin::Pin, sync::Mutex as StdMutex};
+use tokeira_runtime::test_hooks::{
+    Hint, HintDelivery, OperationKey, StoreCall, StoreCompletion, StoreDecision,
+    activity::TaskActivity, current_task,
+};
+use tokio::sync::oneshot;
+
+/// One chronological record shared by calls, passes, stores and notifications.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) enum Event {
+    /// Arguments before entering the service adapter, including explicit metadata.
+    Invoke {
+        task: TaskKey,
+        request: Box<RpcRequest>,
+        metadata: Metadata,
+    },
+    /// A service reply or the distinct fixture-deadline result; never an expected value.
+    Return {
+        task: TaskKey,
+        result: Result<Reply, HarnessError>,
+    },
+    /// A retained pass beginning one explicit iteration.
+    PassInvoke { task: TaskKey, kind: PassKind },
+    /// Pass completion includes joining the children admitted by that iteration.
+    PassReturn {
+        task: TaskKey,
+        observation: PassObservation,
+    },
+    /// Captured before a backend can be polled or acquire its locks.
+    Enter(StoreCall),
+    /// A caller disappeared before selection, so the backend was never polled.
+    Cancelled(OperationKey),
+    /// The complete ordered eligible set, including singleton decisions.
+    Decision {
+        runnable: Vec<OperationKey>,
+        chosen: OperationKey,
+    },
+    /// Backend effects are independent of whether the caller receives success.
+    Complete {
+        call: StoreCall,
+        completion: StoreCompletion,
+    },
+    /// Original send boundary, preserving sender identity and rediscovery metadata.
+    HintSend(Hint),
+    /// The owned original callback has executed inline.
+    HintDeliver(Hint),
+}
+
+#[derive(Debug, Default)]
+struct State {
+    parked: BTreeMap<(TaskKey, u64), (StoreCall, oneshot::Sender<()>)>,
+    settled: Vec<oneshot::Sender<()>>,
+    choices: Vec<u32>,
+    canonical: Vec<u32>,
+    trace: Vec<Event>,
+}
+
+struct Parked<'a> {
+    scheduler: &'a Scheduler,
+    key: OperationKey,
+}
+
+impl Drop for Parked<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .scheduler
+            .state
+            .lock()
+            .expect("scheduler lock poisoned");
+        // A request deadline can cancel an entry before it is selected. Such a
+        // call never reached the backend and must not remain a runnable choice.
+        if state
+            .parked
+            .remove(&(self.key.task.clone(), self.key.ordinal))
+            .is_some()
+        {
+            state.trace.push(Event::Cancelled(self.key.clone()));
+        }
+    }
+}
+
+/// A stack-local scheduler; future runnable variants can retain their own stable
+/// keys without changing how choice vectors index the ordered decision set.
+#[derive(Debug, Default)]
+pub(super) struct Scheduler {
+    activity: TaskActivity,
+    state: StdMutex<State>,
+}
+
+impl Scheduler {
+    /// Retain explicit input without consuming entries for singleton decisions.
+    pub(super) fn new(choices: Vec<u32>) -> Self {
+        Self {
+            state: StdMutex::new(State {
+                choices,
+                ..State::default()
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Snapshot only consumed indices, including zero defaults and modulo reduction.
+    pub(super) fn choices(&self) -> Vec<u32> {
+        self.state
+            .lock()
+            .expect("scheduler lock poisoned")
+            .canonical
+            .clone()
+    }
+
+    /// Snapshot chronological observations without reordering or normalization.
+    pub(super) fn trace(&self) -> Vec<Event> {
+        self.state
+            .lock()
+            .expect("scheduler lock poisoned")
+            .trace
+            .clone()
+    }
+
+    /// Append at the actual boundary; callers must not buffer causal observations.
+    pub(super) fn record(&self, event: Event) {
+        self.state
+            .lock()
+            .expect("scheduler lock poisoned")
+            .trace
+            .push(event);
+    }
+
+    /// The controller's polling is outside runnable accounting. It can keep
+    /// paused time still without making an otherwise idle stack appear busy.
+    pub(super) async fn drive<T>(
+        &self,
+        future: impl Future<Output = T>,
+    ) -> Result<T, HarnessError> {
+        let future = self.activity.track(future);
+        tokio::pin!(future);
+        let mut output = None;
+        let mut polls = 0;
+        loop {
+            let generation = poll_fn(|cx| {
+                polls += 1;
+                if polls >= POLL_BUDGET {
+                    return Poll::Ready(Err(fixture("scheduler executor poll budget exhausted")));
+                }
+                if output.is_none()
+                    && let Poll::Ready(value) = future.as_mut().poll(cx)
+                {
+                    output = Some(value);
+                }
+                if let Some(generation) = self.activity.quiescent_generation() {
+                    return Poll::Ready(Ok(generation));
+                }
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })
+            .await?;
+            // In the locked Tokio current-thread executor, yield_now defers this
+            // waker until park_internal polls the driver and drains deferred
+            // wakes (tokio/src/runtime/scheduler/current_thread/mod.rs @ 1.51.6).
+            // Nothing wraps this await in a self-waking watchdog. A changed
+            // generation invalidates the snapshot even if every newly woken
+            // task has already parked again. This is a driver-turn handshake,
+            // not a count of yields used as a proxy for idle work. The deferred
+            // controller also prevents idle clock auto-advance during startup.
+            // Separate accounting makes a spurious poll by an enclosing host
+            // harmless: only Tokio's deferred wake can complete the handshake.
+            TaskActivity::default()
+                .track(tokio::task::yield_now())
+                .await;
+            if self.activity.quiescent_generation() != Some(generation) {
+                continue;
+            }
+            if !self.release()
+                && let Some(output) = output.take()
+            {
+                return Ok(output);
+            }
+        }
+    }
+
+    fn release(&self) -> bool {
+        let mut state = self.state.lock().expect("scheduler lock poisoned");
+        if state.parked.is_empty() {
+            let settled = std::mem::take(&mut state.settled);
+            drop(state);
+            let released = !settled.is_empty();
+            for waiter in settled {
+                let _ = waiter.send(());
+            }
+            return released;
+        }
+        let runnable: Vec<_> = state
+            .parked
+            .values()
+            .map(|(call, _)| call.key.clone())
+            .collect();
+        let index = if runnable.len() == 1 {
+            0
+        } else {
+            let value = state
+                .choices
+                .get(state.canonical.len())
+                .copied()
+                .unwrap_or(0);
+            let index = (u64::from(value) % runnable.len() as u64) as usize;
+            state.canonical.push(index as u32);
+            index
+        };
+        let chosen = runnable[index].clone();
+        let (_, release) = state
+            .parked
+            .remove(&(chosen.task.clone(), chosen.ordinal))
+            .expect("chosen parked operation");
+        state.trace.push(Event::Decision { runnable, chosen });
+        drop(state);
+        release
+            .send(())
+            .expect("parked caller remains alive until selected");
+        true
+    }
+
+    /// Wait for the outer controller to exhaust runnable work and parked calls.
+    /// This waiter must not itself drive the scheduler from inside tracked work.
+    pub(super) async fn settle(&self) {
+        let (send, receive) = oneshot::channel();
+        self.state
+            .lock()
+            .expect("scheduler lock poisoned")
+            .settled
+            .push(send);
+        receive.await.expect("scheduler retains settlement waiter");
+    }
+}
+
+impl StoreHook for Scheduler {
+    fn activity(&self) -> Option<TaskActivity> {
+        Some(self.activity.clone())
+    }
+
+    fn before<'a, 'b, 'f>(
+        &'a self,
+        call: &'b StoreCall,
+    ) -> Pin<Box<dyn Future<Output = StoreDecision> + Send + 'f>>
+    where
+        'a: 'f,
+        'b: 'f,
+        Self: 'f,
+    {
+        Box::pin(async move {
+            let (send, receive) = oneshot::channel();
+            {
+                let mut state = self.state.lock().expect("scheduler lock poisoned");
+                state.trace.push(Event::Enter(call.clone()));
+                assert!(
+                    state
+                        .parked
+                        .insert(
+                            (call.key.task.clone(), call.key.ordinal),
+                            (call.clone(), send)
+                        )
+                        .is_none(),
+                    "operation keys must be unique"
+                );
+            }
+            let _registration = Parked {
+                scheduler: self,
+                key: call.key.clone(),
+            };
+            receive.await.expect("scheduler retains parked call");
+            StoreDecision::Apply
+        })
+    }
+
+    fn after(&self, call: &StoreCall, completion: &StoreCompletion) {
+        self.record(Event::Complete {
+            call: call.clone(),
+            completion: completion.clone(),
+        });
+    }
+
+    fn synchronous(&self, call: &StoreCall, completion: &StoreCompletion) {
+        // Synchronous trait methods have no suspension point. Their observation
+        // is indivisible within the already selected task's execution interval.
+        self.record(Event::Enter(call.clone()));
+        self.after(call, completion);
+    }
+}
+
+impl HintGate for Scheduler {
+    fn send(&self, hint: Hint, delivery: HintDelivery) {
+        self.record(Event::HintSend(hint.clone()));
+        delivery.deliver();
+        self.record(Event::HintDeliver(hint));
+    }
+}
+
+/// Missing identity is a fixture defect, never an executor-derived fallback key.
+pub(super) fn task() -> TaskKey {
+    current_task()
+        .expect("fixture operations have task identities")
+        .key()
+        .clone()
+}
+
+/// Preserve separate service metadata and local backstop deadlines. A local
+/// timeout records FixtureDeadline, without inventing a returned service status.
+pub(super) async fn invoke(
+    scheduler: Option<&Scheduler>,
+    adapter: &Adapter,
+    request: RpcRequest,
+    metadata: Metadata,
+    service_deadline: Option<Instant>,
+    local_deadline: Option<Instant>,
+) -> Result<Reply, HarnessError> {
+    if let Some(scheduler) = scheduler {
+        scheduler.record(Event::Invoke {
+            task: task(),
+            request: Box::new(request.clone()),
+            metadata: metadata.clone(),
+        });
+    }
+    let result = if let Some(deadline) = local_deadline {
+        match tokio::time::timeout_at(
+            deadline,
+            adapter.invoke(request, metadata, service_deadline),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Ok(Reply::deadline_expired()),
+        }
+    } else {
+        adapter.invoke(request, metadata, service_deadline).await
+    };
+    if let Some(scheduler) = scheduler {
+        scheduler.record(Event::Return {
+            task: task(),
+            result: result.clone(),
+        });
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::pending;
+    use tokeira_runtime::test_hooks::StoreAccess;
+
+    async fn enter(scheduler: &Scheduler, label: &str) {
+        scheduler
+            .before(&StoreCall {
+                repository: "probe".into(),
+                method: "read".into(),
+                key: OperationKey {
+                    task: TaskKey::root(label),
+                    ordinal: 0,
+                },
+                access: StoreAccess::Read,
+                resources: Vec::new(),
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_wakes_cannot_hide_runnable_work_at_a_decision() {
+        let scheduler = Arc::new(Scheduler::default());
+        let first = scheduler.clone();
+        let first = tokio::spawn(
+            scheduler
+                .activity
+                .track(async move { enter(&first, "first").await }),
+        );
+        let second = scheduler.clone();
+        let second = tokio::spawn(scheduler.activity.track(async move {
+            // This is runnable fixture work whose wake Tokio defers, rather
+            // than a heuristic the controller may use to declare quiescence.
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            enter(&second, "second").await;
+        }));
+        scheduler
+            .drive(async {
+                first.await.unwrap();
+                second.await.unwrap();
+            })
+            .await
+            .unwrap();
+        let trace = scheduler.trace();
+        let runnable = trace
+            .iter()
+            .find_map(|event| match event {
+                Event::Decision { runnable, .. } => Some(runnable),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(runnable.len(), 2);
+        assert_eq!(scheduler.choices(), [0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn explicit_advance_drains_due_timer_wakes_before_settling() {
+        let scheduler = Arc::new(Scheduler::default());
+        let timer_scheduler = scheduler.clone();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let timed = tokio::spawn(scheduler.activity.track(async move {
+            let _ = tokio::time::timeout_at(deadline, pending::<()>()).await;
+            enter(&timer_scheduler, "timer").await;
+        }));
+        scheduler.drive(async {}).await.unwrap();
+        assert!(scheduler.trace().is_empty());
+        scheduler
+            .drive(tokio::time::advance(Duration::from_secs(1)))
+            .await
+            .unwrap();
+        assert!(timed.is_finished());
+        timed.await.unwrap();
+        assert!(
+            scheduler
+                .trace()
+                .iter()
+                .any(|event| matches!(event, Event::Decision { .. }))
+        );
+        assert_eq!(Instant::now(), deadline);
+    }
+}

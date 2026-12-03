@@ -15,7 +15,7 @@ use std::{
 #[cfg(feature = "test-support")]
 use std::collections::BTreeMap;
 #[cfg(feature = "test-support")]
-use tokeira_storage::test_hooks::{TaskIdentity, TaskKey, current_task};
+use tokeira_storage::test_hooks::{TaskIdentity, TaskKey, activity::TaskActivity, current_task};
 use tokio::task::JoinHandle;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -38,6 +38,8 @@ struct RuntimeShutdownInner {
     task_root: Option<TaskIdentity>,
     #[cfg(feature = "test-support")]
     external_parents: Mutex<BTreeMap<TaskKey, TaskIdentity>>,
+    #[cfg(feature = "test-support")]
+    activity: Mutex<Option<TaskActivity>>,
 }
 
 impl RuntimeShutdownHandle {
@@ -56,6 +58,8 @@ impl RuntimeShutdownHandle {
                 task_root: None,
                 #[cfg(feature = "test-support")]
                 external_parents: Mutex::new(BTreeMap::new()),
+                #[cfg(feature = "test-support")]
+                activity: Mutex::new(None),
             }),
         }
     }
@@ -69,6 +73,35 @@ impl RuntimeShutdownHandle {
         inner.manual = true;
         inner.task_root = Some(TaskIdentity::new(TaskKey::root("stack")));
         handle
+    }
+
+    /// Attach poll/wake accounting before constructing any manual components.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn set_activity(&self, activity: Option<TaskActivity>) {
+        assert!(self.inner.manual, "task accounting requires a manual owner");
+        *self.inner.activity.lock().expect("activity lock poisoned") = activity;
+    }
+
+    #[cfg(feature = "test-support")]
+    fn with_activity<F: Future>(&self, future: F) -> impl Future<Output = F::Output> + use<F> {
+        let activity = self
+            .inner
+            .activity
+            .lock()
+            .expect("activity lock poisoned")
+            .clone();
+        // Construct the registration before spawn, so even an unpolled child
+        // prevents the scheduler from declaring the stack quiescent.
+        let tracked = match activity {
+            Some(activity) => Ok(activity.track(future)),
+            None => Err(future),
+        };
+        async move {
+            match tracked {
+                Ok(future) => future.await,
+                Err(future) => future.await,
+            }
+        }
     }
 
     /// Scope a fixture-owned call under an explicit logical key. This does not
@@ -144,12 +177,12 @@ impl RuntimeShutdownHandle {
         #[cfg(feature = "test-support")]
         {
             let identity = self.inner.manual.then(|| self.child_identity::<F>());
-            async move {
+            self.with_activity(async move {
                 match identity {
                     Some(identity) => identity.scope(future).await,
                     None => future.await,
                 }
-            }
+            })
         }
         #[cfg(not(feature = "test-support"))]
         future
@@ -178,10 +211,10 @@ impl RuntimeShutdownHandle {
                 .lock()
                 .expect("task registry lock poisoned");
             let owner = self.clone();
-            let task = self.inner.tracker.spawn(async move {
+            let task = self.inner.tracker.spawn(self.with_activity(async move {
                 let _panic = CancelOnPanic(owner);
                 identity.scope(future).await
-            });
+            }));
             aborts.retain(|task| !task.is_finished());
             aborts.push(task.abort_handle());
             if self.inner.cancel.is_cancelled() {
@@ -211,10 +244,10 @@ impl RuntimeShutdownHandle {
                 .lock()
                 .expect("task registry lock poisoned");
             let owner = self.clone();
-            let task = tasks.spawn(self.tracked(async move {
+            let task = tasks.spawn(self.tracked(self.with_activity(async move {
                 let _panic = CancelOnPanic(owner);
                 identity.scope(future).await
-            }));
+            })));
             aborts.retain(|task| !task.is_finished());
             if self.inner.cancel.is_cancelled() {
                 task.abort();

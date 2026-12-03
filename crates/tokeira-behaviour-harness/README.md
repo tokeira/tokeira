@@ -40,6 +40,34 @@ children share a launch barrier; quiescence runs only its declared passes and
 advances within its finite bounds. Scheduler choices and fault choices remain
 empty without their instrumentation.
 
+`TestCluster::replay` opts into store-boundary scheduling with the explicit
+choices in a `ReplayCase`. It parks asynchronous store entries, drains all
+outstanding fixture wakes, and releases one entry from the set ordered by
+`OperationKey`. Missing choices select zero, indices are reduced modulo the set
+size, singleton sets consume nothing, and the retained vector drops unused
+suffixes. Failure context includes the consumed vector. Hints deliver inline;
+fault choices are rejected until their execution is supported. Synchronous store
+methods retain indivisible entry/completion observations because their contracts
+do not permit suspension.
+
+The scheduler retains one serializable chronological trace of service and pass
+invocations/returns, store entries/completions, runnable sets and selections, and
+hint sends/deliveries. Store completions retain actual outcomes, applied runs and
+transition sequences. Cancelling a parked entry removes it from future choices.
+The manual owner registers child futures before spawning them and tracks polls,
+pending states and outstanding wakes. The controller and clock sentinel remain
+outside runnable accounting. Before each choice, an unchanged activity generation
+across a current-thread driver turn confirms that deferred wakes and due timers
+have also drained. This handshake follows the locked Tokio executor's driver/defer
+ordering and is covered by deferred-wake and explicit-advance tests. Scheduled steps
+settle at quiescence, and call-completion waiters use a notification.
+
+Scheduling remains opt-in: existing fixture tests also invoke adapters directly
+outside scoped execution and compare the uncontrolled overlap's identity order.
+Those tests retain their original behavior. Generated determinism under permuted
+host iteration order, equal-deadline validation, exhaustive enumeration, priority
+sampling and the commit-order witness are not implemented yet.
+
 The caller supplies a current-thread paused Tokio runtime. An owned runnable
 sentinel prevents idle auto-advance; clock checks detect any movement outside an
 Advance. A finite executor-poll watchdog can stop stuck infrastructure without

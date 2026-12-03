@@ -372,6 +372,16 @@ pub(crate) struct TimerWake {
 }
 
 impl TimerWake {
+    /// Attach once before acquisition or commit paths can announce timers.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn set_hint_gate(
+        &self,
+        gate: Option<Arc<dyn tokeira_storage::test_hooks::HintGate>>,
+    ) {
+        self.wake
+            .set_hint_gate(gate, "timer_deadline", "TimerPass::run_once");
+    }
+
     /// Announce only visible, committed timers. Preparation completion must precede
     /// this call because listings hide timers belonging to an unfinished publication.
     pub(crate) fn changed(&self, shard: ShardId, due: OffsetDateTime) {
@@ -380,7 +390,11 @@ impl TimerWake {
             .entry(shard)
             .and_modify(|old| *old = (*old).min(due))
             .or_insert(due);
-        self.wake.changed(Some(due));
+        self.wake.changed(
+            Some(due),
+            #[cfg(any(test, feature = "test-support"))]
+            || vec![tokeira_storage::test_hooks::ResourceKey::Shard(shard)],
+        );
     }
 
     /// Reconstruct the wake after a prepared run becomes visible to listings.

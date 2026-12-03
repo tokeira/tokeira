@@ -4,6 +4,9 @@
 //! Revisions recover inserts that become overdue before the next plan. Deadline
 //! indexes also remember unattempted work when a bounded pass stops.
 
+#[cfg(any(test, feature = "test-support"))]
+use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
+
 use std::sync::{Arc, Mutex};
 
 use time::{Duration, OffsetDateTime};
@@ -64,13 +67,59 @@ struct WakeState {
 /// A wake shared by one scanner and its deadline indexes.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DeadlineWake {
+    #[cfg(any(test, feature = "test-support"))]
+    hint: Arc<std::sync::OnceLock<DeadlineHint>>,
     state: Arc<Mutex<WakeState>>,
     pub(crate) notify: Arc<Notify>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug)]
+struct DeadlineHint {
+    gate: Arc<dyn HintGate>,
+    kind: &'static str,
+    pass: &'static str,
+}
+
 impl DeadlineWake {
+    /// Cloned indexes share this construction-time attachment, never a global gate.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_hint_gate(
+        &self,
+        gate: Option<Arc<dyn HintGate>>,
+        kind: &'static str,
+        pass: &'static str,
+    ) {
+        if let Some(gate) = gate {
+            self.hint
+                .set(DeadlineHint { gate, kind, pass })
+                .expect("deadline gate attaches once before serving");
+        }
+    }
+
+    /// Announce an unconditional replan through the same scanner attachment.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn notify_hint(&self, work: impl FnOnce() -> Vec<ResourceKey>) {
+        tokeira_storage::notify_hint!(
+            self.hint.get().map(|hint| &hint.gate),
+            self.notify,
+            notify_one,
+            self.hint.get().expect("attached gate").kind,
+            ResourceKey::Named {
+                domain: "component".into(),
+                key: self.hint.get().expect("attached gate").kind.into()
+            },
+            work(),
+            Rediscovery::Pass(self.hint.get().expect("attached gate").pass.into()),
+        );
+    }
+
     /// Called under the index's mutation lock, after acquisition validation.
-    pub(crate) fn changed(&self, due: Option<OffsetDateTime>) {
+    pub(crate) fn changed(
+        &self,
+        due: Option<OffsetDateTime>,
+        #[cfg(any(test, feature = "test-support"))] work: impl FnOnce() -> Vec<ResourceKey>,
+    ) {
         let mut state = self.state.lock().expect("deadline wake lock poisoned");
         state.revision = state
             .revision
@@ -78,6 +127,9 @@ impl DeadlineWake {
             .expect("deadline revision exhausted");
         state.earliest_changed = state.earliest_changed.into_iter().chain(due).min();
         if state.plan.should_notify(due) {
+            #[cfg(any(test, feature = "test-support"))]
+            self.notify_hint(work);
+            #[cfg(not(any(test, feature = "test-support")))]
             self.notify.notify_one();
         }
     }
@@ -177,7 +229,7 @@ mod tests {
             let wake = DeadlineWake::default();
             wake.start_scan(now);
             let revision = wake.begin_plan();
-            wake.changed(Some(now + Duration::seconds(offset)));
+            wake.changed(Some(now + Duration::seconds(offset)), Vec::new);
             assert_eq!(
                 wake.plan(now, revision, std::time::Duration::from_secs(10)),
                 std::time::Duration::from_secs(expected)

@@ -4,7 +4,10 @@ use super::*;
 use crate::workflow_delivery::tests::{clock, node, queue, runtime, stored};
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use proptest::prelude::*;
-use tokeira_storage::InMemoryStore;
+use tokeira_storage::{
+    InMemoryStore,
+    test_hooks::{Hint, HintDelivery, TaskKey, in_task},
+};
 use tokio::sync::mpsc;
 
 fn enqueue(
@@ -233,4 +236,54 @@ proptest! {
             Ok(())
         }))?;
     }
+}
+
+#[derive(Debug, Default)]
+struct RecordingGate(Mutex<Vec<Hint>>);
+impl HintGate for RecordingGate {
+    fn send(&self, hint: Hint, delivery: HintDelivery) {
+        self.0.lock().unwrap().push(hint);
+        delivery.deliver();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sender_hint_records_the_durable_run_and_destination() {
+    let repo = Arc::new(InMemoryStore::with_shard_count(8));
+    let clock = clock();
+    let offer = stored(&repo, &queue(1), None, 1, clock.as_ref()).await;
+    let delivery = node(repo, &[offer.hint.execution_home], clock);
+    let acquisition = delivery.acquisition(offer.hint.execution_home).unwrap();
+    let gate = Arc::new(RecordingGate::default());
+    let sender = WorkflowOfferSender {
+        hint_gate: Some(gate.clone()),
+        ..Default::default()
+    };
+    let run = offer.hint.task.run_key;
+    in_task(TaskKey::root("publication"), async {
+        assert_eq!(
+            enqueue(
+                &sender,
+                offer,
+                &acquisition,
+                PublicationSource::Publication,
+                ShardId(7)
+            ),
+            EnqueueOutcome::Queued
+        );
+    })
+    .await;
+    let hints = gate.0.lock().unwrap();
+    assert_eq!(hints.len(), 1);
+    assert_eq!(hints[0].kind, "workflow_offer_sender");
+    assert_eq!(
+        hints[0].work,
+        vec![ResourceKey::Run(run), ResourceKey::Shard(ShardId(7))]
+    );
+    assert_eq!(hints[0].task, Some(TaskKey::root("publication")));
+    assert_eq!(hints[0].occurrence, Some(0));
+    assert_eq!(
+        hints[0].rediscovery,
+        Rediscovery::Pass("DiscoveryPass::run_once".into())
+    );
 }

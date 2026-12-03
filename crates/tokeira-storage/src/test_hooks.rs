@@ -54,6 +54,7 @@ struct TaskIdentityInner {
     tree: Arc<()>,
     children: AtomicU64,
     operations: AtomicU64,
+    hints: AtomicU64,
 }
 
 tokio::task_local! {
@@ -78,6 +79,7 @@ impl TaskIdentity {
             tree: Arc::new(()),
             children: AtomicU64::new(0),
             operations: AtomicU64::new(0),
+            hints: AtomicU64::new(0),
         }))
     }
 
@@ -94,6 +96,7 @@ impl TaskIdentity {
             tree: self.0.tree.clone(),
             children: AtomicU64::new(0),
             operations: AtomicU64::new(0),
+            hints: AtomicU64::new(0),
         }))
     }
 
@@ -121,6 +124,14 @@ impl TaskIdentity {
         }
     }
 
+    /// Allocate a hint occurrence without creating gaps in store-call ordinals.
+    pub fn hint(&self) -> OperationKey {
+        OperationKey {
+            task: self.0.key.clone(),
+            ordinal: next(&self.0.hints),
+        }
+    }
+
     /// Poll a future under this identity, preserving identity across migration
     /// between executor threads and restoring an enclosing scope on return.
     pub async fn scope<F: Future>(&self, future: F) -> F::Output {
@@ -134,7 +145,7 @@ pub async fn in_task<F: Future>(key: TaskKey, future: F) -> F::Output {
 }
 
 /// The current future's identity, or `None` outside an explicitly owned scope.
-/// Instrumented operations must reject a missing identity rather than invent one.
+/// Store calls reject missing identity; hints report it and still deliver inline.
 pub fn current_task() -> Option<TaskIdentity> {
     TASK_IDENTITY.try_with(Clone::clone).ok()
 }
@@ -281,7 +292,9 @@ pub trait StoreHook: Send + Sync + fmt::Debug {
 pub enum Rediscovery {
     /// A steady-state pass consults durable authority again.
     Pass(String),
-    /// A bounded waiter rechecks the condition independently of the hint.
+    /// A bounded wait or its next poll rechecks independently of the hint.
+    /// The name must say "next poll" when timeout returns without rechecking;
+    /// that recovery depends on the caller polling again.
     Recheck(String),
     /// Recovery exists, but only on acquisition rather than in a steady stack.
     AcquisitionOnly(String),
@@ -297,9 +310,33 @@ pub struct Hint {
     /// Durable rows or deadline keys known at the sending site.
     pub work: Vec<ResourceKey>,
     /// Task making the original send, retained even for delayed delivery.
-    pub task: TaskKey,
+    pub task: Option<TaskKey>,
+    /// Send order within the task, independent of store-call occurrences.
+    /// Missing together with `task` when the sender has no scoped identity.
+    pub occurrence: Option<u64>,
     /// Recovery obligation exposed to a fixture's progress checks.
     pub rediscovery: Rediscovery,
+}
+
+impl Hint {
+    /// Describe a send in the current task without inventing identity when a
+    /// caller has not installed a scope. The send seam preserves such sends.
+    pub fn new(
+        kind: impl Into<String>,
+        recipient: ResourceKey,
+        work: Vec<ResourceKey>,
+        rediscovery: Rediscovery,
+    ) -> Self {
+        let key = current_task().map(|task| task.hint());
+        Self {
+            kind: kind.into(),
+            recipient,
+            work,
+            task: key.as_ref().map(|key| key.task.clone()),
+            occurrence: key.map(|key| key.ordinal),
+            rediscovery,
+        }
+    }
 }
 
 /// An owned, single-use original send. Dropping it discards only the hint.
@@ -328,6 +365,7 @@ impl HintDelivery {
 pub trait HintGate: Send + Sync + fmt::Debug {
     /// Deliver inline, retain for later release, or drop `delivery`. Never wait
     /// for another task: only storage entry points may park their callers.
+    /// An unkeyed hint has already been sent inline; its delivery is inert.
     fn send(&self, hint: Hint, delivery: HintDelivery);
 }
 
@@ -353,11 +391,95 @@ mod tests {
                 key: "history waiters".into(),
             },
             work: Vec::new(),
-            task: TaskKey::root("request"),
+            task: Some(TaskKey::root("request")),
+            occurrence: Some(0),
             rediscovery: Rediscovery::Recheck("history poll".into()),
         }
     }
 
+    #[tokio::test]
+    async fn send_seam_preserves_unkeyed_delivery_and_separate_occurrences() {
+        let gate = RetainingGate::default();
+        let sent = Arc::new(AtomicU64::new(0));
+        let describe = || {
+            Hint::new(
+                "test",
+                ResourceKey::Named {
+                    domain: "test".into(),
+                    key: "queue".into(),
+                },
+                vec![],
+                Rediscovery::Recheck("poll".into()),
+            )
+        };
+        crate::send_hint!(
+            Some(&gate),
+            describe(),
+            {
+                let sent = sent.clone();
+                move || {
+                    sent.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            {
+                sent.fetch_add(1, Ordering::Relaxed);
+            }
+        );
+        assert_eq!(sent.load(Ordering::Relaxed), 1);
+        let (hint, delivery) = gate.0.lock().unwrap().pop().unwrap();
+        assert_eq!((hint.task, hint.occurrence), (None, None));
+        delivery.deliver();
+        assert_eq!(sent.load(Ordering::Relaxed), 1);
+
+        in_task(TaskKey::root("caller"), async {
+            let task = current_task().unwrap();
+            assert_eq!(task.operation().ordinal, 0);
+            for occurrence in 0..2 {
+                crate::send_hint!(
+                    Some(&gate),
+                    describe(),
+                    {
+                        let sent = sent.clone();
+                        move || {
+                            sent.fetch_add(1, Ordering::Relaxed);
+                        }
+                    },
+                    {
+                        sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                );
+                let (hint, delivery) = gate.0.lock().unwrap().pop().unwrap();
+                assert_eq!(hint.task.as_ref(), Some(task.key()));
+                assert_eq!(hint.occurrence, Some(occurrence));
+                if occurrence == 0 {
+                    delivery.deliver();
+                }
+            }
+            assert_eq!(task.operation().ordinal, 1);
+        })
+        .await;
+        assert_eq!(sent.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn absent_gate_does_not_build_description_or_callback() {
+        let gate: Option<&dyn HintGate> = None;
+        let sent = AtomicBool::new(false);
+        let evaluated = AtomicBool::new(false);
+        crate::send_hint!(
+            gate,
+            {
+                evaluated.store(true, Ordering::Relaxed);
+                hint()
+            },
+            {
+                evaluated.store(true, Ordering::Relaxed);
+                || {}
+            },
+            sent.store(true, Ordering::Relaxed)
+        );
+        assert!(sent.load(Ordering::Relaxed));
+    }
     #[tokio::test]
     async fn task_scopes_restore_parents_and_allocate_independent_children() {
         let first = TaskIdentity::new(TaskKey::root("fixture"));

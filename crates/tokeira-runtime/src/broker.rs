@@ -45,6 +45,9 @@
 //!    check still wakes the poller. `notify_waiters` only signals already-enabled
 //!    waiters, so the `enable()` is what makes the race-close sound.
 
+#[cfg(any(test, feature = "test-support"))]
+use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     sync::{
@@ -123,6 +126,10 @@ impl Drop for AdmissionReservation<'_> {
 /// - duplicate publications are suppressed by logical task identity.
 #[derive(Clone)]
 pub struct InMemoryBroker {
+    #[cfg(any(test, feature = "test-support"))]
+    hint_gate: Option<Arc<dyn HintGate>>,
+    #[cfg(feature = "test-support")]
+    hint_tasks: crate::RuntimeShutdownHandle,
     inner: Arc<Mutex<BrokerState>>,
     policy: Arc<BrokerPolicy>,
     queue_homes: Option<Arc<dyn QueueHomeProvider>>,
@@ -148,6 +155,10 @@ impl std::fmt::Debug for InMemoryBroker {
 /// count matched offers until release or expiry; unmanaged fixtures keep only ready tasks.
 #[derive(Clone)]
 pub struct InMemoryActivityBroker {
+    #[cfg(any(test, feature = "test-support"))]
+    hint_gate: Option<Arc<dyn HintGate>>,
+    #[cfg(feature = "test-support")]
+    hint_tasks: crate::RuntimeShutdownHandle,
     identities: Arc<dyn tokeira_types::IdentitySource>,
     inner: Arc<Mutex<ActivityBrokerState>>,
     policy: Arc<BrokerPolicy>,
@@ -445,6 +456,10 @@ fn queue_metrics_key(
 impl Default for InMemoryBroker {
     fn default() -> Self {
         Self {
+            #[cfg(any(test, feature = "test-support"))]
+            hint_gate: None,
+            #[cfg(feature = "test-support")]
+            hint_tasks: crate::RuntimeShutdownHandle::new(),
             inner: Arc::new(Mutex::new(BrokerState::default())),
             policy: Arc::new(BrokerPolicy::default()),
             queue_homes: None,
@@ -458,6 +473,10 @@ impl Default for InMemoryBroker {
 impl Default for InMemoryActivityBroker {
     fn default() -> Self {
         Self {
+            #[cfg(any(test, feature = "test-support"))]
+            hint_gate: None,
+            #[cfg(feature = "test-support")]
+            hint_tasks: crate::RuntimeShutdownHandle::new(),
             identities: Arc::new(tokeira_types::RandomIdentities),
             inner: Arc::new(Mutex::new(ActivityBrokerState::default())),
             policy: Arc::new(BrokerPolicy::default()),
@@ -738,6 +757,24 @@ enum ActivityTakeOutcome {
 }
 
 impl InMemoryBroker {
+    /// Share this broker's attachment with its delivery adapter before spawning.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn hint_gate(&self) -> Option<Arc<dyn HintGate>> {
+        self.hint_gate.clone()
+    }
+
+    /// Install before cloning so each fixture keeps its own gate and task tree.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn with_hint_gate(
+        mut self,
+        gate: Option<Arc<dyn HintGate>>,
+        tasks: crate::RuntimeShutdownHandle,
+    ) -> Self {
+        self.hint_gate = gate;
+        self.hint_tasks = tasks;
+        self
+    }
+
     /// Admit an already selected destination. `retarget` requires a current local
     /// routing/availability decision; a peer's arrival order is insufficient.
     /// Ownership is always obtained from this broker's provider, never the sender.
@@ -795,11 +832,25 @@ impl InMemoryBroker {
         {
             metrics::counter!(runtime_metrics::WORKFLOW_OFFER_RETIREMENTS_TOTAL, "reason" => reason).increment(1);
         }
-        self.capacity_changed.notify_one();
+        tokeira_storage::notify_hint!(
+            self.hint_gate.as_ref(),
+            self.capacity_changed,
+            notify_one,
+            "workflow_offer_capacity",
+            ResourceKey::Named {
+                domain: "component".into(),
+                key: "workflow_discovery".into()
+            },
+            vec![ResourceKey::Shard(home.id)],
+            Rediscovery::Pass("DiscoveryPass::run_once".into()),
+        );
     }
 
     /// Own and join cancellation/deadline watchers independently of discovery.
     /// The runtime's shutdown tracker owns this loop and therefore its child work.
+    /// Registration has no periodic retry: a lost wake can retain acquisition
+    /// bookkeeping until another wake or shutdown. The discovery pass still
+    /// expires offers and rereads durable dispatch rows without these watchers.
     pub(crate) async fn run_retirement(
         self,
         registry: crate::discovery::DiscoveryRegistry,
@@ -822,10 +873,13 @@ impl InMemoryBroker {
             }
             for (scope, home) in homes {
                 if watching.insert(scope) {
-                    watchers.spawn(async move {
+                    let watcher = async move {
                         let reason = home.retired().await;
                         (home, reason)
-                    });
+                    };
+                    #[cfg(feature = "test-support")]
+                    let watcher = self.hint_tasks.scope_child(watcher);
+                    watchers.spawn(watcher);
                 }
             }
             tokio::select! {
@@ -906,7 +960,15 @@ impl InMemoryBroker {
                 .acquisitions
                 .entry((home.id, home.generation))
                 .or_insert_with(|| {
-                    self.retirement_changed.notify_one();
+                    tokeira_storage::notify_hint!(
+                        self.hint_gate.as_ref(),
+                        self.retirement_changed,
+                        notify_one,
+                        "workflow_offer_retirement",
+                        ResourceKey::Shard(home.id),
+                        vec![ResourceKey::Shard(home.id)],
+                        Rediscovery::Pass("DiscoveryPass::run_once".into()),
+                    );
                     home.clone()
                 });
         }
@@ -922,7 +984,18 @@ impl InMemoryBroker {
 
     pub(crate) async fn finish_offer(&self, key: OfferKey, entered_at: Instant) {
         if self.inner.lock().await.offers.finish(key, entered_at) {
-            self.capacity_changed.notify_one();
+            tokeira_storage::notify_hint!(
+                self.hint_gate.as_ref(),
+                self.capacity_changed,
+                notify_one,
+                "workflow_offer_capacity",
+                ResourceKey::Named {
+                    domain: "component".into(),
+                    key: "workflow_discovery".into()
+                },
+                vec![ResourceKey::Run(key.0)],
+                Rediscovery::Pass("DiscoveryPass::run_once".into()),
+            );
         }
     }
 
@@ -938,7 +1011,21 @@ impl InMemoryBroker {
             inner.offers.retire_ready_queue(home, queue)
         };
         Self::forget_offers(&mut inner, &removed);
-        self.capacity_changed.notify_one();
+        tokeira_storage::notify_hint!(
+            self.hint_gate.as_ref(),
+            self.capacity_changed,
+            notify_one,
+            "workflow_offer_capacity",
+            ResourceKey::Named {
+                domain: "component".into(),
+                key: "workflow_discovery".into()
+            },
+            vec![
+                ResourceKey::Shard(home.id),
+                ResourceKey::Queue(queue.clone())
+            ],
+            Rediscovery::Pass("DiscoveryPass::run_once".into()),
+        );
     }
 
     #[cfg(test)]
@@ -1185,7 +1272,15 @@ impl InMemoryBroker {
         Self::emit_queue_depths(&inner, target);
         let wake = inner.wakes.entry(target.clone()).or_default().clone();
         drop(inner);
-        wake.notify_waiters();
+        tokeira_storage::notify_hint!(
+            self.hint_gate.as_ref(),
+            wake,
+            notify_waiters,
+            "workflow_poller",
+            ResourceKey::Queue(target.clone()),
+            vec![ResourceKey::Queue(target.clone())],
+            Rediscovery::Pass("DiscoveryPass::run_once".into()),
+        );
     }
 
     /// Take a specific run's task out of the general tier by run key, if present.
@@ -1676,7 +1771,15 @@ impl InMemoryBroker {
                 .acquisitions
                 .entry((home.id, home.generation))
                 .or_insert_with(|| {
-                    self.retirement_changed.notify_one();
+                    tokeira_storage::notify_hint!(
+                        self.hint_gate.as_ref(),
+                        self.retirement_changed,
+                        notify_one,
+                        "workflow_offer_retirement",
+                        ResourceKey::Shard(home.id),
+                        vec![ResourceKey::Shard(home.id)],
+                        Rediscovery::Pass("DiscoveryPass::run_once".into()),
+                    );
                     home.clone()
                 });
             let bytes = crate::workflow_offers::serialized_hint_bytes(
@@ -1772,7 +1875,18 @@ impl InMemoryBroker {
             .get(&queue)
             .into_iter()
             .flatten()
-            .filter_map(|sticky| inner.wakes.get(sticky).cloned())
+            .filter_map(|sticky| {
+                inner.wakes.get(sticky).cloned().map(|wake| {
+                    #[cfg(any(test, feature = "test-support"))]
+                    {
+                        (sticky.clone(), wake)
+                    }
+                    #[cfg(not(any(test, feature = "test-support")))]
+                    {
+                        wake
+                    }
+                })
+            })
             .collect::<Vec<_>>();
         drop(inner);
         if let Some(observation) = observation {
@@ -1781,9 +1895,45 @@ impl InMemoryBroker {
                 .record_add(observation.queue_key());
             let _ = self.policy.observation_sink().try_observe(observation);
         }
-        wake.notify_waiters();
+        tokeira_storage::notify_hint!(
+            self.hint_gate.as_ref(),
+            wake,
+            notify_waiters,
+            "workflow_poller",
+            ResourceKey::Queue(queue.clone()),
+            vec![
+                ResourceKey::Queue(queue.clone()),
+                ResourceKey::Run(dedupe_key.0)
+            ],
+            if speculative || self.queue_homes.is_none() {
+                // A speculative overlay has no dispatch row; the parked poll
+                // rechecks it before its deadline, without offer expiry.
+                Rediscovery::Recheck("InMemoryBroker::poll_workflow_inner".into())
+            } else {
+                Rediscovery::Pass("DiscoveryPass::run_once".into())
+            },
+        );
         for alias_wake in alias_wakes {
-            alias_wake.notify_waiters();
+            #[cfg(any(test, feature = "test-support"))]
+            let (alias_queue, alias_wake) = alias_wake;
+            tokeira_storage::notify_hint!(
+                self.hint_gate.as_ref(),
+                alias_wake,
+                notify_waiters,
+                "workflow_alias_poller",
+                ResourceKey::Queue(alias_queue),
+                vec![
+                    ResourceKey::Queue(queue.clone()),
+                    ResourceKey::Run(dedupe_key.0)
+                ],
+                if speculative || self.queue_homes.is_none() {
+                    // A speculative overlay has no dispatch row; the parked poll
+                    // rechecks it before its deadline, without offer expiry.
+                    Rediscovery::Recheck("InMemoryBroker::poll_workflow_inner".into())
+                } else {
+                    Rediscovery::Pass("DiscoveryPass::run_once".into())
+                },
+            );
         }
         reservation.1 = true;
         outcome.record(OfferAdmission::Admitted)
@@ -2522,6 +2672,29 @@ impl InMemoryBroker {
 }
 
 impl InMemoryActivityBroker {
+    /// Share this broker's attachment with its delivery adapter before spawning.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn hint_gate(&self) -> Option<Arc<dyn HintGate>> {
+        self.hint_gate.clone()
+    }
+
+    /// Install before cloning so each fixture keeps its own gate and task tree.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn with_hint_gate(
+        mut self,
+        gate: Option<Arc<dyn HintGate>>,
+        tasks: crate::RuntimeShutdownHandle,
+    ) -> Self {
+        self.inner
+            .try_lock()
+            .expect("gate attaches before serving")
+            .offers
+            .hint_gate = gate.clone();
+        self.hint_gate = gate;
+        self.hint_tasks = tasks;
+        self
+    }
+
     /// Share the node source because the start receipt becomes part of its token.
     pub(crate) fn with_identity_source(
         mut self,
@@ -2559,7 +2732,18 @@ impl InMemoryActivityBroker {
         {
             metrics::counter!(runtime_metrics::ACTIVITY_OFFER_RETIREMENTS_TOTAL, "reason" => reason).increment(1);
         }
-        self.capacity_changed.notify_one();
+        tokeira_storage::notify_hint!(
+            self.hint_gate.as_ref(),
+            self.capacity_changed,
+            notify_one,
+            "activity_offer_capacity",
+            ResourceKey::Named {
+                domain: "component".into(),
+                key: "activity_discovery".into()
+            },
+            vec![ResourceKey::Shard(home.id)],
+            Rediscovery::Pass("DiscoveryPass::run_once".into()),
+        );
     }
 
     fn watch_locked(&self, inner: &mut ActivityBrokerState, home: &QueueHome) {
@@ -2567,7 +2751,15 @@ impl InMemoryActivityBroker {
             .acquisitions
             .entry((home.id, home.generation))
             .or_insert_with(|| {
-                self.retirement_changed.notify_one();
+                tokeira_storage::notify_hint!(
+                    self.hint_gate.as_ref(),
+                    self.retirement_changed,
+                    notify_one,
+                    "activity_offer_retirement",
+                    ResourceKey::Shard(home.id),
+                    vec![ResourceKey::Shard(home.id)],
+                    Rediscovery::Pass("DiscoveryPass::run_once".into()),
+                );
                 home.clone()
             });
     }
@@ -2587,6 +2779,9 @@ impl InMemoryActivityBroker {
 
     /// Own and join cancellation/deadline watchers independently of discovery.
     /// The runtime's shutdown tracker owns this loop and therefore its child work.
+    /// Registration has no periodic retry: a lost wake can retain acquisition
+    /// bookkeeping until another wake or shutdown. The discovery pass still
+    /// expires offers and rereads durable dispatch rows without these watchers.
     pub(crate) async fn run_retirement(
         self,
         registry: crate::activity_discovery::ActivityDiscoveryRegistry,
@@ -2609,10 +2804,13 @@ impl InMemoryActivityBroker {
             }
             for (scope, home) in homes {
                 if watching.insert(scope) {
-                    watchers.spawn(async move {
+                    let watcher = async move {
                         let reason = home.retired().await;
                         (home, reason)
-                    });
+                    };
+                    #[cfg(feature = "test-support")]
+                    let watcher = self.hint_tasks.scope_child(watcher);
+                    watchers.spawn(watcher);
                 }
             }
             tokio::select! {
@@ -2698,7 +2896,21 @@ impl InMemoryActivityBroker {
         let mut inner = self.inner.lock().await;
         let removed = inner.offers.retire(home, queue);
         Self::forget_offers(&mut inner, &removed);
-        self.capacity_changed.notify_one();
+        tokeira_storage::notify_hint!(
+            self.hint_gate.as_ref(),
+            self.capacity_changed,
+            notify_one,
+            "activity_offer_capacity",
+            ResourceKey::Named {
+                domain: "component".into(),
+                key: "activity_discovery".into()
+            },
+            vec![
+                ResourceKey::Shard(home.id),
+                ResourceKey::Queue(queue.clone())
+            ],
+            Rediscovery::Pass("DiscoveryPass::run_once".into()),
+        );
     }
 
     /// Share the process-local worker-compute observation sink with broker clones.
@@ -2863,7 +3075,15 @@ impl InMemoryActivityBroker {
         Self::emit_queue_depth(&inner, target);
         let wake = inner.wakes.entry(target.clone()).or_default().clone();
         drop(inner);
-        wake.notify_waiters();
+        tokeira_storage::notify_hint!(
+            self.hint_gate.as_ref(),
+            wake,
+            notify_waiters,
+            "activity_poller",
+            ResourceKey::Queue(target.clone()),
+            vec![ResourceKey::Queue(target.clone())],
+            Rediscovery::Pass("DiscoveryPass::run_once".into()),
+        );
     }
 
     /// Snapshot live-ready unversioned activities for authoritative rerouting.
@@ -2949,16 +3169,34 @@ impl InMemoryActivityBroker {
             inner.ready.insert(source.clone(), kept);
         }
         Self::emit_queue_depth(&inner, &source);
-        let wakes: Vec<Arc<Notify>> = destinations
+        let wakes: Vec<_> = destinations
             .iter()
             .map(|queue| {
                 Self::emit_queue_depth(&inner, queue);
-                inner.wakes.entry(queue.clone()).or_default().clone()
+                let wake = inner.wakes.entry(queue.clone()).or_default().clone();
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    (queue.clone(), wake)
+                }
+                #[cfg(not(any(test, feature = "test-support")))]
+                {
+                    wake
+                }
             })
             .collect();
         drop(inner);
         for wake in wakes {
-            wake.notify_waiters();
+            #[cfg(any(test, feature = "test-support"))]
+            let (queue, wake) = wake;
+            tokeira_storage::notify_hint!(
+                self.hint_gate.as_ref(),
+                wake,
+                notify_waiters,
+                "activity_poller",
+                ResourceKey::Queue(queue.clone()),
+                vec![ResourceKey::Queue(queue)],
+                Rediscovery::Pass("DiscoveryPass::run_once".into()),
+            );
         }
     }
 
@@ -3219,6 +3457,13 @@ impl InMemoryActivityBroker {
             }
         }
 
+        #[cfg(any(test, feature = "test-support"))]
+        let hint_work = self.hint_gate.as_ref().map(|_| {
+            vec![
+                ResourceKey::Queue(queue.clone()),
+                ResourceKey::Run(task.run_key),
+            ]
+        });
         inner.ready.entry(task.queue.clone()).or_default().insert(
             order,
             TimestampedActivityTask {
@@ -3237,7 +3482,15 @@ impl InMemoryActivityBroker {
                 .record_add(observation.queue_key());
             let _ = self.policy.observation_sink().try_observe(observation);
         }
-        wake.notify_waiters();
+        tokeira_storage::notify_hint!(
+            self.hint_gate.as_ref(),
+            wake,
+            notify_waiters,
+            "activity_poller",
+            hint_work.as_ref().expect("gate retained resources")[0].clone(),
+            hint_work.expect("gate retained resources"),
+            Rediscovery::Pass("DiscoveryPass::run_once".into()),
+        );
     }
 
     /// Long-poll for an activity task on `queue`.

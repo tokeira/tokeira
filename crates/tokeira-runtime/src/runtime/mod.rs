@@ -893,6 +893,8 @@ where
             repo.placement_ready() && repo.outbound_ready(),
             "prepare_execution_placement and outbound-recovery preparation must complete before runtime construction"
         );
+        #[cfg(feature = "test-support")]
+        let hint_gate = construction.hint_gate().cloned();
         let identities = construction.identities;
         let shard_count = shard_count.max(1);
         let shard_owner = Arc::new(RwLock::new(ShardOwner::new(shard_count)));
@@ -903,18 +905,58 @@ where
         let broker = InMemoryBroker::with_discovery(homes.clone()).with_clock(clock.clone());
         let activity_broker = InMemoryActivityBroker::with_discovery(homes.clone())
             .with_identity_source(identities.clone());
+        #[cfg(feature = "test-support")]
+        let broker = broker.with_hint_gate(hint_gate.clone(), construction.tasks.clone());
+        #[cfg(feature = "test-support")]
+        let activity_broker =
+            activity_broker.with_hint_gate(hint_gate.clone(), construction.tasks.clone());
         let activity_discovery = crate::activity_discovery::ActivityDiscoveryRegistry::default();
-        let discovery = (crate::discovery::DiscoveryRegistry::default(), homes);
+        #[cfg(feature = "test-support")]
+        let activity_discovery = activity_discovery.with_hint_gate(hint_gate.clone());
+        let workflow_discovery = crate::discovery::DiscoveryRegistry::default();
+        #[cfg(feature = "test-support")]
+        let workflow_discovery = workflow_discovery.with_hint_gate(hint_gate.clone());
+        let discovery = (workflow_discovery, homes);
         let needs_recovery = seed_default_shard && !repo.recovery_is_empty();
         let (startup_tx, startup) =
             tokio::sync::watch::channel((!needs_recovery).then_some(Ok(())));
         let workflow_timeout_tracking = WorkflowTimeoutTrackingState::default();
         let wft_timeout_tracking = WftTimeoutTrackingState::default();
+        #[cfg(feature = "test-support")]
+        let wft_timeout_tracking = wft_timeout_tracking.with_hint_gate(hint_gate.clone());
         let close_attempt_tracking =
             Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
         let activity_tracking = ActivityTrackingState::default();
         let nexus_timeout_tracking = NexusTimeoutTrackingState::default();
         let completion_callback_tracking = CompletionCallbackTrackingState::default();
+        #[cfg(feature = "test-support")]
+        {
+            shard_owner
+                .read()
+                .expect("shard owner lock poisoned")
+                .timer_wake
+                .set_hint_gate(hint_gate.clone());
+            workflow_timeout_tracking.wake.set_hint_gate(
+                hint_gate.clone(),
+                "workflow_deadline",
+                "WorkflowTimeoutPass::run_once",
+            );
+            activity_tracking.wake.set_hint_gate(
+                hint_gate.clone(),
+                "activity_deadline",
+                "ActivityTimeoutPass::run_once",
+            );
+            nexus_timeout_tracking.wake.set_hint_gate(
+                hint_gate.clone(),
+                "nexus_deadline",
+                "scan_nexus_timeouts_at",
+            );
+            completion_callback_tracking.wake.set_hint_gate(
+                hint_gate.clone(),
+                "completion_callback_deadline",
+                "scan_completion_callbacks_at",
+            );
+        }
         let NexusCompletionDeps {
             client: nexus_completion_client,
             config: nexus_completion_config,
@@ -928,6 +970,8 @@ where
         let background = !runtime_shutdown.is_manual();
         let nexus_task_broker =
             NexusTaskBroker::default().with_stack(identities.clone(), runtime_shutdown.clone());
+        #[cfg(feature = "test-support")]
+        let nexus_task_broker = nexus_task_broker.with_hint_gate(hint_gate.clone());
         #[cfg(feature = "test-support")]
         let pass_configs = (
             timer_config.clone(),
@@ -1020,6 +1064,8 @@ where
                 .with_namespace_resolver(namespace_resolver.clone())
                 .with_worker_deployment_registry(worker_deployment_registry.clone())
                 .with_clock(clock.clone());
+                #[cfg(feature = "test-support")]
+                let publisher = publisher.with_hint_gate(hint_gate.clone());
                 #[cfg(test)]
                 let publisher = {
                     let mut publisher = publisher;
@@ -1127,6 +1173,8 @@ where
             ))
         });
         let (purger, purger_queue) = crate::purge::RunPurger::new();
+        #[cfg(feature = "test-support")]
+        purger.set_hint_gate(hint_gate.clone(), runtime_shutdown.clone());
         if background {
             let _purger_task = runtime_shutdown.spawn(crate::purge::run_purger(
                 repo.clone(),
@@ -1195,6 +1243,9 @@ where
         .with_namespace_resolver(namespace_resolver.clone())
         .with_worker_deployment_registry(worker_deployment_registry.clone())
         .with_clock(clock.clone());
+        #[cfg(feature = "test-support")]
+        let completion_scanner_publisher =
+            completion_scanner_publisher.with_hint_gate(hint_gate.clone());
         #[cfg(test)]
         let completion_scanner_publisher = {
             let mut publisher = completion_scanner_publisher;

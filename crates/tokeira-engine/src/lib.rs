@@ -3876,6 +3876,8 @@ where
 {
     #[cfg(any(test, feature = "test-support"))]
     let store_hook = construction.store_hook().cloned();
+    #[cfg(feature = "test-support")]
+    let hint_gate = construction.hint_gate().cloned();
     let background = construction.background_enabled();
     let identities = construction.identities().clone();
     // Construction spawns scanners and may seed an Active home. No runtime
@@ -3927,6 +3929,8 @@ where
     };
     let node_endpoint = configured_node_endpoint(&effective_config, advertised_addr);
     let history_waits = HistoryWaitRegistry::default();
+    #[cfg(feature = "test-support")]
+    let history_waits = history_waits.with_hint_gate(hint_gate.clone());
     let repo = Arc::new(HistoryNotifyingRepository::new(
         run_repository,
         history_waits.clone(),
@@ -3971,9 +3975,11 @@ where
     // The runtime owns execution orchestration, scanners, brokers, and all
     // run-local in-memory coordination such as buffered consistent queries.
     let schedule_store = Arc::new(ScheduleStore::default());
-    let task_queue_config_store = Arc::new(RepositoryBackedTaskQueueConfigStore::new(
-        task_queue_config_repository,
-    ));
+    let task_queue_config_store =
+        RepositoryBackedTaskQueueConfigStore::new(task_queue_config_repository);
+    #[cfg(feature = "test-support")]
+    let task_queue_config_store = task_queue_config_store.with_hint_gate(hint_gate.clone());
+    let task_queue_config_store = Arc::new(task_queue_config_store);
     // A server never fabricates an unset/default policy when durable state was
     // merely unavailable: hydrate must succeed before polls can be accepted.
     task_queue_config_store
@@ -4234,7 +4240,10 @@ where
             .context("worker-compute enabled without a controller repository")?;
         let (observation_sender, observation_receiver) =
             mpsc::channel(OBSERVATION_CHANNEL_CAPACITY);
-        let observation_sink = Arc::new(ChannelDemandObservationSink::new(observation_sender));
+        let observation_sink = ChannelDemandObservationSink::new(observation_sender);
+        #[cfg(feature = "test-support")]
+        let observation_sink = observation_sink.with_hint_gate(hint_gate.clone());
+        let observation_sink = Arc::new(observation_sink);
         runtime
             .broker()
             .set_demand_observation_sink(observation_sink.clone());
@@ -4246,12 +4255,13 @@ where
             .set_demand_observation_sink(observation_sink);
 
         let (reconcile_sender, reconcile_receiver) = mpsc::channel(RECONCILE_CHANNEL_CAPACITY);
+        let reconcile_sink = ChannelWorkerComputeReconcileSink::new(reconcile_sender);
+        #[cfg(feature = "test-support")]
+        let reconcile_sink = reconcile_sink.with_hint_gate(hint_gate.clone());
         runtime
             .deployment_registry()
             .expect("Worker Deployment repository was installed above")
-            .set_worker_compute_reconcile_sink(Arc::new(ChannelWorkerComputeReconcileSink::new(
-                reconcile_sender,
-            )));
+            .set_worker_compute_reconcile_sink(Arc::new(reconcile_sink));
 
         let catalog = Arc::new(WorkerComputeNamespaceCatalogAdapter::new(
             namespaces.clone(),
@@ -4632,7 +4642,10 @@ where
         check_registered_archetypes(&chasm_node_repo.distinct_archetypes().await?, &registry)
             .map_err(registry_start_error)?;
         let repair_nodes = chasm_node_repo.clone();
-        let dispatch_queue = Arc::new(tokeira_edge::chasm_activity::ActivityDispatchQueue::new());
+        let dispatch_queue = tokeira_edge::chasm_activity::ActivityDispatchQueue::new();
+        #[cfg(feature = "test-support")]
+        let dispatch_queue = dispatch_queue.with_hint_gate(hint_gate.clone());
+        let dispatch_queue = Arc::new(dispatch_queue);
         let multiplexer = Arc::new(tokeira_runtime::chasm::DispatchMultiplexer::default());
         // Standalone activities flow into the shared visibility index via the
         // engine→projection adapter, post-commit and off the correctness path
@@ -4656,6 +4669,8 @@ where
             Arc::new(move || i64::try_from(clock.now().unix_timestamp_nanos()).unwrap_or(i64::MAX))
         });
         chasm_engine = chasm_engine.with_clock(chasm_clock);
+        #[cfg(feature = "test-support")]
+        let chasm_engine = chasm_engine.with_hint_gate(hint_gate.clone());
         let chasm_engine = Arc::new(chasm_engine);
         let activity_config = tokeira_chasm_activity::ActivityConfig {
             enable_standalone: effective_config

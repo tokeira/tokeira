@@ -5,6 +5,9 @@
 //! child-workflow orchestration, external signal/cancel delivery, and Nexus
 //! operation scheduling.
 
+#[cfg(any(test, feature = "test-support"))]
+use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
+
 use tokeira_kernel::deadline_after;
 
 use std::{
@@ -175,6 +178,8 @@ pub struct RuntimeDispatchPublisher<R> {
     repo: Arc<R>,
     lanes: Arc<Mutex<Vec<LaneHandle>>>,
     lane_count: usize,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) hint_gate: Option<Arc<dyn HintGate>>,
     pub(crate) outbound_wake: Arc<tokio::sync::Notify>,
     pub(crate) outbound_transport: Arc<RwLock<Option<Arc<dyn crate::OutboundDeliveryTransport>>>>,
     nexus_client: Arc<dyn NexusHttpClient>,
@@ -219,6 +224,8 @@ impl<R> Clone for RuntimeDispatchPublisher<R> {
             repo: self.repo.clone(),
             lanes: self.lanes.clone(),
             lane_count: self.lane_count,
+            #[cfg(any(test, feature = "test-support"))]
+            hint_gate: self.hint_gate.clone(),
             outbound_wake: self.outbound_wake.clone(),
             outbound_transport: self.outbound_transport.clone(),
             nexus_client: self.nexus_client.clone(),
@@ -269,6 +276,8 @@ where
             repo,
             lanes,
             lane_count,
+            #[cfg(any(test, feature = "test-support"))]
+            hint_gate: None,
             outbound_wake: Arc::new(tokio::sync::Notify::new()),
             outbound_transport: Arc::new(RwLock::new(None)),
             nexus_client,
@@ -439,6 +448,13 @@ where
         resolver: Option<Arc<dyn NexusNamespaceResolver>>,
     ) -> Self {
         self.namespace_resolver = resolver;
+        self
+    }
+
+    /// Attach before cloning so child producers inherit only this stack's gate.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn with_hint_gate(mut self, gate: Option<Arc<dyn HintGate>>) -> Self {
+        self.hint_gate = gate;
         self
     }
 
@@ -1144,7 +1160,21 @@ where
     ) -> Result<()> {
         // This hint shortens the normal path. Discovery remains sufficient when
         // the whole publication is lost, including operation-free source closes.
-        self.outbound_wake.notify_one();
+        tokeira_storage::notify_hint!(
+            self.hint_gate.as_ref(),
+            self.outbound_wake,
+            notify_one,
+            "outbound_publication",
+            ResourceKey::Named {
+                domain: "component".into(),
+                key: "outbound".into()
+            },
+            vec![
+                ResourceKey::Run(run_key),
+                ResourceKey::Shard(execution_home)
+            ],
+            Rediscovery::Pass("OutboundPass::run_once".into())
+        );
         for op in ops {
             match op {
                 DispatchOp::EnqueueWorkflowTask {

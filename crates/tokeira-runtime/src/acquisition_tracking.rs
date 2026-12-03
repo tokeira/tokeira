@@ -89,6 +89,7 @@ impl<K: Clone + Eq + Hash, V: Clone> AcquisitionEntries<K, V> {
     fn changed_deadline(
         &self,
         value: &V,
+        #[cfg(any(test, feature = "test-support"))] home: ShardId,
         owner: Option<&ShardOwner>,
         acquisition: Option<&ShardAcquisition>,
     ) {
@@ -96,9 +97,11 @@ impl<K: Clone + Eq + Hash, V: Clone> AcquisitionEntries<K, V> {
             let active = owner.is_none_or(|owner| {
                 acquisition.is_some_and(|acquisition| owner.acquisition_active(acquisition))
             });
-            index
-                .wake
-                .changed(if active { (index.due)(value) } else { None });
+            index.wake.changed(
+                if active { (index.due)(value) } else { None },
+                #[cfg(any(test, feature = "test-support"))]
+                || vec![tokeira_storage::test_hooks::ResourceKey::Shard(home)],
+            );
         }
     }
 
@@ -146,9 +149,11 @@ impl<K: Clone + Eq + Hash, V: Clone> AcquisitionEntries<K, V> {
         }
         entry.refresh_pending = true;
         if let Some(index) = &self.deadlines {
-            index
-                .wake
-                .changed(Some(time::PrimitiveDateTime::MIN.assume_utc()));
+            index.wake.changed(
+                Some(time::PrimitiveDateTime::MIN.assume_utc()),
+                #[cfg(any(test, feature = "test-support"))]
+                || vec![tokeira_storage::test_hooks::ResourceKey::Shard(entry.home)],
+            );
         }
     }
 
@@ -361,7 +366,13 @@ impl<K: Clone + Eq + Hash, V: Clone> AcquisitionEntries<K, V> {
             .values
             .get(&key)
             .is_some_and(|entry| entry.refresh_pending);
-        self.changed_deadline(&value, owner.as_deref(), acquisition.as_ref());
+        self.changed_deadline(
+            &value,
+            #[cfg(any(test, feature = "test-support"))]
+            home,
+            owner.as_deref(),
+            acquisition.as_ref(),
+        );
         inner.values.insert(
             key,
             Tracked {
@@ -407,7 +418,13 @@ impl<K: Clone + Eq + Hash, V: Clone> AcquisitionEntries<K, V> {
         entry.revision = entries.revision;
         let result = update(&mut entry.value);
         entry.deadline_pending = self.deadlines.is_some();
-        self.changed_deadline(&entry.value, owner.as_deref(), entry.acquisition.as_ref());
+        self.changed_deadline(
+            &entry.value,
+            #[cfg(any(test, feature = "test-support"))]
+            entry.home,
+            owner.as_deref(),
+            entry.acquisition.as_ref(),
+        );
         Some(result)
     }
 
@@ -439,7 +456,13 @@ impl<K: Clone + Eq + Hash, V: Clone> AcquisitionEntries<K, V> {
             .expect("tracking revision exhausted");
         entry.revision = entries.revision;
         entry.deadline_pending = self.deadlines.is_some();
-        self.changed_deadline(&entry.value, owner.as_deref(), entry.acquisition.as_ref());
+        self.changed_deadline(
+            &entry.value,
+            #[cfg(any(test, feature = "test-support"))]
+            entry.home,
+            owner.as_deref(),
+            entry.acquisition.as_ref(),
+        );
         true
     }
 

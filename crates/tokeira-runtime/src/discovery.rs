@@ -4,6 +4,9 @@
 //! across one-page scheduler slices, including pages with no admissible rows.
 //! Demand and offers are volatile; only the authoritative start can consume work.
 
+#[cfg(any(test, feature = "test-support"))]
+use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
+
 use std::{
     collections::{BTreeMap, HashMap},
     fmt::Debug,
@@ -318,6 +321,8 @@ struct RegistryState {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DiscoveryRegistry {
+    #[cfg(any(test, feature = "test-support"))]
+    hint_gate: Option<Arc<dyn HintGate>>,
     #[cfg(test)]
     pub(crate) test_gate: Arc<crate::discovery::test_gate::TestPassGate>,
     state: Arc<Mutex<RegistryState>>,
@@ -352,11 +357,29 @@ impl Drop for PollDemandGuard {
             }
         }
         drop(state);
-        self.registry.wake.notify_one();
+        tokeira_storage::notify_hint!(
+            self.registry.hint_gate.as_ref(),
+            self.registry.wake,
+            notify_one,
+            "workflow_discovery_demand",
+            ResourceKey::Named {
+                domain: "component".into(),
+                key: "workflow_discovery".into()
+            },
+            vec![ResourceKey::Queue(self.queue.clone())],
+            Rediscovery::Pass("DiscoveryPass::run_once".into())
+        );
     }
 }
 
 impl DiscoveryRegistry {
+    /// Attach before cloning so child producers inherit only this stack's gate.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn with_hint_gate(mut self, gate: Option<Arc<dyn HintGate>>) -> Self {
+        self.hint_gate = gate;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn registered_ranges(&self) -> usize {
         self.state.lock().unwrap().ranges.len()
@@ -391,7 +414,15 @@ impl DiscoveryRegistry {
             .acquisitions
             .entry((home.id, home.generation))
             .or_insert_with(|| {
-                self.retirement_wake.notify_one();
+                tokeira_storage::notify_hint!(
+                    self.hint_gate.as_ref(),
+                    self.retirement_wake,
+                    notify_one,
+                    "workflow_discovery_retirement",
+                    ResourceKey::Shard(home.id),
+                    vec![ResourceKey::Shard(home.id)],
+                    Rediscovery::Pass("DiscoveryPass::run_once".into())
+                );
                 home.clone()
             });
         for key in &keys {
@@ -416,7 +447,18 @@ impl DiscoveryRegistry {
             registration.last_used = now;
         }
         drop(state);
-        self.wake.notify_one();
+        tokeira_storage::notify_hint!(
+            self.hint_gate.as_ref(),
+            self.wake,
+            notify_one,
+            "workflow_discovery_demand",
+            ResourceKey::Named {
+                domain: "component".into(),
+                key: "workflow_discovery".into()
+            },
+            vec![ResourceKey::Queue(queue.clone())],
+            Rediscovery::Pass("DiscoveryPass::run_once".into())
+        );
         PollDemandGuard {
             registry: self.clone(),
             keys,
@@ -529,7 +571,18 @@ impl DiscoveryRegistry {
             }
             !remove
         });
-        self.wake.notify_one();
+        tokeira_storage::notify_hint!(
+            self.hint_gate.as_ref(),
+            self.wake,
+            notify_one,
+            "workflow_discovery_capacity",
+            ResourceKey::Named {
+                domain: "component".into(),
+                key: "workflow_discovery".into()
+            },
+            vec![ResourceKey::Shard(home.id)],
+            Rediscovery::Pass("DiscoveryPass::run_once".into())
+        );
     }
 
     fn retire(&self, now: Instant) -> Vec<(QueueHome, QueueKey)> {

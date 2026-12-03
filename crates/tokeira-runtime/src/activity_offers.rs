@@ -4,6 +4,9 @@
 //! five seconds elapse. Per-offer release cells and per-acquisition reservation
 //! counters ensure delayed drops cannot affect replacement offers or generations.
 
+#[cfg(any(test, feature = "test-support"))]
+use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
+
 use std::{
     collections::HashMap,
     sync::{
@@ -64,6 +67,10 @@ pub(crate) struct ActivityOfferLease {
 
 #[derive(Debug)]
 struct LeaseRelease {
+    #[cfg(any(test, feature = "test-support"))]
+    hint_gate: Option<Arc<dyn HintGate>>,
+    #[cfg(any(test, feature = "test-support"))]
+    run: RunKey,
     released: Arc<AtomicBool>,
     wake: Arc<Notify>,
 }
@@ -71,7 +78,18 @@ struct LeaseRelease {
 impl Drop for LeaseRelease {
     fn drop(&mut self) {
         self.released.store(true, Ordering::Release);
-        self.wake.notify_one();
+        tokeira_storage::notify_hint!(
+            self.hint_gate.as_ref(),
+            self.wake,
+            notify_one,
+            "activity_offer_release",
+            ResourceKey::Named {
+                domain: "component".into(),
+                key: "activity_discovery".into()
+            },
+            vec![ResourceKey::Run(self.run)],
+            Rediscovery::Pass("DiscoveryPass::run_once".into())
+        );
     }
 }
 
@@ -114,6 +132,8 @@ struct ReservationCounter {
 
 #[derive(Debug, Default)]
 pub(crate) struct ActivityOffers {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) hint_gate: Option<Arc<dyn HintGate>>,
     retained: HashMap<ActivityIncarnation, RetainedOffer>,
     reserved: HashMap<(ShardId, u64), ReservationCounter>,
     next_serial: u64,
@@ -352,6 +372,10 @@ impl ActivityOffers {
         entry.expires_at = now + OFFER_LEASE;
         Some(ActivityOfferLease {
             _release: Arc::new(LeaseRelease {
+                #[cfg(any(test, feature = "test-support"))]
+                hint_gate: self.hint_gate.clone(),
+                #[cfg(any(test, feature = "test-support"))]
+                run: key.run_key,
                 released: entry.released.clone(),
                 wake,
             }),

@@ -2763,11 +2763,23 @@ pub async fn run_from_cli(cli: Cli) -> Result<()> {
 
 /// One bootstrap for every node: `tokeirad` serves no extension libraries, and a
 /// binary an application builds around `NodeBuilder` serves its own through it.
-// CLI output is intentional for --version, --dump-config and generated path config.
-#[allow(clippy::print_stdout)]
 pub(crate) async fn run_from_cli_with_extensions(
     cli: Cli,
     extensions: ChasmExtensions,
+) -> Result<()> {
+    serve_from_cli(cli, extensions, None).await
+}
+
+/// The bootstrap behind [`run_from_cli_with_extensions`]. When `listening` is
+/// given, it receives the gRPC listener's bound address once the stack serves,
+/// so a caller that configured port 0 learns the port the listener took. The
+/// command line passes none.
+// CLI output is intentional for --version, --dump-config and generated path config.
+#[allow(clippy::print_stdout)]
+async fn serve_from_cli(
+    cli: Cli,
+    extensions: ChasmExtensions,
+    listening: Option<oneshot::Sender<SocketAddr>>,
 ) -> Result<()> {
     if let Some(command) = cli.command {
         return match command {
@@ -2833,6 +2845,10 @@ pub(crate) async fn run_from_cli_with_extensions(
     ) = build_and_serve(addr, effective_config, extensions).await?;
     readiness.mark_started();
     info!("tokeirad gRPC server listening on {bound_addr}");
+    if let Some(listening) = listening {
+        // A caller that has stopped waiting doesn't stop the daemon.
+        let _ = listening.send(bound_addr);
+    }
 
     // Daemon-only signal handling. The embedded facade (`Engine`) deliberately
     // installs no handlers and no process observability: an embedded host owns
@@ -6843,15 +6859,12 @@ mod tests {
         std::fs::create_dir_all(&scratch).expect("create scratch dir");
         let snapshot_location = scratch.join("tokeirad.snapshot");
 
-        // Reserve a loopback port for the daemon config. The tiny window
-        // between drop and rebind is acceptable in a single-purpose test
-        // process.
-        let reserved = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve port");
-        let addr = reserved.local_addr().expect("reserved addr");
-        drop(reserved);
-
         let mut config = TokeiraConfig::default();
-        config.infrastructure.network.grpc_addr = addr.to_string();
+        // The daemon binds a port of its own choosing and reports it. A port
+        // reserved here and released for the daemon could be taken in between
+        // by a test running in another process, and the canary would then
+        // reach that test's server.
+        config.infrastructure.network.grpc_addr = "127.0.0.1:0".to_string();
         // Loopback-ephemeral Nexus completion listener, exactly as the
         // in-memory facade configures it, so parallel tests never collide.
         config.policy.nexus_completion.http_addr = "127.0.0.1:0".to_string();
@@ -6866,40 +6879,37 @@ mod tests {
         std::fs::write(&config_path, config.to_toml().expect("render config"))
             .expect("write config");
 
-        let mut daemon = tokio::spawn(run_from_cli(Cli {
-            command: None,
-            config: Some(config_path.display().to_string()),
-            dump_config: false,
-            version: false,
-            verbose: false,
-            json: false,
-        }));
+        let (listening_tx, listening_rx) = oneshot::channel();
+        let mut daemon = tokio::spawn(serve_from_cli(
+            Cli {
+                command: None,
+                config: Some(config_path.display().to_string()),
+                dump_config: false,
+                version: false,
+                verbose: false,
+                json: false,
+            },
+            ChasmExtensions::default(),
+            Some(listening_tx),
+        ));
 
-        // Connect-poll until the daemon serves. The retry interval is a
-        // polling cadence against an external TCP bind (the one boundary a
-        // channel cannot observe), bounded by the deadline; a daemon that
-        // exits early fails the wait immediately with its own error.
-        let target = format!("http://{addr}");
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-        let mut client = loop {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "daemon must start serving"
-            );
+        // Wait for the daemon to report the address it serves on, bounded by
+        // the deadline; a daemon that exits early fails the wait with its own
+        // error.
+        let addr = tokio::time::timeout(std::time::Duration::from_secs(20), async {
             tokio::select! {
-                result = &mut daemon => {
-                    panic!("daemon exited before serving: {result:?}");
-                }
-                connected = WorkflowServiceClient::connect(target.clone()) => {
-                    match connected {
-                        Ok(client) => break client,
-                        Err(_) => {
-                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        }
-                    }
-                }
+                result = &mut daemon => panic!("daemon exited before serving: {result:?}"),
+                listening = listening_rx => match listening {
+                    Ok(addr) => addr,
+                    Err(_) => panic!("daemon exited before serving: {:?}", (&mut daemon).await),
+                },
             }
-        };
+        })
+        .await
+        .expect("daemon must start serving");
+        let mut client = WorkflowServiceClient::connect(format!("http://{addr}"))
+            .await
+            .expect("connect to the daemon");
         client
             .start_workflow_execution(StartWorkflowExecutionRequest {
                 namespace: "default".to_owned(),

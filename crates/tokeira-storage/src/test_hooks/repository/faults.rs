@@ -55,7 +55,8 @@ pub(super) fn error(fault: StoreFault) -> anyhow::Error {
     }
 }
 
-pub(super) fn raw<T>(fault: StoreFault) -> Result<T> {
+/// Preserve the SQLx SQLSTATE or I/O cause returned by ordinary DSQL operations.
+pub fn raw<T>(fault: StoreFault) -> Result<T> {
     Err(error(fault))
 }
 

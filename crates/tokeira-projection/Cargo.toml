@@ -35,12 +35,15 @@ uuid.workspace = true
 
 [features]
 default = []
+test-support = ["tokeira-storage/test-support"]
 dsql = ["dep:sqlx", "tokeira-storage/dsql"]
 # The live suites build the DSQL store from a URL, which only storage's
 # integration feature exposes.
 dsql-integration = ["dsql", "tokeira-storage/dsql-integration"]
 
 [dev-dependencies]
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "time", "uuid"] }
+tokeira-storage = { path = "../tokeira-storage", features = ["test-support"] }
 metrics-util.workspace = true
 proptest = "1"
 

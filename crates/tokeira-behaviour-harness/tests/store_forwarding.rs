@@ -140,7 +140,7 @@ fn assert_forwarding(
             actual, *expected,
             "{adapter} must explicitly implement every {name} method"
         );
-        if adapter == "HookedRepository" {
+        if adapter.starts_with("Hooked") {
             for item in &item.items {
                 if let ImplItem::Fn(method) = item {
                     assert_eq!(
@@ -166,6 +166,17 @@ fn repository_adapters_forward_every_declared_method() {
     declarations.extend(traits(include_str!(
         "../../tokeira-storage/src/worker_compute.rs"
     )));
+    declarations.extend(traits(include_str!(
+        "../../tokeira-projection/src/store.rs"
+    )));
+    declarations.extend(traits(include_str!("../../tokeira-projection/src/sink.rs")));
+    declarations.extend(traits(include_str!(
+        "../../tokeira-edge/src/namespace_cache.rs"
+    )));
+    declarations.extend(traits(include_str!(
+        "../../tokeira-edge/src/operator_service.rs"
+    )));
+    declarations.extend(traits(include_str!("../../tokeira-runtime/src/nexus.rs")));
     assert_forwarding(api, "Arc", &declarations);
     assert_forwarding(
         include_str!("../../tokeira-edge/src/history_wait.rs"),
@@ -182,6 +193,21 @@ fn repository_adapters_forward_every_declared_method() {
     ] {
         hooked.extend(assert_forwarding(source, "HookedRepository", &declarations));
     }
+    hooked.extend(assert_forwarding(
+        include_str!("../../tokeira-projection/src/test_hooks.rs"),
+        "HookedVisibility",
+        &declarations,
+    ));
+    hooked.extend(assert_forwarding(
+        include_str!("../../tokeira-edge/src/store_hooks.rs"),
+        "HookedControlPlane",
+        &declarations,
+    ));
+    hooked.extend(assert_forwarding(
+        include_str!("../../tokeira-runtime/src/nexus_store_hooks.rs"),
+        "HookedNexusEndpoints",
+        &declarations,
+    ));
     assert_eq!(
         hooked,
         [
@@ -192,7 +218,12 @@ fn repository_adapters_forward_every_declared_method() {
             "WorkerDeploymentRepository",
             "WorkerTaskProvenanceStore",
             "ChasmNodeRepository",
-            "WorkerComputeRepository"
+            "WorkerComputeRepository",
+            "VisibilityStore",
+            "ProjectionSink",
+            "NamespaceCache",
+            "OperatorApi",
+            "NexusEndpointStore"
         ]
         .map(String::from)
         .into()

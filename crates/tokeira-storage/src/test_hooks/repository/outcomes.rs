@@ -7,7 +7,8 @@ use crate::{
 };
 use tokeira_kernel::WorkflowState;
 
-pub(super) fn completion(outcome: StoreOutcome) -> StoreCompletion {
+/// Describe an outcome with no authoritative run writes or injected failure.
+pub fn completion(outcome: StoreOutcome) -> StoreCompletion {
     StoreCompletion {
         outcome,
         applied_runs: Vec::new(),
@@ -15,7 +16,8 @@ pub(super) fn completion(outcome: StoreOutcome) -> StoreCompletion {
         returned_error: None,
     }
 }
-pub(super) fn applied<T>(_: &T) -> StoreCompletion {
+/// Successful opaque operations cannot supply more specific effect receipts.
+pub fn applied<T>(_: &T) -> StoreCompletion {
     completion(StoreOutcome::Applied)
 }
 pub(super) fn error(error: &anyhow::Error) -> StoreCompletion {

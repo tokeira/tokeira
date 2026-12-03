@@ -45,6 +45,8 @@ pub mod membership;
 pub mod metrics;
 pub mod nexus;
 pub mod nexus_http;
+#[cfg(any(test, feature = "test-support"))]
+pub mod nexus_store_hooks;
 mod outbound;
 pub use outbound::delivery::{
     DeliveryPhase, OutboundDeliveryOutcome, OutboundDeliveryReference, OutboundDeliveryTransport,

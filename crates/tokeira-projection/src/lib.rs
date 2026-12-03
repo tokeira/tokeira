@@ -15,6 +15,8 @@ pub mod rollup;
 pub mod sink;
 pub mod store;
 pub mod system_attrs;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_hooks;
 pub mod types;
 pub mod visibility_api;
 pub mod visibility_sink;

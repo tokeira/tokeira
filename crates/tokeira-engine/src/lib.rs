@@ -3569,7 +3569,7 @@ async fn build_in_memory_stack_with_construction(
     // no-hook fixtures retain the production repository type and forwarding cost.
     macro_rules! build {
         ($run_repository:expr, $deployments:expr, $compute:expr, $queues:expr,
-         $provenance:expr, $log:expr, $chasm:expr) => {
+         $provenance:expr, $log:expr, $chasm:expr, $visibility:expr, $sink:expr) => {
             build_service_stack_with_storage(
                 transport,
                 effective_config,
@@ -3579,11 +3579,8 @@ async fn build_in_memory_stack_with_construction(
                 $queues,
                 $provenance,
                 $log,
-                visibility_store.clone(),
-                {
-                    let visibility_store = visibility_store.clone();
-                    move || VisibilitySink::new(visibility_store.clone())
-                },
+                $visibility,
+                $sink,
                 None,
                 $chasm,
                 recover_self_assigned_shard,
@@ -3623,7 +3620,20 @@ async fn build_in_memory_stack_with_construction(
             Arc::new(repository.clone()),
             Arc::new(repository.clone()),
             repository,
-            chasm
+            chasm,
+            tokeira_projection::test_hooks::HookedVisibility::new(
+                visibility_store.clone(),
+                hook.clone()
+            ),
+            {
+                let visibility_store = visibility_store.clone();
+                move || {
+                    tokeira_projection::test_hooks::HookedVisibility::new(
+                        VisibilitySink::new(visibility_store.clone()),
+                        hook.clone(),
+                    )
+                }
+            }
         ))
         .await;
     }
@@ -3634,7 +3644,12 @@ async fn build_in_memory_stack_with_construction(
         Arc::new(store.clone()),
         worker_task_provenance,
         store,
-        chasm_node_repo
+        chasm_node_repo,
+        visibility_store.clone(),
+        {
+            let visibility_store = visibility_store.clone();
+            move || VisibilitySink::new(visibility_store.clone())
+        }
     )
     .await
 }
@@ -3843,6 +3858,8 @@ where
     V: VisibilityStore + Clone + 'static,
     F: Fn() -> S + Clone + Send + Sync + 'static,
 {
+    #[cfg(any(test, feature = "test-support"))]
+    let store_hook = construction.store_hook().cloned();
     let background = construction.background_enabled();
     let identities = construction.identities().clone();
     // Construction spawns scanners and may seed an Active home. No runtime
@@ -3903,6 +3920,14 @@ where
 
     // Bootstrap edge-facing namespace/operator state.
     let namespaces = Arc::new(InMemoryNamespaceCache::new());
+    #[cfg(any(test, feature = "test-support"))]
+    let namespaces: Arc<dyn NamespaceCache> = match store_hook.as_ref() {
+        Some(hook) => Arc::new(tokeira_edge::store_hooks::HookedControlPlane::new(
+            namespaces,
+            hook.clone(),
+        )),
+        None => namespaces,
+    };
     namespaces.insert(default_namespace).await?;
     // The Nexus endpoint store is the single source of truth shared by runtime
     // dispatch resolution and the OperatorService endpoint-admin CRUD. Seeded empty;
@@ -3913,6 +3938,16 @@ where
         identities.clone(),
     )
     .await?;
+    #[cfg(any(test, feature = "test-support"))]
+    let nexus_store: Arc<dyn tokeira_runtime::NexusEndpointStore> = match store_hook.as_ref() {
+        Some(hook) => Arc::new(
+            tokeira_runtime::nexus_store_hooks::HookedNexusEndpoints::new(
+                nexus_store,
+                hook.clone(),
+            ),
+        ),
+        None => nexus_store,
+    };
     let nexus_registry = NexusEndpointRegistry::new(nexus_store.clone());
     let nexus_http_client: Arc<dyn tokeira_runtime::NexusHttpClient> =
         Arc::new(HttpNexusClient::new());
@@ -4406,6 +4441,14 @@ where
         )
         .with_declared_search_attributes(declared.clone()),
     );
+    #[cfg(any(test, feature = "test-support"))]
+    let operator_api: Arc<dyn OperatorApi> = match store_hook.as_ref() {
+        Some(hook) => Arc::new(tokeira_edge::store_hooks::HookedControlPlane::new(
+            operator_api,
+            hook.clone(),
+        )),
+        None => operator_api,
+    };
 
     // One projector per partition in the deployment: this node runs a partition's
     // projector while it holds the partition's home bundle, as it serves the

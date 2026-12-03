@@ -4,6 +4,9 @@
 //! and registry, timeout tracking state, and the background scanner that
 //! detects timed-out Nexus operations.
 
+#[cfg(any(test, feature = "test-support"))]
+use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
+
 use tokeira_kernel::deadline_after;
 
 use std::{
@@ -1193,6 +1196,8 @@ impl NexusQueueKey {
 
 #[derive(Clone)]
 pub struct NexusTaskBroker {
+    #[cfg(any(test, feature = "test-support"))]
+    hint_gate: Option<Arc<dyn HintGate>>,
     identities: Arc<dyn tokeira_types::IdentitySource>,
     shutdown: Option<crate::RuntimeShutdownHandle>,
     inner: Arc<AsyncMutex<NexusBrokerState>>,
@@ -1219,6 +1224,8 @@ impl std::fmt::Debug for NexusTaskBroker {
 impl Default for NexusTaskBroker {
     fn default() -> Self {
         Self {
+            #[cfg(any(test, feature = "test-support"))]
+            hint_gate: None,
             identities: Arc::new(tokeira_types::RandomIdentities),
             shutdown: None,
             inner: Arc::new(AsyncMutex::new(NexusBrokerState::default())),
@@ -1270,6 +1277,14 @@ enum NexusTakeOutcome {
     Empty,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+fn nexus_hint_queue(key: &NexusQueueKey) -> ResourceKey {
+    ResourceKey::Named {
+        domain: "nexus-queue".into(),
+        key: format!("{key:?}"),
+    }
+}
+
 fn nexus_config_key(key: &NexusQueueKey) -> TaskQueueConfigKey {
     TaskQueueConfigKey {
         namespace_id: key.namespace_id,
@@ -1311,6 +1326,13 @@ impl Drop for NexusWaiterGuard {
 }
 
 impl NexusTaskBroker {
+    /// Attach before cloning so Nexus delivery shares the manual stack's gate.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn with_hint_gate(mut self, gate: Option<Arc<dyn HintGate>>) -> Self {
+        self.hint_gate = gate;
+        self
+    }
+
     /// Keep task-token identities and cancellation cleanup in the stack boundary.
     pub(crate) fn with_stack(
         mut self,
@@ -1470,6 +1492,8 @@ impl NexusTaskBroker {
             .copied()
             .unwrap_or(0)
             > 0;
+        #[cfg(any(test, feature = "test-support"))]
+        let hint_queue = self.hint_gate.as_ref().map(|_| nexus_hint_queue(&key));
         let mut inner = self.inner.lock().await;
         if let Some(authority) = &authority {
             // Local suppression lasts only for a bounded worker attempt. Losing
@@ -1553,7 +1577,18 @@ impl NexusTaskBroker {
                 .clone();
             let _ = sink.try_observe(observation);
         }
-        wake.notify_waiters();
+        tokeira_storage::notify_hint!(
+            self.hint_gate.as_ref(),
+            wake,
+            notify_waiters,
+            "nexus_poller",
+            hint_queue.clone().expect("gate retained queue"),
+            vec![
+                hint_queue.expect("gate retained queue"),
+                ResourceKey::Run(run_key)
+            ],
+            Rediscovery::Recheck("NexusTaskBroker::poll_versioned_for_worker (next poll)".into()),
+        );
     }
 
     /// Publish a caller-facing HTTP task and return its delivery lease.
@@ -1640,6 +1675,8 @@ impl NexusTaskBroker {
             task_id: task_id.clone(),
         };
         let key = NexusQueueKey::unversioned(namespace_id, task_queue);
+        #[cfg(any(test, feature = "test-support"))]
+        let hint_queue = self.hint_gate.as_ref().map(|_| nexus_hint_queue(&key));
         let mut inner = self.inner.lock().await;
         inner.outstanding.insert(
             task_id.clone(),
@@ -1660,7 +1697,21 @@ impl NexusTaskBroker {
             });
         let wake = inner.wakes.entry(key).or_default().clone();
         drop(inner);
-        wake.notify_waiters();
+        tokeira_storage::notify_hint!(
+            self.hint_gate.as_ref(),
+            wake,
+            notify_waiters,
+            "nexus_poller",
+            hint_queue.clone().expect("gate retained queue"),
+            vec![
+                hint_queue.expect("gate retained queue"),
+                ResourceKey::Named {
+                    domain: "worker-compute-action".into(),
+                    key: action_id.to_string(),
+                }
+            ],
+            Rediscovery::Recheck("NexusTaskBroker::poll_versioned_for_worker (next poll)".into()),
+        );
         NexusWorkerComputeDispatchLease {
             task_id: Some(task_id),
             action_id,
@@ -2870,6 +2921,10 @@ pub(crate) async fn run_nexus_timeout_scanner<R>(
 #[cfg(test)]
 #[path = "nexus_deadline_tests.rs"]
 mod deadline_tests;
+
+#[cfg(test)]
+#[path = "nexus_hint_tests.rs"]
+mod hint_tests;
 
 #[cfg(test)]
 mod tests {

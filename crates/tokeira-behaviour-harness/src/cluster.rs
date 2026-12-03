@@ -26,7 +26,7 @@ use tokeira_proto::{common, history::HistoryEvent, taskqueue, workflowservice as
 use tokeira_runtime::{
     RuntimeShutdownHandle,
     test_clock::TestClock,
-    test_hooks::{StoreHook, TaskIdentity, TaskKey, TaskSegment, in_task},
+    test_hooks::{HintGate, StoreHook, TaskIdentity, TaskKey, TaskSegment, in_task},
 };
 use tokeira_types::SeededIdentities;
 use tokio::{
@@ -137,8 +137,17 @@ impl TestCluster {
         seed: u64,
         hook: Option<Arc<dyn StoreHook>>,
     ) -> Result<Self, HarnessError> {
+        Self::with_hooks(scenario, seed, hook, None).await
+    }
+
+    async fn with_hooks(
+        scenario: &Scenario,
+        seed: u64,
+        hook: Option<Arc<dyn StoreHook>>,
+        gate: Option<Arc<dyn HintGate>>,
+    ) -> Result<Self, HarnessError> {
         let key = task_key(scenario, seed, "construction", 0);
-        in_task(key, Box::pin(Self::build(scenario, seed, hook)))
+        in_task(key, Box::pin(Self::build(scenario, seed, hook, gate)))
             .await
             .map_err(|mut error| {
                 error.context = Some(Box::new(FailureContext {
@@ -157,6 +166,7 @@ impl TestCluster {
         scenario: &Scenario,
         seed: u64,
         hook: Option<Arc<dyn StoreHook>>,
+        gate: Option<Arc<dyn HintGate>>,
     ) -> Result<Self, HarnessError> {
         scenario.validate()?;
         if tokio::runtime::Handle::current().runtime_flavor()
@@ -179,10 +189,12 @@ impl TestCluster {
             eager_activities: scenario.setup.mode.eager_activities,
             standalone_activities: scenario.setup.mode.standalone_activities,
             store_hook: hook,
+            hint_gate: gate,
         };
         let built = if options.eager_activities
             || options.standalone_activities
             || options.store_hook.is_some()
+            || options.hint_gate.is_some()
         {
             drive(build_manual_stack_with_options(
                 clock.clone(),

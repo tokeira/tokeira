@@ -56,6 +56,8 @@ pub struct ManualOptions {
     /// Observe repository calls, with run/lease observation beneath the history
     /// notifier. Callers must scope construction, requests and passes under task keys.
     pub store_hook: Option<Arc<dyn tokeira_storage::test_hooks::StoreHook>>,
+    /// Observe, retain or drop disposable notifications within this stack only.
+    pub hint_gate: Option<Arc<dyn tokeira_storage::test_hooks::HintGate>>,
 }
 
 /// Build through the production graph with explicit fixture feature selection.
@@ -70,7 +72,8 @@ pub async fn build_manual_stack_with_options(
     let owner = TaskOwner::new(RuntimeShutdownHandle::manual());
     let construction =
         tokeira_runtime::construction::RuntimeConstruction::manual(identities, owner.observer())
-            .with_store_hook(options.store_hook);
+            .with_store_hook(options.store_hook)
+            .with_hint_gate(options.hint_gate);
     let result = super::build_in_memory_stack_with_construction(
         super::StackTransport::Embedded,
         Arc::new(config),

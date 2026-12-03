@@ -1,6 +1,9 @@
 //! Bounded scheduling shared by publication and recovery. Retries and fallback
 //! re-enter the scheduler, releasing their old destination's concurrency slot.
 
+#[cfg(any(test, feature = "test-support"))]
+use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
+
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
@@ -264,6 +267,8 @@ impl<O: SenderOffer> State<O> {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct WorkflowOfferSender {
+    #[cfg(any(test, feature = "test-support"))]
+    hint_gate: Option<Arc<dyn HintGate>>,
     state: Arc<Mutex<State>>,
     wake: Arc<Notify>,
     #[cfg(test)]
@@ -274,7 +279,11 @@ impl WorkflowOfferSender {
         delivery: Arc<WorkflowDelivery<R>>,
         sink: Arc<dyn RemoteWorkflowOfferSink>,
     ) -> Self {
-        let sender = Self::default();
+        let sender = Self {
+            #[cfg(any(test, feature = "test-support"))]
+            hint_gate: delivery.broker.hint_gate(),
+            ..Self::default()
+        };
         let _task = delivery
             .shutdown
             .spawn(run(sender.clone(), delivery.clone(), sink));
@@ -352,9 +361,27 @@ impl WorkflowOfferSender {
             .entry(work.scope())
             .or_insert_with(|| (work.acquisition.clone(), 0))
             .1 += 1;
+        #[cfg(any(test, feature = "test-support"))]
+        let hint_work = self.hint_gate.as_ref().map(|_| {
+            vec![
+                ResourceKey::Run(work.offer.hint.task.run_key),
+                ResourceKey::Shard(destination),
+            ]
+        });
         state.insert(work);
         drop(state);
-        self.wake.notify_one();
+        tokeira_storage::notify_hint!(
+            self.hint_gate.as_ref(),
+            self.wake,
+            notify_one,
+            "workflow_offer_sender",
+            ResourceKey::Named {
+                domain: "component".into(),
+                key: "workflow_offer_sender".into()
+            },
+            hint_work.expect("gate retained work"),
+            Rediscovery::Pass("DiscoveryPass::run_once".into())
+        );
         EnqueueOutcome::Queued
     }
 }
@@ -394,10 +421,10 @@ async fn run<R: RunRepository + 'static>(
                         cancel: acquisition.cancel.clone(),
                         deadline: acquisition.deadline.clone(),
                     };
-                    watchers.spawn(async move {
+                    watchers.spawn(delivery.shutdown.scope_child(async move {
                         home.retired().await;
                         scope
-                    })
+                    }))
                 });
             }
             while let Some(work) = state.take(Instant::now()) {

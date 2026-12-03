@@ -6,6 +6,9 @@
 //! notification registry keyed by `RunKey` and updates it from committed
 //! history-appending transitions.
 
+#[cfg(any(test, feature = "test-support"))]
+use tokeira_storage::test_hooks::{Hint, Rediscovery, ResourceKey};
+
 use std::{collections::HashMap, sync::Arc};
 
 use anyhow::Result;
@@ -27,6 +30,8 @@ use tokio::sync::{RwLock, watch};
 
 #[derive(Clone, Default)]
 pub struct HistoryWaitRegistry {
+    #[cfg(any(test, feature = "test-support"))]
+    hint_gate: Option<Arc<dyn tokeira_storage::test_hooks::HintGate>>,
     inner: Arc<RwLock<HashMap<RunKey, watch::Sender<i64>>>>,
 }
 
@@ -38,6 +43,16 @@ impl std::fmt::Debug for HistoryWaitRegistry {
 }
 
 impl HistoryWaitRegistry {
+    /// Attach the stack's notification gate before sharing this registry.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_hint_gate(
+        mut self,
+        gate: Option<Arc<dyn tokeira_storage::test_hooks::HintGate>>,
+    ) -> Self {
+        self.hint_gate = gate;
+        self
+    }
+
     pub async fn receiver(
         &self,
         run_key: RunKey,
@@ -49,7 +64,26 @@ impl HistoryWaitRegistry {
             sender
         });
         if *sender.borrow() < current_last_event_id {
-            let _ = sender.send(current_last_event_id);
+            tokeira_storage::send_hint!(
+                self.hint_gate.as_ref(),
+                Hint::new(
+                    "history_wait",
+                    ResourceKey::Run(run_key),
+                    vec![ResourceKey::Run(run_key)],
+                    Rediscovery::Recheck(
+                        "WorkflowService::get_workflow_execution_history (next poll)".into()
+                    )
+                ),
+                {
+                    let sender = sender.clone();
+                    move || {
+                        let _ = sender.send(current_last_event_id);
+                    }
+                },
+                {
+                    let _ = sender.send(current_last_event_id);
+                }
+            );
         }
         sender.subscribe()
     }
@@ -57,7 +91,26 @@ impl HistoryWaitRegistry {
     pub async fn notify(&self, run_key: RunKey, last_event_id: i64) {
         let waiters = self.inner.read().await;
         if let Some(sender) = waiters.get(&run_key) {
-            let _ = sender.send(last_event_id);
+            tokeira_storage::send_hint!(
+                self.hint_gate.as_ref(),
+                Hint::new(
+                    "history_wait",
+                    ResourceKey::Run(run_key),
+                    vec![ResourceKey::Run(run_key)],
+                    Rediscovery::Recheck(
+                        "WorkflowService::get_workflow_execution_history (next poll)".into()
+                    )
+                ),
+                {
+                    let sender = sender.clone();
+                    move || {
+                        let _ = sender.send(last_event_id);
+                    }
+                },
+                {
+                    let _ = sender.send(last_event_id);
+                }
+            );
         }
     }
 }
@@ -1258,5 +1311,38 @@ mod tests {
                 .expect("delete through wrapper"),
             WorkflowRuleDeleteResult::Deleted,
         );
+    }
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tokeira_storage::test_hooks::{HintDelivery, HintGate, TaskKey, in_task};
+
+    #[derive(Debug, Default)]
+    struct Gate(Mutex<Vec<(Hint, HintDelivery)>>);
+    impl HintGate for Gate {
+        fn send(&self, hint: Hint, delivery: HintDelivery) {
+            self.0.lock().unwrap().push((hint, delivery));
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_history_send_owns_no_registry_lock() {
+        let gate = Arc::new(Gate::default());
+        let registry = HistoryWaitRegistry::default().with_hint_gate(Some(gate.clone()));
+        let run = RunKey(uuid::Uuid::from_u128(1));
+        let mut receiver = registry.receiver(run, 0).await;
+        in_task(TaskKey::root("commit"), registry.notify(run, 1)).await;
+        assert!(!receiver.has_changed().unwrap());
+        let _other = registry.receiver(RunKey(uuid::Uuid::from_u128(2)), 0).await;
+        let (hint, delivery) = gate.0.lock().unwrap().pop().unwrap();
+        assert_eq!(hint.kind, "history_wait");
+        assert_eq!(hint.task, Some(TaskKey::root("commit")));
+        assert_eq!(hint.work, vec![ResourceKey::Run(run)]);
+        delivery.deliver();
+        receiver.changed().await.unwrap();
+        assert_eq!(*receiver.borrow_and_update(), 1);
     }
 }

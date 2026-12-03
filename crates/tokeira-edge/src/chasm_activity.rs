@@ -31,6 +31,9 @@
 //!   [`record_completed`](ActivityBridge::record_completed),
 //!   [`record_failed`](ActivityBridge::record_failed).
 
+#[cfg(any(test, feature = "test-support"))]
+use tokeira_storage::test_hooks::{Rediscovery, ResourceKey};
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
@@ -505,8 +508,10 @@ pub struct ActivityDispatchSnapshot {
 /// outboxes reconstruct them after loss; pickup still checks the committed attempt.
 #[derive(Debug, Default)]
 pub struct ActivityDispatchQueue {
+    #[cfg(any(test, feature = "test-support"))]
+    hint_gate: Option<Arc<dyn tokeira_storage::test_hooks::HintGate>>,
     state: Mutex<DispatchQueueState>,
-    dispatch_available: tokio::sync::Notify,
+    dispatch_available: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Debug, Default)]
@@ -515,7 +520,26 @@ struct DispatchQueueState {
     seen: HashSet<(ExecutionKey, i64)>,
 }
 
+// Dispatch hints name an execution as the runtime's CHASM hints do.
+#[cfg(any(test, feature = "test-support"))]
+fn execution_hint_resource(key: &ExecutionKey) -> ResourceKey {
+    ResourceKey::Named {
+        domain: "chasm-execution".into(),
+        key: format!("{}/{}/{}", key.namespace_id, key.business_id, key.run_id),
+    }
+}
+
 impl ActivityDispatchQueue {
+    /// Attach the stack's notification gate before sharing this registry.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_hint_gate(
+        mut self,
+        gate: Option<Arc<dyn tokeira_storage::test_hooks::HintGate>>,
+    ) -> Self {
+        self.hint_gate = gate;
+        self
+    }
+
     /// Construct an empty queue.
     pub fn new() -> Self {
         Self::default()
@@ -552,10 +576,26 @@ impl ActivityDispatchQueue {
             if !state.seen.insert((entry.key.clone(), entry.stamp)) {
                 return;
             }
+            #[cfg(any(test, feature = "test-support"))]
+            let hint_key = self
+                .hint_gate
+                .as_ref()
+                .map(|_| execution_hint_resource(&entry.key));
             state.queues.entry(task_queue).or_default().push_back(entry);
             // A single wake can select the wrong release and strand matching work.
             // All waiters recheck the version predicate under the queue lock.
-            self.dispatch_available.notify_waiters();
+            tokeira_storage::notify_hint!(
+                self.hint_gate.as_ref(),
+                self.dispatch_available,
+                notify_waiters,
+                "chasm_activity_dispatch",
+                ResourceKey::Named {
+                    domain: "component".into(),
+                    key: "chasm_activity_dispatch".into()
+                },
+                vec![hint_key.expect("gate retained execution")],
+                Rediscovery::Recheck("ActivityBridge::poll_activity_task (next poll)".into()),
+            );
         }
     }
 
@@ -578,12 +618,28 @@ impl ActivityDispatchQueue {
         if let Ok(mut state) = self.state.lock()
             && state.seen.contains(&(entry.key.clone(), entry.stamp))
         {
+            #[cfg(any(test, feature = "test-support"))]
+            let hint_key = self
+                .hint_gate
+                .as_ref()
+                .map(|_| execution_hint_resource(&entry.key));
             state
                 .queues
                 .entry(task_queue.to_owned())
                 .or_default()
                 .push_front(entry);
-            self.dispatch_available.notify_waiters();
+            tokeira_storage::notify_hint!(
+                self.hint_gate.as_ref(),
+                self.dispatch_available,
+                notify_waiters,
+                "chasm_activity_dispatch",
+                ResourceKey::Named {
+                    domain: "component".into(),
+                    key: "chasm_activity_dispatch".into()
+                },
+                vec![hint_key.expect("gate retained execution")],
+                Rediscovery::Recheck("ActivityBridge::poll_activity_task (next poll)".into()),
+            );
         }
     }
 
@@ -3214,5 +3270,54 @@ mod tests {
             }
             other => panic!("expected BadRequest, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::*;
+    use tokeira_storage::test_hooks::{Hint, HintDelivery, HintGate, TaskKey, in_task};
+
+    #[derive(Debug, Default)]
+    struct Gate(std::sync::Mutex<Vec<(Hint, HintDelivery)>>);
+    impl HintGate for Gate {
+        fn send(&self, hint: Hint, delivery: HintDelivery) {
+            self.0.lock().unwrap().push((hint, delivery));
+        }
+    }
+
+    #[tokio::test]
+    async fn chasm_dispatch_hints_name_the_execution_on_enqueue_and_retry() {
+        let gate = Arc::new(Gate::default());
+        let queue = ActivityDispatchQueue::new().with_hint_gate(Some(gate.clone()));
+        let key = ExecutionKey::new("ns", "activity", "run");
+        in_task(TaskKey::root("dispatch"), async {
+            queue.enqueue(
+                "queue".into(),
+                DispatchEntry {
+                    key: key.clone(),
+                    stamp: 1,
+                    target: None,
+                    fire_at: None,
+                },
+            );
+            let entry = queue.dequeue_due("queue", 0, None).unwrap();
+            queue.retry_pickup("queue", entry);
+        })
+        .await;
+        let hints = gate.0.lock().unwrap();
+        assert_eq!(hints.len(), 2);
+        for (occurrence, (hint, _)) in hints.iter().enumerate() {
+            assert_eq!(hint.kind, "chasm_activity_dispatch");
+            assert_eq!(hint.occurrence, Some(occurrence as u64));
+            assert_eq!(
+                hint.work,
+                vec![ResourceKey::Named {
+                    domain: "chasm-execution".into(),
+                    key: "ns/activity/run".into()
+                }]
+            );
+        }
+        assert_eq!(queue.dequeue_due("queue", 0, None).unwrap().key, key);
     }
 }

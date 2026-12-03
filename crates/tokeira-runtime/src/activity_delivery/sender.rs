@@ -1,5 +1,8 @@
 //! Activity payload adapter for the workflow offer scheduler's independent queues.
 
+#[cfg(any(test, feature = "test-support"))]
+use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
+
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -57,6 +60,8 @@ impl SenderOffer for ActivityPublication {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct ActivityOfferSender {
+    #[cfg(any(test, feature = "test-support"))]
+    hint_gate: Option<Arc<dyn HintGate>>,
     state: Arc<Mutex<State<ActivityPublication>>>,
     wake: Arc<Notify>,
 }
@@ -65,7 +70,11 @@ impl ActivityOfferSender {
         delivery: Arc<ActivityDelivery>,
         sink: Arc<dyn RemoteActivityOfferSink>,
     ) -> Self {
-        let sender = Self::default();
+        let sender = Self {
+            #[cfg(any(test, feature = "test-support"))]
+            hint_gate: delivery.broker.hint_gate(),
+            ..Self::default()
+        };
         let _task = delivery
             .shutdown
             .spawn(run(sender.clone(), delivery.clone(), sink));
@@ -117,9 +126,27 @@ impl ActivityOfferSender {
             .entry(work.scope())
             .or_insert_with(|| (work.acquisition.clone(), 0))
             .1 += 1;
+        #[cfg(any(test, feature = "test-support"))]
+        let hint_work = self.hint_gate.as_ref().map(|_| {
+            vec![
+                ResourceKey::Run(work.offer.task.run_key),
+                ResourceKey::Shard(destination),
+            ]
+        });
         state.insert(work);
         drop(state);
-        self.wake.notify_one();
+        tokeira_storage::notify_hint!(
+            self.hint_gate.as_ref(),
+            self.wake,
+            notify_one,
+            "activity_offer_sender",
+            ResourceKey::Named {
+                domain: "component".into(),
+                key: "activity_offer_sender".into()
+            },
+            hint_work.expect("gate retained work"),
+            Rediscovery::Pass("DiscoveryPass::run_once".into())
+        );
         EnqueueOutcome::Queued
     }
 }
@@ -151,7 +178,11 @@ async fn run(
             for (scope, (acquisition, _)) in &state.acquisitions {
                 watching.entry(*scope).or_insert_with(|| {
                     let home = queue_home(acquisition);
-                    watchers.spawn(async move { home.retired().await })
+                    watchers.spawn(
+                        delivery
+                            .shutdown
+                            .scope_child(async move { home.retired().await }),
+                    )
                 });
             }
             while let Some(work) = state.take(Instant::now()) {
@@ -250,7 +281,53 @@ mod tests {
     use metrics_util::debugging::DebuggingRecorder;
     use proptest::prelude::*;
     use std::sync::RwLock;
+    use tokeira_storage::test_hooks::{Hint, HintDelivery, TaskKey, in_task};
     use tokeira_types::{NamespaceId, QueueKey, RunKey, ShardEpoch, TaskKind, TaskQueueName};
+
+    #[derive(Debug, Default)]
+    struct RecordingGate(Mutex<Vec<Hint>>);
+    impl HintGate for RecordingGate {
+        fn send(&self, hint: Hint, delivery: HintDelivery) {
+            self.0.lock().unwrap().push(hint);
+            delivery.deliver();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sender_hint_records_the_durable_run_and_destination() {
+        let gate = Arc::new(RecordingGate::default());
+        let sender = ActivityOfferSender {
+            hint_gate: Some(gate.clone()),
+            ..Default::default()
+        };
+        let task = offer(1);
+        let run = task.task.run_key;
+        in_task(TaskKey::root("publication"), async {
+            assert_eq!(
+                sender.try_enqueue(
+                    task,
+                    acquisition(),
+                    ActivityDeliverySource::Publication,
+                    ShardId(7)
+                ),
+                EnqueueOutcome::Queued
+            );
+        })
+        .await;
+        let hints = gate.0.lock().unwrap();
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].kind, "activity_offer_sender");
+        assert_eq!(
+            hints[0].work,
+            vec![ResourceKey::Run(run), ResourceKey::Shard(ShardId(7))]
+        );
+        assert_eq!(hints[0].task, Some(TaskKey::root("publication")));
+        assert_eq!(hints[0].occurrence, Some(0));
+        assert_eq!(
+            hints[0].rediscovery,
+            Rediscovery::Pass("DiscoveryPass::run_once".into())
+        );
+    }
 
     fn offer(id: u128) -> ActivityQueueOffer {
         ActivityQueueOffer {

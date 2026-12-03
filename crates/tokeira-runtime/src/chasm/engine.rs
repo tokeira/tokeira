@@ -10,6 +10,9 @@
 //! decides *what*; the engine performs the I/O *when* and *under what fence*
 //! (`crates/tokeira-runtime/AGENTS.md`).
 
+#[cfg(any(test, feature = "test-support"))]
+use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
+
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -281,6 +284,8 @@ struct ArmedTimer {
 /// and visibility sinks, and the per-execution long-poll/timer registries. It is
 /// cheap to clone-share behind an `Arc`.
 pub struct ChasmEngine {
+    #[cfg(any(test, feature = "test-support"))]
+    hint_gate: Option<Arc<dyn HintGate>>,
     repo: Arc<dyn ChasmNodeRepository>,
     registry: Arc<Registry>,
     dispatch: Arc<dyn DispatchSink>,
@@ -305,7 +310,25 @@ impl std::fmt::Debug for ChasmEngine {
     }
 }
 
+/// Deadline and poller hints name an execution the same way.
+#[cfg(any(test, feature = "test-support"))]
+fn execution_hint_resource(key: &ExecutionKey) -> ResourceKey {
+    ResourceKey::Named {
+        domain: "chasm-execution".into(),
+        key: format!("{}/{}/{}", key.namespace_id, key.business_id, key.run_id),
+    }
+}
+
 impl ChasmEngine {
+    /// Attach before sharing the engine; timer indexes retain the same stack gate.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_hint_gate(mut self, gate: Option<Arc<dyn HintGate>>) -> Self {
+        self.timer_wake
+            .set_hint_gate(gate.clone(), "chasm_deadline", "ChasmSweepPass::run_once");
+        self.hint_gate = gate;
+        self
+    }
+
     /// Construct an engine with default tuning and a system-time logical clock.
     pub fn new(
         repo: Arc<dyn ChasmNodeRepository>,
@@ -323,6 +346,8 @@ impl ChasmEngine {
             pollers: Mutex::new(HashMap::new()),
             timers: Mutex::new(HashMap::new()),
             timer_wake: crate::deadline_wake::DeadlineWake::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            hint_gate: None,
         }
     }
 
@@ -847,10 +872,14 @@ impl ChasmEngine {
             );
             // Mutation precedes the wake lock, as in the other deadline indexes.
             // Every i64 Unix-nanosecond timestamp fits OffsetDateTime's range.
-            self.timer_wake.changed(deadline.map(|at| {
-                time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(at))
-                    .expect("i64 nanoseconds are representable")
-            }));
+            self.timer_wake.changed(
+                deadline.map(|at| {
+                    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(at))
+                        .expect("i64 nanoseconds are representable")
+                }),
+                #[cfg(any(test, feature = "test-support"))]
+                || vec![execution_hint_resource(key)],
+            );
         }
     }
 
@@ -865,7 +894,15 @@ impl ChasmEngine {
         if let Ok(pollers) = self.pollers.lock()
             && let Some(notify) = pollers.get(key)
         {
-            notify.notify_waiters();
+            tokeira_storage::notify_hint!(
+                self.hint_gate.as_ref(),
+                notify,
+                notify_waiters,
+                "chasm_execution_wait",
+                execution_hint_resource(key),
+                vec![execution_hint_resource(key)],
+                Rediscovery::Recheck("ChasmEngine::poll_component (next poll)".into()),
+            );
         }
     }
 
@@ -1616,5 +1653,53 @@ mod tests {
                 .is_err()
         );
         assert_eq!(repo.load_execution(&key).await.unwrap(), before);
+    }
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::*;
+    use crate::chasm::test_support as ts;
+    use std::sync::atomic::AtomicI64;
+    use tokeira_storage::test_hooks::{Hint, HintDelivery, TaskKey, in_task};
+
+    #[derive(Debug, Default)]
+    struct Gate(std::sync::Mutex<Vec<(Hint, HintDelivery)>>);
+    impl HintGate for Gate {
+        fn send(&self, hint: Hint, delivery: HintDelivery) {
+            self.0.lock().unwrap().push((hint, delivery));
+        }
+    }
+
+    #[tokio::test]
+    async fn chasm_hints_name_the_execution_for_deadlines_and_pollers() {
+        let engine = ts::engine(
+            Arc::new(ts::ConflictingStore::default()),
+            Arc::new(AtomicI64::new(0)),
+            ts::sink(),
+        );
+        let gate = Arc::new(Gate::default());
+        let engine = Arc::try_unwrap(engine)
+            .unwrap()
+            .with_hint_gate(Some(gate.clone()));
+        let key = ts::key(0);
+        let _wake = engine.poller_notify(&key);
+        in_task(TaskKey::root("commit"), async {
+            engine.arm_timer(&key, Some(1));
+            engine.wake_pollers(&key);
+        })
+        .await;
+        let hints = gate.0.lock().unwrap();
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[0].0.kind, "chasm_deadline");
+        assert_eq!(hints[1].0.kind, "chasm_execution_wait");
+        assert_eq!(hints[0].0.work, hints[1].0.work);
+        assert_eq!(
+            hints[0].0.work,
+            vec![ResourceKey::Named {
+                domain: "chasm-execution".into(),
+                key: format!("{}/{}/{}", key.namespace_id, key.business_id, key.run_id)
+            }]
+        );
     }
 }

@@ -17,6 +17,8 @@ pub struct RuntimeConstruction {
     /// Per-stack instrumentation, installed before placement and recovery reads.
     #[cfg(feature = "test-support")]
     store_hook: Option<Arc<dyn tokeira_storage::test_hooks::StoreHook>>,
+    #[cfg(feature = "test-support")]
+    hint_gate: Option<Arc<dyn tokeira_storage::test_hooks::HintGate>>,
 }
 
 impl Default for RuntimeConstruction {
@@ -26,6 +28,8 @@ impl Default for RuntimeConstruction {
             identities: Arc::new(RandomIdentities),
             #[cfg(feature = "test-support")]
             store_hook: None,
+            #[cfg(feature = "test-support")]
+            hint_gate: None,
         }
     }
 }
@@ -53,6 +57,8 @@ impl RuntimeConstruction {
             tasks,
             identities,
             store_hook: None,
+            #[cfg(feature = "test-support")]
+            hint_gate: None,
         }
     }
 
@@ -75,5 +81,24 @@ impl RuntimeConstruction {
     #[cfg(feature = "test-support")]
     pub fn store_hook(&self) -> Option<&Arc<dyn tokeira_storage::test_hooks::StoreHook>> {
         self.store_hook.as_ref()
+    }
+    /// Attach a nonblocking notification gate before any component is cloned.
+    #[cfg(feature = "test-support")]
+    pub fn with_hint_gate(
+        mut self,
+        gate: Option<Arc<dyn tokeira_storage::test_hooks::HintGate>>,
+    ) -> Self {
+        assert!(
+            self.tasks.is_manual(),
+            "hint gates require manual construction"
+        );
+        self.hint_gate = gate;
+        self
+    }
+
+    /// Shared fixture gate for runtime and edge notifications.
+    #[cfg(feature = "test-support")]
+    pub fn hint_gate(&self) -> Option<&Arc<dyn tokeira_storage::test_hooks::HintGate>> {
+        self.hint_gate.as_ref()
     }
 }

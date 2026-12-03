@@ -6,6 +6,9 @@
 //! sweep from reinstalling authority, and revision-checked retirement prevents an
 //! awaited timeout result from removing a worker start's replacement entry.
 
+#[cfg(any(test, feature = "test-support"))]
+use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
+
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, RwLock},
@@ -72,6 +75,8 @@ pub struct WftTimeoutEntry {
 /// same handle it already holds for the deadline scanner.
 #[derive(Clone, Default, Debug)]
 pub struct WftTimeoutTrackingState {
+    #[cfg(any(test, feature = "test-support"))]
+    hint_gate: Option<Arc<dyn HintGate>>,
     inner: Arc<Mutex<TimeoutEntries>>,
     wake: Arc<Notify>,
     owner: Arc<std::sync::OnceLock<Arc<RwLock<ShardOwner>>>>,
@@ -111,6 +116,13 @@ fn acquisition_active(owner: Option<&ShardOwner>, acquisition: Option<&ShardAcqu
 }
 
 impl WftTimeoutTrackingState {
+    /// Attach before cloning so child producers inherit only this stack's gate.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn with_hint_gate(mut self, gate: Option<Arc<dyn HintGate>>) -> Self {
+        self.hint_gate = gate;
+        self
+    }
+
     #[cfg(all(test, feature = "dsql-integration"))]
     pub(crate) fn generation(&self, run_key: RunKey) -> Option<u64> {
         self.inner
@@ -195,6 +207,8 @@ impl WftTimeoutTrackingState {
         // uses their revision to catch any that become overdue during the scan.
         let wakes_scanner = acquisition_active(owner.as_deref(), acquisition.as_ref())
             && inner.plan.should_notify(Some(wft_timeout_due_at(&entry)));
+        #[cfg(any(test, feature = "test-support"))]
+        let hint_run = entry.run_key;
         inner.entries.insert(
             entry.run_key,
             TrackedTimeout {
@@ -206,7 +220,15 @@ impl WftTimeoutTrackingState {
             },
         );
         if wakes_scanner {
-            self.wake.notify_one();
+            tokeira_storage::notify_hint!(
+                self.hint_gate.as_ref(),
+                self.wake,
+                notify_one,
+                "workflow_task_deadline",
+                ResourceKey::Run(hint_run),
+                vec![ResourceKey::Run(hint_run)],
+                Rediscovery::Pass("WftTimeoutPass::run_once".into())
+            );
         }
     }
 

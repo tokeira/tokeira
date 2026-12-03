@@ -105,9 +105,26 @@ impl ActivityEligibility {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    fn hint_resources(&self) -> Vec<tokeira_storage::test_hooks::ResourceKey> {
+        vec![self.entries.captured_acquisition().map_or_else(
+            || tokeira_storage::test_hooks::ResourceKey::Named {
+                domain: "repository".into(),
+                key: "runs".into(),
+            },
+            |home| tokeira_storage::test_hooks::ResourceKey::Shard(home.shard_id),
+        )]
+    }
+
     pub(crate) fn activated(&self) {
-        self.wake
-            .changed(Some(time::PrimitiveDateTime::MIN.assume_utc()));
+        self.wake.changed(
+            Some(time::PrimitiveDateTime::MIN.assume_utc()),
+            #[cfg(any(test, feature = "test-support"))]
+            || self.hint_resources(),
+        );
+        #[cfg(any(test, feature = "test-support"))]
+        self.wake.notify_hint(|| self.hint_resources());
+        #[cfg(not(any(test, feature = "test-support")))]
         self.wake.notify.notify_one();
     }
 

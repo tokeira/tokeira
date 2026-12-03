@@ -4,6 +4,11 @@
 //! periodic catalog reconciliation and queue sampling, so these ports may drop work
 //! without acquiring correctness responsibility.
 
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::Arc;
+#[cfg(any(test, feature = "test-support"))]
+use tokeira_storage::test_hooks::{Hint, HintDelivery, HintGate, Rediscovery, ResourceKey};
+
 use async_trait::async_trait;
 use thiserror::Error;
 use tokeira_types::{ControllerInstanceKey, NamespaceId};
@@ -37,20 +42,50 @@ pub trait DemandObservationSink: Send + Sync {
 /// therefore cannot add latency or correctness responsibility to task publication.
 #[derive(Clone, Debug)]
 pub struct ChannelDemandObservationSink {
+    #[cfg(any(test, feature = "test-support"))]
+    hint_gate: Option<Arc<dyn HintGate>>,
     sender: mpsc::Sender<DemandObservation>,
 }
 
 impl ChannelDemandObservationSink {
+    /// Attach the stack gate before sharing this bounded port.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_hint_gate(mut self, gate: Option<Arc<dyn HintGate>>) -> Self {
+        self.hint_gate = gate;
+        self
+    }
+
     /// Wrap one bounded Tokio channel sender.
     #[must_use]
     pub const fn new(sender: mpsc::Sender<DemandObservation>) -> Self {
-        Self { sender }
+        Self {
+            sender,
+            #[cfg(any(test, feature = "test-support"))]
+            hint_gate: None,
+        }
     }
 }
 
 impl DemandObservationSink for ChannelDemandObservationSink {
     fn try_observe(&self, observation: DemandObservation) -> ObserveResult {
         let task_type = observation.task_type;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(gate) = &self.hint_gate {
+            let key = observation.controller_key();
+            let result = gated_send(
+                &self.sender,
+                observation,
+                gate.as_ref(),
+                Hint::new(
+                    "worker_compute_demand",
+                    controller_resource(&key),
+                    vec![controller_resource(&key)],
+                    Rediscovery::Pass("sample_and_evaluate".into()),
+                ),
+            );
+            runtime_metrics::record_worker_compute_observation(task_type, result);
+            return result;
+        }
         let result = match self.sender.try_send(observation) {
             Ok(()) => ObserveResult::Accepted,
             Err(mpsc::error::TrySendError::Full(_)) => ObserveResult::Full,
@@ -70,25 +105,93 @@ pub trait WorkerComputeReconcileSink: Send + Sync {
 /// Bounded process-local reconciliation channel used after registry commits.
 #[derive(Clone, Debug)]
 pub struct ChannelWorkerComputeReconcileSink {
+    #[cfg(any(test, feature = "test-support"))]
+    hint_gate: Option<Arc<dyn HintGate>>,
     sender: mpsc::Sender<ControllerInstanceKey>,
 }
 
 impl ChannelWorkerComputeReconcileSink {
+    /// Attach the stack gate before sharing this bounded port.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_hint_gate(mut self, gate: Option<Arc<dyn HintGate>>) -> Self {
+        self.hint_gate = gate;
+        self
+    }
+
     /// Wrap one bounded Tokio channel sender.
     #[must_use]
     pub const fn new(sender: mpsc::Sender<ControllerInstanceKey>) -> Self {
-        Self { sender }
+        Self {
+            sender,
+            #[cfg(any(test, feature = "test-support"))]
+            hint_gate: None,
+        }
     }
 }
 
 impl WorkerComputeReconcileSink for ChannelWorkerComputeReconcileSink {
     fn try_reconcile(&self, key: ControllerInstanceKey) -> ObserveResult {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(gate) = &self.hint_gate {
+            let hint = Hint::new(
+                "worker_compute_reconcile",
+                controller_resource(&key),
+                vec![controller_resource(&key)],
+                Rediscovery::Pass("reconcile_catalog".into()),
+            );
+            return gated_send(&self.sender, key, gate.as_ref(), hint);
+        }
         match self.sender.try_send(key) {
             Ok(()) => ObserveResult::Accepted,
             Err(mpsc::error::TrySendError::Full(_)) => ObserveResult::Full,
             Err(mpsc::error::TrySendError::Closed(_)) => ObserveResult::Closed,
         }
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn controller_resource(key: &ControllerInstanceKey) -> ResourceKey {
+    ResourceKey::Named {
+        domain: "worker-compute-controller".into(),
+        key: format!(
+            "{:?}",
+            (key.namespace_id, &key.deployment_name.0, &key.build_id.0)
+        ),
+    }
+}
+
+// Reserving at the original send point preserves the bounded port's admission
+// result. A retained delivery owns its permit; dropping it releases capacity.
+#[cfg(any(test, feature = "test-support"))]
+fn gated_send<T: Send + 'static>(
+    sender: &mpsc::Sender<T>,
+    value: T,
+    gate: &dyn HintGate,
+    hint: Hint,
+) -> ObserveResult {
+    if hint.task.is_none() {
+        let result = match sender.try_send(value) {
+            Ok(()) => ObserveResult::Accepted,
+            Err(mpsc::error::TrySendError::Full(_)) => ObserveResult::Full,
+            Err(mpsc::error::TrySendError::Closed(_)) => ObserveResult::Closed,
+        };
+        gate.send(hint, HintDelivery::new(|| {}));
+        return result;
+    }
+    let (result, delivery) = match sender.clone().try_reserve_owned() {
+        Ok(permit) => (
+            ObserveResult::Accepted,
+            HintDelivery::new(move || {
+                let _ = permit.send(value);
+            }),
+        ),
+        Err(mpsc::error::TrySendError::Full(_)) => (ObserveResult::Full, HintDelivery::new(|| {})),
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            (ObserveResult::Closed, HintDelivery::new(|| {}))
+        }
+    };
+    gate.send(hint, delivery);
+    result
 }
 
 /// Disabled observation/reconciliation target used on the default startup path.
@@ -136,6 +239,51 @@ mod tests {
 
     use super::*;
     use crate::DemandMatchKind;
+
+    use tokeira_storage::test_hooks::{TaskKey, in_task};
+
+    #[derive(Debug, Default)]
+    struct Gate(std::sync::Mutex<Vec<(Hint, HintDelivery)>>);
+    impl HintGate for Gate {
+        fn send(&self, hint: Hint, delivery: HintDelivery) {
+            self.0.lock().unwrap().push((hint, delivery));
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_hint_ports_preserve_capacity_while_delivery_is_retained() {
+        let gate = Arc::new(Gate::default());
+        let (sender, mut receiver) = mpsc::channel(1);
+        let sink = ChannelDemandObservationSink::new(sender).with_hint_gate(Some(gate.clone()));
+        in_task(TaskKey::root("demand"), async {
+            assert_eq!(sink.try_observe(observation()), ObserveResult::Accepted);
+            assert_eq!(sink.try_observe(observation()), ObserveResult::Full);
+        })
+        .await;
+        assert!(receiver.try_recv().is_err());
+        let records = std::mem::take(&mut *gate.0.lock().unwrap());
+        for (hint, delivery) in records {
+            assert_eq!(hint.kind, "worker_compute_demand");
+            delivery.deliver();
+        }
+        assert!(receiver.try_recv().is_ok());
+        assert!(receiver.try_recv().is_err());
+        let (sender, mut receiver) = mpsc::channel(1);
+        let sink =
+            ChannelWorkerComputeReconcileSink::new(sender).with_hint_gate(Some(gate.clone()));
+        in_task(TaskKey::root("registry"), async {
+            assert_eq!(
+                sink.try_reconcile(observation().controller_key()),
+                ObserveResult::Accepted
+            );
+        })
+        .await;
+        assert!(receiver.try_recv().is_err());
+        let (hint, delivery) = gate.0.lock().unwrap().pop().unwrap();
+        assert_eq!(hint.kind, "worker_compute_reconcile");
+        delivery.deliver();
+        assert!(receiver.try_recv().is_ok());
+    }
 
     fn observation() -> DemandObservation {
         DemandObservation {

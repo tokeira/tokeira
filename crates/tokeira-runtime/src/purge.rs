@@ -16,6 +16,9 @@
 //! for the same run would need a second materialization of the same successor
 //! id, and each reset gets a fresh run id.
 
+#[cfg(any(test, feature = "test-support"))]
+use tokeira_storage::test_hooks::{Hint, HintGate, Rediscovery, ResourceKey};
+
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
@@ -41,12 +44,21 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// A handle that queues runs for the purger. Cloning shares the queue.
 #[derive(Clone, Debug)]
 pub(crate) struct RunPurger {
+    #[cfg(any(test, feature = "test-support"))]
+    hooks: Arc<std::sync::OnceLock<PurgeHooks>>,
     sender: mpsc::UnboundedSender<RunKey>,
     /// Runs queued or being purged, so a run is queued once at a time.
     queued: Arc<Mutex<HashSet<RunKey>>>,
     /// How many runs are queued or being purged, for callers that wait for the
     /// purger to go idle.
     pending: watch::Sender<usize>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug)]
+struct PurgeHooks {
+    gate: Option<Arc<dyn HintGate>>,
+    tasks: crate::RuntimeShutdownHandle,
 }
 
 /// The purger's end of the queue.
@@ -57,11 +69,41 @@ pub(crate) struct PurgerQueue {
 }
 
 impl RunPurger {
+    /// Share one attachment with the queue handle before recovery enqueues work.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn set_hint_gate(
+        &self,
+        gate: Option<Arc<dyn HintGate>>,
+        tasks: crate::RuntimeShutdownHandle,
+    ) {
+        self.hooks
+            .set(PurgeHooks { gate, tasks })
+            .expect("purge hooks attach before serving");
+    }
+
+    // Keep the original detached spawn outside manual construction. Manual tasks
+    // need both an ancestry key and the stack's cancellation/join ownership.
+    fn spawn_retry<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(hooks) = self.hooks.get()
+            && hooks.tasks.is_manual()
+        {
+            return hooks.tasks.spawn(future);
+        }
+        tokio::spawn(future)
+    }
+
     /// A purger handle and the queue its task drains.
     pub(crate) fn new() -> (Self, PurgerQueue) {
         let (sender, receiver) = mpsc::unbounded_channel();
         let (pending, _) = watch::channel(0);
         let purger = Self {
+            #[cfg(any(test, feature = "test-support"))]
+            hooks: Arc::default(),
             sender,
             queued: Arc::new(Mutex::new(HashSet::new())),
             pending,
@@ -86,7 +128,24 @@ impl RunPurger {
             self.pending.send_modify(|pending| *pending += 1);
             // The receiver lives as long as the runtime; once it is gone the
             // runtime is stopping, and the record waits for the next owner.
-            let _ = self.sender.send(run_key);
+            tokeira_storage::send_hint!(
+                self.hooks.get().and_then(|hooks| hooks.gate.as_ref()),
+                Hint::new(
+                    "purge_enqueue",
+                    ResourceKey::Run(run_key),
+                    vec![ResourceKey::Run(run_key)],
+                    Rediscovery::AcquisitionOnly("recover_bulk_writes".into())
+                ),
+                {
+                    let sender = self.sender.clone();
+                    move || {
+                        let _ = sender.send(run_key);
+                    }
+                },
+                {
+                    let _ = self.sender.send(run_key);
+                },
+            );
         }
     }
 
@@ -158,11 +217,30 @@ where
                 // queues it twice.
                 let sender = queue.purger.sender.clone();
                 let cancel = cancel.clone();
-                tokio::spawn(async move {
+                #[cfg(any(test, feature = "test-support"))]
+                let hints = queue.purger.hooks.clone();
+                let _retry = queue.purger.spawn_retry(async move {
                     tokio::select! {
                         _ = cancel.cancelled() => {}
                         _ = tokio::time::sleep(delay) => {
-                            let _ = sender.send(run_key);
+                            tokeira_storage::send_hint!(
+                                hints.get().and_then(|hooks| hooks.gate.as_ref()),
+                                Hint::new(
+                                    "purge_retry",
+                                    ResourceKey::Run(run_key),
+                                    vec![ResourceKey::Run(run_key)],
+                                    Rediscovery::AcquisitionOnly("recover_bulk_writes".into()),
+                                ),
+                                {
+                                    let sender = sender.clone();
+                                    move || {
+                                        let _ = sender.send(run_key);
+                                    }
+                                },
+                                {
+                                    let _ = sender.send(run_key);
+                                },
+                            );
                         }
                     }
                 });
@@ -222,5 +300,47 @@ where
             Some(last) if page.len() == RECORD_PAGE => after = Some(last.run_key),
             _ => return Ok(found),
         }
+    }
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::*;
+    use tokeira_storage::test_hooks::{HintDelivery, TaskKey, in_task};
+
+    #[derive(Debug, Default)]
+    struct Gate(std::sync::Mutex<Vec<(Hint, HintDelivery)>>);
+    impl HintGate for Gate {
+        fn send(&self, hint: Hint, delivery: HintDelivery) {
+            self.0.lock().unwrap().push((hint, delivery));
+        }
+    }
+
+    #[tokio::test]
+    async fn purge_hint_retains_the_original_queue_send() {
+        let (purger, mut queue) = RunPurger::new();
+        let gate = Arc::new(Gate::default());
+        purger
+            .hooks
+            .set(PurgeHooks {
+                gate: Some(gate.clone()),
+                tasks: crate::RuntimeShutdownHandle::new(),
+            })
+            .unwrap();
+        let run = RunKey(uuid::Uuid::from_u128(1));
+        in_task(TaskKey::root("delete"), async {
+            purger.enqueue(run);
+        })
+        .await;
+        assert!(queue.receiver.try_recv().is_err());
+        let (hint, delivery) = gate.0.lock().unwrap().pop().unwrap();
+        assert_eq!(
+            hint.rediscovery,
+            Rediscovery::AcquisitionOnly("recover_bulk_writes".into())
+        );
+        assert_eq!(hint.work, vec![ResourceKey::Run(run)]);
+        assert_eq!(hint.task, Some(TaskKey::root("delete")));
+        delivery.deliver();
+        assert_eq!(queue.receiver.recv().await, Some(run));
     }
 }

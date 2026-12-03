@@ -60,6 +60,8 @@ pub mod recovery_index;
 pub mod schema_contract;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_hooks;
+
+mod hint;
 #[cfg(test)]
 mod update_refusals_tests;
 pub mod value_parts;

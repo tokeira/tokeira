@@ -9,9 +9,24 @@ use tokeira_runtime::test_hooks::{
 #[derive(Debug, Default)]
 struct Recorder {
     calls: StdMutex<Vec<StoreCall>>,
+    events: StdMutex<Vec<StoreEvent>>,
     completions: StdMutex<Vec<(StoreCall, StoreCompletion)>>,
     fault: StdMutex<Option<(String, StoreFault)>>,
     park: StdMutex<Option<Arc<Park>>>,
+    park_method: StdMutex<Option<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StoreEvent {
+    Enter(StoreCall),
+    Complete(StoreCall, StoreCompletion),
+}
+impl StoreEvent {
+    fn call(&self) -> &StoreCall {
+        match self {
+            Self::Enter(call) | Self::Complete(call, _) => call,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -41,7 +56,18 @@ impl StoreHook for Recorder {
     {
         Box::pin(async move {
             self.calls.lock().unwrap().push(call.clone());
-            let park = if call.method == "commit_transition_for_bundle" {
+            self.events
+                .lock()
+                .unwrap()
+                .push(StoreEvent::Enter(call.clone()));
+            let park = if call.method
+                == self
+                    .park_method
+                    .lock()
+                    .unwrap()
+                    .as_deref()
+                    .unwrap_or("commit_transition_for_bundle")
+            {
                 self.park.lock().unwrap().take()
             } else {
                 None
@@ -62,12 +88,20 @@ impl StoreHook for Recorder {
         })
     }
     fn after(&self, call: &StoreCall, completion: &StoreCompletion) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(StoreEvent::Complete(call.clone(), completion.clone()));
         self.completions
             .lock()
             .unwrap()
             .push((call.clone(), completion.clone()));
     }
     fn synchronous(&self, call: &StoreCall, completion: &StoreCompletion) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(StoreEvent::Enter(call.clone()));
         self.calls.lock().unwrap().push(call.clone());
         self.after(call, completion);
     }
@@ -126,6 +160,7 @@ async fn every_example_preserves_responses_and_records_repeatable_store_keys() {
             case.key
         );
         let keys = |hook: &Recorder| {
+            assert_complete_recording(hook);
             let mut calls = hook.calls.lock().unwrap().clone();
             assert!(!calls.is_empty());
             assert_eq!(calls.len(), hook.records().len());
@@ -143,6 +178,11 @@ async fn every_example_preserves_responses_and_records_repeatable_store_keys() {
                         | "WorkerTaskProvenanceStore"
                         | "ChasmNodeRepository"
                         | "WorkerComputeRepository"
+                        | "VisibilityStore"
+                        | "ProjectionSink"
+                        | "NamespaceCache"
+                        | "OperatorApi"
+                        | "NexusEndpointStore"
                 ));
                 if let StoreAccess::Write(domains) = &call.access {
                     assert!(!domains.is_empty());
@@ -637,4 +677,354 @@ async fn history_notifier_still_wakes_long_poll_above_the_hook() {
         == "commit_transition_for_bundle"
         && !result.applied_runs.is_empty()));
     cluster.shutdown().await.unwrap();
+}
+
+async fn visibility_rows(
+    cluster: &mut TestCluster,
+    handle: &str,
+) -> Vec<tokeira_proto::public::temporal::api::workflow::v1::WorkflowExecutionInfo> {
+    let result = reply(
+        cluster
+            .step(call(
+                handle,
+                RpcRequest::ListWorkflowExecutions(api::ListWorkflowExecutionsRequest {
+                    namespace: "default".into(),
+                    page_size: 100,
+                    ..Default::default()
+                }),
+            ))
+            .await
+            .unwrap(),
+    );
+    let RpcResponse::ListWorkflowExecutions(result) = *result.outcome.unwrap() else {
+        panic!("visibility reply")
+    };
+    result.executions
+}
+
+#[tokio::test(start_paused = true)]
+async fn projection_sink_failure_retains_images_until_a_later_pass() {
+    let mut baseline = TestCluster::new(&scenario(), 408).await.unwrap();
+    baseline.step(start("run")).await.unwrap();
+    baseline
+        .step(Step::Pass {
+            pass: PassKind::Projection,
+        })
+        .await
+        .unwrap();
+    let expected = visibility_rows(&mut baseline, "baseline-list").await;
+    assert_eq!(expected.len(), 1);
+    baseline.shutdown().await.unwrap();
+    for fault in [
+        StoreFault::TimeoutBeforeApply,
+        StoreFault::AmbiguousAfterApply,
+    ] {
+        let hook = Arc::new(Recorder::default());
+        let mut cluster = TestCluster::with_store_hook(&scenario(), 408, Some(hook.clone()))
+            .await
+            .unwrap();
+        cluster.step(start("run")).await.unwrap();
+        hook.arm("apply", fault);
+        let before = hook.records().len();
+        cluster
+            .step(Step::Pass {
+                pass: PassKind::Projection,
+            })
+            .await
+            .unwrap();
+        let (faulted, result) = injected(&hook);
+        assert_eq!(faulted.repository, "ProjectionSink");
+        assert_eq!(
+            result.outcome,
+            if fault == StoreFault::AmbiguousAfterApply {
+                StoreOutcome::Applied
+            } else {
+                StoreOutcome::Error
+            }
+        );
+        assert!(
+            !hook.records()[before..]
+                .iter()
+                .any(|(call, _)| call.method == "delete_images")
+        );
+        let rows = visibility_rows(&mut cluster, "failed-pass-list").await;
+        if fault == StoreFault::TimeoutBeforeApply {
+            assert!(rows.is_empty());
+        } else {
+            assert_eq!(rows, expected);
+        }
+        cluster
+            .step(Step::Pass {
+                pass: PassKind::Projection,
+            })
+            .await
+            .unwrap();
+        assert_eq!(visibility_rows(&mut cluster, "retry-list").await, expected);
+        let records = hook.records();
+        let applies: Vec<_> = records
+            .iter()
+            .filter(|(call, _)| call.repository == "ProjectionSink")
+            .collect();
+        assert_eq!(applies.len(), 2);
+        assert_eq!(
+            applies[1].1.outcome,
+            if fault == StoreFault::AmbiguousAfterApply {
+                StoreOutcome::Duplicate
+            } else {
+                StoreOutcome::Applied
+            }
+        );
+        assert!(
+            records[before..]
+                .iter()
+                .any(|(call, _)| call.method == "delete_images")
+        );
+        cluster
+            .step(Step::Pass {
+                pass: PassKind::Projection,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            visibility_rows(&mut cluster, "settled-list").await,
+            expected
+        );
+        cluster.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn nested_operator_visibility_parking_keeps_task_and_releases_catalog() {
+    let hook = Arc::new(Recorder::default());
+    let mut cluster = TestCluster::with_store_hook(&scenario(), 409, Some(hook.clone()))
+        .await
+        .unwrap();
+    let park = Arc::new(Park::default());
+    *hook.park.lock().unwrap() = Some(park.clone());
+    *hook.park_method.lock().unwrap() = Some("register_attr".into());
+    let Step::Call { mut call } = call(
+        "add-attribute",
+        RpcRequest::AddSearchAttributes(
+            tokeira_proto::operatorservice::AddSearchAttributesRequest {
+                namespace: "default".into(),
+                search_attributes: [("Custom".into(), 2)].into(),
+            },
+        ),
+    ) else {
+        unreachable!()
+    };
+    call.pending = true;
+    cluster.step(Step::Call { call }).await.unwrap();
+    drive(park.entered.notified()).await.unwrap();
+    let listing = reply(
+        cluster
+            .step(super::call(
+                "catalog-while-parked",
+                RpcRequest::ListSearchAttributes(
+                    tokeira_proto::operatorservice::ListSearchAttributesRequest {
+                        namespace: "default".into(),
+                    },
+                ),
+            ))
+            .await
+            .unwrap(),
+    );
+    let RpcResponse::ListSearchAttributes(listing) = *listing.outcome.unwrap() else {
+        panic!("catalog reply")
+    };
+    assert!(!listing.custom_attributes.contains_key("Custom"));
+    park.release.notify_one();
+    cluster.step(settled("add-attribute")).await.unwrap();
+    assert!(
+        cluster.slots["add-attribute"]
+            .reply
+            .as_ref()
+            .unwrap()
+            .outcome
+            .is_ok()
+    );
+    let records = hook.records();
+    let outer = records
+        .iter()
+        .find(|(call, _)| call.method == "upsert_search_attribute")
+        .unwrap();
+    let inner = records
+        .iter()
+        .find(|(call, _)| call.method == "register_attr" && call.key.task == outer.0.key.task)
+        .unwrap();
+    assert_eq!(outer.0.repository, "OperatorApi");
+    assert_eq!(inner.0.repository, "VisibilityStore");
+    assert_eq!(inner.0.key.ordinal, outer.0.key.ordinal + 1);
+    assert!(
+        records.iter().position(|record| record == inner).unwrap()
+            < records.iter().position(|record| record == outer).unwrap()
+    );
+    cluster.shutdown().await.unwrap();
+}
+
+fn assert_complete_recording(hook: &Recorder) {
+    let mut calls = hook.calls.lock().unwrap().clone();
+    let mut completed = hook
+        .records()
+        .into_iter()
+        .map(|(call, completion)| {
+            assert!(!call.method.is_empty());
+            assert!(!call.key.task.0.is_empty());
+            assert!(
+                !call.resources.is_empty(),
+                "{}::{}",
+                call.repository,
+                call.method
+            );
+            if call.repository != "RunRepository" {
+                assert!(
+                    completion.applied_runs.is_empty(),
+                    "non-run writes have no run receipt"
+                );
+            }
+            if let StoreAccess::Write(domains) = &call.access {
+                assert!(!domains.is_empty());
+            }
+            call
+        })
+        .collect::<Vec<_>>();
+    let order = |a: &StoreCall, b: &StoreCall| {
+        (&a.key.task, a.key.ordinal).cmp(&(&b.key.task, b.key.ordinal))
+    };
+    calls.sort_by(order);
+    completed.sort_by(order);
+    assert_eq!(calls, completed, "every entry has exactly one completion");
+    for task in calls.chunk_by(|a, b| a.key.task == b.key.task) {
+        for (ordinal, call) in task.iter().enumerate() {
+            assert_eq!(
+                call.key.ordinal, ordinal as u64,
+                "task operation occurrences are contiguous"
+            );
+        }
+    }
+}
+fn control_plane_case() -> Scenario {
+    let mut case = scenario();
+    case.key = "control-plane-visibility".into();
+    case.setup.namespaces.push(RpcRequest::RegisterNamespace(
+        api::RegisterNamespaceRequest {
+            namespace: "catalog".into(),
+            ..Default::default()
+        },
+    ));
+    case.setup
+        .search_attributes
+        .push(RpcRequest::AddSearchAttributes(
+            tokeira_proto::operatorservice::AddSearchAttributesRequest {
+                namespace: "catalog".into(),
+                search_attributes: [("Custom".into(), 2)].into(),
+            },
+        ));
+    case.steps = vec![
+        start("run"),
+        Step::Pass {
+            pass: PassKind::Projection,
+        },
+        call(
+            "visibility-list",
+            RpcRequest::ListWorkflowExecutions(api::ListWorkflowExecutionsRequest {
+                namespace: "default".into(),
+                page_size: 100,
+                ..Default::default()
+            }),
+        ),
+        call(
+            "visibility-count",
+            RpcRequest::CountWorkflowExecutions(api::CountWorkflowExecutionsRequest {
+                namespace: "default".into(),
+                ..Default::default()
+            }),
+        ),
+        call(
+            "catalog",
+            RpcRequest::ListSearchAttributes(
+                tokeira_proto::operatorservice::ListSearchAttributesRequest {
+                    namespace: "catalog".into(),
+                },
+            ),
+        ),
+        call(
+            "endpoints",
+            RpcRequest::ListNexusEndpoints(
+                tokeira_proto::operatorservice::ListNexusEndpointsRequest {
+                    page_size: 10,
+                    ..Default::default()
+                },
+            ),
+        ),
+    ];
+    case
+}
+#[tokio::test(start_paused = true)]
+async fn control_plane_and_projection_calls_share_complete_task_records() {
+    let case = control_plane_case();
+    let hook = Arc::new(Recorder::default());
+    let result = recorded(&case, 410, hook.clone()).await;
+    assert!(result.2.is_none(), "{result:?}");
+    assert_eq!(result, run(&case, 410).await);
+    assert_complete_recording(&hook);
+    let records = hook.records();
+    for name in [
+        "VisibilityStore",
+        "ProjectionSink",
+        "NamespaceCache",
+        "OperatorApi",
+        "NexusEndpointStore",
+    ] {
+        assert!(
+            records.iter().any(|(call, _)| call.repository == name),
+            "missing attachment: {name}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+// Inter-task ordering is diagnostic until the fixture controls task selection.
+#[allow(clippy::print_stdout)]
+async fn complete_store_events_repeat_within_each_task() {
+    for case in examples().into_iter().chain([control_plane_case()]) {
+        let first = Arc::new(Recorder::default());
+        let second = Arc::new(Recorder::default());
+        assert_eq!(
+            recorded(&case, 123, first.clone()).await,
+            recorded(&case, 123, second.clone()).await
+        );
+        assert_complete_recording(&first);
+        assert_complete_recording(&second);
+        let first_events = first.events.lock().unwrap().clone();
+        let second_events = second.events.lock().unwrap().clone();
+        let per_task = |events: &[StoreEvent]| {
+            let mut grouped = BTreeMap::<_, Vec<StoreEvent>>::new();
+            for event in events {
+                grouped
+                    .entry(event.call().key.task.clone())
+                    .or_default()
+                    .push(event.clone());
+            }
+            grouped
+        };
+        assert_eq!(first_events.len(), first.records().len() * 2);
+        let grouped = per_task(&first_events);
+        assert_eq!(grouped, per_task(&second_events), "{}", case.key);
+        println!(
+            "store repetition: {} tasks={} events={} overall_order_repeated={}",
+            case.key,
+            grouped.len(),
+            first_events.len(),
+            first_events == second_events
+        );
+        if let Some((index, (first, second))) = first_events
+            .iter()
+            .zip(&second_events)
+            .enumerate()
+            .find(|(_, (a, b))| a != b)
+        {
+            println!("first inter-task ordering difference at {index}: {first:?} / {second:?}");
+        }
+    }
 }

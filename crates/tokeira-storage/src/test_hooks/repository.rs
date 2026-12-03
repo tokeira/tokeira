@@ -31,6 +31,9 @@ mod run;
 mod tests;
 mod worker_compute;
 
+pub use faults::raw as backend_fault;
+pub use outcomes::{applied, completion};
+
 /// A per-stack adapter. It implements each supported repository trait separately,
 /// so one wrapped backend retains its run, lease and control-plane roles.
 /// CHASM and worker-compute implementations wrap an `Arc<R>`, preserving the
@@ -83,13 +86,28 @@ pub enum StoreHookError {
     },
 }
 
+/// Whether the boundary can return `fault` for `call`. An always-in-memory store
+/// returns none. Reads only time out, except the transactional activity-start read,
+/// which asks the runtime to reread on 40001; ordinary reads have no
+/// serialization-conflict result contract.
+fn accepts_fault(call: &StoreCall, fault: StoreFault, permits_faults: bool) -> bool {
+    permits_faults
+        && (call.access != StoreAccess::Read
+            || fault == StoreFault::TimeoutBeforeApply
+            || (call.repository == "RunRepository"
+                && call.method == "validate_activity_start_observation"
+                && fault == StoreFault::SerializationConflict))
+}
+
 impl<R> HookedRepository<R> {
     /// Own the backend and hook without installing process-wide hook state.
     pub fn new(inner: R, hook: Arc<dyn StoreHook>) -> Self {
         Self { inner, hook }
     }
 
-    fn call(
+    /// Allocate an operation in the current task, deduplicating its resource names.
+    /// Other crates can use a unit backend to share this boundary's plumbing.
+    pub fn call(
         &self,
         repository: &'static str,
         method: &'static str,
@@ -106,7 +124,9 @@ impl<R> HookedRepository<R> {
         })
     }
 
-    async fn invoke<T>(
+    /// Park before polling the backend, validate faults, and record its completion.
+    /// The supplied future must not acquire backend resources until polled.
+    pub async fn invoke<T>(
         &self,
         call: StoreCall,
         operation: impl Future<Output = Result<T>>,
@@ -125,6 +145,38 @@ impl<R> HookedRepository<R> {
         failure: impl Fn(StoreFault) -> Result<T>,
         map_error: impl Fn(anyhow::Error) -> anyhow::Error,
     ) -> Result<T> {
+        self.invoke_with_faults(call, operation, summarize, failure, map_error, true)
+            .await
+    }
+
+    /// Observe and park an always-in-memory store. Every injected fault is refused
+    /// before polling the backend, since production has no transport to fail.
+    pub async fn observe<T>(
+        &self,
+        call: StoreCall,
+        operation: impl Future<Output = Result<T>>,
+        summarize: impl FnOnce(&T) -> StoreCompletion,
+    ) -> Result<T> {
+        self.invoke_with_faults(
+            call,
+            operation,
+            summarize,
+            faults::raw,
+            std::convert::identity,
+            false,
+        )
+        .await
+    }
+
+    async fn invoke_with_faults<T>(
+        &self,
+        call: StoreCall,
+        operation: impl Future<Output = Result<T>>,
+        summarize: impl FnOnce(&T) -> StoreCompletion,
+        failure: impl Fn(StoreFault) -> Result<T>,
+        map_error: impl Fn(anyhow::Error) -> anyhow::Error,
+        permits_faults: bool,
+    ) -> Result<T> {
         // Constructing an async trait future does not poll it. In particular,
         // the backend cannot acquire its lock until the hook releases this wait.
         let decision = self.hook.before(&call).await;
@@ -133,13 +185,7 @@ impl<R> HookedRepository<R> {
             StoreDecision::Fault(fault) => Some(fault),
         };
         if let Some(fault) = fault
-            && call.access == StoreAccess::Read
-            && fault != StoreFault::TimeoutBeforeApply
-            // This transactional read asks the runtime to reread on 40001;
-            // ordinary reads have no serialization-conflict result contract.
-            && !(call.repository == "RunRepository"
-                && call.method == "validate_activity_start_observation"
-                && fault == StoreFault::SerializationConflict)
+            && !accepts_fault(&call, fault, permits_faults)
         {
             let error = map_error(anyhow::Error::from(StoreHookError::InvalidFault {
                 repository: call.repository.clone(),
@@ -184,10 +230,21 @@ impl<R> HookedRepository<R> {
         result
     }
 
-    fn synchronous<T>(&self, call: StoreCall, operation: impl FnOnce() -> T) -> T {
+    /// Forward an observation-only synchronous call without a parking decision.
+    pub fn synchronous<T>(&self, call: StoreCall, operation: impl FnOnce() -> T) -> T {
+        self.synchronous_with(call, operation, outcomes::applied)
+    }
+
+    /// Observe a synchronous result, including typed refusals. This boundary has
+    /// no decision callback, so synchronous calls cannot park or accept faults.
+    pub fn synchronous_with<T>(
+        &self,
+        call: StoreCall,
+        operation: impl FnOnce() -> T,
+        summarize: impl FnOnce(&T) -> StoreCompletion,
+    ) -> T {
         let result = operation();
-        self.hook
-            .synchronous(&call, &outcomes::completion(StoreOutcome::Applied));
+        self.hook.synchronous(&call, &summarize(&result));
         result
     }
 }

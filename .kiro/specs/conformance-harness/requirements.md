@@ -147,9 +147,10 @@ public call order, so that internal races cannot hide behind successful commits.
 1. WHEN calls overlap, THE Harness SHALL record invocation/return boundaries, actual mutation commit order, and read or no-op observation points.
 2. WHEN a witness is accepted, THE Checker SHALL preserve completed-before-started order, actual commits, admissible read cuts, and the model's public atomicity contract.
 3. WHEN a serialization conflict or timeout-before-apply is injected, THE Checker SHALL require no applied transition from that failed store attempt.
-4. WHEN a reply is lost after apply, THE Checker SHALL retain applied or unapplied outcomes only as allowed by subsequent observations and SHALL detect duplicate effects on retry.
+4. WHEN a reply is lost after apply, or a timed-out attempt lands later, THE Checker SHALL retain applied or unapplied outcomes only as allowed by subsequent observations and SHALL detect duplicate effects on retry.
 5. WHEN notifications are dropped, THE Checker SHALL require discovery within the declared period once the relevant pass receives its fair turn.
 6. WHEN a stale outside-lane decision or competing remover acts, THE Checker SHALL require commit revalidation and the row's designated lifecycle authority.
+7. WHEN a test claims to exercise a store fault or a notification drop, THE Harness SHALL count where each injected fault took effect and SHALL fail the test if a claimed fault never did.
 
 ### Requirement 6: Scripted worker and replay
 

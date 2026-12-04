@@ -75,6 +75,7 @@ pub use tokeira_storage::test_hooks;
 pub mod deadline;
 pub mod scanner;
 pub mod schedule;
+mod scheduled_select;
 mod serving_gate;
 pub mod shard;
 pub mod shutdown;

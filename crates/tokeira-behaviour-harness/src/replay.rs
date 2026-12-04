@@ -25,6 +25,17 @@ pub struct FaultChoice {
     pub fault: String,
 }
 
+/// Finite limits for exploring a case's entire store-choice tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleBounds {
+    /// Maximum non-singleton decisions in any execution. Singleton store calls
+    /// have no alternative and consume neither a choice nor this budget.
+    pub max_choices: u32,
+    /// Maximum executions before remaining branches make exploration incomplete.
+    pub max_runs: u32,
+}
+
 /// Full minimized input and provenance, without invented evidence fingerprints.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +62,9 @@ pub struct ReplayCase {
     /// Missing entries choose zero; singleton sets consume nothing. Execution
     /// retains only consumed, reduced indices in the canonical vector.
     pub choices: Vec<u32>,
+    /// Required by exhaustive exploration; absent records retain ordinary replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_bounds: Option<ScheduleBounds>,
     /// Fault decisions; empty when faults are not injected.
     pub fault_choices: Vec<FaultChoice>,
     /// Expected failure for a minimized reproducer, if any.
@@ -70,6 +84,7 @@ impl ReplayCase {
             corpus_fingerprint: None,
             generator_version: None,
             choices: vec![],
+            schedule_bounds: None,
             fault_choices: vec![],
             expected_failure: None,
         }

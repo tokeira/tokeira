@@ -1487,7 +1487,7 @@ impl InMemoryBroker {
                 Some(fallback) if !fallback.is_zero() => fallback.min(remaining),
                 _ => remaining,
             };
-            tokio::select! {
+            crate::scheduled_select::scheduled_select! { self.hint_tasks.is_scheduled();
                 _ = notified.as_mut() => {}
                 _ = tokio::time::sleep(wait) => {}
             }
@@ -1567,7 +1567,7 @@ impl InMemoryBroker {
             // wait only for the hand-off, as a matched v1.31.0 poller waits for its
             // one task (`service/matching/pri_matcher.go:587-627 @ v1.31.0`).
             if !self.holds_waiter(queue, waiter_id).await {
-                tokio::select! {
+                crate::scheduled_select::scheduled_select! { self.hint_tasks.is_scheduled();
                     response = &mut response_rx => {
                         break match response {
                             Ok(result) => result.map(|task| task.map(WorkflowPollResult::Started)),
@@ -1619,7 +1619,7 @@ impl InMemoryBroker {
                 _ => remaining,
             };
 
-            tokio::select! {
+            crate::scheduled_select::scheduled_select! { self.hint_tasks.is_scheduled();
                 response = &mut response_rx => {
                     break match response {
                         Ok(result) => result.map(|task| task.map(WorkflowPollResult::Started)),
@@ -1888,6 +1888,16 @@ impl InMemoryBroker {
                 })
             })
             .collect::<Vec<_>>();
+        #[cfg(feature = "test-support")]
+        let alias_wakes = if self.hint_tasks.is_scheduled() {
+            let mut ordered = alias_wakes;
+            // Alias membership is a set. Only scheduled fixtures expose its
+            // traversal in a trace; ordinary stacks retain their wake order.
+            ordered.sort_by(|(a, _), (b, _)| compare_queues(a, b));
+            ordered
+        } else {
+            alias_wakes
+        };
         drop(inner);
         if let Some(observation) = observation {
             self.policy
@@ -2027,7 +2037,18 @@ impl InMemoryBroker {
         // Deny carries only (namespace, task_queue, worker) — not a poller's full
         // QueueKey — and is a rare shutdown path, so wake every queue's waiters;
         // each re-checks `is_denied` on wake and the denied one returns empty.
-        let wakes: Vec<Arc<Notify>> = inner.wakes.values().cloned().collect();
+        let wakes = inner.wakes.iter();
+        #[cfg(feature = "test-support")]
+        let wakes = {
+            let mut wakes: Vec<_> = wakes.collect();
+            // Wake accounting is observable to a scheduled fixture; hash layout
+            // must not determine which queue becomes runnable first.
+            if self.hint_tasks.is_scheduled() {
+                wakes.sort_by(|(a, _), (b, _)| compare_queues(a, b));
+            }
+            wakes.into_iter()
+        };
+        let wakes: Vec<_> = wakes.map(|(_, wake)| wake.clone()).collect();
         drop(inner);
         for wake in wakes {
             wake.notify_waiters();
@@ -2151,6 +2172,8 @@ impl InMemoryBroker {
             queue,
             worker,
             self.clock.now(),
+            #[cfg(feature = "test-support")]
+            self.hint_tasks.is_scheduled(),
         )
     }
 
@@ -2168,7 +2191,14 @@ impl InMemoryBroker {
         if !Self::waiter_registered(&inner, queue, waiter_id) {
             return None;
         }
-        let task = Self::take_query_locked(&mut inner, queue, worker, self.clock.now())?;
+        let task = Self::take_query_locked(
+            &mut inner,
+            queue,
+            worker,
+            self.clock.now(),
+            #[cfg(feature = "test-support")]
+            self.hint_tasks.is_scheduled(),
+        )?;
         Self::deregister_waiter_locked(&mut inner, queue, normal_queue, waiter_id);
         Some(task)
     }
@@ -2178,6 +2208,7 @@ impl InMemoryBroker {
         queue: &QueueKey,
         worker: &WorkerIdentity,
         now: OffsetDateTime,
+        #[cfg(feature = "test-support")] scheduled: bool,
     ) -> Option<QueryTask> {
         // Expire sticky preferences FIRST: past the sticky deadline v1.31.0
         // abandons the sticky attempt and re-dispatches on the normal queue
@@ -2217,7 +2248,18 @@ impl InMemoryBroker {
         // the sticky queue may claim exactly the task carrying that sticky
         // queue name and worker identity, but cannot see siblings from another
         // namespace or deployment version.
-        for (normal_queue, ready) in &mut inner.query_ready {
+        let queues = inner.query_ready.iter_mut();
+        #[cfg(feature = "test-support")]
+        let queues = {
+            let mut queues: Vec<_> = queues.collect();
+            // Multiple normal queues can share a sticky queue. Their hash
+            // placement must not choose the query returned by a fixture poll.
+            if scheduled {
+                queues.sort_by(|(a, _), (b, _)| compare_queues(a, b));
+            }
+            queues.into_iter()
+        };
+        for (normal_queue, ready) in queues {
             if normal_queue.namespace_id != queue.namespace_id
                 || normal_queue.deployment != queue.deployment
                 || normal_queue.build_id != queue.build_id
@@ -3581,7 +3623,7 @@ impl InMemoryActivityBroker {
                 }
                 ActivityTakeOutcome::Blocked | ActivityTakeOutcome::Empty => remaining,
             };
-            tokio::select! {
+            crate::scheduled_select::scheduled_select! { self.hint_tasks.is_scheduled();
                 _ = &mut wake_other => break Ok(None),
                 _ = notified.as_mut() => {}
                 _ = changed.as_mut() => {}
@@ -3602,7 +3644,18 @@ impl InMemoryActivityBroker {
         inner
             .denied_workers
             .insert((namespace_id, task_queue, worker));
-        let wakes = inner.wakes.values().cloned().collect::<Vec<_>>();
+        let wakes = inner.wakes.iter();
+        #[cfg(feature = "test-support")]
+        let wakes = {
+            let mut wakes: Vec<_> = wakes.collect();
+            // Match workflow shutdown's scheduled wake order without changing
+            // the production broker's iteration or notification contract.
+            if self.hint_tasks.is_scheduled() {
+                wakes.sort_by(|(a, _), (b, _)| compare_queues(a, b));
+            }
+            wakes.into_iter()
+        };
+        let wakes: Vec<_> = wakes.map(|(_, wake)| wake.clone()).collect();
         drop(inner);
         for wake in wakes {
             wake.notify_waiters();
@@ -3785,6 +3838,25 @@ fn activity_config_key(queue: &QueueKey) -> TaskQueueConfigKey {
         task_queue: queue.task_queue.clone(),
         kind: TaskQueueConfigKind::Activity,
     }
+}
+
+/// Full physical queue order, used only for fixture-visible set traversal.
+#[cfg(feature = "test-support")]
+pub(crate) fn compare_queues(a: &QueueKey, b: &QueueKey) -> std::cmp::Ordering {
+    (
+        a.namespace_id,
+        &a.task_queue.0,
+        a.task_kind as u8,
+        a.deployment.as_ref().map(|v| &v.0),
+        a.build_id.as_ref().map(|v| &v.0),
+    )
+        .cmp(&(
+            b.namespace_id,
+            &b.task_queue.0,
+            b.task_kind as u8,
+            b.deployment.as_ref().map(|v| &v.0),
+            b.build_id.as_ref().map(|v| &v.0),
+        ))
 }
 
 #[cfg(test)]
@@ -6600,3 +6672,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "test-support"))]
+#[path = "broker_determinism_tests.rs"]
+mod determinism_tests;

@@ -64,9 +64,28 @@ settle at quiescence, and call-completion waiters use a notification.
 
 Scheduling remains opt-in: existing fixture tests also invoke adapters directly
 outside scoped execution and compare the uncontrolled overlap's identity order.
-Those tests retain their original behavior. Generated determinism under permuted
-host iteration order, equal-deadline validation, exhaustive enumeration, priority
-sampling and the commit-order witness are not implemented yet.
+Those tests retain their original behavior. Scheduled overlaps assign task keys
+from scenario positions and admit children in that order before store choices;
+their launch order may be reversed without changing the trace. Generated
+Property 1 tests vary examples, seeds, vectors and eager/standalone modes, rebuild
+store hash maps in opposite insertion orders and compare complete observations,
+including every stored run's history after successful or incomplete execution.
+Separate generated properties permute broker alias sets, sticky-query maps,
+worker-shutdown wake maps and discovery registries. Equal-deadline
+user timers retain the store's `(fire_at, run_key, timer_id)` order, including its
+known difference from Temporal's started-event order.
+
+`ReplayCase::schedule_bounds` optionally records `max_choices` (non-singleton
+store decisions per execution) and `max_runs` (executions in an exploration).
+Exhaustive exploration requires these explicit bounds and an empty input vector.
+It traverses every observed choice-tree leaf once, without resource-independence
+reductions. A bound or execution failure returns incomplete or the original
+mechanical failure; only exhausting the tree establishes complete exploration.
+Old scenario and replay text remains valid without bounds. Seeded priority
+sampling chooses task priorities and distinct change points, then records the
+ordinary explicit vector. Replaying that vector requires no sampler. Exploration
+success is a mechanics result, not behavioural evidence. The commit-order witness,
+fault choices and coverage counters are not implemented yet.
 
 The caller supplies a current-thread paused Tokio runtime. An owned runnable
 sentinel prevents idle auto-advance; clock checks detect any movement outside an

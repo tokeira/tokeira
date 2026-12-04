@@ -648,6 +648,31 @@ impl StoreState {
 }
 
 impl InMemoryStore {
+    /// Capture every stored history at one lock boundary, including closed runs.
+    /// Fixtures can inspect this cut after teardown, when service reads are no
+    /// longer available, without dropping incomplete executions from comparison.
+    #[cfg(feature = "test-support")]
+    pub async fn history_snapshot(&self) -> BTreeMap<RunKey, Vec<tokeira_kernel::HistoryEvent>> {
+        self.inner
+            .lock()
+            .await
+            .history
+            .iter()
+            .map(|(run, events)| (*run, events.clone()))
+            .collect()
+    }
+
+    /// Reinsert authoritative maps in a chosen order without changing their
+    /// contents. Fixtures use this only at quiescence to detect traversal leaks.
+    #[cfg(feature = "test-support")]
+    pub async fn permute_host_maps(&self, reverse: bool) {
+        let mut state = self.inner.lock().await;
+        permute_map(&mut state.runs, reverse);
+        permute_map(&mut state.workflow_dispatch, reverse);
+        permute_map(&mut state.activity_dispatch, reverse);
+        permute_map(&mut state.history, reverse);
+    }
+
     /// Lower the outbound budget for generated crash tests without changing production limits.
     pub async fn set_outbound_write_budget(&self, budget: WriteBudget) {
         assert!(budget.rows <= WriteBudget::TRANSACTION.rows);
@@ -3676,6 +3701,17 @@ mod bulk_write_properties;
 #[cfg(test)]
 #[path = "lease_fence_memory_tests.rs"]
 mod lease_fence_tests;
+
+#[cfg(feature = "test-support")]
+fn permute_map<K: Ord + std::hash::Hash, V>(map: &mut HashMap<K, V>, reverse: bool) {
+    let mut entries: Vec<_> = map.drain().collect();
+    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    if reverse {
+        entries.reverse();
+    }
+    // A fresh hasher varies bucket layout as well as insertion order.
+    *map = entries.into_iter().collect();
+}
 
 #[cfg(test)]
 mod tests {

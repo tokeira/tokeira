@@ -2,6 +2,7 @@
 //! A runnable owned sentinel holds paused time still. All service futures share
 //! the stack's cancellation/join boundary, including parked calls and overlaps.
 mod adapter;
+mod exploration;
 mod scheduler;
 #[cfg(test)]
 mod tests;
@@ -142,6 +143,8 @@ struct TestCluster {
     context: FailureContext,
     history_tasks: TaskIdentity,
     scheduler: Option<Arc<Scheduler>>,
+    host_store: tokeira_engine::manual::InMemoryStore,
+    reverse_host: bool,
 }
 
 impl TestCluster {
@@ -150,10 +153,17 @@ impl TestCluster {
     }
 
     async fn replay(case: &crate::replay::ReplayCase) -> Result<Self, HarnessError> {
+        Self::scheduled(case, Scheduler::new(case.choices.clone())).await
+    }
+
+    async fn scheduled(
+        case: &crate::replay::ReplayCase,
+        scheduler: Scheduler,
+    ) -> Result<Self, HarnessError> {
         if case.mode != case.scenario.setup.mode || !case.fault_choices.is_empty() {
             return Err(input("replay mode mismatch or unsupported fault choices"));
         }
-        let scheduler = Arc::new(Scheduler::new(case.choices.clone()));
+        let scheduler = Arc::new(scheduler.bounded(case.schedule_bounds.map(|b| b.max_choices)));
         Self::construct(
             &case.scenario,
             case.root_seed,
@@ -235,7 +245,9 @@ impl TestCluster {
         let origin = Instant::now();
         let clock = Arc::new(TestClock::new());
         let identities = Arc::new(SeededIdentities::new(seed));
+        let host_store = tokeira_engine::manual::InMemoryStore::default();
         let options = ManualOptions {
+            store: Some(host_store.clone()),
             eager_activities: scenario.setup.mode.eager_activities,
             standalone_activities: scenario.setup.mode.standalone_activities,
             store_hook: hook,
@@ -320,6 +332,8 @@ impl TestCluster {
             drain: scenario.drain.clone(),
             completions: vec![],
             scheduler,
+            host_store,
+            reverse_host: false,
             history_tasks: TaskIdentity::new(task_key(scenario, seed, "observations", 0)),
             context: FailureContext {
                 area: scenario.area.clone(),
@@ -722,6 +736,9 @@ impl TestCluster {
                 let task = owner.spawn(async move {
                     if let Some(barrier) = barrier {
                         barrier.wait().await;
+                        if let Some(scheduler) = &scheduler {
+                            scheduler.admit().await;
+                        }
                     }
                     let result = scheduler::invoke(
                         scheduler.as_deref(),
@@ -752,6 +769,9 @@ impl TestCluster {
                 owner.spawn(async move {
                     if let Some(barrier) = barrier {
                         barrier.wait().await;
+                        if let Some(scheduler) = &scheduler {
+                            scheduler.admit().await;
+                        }
                     }
                     if let Some(scheduler) = &scheduler {
                         scheduler.record(Event::PassInvoke {
@@ -834,6 +854,9 @@ impl TestCluster {
     }
 
     async fn step(&mut self, step: Step) -> Result<Observation, HarnessError> {
+        if self.scheduler.is_some() {
+            self.host_store.permute_host_maps(self.reverse_host).await;
+        }
         let mut key = self.history_tasks.key().clone();
         *key.0.last_mut().expect("fixture key has a scope") = TaskSegment {
             label: "step".into(),
@@ -902,13 +925,33 @@ impl TestCluster {
                 }
                 prepared.sort_by_key(|(index, _)| *index);
                 let barrier = Arc::new(Barrier::new(prepared.len() + 1));
-                let tasks: Vec<_> = prepared
-                    .into_iter()
-                    .map(|(_, p)| self.launch(p, Some(barrier.clone())))
-                    .collect();
+                if self.scheduler.is_some() && self.reverse_host {
+                    prepared.reverse();
+                }
+                let mut tasks = BTreeMap::new();
+                for (index, action) in prepared {
+                    let task = if self.scheduler.is_some() {
+                        let mut key = scheduler::task();
+                        // Identity follows the scenario position even when the
+                        // executor receives children in the opposite order.
+                        key.0.push(TaskSegment {
+                            label: "overlap".into(),
+                            ordinal: index as u64,
+                        });
+                        let owner = self.observer();
+                        // Scope only the spawn. Awaiting its handle here would
+                        // strand siblings that have not reached the barrier.
+                        #[allow(clippy::async_yields_async)]
+                        let spawn = async { self.launch(action, Some(barrier.clone())) };
+                        owner.scope_task(key, spawn).await
+                    } else {
+                        self.launch(action, Some(barrier.clone()))
+                    };
+                    tasks.insert(index, task);
+                }
                 barrier.wait().await;
                 let mut completed = vec![];
-                for task in tasks {
+                for task in tasks.into_values() {
                     completed.push(task.await.map_err(|e| fixture(e.to_string()))??);
                 }
                 if self.scheduler.is_some() {

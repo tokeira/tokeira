@@ -46,7 +46,7 @@ impl<R: ProjectionLog> ProjectionLog for HookedRepository<R> {
         self.invoke(
             call,
             self.inner.read_page(partition_id, fanout, after, limit),
-            outcomes::applied,
+            outcomes::projection_page,
             faults::raw,
         )
         .await

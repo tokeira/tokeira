@@ -57,8 +57,9 @@ do not permit suspension.
 
 The scheduler retains one serializable chronological trace of service and pass
 invocations/returns, store entries/completions, runnable sets and selections, and
-hint sends/deliveries. Store completions retain actual outcomes, applied runs and
-transition sequences. Cancelling a parked entry removes it from future choices.
+hint sends/deliveries. Store completions retain actual outcomes, declared
+participants, applied runs and transition sequences. Cancelling a parked entry
+removes it from future choices.
 The manual owner registers child futures before spawning them and tracks polls,
 pending states and outstanding wakes. The controller and clock sentinel remain
 outside runnable accounting. Before each choice, an unchanged activity generation
@@ -66,6 +67,33 @@ across a current-thread driver turn confirms that deferred wakes and due timers
 have also drained. This handshake follows the locked Tokio executor's driver/defer
 ordering and is covered by deferred-wake and explicit-advance tests. Scheduled steps
 settle at quiescence, and call-completion waiters use a notification.
+
+Each store call also records its origin, the task whose work it does, separately
+from its operation key, which is unchanged. A lane message captures the
+submitting task before it is queued, and every store call made while serving
+that command takes that origin; other calls take their own task. A lane command
+without a submitter records no origin rather than counting as internal work.
+Tasks spawned while a command is served inherit its origin.
+
+A write declares the runs it means to write; runs it only reads as guards are
+left out. A publication's participants come from its prepared manifest, even
+when a pre-apply fault stops it, and a reset declares only the successor it
+creates. When a backend can't resolve those participants, `participants_known`
+is false, never an empty set. Resolving them adds no scheduling point and
+allocates no operation key.
+
+A read's completion records the version of each run it returned, or that the run
+was absent. In memory, reads of history, dedupe records and derived work record
+the run's version under the lock they already hold; returned run and projection
+images carry their own versions. No follow-up load is made, and the records
+belong to the operation's scoped future, with no global state. A historical
+projection image is told apart from a current read by its repository method.
+
+Decisions made from the lane's cached run, duplicates the lane recognises
+itself, and refusals made before any storage read leave their observation point
+open for the checker. A duplicate answered by a dedupe lookup takes that
+lookup's version. A successful no-op without a store read needs an admissible
+cut within its call's interval; these records don't show that one exists.
 
 Scheduling remains opt-in: existing fixture tests also invoke adapters directly
 outside scoped execution and compare the uncontrolled overlap's identity order.
@@ -120,9 +148,10 @@ ambiguous fault whose backend never applied, fails as Incomplete. Teardown check
 claims even when a caller uses the fixture directly. Follow-up counts use explicit
 request IDs for repeated store attempts; unambiguous repeated Start/Signal requests
 record acknowledgement and intervening commits. Discovery counts record a named
-Discovery pass reconstructing and announcing the same dropped work. Unresolved
-call attribution, other rediscovery paths and discovery bounds still need the
-witness and discovery checkers. Counts do not themselves establish public atomicity.
+Discovery pass reconstructing and announcing the same dropped work. Origins now
+attribute each call; other rediscovery paths and discovery bounds still need the
+witness and discovery checkers. Counts do not themselves establish public
+atomicity.
 Generated Property 1 tests additionally vary all four store faults, hint policies,
 seeds and overlapping schedules, replaying complete traces and counts.
 

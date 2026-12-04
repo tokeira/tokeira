@@ -1,6 +1,7 @@
 //! Mechanics tests do not supply expected Temporal behaviour or ledger evidence.
 mod faults;
 mod hint_hooks;
+mod records;
 mod scheduling;
 mod store_hooks;
 

@@ -1,17 +1,21 @@
 //! Completions derive from returned states, never a racy follow-up load.
 
-use super::super::{AppliedRun, StoreCompletion, StoreOutcome};
+use super::super::{AppliedRun, ReadVersion, StoreCompletion, StoreOutcome};
 use crate::{
     CommitResult, DeleteRunResult, LeaseFenceLost, LeaseOutcome, PairCommitResult, PlacementPage,
     PublicationResult, WorkflowRuleCreateResult, WorkflowRuleDeleteResult,
 };
-use tokeira_kernel::WorkflowState;
+use tokeira_kernel::{LoadedRun, WorkflowState};
+use tokeira_types::RunKey;
 
 /// Describe an outcome with no authoritative run writes or injected failure.
 pub fn completion(outcome: StoreOutcome) -> StoreCompletion {
     StoreCompletion {
         outcome,
         applied_runs: Vec::new(),
+        declared_runs: Vec::new(),
+        participants_known: true,
+        read_versions: Vec::new(),
         fault: None,
         returned_error: None,
     }
@@ -150,4 +154,30 @@ pub(super) fn delete_rule(result: &WorkflowRuleDeleteResult) -> StoreCompletion 
         WorkflowRuleDeleteResult::Deleted => StoreOutcome::Applied,
         WorkflowRuleDeleteResult::NotFound => StoreOutcome::Refused,
     })
+}
+
+/// A load receipt is the returned image, including retained outbound source state.
+pub(super) fn loaded(result: &LoadedRun, run: RunKey) -> StoreCompletion {
+    let mut completion = completion(StoreOutcome::Applied);
+    completion.read_versions.push(ReadVersion {
+        run,
+        transition_seq: match result {
+            LoadedRun::Existing(state) => Some(state.transition_seq),
+            LoadedRun::Absent => None,
+        },
+    });
+    completion
+}
+
+pub(super) fn projection_page(page: &crate::ProjectionPage) -> StoreCompletion {
+    let mut completion = completion(StoreOutcome::Applied);
+    completion.read_versions = page
+        .images
+        .iter()
+        .map(|image| ReadVersion {
+            run: image.run_key,
+            transition_seq: Some(image.transition_seq),
+        })
+        .collect();
+    completion
 }

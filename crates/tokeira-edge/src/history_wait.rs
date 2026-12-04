@@ -132,6 +132,14 @@ impl<R> RunRepository for HistoryNotifyingRepository<R>
 where
     R: RunRepository + Send + Sync + 'static,
 {
+    #[cfg(feature = "test-support")]
+    async fn witness_participants(
+        &self,
+        target: &tokeira_storage::test_hooks::RunWriteTarget,
+    ) -> Option<Vec<RunKey>> {
+        self.inner.witness_participants(target).await
+    }
+
     async fn read_history_to_end(
         &self,
         run_key: RunKey,

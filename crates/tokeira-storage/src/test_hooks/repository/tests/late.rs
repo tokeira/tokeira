@@ -141,3 +141,25 @@ async fn late_fault_is_refused_on_reads_and_nonoptimistic_writes() {
         assert_eq!(store.snapshot().await.unwrap(), before);
     }
 }
+
+#[tokio::test]
+async fn retained_attempt_keeps_the_declared_participants_after_timeout() {
+    let store = InMemoryStore::default();
+    let hook = Arc::new(Holding::default());
+    let repo = HookedRepository::new(store, hook.clone());
+    let transition = start();
+    let run = transition.next_state.run_key;
+    hook.recorder.fault(StoreFault::LateLanding);
+    let _ = in_task(
+        TaskKey::root("caller"),
+        repo.commit_transition(run, transition, WriteFence::Unfenced),
+    )
+    .await;
+    assert_eq!(hook.recorder.last().declared_runs, vec![run]);
+    assert!(hook.recorder.last().applied_runs.is_empty());
+    let held = hook.held.lock().unwrap().take().unwrap();
+    let landed = held.run().await;
+    assert_eq!(landed.declared_runs, vec![run]);
+    assert!(landed.participants_known);
+    assert_eq!(landed.applied_runs[0].run, run);
+}

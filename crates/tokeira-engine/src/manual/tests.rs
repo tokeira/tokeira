@@ -14,6 +14,25 @@ use tokeira_runtime::{task_queue_config::TaskQueueConfigStore, test_clock::TestC
 use tokeira_types::{RandomIdentities, SeededIdentities};
 use tonic::Request;
 
+#[test]
+fn manual_stacks_load_native_roots_once_across_runtimes() {
+    for seed in 0..4 {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let stack = stack(seed).await;
+            assert_eq!(
+                tokeira_runtime::nexus_http::manual_http_client_build_count(),
+                1
+            );
+            stack.tasks.cancel_and_join().await;
+        });
+    }
+}
+
 async fn stack(seed: u64) -> ManualStack {
     build_manual_stack(
         Arc::new(TestClock::new()),

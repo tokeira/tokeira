@@ -20,6 +20,10 @@ workspace library builds therefore retain the production feature configuration.
 Every fixture uses the manual engine builder, a fresh seeded identity source,
 an injected TestClock and the builder's task owner. Namespace and search-attribute
 setup uses service requests; queues are materialized through UpdateTaskQueueConfig.
+Manual stacks share one test-only Nexus HTTP client per process, amortizing native
+certificate loading across cases. Idle pooling is disabled so connections cannot
+survive their Tokio runtime through the shared client. Background stacks retain
+their independent clients and normal pooling.
 Eager and standalone activities have explicit per-stack feature modes. Other
 named modes and Nexus queue setup fail as Input rather than silently defaulting.
 Setup identity bindings are explicit client values and consume no allocator draws.

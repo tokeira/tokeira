@@ -2348,6 +2348,14 @@ impl std::fmt::Debug for InProcessNexusCompletionClient {
 }
 
 impl InProcessNexusCompletionClient {
+    #[cfg(any(test, feature = "test-support"))]
+    fn for_manual_stack() -> Self {
+        Self {
+            runtime: RwLock::new(None),
+            http: HttpNexusCompletionClient::for_manual_stack(),
+        }
+    }
+
     fn new() -> Self {
         Self {
             runtime: RwLock::new(None),
@@ -3969,8 +3977,14 @@ where
         None => nexus_store,
     };
     let nexus_registry = NexusEndpointRegistry::new(nexus_store.clone());
-    let nexus_http_client: Arc<dyn tokeira_runtime::NexusHttpClient> =
-        Arc::new(HttpNexusClient::new());
+    let new_http = HttpNexusClient::new;
+    #[cfg(any(test, feature = "test-support"))]
+    let new_http: fn() -> HttpNexusClient = if background {
+        new_http
+    } else {
+        HttpNexusClient::for_manual_stack
+    };
+    let nexus_http_client: Arc<dyn tokeira_runtime::NexusHttpClient> = Arc::new(new_http());
 
     // The runtime owns execution orchestration, scanners, brokers, and all
     // run-local in-memory coordination such as buffered consistent queries.
@@ -4024,6 +4038,20 @@ where
             .is_none();
 
     let nexus_completion_cfg = effective_config.policy.nexus_completion.clone();
+    let new_http_completion = HttpNexusCompletionClient::new;
+    let new_in_process_completion = InProcessNexusCompletionClient::new;
+    #[cfg(any(test, feature = "test-support"))]
+    let new_http_completion: fn() -> HttpNexusCompletionClient = if background {
+        new_http_completion
+    } else {
+        HttpNexusCompletionClient::for_manual_stack
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    let new_in_process_completion: fn() -> InProcessNexusCompletionClient = if background {
+        new_in_process_completion
+    } else {
+        InProcessNexusCompletionClient::for_manual_stack
+    };
     let (
         nexus_callback_listener,
         in_process_nexus_client,
@@ -4061,7 +4089,7 @@ where
             (
                 Some(listener),
                 None,
-                Arc::new(HttpNexusCompletionClient::new()),
+                Arc::new(new_http_completion()),
                 callback_url,
             )
         }
@@ -4071,7 +4099,7 @@ where
         StackTransport::Embedded | StackTransport::Provided { .. } => {
             // A weak runtime attachment closes the system-callback loop without a
             // socket and without creating a runtime→client→runtime ownership cycle.
-            let client = Arc::new(InProcessNexusCompletionClient::new());
+            let client = Arc::new(new_in_process_completion());
             (
                 None,
                 Some(client.clone()),

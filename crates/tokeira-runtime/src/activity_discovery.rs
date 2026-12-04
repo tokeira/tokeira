@@ -78,8 +78,10 @@ impl<R: RunRepository + 'static> ActivityDiscovery<R> {
         let cancel = cancel.clone();
         let retired = pass.cancel.clone();
         let clock = self.clock.clone();
+        #[cfg(feature = "test-support")]
+        let scheduled = shutdown.as_ref().is_some_and(|owner| owner.is_scheduled());
         let task = async move {
-            let outcome = tokio::select! {
+            let outcome = crate::scheduled_select::scheduled_select! { scheduled;
                 _ = cancel.cancelled() => SliceOutcome::Cancelled,
                 _ = retired.cancelled() => SliceOutcome::Cancelled,
                 _ = home.cancel.cancelled() => SliceOutcome::Cancelled,

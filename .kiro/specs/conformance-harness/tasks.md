@@ -35,7 +35,7 @@ lint, compile, nextest, documentation, and offline link checks to pass.
     _Requirements: 1.2, 1.3, 1.4, 1.5._
   - [x] 3.3. Add test-support exports for the injected clock and real single passes named in Design §5. Disable periodic loops and implicit paused-time advancement in the fixture. Include workflow-task timeouts, discovery, outbound, projection, CHASM repair/sweep/rebuild, and policy refresh as applicable.
     _Requirements: 4.1, 4.3, 7.5._
-  - [ ] 3.4. Add the store-operation and notification-send hooks. Record stable task/operation identities, resource keys, invocation/return points, and applied commit order. Never park while holding a store lock. Implement choice vectors, bounded exhaustive schedules, and seeded priority sampling. Add Property 1 determinism tests, including permuted map insertion order and equal deadlines.
+  - [x] 3.4. Add the store-operation and notification-send hooks. Record stable task/operation identities, resource keys, invocation/return points, and applied commit order. Never park while holding a store lock. Implement choice vectors, bounded exhaustive schedules, and seeded priority sampling. Add Property 1 determinism tests, including permuted map insertion order and equal deadlines.
     _Requirements: 4.1, 4.2, 4.4, 4.5._
   - [ ] 3.5. Implement conflict, timeout-before-apply, ambiguous-after-apply, and notification-drop choices. Check mutation order, read/no-op cuts, real-time precedence, cross-run atomicity, and retry deduplication. Add Properties 9 and 12 with deliberately invalid witnesses, stale decisions, lost hints, and wrong row removers.
     _Requirements: 5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 7.7._

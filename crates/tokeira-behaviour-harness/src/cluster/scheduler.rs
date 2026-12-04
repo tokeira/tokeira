@@ -4,7 +4,10 @@
 //! set permits a choice. Store callbacks park outside backend locks. Hints retain
 //! their original inline delivery, and completions retain the backend's effects.
 
+mod priority;
+
 use super::*;
+use priority::PrioritySampler;
 use std::{pin::Pin, sync::Mutex as StdMutex};
 use tokeira_runtime::test_hooks::{
     Hint, HintDelivery, OperationKey, StoreCall, StoreCompletion, StoreDecision,
@@ -56,10 +59,13 @@ pub(super) enum Event {
 
 #[derive(Debug, Default)]
 struct State {
+    admissions: BTreeMap<TaskKey, oneshot::Sender<()>>,
     parked: BTreeMap<(TaskKey, u64), (StoreCall, oneshot::Sender<()>)>,
     settled: Vec<oneshot::Sender<()>>,
     choices: Vec<u32>,
     canonical: Vec<u32>,
+    max_choices: Option<u32>,
+    sampler: Option<PrioritySampler>,
     trace: Vec<Event>,
 }
 
@@ -105,6 +111,26 @@ impl Scheduler {
             }),
             ..Self::default()
         }
+    }
+
+    /// A finite choice-depth limit is checked before releasing the next call.
+    pub(super) fn bounded(mut self, max_choices: Option<u32>) -> Self {
+        self.state
+            .get_mut()
+            .expect("scheduler lock poisoned")
+            .max_choices = max_choices;
+        self
+    }
+
+    /// Use seeded task priorities while retaining the same explicit replay vector.
+    pub(super) fn sampled(seed: u64, changes: u32, horizon: u32) -> Result<Self, HarnessError> {
+        Ok(Self {
+            state: StdMutex::new(State {
+                sampler: Some(PrioritySampler::new(seed, changes, horizon)?),
+                ..State::default()
+            }),
+            ..Self::default()
+        })
     }
 
     /// Snapshot only consumed indices, including zero defaults and modulo reduction.
@@ -178,7 +204,7 @@ impl Scheduler {
             if self.activity.quiescent_generation() != Some(generation) {
                 continue;
             }
-            if !self.release()
+            if !self.release()?
                 && let Some(output) = output.take()
             {
                 return Ok(output);
@@ -186,8 +212,15 @@ impl Scheduler {
         }
     }
 
-    fn release(&self) -> bool {
+    fn release(&self) -> Result<bool, HarnessError> {
         let mut state = self.state.lock().expect("scheduler lock poisoned");
+        // Admit every overlap child, in scenario order, before choosing among
+        // its store calls. Each admission drains to quiescence, making even
+        // invocation and entry records independent of host launch order.
+        if let Some((_, send)) = state.admissions.pop_first() {
+            let _ = send.send(());
+            return Ok(true);
+        }
         if state.parked.is_empty() {
             let settled = std::mem::take(&mut state.settled);
             drop(state);
@@ -195,7 +228,7 @@ impl Scheduler {
             for waiter in settled {
                 let _ = waiter.send(());
             }
-            return released;
+            return Ok(released);
         }
         let runnable: Vec<_> = state
             .parked
@@ -205,12 +238,19 @@ impl Scheduler {
         let index = if runnable.len() == 1 {
             0
         } else {
-            let value = state
-                .choices
-                .get(state.canonical.len())
-                .copied()
-                .unwrap_or(0);
-            let index = (u64::from(value) % runnable.len() as u64) as usize;
+            let depth = state.canonical.len();
+            if state
+                .max_choices
+                .is_some_and(|bound| depth >= bound as usize)
+            {
+                return Err(incomplete("schedule choice bound exhausted"));
+            }
+            let index = if let Some(sampler) = &mut state.sampler {
+                sampler.choose(&runnable, depth)
+            } else {
+                let value = state.choices.get(depth).copied().unwrap_or(0);
+                (u64::from(value) % runnable.len() as u64) as usize
+            };
             state.canonical.push(index as u32);
             index
         };
@@ -224,7 +264,21 @@ impl Scheduler {
         release
             .send(())
             .expect("parked caller remains alive until selected");
-        true
+        Ok(true)
+    }
+
+    /// Begin an overlap child only after its siblings have reached the barrier.
+    pub(super) async fn admit(&self) {
+        let (send, receive) = oneshot::channel();
+        assert!(
+            self.state
+                .lock()
+                .expect("scheduler lock poisoned")
+                .admissions
+                .insert(task(), send)
+                .is_none()
+        );
+        receive.await.expect("scheduler retains admitted child");
     }
 
     /// Wait for the outer controller to exhaust runnable work and parked calls.

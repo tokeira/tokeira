@@ -82,6 +82,17 @@ impl RuntimeShutdownHandle {
         *self.inner.activity.lock().expect("activity lock poisoned") = activity;
     }
 
+    /// Whether this owner participates in explicit store-boundary scheduling.
+    /// Manual stacks without accounting retain production branch selection.
+    #[cfg(feature = "test-support")]
+    pub fn is_scheduled(&self) -> bool {
+        self.inner
+            .activity
+            .lock()
+            .expect("activity lock poisoned")
+            .is_some()
+    }
+
     #[cfg(feature = "test-support")]
     fn with_activity<F: Future>(&self, future: F) -> impl Future<Output = F::Output> + use<F> {
         let activity = self

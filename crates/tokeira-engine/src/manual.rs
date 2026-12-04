@@ -18,7 +18,9 @@ use tokeira_runtime::{
     manual::{RuntimePass, RuntimePasses},
     task_queue_config::RepositoryBackedTaskQueueConfigStore,
 };
-use tokeira_storage::{InMemoryStore, ProjectionLog, RunRepository};
+/// Isolated backing store for fixture host-layout perturbations.
+pub use tokeira_storage::InMemoryStore;
+use tokeira_storage::{ProjectionLog, RunRepository};
 use tokeira_types::IdentitySource;
 use tokio_util::sync::CancellationToken;
 
@@ -49,6 +51,9 @@ pub async fn build_manual_stack(
 /// Explicit per-stack feature gates; infrastructure stays isolated in memory.
 #[derive(Clone, Debug, Default)]
 pub struct ManualOptions {
+    /// Optional isolated backing store retained by fixtures that perturb host
+    /// map layout between steps. Never share it between independent stacks.
+    pub store: Option<InMemoryStore>,
     /// Enable completion-owned eager activity starts.
     pub eager_activities: bool,
     /// Build the standalone activity bridge with its timeout sweeper.
@@ -77,7 +82,7 @@ pub async fn build_manual_stack_with_options(
     let result = super::build_in_memory_stack_with_construction(
         super::StackTransport::Embedded,
         Arc::new(config),
-        InMemoryStore::default(),
+        options.store.unwrap_or_default(),
         false,
         super::ChasmExtensions::default(),
         None,

@@ -809,7 +809,22 @@ impl<R: RunRepository + 'static> DiscoveryPass<R> {
         let now = Instant::now();
         broker.expire_offers(now).await;
         activity.broker.expire_offers(now).await;
-        for (home, queue) in registry.retire(now) {
+        let retired = registry.retire(now);
+        #[cfg(feature = "test-support")]
+        let retired = if shutdown.as_ref().is_some_and(|owner| owner.is_scheduled()) {
+            let mut retired = retired;
+            // Retiring idle ranges can notify several queue pollers. Preserve
+            // those hint identities independently of the registry's buckets.
+            retired.sort_by(|(a, qa), (b, qb)| {
+                (a.id, a.generation)
+                    .cmp(&(b.id, b.generation))
+                    .then_with(|| crate::broker::compare_queues(qa, qb))
+            });
+            retired
+        } else {
+            retired
+        };
+        for (home, queue) in retired {
             broker.retire_offers(&home, &queue).await;
         }
         for (home, queue) in activity.registry.retire(now) {
@@ -833,8 +848,10 @@ impl<R: RunRepository + 'static> DiscoveryPass<R> {
             let broker = broker.clone();
             let cancel = cancel.clone();
             let retired = pass.cancel.clone();
+            #[cfg(feature = "test-support")]
+            let scheduled = shutdown.as_ref().is_some_and(|owner| owner.is_scheduled());
             let task = async move {
-                let outcome = tokio::select! {
+                let outcome = crate::scheduled_select::scheduled_select! { scheduled;
                     _ = cancel.cancelled() => SliceOutcome::Cancelled,
                     _ = retired.cancelled() => SliceOutcome::Cancelled,
                     _ = home.cancel.cancelled() => SliceOutcome::Cancelled,
@@ -887,3 +904,6 @@ impl<R: RunRepository + 'static> DiscoveryPass<R> {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(all(test, feature = "test-support"))]
+mod determinism_tests;

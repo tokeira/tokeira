@@ -100,8 +100,13 @@ impl SpeculativeTimerSet {
         let lanes = self.lanes.clone();
         let lane_count = self.lane_count;
         let clock = self.clock.clone();
+        #[cfg(feature = "test-support")]
+        let scheduled = self
+            .shutdown
+            .as_ref()
+            .is_some_and(|owner| owner.is_scheduled());
         let task = async move {
-            tokio::select! {
+            crate::scheduled_select::scheduled_select! { scheduled;
                 _ = task_cancel.cancelled() => return,
                 _ = crate::deadline::sleep_until(clock.as_ref(), deadline) => {}
             }

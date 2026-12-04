@@ -35,6 +35,12 @@ use tokio::{runtime::Runtime, sync::Barrier};
 use tracing_subscriber::layer::SubscriberExt as _;
 use uuid::Uuid;
 
+/// How long a test waits for a Worker-target Nexus task. The outbound driver
+/// publishes it to the broker after the completing call has returned, so on a
+/// busy machine it can arrive well after that call. A poll returns as soon as
+/// the task arrives, so a passing test never waits this long.
+const NEXUS_TASK_WAIT: tokio::time::Duration = tokio::time::Duration::from_secs(2);
+
 /// Build a store-backed [`NexusEndpointRegistry`] seeded with `(name, target)` pairs.
 /// Mirrors how the live endpoint admin populates the shared store, so dispatch tests
 /// resolve endpoints exactly as production does. The Worker target's namespace name
@@ -730,7 +736,7 @@ async fn worker_targeted_nexus_schedule_publishes_to_broker() -> Result<()> {
         .poll(
             namespace_id,
             TaskQueueName("nexus-q".to_string()),
-            tokio::time::Duration::from_millis(50),
+            NEXUS_TASK_WAIT,
         )
         .await
         .expect("worker-targeted nexus task should publish");
@@ -838,7 +844,7 @@ async fn worker_targeted_nexus_cancel_publishes_to_broker() -> Result<()> {
         .poll(
             namespace_id,
             TaskQueueName("nexus-q".to_string()),
-            tokio::time::Duration::from_millis(50),
+            NEXUS_TASK_WAIT,
         )
         .await
         .expect("worker-targeted nexus start should publish");
@@ -935,7 +941,7 @@ async fn worker_targeted_nexus_cancel_publishes_to_broker() -> Result<()> {
         .poll(
             namespace_id,
             TaskQueueName("nexus-q".to_string()),
-            tokio::time::Duration::from_millis(50),
+            NEXUS_TASK_WAIT,
         )
         .await
         .expect("worker-targeted nexus cancel should publish");
@@ -1042,7 +1048,7 @@ async fn worker_targeted_cancel_before_start_is_delivered_after_started_resoluti
         .poll(
             namespace_id,
             TaskQueueName("nexus-q".to_string()),
-            tokio::time::Duration::from_millis(50),
+            NEXUS_TASK_WAIT,
         )
         .await
         .expect("start task should be published");
@@ -1156,7 +1162,7 @@ async fn worker_targeted_cancel_before_start_is_delivered_after_started_resoluti
         .poll(
             namespace_id,
             TaskQueueName("nexus-q".to_string()),
-            tokio::time::Duration::from_millis(50),
+            NEXUS_TASK_WAIT,
         )
         .await
         .expect("started resolution should release the pending cancel");
@@ -1254,7 +1260,7 @@ proptest! {
                 .poll(
                     namespace_id,
                     TaskQueueName("nexus-q".to_string()),
-                    tokio::time::Duration::from_millis(50),
+                    NEXUS_TASK_WAIT,
                 )
                 .await
                 .expect("start task");
@@ -1412,7 +1418,7 @@ proptest! {
                 .poll(
                     namespace_id,
                     TaskQueueName("nexus-q".to_string()),
-                    tokio::time::Duration::from_millis(50),
+                    NEXUS_TASK_WAIT,
                 )
                 .await
                 .expect("cancel task");
@@ -1636,7 +1642,7 @@ async fn cross_namespace_async_nexus_completes_back_to_originator() -> Result<()
         .poll(
             ns_agents,
             TaskQueueName("odori-agent-nexus-q".to_string()),
-            tokio::time::Duration::from_millis(50),
+            NEXUS_TASK_WAIT,
         )
         .await
         .expect("worker-targeted nexus task should publish to the agents-namespace broker");

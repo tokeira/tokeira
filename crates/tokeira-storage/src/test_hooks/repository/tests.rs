@@ -99,6 +99,7 @@ fn assert_serialization(error: &anyhow::Error) {
 }
 mod additional;
 mod compute;
+mod late;
 
 const FAULTS: [StoreFault; 3] = [
     StoreFault::SerializationConflict,
@@ -216,7 +217,7 @@ async fn activity_start_conflict_requests_reread_without_entering_store() {
                 assert!(hook.last().returned_error.is_none());
             }
             StoreFault::TimeoutBeforeApply => assert_io(&result.unwrap_err(), fault),
-            StoreFault::AmbiguousAfterApply => {
+            StoreFault::AmbiguousAfterApply | StoreFault::LateLanding => {
                 assert!(matches!(
                     result.unwrap_err().downcast_ref::<StoreHookError>(),
                     Some(StoreHookError::InvalidFault { .. })

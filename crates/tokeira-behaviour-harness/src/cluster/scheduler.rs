@@ -1,17 +1,20 @@
 //! Store-boundary scheduling after all fixture work has stopped running.
 //!
 //! The executor may drain wakes in any order; only an empty runnable accounting
-//! set permits a choice. Store callbacks park outside backend locks. Hints retain
-//! their original inline delivery, and completions retain the backend's effects.
+//! set permits a choice. Store callbacks park outside backend locks. Owned late
+//! attempts and delayed sends compete with store entries under origin-derived keys.
 
+pub(super) mod faults;
 mod priority;
 
 use super::*;
+use faults::{Choice, hint_key, named, runnable_key};
+pub(super) use faults::{FaultCount, HintChoice};
 use priority::PrioritySampler;
 use std::{pin::Pin, sync::Mutex as StdMutex};
 use tokeira_runtime::test_hooks::{
-    Hint, HintDelivery, OperationKey, StoreCall, StoreCompletion, StoreDecision,
-    activity::TaskActivity, current_task,
+    HeldAttempt, Hint, HintDelivery, OperationKey, Rediscovery, StoreCall, StoreCompletion,
+    StoreDecision, StoreFault, activity::TaskActivity, current_task,
 };
 use tokio::sync::oneshot;
 
@@ -53,14 +56,33 @@ pub(super) enum Event {
     },
     /// Original send boundary, preserving sender identity and rediscovery metadata.
     HintSend(Hint),
-    /// The owned original callback has executed inline.
+    /// The owned original callback executed here, either inline or after selection.
     HintDeliver(Hint),
+    /// Explicit delivery policy from the replay input, before disposing the send.
+    HintChoice { hint: Hint, choice: HintChoice },
+    /// The caller received a timeout; the unpolled owned attempt is now eligible.
+    LateHeld(StoreCall),
+    /// Actual late backend completion, distinct from the original timeout reply.
+    LateComplete {
+        call: StoreCall,
+        completion: StoreCompletion,
+    },
+    /// Teardown dropped an unpolled attempt, so it cannot change authority.
+    LateCancelled(OperationKey),
+    /// Teardown disposed of an undelivered retained hint.
+    HintCancelled(Hint),
 }
 
 #[derive(Debug, Default)]
 struct State {
     admissions: BTreeMap<TaskKey, oneshot::Sender<()>>,
     parked: BTreeMap<(TaskKey, u64), (StoreCall, oneshot::Sender<()>)>,
+    held: BTreeMap<(TaskKey, u64), (StoreCall, HeldAttempt)>,
+    hints: BTreeMap<(TaskKey, u64), (Hint, HintDelivery)>,
+    faults: BTreeMap<String, Choice>,
+    claims: Vec<crate::replay::FaultChoice>,
+    error: Option<HarnessError>,
+    owner: Option<RuntimeShutdownHandle>,
     settled: Vec<oneshot::Sender<()>>,
     choices: Vec<u32>,
     canonical: Vec<u32>,
@@ -93,30 +115,30 @@ impl Drop for Parked<'_> {
     }
 }
 
-/// A stack-local scheduler; future runnable variants can retain their own stable
-/// keys without changing how choice vectors index the ordered decision set.
+/// A stack-local scheduler; retained work preserves its origin when inserted
+/// beside store entries in the ordered decision set.
 #[derive(Debug, Default)]
 pub(super) struct Scheduler {
     activity: TaskActivity,
-    state: StdMutex<State>,
+    state: Arc<StdMutex<State>>,
 }
 
 impl Scheduler {
     /// Retain explicit input without consuming entries for singleton decisions.
     pub(super) fn new(choices: Vec<u32>) -> Self {
         Self {
-            state: StdMutex::new(State {
+            state: Arc::new(StdMutex::new(State {
                 choices,
                 ..State::default()
-            }),
+            })),
             ..Self::default()
         }
     }
 
     /// A finite choice-depth limit is checked before releasing the next call.
-    pub(super) fn bounded(mut self, max_choices: Option<u32>) -> Self {
+    pub(super) fn bounded(self, max_choices: Option<u32>) -> Self {
         self.state
-            .get_mut()
+            .lock()
             .expect("scheduler lock poisoned")
             .max_choices = max_choices;
         self
@@ -125,10 +147,10 @@ impl Scheduler {
     /// Use seeded task priorities while retaining the same explicit replay vector.
     pub(super) fn sampled(seed: u64, changes: u32, horizon: u32) -> Result<Self, HarnessError> {
         Ok(Self {
-            state: StdMutex::new(State {
+            state: Arc::new(StdMutex::new(State {
                 sampler: Some(PrioritySampler::new(seed, changes, horizon)?),
                 ..State::default()
-            }),
+            })),
             ..Self::default()
         })
     }
@@ -214,6 +236,9 @@ impl Scheduler {
 
     fn release(&self) -> Result<bool, HarnessError> {
         let mut state = self.state.lock().expect("scheduler lock poisoned");
+        if let Some(error) = &state.error {
+            return Err(error.clone());
+        }
         // Admit every overlap child, in scenario order, before choosing among
         // its store calls. Each admission drains to quiescence, making even
         // invocation and entry records independent of host launch order.
@@ -221,7 +246,7 @@ impl Scheduler {
             let _ = send.send(());
             return Ok(true);
         }
-        if state.parked.is_empty() {
+        if state.parked.is_empty() && state.held.is_empty() && state.hints.is_empty() {
             let settled = std::mem::take(&mut state.settled);
             drop(state);
             let released = !settled.is_empty();
@@ -232,8 +257,13 @@ impl Scheduler {
         }
         let runnable: Vec<_> = state
             .parked
-            .values()
-            .map(|(call, _)| call.key.clone())
+            .keys()
+            .chain(state.held.keys())
+            .chain(state.hints.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|(task, ordinal)| OperationKey { task, ordinal })
             .collect();
         let index = if runnable.len() == 1 {
             0
@@ -255,15 +285,32 @@ impl Scheduler {
             index
         };
         let chosen = runnable[index].clone();
-        let (_, release) = state
-            .parked
-            .remove(&(chosen.task.clone(), chosen.ordinal))
-            .expect("chosen parked operation");
+        let key = (chosen.task.clone(), chosen.ordinal);
         state.trace.push(Event::Decision { runnable, chosen });
-        drop(state);
-        release
-            .send(())
-            .expect("parked caller remains alive until selected");
+        if let Some((_, release)) = state.parked.remove(&key) {
+            drop(state);
+            release
+                .send(())
+                .expect("parked caller remains alive until selected");
+        } else if let Some((hint, delivery)) = state.hints.remove(&key) {
+            drop(state);
+            delivery.deliver();
+            self.record(Event::HintDeliver(hint));
+        } else {
+            let (call, attempt) = state.held.remove(&key).expect("selected held attempt");
+            let owner = state.owner.clone().expect("held attempts require an owner");
+            drop(state);
+            let state = self.state.clone();
+            let scope = owner.clone();
+            let _task = owner.spawn(async move {
+                let completion = scope.scope_task(key.0, attempt.run()).await;
+                state
+                    .lock()
+                    .expect("scheduler lock poisoned")
+                    .trace
+                    .push(Event::LateComplete { call, completion });
+            });
+        }
         Ok(true)
     }
 
@@ -295,6 +342,22 @@ impl Scheduler {
 }
 
 impl StoreHook for Scheduler {
+    fn hold(&self, call: &StoreCall, attempt: HeldAttempt) -> bool {
+        let mut state = self.state.lock().expect("scheduler lock poisoned");
+        if state.owner.is_none() {
+            return false;
+        }
+        let key = runnable_key("late", &call.key);
+        assert!(
+            state
+                .held
+                .insert((key.task, key.ordinal), (call.clone(), attempt))
+                .is_none()
+        );
+        state.trace.push(Event::LateHeld(call.clone()));
+        true
+    }
+
     fn activity(&self) -> Option<TaskActivity> {
         Some(self.activity.clone())
     }
@@ -312,6 +375,15 @@ impl StoreHook for Scheduler {
             let (send, receive) = oneshot::channel();
             {
                 let mut state = self.state.lock().expect("scheduler lock poisoned");
+                if call
+                    .key
+                    .task
+                    .0
+                    .first()
+                    .is_some_and(|root| matches!(root.label.as_str(), "@hint" | "@late"))
+                {
+                    state.error = Some(input("store task uses a reserved scheduler root"));
+                }
                 state.trace.push(Event::Enter(call.clone()));
                 assert!(
                     state
@@ -329,12 +401,30 @@ impl StoreHook for Scheduler {
                 key: call.key.clone(),
             };
             receive.await.expect("scheduler retains parked call");
-            StoreDecision::Apply
+            match self
+                .state
+                .lock()
+                .expect("scheduler lock poisoned")
+                .faults
+                .get(&named("store", &call.key))
+            {
+                Some(Choice::Store(fault)) => StoreDecision::Fault(*fault),
+                _ => StoreDecision::Apply,
+            }
         })
     }
 
     fn after(&self, call: &StoreCall, completion: &StoreCompletion) {
-        self.record(Event::Complete {
+        let mut state = self.state.lock().expect("scheduler lock poisoned");
+        if let Some(Choice::Store(fault)) = state.faults.get(&named("store", &call.key))
+            && completion.fault != Some(*fault)
+        {
+            state.error = Some(input(format!(
+                "invalid fault {fault:?} for {}::{}",
+                call.repository, call.method
+            )));
+        }
+        state.trace.push(Event::Complete {
             call: call.clone(),
             completion: completion.clone(),
         });
@@ -350,7 +440,40 @@ impl StoreHook for Scheduler {
 
 impl HintGate for Scheduler {
     fn send(&self, hint: Hint, delivery: HintDelivery) {
-        self.record(Event::HintSend(hint.clone()));
+        let mut state = self.state.lock().expect("scheduler lock poisoned");
+        state.trace.push(Event::HintSend(hint.clone()));
+        if let Some(key) = hint_key(&hint)
+            && let Some(Choice::Hint(choice)) = state.faults.get(&named("hint", &key)).copied()
+        {
+            if choice == HintChoice::Drop
+                && matches!(hint.rediscovery, Rediscovery::AcquisitionOnly(_))
+            {
+                state.error = Some(input("acquisition-only hints cannot be dropped"));
+                drop(state);
+                delivery.deliver();
+                self.record(Event::HintDeliver(hint));
+                return;
+            }
+            state.trace.push(Event::HintChoice {
+                hint: hint.clone(),
+                choice,
+            });
+            match choice {
+                HintChoice::Delay => {
+                    let key = runnable_key("hint", &key);
+                    assert!(
+                        state
+                            .hints
+                            .insert((key.task, key.ordinal), (hint, delivery))
+                            .is_none()
+                    );
+                    return;
+                }
+                HintChoice::Drop => return,
+                HintChoice::Deliver => {}
+            }
+        }
+        drop(state);
         delivery.deliver();
         self.record(Event::HintDeliver(hint));
     }

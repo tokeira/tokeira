@@ -42,10 +42,9 @@ pub(super) fn error(fault: StoreFault) -> anyhow::Error {
         }
         // dsql/run_repository/mod.rs:563–580 classifies the SQLx I/O cause;
         // commit.rs:235–253 preserves non-serialization commit errors.
-        StoreFault::TimeoutBeforeApply => sqlx::Error::Io(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "store operation timed out",
-        ))
+        StoreFault::TimeoutBeforeApply | StoreFault::LateLanding => sqlx::Error::Io(
+            io::Error::new(io::ErrorKind::TimedOut, "store operation timed out"),
+        )
         .into(),
         StoreFault::AmbiguousAfterApply => sqlx::Error::Io(io::Error::new(
             io::ErrorKind::ConnectionReset,

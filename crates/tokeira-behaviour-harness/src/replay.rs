@@ -19,9 +19,11 @@ pub struct FailureIdentity {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FaultChoice {
-    /// Stable operation identity supplied by instrumentation.
+    /// `store:` or `hint:` followed by the canonical JSON operation key. Separate
+    /// domains prevent the independent store and hint counters from aliasing.
     pub operation: String,
-    /// Fault name; interpreted only by a fault-capable runner.
+    /// Store: serialization-conflict, timeout-before-apply, ambiguous-after-apply,
+    /// late-landing. Hint: deliver, delay, drop. Unknown names are input errors.
     pub fault: String,
 }
 

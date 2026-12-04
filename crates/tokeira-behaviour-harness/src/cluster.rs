@@ -160,10 +160,14 @@ impl TestCluster {
         case: &crate::replay::ReplayCase,
         scheduler: Scheduler,
     ) -> Result<Self, HarnessError> {
-        if case.mode != case.scenario.setup.mode || !case.fault_choices.is_empty() {
-            return Err(input("replay mode mismatch or unsupported fault choices"));
+        if case.mode != case.scenario.setup.mode {
+            return Err(input("replay mode mismatch"));
         }
-        let scheduler = Arc::new(scheduler.bounded(case.schedule_bounds.map(|b| b.max_choices)));
+        let scheduler = Arc::new(
+            scheduler
+                .with_faults(&case.fault_choices)?
+                .bounded(case.schedule_bounds.map(|b| b.max_choices)),
+        );
         Self::construct(
             &case.scenario,
             case.root_seed,
@@ -277,6 +281,9 @@ impl TestCluster {
             tasks,
         } = built.map_err(|e| fixture(e.to_string()))?;
         let observer = tasks.observer();
+        if let Some(scheduler) = &scheduler {
+            scheduler.bind_owner(observer.clone());
+        }
         let sentinel = async {
             loop {
                 tokio::task::yield_now().await;
@@ -1205,11 +1212,25 @@ impl TestCluster {
     }
 
     async fn shutdown(&self) -> Result<(), HarnessError> {
+        if let Some(scheduler) = &self.scheduler {
+            scheduler.cancel_retained();
+        }
         drive(self.tasks.cancel_and_join()).await?;
         if self.observer().remaining_tasks() != 0 {
             return Err(fixture("owned tasks survived teardown"));
         }
+        if let Some(scheduler) = &self.scheduler {
+            scheduler.check_faults()?;
+        }
         Ok(())
+    }
+}
+
+impl Drop for TestCluster {
+    fn drop(&mut self) {
+        if let Some(scheduler) = &self.scheduler {
+            scheduler.cancel_retained();
+        }
     }
 }
 

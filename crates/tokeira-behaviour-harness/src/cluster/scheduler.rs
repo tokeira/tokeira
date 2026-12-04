@@ -535,6 +535,9 @@ mod tests {
     async fn enter(scheduler: &Scheduler, label: &str) {
         scheduler
             .before(&StoreCall {
+                origin: Some(TaskKey::root(label)),
+                declared_runs: Vec::new(),
+                participants_known: true,
                 repository: "probe".into(),
                 method: "read".into(),
                 key: OperationKey {

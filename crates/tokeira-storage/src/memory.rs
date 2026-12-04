@@ -60,6 +60,8 @@ mod successor;
 #[cfg(test)]
 pub(crate) mod successor_tests;
 mod transition;
+#[cfg(feature = "test-support")]
+mod witness;
 
 #[cfg(test)]
 #[path = "activity_dispatch_memory_tests.rs"]
@@ -1394,6 +1396,14 @@ impl SnapshotDoc {
 
 #[async_trait]
 impl RunRepository for InMemoryStore {
+    #[cfg(feature = "test-support")]
+    async fn witness_participants(
+        &self,
+        target: &crate::test_hooks::RunWriteTarget,
+    ) -> Option<Vec<RunKey>> {
+        self.witness_write_participants(target).await
+    }
+
     fn commit_concurrency_ceiling(&self) -> Option<usize> {
         self.commit_concurrency_ceiling
     }
@@ -1441,14 +1451,17 @@ impl RunRepository for InMemoryStore {
         &self,
         request_key: &str,
     ) -> Result<Option<crate::PreparationToken>> {
-        Ok(self
-            .inner
-            .lock()
-            .await
+        let store = self.inner.lock().await;
+        let token = store
             .preparations
             .values()
             .find(|row| row.request_key == request_key)
-            .map(|row| row.token.clone()))
+            .map(|row| row.token.clone());
+        #[cfg(feature = "test-support")]
+        if let Some(token) = &token {
+            store.observe_run(token.target_run);
+        }
+        Ok(token)
     }
 
     async fn prepare_run_publication(
@@ -1496,7 +1509,10 @@ impl RunRepository for InMemoryStore {
         self.outbound_intent_page(home, bound, after, limit).await
     }
     async fn load_intent(&self, key: crate::IntentKey) -> Result<Option<crate::IntentRow>> {
-        Ok(self.inner.lock().await.outbound_intents.get(&key).cloned())
+        let store = self.inner.lock().await;
+        #[cfg(feature = "test-support")]
+        store.observe_run(key.source_run);
+        Ok(store.outbound_intents.get(&key).cloned())
     }
     async fn reconcile_outbound_run(
         &self,
@@ -1577,12 +1593,17 @@ impl RunRepository for InMemoryStore {
         after: Option<RunKey>,
     ) -> Result<Option<WorkflowState>> {
         let store = self.inner.lock().await;
-        Ok(store
+        let state = store
             .runs
             .iter()
             .filter(|(key, _)| after.is_none_or(|after| **key > after))
             .min_by_key(|(key, _)| **key)
-            .map(|(_, state)| state.clone()))
+            .map(|(_, state)| state.clone());
+        #[cfg(feature = "test-support")]
+        if let Some(state) = &state {
+            store.observe_run(state.run_key);
+        }
+        Ok(state)
     }
     async fn commit_outbound_upgrade_page(
         &self,
@@ -1621,6 +1642,10 @@ impl RunRepository for InMemoryStore {
                 .get(&(execution.namespace_id, execution.workflow_id.0.clone()))
                 .copied())
         };
+        #[cfg(feature = "test-support")]
+        if let Ok(Some(run)) = &result {
+            store.observe_run(*run);
+        }
         storage_metrics::record_storage_operation("resolve_execution", "success");
         result
     }
@@ -1631,10 +1656,15 @@ impl RunRepository for InMemoryStore {
         workflow_id: &WorkflowId,
     ) -> Result<Option<RunKey>> {
         let store = self.inner.lock().await;
-        Ok(store
+        let run = store
             .current_execution
             .get(&(namespace_id, workflow_id.0.clone()))
-            .copied())
+            .copied();
+        #[cfg(feature = "test-support")]
+        if let Some(run) = run {
+            store.observe_run(run);
+        }
+        Ok(run)
     }
 
     async fn list_runs_for_namespace(&self, namespace_id: NamespaceId) -> Result<Vec<RunKey>> {
@@ -1645,6 +1675,8 @@ impl RunRepository for InMemoryStore {
             .filter_map(|(run_key, state)| (state.namespace_id == namespace_id).then_some(*run_key))
             .collect::<Vec<_>>();
         run_keys.sort_by_key(|run_key| run_key.0);
+        #[cfg(feature = "test-support")]
+        store.observe_runs(run_keys.iter().copied());
         Ok(run_keys)
     }
 
@@ -1665,6 +1697,8 @@ impl RunRepository for InMemoryStore {
         fence.ensure_home(home)?;
         crate::read_probe::logical(observed.run_key);
         let store = self.inner.lock().await;
+        #[cfg(feature = "test-support")]
+        store.observe_run(observed.run_key);
         store.check_fence(&fence)?;
         let Some(current) = store.runs.get(&observed.run_key) else {
             return Ok(false);
@@ -1690,6 +1724,8 @@ impl RunRepository for InMemoryStore {
         crate::read_probe::logical(run_key);
         let started = Instant::now();
         let store = self.inner.lock().await;
+        #[cfg(feature = "test-support")]
+        store.observe_run(run_key);
         let loaded = match store.runs.get(&run_key) {
             Some(state) => {
                 let mut state = state.clone();
@@ -1729,6 +1765,8 @@ impl RunRepository for InMemoryStore {
     ) -> Result<Vec<tokeira_kernel::HistoryEvent>> {
         let started = Instant::now();
         let store = self.inner.lock().await;
+        #[cfg(feature = "test-support")]
+        store.observe_run(run_key);
         let result = if let Some(history) = store.history.get(&run_key) {
             Ok(history
                 .iter()
@@ -1751,6 +1789,8 @@ impl RunRepository for InMemoryStore {
         event_id: i64,
     ) -> Result<Option<tokeira_kernel::HistoryEvent>> {
         let mut store = self.inner.lock().await;
+        #[cfg(feature = "test-support")]
+        store.observe_run(run_key);
         if store.history_event_read_failures > 0 {
             store.history_event_read_failures -= 1;
             anyhow::bail!(
@@ -1777,6 +1817,8 @@ impl RunRepository for InMemoryStore {
         limit: usize,
     ) -> Result<Vec<AttributedHistoryEvent>> {
         let store = self.inner.lock().await;
+        #[cfg(feature = "test-support")]
+        store.observe_run(run_key);
         let Some(history) = store.history.get(&run_key) else {
             return Ok(Vec::new());
         };
@@ -1818,6 +1860,10 @@ impl RunRepository for InMemoryStore {
             request_id.0.clone(),
         );
         let found = store.request_dedupe.get(&key).cloned();
+        #[cfg(feature = "test-support")]
+        if let Some(record) = &found {
+            store.observe_run(record.run_key);
+        }
         Ok(match (found, execution.run_id) {
             (Some(record), Some(run_id)) if record.run_id == run_id => Some(record),
             (Some(record), None) => Some(record),
@@ -1827,6 +1873,8 @@ impl RunRepository for InMemoryStore {
 
     async fn read_transition_audit(&self, run_key: RunKey) -> Result<Vec<TransitionAuditRecord>> {
         let store = self.inner.lock().await;
+        #[cfg(feature = "test-support")]
+        store.observe_run(run_key);
         Ok(store
             .transition_audit
             .get(&run_key)
@@ -1840,6 +1888,15 @@ impl RunRepository for InMemoryStore {
         version: &WorkerDeploymentVersionKey,
     ) -> Result<bool> {
         let store = self.inner.lock().await;
+        // The boolean has no distinguished witness row. Record the namespace's
+        // snapshot, so HashMap short-circuit order cannot select its evidence.
+        #[cfg(feature = "test-support")]
+        store.observe_runs(
+            store
+                .runs
+                .values()
+                .filter_map(|state| (state.namespace_id == namespace_id).then_some(state.run_key)),
+        );
         Ok(store
             .runs
             .values()
@@ -2618,7 +2675,7 @@ impl RunRepository for InMemoryStore {
         limit: usize,
     ) -> Result<Vec<RunBulkWrite>> {
         let store = self.inner.lock().await;
-        Ok(store
+        let rows: Vec<RunBulkWrite> = store
             .bulk_writes
             .values()
             .filter(|record| {
@@ -2626,7 +2683,10 @@ impl RunRepository for InMemoryStore {
             })
             .take(limit)
             .copied()
-            .collect())
+            .collect();
+        #[cfg(feature = "test-support")]
+        store.observe_runs(rows.iter().map(|row| row.run_key));
+        Ok(rows)
     }
 
     async fn list_activity_dispatch_page(
@@ -2656,6 +2716,8 @@ impl RunRepository for InMemoryStore {
             .collect();
         entries.sort_unstable_by_key(|(position, _)| *position);
         entries.truncate(limit);
+        #[cfg(feature = "test-support")]
+        store.observe_runs(entries.iter().map(|(_, entry)| entry.task.run_key));
         Ok(crate::ActivityDispatchPage {
             last_examined: entries.last().map(|(position, _)| *position),
             exhausted: entries.len() < limit,
@@ -2689,6 +2751,8 @@ impl RunRepository for InMemoryStore {
             .collect();
         candidates.sort_unstable();
         candidates.truncate(limit);
+        #[cfg(feature = "test-support")]
+        store.observe_runs(candidates.iter().map(|position| position.run_key));
         Ok(crate::ActivityHomePage {
             last_examined: candidates.last().copied(),
             exhausted: candidates.len() < limit,
@@ -2703,13 +2767,16 @@ impl RunRepository for InMemoryStore {
         limit: std::num::NonZeroU32,
     ) -> Result<WorkflowDispatchPage> {
         let store = self.inner.lock().await;
-        Ok(workflow_dispatch_page_with_keys(
+        let page = workflow_dispatch_page_with_keys(
             &store,
             range,
             after,
             limit,
             WorkflowDispatchRow::lookup_keys,
-        ))
+        );
+        #[cfg(feature = "test-support")]
+        store.observe_runs(page.candidates.iter().map(|row| row.incarnation.run_key));
+        Ok(page)
     }
 
     async fn list_workflow_dispatch_for_home(
@@ -2728,6 +2795,8 @@ impl RunRepository for InMemoryStore {
             .collect();
         keys.sort_unstable();
         keys.truncate(limit.get() as usize);
+        #[cfg(feature = "test-support")]
+        store.observe_runs(keys.iter().copied());
         Ok(keys)
     }
 
@@ -2750,6 +2819,8 @@ impl RunRepository for InMemoryStore {
             .collect();
         candidates.sort_unstable_by_key(|row| row.incarnation.run_key);
         candidates.truncate(limit);
+        #[cfg(feature = "test-support")]
+        store.observe_runs(candidates.iter().map(|row| row.incarnation.run_key));
         Ok(crate::StickyWorkflowDispatchPage {
             last_examined: candidates.last().map(|row| row.incarnation.run_key),
             exhausted: candidates.len() < limit,
@@ -2777,6 +2848,8 @@ impl RunRepository for InMemoryStore {
                 break;
             }
         }
+        #[cfg(feature = "test-support")]
+        store.observe_runs(out.iter().map(|task| task.run_key));
         Ok(out)
     }
 
@@ -2797,6 +2870,8 @@ impl RunRepository for InMemoryStore {
             .collect::<Vec<_>>();
         due.sort_unstable_by_key(|entry| (entry.dispatch_at, entry.key));
         due.truncate(limit);
+        #[cfg(feature = "test-support")]
+        store.observe_runs(due.iter().map(|entry| entry.task.run_key));
         Ok(due.into_iter().map(|entry| entry.task).collect())
     }
 
@@ -2814,6 +2889,8 @@ impl RunRepository for InMemoryStore {
             .collect::<Vec<_>>();
         rows.sort_unstable_by_key(|entry| (entry.dispatch_at, entry.key));
         rows.truncate(limit);
+        #[cfg(feature = "test-support")]
+        store.observe_runs(rows.iter().map(|entry| entry.task.run_key));
         Ok(rows.into_iter().map(|entry| entry.task).collect())
     }
 
@@ -3073,6 +3150,8 @@ impl RunRepository for InMemoryStore {
         let mut due = Vec::new();
         for (position, timer) in &store.timer_bucket {
             if timer.fire_at <= now {
+                #[cfg(feature = "test-support")]
+                store.observe_run(position.run_key);
                 due.push(DueTimer {
                     run_key: position.run_key,
                     timer_id: timer.timer_id.clone(),
@@ -3116,6 +3195,8 @@ impl RunRepository for InMemoryStore {
             std::future::ready(Ok(rows))
         })
         .await?;
+        #[cfg(feature = "test-support")]
+        store.observe_runs(rows.iter().map(|(run, _)| *run));
         Ok(RecoveryPage {
             states: rows.into_iter().map(|(_, state)| state).collect(),
             next,
@@ -3154,6 +3235,8 @@ impl RunRepository for InMemoryStore {
         // pruned stale head admits later rows next pass.
         due.sort_unstable_by_key(|entry| (entry.dispatch_at, entry.key));
         due.truncate(limit);
+        #[cfg(feature = "test-support")]
+        store.observe_runs(due.iter().map(|entry| entry.task.run_key));
         Ok(due
             .into_iter()
             .map(|entry| DueActivityDispatch {
@@ -3189,6 +3272,8 @@ impl RunRepository for InMemoryStore {
         // `shard_id`), so a cursor resumes the same way in both stores.
         due.sort_by_key(key);
         due.truncate(limit);
+        #[cfg(feature = "test-support")]
+        store.observe_runs(due.iter().map(|timer| timer.run_key));
         Ok(due)
     }
 

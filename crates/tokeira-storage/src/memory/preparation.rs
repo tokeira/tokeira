@@ -27,13 +27,15 @@ impl InMemoryStore {
             crate::ScanBound::Capture => matching().next_back().map(|r| r.token.id),
             crate::ScanBound::Through(id) => Some(id),
         };
-        let rows = matching()
+        let rows: Vec<PreparationToken> = matching()
             .filter(|r| {
                 after.is_none_or(|id| r.token.id > id) && through.is_some_and(|id| r.token.id <= id)
             })
             .take(limit)
             .map(|r| r.token.clone())
             .collect();
+        #[cfg(feature = "test-support")]
+        store.observe_runs(rows.iter().map(|token| token.target_run));
         Ok(crate::OutboundPage { through, rows })
     }
 

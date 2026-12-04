@@ -29,13 +29,15 @@ impl InMemoryStore {
             ScanBound::Capture => matching().next_back().map(|(key, _)| *key),
             ScanBound::Through(key) => Some(key),
         };
-        let rows = matching()
+        let rows: Vec<OperationRow> = matching()
             .filter(|(key, _)| {
                 after.is_none_or(|after| **key > after) && through.is_some_and(|end| **key <= end)
             })
             .take(limit)
             .map(|(_, row)| row.clone())
             .collect();
+        #[cfg(feature = "test-support")]
+        store.observe_runs(rows.iter().map(|row| row.incarnation.key.source_run));
         Ok(OutboundPage { through, rows })
     }
 
@@ -58,13 +60,15 @@ impl InMemoryStore {
             ScanBound::Capture => matching().next_back().map(|(key, _)| *key),
             ScanBound::Through(key) => Some(key),
         };
-        let rows = matching()
+        let rows: Vec<crate::IntentDescriptor> = matching()
             .filter(|(key, _)| {
                 after.is_none_or(|after| **key > after) && through.is_some_and(|end| **key <= end)
             })
             .take(limit)
             .map(|(_, row)| row.into())
             .collect();
+        #[cfg(feature = "test-support")]
+        store.observe_runs(rows.iter().map(|row| row.key.source_run));
         Ok(OutboundPage { through, rows })
     }
 

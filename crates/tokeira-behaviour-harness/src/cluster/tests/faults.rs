@@ -73,6 +73,9 @@ fn claimed_lost_reply_on_a_refused_attempt_stays_zero() {
     };
     let scheduler = Scheduler::new(vec![]).with_faults(&[choice]).unwrap();
     let call = tokeira_runtime::test_hooks::StoreCall {
+        origin: Some(key.task.clone()),
+        declared_runs: Vec::new(),
+        participants_known: true,
         repository: "RunRepository".into(),
         method: "commit_transition".into(),
         key,
@@ -107,6 +110,9 @@ fn a_read_guard_does_not_count_as_an_overtaking_write() {
         .with_faults(std::slice::from_ref(&choice))
         .unwrap();
     let call = tokeira_runtime::test_hooks::StoreCall {
+        origin: Some(key.task.clone()),
+        declared_runs: Vec::new(),
+        participants_known: true,
         repository: "RunRepository".into(),
         method: "commit_transition".into(),
         key,

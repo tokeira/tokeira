@@ -946,6 +946,17 @@ pub const HISTORY_READ_PAGE: usize = 1024;
 /// table X with join Y".
 #[async_trait]
 pub trait RunRepository: Send + Sync {
+    /// Resolve immutable metadata for a test-only write receipt without allocating
+    /// an operation key or invoking a scheduling hook. Unknown metadata stays
+    /// explicitly missing; instrumentation never substitutes a backend result.
+    #[cfg(feature = "test-support")]
+    async fn witness_participants(
+        &self,
+        _target: &crate::test_hooks::RunWriteTarget,
+    ) -> Option<Vec<RunKey>> {
+        None
+    }
+
     /// The most commits this repository can ever run at once, or `None` when
     /// it has no commit budget.
     ///
@@ -3205,6 +3216,14 @@ impl<T> RunRepository for std::sync::Arc<T>
 where
     T: RunRepository + ?Sized,
 {
+    #[cfg(feature = "test-support")]
+    async fn witness_participants(
+        &self,
+        target: &crate::test_hooks::RunWriteTarget,
+    ) -> Option<Vec<RunKey>> {
+        (**self).witness_participants(target).await
+    }
+
     async fn read_history_to_end(
         &self,
         run_key: RunKey,

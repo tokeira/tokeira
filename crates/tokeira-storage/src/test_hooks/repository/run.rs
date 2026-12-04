@@ -23,6 +23,13 @@ use uuid::Uuid;
 
 #[async_trait]
 impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
+    async fn witness_participants(
+        &self,
+        target: &super::super::RunWriteTarget,
+    ) -> Option<Vec<RunKey>> {
+        self.inner.witness_participants(target).await
+    }
+
     async fn read_history_to_end(
         &self,
         run_key: RunKey,
@@ -176,6 +183,7 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
                 &fence,
             ),
         )?;
+        let call = call.writing(std::iter::once(run).filter(|_| !noop));
         self.invoke(
             call,
             self.inner
@@ -216,6 +224,7 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
             StoreAccess::Write(vec![WriteDomain::RunState]),
             resources::fenced(resources::preparation(&preparation), &fence),
         )?;
+        let call = call.writing([preparation.new_run.next_state.run_key]);
         self.invoke(
             call,
             self.inner.prepare_run_publication(preparation, fence),
@@ -238,6 +247,15 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
             StoreAccess::Write(vec![WriteDomain::RunState, WriteDomain::Projections]),
             resources::fenced(resources::token(&token), &fence),
         )?;
+        // Resolve only identity metadata before parking. The backend still validates
+        // the original token/base when selected; this read grants no authority.
+        let participants = self
+            .inner
+            .witness_participants(&super::super::RunWriteTarget::Publication(token.clone()))
+            .await;
+        let known = participants.is_some();
+        let mut call = call.writing(participants.unwrap_or_default());
+        call.participants_known = known;
         self.invoke(
             call,
             self.inner.publish_prepared_run(token, fence),
@@ -411,7 +429,7 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
         self.invoke(
             call,
             self.inner.load_outbound_source(run),
-            outcomes::applied,
+            |loaded| outcomes::loaded(loaded, run),
             faults::raw,
         )
         .await
@@ -440,6 +458,7 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
                 &fence,
             ),
         )?;
+        let call = call.writing(std::iter::once(run).filter(|_| !noop));
         self.invoke(
             call,
             self.inner
@@ -484,6 +503,7 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
                 &fence,
             ),
         )?;
+        let call = call.writing([run_key, successor_run_key]);
         self.invoke(
             call,
             self.inner.commit_transition_pair(
@@ -619,6 +639,7 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
                 keys
             },
         )?;
+        let call = call.writing(applied_run.as_ref().map(|run| run.run));
         self.invoke(
             call,
             self.inner
@@ -711,7 +732,7 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
         self.invoke(
             call,
             self.inner.load_run(run_key),
-            outcomes::applied,
+            |loaded| outcomes::loaded(loaded, run_key),
             faults::raw,
         )
         .await
@@ -757,7 +778,7 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
         self.invoke(
             call,
             self.inner.load_run_with_stats(run_key),
-            outcomes::applied,
+            |(loaded, _)| outcomes::loaded(loaded, run_key),
             faults::raw,
         )
         .await
@@ -1010,6 +1031,7 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
                 &fence,
             ),
         )?;
+        let call = call.writing(std::iter::once(run_key).filter(|_| !noop));
         self.invoke_optimistic(
             call,
             self.inner.commit_transition(run_key, transition, fence),
@@ -1071,6 +1093,7 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
                 &fence,
             ),
         )?;
+        let call = call.writing(std::iter::once(run_key).filter(|_| !noop));
         self.invoke_optimistic(
             call,
             self.inner.commit_transition_for_bundle(
@@ -1149,6 +1172,18 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
                 &fence,
             ),
         )?;
+        // Resolve only identity metadata before parking. The backend still validates
+        // the original token/base when selected; this read grants no authority.
+        let participants = self
+            .inner
+            .witness_participants(&super::super::RunWriteTarget::Reset {
+                base: base_run_key,
+                successor: successor_run_id,
+            })
+            .await;
+        let known = participants.is_some();
+        let mut call = call.writing(participants.unwrap_or_default());
+        call.participants_known = known;
         self.invoke(
             call,
             self.inner.materialize_reset_successor(

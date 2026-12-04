@@ -123,6 +123,19 @@ impl<R> HookedRepository<R> {
             repository: repository.into(),
             method: method.into(),
             key: task.operation(),
+            origin: task.origin().cloned(),
+            participants_known: true,
+            declared_runs: if matches!(access, StoreAccess::Write(_)) {
+                resources
+                    .iter()
+                    .filter_map(|key| match key {
+                        ResourceKey::Run(run) => Some(*run),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
             access,
             resources: resources::unique(resources),
         })
@@ -222,7 +235,19 @@ impl<R> HookedRepository<R> {
             StoreDecision::Fault(fault) => Some(fault),
         };
         let late_accepted = if fault == Some(StoreFault::LateLanding) {
-            held.is_some_and(|attempt| self.hook.hold(&call, attempt))
+            held.is_some_and(|attempt| {
+                let declared = call.declared_runs.clone();
+                let participants_known = call.participants_known;
+                self.hook.hold(
+                    &call,
+                    HeldAttempt::new(async move {
+                        let mut completion = attempt.run().await;
+                        completion.declared_runs = declared;
+                        completion.participants_known = participants_known;
+                        completion
+                    }),
+                )
+            })
         } else {
             false
         };
@@ -237,6 +262,8 @@ impl<R> HookedRepository<R> {
             }));
             let mut completion = outcomes::completion(StoreOutcome::Refused);
             completion.returned_error = Some(format!("{error:#}"));
+            completion.declared_runs = call.declared_runs.clone();
+            completion.participants_known = call.participants_known;
             self.hook.after(&call, &completion);
             return Err(error);
         }
@@ -255,10 +282,20 @@ impl<R> HookedRepository<R> {
                 });
             completion.fault = Some(fault);
             completion.returned_error = result.as_ref().err().map(|error| format!("{error:#}"));
+            completion.declared_runs = call.declared_runs.clone();
+            completion.participants_known = call.participants_known;
             self.hook.after(&call, &completion);
             return result;
         }
-        let mut result = operation.await.map_err(&map_error);
+        // Writes already return their committed images. Scoping those large
+        // paired results through another future would add stack copies without
+        // contributing a read observation; no-op decisions use admissible cuts.
+        let (result, read_versions) = if call.access == StoreAccess::Read {
+            super::observe_reads(operation).await
+        } else {
+            (operation.await, Vec::new())
+        };
+        let mut result = result.map_err(&map_error);
         let mut completion = match &result {
             Ok(value) => summarize(value),
             Err(error) => outcomes::error(error),
@@ -270,8 +307,15 @@ impl<R> HookedRepository<R> {
         {
             result = failure(StoreFault::AmbiguousAfterApply).map_err(map_error);
         }
+        completion.read_versions.extend(read_versions);
+        completion
+            .read_versions
+            .sort_by_key(|version| (version.run, version.transition_seq));
+        completion.read_versions.dedup();
         completion.fault = fault;
         completion.returned_error = result.as_ref().err().map(|error| format!("{error:#}"));
+        completion.declared_runs = call.declared_runs.clone();
+        completion.participants_known = call.participants_known;
         self.hook.after(&call, &completion);
         result
     }
@@ -290,7 +334,10 @@ impl<R> HookedRepository<R> {
         summarize: impl FnOnce(&T) -> StoreCompletion,
     ) -> T {
         let result = operation();
-        self.hook.synchronous(&call, &summarize(&result));
+        let mut completion = summarize(&result);
+        completion.declared_runs = call.declared_runs.clone();
+        completion.participants_known = call.participants_known;
+        self.hook.synchronous(&call, &completion);
         result
     }
 }

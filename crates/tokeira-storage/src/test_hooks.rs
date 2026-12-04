@@ -51,7 +51,13 @@ impl TaskKey {
 
 /// Allocation state shared only by scopes belonging to one logical task.
 #[derive(Clone, Debug)]
-pub struct TaskIdentity(Arc<TaskIdentityInner>);
+pub struct TaskIdentity {
+    inner: Arc<TaskIdentityInner>,
+    // An explicit missing submitter must survive the lane hop: falling back to
+    // the lane's construction key would turn missing evidence into internal work.
+    origin: Option<Option<TaskKey>>,
+    reads: Option<Arc<std::sync::Mutex<Vec<ReadVersion>>>>,
+}
 
 #[derive(Debug)]
 struct TaskIdentityInner {
@@ -79,61 +85,86 @@ fn next(counter: &AtomicU64) -> u64 {
 impl TaskIdentity {
     /// Begin allocation for an explicit task key, without process-wide state.
     pub fn new(key: TaskKey) -> Self {
-        Self(Arc::new(TaskIdentityInner {
-            key,
-            tree: Arc::new(()),
-            children: AtomicU64::new(0),
-            operations: AtomicU64::new(0),
-            hints: AtomicU64::new(0),
-        }))
+        Self {
+            inner: Arc::new(TaskIdentityInner {
+                key,
+                tree: Arc::new(()),
+                children: AtomicU64::new(0),
+                operations: AtomicU64::new(0),
+                hints: AtomicU64::new(0),
+            }),
+            origin: None,
+            reads: None,
+        }
     }
 
     /// Identity exposed in operation and hint observations.
     pub fn key(&self) -> &TaskKey {
-        &self.0.key
+        &self.inner.key
     }
 
     /// Start an explicitly named scope belonging to this allocation tree.
     /// Ownership identity is never serialized or used to derive the visible key.
     pub fn with_key(&self, key: TaskKey) -> Self {
-        Self(Arc::new(TaskIdentityInner {
-            key,
-            tree: self.0.tree.clone(),
-            children: AtomicU64::new(0),
-            operations: AtomicU64::new(0),
-            hints: AtomicU64::new(0),
-        }))
+        Self {
+            inner: Arc::new(TaskIdentityInner {
+                key,
+                tree: self.inner.tree.clone(),
+                children: AtomicU64::new(0),
+                operations: AtomicU64::new(0),
+                hints: AtomicU64::new(0),
+            }),
+            origin: self.origin.clone(),
+            reads: self.reads.clone(),
+        }
     }
 
     /// Equal visible keys in independent fixtures do not share allocation state.
     pub fn shares_tree(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0.tree, &other.0.tree)
+        Arc::ptr_eq(&self.inner.tree, &other.inner.tree)
     }
 
     /// Allocate before spawning. Callers traversing unordered collections must
     /// first establish a stable order; executor polling never allocates keys.
     pub fn child(&self, label: impl Into<String>) -> Self {
-        let mut key = self.0.key.clone();
+        let mut key = self.inner.key.clone();
         key.0.push(TaskSegment {
             label: label.into(),
-            ordinal: next(&self.0.children),
+            ordinal: next(&self.inner.children),
         });
         self.with_key(key)
+    }
+
+    /// Causal submitter of a lane command, or this task outside a command.
+    /// `None` means a lane command arrived without an owned submitter.
+    pub fn origin(&self) -> Option<&TaskKey> {
+        self.origin
+            .as_ref()
+            .map_or(Some(self.key()), Option::as_ref)
+    }
+
+    /// Reuse this task's counters while attributing work to a lane submitter.
+    pub fn with_origin(&self, origin: Option<TaskKey>) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            origin: Some(origin),
+            reads: self.reads.clone(),
+        }
     }
 
     /// Allocate a call occurrence within this task, before entering a hook.
     pub fn operation(&self) -> OperationKey {
         OperationKey {
-            task: self.0.key.clone(),
-            ordinal: next(&self.0.operations),
+            task: self.inner.key.clone(),
+            ordinal: next(&self.inner.operations),
         }
     }
 
     /// Allocate a hint occurrence without creating gaps in store-call ordinals.
     pub fn hint(&self) -> OperationKey {
         OperationKey {
-            task: self.0.key.clone(),
-            ordinal: next(&self.0.hints),
+            task: self.inner.key.clone(),
+            ordinal: next(&self.inner.hints),
         }
     }
 
@@ -153,6 +184,49 @@ pub async fn in_task<F: Future>(key: TaskKey, future: F) -> F::Output {
 /// Store calls reject missing identity; hints report it and still deliver inline.
 pub fn current_task() -> Option<TaskIdentity> {
     TASK_IDENTITY.try_with(Clone::clone).ok()
+}
+
+/// Poll lane work under its submitter's origin without allocating a task or call.
+/// Uninstrumented stacks remain unscoped; their execution needs no task identity.
+pub async fn with_origin<F: Future>(origin: Option<TaskKey>, future: F) -> F::Output {
+    match current_task() {
+        Some(task) => task.with_origin(origin).scope(future).await,
+        None => future.await,
+    }
+}
+
+/// Observe versions inside the backend's existing lock, with one collector per
+/// operation. Nested calls restore their enclosing collector after each poll.
+#[cfg(feature = "test-support")]
+pub(crate) async fn observe_reads<F: Future>(future: F) -> (F::Output, Vec<ReadVersion>) {
+    let Some(mut task) = current_task() else {
+        return (future.await, Vec::new());
+    };
+    let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    task.reads = Some(reads.clone());
+    let result = task.scope(future).await;
+    let mut versions = reads.lock().expect("read observation lock").clone();
+    versions.sort_by_key(|version| (version.run, version.transition_seq));
+    versions.dedup();
+    (result, versions)
+}
+
+/// Capture a run image at the same lock boundary as the backend read. `None`
+/// denotes absence, never an unknown version. No collector means no allocation.
+#[cfg(feature = "test-support")]
+pub(crate) fn record_read(run: RunKey, transition_seq: Option<TransitionSeq>) {
+    if let Some(task) = current_task()
+        && let Some(reads) = task.reads
+    {
+        let version = ReadVersion {
+            run,
+            transition_seq,
+        };
+        let mut reads = reads.lock().expect("read observation lock");
+        if !reads.contains(&version) {
+            reads.push(version);
+        }
+    }
 }
 
 /// A call occurrence is local to its task, so unrelated work cannot rename it.
@@ -215,10 +289,57 @@ pub struct StoreCall {
     pub method: String,
     /// Stable calling identity and occurrence.
     pub key: OperationKey,
+    /// Causal task, independent of the task that performs the operation.
+    /// Missing lane submitters remain missing, rather than becoming internal work.
+    #[serde(default)]
+    pub origin: Option<TaskKey>,
+    /// Runs this operation intends to write, excluding guards that only read.
+    #[serde(default)]
+    pub declared_runs: Vec<RunKey>,
+    /// False when a backend cannot resolve an opaque write target. A checker
+    /// must reject this missing evidence instead of treating it as an empty set.
+    #[serde(default)]
+    pub participants_known: bool,
     /// Reads and write domains remain visible even when a fault prevents entry.
     pub access: StoreAccess,
     /// Resources named by the arguments; scans name their scope.
     pub resources: Vec<ResourceKey>,
+}
+
+impl StoreCall {
+    /// Override the run write set when argument resources also include guards.
+    pub fn writing(mut self, runs: impl IntoIterator<Item = RunKey>) -> Self {
+        self.participants_known = true;
+        self.declared_runs = runs.into_iter().collect();
+        self.declared_runs.sort();
+        self.declared_runs.dedup();
+        self
+    }
+}
+
+/// Opaque write arguments whose participant identities require immutable metadata.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Debug)]
+pub enum RunWriteTarget {
+    /// Publication uses the selected manifest, including its original participants.
+    Publication(crate::PreparationToken),
+    /// Reset writes a successor derived from the base execution's identity.
+    Reset {
+        /// Read-only base whose namespace and workflow name identify the successor.
+        base: RunKey,
+        /// Successor's chosen public run ID.
+        successor: tokeira_types::RunId,
+    },
+}
+
+/// A version observed under the same lock as the returned data.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadVersion {
+    /// Run whose state or derived rows were read.
+    pub run: RunKey,
+    /// Version of the observed image, or absence at that read boundary.
+    /// The method distinguishes a current run from a historical projection image.
+    pub transition_seq: Option<TransitionSeq>,
 }
 
 /// Faults that preserve a successful transition's contents.
@@ -274,6 +395,16 @@ pub struct StoreCompletion {
     pub outcome: StoreOutcome,
     /// Every applied participant of an atomic multi-run operation.
     pub applied_runs: Vec<AppliedRun>,
+    /// Intended participants, independent of refusal, deduplication or partial effects.
+    #[serde(default)]
+    pub declared_runs: Vec<RunKey>,
+    /// False when a backend cannot resolve an opaque write target. A checker
+    /// must reject this missing evidence instead of treating it as an empty set.
+    #[serde(default)]
+    pub participants_known: bool,
+    /// Versions observed by reads; these never come from a follow-up load.
+    #[serde(default)]
+    pub read_versions: Vec<ReadVersion>,
     /// Injected fault, if the requested fault was valid for the operation.
     pub fault: Option<StoreFault>,
     /// Error returned to the caller; may accompany an applied effect.

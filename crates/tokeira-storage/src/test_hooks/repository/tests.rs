@@ -100,6 +100,7 @@ fn assert_serialization(error: &anyhow::Error) {
 mod additional;
 mod compute;
 mod late;
+mod records;
 
 const FAULTS: [StoreFault; 3] = [
     StoreFault::SerializationConflict,

@@ -1876,16 +1876,11 @@ impl InMemoryBroker {
             .into_iter()
             .flatten()
             .filter_map(|sticky| {
-                inner.wakes.get(sticky).cloned().map(|wake| {
-                    #[cfg(any(test, feature = "test-support"))]
-                    {
-                        (sticky.clone(), wake)
-                    }
-                    #[cfg(not(any(test, feature = "test-support")))]
-                    {
-                        wake
-                    }
-                })
+                let wake = inner.wakes.get(sticky).cloned()?;
+                // Hints name the alias queue each wake belongs to.
+                #[cfg(any(test, feature = "test-support"))]
+                let wake = (sticky.clone(), wake);
+                Some(wake)
             })
             .collect::<Vec<_>>();
         #[cfg(feature = "test-support")]

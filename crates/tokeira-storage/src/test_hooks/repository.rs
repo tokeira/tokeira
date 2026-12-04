@@ -16,8 +16,8 @@ use anyhow::Result;
 use thiserror::Error;
 
 use super::{
-    ResourceKey, StoreAccess, StoreCall, StoreCompletion, StoreDecision, StoreFault, StoreHook,
-    StoreOutcome, current_task,
+    HeldAttempt, ResourceKey, StoreAccess, StoreCall, StoreCompletion, StoreDecision, StoreFault,
+    StoreHook, StoreOutcome, current_task,
 };
 
 mod chasm;
@@ -42,7 +42,7 @@ pub use outcomes::{applied, completion};
 /// Install beneath notification adapters. Construct only when a hook is supplied;
 /// production and uninstrumented fixtures keep their original repository types.
 pub struct HookedRepository<R> {
-    inner: R,
+    inner: Arc<R>,
     hook: Arc<dyn StoreHook>,
 }
 
@@ -54,7 +54,7 @@ impl<R> fmt::Debug for HookedRepository<R> {
     }
 }
 
-impl<R: Clone> Clone for HookedRepository<R> {
+impl<R> Clone for HookedRepository<R> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
@@ -92,6 +92,7 @@ pub enum StoreHookError {
 /// serialization-conflict result contract.
 fn accepts_fault(call: &StoreCall, fault: StoreFault, permits_faults: bool) -> bool {
     permits_faults
+        && fault != StoreFault::LateLanding
         && (call.access != StoreAccess::Read
             || fault == StoreFault::TimeoutBeforeApply
             || (call.repository == "RunRepository"
@@ -102,7 +103,10 @@ fn accepts_fault(call: &StoreCall, fault: StoreFault, permits_faults: bool) -> b
 impl<R> HookedRepository<R> {
     /// Own the backend and hook without installing process-wide hook state.
     pub fn new(inner: R, hook: Arc<dyn StoreHook>) -> Self {
-        Self { inner, hook }
+        Self {
+            inner: Arc::new(inner),
+            hook,
+        }
     }
 
     /// Allocate an operation in the current task, deduplicating its resource names.
@@ -145,8 +149,36 @@ impl<R> HookedRepository<R> {
         failure: impl Fn(StoreFault) -> Result<T>,
         map_error: impl Fn(anyhow::Error) -> anyhow::Error,
     ) -> Result<T> {
-        self.invoke_with_faults(call, operation, summarize, failure, map_error, true)
+        self.invoke_with_faults(call, operation, summarize, failure, map_error, true, None)
             .await
+    }
+
+    // Only the two ordinary transition methods supply an owned attempt. Their
+    // fixed Transition carries expected_seq; DSQL's do_commit_guarded checks it
+    // under LOCK_HOT_SQL and checks the lease in the same transaction
+    // (dsql/run_repository/commit.rs). Memory's commit_guarded performs the same
+    // checks under one mutex (memory/outbound.rs). Both bundle entry points
+    // additionally call ensure_home before forwarding to that guarded commit.
+    // Do not extend this to read/compute/write methods: rerunning their reads
+    // after the timeout would invent a new attempt rather than land the old one.
+    async fn invoke_optimistic<T>(
+        &self,
+        call: StoreCall,
+        operation: impl Future<Output = Result<T>>,
+        summarize: impl FnOnce(&T) -> StoreCompletion,
+        failure: impl Fn(StoreFault) -> Result<T>,
+        held: HeldAttempt,
+    ) -> Result<T> {
+        self.invoke_with_faults(
+            call,
+            operation,
+            summarize,
+            failure,
+            std::convert::identity,
+            true,
+            Some(held),
+        )
+        .await
     }
 
     /// Observe and park an always-in-memory store. Every injected fault is refused
@@ -164,10 +196,14 @@ impl<R> HookedRepository<R> {
             faults::raw,
             std::convert::identity,
             false,
+            None,
         )
         .await
     }
 
+    // The optional owned attempt is deliberately separate from the borrowed
+    // normal future: most repositories must never acquire late-landing support.
+    #[allow(clippy::too_many_arguments)]
     async fn invoke_with_faults<T>(
         &self,
         call: StoreCall,
@@ -176,6 +212,7 @@ impl<R> HookedRepository<R> {
         failure: impl Fn(StoreFault) -> Result<T>,
         map_error: impl Fn(anyhow::Error) -> anyhow::Error,
         permits_faults: bool,
+        held: Option<HeldAttempt>,
     ) -> Result<T> {
         // Constructing an async trait future does not poll it. In particular,
         // the backend cannot acquire its lock until the hook releases this wait.
@@ -184,7 +221,13 @@ impl<R> HookedRepository<R> {
             StoreDecision::Apply => None,
             StoreDecision::Fault(fault) => Some(fault),
         };
+        let late_accepted = if fault == Some(StoreFault::LateLanding) {
+            held.is_some_and(|attempt| self.hook.hold(&call, attempt))
+        } else {
+            false
+        };
         if let Some(fault) = fault
+            && !late_accepted
             && !accepts_fault(&call, fault, permits_faults)
         {
             let error = map_error(anyhow::Error::from(StoreHookError::InvalidFault {
@@ -197,8 +240,11 @@ impl<R> HookedRepository<R> {
             self.hook.after(&call, &completion);
             return Err(error);
         }
-        if let Some(fault @ (StoreFault::SerializationConflict | StoreFault::TimeoutBeforeApply)) =
-            fault
+        if let Some(
+            fault @ (StoreFault::SerializationConflict
+            | StoreFault::TimeoutBeforeApply
+            | StoreFault::LateLanding),
+        ) = fault
         {
             let result = failure(fault).map_err(&map_error);
             let mut completion =

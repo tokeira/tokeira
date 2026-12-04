@@ -2,7 +2,7 @@
 
 use super::super::ResourceKey;
 use crate::{DeliveryGuard, IntentKey, PreparationToken, RunPreparation, WriteFence};
-use tokeira_kernel::WorkflowState;
+use tokeira_kernel::{Transition, WorkflowState};
 use tokeira_types::{ExecutionRef, NamespaceId, RunKey, WorkflowId};
 
 pub(super) fn named(domain: &str, key: impl ToString) -> ResourceKey {
@@ -32,6 +32,19 @@ pub(super) fn state(state: &WorkflowState) -> Vec<ResourceKey> {
     let mut resources = workflow(state.namespace_id, &state.workflow_id);
     resources.push(ResourceKey::Run(state.run_key));
     resources
+}
+
+// Request IDs identify effects across OCC recomputation; an expected sequence
+// alone also names competing writes and therefore cannot identify a retry.
+pub(super) fn transition(transition: &Transition) -> Vec<ResourceKey> {
+    let mut keys = state(&transition.next_state);
+    keys.extend(transition.request_dedupe_ops.iter().map(|op| {
+        named(
+            "transition-request",
+            format!("{}/{}", transition.next_state.run_key.0, op.request_id.0),
+        )
+    }));
+    keys
 }
 pub(super) fn fenced(mut resources: Vec<ResourceKey>, fence: &WriteFence) -> Vec<ResourceKey> {
     if let WriteFence::Lease(fence) = fence {

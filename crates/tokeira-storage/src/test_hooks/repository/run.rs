@@ -1,7 +1,7 @@
 //! Run calls retain one outer boundary, including trait defaults and bulk operations.
 
 use super::{
-    super::{ResourceKey, StoreAccess, WriteDomain},
+    super::{HeldAttempt, ResourceKey, StoreAccess, StoreFault, WriteDomain},
     HookedRepository, faults, outcomes,
     resources::{self, named},
 };
@@ -22,7 +22,7 @@ use tokeira_types::{
 use uuid::Uuid;
 
 #[async_trait]
-impl<R: RunRepository> RunRepository for HookedRepository<R> {
+impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
     async fn read_history_to_end(
         &self,
         run_key: RunKey,
@@ -982,6 +982,21 @@ impl<R: RunRepository> RunRepository for HookedRepository<R> {
         fence: WriteFence,
     ) -> Result<CommitResult> {
         let noop = transition.is_noop();
+        let inner = self.inner.clone();
+        let held_transition = transition.clone();
+        let held_fence = fence.clone();
+        let held = HeldAttempt::new(async move {
+            let result = inner
+                .commit_transition(run_key, held_transition, held_fence)
+                .await;
+            let mut completion = match &result {
+                Ok(result) => outcomes::commit(result, noop),
+                Err(error) => outcomes::error(error),
+            };
+            completion.fault = Some(StoreFault::LateLanding);
+            completion.returned_error = result.err().map(|error| format!("{error:#}"));
+            completion
+        });
         let call = self.call(
             "RunRepository",
             "commit_transition",
@@ -989,13 +1004,13 @@ impl<R: RunRepository> RunRepository for HookedRepository<R> {
             resources::fenced(
                 {
                     let mut keys = vec![ResourceKey::Run(run_key)];
-                    keys.extend(resources::state(&transition.next_state));
+                    keys.extend(resources::transition(&transition));
                     keys
                 },
                 &fence,
             ),
         )?;
-        self.invoke(
+        self.invoke_optimistic(
             call,
             self.inner.commit_transition(run_key, transition, fence),
             |result| outcomes::commit(result, noop),
@@ -1009,6 +1024,7 @@ impl<R: RunRepository> RunRepository for HookedRepository<R> {
                     },
                 )
             },
+            held,
         )
         .await
     }
@@ -1021,6 +1037,26 @@ impl<R: RunRepository> RunRepository for HookedRepository<R> {
         fence: WriteFence,
     ) -> Result<CommitResult> {
         let noop = transition.is_noop();
+        let inner = self.inner.clone();
+        let held_transition = transition.clone();
+        let held_fence = fence.clone();
+        let held = HeldAttempt::new(async move {
+            let result = inner
+                .commit_transition_for_bundle(
+                    run_key,
+                    execution_home_bundle,
+                    held_transition,
+                    held_fence,
+                )
+                .await;
+            let mut completion = match &result {
+                Ok(result) => outcomes::commit(result, noop),
+                Err(error) => outcomes::error(error),
+            };
+            completion.fault = Some(StoreFault::LateLanding);
+            completion.returned_error = result.err().map(|error| format!("{error:#}"));
+            completion
+        });
         let call = self.call(
             "RunRepository",
             "commit_transition_for_bundle",
@@ -1028,14 +1064,14 @@ impl<R: RunRepository> RunRepository for HookedRepository<R> {
             resources::fenced(
                 {
                     let mut keys = vec![ResourceKey::Run(run_key)];
-                    keys.extend(resources::state(&transition.next_state));
+                    keys.extend(resources::transition(&transition));
                     keys.push(ResourceKey::Shard(execution_home_bundle));
                     keys
                 },
                 &fence,
             ),
         )?;
-        self.invoke(
+        self.invoke_optimistic(
             call,
             self.inner.commit_transition_for_bundle(
                 run_key,
@@ -1054,6 +1090,7 @@ impl<R: RunRepository> RunRepository for HookedRepository<R> {
                     },
                 )
             },
+            held,
         )
         .await
     }

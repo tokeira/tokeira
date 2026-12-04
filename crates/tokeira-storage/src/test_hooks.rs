@@ -14,6 +14,9 @@ use std::{
     },
 };
 
+#[cfg(feature = "test-support")]
+use std::pin::Pin;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokeira_types::{NamespaceId, QueueKey, RunKey, ShardId, TransitionSeq};
@@ -227,6 +230,8 @@ pub enum StoreFault {
     TimeoutBeforeApply,
     /// Apply once, then replace the successful reply with a transport error.
     AmbiguousAfterApply,
+    /// Return a timeout now, retaining an owned optimistic attempt for later.
+    LateLanding,
 }
 
 /// A hook may select a fault, but never a replacement successful result.
@@ -275,9 +280,41 @@ pub struct StoreCompletion {
     pub returned_error: Option<String>,
 }
 
+/// An unpolled, owned attempt. It contains no backend lock or borrowed caller data.
+/// Dropping it before polling guarantees that the timed-out write never lands.
+#[cfg(feature = "test-support")]
+pub struct HeldAttempt(Pin<Box<dyn Future<Output = StoreCompletion> + Send + 'static>>);
+
+#[cfg(feature = "test-support")]
+impl fmt::Debug for HeldAttempt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeldAttempt").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl HeldAttempt {
+    /// Own a backend attempt whose effect is fixed by arguments and an OCC check.
+    pub fn new(future: impl Future<Output = StoreCompletion> + Send + 'static) -> Self {
+        Self(Box::pin(future))
+    }
+
+    /// Poll once selected by the scheduler, inside the fixture's task ownership.
+    pub async fn run(self) -> StoreCompletion {
+        self.0.await
+    }
+}
+
 /// Per-stack storage intervention. Entry may park; completion must not park.
 #[async_trait]
 pub trait StoreHook: Send + Sync + fmt::Debug {
+    /// Accept ownership of a validated late attempt without polling it. Returning
+    /// false refuses the fault as invalid input. Existing hooks retain no work.
+    #[cfg(feature = "test-support")]
+    fn hold(&self, _call: &StoreCall, _attempt: HeldAttempt) -> bool {
+        false
+    }
+
     /// Optional poll/wake accounting shared with the manual task owner. Merely
     /// recording calls does not change how the executor polls fixture work.
     #[cfg(feature = "test-support")]

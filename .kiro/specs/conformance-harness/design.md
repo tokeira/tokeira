@@ -270,7 +270,9 @@ The hook must not hold a store lock while waiting for a scheduler choice.
 
 The notification hook sits at runtime notification sends. It records the recipient
 and durable work key and chooses delivery or drop. Dropping every hint for selected
-work must still allow level-triggered discovery to find that work. Neither hook may
+work must still allow level-triggered discovery to find that work. Work that only
+shard or home acquisition finds is checked across an ownership move instead; until
+such moves are steps, its hints may be delayed but not dropped. Neither hook may
 supply expected responses or alter a successful transition's contents.
 
 A choice vector contains small integers selecting from stable runnable sets, reduced
@@ -281,9 +283,14 @@ all schedules at relevant store points. The bound is explicit in the case: excee
 it yields incomplete exploration, never an exhaustive verdict. Independent resource
 calls may be reduced only with a documented commutativity argument.
 
-Store faults are a serialization conflict, a timeout before apply, and an ambiguous
-reply after a successful apply. The first two leave no transition; the third records
-the applied witness while returning an error. Retrying must not duplicate the effect.
+Store faults are a serialization conflict, a timeout before apply, an ambiguous reply
+after a successful apply, and a late landing. The first two leave no transition; the
+third records the applied witness while returning an error. A late landing returns the
+timeout at once but keeps the attempt, which applies at a later scheduler choice,
+after newer writes, only if its optimistic check still passes; the witness records it
+where it commits, possibly after its call returned. Retrying must not duplicate the
+effect. Tests count where each injected fault took effect, such as a lost reply whose
+retry was deduplicated, so a fault that never happened cannot pass unnoticed.
 A notification drop changes latency only within the declared discovery period once
 the relevant pass receives its fair turn. Stale decisions made outside the lane are
 refused at commit; only the designated lifecycle authority may remove a row.
@@ -716,8 +723,9 @@ history reproduces accepted batches without inventing discarded attempts.
 
 For any overlapping execution, an accepted witness respects real-time precedence,
 actual mutation order, admissible read cuts, and public atomicity. Pre-apply faults
-leave no effect; ambiguity admits only outcomes consistent with observations.
-**Validates: Requirements 5.1, 5.2, 5.3, 5.4.**
+leave no effect; lost replies and late landings admit only outcomes consistent with
+observations, and each injected fault is counted where it took effect.
+**Validates: Requirements 5.1, 5.2, 5.3, 5.4, 5.7.**
 
 ### Property 10: Comparison precision
 

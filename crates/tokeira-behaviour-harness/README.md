@@ -45,8 +45,9 @@ choices in a `ReplayCase`. It parks asynchronous store entries, drains all
 outstanding fixture wakes, and releases one entry from the set ordered by
 `OperationKey`. Missing choices select zero, indices are reduced modulo the set
 size, singleton sets consume nothing, and the retained vector drops unused
-suffixes. Failure context includes the consumed vector. Hints deliver inline;
-fault choices are rejected until their execution is supported. Synchronous store
+suffixes. Failure context includes the consumed vector. Store faults and hint
+policies come from `fault_choices`; invalid method/fault combinations are Input
+errors. Synchronous store
 methods retain indivisible entry/completion observations because their contracts
 do not permit suspension.
 
@@ -84,8 +85,45 @@ mechanical failure; only exhausting the tree establishes complete exploration.
 Old scenario and replay text remains valid without bounds. Seeded priority
 sampling chooses task priorities and distinct change points, then records the
 ordinary explicit vector. Replaying that vector requires no sampler. Exploration
-success is a mechanics result, not behavioural evidence. The commit-order witness,
-fault choices and coverage counters are not implemented yet.
+success is a mechanics result, not behavioural evidence.
+
+Fault identities use `store:` or `hint:` followed by canonical JSON for the task
+key and occurrence. These domains separate the independent counters. Store choices
+are `serialization-conflict`, `timeout-before-apply`, `ambiguous-after-apply`, and
+`late-landing`; hint choices are `deliver`, `delay`, and `drop`. Unkeyed hints retain
+inline delivery and cannot be selected. Acquisition-only hints permit delay but
+reject drop, since this fixture has no ownership-move step.
+
+Late landing is restricted to `RunRepository::commit_transition` and
+`commit_transition_for_bundle`. The wrapper owns the backend handle, transition
+and fence, returns the ordinary timeout immediately, and retains the unpolled
+attempt. DSQL's `do_commit_guarded` in `dsql/run_repository/commit.rs` checks the
+expected sequence and lease in the writing transaction; memory's `commit_guarded`
+in `memory/outbound.rs` checks them under one lock. The bundle methods additionally
+check the home. Other methods cannot retain an attempt. Existing hooks refuse
+retention by default. Selected attempts run through the stack's task owner;
+unchosen attempts are disposed of and recorded at teardown.
+
+Held attempts and delayed hints use reserved runnable roots followed by their
+complete origin key. They share store-entry decisions, quiescence accounting,
+exhaustive traversal and priority sampling. Completions record late applications
+where they actually happen, separately from the earlier timeout.
+
+Each fault count points to the trace positions proving its effects: pre-apply
+refusal, reply loss, timeout with retention, eventual late result or cancellation,
+and hint disposition or delivery. A choice naming an absent operation, or an
+ambiguous fault whose backend never applied, fails as Incomplete. Teardown checks
+claims even when a caller uses the fixture directly. Follow-up counts use explicit
+request IDs for repeated store attempts; unambiguous repeated Start/Signal requests
+record acknowledgement and intervening commits. Discovery counts record a named
+Discovery pass reconstructing and announcing the same dropped work. Unresolved
+call attribution, other rediscovery paths and discovery bounds still need the
+witness and discovery checkers. Counts do not themselves establish public atomicity.
+Generated Property 1 tests additionally vary all four store faults, hint policies,
+seeds and overlapping schedules, replaying complete traces and counts.
+
+The commit-order witness, Properties 9 and 12, and general coverage counters are
+not implemented yet.
 
 The caller supplies a current-thread paused Tokio runtime. An owned runnable
 sentinel prevents idle auto-advance; clock checks detect any movement outside an

@@ -124,7 +124,7 @@ pub(super) fn completion_for_fault(hook: &Recorder, fault: StoreFault) {
         completion.outcome,
         match fault {
             StoreFault::SerializationConflict => StoreOutcome::Conflict,
-            StoreFault::TimeoutBeforeApply => StoreOutcome::Error,
+            StoreFault::TimeoutBeforeApply | StoreFault::LateLanding => StoreOutcome::Error,
             StoreFault::AmbiguousAfterApply => StoreOutcome::Applied,
         }
     );

@@ -18,6 +18,8 @@ pub(super) struct Run {
     pub(super) completions: Vec<Observation>,
     /// Actual chronological instrumentation, including teardown cancellation.
     pub(super) trace: Vec<Event>,
+    /// Effects counted at their chronological boundaries, including late teardown.
+    pub(super) faults: Vec<super::scheduler::FaultCount>,
 }
 
 /// Complete explored leaves plus whether every reachable alternative was visited.
@@ -48,7 +50,11 @@ pub(super) async fn sample(
     execute(case, TestCluster::scheduled(case, scheduler).await?).await
 }
 
-async fn execute(case: &ReplayCase, mut cluster: TestCluster) -> Result<Run, HarnessError> {
+/// Execute on an already constructed fixture, including host-layout perturbations.
+pub(super) async fn execute(
+    case: &ReplayCase,
+    mut cluster: TestCluster,
+) -> Result<Run, HarnessError> {
     let scheduler = cluster
         .scheduler
         .as_ref()
@@ -66,9 +72,18 @@ async fn execute(case: &ReplayCase, mut cluster: TestCluster) -> Result<Run, Har
         }
     }
     let teardown = cluster.shutdown().await;
-    let result = match result {
+    let mut result = match result {
         Ok(()) => teardown.map(|()| observations),
         Err(error) => Err(error.with_teardown(teardown)),
+    };
+    let faults = match scheduler.fault_counts(&case.fault_choices) {
+        Ok(counts) => counts,
+        Err(error) => {
+            if result.is_ok() {
+                result = Err(error);
+            }
+            Vec::new()
+        }
     };
     let mut case = case.clone();
     case.choices = scheduler.choices();
@@ -77,6 +92,7 @@ async fn execute(case: &ReplayCase, mut cluster: TestCluster) -> Result<Run, Har
         result,
         completions: cluster.completions.clone(),
         trace: scheduler.trace(),
+        faults,
     })
 }
 

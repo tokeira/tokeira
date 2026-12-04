@@ -47,7 +47,9 @@ pub struct ReplayCase {
     pub root_seed: u64,
     /// Explicit scenario, sufficient without regeneration.
     pub scenario: Scenario,
-    /// Scheduler decisions; empty when the runtime chooses interleavings.
+    /// Indices into ordered runnable sets, reduced modulo each set's size.
+    /// Missing entries choose zero; singleton sets consume nothing. Execution
+    /// retains only consumed, reduced indices in the canonical vector.
     pub choices: Vec<u32>,
     /// Fault decisions; empty when faults are not injected.
     pub fault_choices: Vec<FaultChoice>,

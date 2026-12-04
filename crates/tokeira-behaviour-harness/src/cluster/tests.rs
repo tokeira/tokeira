@@ -1,5 +1,6 @@
 //! Mechanics tests do not supply expected Temporal behaviour or ledger evidence.
 mod hint_hooks;
+mod scheduling;
 mod store_hooks;
 
 use super::*;

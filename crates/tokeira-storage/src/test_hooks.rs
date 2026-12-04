@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use tokeira_types::{NamespaceId, QueueKey, RunKey, ShardId, TransitionSeq};
 
 #[cfg(feature = "test-support")]
+pub mod activity;
+#[cfg(feature = "test-support")]
 pub mod repository;
 
 /// One child allocation in a task's ancestry, independent of executor task IDs.
@@ -276,6 +278,13 @@ pub struct StoreCompletion {
 /// Per-stack storage intervention. Entry may park; completion must not park.
 #[async_trait]
 pub trait StoreHook: Send + Sync + fmt::Debug {
+    /// Optional poll/wake accounting shared with the manual task owner. Merely
+    /// recording calls does not change how the executor polls fixture work.
+    #[cfg(feature = "test-support")]
+    fn activity(&self) -> Option<activity::TaskActivity> {
+        None
+    }
+
     /// Runs before touching the store. Implementations must not retain a store
     /// lock while waiting for a selection or another task's progress.
     async fn before(&self, call: &StoreCall) -> StoreDecision;

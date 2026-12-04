@@ -73,6 +73,8 @@ impl RuntimeConstruction {
             self.tasks.is_manual(),
             "store hooks require manual construction"
         );
+        self.tasks
+            .set_activity(hook.as_ref().and_then(|hook| hook.activity()));
         self.store_hook = hook;
         self
     }

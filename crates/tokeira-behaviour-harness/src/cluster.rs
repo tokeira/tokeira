@@ -2,6 +2,7 @@
 //! A runnable owned sentinel holds paused time still. All service futures share
 //! the stack's cancellation/join boundary, including parked calls and overlaps.
 mod adapter;
+mod scheduler;
 #[cfg(test)]
 mod tests;
 
@@ -11,6 +12,8 @@ use crate::{
     scenario::*,
 };
 use adapter::{Adapter, Reply};
+use scheduler::{Event, Scheduler};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::{Future, poll_fn},
@@ -57,6 +60,19 @@ async fn drive<T>(future: impl Future<Output = T>) -> Result<T, HarnessError> {
     })
     .await
 }
+// Nested service work must not install a second self-waking controller inside
+// the tracked root. The outer scheduler owns all progress until this await ends.
+async fn work<T>(
+    scheduler: Option<&Scheduler>,
+    future: impl Future<Output = T>,
+) -> Result<T, HarnessError> {
+    if scheduler.is_some() {
+        Ok(future.await)
+    } else {
+        drive(future).await
+    }
+}
+
 fn input(message: impl Into<String>) -> HarnessError {
     HarnessError::new(FailureClass::Input, message)
 }
@@ -67,7 +83,7 @@ fn incomplete(message: impl Into<String>) -> HarnessError {
     HarnessError::new(FailureClass::Incomplete, message)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct PassObservation {
     kind: PassKind,
     fallback: Duration,
@@ -125,11 +141,27 @@ struct TestCluster {
     completions: Vec<Observation>,
     context: FailureContext,
     history_tasks: TaskIdentity,
+    scheduler: Option<Arc<Scheduler>>,
 }
 
 impl TestCluster {
     async fn new(scenario: &Scenario, seed: u64) -> Result<Self, HarnessError> {
         Self::with_store_hook(scenario, seed, None).await
+    }
+
+    async fn replay(case: &crate::replay::ReplayCase) -> Result<Self, HarnessError> {
+        if case.mode != case.scenario.setup.mode || !case.fault_choices.is_empty() {
+            return Err(input("replay mode mismatch or unsupported fault choices"));
+        }
+        let scheduler = Arc::new(Scheduler::new(case.choices.clone()));
+        Self::construct(
+            &case.scenario,
+            case.root_seed,
+            Some(scheduler.clone()),
+            Some(scheduler.clone()),
+            Some(scheduler),
+        )
+        .await
     }
 
     async fn with_store_hook(
@@ -146,20 +178,37 @@ impl TestCluster {
         hook: Option<Arc<dyn StoreHook>>,
         gate: Option<Arc<dyn HintGate>>,
     ) -> Result<Self, HarnessError> {
+        Self::construct(scenario, seed, hook, gate, None).await
+    }
+
+    async fn construct(
+        scenario: &Scenario,
+        seed: u64,
+        hook: Option<Arc<dyn StoreHook>>,
+        gate: Option<Arc<dyn HintGate>>,
+        scheduler: Option<Arc<Scheduler>>,
+    ) -> Result<Self, HarnessError> {
         let key = task_key(scenario, seed, "construction", 0);
-        in_task(key, Box::pin(Self::build(scenario, seed, hook, gate)))
-            .await
-            .map_err(|mut error| {
-                error.context = Some(Box::new(FailureContext {
-                    area: scenario.area.clone(),
-                    case: scenario.key.clone(),
-                    seed,
-                    step: 0,
-                    choices: vec![],
-                    evidence: vec![],
-                }));
-                error
-            })
+        let future = in_task(
+            key,
+            Box::pin(Self::build(scenario, seed, hook, gate, scheduler.clone())),
+        );
+        let result = if let Some(scheduler) = &scheduler {
+            scheduler.drive(future).await.and_then(|value| value)
+        } else {
+            future.await
+        };
+        result.map_err(|mut error| {
+            error.context = Some(Box::new(FailureContext {
+                area: scenario.area.clone(),
+                case: scenario.key.clone(),
+                seed,
+                step: 0,
+                choices: scheduler.as_ref().map(|s| s.choices()).unwrap_or_default(),
+                evidence: vec![],
+            }));
+            error
+        })
     }
 
     async fn build(
@@ -167,6 +216,7 @@ impl TestCluster {
         seed: u64,
         hook: Option<Arc<dyn StoreHook>>,
         gate: Option<Arc<dyn HintGate>>,
+        scheduler: Option<Arc<Scheduler>>,
     ) -> Result<Self, HarnessError> {
         scenario.validate()?;
         if tokio::runtime::Handle::current().runtime_flavor()
@@ -196,14 +246,17 @@ impl TestCluster {
             || options.store_hook.is_some()
             || options.hint_gate.is_some()
         {
-            drive(build_manual_stack_with_options(
-                clock.clone(),
-                identities,
-                options,
-            ))
+            work(
+                scheduler.as_deref(),
+                build_manual_stack_with_options(clock.clone(), identities, options),
+            )
             .await?
         } else {
-            drive(build_manual_stack(clock.clone(), identities)).await?
+            work(
+                scheduler.as_deref(),
+                build_manual_stack(clock.clone(), identities),
+            )
+            .await?
         };
         let ManualStack {
             workflow,
@@ -212,11 +265,18 @@ impl TestCluster {
             tasks,
         } = built.map_err(|e| fixture(e.to_string()))?;
         let observer = tasks.observer();
-        let _sentinel = observer.spawn(async {
+        let sentinel = async {
             loop {
                 tokio::task::yield_now().await;
             }
-        });
+        };
+        if scheduler.is_some() {
+            // The sentinel cannot touch stack state. Its sole role is preventing
+            // Tokio idle auto-advance, so it is owned but not runnable fixture work.
+            let _sentinel = observer.track_join(tokio::spawn(sentinel));
+        } else {
+            let _sentinel = observer.spawn(sentinel);
+        }
         let mut retained = BTreeMap::from([
             (PassKind::Timers, passes.timers),
             (PassKind::WorkflowTimeouts, passes.workflow_timeouts),
@@ -259,6 +319,7 @@ impl TestCluster {
             steps: 0,
             drain: scenario.drain.clone(),
             completions: vec![],
+            scheduler,
             history_tasks: TaskIdentity::new(task_key(scenario, seed, "observations", 0)),
             context: FailureContext {
                 area: scenario.area.clone(),
@@ -319,7 +380,18 @@ impl TestCluster {
     }
 
     async fn setup_call(&self, request: RpcRequest) -> Result<(), HarnessError> {
-        let reply = drive(self.adapter.invoke(request, Metadata::default(), None)).await??;
+        let reply = work(
+            self.scheduler.as_deref(),
+            scheduler::invoke(
+                self.scheduler.as_deref(),
+                &self.adapter,
+                request,
+                Metadata::default(),
+                None,
+                None,
+            ),
+        )
+        .await??;
         reply
             .outcome
             .map(|_| ())
@@ -645,54 +717,65 @@ impl TestCluster {
                 let adapter = self.adapter.clone();
                 let slot = self.slots.get_mut(&call.handle).expect("reserved call");
                 let deadline = slot.deadline;
+                let scheduler = self.scheduler.clone();
+                let (finished, completion) = tokio::sync::oneshot::channel();
                 let task = owner.spawn(async move {
                     if let Some(barrier) = barrier {
                         barrier.wait().await;
                     }
-                    match tokio::time::timeout_at(
-                        deadline,
-                        adapter.invoke(
-                            call.request,
-                            call.metadata,
-                            call.send_deadline.then_some(deadline),
-                        ),
+                    let result = scheduler::invoke(
+                        scheduler.as_deref(),
+                        &adapter,
+                        call.request,
+                        call.metadata,
+                        call.send_deadline.then_some(deadline),
+                        Some(deadline),
                     )
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(_) => Ok(Reply::deadline_expired()),
-                    }
+                    .await;
+                    let _ = finished.send(());
+                    result
                 });
-                // A lightweight completion waiter reports readiness; the original
-                // join handle stays in the slot so cancellation never detaches it.
-                let abort = task.abort_handle();
                 slot.pending = Some(task);
                 let handle = call.handle;
                 owner.spawn(async move {
                     if !call.pending {
-                        while !abort.is_finished() {
-                            tokio::task::yield_now().await;
-                        }
+                        // Completion is signalled even when the call failed; a
+                        // dropped sender lets collect report the original panic.
+                        let _ = completion.await;
                     }
                     Ok(Observation::Pending(handle))
                 })
             }
             Prepared::Pass(kind) => {
                 let pass = self.passes[&kind].clone();
+                let scheduler = self.scheduler.clone();
                 owner.spawn(async move {
                     if let Some(barrier) = barrier {
                         barrier.wait().await;
+                    }
+                    if let Some(scheduler) = &scheduler {
+                        scheduler.record(Event::PassInvoke {
+                            task: scheduler::task(),
+                            kind,
+                        });
                     }
                     let mut pass = pass.lock().await;
                     let bounds = pass.bounds();
                     pass.run_once().await;
                     pass.join_in_flight().await;
-                    Ok(Observation::Pass(PassObservation {
+                    let observation = PassObservation {
                         kind,
                         fallback: bounds.fallback,
                         wakeups: bounds.wakeups.iter().map(|v| (*v).into()).collect(),
                         failure_backoff: bounds.failure_backoff,
-                    }))
+                    };
+                    if let Some(scheduler) = &scheduler {
+                        scheduler.record(Event::PassReturn {
+                            task: scheduler::task(),
+                            observation: observation.clone(),
+                        });
+                    }
+                    Ok(Observation::Pass(observation))
                 })
             }
         }
@@ -756,10 +839,14 @@ impl TestCluster {
             label: "step".into(),
             ordinal: u64::from(self.steps),
         };
-        let result = self
-            .observer()
-            .scope_task(key, Box::pin(drive(self.execute(step))))
-            .await;
+        let scheduler = self.scheduler.clone();
+        let owner = self.observer();
+        let future = owner.scope_task(key, Box::pin(self.execute(step)));
+        let result = if let Some(scheduler) = &scheduler {
+            scheduler.drive(future).await
+        } else {
+            drive(future).await
+        };
         match result {
             Ok(Ok(observation)) => Ok(observation),
             error => {
@@ -768,6 +855,7 @@ impl TestCluster {
                     Ok(Ok(_)) => unreachable!(),
                 };
                 self.context.step = self.steps;
+                self.context.choices = scheduler.as_ref().map(|s| s.choices()).unwrap_or_default();
                 error.context = Some(Box::new(self.context.clone()));
                 Err(error.with_teardown(self.shutdown().await))
             }
@@ -823,6 +911,9 @@ impl TestCluster {
                 for task in tasks {
                     completed.push(task.await.map_err(|e| fixture(e.to_string()))??);
                 }
+                if self.scheduler.is_some() {
+                    self.settle().await;
+                }
                 self.collect().await?;
                 Observation::Overlap(completed.into_iter().map(|o| self.observed(o)).collect())
             }
@@ -861,17 +952,23 @@ impl TestCluster {
                 let prepared = self.prepare(action)?;
                 let task = self.launch(prepared, None);
                 let observation = task.await.map_err(|e| fixture(e.to_string()))??;
-                // Give newly admitted request lanes a bounded opportunity to run.
-                // This is not a semantic completion requirement or a time advance.
-                for _ in 0..8 {
-                    tokio::task::yield_now().await;
-                }
+                self.settle().await;
                 self.collect().await?;
                 self.observed(observation)
             }
         };
         self.check_time()?;
         Ok(observation)
+    }
+
+    async fn settle(&self) {
+        if let Some(scheduler) = &self.scheduler {
+            scheduler.settle().await;
+        } else {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        }
     }
 
     async fn advance(&mut self, by: Advance) -> Result<Observation, HarnessError> {
@@ -906,9 +1003,7 @@ impl TestCluster {
             .ok_or_else(|| input("clock overflow"))?;
         self.elapsed_ns = elapsed;
         tokio::time::advance(Duration::from_nanos(nanos)).await;
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
+        self.settle().await;
         self.collect().await?;
         Ok(Observation::Advanced(nanos))
     }
@@ -934,7 +1029,9 @@ impl TestCluster {
                 event_type,
                 count,
             } => {
-                let read = self.history(namespace, workflow_id, run_id, 2).await?;
+                let read = self
+                    .scoped_history(namespace, workflow_id, run_id, 2)
+                    .await?;
                 if let Some(status) = read
                     .pages
                     .iter()
@@ -956,6 +1053,30 @@ impl TestCluster {
     }
 
     async fn history(
+        &self,
+        namespace: &str,
+        workflow_id: &str,
+        run_id: &str,
+        page_size: i32,
+    ) -> Result<HistoryRead, HarnessError> {
+        let future = self.scoped_history(namespace, workflow_id, run_id, page_size);
+        let result = if let Some(scheduler) = &self.scheduler {
+            scheduler.drive(future).await.and_then(|value| value)
+        } else {
+            future.await
+        };
+        result.map_err(|mut error| {
+            if let Some(scheduler) = &self.scheduler {
+                let mut context = self.context.clone();
+                context.step = self.steps;
+                context.choices = scheduler.choices();
+                error.context = Some(Box::new(context));
+            }
+            error
+        })
+    }
+
+    async fn scoped_history(
         &self,
         namespace: &str,
         workflow_id: &str,
@@ -985,20 +1106,28 @@ impl TestCluster {
         let mut token = vec![];
         let mut seen = BTreeSet::new();
         loop {
-            let reply = drive(self.adapter.invoke(
-                RpcRequest::GetWorkflowExecutionHistory(api::GetWorkflowExecutionHistoryRequest {
-                    namespace: namespace.into(),
-                    execution: Some(common::WorkflowExecution {
-                        workflow_id: workflow_id.into(),
-                        run_id: run_id.into(),
-                    }),
-                    maximum_page_size: page_size,
-                    next_page_token: token,
-                    ..Default::default()
-                }),
-                Metadata::default(),
-                None,
-            ))
+            let reply = work(
+                self.scheduler.as_deref(),
+                scheduler::invoke(
+                    self.scheduler.as_deref(),
+                    &self.adapter,
+                    RpcRequest::GetWorkflowExecutionHistory(
+                        api::GetWorkflowExecutionHistoryRequest {
+                            namespace: namespace.into(),
+                            execution: Some(common::WorkflowExecution {
+                                workflow_id: workflow_id.into(),
+                                run_id: run_id.into(),
+                            }),
+                            maximum_page_size: page_size,
+                            next_page_token: token,
+                            ..Default::default()
+                        },
+                    ),
+                    Metadata::default(),
+                    None,
+                    None,
+                ),
+            )
             .await??;
             match reply.outcome.as_deref() {
                 Ok(RpcResponse::GetWorkflowExecutionHistory(response)) => {

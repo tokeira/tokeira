@@ -1,12 +1,13 @@
 # Dagger workspace for Tokeira. `dagger check`, on stock Dagger
 # v1.0.0-beta.27 or later, runs the checks of the modules below.
 
-# The Rust bar: rustfmt, clippy, cargo check, tests and doctests, rustdoc and
-# cargo-deny. The Rust toolchain itself comes from rust-toolchain.toml. By
-# default the clippy check fails on any warning; `cargo lint` passes with
-# none (AGENTS.md).
+# The Rust bar: rustfmt, clippy over every target and again over the
+# libraries and binaries alone, tests and doctests, rustdoc and cargo-deny.
+# The Rust toolchain itself comes from rust-toolchain.toml. By default the
+# clippy check fails on any warning; `cargo lint` passes with none
+# (AGENTS.md).
 [modules.rust]
-source = "github.com/tokeira/dagger-rust-toolchain@v0.3.1"
+source = "github.com/tokeira/dagger-rust-toolchain@v0.3.2"
 
 [modules.rust.settings]
 # rustfmt.toml uses nightly-only options. Advance this together with
@@ -27,9 +28,14 @@ wholeWorkspace = true
 # The check lane's --all-features build is off by default, and its
 # --no-default-features build is off here: --all-features would turn on the
 # live-service features (dsql-integration, integration-test, conformance),
-# which the bar has never compiled. With both off the lane runs
-# `cargo check --workspace --locked`.
+# which the bar has never compiled. With both off the lane builds the
+# workspace once, under its default features.
 checkNoDefaultFeatures = false
+# That build is `cargo clippy --workspace --locked -- --no-deps -D warnings`
+# in place of cargo check: clippy over the libraries and binaries alone. The
+# clippy check builds every target, so other crates' dev-dependencies turn
+# test-support on there; this one lints the code that test-support leaves out.
+checkClippy = true
 # tokeira-build-info's build script reads CI.
 cargoEnvironment = ["CI=1"]
 

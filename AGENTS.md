@@ -295,13 +295,13 @@ Run before any push or PR. `dagger check` (stock Dagger v1.0.0-beta.27 or later;
 ```bash
 cargo +nightly fmt --all
 cargo lint --locked                                       # clippy: workspace + all targets
-cargo check --workspace --locked
+cargo clippy --workspace --locked -- -D warnings
 cargo nextest run --workspace --locked                    # tests; see note
 cargo test --workspace --doc --locked                     # doctests
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 ```
 
-- `cargo lint` builds test targets; `cargo check` alone does not.
+- `cargo lint` builds test targets; the plain `cargo clippy` does not.
 - Tests run under nextest **by contract** — one process per test, so cross-test races on
   process-global state cannot exist (tracing-span-lifecycle-hygiene spec, Req 5). Plain
   `cargo test` is inner-loop only.

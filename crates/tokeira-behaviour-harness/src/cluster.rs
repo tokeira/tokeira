@@ -6,6 +6,7 @@ mod exploration;
 mod scheduler;
 #[cfg(test)]
 mod tests;
+mod witness;
 
 use crate::{
     error::{FailureClass, FailureContext, HarnessError},
@@ -786,6 +787,7 @@ impl TestCluster {
                             kind,
                         });
                     }
+                    let mut boundary = scheduler::Boundary::new(scheduler.as_deref(), true);
                     let mut pass = pass.lock().await;
                     let bounds = pass.bounds();
                     pass.run_once().await;
@@ -802,6 +804,7 @@ impl TestCluster {
                             observation: observation.clone(),
                         });
                     }
+                    boundary.returned();
                     Ok(Observation::Pass(observation))
                 })
             }
@@ -1221,6 +1224,12 @@ impl TestCluster {
         }
         if let Some(scheduler) = &self.scheduler {
             scheduler.check_faults()?;
+            witness::check(&scheduler.trace()).map_err(|mut error| {
+                let mut context = self.context.clone();
+                context.choices = scheduler.choices();
+                error.context = Some(Box::new(context));
+                error
+            })?;
         }
         Ok(())
     }

@@ -466,6 +466,39 @@ mod tests {
 mod manual_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokeira_storage::test_hooks::with_origin;
+
+    #[tokio::test]
+    async fn command_children_keep_keys_but_own_their_origin() {
+        let owner = RuntimeShutdownHandle::manual();
+        let submitter = TaskKey::root("caller");
+        owner
+            .scope_task(TaskKey::root("lane"), async {
+                with_origin(Some(submitter.clone()), async {
+                    let task = owner.spawn(async { current_task().unwrap() });
+                    let child = task.await.unwrap();
+                    assert_eq!(child.origin(), Some(child.key()));
+                    assert_eq!(child.key().0[0].label, "lane");
+                    assert_eq!(child.key().0[1].ordinal, 0);
+                    assert_eq!(current_task().unwrap().origin(), Some(&submitter));
+                })
+                .await;
+                with_origin(None, async {
+                    let task = owner.spawn(async { current_task().unwrap() });
+                    let child = task.await.unwrap();
+                    assert_eq!(child.origin(), Some(child.key()));
+                    assert_eq!(child.key().0[1].ordinal, 1);
+                    assert_eq!(current_task().unwrap().origin(), None);
+                })
+                .await;
+            })
+            .await;
+        owner.begin_shutdown();
+        owner
+            .wait(Instant::now() + std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn component_children_keep_join_ownership_and_repeat_keys() {

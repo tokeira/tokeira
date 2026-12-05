@@ -20,6 +20,8 @@ pub(super) struct Run {
     pub(super) trace: Vec<Event>,
     /// Effects counted at their chronological boundaries, including late teardown.
     pub(super) faults: Vec<super::scheduler::FaultCount>,
+    /// Mechanical witness, retained even when execution ended at a finite bound.
+    pub(super) witness: Result<super::witness::Witness, HarnessError>,
 }
 
 /// Complete explored leaves plus whether every reachable alternative was visited.
@@ -87,12 +89,20 @@ pub(super) async fn execute(
     };
     let mut case = case.clone();
     case.choices = scheduler.choices();
+    let trace = scheduler.trace();
+    let witness = super::witness::check(&trace);
+    if let Err(error) = &witness
+        && result.is_ok()
+    {
+        result = Err(error.clone());
+    }
     Ok(Run {
         case,
         result,
         completions: cluster.completions.clone(),
-        trace: scheduler.trace(),
+        trace,
         faults,
+        witness,
     })
 }
 

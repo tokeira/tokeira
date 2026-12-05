@@ -2448,6 +2448,11 @@ impl RunRepository for InMemoryStore {
         store.run_shard_map.insert(successor_run_key, home);
         store.bulk_writes.remove(&successor_run_key);
 
+        // The reset trait returns only unit. Capture the newly visible image
+        // under this lock so instrumentation never needs a racing follow-up load.
+        #[cfg(feature = "test-support")]
+        crate::test_hooks::record_read(successor_run_key, Some(successor_state.transition_seq));
+
         Ok(())
     }
 

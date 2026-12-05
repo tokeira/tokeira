@@ -1,7 +1,148 @@
 //! Receipts separate intent, actual mutation and the image returned by a read.
 
 use super::*;
-use crate::test_hooks::{ReadVersion, TaskIdentity, current_task, with_origin};
+use crate::test_hooks::{
+    ReadVersion, TaskIdentity, current_task, observe_reads, record_read, with_origin,
+};
+use tokeira_kernel::{HistoryEventKind, RequestDedupeOp};
+use tokeira_types::{ExecutionRef, RequestId, RunId, TransitionSeq};
+
+#[tokio::test]
+async fn dedupe_receipt_names_the_original_effect_and_the_current_read_separately() {
+    let (_, repo, hook) = fixture();
+    let mut transition = Box::new(start());
+    let request_id = RequestId("repeat".into());
+    transition.request_dedupe_ops.push(RequestDedupeOp {
+        request_id: request_id.clone(),
+    });
+    let run = transition.next_state.run_key;
+    let sequence = transition.next_state.transition_seq;
+    let execution = ExecutionRef {
+        namespace_id: transition.next_state.namespace_id,
+        workflow_id: transition.next_state.workflow_id.clone(),
+        run_id: Some(transition.next_state.run_id),
+    };
+    in_task(TaskKey::root("dedupe"), async {
+        repo.commit_transition(run, *transition, WriteFence::Unfenced)
+            .await
+            .unwrap();
+        repo.lookup_request_dedupe(&execution, &request_id)
+            .await
+            .unwrap()
+            .unwrap();
+    })
+    .await;
+    let receipt = hook.last();
+    assert_eq!(receipt.deduplicated.len(), 1);
+    assert_eq!(receipt.deduplicated[0].request, request_id.0);
+    assert_eq!(
+        receipt.deduplicated[0].applied,
+        AppliedRun {
+            run,
+            transition_seq: sequence
+        }
+    );
+    assert_eq!(
+        receipt.read_versions,
+        vec![ReadVersion {
+            run,
+            transition_seq: Some(sequence)
+        }]
+    );
+}
+
+#[tokio::test]
+async fn reset_receipt_captures_the_image_at_publication() {
+    let (store, repo, hook) = fixture();
+    let (run, closing, successor) = pair_fixture(&store).await;
+    let fork = closing
+        .history_events
+        .iter()
+        .find(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskCompleted { .. }))
+        .unwrap()
+        .event_id;
+    let successor_id = RunId::new();
+    let reset = RunKey::derive(
+        closing.next_state.namespace_id,
+        &closing.next_state.workflow_id,
+        successor_id,
+    );
+    let current = successor.next_state.run_key;
+    store
+        .commit_transition_pair(run, closing, current, successor, WriteFence::Unfenced)
+        .await
+        .unwrap();
+    in_task(
+        TaskKey::root("reset"),
+        repo.materialize_reset_successor(
+            run,
+            fork,
+            successor_id,
+            Some(current),
+            WriteFence::Unfenced,
+        ),
+    )
+    .await
+    .unwrap();
+    let receipt = hook.last();
+    assert_eq!(
+        receipt.applied_runs,
+        vec![AppliedRun {
+            run: reset,
+            transition_seq: TransitionSeq::ZERO
+        }]
+    );
+    assert_eq!(receipt.declared_runs, vec![reset]);
+    assert!(receipt.read_versions.is_empty());
+    assert_eq!(hook.entries.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn spawned_work_owns_its_commits_and_does_not_borrow_read_observations() {
+    let (_, repo, hook) = fixture();
+    let transition = Box::new(start());
+    let run = transition.next_state.run_key;
+    let caller = TaskKey::root("caller");
+    let lane = TaskIdentity::new(TaskKey::root("lane"));
+    let child = lane
+        .scope(with_origin(Some(caller.clone()), async {
+            let (child, reads) = observe_reads(async {
+                let child = current_task().unwrap().child("callback");
+                let identity = child.clone();
+                let repo = repo.clone();
+                tokio::spawn(async move {
+                    identity
+                        .scope(Box::pin(async {
+                            record_read(run, None);
+                            repo.load_run(run).await.unwrap();
+                            let result = repo
+                                .commit_transition(run, *transition, WriteFence::Unfenced)
+                                .await
+                                .unwrap();
+                            assert!(matches!(result, CommitResult::Applied { .. }));
+                        }))
+                        .await;
+                })
+                .await
+                .unwrap();
+                child
+            })
+            .await;
+            assert!(reads.is_empty());
+            repo.load_run(run).await.unwrap();
+            child
+        }))
+        .await;
+    assert!(!child.key().0.starts_with(&caller.0));
+    let completions = hook.completions.lock().unwrap();
+    assert_eq!(completions.len(), 3);
+    for (call, _) in &completions[..2] {
+        assert_eq!(call.origin.as_ref(), Some(child.key()));
+    }
+    assert_eq!(completions[1].1.applied_runs.len(), 1);
+    assert_eq!(completions[2].0.origin.as_ref(), Some(&caller));
+    assert_eq!(completions[2].0.key.task, *lane.key());
+}
 
 #[tokio::test]
 async fn origins_share_counters_and_restore_the_enclosing_task() {
@@ -14,7 +155,8 @@ async fn origins_share_counters_and_restore_the_enclosing_task() {
             assert_eq!(scoped.origin(), Some(&caller));
             assert_eq!(scoped.key(), task.key());
             assert_eq!(scoped.operation().ordinal, before.ordinal + 1);
-            assert_eq!(scoped.child("child").origin(), Some(&caller));
+            let child = scoped.child("child");
+            assert_eq!(child.origin(), Some(child.key()));
         })
         .await;
         assert_eq!(current_task().unwrap().origin(), Some(task.key()));

@@ -16,6 +16,7 @@ pub fn completion(outcome: StoreOutcome) -> StoreCompletion {
         declared_runs: Vec::new(),
         participants_known: true,
         read_versions: Vec::new(),
+        deduplicated: Vec::new(),
         fault: None,
         returned_error: None,
     }
@@ -166,6 +167,20 @@ pub(super) fn loaded(result: &LoadedRun, run: RunKey) -> StoreCompletion {
             LoadedRun::Absent => None,
         },
     });
+    completion
+}
+
+pub(super) fn dedupe(result: &Option<crate::RequestRecord>) -> StoreCompletion {
+    let mut completion = completion(StoreOutcome::Applied);
+    if let Some(record) = result {
+        completion.deduplicated.push(super::super::DedupeReceipt {
+            request: record.request_id.0.clone(),
+            applied: AppliedRun {
+                run: record.run_key,
+                transition_seq: record.first_seen_transition_seq,
+            },
+        });
+    }
     completion
 }
 

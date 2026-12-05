@@ -28,6 +28,8 @@ use tonic::{Status, body::Body, server::NamedService};
 use tower::Service;
 use uuid::Uuid;
 
+use super::peer_transport::PeerChannel;
+
 /// Fixed pre-decode request budget, equal to the unchanged start request budget.
 pub const MAX_OFFER_REQUEST_BYTES: usize = 64 * 1024;
 /// Offer replies contain only bounded typed outcomes, never start attachments.
@@ -300,9 +302,9 @@ where
 /// Build the dormant transport adapter with offer-specific receive/send limits.
 /// Startup modes that prohibit peers must never call this constructor.
 pub fn offer_client(
-    channel: tonic::transport::Channel,
+    channel: PeerChannel,
 ) -> tokeira_proto::internal::runtime::workflow_task_dispatch_client::WorkflowTaskDispatchClient<
-    OfferResponseLimit<tonic::transport::Channel>,
+    OfferResponseLimit<PeerChannel>,
 > {
     tokeira_proto::internal::runtime::workflow_task_dispatch_client::WorkflowTaskDispatchClient::new(OfferResponseLimit(channel))
         .max_decoding_message_size(MAX_OFFER_RESPONSE_BYTES)

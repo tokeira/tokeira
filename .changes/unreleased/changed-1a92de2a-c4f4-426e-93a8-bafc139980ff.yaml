@@ -1,0 +1,5 @@
+kind: changed
+body: tokeirad now retires each gRPC client connection after five minutes, as Temporal v1.31.0 does, and node-to-node calls retry once when a retiring connection cancels them unsent.
+time: 2026-12-05T00:00:00+00:00
+custom:
+    Slice: 1a92de2a-c4f4-426e-93a8-bafc139980ff

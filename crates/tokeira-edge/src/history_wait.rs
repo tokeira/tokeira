@@ -28,8 +28,25 @@ use tokeira_types::{
 };
 use tokio::sync::{RwLock, watch};
 
+#[cfg(test)]
+type SubscriptionPause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+/// Retains each run's highest delivered history notification, including between
+/// subscribers. Notifications are hints: a poll must subscribe, then read history
+/// again before waiting so a commit before subscription cannot be lost
+/// (`service/history/api/get_workflow_util.go:133-147 @ v1.31.0`).
+///
+/// The poll retains one receiver and one deadline across wakes. That deadline is
+/// twenty seconds from the first wait, or one second before the caller's deadline
+/// if sooner, floored at no wait (`get_workflow_util.go:192-194` and
+/// `common/contextutil/deadline.go @ v1.31.0`).
 #[derive(Clone, Default)]
 pub struct HistoryWaitRegistry {
+    #[cfg(test)]
+    before_subscribe: Arc<std::sync::Mutex<Option<SubscriptionPause>>>,
     #[cfg(any(test, feature = "test-support"))]
     hint_gate: Option<Arc<dyn tokeira_storage::test_hooks::HintGate>>,
     inner: Arc<RwLock<HashMap<RunKey, watch::Sender<i64>>>>,
@@ -43,6 +60,24 @@ impl std::fmt::Debug for HistoryWaitRegistry {
 }
 
 impl HistoryWaitRegistry {
+    /// Pause the next subscription before acquiring the registry lock so a test can
+    /// commit in the gap between the history read and subscription.
+    #[cfg(test)]
+    pub(crate) fn pause_before_next_subscription(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *self
+            .before_subscribe
+            .lock()
+            .expect("subscription hook lock") = Some((entered_tx, resume_rx));
+        (entered_rx, resume_tx)
+    }
+
     /// Attach the stack's notification gate before sharing this registry.
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_hint_gate(
@@ -53,66 +88,76 @@ impl HistoryWaitRegistry {
         self
     }
 
+    /// Subscribe without treating the current notification as unseen. The caller
+    /// must re-read durable history after this returns; `current_last_event_id`
+    /// only seeds a new channel and is not a substitute for that read.
     pub async fn receiver(
         &self,
         run_key: RunKey,
         current_last_event_id: i64,
     ) -> watch::Receiver<i64> {
+        #[cfg(test)]
+        {
+            let pause = self
+                .before_subscribe
+                .lock()
+                .expect("subscription hook lock")
+                .take();
+            if let Some((entered, resume)) = pause {
+                entered.send(()).expect("subscription hook observer");
+                resume.await.expect("subscription hook release");
+            }
+        }
         let mut waiters = self.inner.write().await;
         let sender = waiters.entry(run_key).or_insert_with(|| {
             let (sender, _receiver) = watch::channel(current_last_event_id);
             sender
         });
-        if *sender.borrow() < current_last_event_id {
-            tokeira_storage::send_hint!(
-                self.hint_gate.as_ref(),
-                Hint::new(
-                    "history_wait",
-                    ResourceKey::Run(run_key),
-                    vec![ResourceKey::Run(run_key)],
-                    Rediscovery::Recheck(
-                        "WorkflowService::get_workflow_execution_history (next poll)".into()
-                    )
-                ),
-                {
-                    let sender = sender.clone();
-                    move || {
-                        let _ = sender.send(current_last_event_id);
-                    }
-                },
-                {
-                    let _ = sender.send(current_last_event_id);
-                }
-            );
-        }
         sender.subscribe()
     }
 
+    /// Retain a delivered event ID even without receivers, waking them only when
+    /// the value rises. The comparison happens at delivery so delayed hints cannot
+    /// regress the value, including the deletion sentinel `i64::MAX`.
+    ///
+    /// A run without a channel keeps nothing. A poll on it subscribes later, which
+    /// creates the channel, and then reads again, which sees this commit. So only
+    /// polled runs take an entry, and a commit takes only the shared lock.
     pub async fn notify(&self, run_key: RunKey, last_event_id: i64) {
-        let waiters = self.inner.read().await;
-        if let Some(sender) = waiters.get(&run_key) {
-            tokeira_storage::send_hint!(
-                self.hint_gate.as_ref(),
-                Hint::new(
-                    "history_wait",
-                    ResourceKey::Run(run_key),
-                    vec![ResourceKey::Run(run_key)],
-                    Rediscovery::Recheck(
-                        "WorkflowService::get_workflow_execution_history (next poll)".into()
-                    )
-                ),
-                {
-                    let sender = sender.clone();
-                    move || {
-                        let _ = sender.send(last_event_id);
-                    }
-                },
-                {
-                    let _ = sender.send(last_event_id);
-                }
-            );
-        }
+        let sender = self.inner.read().await.get(&run_key).cloned();
+        let Some(sender) = sender else {
+            return;
+        };
+        tokeira_storage::send_hint!(
+            self.hint_gate.as_ref(),
+            Hint::new(
+                "history_wait",
+                ResourceKey::Run(run_key),
+                vec![ResourceKey::Run(run_key)],
+                Rediscovery::Recheck(
+                    "WorkflowService::get_workflow_execution_history (next poll)".into()
+                )
+            ),
+            {
+                let sender = sender.clone();
+                move || advance_history_notification(&sender, last_event_id)
+            },
+            advance_history_notification(&sender, last_event_id)
+        );
     }
+}
+
+fn advance_history_notification(sender: &watch::Sender<i64>, last_event_id: i64) {
+    // `send` discards values without receivers. Updating under the watch value's
+    // lock both retains the hint and serializes late/out-of-order deliveries.
+    sender.send_if_modified(|current| {
+        if last_event_id > *current {
+            *current = last_event_id;
+            true
+        } else {
+            false
+        }
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -1334,6 +1379,59 @@ mod hint_tests {
         fn send(&self, hint: Hint, delivery: HintDelivery) {
             self.0.lock().unwrap().push((hint, delivery));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn history_notifications_survive_without_subscribers_and_only_rise() {
+        let registry = HistoryWaitRegistry::default();
+        let run = RunKey::new();
+        // A run without a channel keeps nothing: the poll's read after subscribing
+        // covers it.
+        registry.notify(run, 5).await;
+        let receiver = registry.receiver(run, 0).await;
+        assert_eq!(*receiver.borrow(), 0);
+        drop(receiver);
+
+        // Once polled, the run's channel keeps the highest value between receivers.
+        registry.notify(run, 10).await;
+        let mut receiver = registry.receiver(run, 0).await;
+        assert_eq!(*receiver.borrow_and_update(), 10);
+        for event_id in [10, 9] {
+            registry.notify(run, event_id).await;
+            assert!(!receiver.has_changed().unwrap());
+            assert_eq!(*receiver.borrow(), 10);
+        }
+        registry.notify(run, i64::MAX).await;
+        assert!(receiver.has_changed().unwrap());
+        assert_eq!(*receiver.borrow_and_update(), i64::MAX);
+        registry.notify(run, 11).await;
+        assert!(!receiver.has_changed().unwrap());
+        assert_eq!(*receiver.borrow(), i64::MAX);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_history_notifications_are_retained_and_cannot_regress() {
+        let gate = Arc::new(Gate::default());
+        let registry = HistoryWaitRegistry::default().with_hint_gate(Some(gate.clone()));
+        let run = RunKey::new();
+        // An earlier poll left the run's channel without receivers.
+        drop(registry.receiver(run, 0).await);
+        in_task(TaskKey::root("commit"), registry.notify(run, 5)).await;
+        let receiver = registry.receiver(run, 0).await;
+        assert_eq!(*receiver.borrow(), 0);
+        drop(receiver);
+        gate.0.lock().unwrap().pop().unwrap().1.deliver();
+        let mut receiver = registry.receiver(run, 0).await;
+        assert_eq!(*receiver.borrow_and_update(), 5);
+
+        in_task(TaskKey::root("commit"), registry.notify(run, 7)).await;
+        in_task(TaskKey::root("delete"), registry.notify(run, i64::MAX)).await;
+        gate.0.lock().unwrap().pop().unwrap().1.deliver();
+        assert!(receiver.has_changed().unwrap());
+        assert_eq!(*receiver.borrow_and_update(), i64::MAX);
+        gate.0.lock().unwrap().pop().unwrap().1.deliver();
+        assert!(!receiver.has_changed().unwrap());
+        assert_eq!(*receiver.borrow(), i64::MAX);
     }
 
     #[tokio::test]

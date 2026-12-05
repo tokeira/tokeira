@@ -8529,6 +8529,17 @@ impl WorkflowService {
 
     // ── History ──
 
+    /// Read a history page, optionally holding for events matching the filter.
+    ///
+    /// An empty waiting read subscribes once, then repeats the same read before
+    /// waiting: a commit between the first read and subscription must not be lost
+    /// (`service/history/api/get_workflow_util.go:133-147 @ v1.31.0`). The receiver
+    /// stays subscribed through subsequent reads and waits.
+    ///
+    /// The first wait fixes one deadline: twenty seconds from then, or one second
+    /// before the caller's deadline if sooner, floored at zero. Wakes cannot extend
+    /// it (`get_workflow_util.go:192-194`, `common/contextutil/deadline.go @ v1.31.0`).
+    /// Expiry or a closed notification channel returns an empty page with a live token.
     pub async fn get_workflow_execution_history(
         &self,
         headers: &HeaderMap,
@@ -8576,6 +8587,8 @@ impl WorkflowService {
                 );
                 let limit = effective_history_page_size(req.maximum_page_size);
                 let mut cursor = caller_last_event_id;
+                let mut history_wait: Option<tokio::sync::watch::Receiver<i64>> = None;
+                let mut poll_deadline = None;
 
                 loop {
                     let history = self
@@ -8676,19 +8689,35 @@ impl WorkflowService {
                         });
                     }
 
-                    let mut wait = self
-                        .history_waiters
-                        .receiver(run_key, current_last_event_id)
-                        .await;
-                    // Long-poll hold interval mirrors v1.31.0's
-                    // `history.longPollExpirationInterval` default of 20s
-                    // (`HistoryLongPollExpirationInterval`,
-                    // common/dynamicconfig/constants.go @ v1.31.0): on expiry
-                    // the poll returns an empty page with a live token and the
-                    // client re-polls.
-                    if tokio::time::timeout(Duration::from_secs(20), wait.changed())
-                        .await
-                        .is_err()
+                    let Some(wait) = history_wait.as_mut() else {
+                        history_wait = Some(
+                            self.history_waiters
+                                .receiver(run_key, current_last_event_id)
+                                .await,
+                        );
+                        // Reuse the whole read path so filtering, page skipping and
+                        // transient suffixes are identical after subscribing.
+                        continue;
+                    };
+                    let deadline = *poll_deadline.get_or_insert_with(|| {
+                        let now = tokio::time::Instant::now();
+                        let remaining = req
+                            .caller_deadline
+                            .map(|deadline| deadline.saturating_duration_since(now));
+                        now + crate::long_poll::long_poll_budget(
+                            remaining,
+                            HISTORY_LONG_POLL_TIMEOUT,
+                            HISTORY_LONG_POLL_SOFT_TIMEOUT,
+                        )
+                    });
+                    // Check expiry before consuming an already-ready hint. A busy
+                    // run must not extend the hold, even with a zero initial budget.
+                    // A closed channel also expires: retrying it would spin forever.
+                    if tokio::time::Instant::now() >= deadline
+                        || !matches!(
+                            tokio::time::timeout_at(deadline, wait.changed()).await,
+                            Ok(Ok(()))
+                        )
                     {
                         return Ok(crate::translate::GetWorkflowExecutionHistoryResponse {
                             history: Vec::new(),
@@ -9794,6 +9823,14 @@ fn effective_history_page_size(requested: usize) -> usize {
 
 /// The largest history page, v1.31.0's `GetHistoryMaxPageSize`.
 const HISTORY_MAX_PAGE_SIZE: usize = 256;
+
+/// `history.longPollExpirationInterval`'s default
+/// (`HistoryLongPollExpirationInterval`, common/dynamicconfig/constants.go @ v1.31.0).
+const HISTORY_LONG_POLL_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Buffer before the caller's deadline (`longPollSoftTimeout`,
+/// service/history/api/get_workflow_util.go:28 @ v1.31.0).
+const HISTORY_LONG_POLL_SOFT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The forward read that yields the reverse page before `before_event_id`:
 /// the cursor to read after and how many events to read, for at most
@@ -13271,6 +13308,7 @@ mod tests {
             wait_new_event: false,
             history_event_filter_type: 1,
             next_page_token,
+            caller_deadline: None,
         }
     }
 

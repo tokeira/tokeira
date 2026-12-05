@@ -4415,6 +4415,7 @@ pub fn get_history_request_to_edge(
         wait_new_event: req.wait_new_event,
         history_event_filter_type: req.history_event_filter_type,
         next_page_token: req.next_page_token,
+        caller_deadline: None,
     })
 }
 

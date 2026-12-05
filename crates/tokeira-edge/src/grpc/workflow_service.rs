@@ -1637,9 +1637,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::GetWorkflowExecutionHistoryRequest>,
     ) -> Result<Response<workflowservice::GetWorkflowExecutionHistoryResponse>, Status> {
+        let caller_deadline = parse_grpc_deadline(request.metadata());
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = translate::get_history_request_to_edge(request.into_inner())
+        let mut edge_req = translate::get_history_request_to_edge(request.into_inner())
             .map_err(proto_conversion_status)?;
+        edge_req.caller_deadline = caller_deadline;
         let filter_type = edge_req.history_event_filter_type;
         debug!(
             workflow_id = %edge_req.workflow_id,
@@ -7336,13 +7338,24 @@ mod tests {
         RunKey,
         RunId,
     ) {
+        history_test_service_with_registry(principal, HistoryWaitRegistry::default()).await
+    }
+
+    async fn history_test_service_with_registry(
+        principal: Option<EventPrincipal>,
+        waits: HistoryWaitRegistry,
+    ) -> (
+        WorkflowServiceGrpc,
+        Arc<HistoryNotifyingRepository<tokeira_storage::InMemoryStore>>,
+        RunKey,
+        RunId,
+    ) {
         let cache = Arc::new(InMemoryNamespaceCache::new());
         cache
             .insert(ResolvedNamespace::active("default"))
             .await
             .unwrap();
 
-        let waits = HistoryWaitRegistry::default();
         let store = Arc::new(tokeira_storage::InMemoryStore::default());
         let repo = Arc::new(HistoryNotifyingRepository::new(store, waits.clone()));
 
@@ -7624,6 +7637,150 @@ mod tests {
         let history = response.history.expect("history");
         assert!(history.events.is_empty());
         assert_eq!(response.next_page_token, baseline.next_page_token);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn history_long_poll_rereads_after_subscribing() {
+        let waits = HistoryWaitRegistry::default();
+        let (grpc, repo, run_key, run_id) =
+            history_test_service_with_registry(None, waits.clone()).await;
+        let (mut entered, resume) = waits.pause_before_next_subscription();
+        let started = tokio::time::Instant::now();
+        let mut poll = std::pin::pin!(grpc.get_workflow_execution_history(Request::new(
+            history_request(run_id, true, 2i64.to_be_bytes().to_vec()),
+        )));
+
+        assert_history_poll_pending(poll.as_mut());
+        entered
+            .try_recv()
+            .expect("poll reached the subscription gap");
+        append_signal_event(repo, run_key).await;
+        resume.send(()).expect("release subscription");
+
+        let response = poll.await.expect("history call succeeds").into_inner();
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+        let events = response.history.expect("history").events;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_id, 3);
+        assert_eq!(response.next_page_token, 3i64.to_be_bytes());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn history_long_poll_keeps_one_deadline_after_non_close_event() {
+        let (grpc, repo, run_key, run_id) = history_test_service().await;
+        let mut request = history_request(run_id, true, Vec::new());
+        request.history_event_filter_type = 2;
+        let started = tokio::time::Instant::now();
+        let mut poll = std::pin::pin!(grpc.get_workflow_execution_history(Request::new(request)));
+
+        assert_history_poll_pending(poll.as_mut());
+        tokio::time::advance(std::time::Duration::from_secs(15)).await;
+        append_signal_event(repo, run_key).await;
+        assert_history_poll_pending(poll.as_mut());
+
+        let response = poll.await.expect("history call succeeds").into_inner();
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(20));
+        assert!(response.history.expect("history").events.is_empty());
+        assert_eq!(response.next_page_token, 3i64.to_be_bytes());
+    }
+
+    fn assert_history_poll_pending(future: std::pin::Pin<&mut impl std::future::Future>) {
+        assert!(
+            future
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn history_long_poll_answers_before_the_caller_deadline() {
+        let (grpc, _repo, _run_key, run_id) = history_test_service().await;
+        let started = tokio::time::Instant::now();
+        let response = grpc
+            .get_workflow_execution_history(with_grpc_timeout(
+                history_request(run_id, true, 2i64.to_be_bytes().to_vec()),
+                "5S",
+            ))
+            .await
+            .expect("expiry is a success")
+            .into_inner();
+
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(4));
+        assert!(response.history.expect("history").events.is_empty());
+        assert_eq!(response.next_page_token, 2i64.to_be_bytes());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn history_long_poll_near_the_caller_deadline_answers_empty_at_once() {
+        let (grpc, _repo, _run_key, run_id) = history_test_service().await;
+        for timeout in ["1S", "999m", "250000u", "0S"] {
+            let started = tokio::time::Instant::now();
+            let response = grpc
+                .get_workflow_execution_history(with_grpc_timeout(
+                    history_request(run_id, true, 2i64.to_be_bytes().to_vec()),
+                    timeout,
+                ))
+                .await
+                .expect("expiry is a success")
+                .into_inner();
+
+            assert_eq!(started.elapsed(), std::time::Duration::ZERO, "{timeout}");
+            assert!(response.history.expect("history").events.is_empty());
+            assert_eq!(response.next_page_token, 2i64.to_be_bytes());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn history_long_poll_counts_time_before_subscription_against_caller_deadline() {
+        let waits = HistoryWaitRegistry::default();
+        let (grpc, _repo, _run_key, run_id) =
+            history_test_service_with_registry(None, waits.clone()).await;
+        let (mut entered, resume) = waits.pause_before_next_subscription();
+        let started = tokio::time::Instant::now();
+        let mut poll = std::pin::pin!(grpc.get_workflow_execution_history(with_grpc_timeout(
+            history_request(run_id, true, 2i64.to_be_bytes().to_vec()),
+            "5S",
+        )));
+        assert_history_poll_pending(poll.as_mut());
+        entered
+            .try_recv()
+            .expect("poll reached the subscription gap");
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        resume.send(()).expect("release subscription");
+
+        let response = poll.await.expect("expiry is a success").into_inner();
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(4));
+        assert!(response.history.expect("history").events.is_empty());
+        assert_eq!(response.next_page_token, 2i64.to_be_bytes());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn history_first_read_returns_without_subscribing() {
+        let waits = HistoryWaitRegistry::default();
+        let (grpc, _repo, _run_key, run_id) =
+            history_test_service_with_registry(None, waits.clone()).await;
+        let (mut entered, _resume) = waits.pause_before_next_subscription();
+        for wait_new_event in [true, false] {
+            let started = tokio::time::Instant::now();
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                grpc.get_workflow_execution_history(Request::new(history_request(
+                    run_id,
+                    wait_new_event,
+                    Vec::new(),
+                ))),
+            )
+            .await
+            .expect("first read must not reach the paused subscription")
+            .expect("history call succeeds")
+            .into_inner();
+            assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+            assert_eq!(response.history.expect("history").events.len(), 2);
+            assert_eq!(
+                entered.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            );
+        }
     }
 
     #[tokio::test]

@@ -1055,6 +1055,9 @@ pub struct GetWorkflowExecutionHistoryRequest {
     pub wait_new_event: bool,
     pub history_event_filter_type: i32,
     pub next_page_token: Vec<u8>,
+    /// The caller's gRPC deadline, captured at handler entry. A waiting history
+    /// read answers empty one second before it, or immediately if less remains.
+    pub caller_deadline: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

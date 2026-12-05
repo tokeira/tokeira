@@ -33,6 +33,8 @@ pub(super) enum Event {
         task: TaskKey,
         result: Result<Reply, HarnessError>,
     },
+    /// Teardown dropped the caller future without manufacturing a service reply.
+    CallCancelled(TaskKey),
     /// A retained pass beginning one explicit iteration.
     PassInvoke { task: TaskKey, kind: PassKind },
     /// Pass completion includes joining the children admitted by that iteration.
@@ -40,6 +42,8 @@ pub(super) enum Event {
         task: TaskKey,
         observation: PassObservation,
     },
+    /// A retained pass was cancelled before returning its observation.
+    PassCancelled(TaskKey),
     /// Captured before a backend can be polled or acquire its locks.
     Enter(StoreCall),
     /// A caller disappeared before selection, so the backend was never polled.
@@ -487,6 +491,42 @@ pub(super) fn task() -> TaskKey {
         .clone()
 }
 
+/// Cancellation closes a witness interval even when a future never reaches its
+/// return callback. This guard allocates no identity and makes no scheduling choice.
+pub(super) struct Boundary<'a> {
+    scheduler: Option<&'a Scheduler>,
+    task: Option<TaskKey>,
+    pass: bool,
+}
+
+impl<'a> Boundary<'a> {
+    /// Install only after recording the matching invocation.
+    pub(super) fn new(scheduler: Option<&'a Scheduler>, pass: bool) -> Self {
+        Self {
+            scheduler,
+            task: scheduler.map(|_| task()),
+            pass,
+        }
+    }
+
+    /// A recorded return supersedes cancellation, including error replies.
+    pub(super) fn returned(&mut self) {
+        self.task = None;
+    }
+}
+
+impl Drop for Boundary<'_> {
+    fn drop(&mut self) {
+        if let (Some(scheduler), Some(task)) = (self.scheduler, self.task.take()) {
+            scheduler.record(if self.pass {
+                Event::PassCancelled(task)
+            } else {
+                Event::CallCancelled(task)
+            });
+        }
+    }
+}
+
 /// Preserve separate service metadata and local backstop deadlines. A local
 /// timeout records FixtureDeadline, without inventing a returned service status.
 pub(super) async fn invoke(
@@ -504,6 +544,7 @@ pub(super) async fn invoke(
             metadata: metadata.clone(),
         });
     }
+    let mut boundary = Boundary::new(scheduler, false);
     let result = if let Some(deadline) = local_deadline {
         match tokio::time::timeout_at(
             deadline,
@@ -523,6 +564,7 @@ pub(super) async fn invoke(
             result: result.clone(),
         });
     }
+    boundary.returned();
     result
 }
 

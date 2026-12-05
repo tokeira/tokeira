@@ -10,6 +10,37 @@ pub enum FailureClass {
     Fixture,
     /// A declared finite budget ended before its condition held.
     Incomplete,
+    /// Missing receipts or an inconsistent commit-order witness.
+    Witness,
+}
+
+/// Mechanical witness obligations, independent of diagnostic wording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WitnessRule {
+    /// Invocation, entry, completion or cancellation records do not pair.
+    Records,
+    /// A lane command has no causal submitter.
+    Origin,
+    /// A potentially effective write has no declared participant set.
+    Participants,
+    /// An ordinary public commit falls outside its call interval.
+    RealTime,
+    /// A run's committed sequence does not advance exactly once.
+    MutationOrder,
+    /// One request applies more than once, including across retries.
+    Retry,
+    /// An observation lies outside its interval or has no admissible cut.
+    ObservationPoint,
+    /// A current read disagrees with the committed image at completion.
+    ReadVersion,
+    /// A pre-apply refusal has an effect.
+    PreApply,
+    /// An acknowledged call lacks an effect required by one of its writes.
+    AcknowledgedEffect,
+    /// A commit's actual participants differ from its declaration.
+    Atomicity,
+    /// A method requiring a receipt or classification has neither.
+    Metadata,
 }
 
 /// Mechanical failure with enough context to retain it in a replay artifact.
@@ -26,6 +57,9 @@ pub struct HarnessError {
     /// A secondary shutdown failure; the original class, message and context remain authoritative.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub teardown: Option<Box<HarnessError>>,
+    /// Typed witness rejection; absent in older replay artifacts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness_rule: Option<WitnessRule>,
 }
 impl HarnessError {
     /// Construct a mechanical failure; RPC errors belong in observations instead.
@@ -35,6 +69,7 @@ impl HarnessError {
             message: message.into(),
             context: None,
             teardown: None,
+            witness_rule: None,
         }
     }
     /// Retain shutdown diagnostics without replacing the failure that triggered it.

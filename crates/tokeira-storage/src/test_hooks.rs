@@ -126,13 +126,19 @@ impl TaskIdentity {
 
     /// Allocate before spawning. Callers traversing unordered collections must
     /// first establish a stable order; executor polling never allocates keys.
+    /// A child owns its work and reads, even when spawned from a lane command.
     pub fn child(&self, label: impl Into<String>) -> Self {
         let mut key = self.inner.key.clone();
         key.0.push(TaskSegment {
             label: label.into(),
             ordinal: next(&self.inner.children),
         });
-        self.with_key(key)
+        let mut child = self.with_key(key);
+        // A lane's submitter and a repository's read collector describe only
+        // the enclosing operation. Background work has a separate lifetime.
+        child.origin = None;
+        child.reads = None;
+        child
     }
 
     /// Causal submitter of a lane command, or this task outside a command.
@@ -388,6 +394,16 @@ pub struct AppliedRun {
     pub transition_seq: TransitionSeq,
 }
 
+/// Durable request identity returned by a dedupe lookup, rather than inferred
+/// from a successful public reply that might refer to a different command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DedupeReceipt {
+    /// Caller-supplied identity persisted with the original transition.
+    pub request: String,
+    /// Original application, independent of the run's current read version.
+    pub applied: AppliedRun,
+}
+
 /// Completion recorded before control returns to the caller.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreCompletion {
@@ -405,6 +421,9 @@ pub struct StoreCompletion {
     /// Versions observed by reads; these never come from a follow-up load.
     #[serde(default)]
     pub read_versions: Vec<ReadVersion>,
+    /// Previously applied requests actually found by a lookup.
+    #[serde(default)]
+    pub deduplicated: Vec<DedupeReceipt>,
     /// Injected fault, if the requested fault was valid for the operation.
     pub fault: Option<StoreFault>,
     /// Error returned to the caller; may accompany an applied effect.

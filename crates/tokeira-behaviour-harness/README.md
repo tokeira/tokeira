@@ -73,7 +73,9 @@ from its operation key, which is unchanged. A lane message captures the
 submitting task before it is queued, and every store call made while serving
 that command takes that origin; other calls take their own task. A lane command
 without a submitter records no origin rather than counting as internal work.
-Tasks spawned while a command is served inherit its origin.
+Tasks spawned while a command is served use their own task as their origin and
+do not inherit the command's read collector. Their commits are internal work;
+the lane itself retains the submitter through the command's publication.
 
 A write declares the runs it means to write; runs it only reads as guards are
 left out. A publication's participants come from its prepared manifest, even
@@ -92,8 +94,9 @@ projection image is told apart from a current read by its repository method.
 Decisions made from the lane's cached run, duplicates the lane recognises
 itself, and refusals made before any storage read leave their observation point
 open for the checker. A duplicate answered by a dedupe lookup takes that
-lookup's version. A successful no-op without a store read needs an admissible
-cut within its call's interval; these records don't show that one exists.
+lookup's version. A successful no-op without a store read gets the admissible cuts
+within its call's interval. A dedupe lookup also identifies the original request's
+run and sequence, separately from the current read version.
 
 Scheduling remains opt-in: existing fixture tests also invoke adapters directly
 outside scoped execution and compare the uncontrolled overlap's identity order.
@@ -149,14 +152,45 @@ claims even when a caller uses the fixture directly. Follow-up counts use explic
 request IDs for repeated store attempts; unambiguous repeated Start/Signal requests
 record acknowledgement and intervening commits. Discovery counts record a named
 Discovery pass reconstructing and announcing the same dropped work. Origins now
-attribute each call; other rediscovery paths and discovery bounds still need the
-witness and discovery checkers. Counts do not themselves establish public
-atomicity.
+attribute each call; other rediscovery paths and discovery bounds remain unchecked.
+Counts do not themselves establish public atomicity.
 Generated Property 1 tests additionally vary all four store faults, hint policies,
 seeds and overlapping schedules, replaying complete traces and counts.
 
-The commit-order witness, Properties 9 and 12, and general coverage counters are
-not implemented yet.
+Scheduled teardown now checks a commit-order witness derived only from the trace.
+It retains call and pass intervals, actual write receipts, their causal owners,
+read versions, unresolved observation cuts, fault uncertainty, and calls with
+several write receipts. An origin names its public caller or an ancestor's caller,
+then a pass, otherwise internal work. Setup RPCs reuse the construction task;
+their invocation positions distinguish them, and the background tasks constructed
+before them remain internal. Cancellation closes a dropped call or pass without
+inventing a reply.
+
+Ordinary public commits must fall inside the caller's invocation/return interval.
+Only recorded late landings can commit after that return. Run sequences advance
+by one in actual commit order (a materialized reset image begins at zero), and
+request identities are unique within a run; equal optimistic versions alone do
+not identify retries. Prepared publication tokens also identify repeated effects.
+A current read must match the latest committed version or absence, including
+after logical deletion. Projection images, retained outbound images, and visibility
+projections are historical; the method classification is explicit in
+[`witness/methods.rs`](src/cluster/witness/methods.rs). Unversioned observations
+retain only the cuts inside their intervals; no mutation order is searched.
+
+Pre-apply faults cannot have effects. Lost replies and late attempts retain both
+caller-visible possibilities until a later read, dedupe receipt, late refusal or
+cancellation resolves them. A successful call must have recovered each write that
+returned an error; an attempt still held at return does not satisfy this rule.
+Each authoritative commit must apply exactly its declared participants together.
+Missing origins, unmatched records, undischarged held attempts and unknown
+participants on potentially effective writes are typed `Witness` failures.
+Unknown participants on certainly ineffective attempts are allowed. The original
+trace and typed rejection remain available beside any execution failure.
+
+These checks establish mechanical consistency. They do not yet judge the public
+atomicity contracts of calls spanning several commits, notification-discovery
+bounds, stale-decision revalidation, or row-removal authority. Properties 9 and 12
+and general coverage counters are not implemented yet.
 
 The caller supplies a current-thread paused Tokio runtime. An owned runnable
 sentinel prevents idle auto-advance; clock checks detect any movement outside an

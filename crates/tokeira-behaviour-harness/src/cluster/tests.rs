@@ -4,6 +4,7 @@ mod hint_hooks;
 mod records;
 mod scheduling;
 mod store_hooks;
+mod witness;
 
 use super::*;
 use crate::{

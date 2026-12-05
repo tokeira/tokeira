@@ -172,7 +172,7 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
             resources::fenced(
                 {
                     let mut keys = vec![ResourceKey::Run(run)];
-                    keys.extend(resources::state(&closing.next_state));
+                    keys.extend(resources::transition(&closing));
                     keys.push(ResourceKey::Run(RunKey::derive(
                         start.namespace_id,
                         &start.workflow_id,
@@ -451,7 +451,7 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
             resources::fenced(
                 {
                     let mut keys = vec![ResourceKey::Run(run)];
-                    keys.extend(resources::state(&transition.next_state));
+                    keys.extend(resources::transition(&transition));
                     keys.extend(resources::guard(guard));
                     resources::fenced(keys, &source_fence)
                 },
@@ -496,8 +496,8 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
                         ResourceKey::Run(run_key),
                         ResourceKey::Run(successor_run_key),
                     ];
-                    keys.extend(resources::state(&closing.next_state));
-                    keys.extend(resources::state(&successor.next_state));
+                    keys.extend(resources::transition(&closing));
+                    keys.extend(resources::transition(&successor));
                     keys
                 },
                 &fence,
@@ -861,7 +861,7 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
         self.invoke(
             call,
             self.inner.lookup_request_dedupe(execution, request_id),
-            outcomes::applied,
+            outcomes::dedupe,
             faults::raw,
         )
         .await
@@ -1186,17 +1186,37 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
         call.participants_known = known;
         self.invoke(
             call,
-            self.inner.materialize_reset_successor(
-                base_run_key,
-                fork_event_id,
-                successor_run_id,
-                expected_current,
-                fence,
-            ),
-            outcomes::applied,
+            async {
+                let (result, images) =
+                    super::super::observe_reads(self.inner.materialize_reset_successor(
+                        base_run_key,
+                        fork_event_id,
+                        successor_run_id,
+                        expected_current,
+                        fence,
+                    ))
+                    .await;
+                result.map(|()| images)
+            },
+            |images| {
+                let mut receipt = outcomes::applied(images);
+                receipt.applied_runs = images
+                    .iter()
+                    .filter_map(|image| {
+                        image
+                            .transition_seq
+                            .map(|transition_seq| super::super::AppliedRun {
+                                run: image.run,
+                                transition_seq,
+                            })
+                    })
+                    .collect();
+                receipt
+            },
             faults::raw,
         )
         .await
+        .map(|_| ())
     }
 
     async fn abandon_materialization(&self, run_key: RunKey, fence: WriteFence) -> Result<()> {

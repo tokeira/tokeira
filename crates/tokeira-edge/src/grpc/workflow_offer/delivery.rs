@@ -29,7 +29,7 @@ use super::{
 };
 use crate::{
     RoutingCache,
-    grpc::peer_transport::{PeerChannels, PeerConnector},
+    grpc::peer_transport::{PeerChannel, PeerChannels, PeerConnector},
     routing_cache::refresh_bundle_from_controller,
 };
 
@@ -431,7 +431,7 @@ impl Drop for DestinationSlot {
     }
 }
 struct PreparedOffer {
-    channel: tonic::transport::Channel,
+    channel: PeerChannel,
     request: tonic::Request<wire::OfferWorkflowTaskRequest>,
     _slot: DestinationSlot,
 }

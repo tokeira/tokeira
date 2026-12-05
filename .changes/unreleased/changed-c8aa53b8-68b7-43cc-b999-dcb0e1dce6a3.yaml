@@ -1,0 +1,5 @@
+kind: changed
+body: tokeirad moves to tonic 0.14.9, so an HTTP/1 client that sends no request headers for 30 seconds is now disconnected.
+time: 2026-12-05T00:00:00+00:00
+custom:
+    Slice: c8aa53b8-68b7-43cc-b999-dcb0e1dce6a3

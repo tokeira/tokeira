@@ -1,0 +1,5 @@
+kind: fixed
+body: tokeirad now sets TCP_NODELAY and TCP keepalive on accepted connections and pings idle gRPC clients, as Temporal v1.31.0 does, so small replies no longer wait for a delayed ACK.
+time: 2026-12-05T00:00:00+00:00
+custom:
+    Slice: ba6a6023-e2df-4a84-b07d-3e9f063449ad

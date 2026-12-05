@@ -48,10 +48,7 @@ use tokio::{
     sync::{broadcast, mpsc, oneshot},
     task::JoinHandle,
 };
-use tokio_stream::{
-    StreamExt as _,
-    wrappers::{ReceiverStream, TcpListenerStream},
-};
+use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 use tonic_web::GrpcWebLayer;
@@ -69,6 +66,7 @@ use chasm_extensions::{
 #[cfg(feature = "chasm-extensions")]
 pub use chasm_extensions::{EngineBuilder, NodeBuilder};
 
+mod connection;
 pub mod correlation_format;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod distributed_schema_live_tests;
@@ -4871,6 +4869,7 @@ where
     }
 
     let log_broadcast = broadcast::Sender::<LogEvent>::new(LOG_BROADCAST_CAPACITY);
+    let network_connections = matches!(transport, StackTransport::Network(_));
     let (incoming, bound_addr): (ServedIncoming, SocketAddr) = match transport {
         StackTransport::Embedded => {
             startup_guard.disarm();
@@ -4907,7 +4906,7 @@ where
             let bound_addr = listener
                 .local_addr()
                 .context("failed to resolve bound local address for tokeirad gRPC listener")?;
-            let accepted = TcpListenerStream::new(listener)
+            let accepted = connection::tcp_incoming(listener)
                 .map(|accepted| accepted.map(ServedConnection::Tcp));
             (Box::pin(accepted), bound_addr)
         }
@@ -4962,12 +4961,20 @@ where
             }
         };
 
+        let server = if network_connections {
+            connection::apply_client_limits(Server::builder(), connection::FRONTEND_HTTP2_LIMITS)
+        } else {
+            // Provided pipes carry no TCP options, no silent peer loss for pings to
+            // detect and no load balancer for the age limit to spread clients across.
+            Server::builder()
+        };
+
         // The conformance layer changes the server's tower-stack type, so the flagged and
         // unflagged paths are distinct server builds rather than a conditionally-mutated
         // builder. They are otherwise identical; only the extra `.layer()` differs.
         match server_recorder {
             Some(recorder) => {
-                Server::builder()
+                server
                     .accept_http1(true)
                     .layer(nexus_http_layer.clone())
                     .layer(http_api_layer.clone())
@@ -4986,7 +4993,7 @@ where
                     .await
             }
             None => {
-                Server::builder()
+                server
                     .accept_http1(true)
                     .layer(nexus_http_layer)
                     .layer(http_api_layer)
@@ -5055,15 +5062,17 @@ fn spawn_nexus_callback_server(
     cancel: CancellationToken,
 ) {
     tokio::spawn(async move {
+        let mut incoming = connection::tcp_incoming(listener);
         loop {
             let stream = tokio::select! {
                 _ = cancel.cancelled() => break,
-                accept = listener.accept() => match accept {
-                    Ok((stream, _peer)) => stream,
-                    Err(error) => {
+                accept = incoming.next() => match accept {
+                    Some(Ok(stream)) => stream,
+                    Some(Err(error)) => {
                         tracing::warn!(?error, "nexus callback listener accept failed");
                         continue;
                     }
+                    None => break,
                 },
             };
             let io = TokioIo::new(stream);

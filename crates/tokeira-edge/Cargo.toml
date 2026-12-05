@@ -25,6 +25,7 @@ buffa = { version = "0.9", features = ["json"] }
 connectrpc = { version = "0.9.1", default-features = false, features = ["client", "gzip", "json"] }
 http = "1"
 http-body-util.workspace = true
+hyper.workspace = true
 metrics.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true

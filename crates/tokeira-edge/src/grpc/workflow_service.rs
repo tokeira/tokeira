@@ -44,7 +44,9 @@ use crate::{
             worker_versioning_v2_disabled_status, workflow_already_started_status,
         },
         metadata::metadata_to_header_map,
-        payload_limits, translate,
+        payload_limits,
+        peer_transport::PeerChannel,
+        translate,
     },
     translate::{batch, nexus, schedule, to_internal, worker_heartbeat},
     workflow_service::WorkflowService,
@@ -172,7 +174,7 @@ impl WorkflowServiceGrpc {
         namespace: &str,
         task_token: &[u8],
         action: Action,
-    ) -> Result<Option<WorkflowServiceClient<tonic::transport::Channel>>, Status> {
+    ) -> Result<Option<WorkflowServiceClient<PeerChannel>>, Status> {
         let RouteTarget::Remote { target } = self
             .inner
             .workflow_task_reply_route(headers, namespace, task_token, action)

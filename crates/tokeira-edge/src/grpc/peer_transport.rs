@@ -8,16 +8,23 @@
 
 use std::{
     collections::HashMap,
+    error::Error as StdError,
     fmt,
+    future::Future,
+    pin::Pin,
     sync::{Arc, Mutex},
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
-use http::HeaderMap;
+use http::{HeaderMap, Request, Response};
+use http_body_util::{BodyExt, Full};
 use tonic::{
     Status,
+    body::Body,
     transport::{Channel, Endpoint},
 };
+use tower::{BoxError, Service, ServiceExt};
 
 /// Opens a lazy channel to a peer node's configured [`Endpoint`].
 ///
@@ -27,6 +34,74 @@ use tonic::{
 /// [`Endpoint::connect_with_connector_lazy`]. Either way the channel must stay
 /// lazy, because the cache creates it while holding its lock.
 pub type PeerConnector = Arc<dyn Fn(&Endpoint) -> Channel + Send + Sync>;
+
+/// A unary peer channel that retries once when hyper cancels a request before sending it.
+///
+/// h2 0.4.16 records even the first, heads-up GOAWAY as a connection error
+/// (`recv_go_away`, `src/proto/streams/streams.rs`). Hyper 1.10.1's dispatch task
+/// can notice it only when the next request wakes the task (`ClientTask::poll`,
+/// `src/proto/h2/client.rs`), then drops the queued request without sending it
+/// (`Envelope::drop`, `src/client/dispatch.rs`). A call still open on the retiring
+/// connection keeps it open, and this failure possible, until that call ends.
+/// Temporal SDK core already retries transport-sourced `Cancelled` statuses
+/// (`is_transport_cancelled`, `crates/client/src/retry.rs`).
+///
+/// Requests must be unary: the body is buffered and its HTTP parts retained for
+/// replay. Only a source-chain [`hyper::Error`] with `is_canceled()` permits one
+/// retry, after the channel is ready again and can reconnect. Other errors and all
+/// responses pass through unchanged; a call that may have reached the peer must
+/// never be replayed here. The underlying channel remains lazy and cloneable.
+#[derive(Clone, Debug)]
+pub struct PeerChannel(Channel);
+
+impl Service<Request<Body>> for PeerChannel {
+    type Response = Response<Body>;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, request: Request<Body>) -> Self::Future {
+        // Keep the instance whose readiness reserved buffer capacity. A clone
+        // shares the connection, but does not inherit that reservation.
+        let replacement = self.0.clone();
+        let mut channel = std::mem::replace(&mut self.0, replacement);
+        Box::pin(async move {
+            let (parts, body) = request.into_parts();
+            let bytes = body.collect().await?.to_bytes();
+            let request = Request::from_parts(parts.clone(), Body::new(Full::new(bytes.clone())));
+            match channel.call(request).await {
+                Err(error) if canceled_before_send(&error) => {
+                    let request = Request::from_parts(parts, Body::new(Full::new(bytes)));
+                    channel
+                        .ready()
+                        .await?
+                        .call(request)
+                        .await
+                        .map_err(Into::into)
+                }
+                result => result.map_err(Into::into),
+            }
+        })
+    }
+}
+
+fn canceled_before_send(mut error: &(dyn StdError + 'static)) -> bool {
+    loop {
+        if error
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_canceled)
+        {
+            return true;
+        }
+        match error.source() {
+            Some(source) => error = source,
+            None => return false,
+        }
+    }
+}
 
 pub(crate) struct PeerChannels {
     entries: Mutex<HashMap<String, (Channel, Instant)>>,
@@ -55,11 +130,11 @@ impl PeerChannels {
         }
     }
 
-    pub(crate) fn get(&self, authority: &str) -> Result<Channel, Status> {
+    pub(crate) fn get(&self, authority: &str) -> Result<PeerChannel, Status> {
         let mut entries = self.entries.lock().expect("peer channel cache poisoned");
         if let Some((channel, used)) = entries.get_mut(authority) {
             *used = Instant::now();
-            return Ok(channel.clone());
+            return Ok(PeerChannel(channel.clone()));
         }
         let endpoint = Endpoint::from_shared(format!("http://{authority}"))
             .map_err(|_| Status::unavailable("workflow-task owner endpoint is invalid"))?
@@ -75,7 +150,7 @@ impl PeerChannels {
             }
         }
         entries.insert(authority.to_owned(), (channel.clone(), Instant::now()));
-        Ok(channel)
+        Ok(PeerChannel(channel))
     }
 }
 
@@ -109,8 +184,135 @@ pub(crate) fn start_metadata(mut headers: HeaderMap) -> tonic::metadata::Metadat
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokeira_proto::internal::runtime::{
+        OutboundDeliveryRequest, OutboundDeliveryResponse,
+        outbound_delivery_client::OutboundDeliveryClient,
+        outbound_delivery_server::{OutboundDelivery, OutboundDeliveryServer},
+    };
+    use tokio::{net::TcpListener, sync::Notify};
+    use tokio_stream::{StreamExt, wrappers::TcpListenerStream};
+    use tokio_util::sync::CancellationToken;
+    use tonic::transport::Server;
+
     use super::*;
     use crate::interceptors::{AllowAllAuthenticator, Authenticator};
+
+    #[derive(Debug)]
+    struct HeldDelivery {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl OutboundDelivery for HeldDelivery {
+        async fn deliver(
+            &self,
+            request: tonic::Request<OutboundDeliveryRequest>,
+        ) -> Result<tonic::Response<OutboundDeliveryResponse>, Status> {
+            assert_eq!(request.metadata().get("x-peer-test").unwrap(), "retirement");
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let body = request.into_inner();
+            if body.source_run_key == b"held" {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(tonic::Response::new(OutboundDeliveryResponse {
+                target_run_id: Some(body.source_run_key),
+                ..Default::default()
+            }))
+        }
+    }
+
+    fn delivery_request(key: &[u8]) -> tonic::Request<OutboundDeliveryRequest> {
+        let mut request = tonic::Request::new(OutboundDeliveryRequest {
+            source_run_key: key.to_vec(),
+            ..Default::default()
+        });
+        request
+            .metadata_mut()
+            .insert("x-peer-test", "retirement".parse().unwrap());
+        request
+    }
+
+    #[tokio::test]
+    async fn retiring_connection_retries_unsent_call() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let age = Duration::from_millis(500);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let authority = listener.local_addr().unwrap().to_string();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let accept_count = accepted.clone();
+            let incoming = TcpListenerStream::new(listener).map(move |stream| {
+                if stream.is_ok() {
+                    accept_count.fetch_add(1, Ordering::SeqCst);
+                }
+                stream
+            });
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let service = HeldDelivery {
+                entered: entered.clone(),
+                release: release.clone(),
+                calls: calls.clone(),
+            };
+            let stop = CancellationToken::new();
+            let stopping = stop.clone();
+            let server = tokio::spawn(async move {
+                Server::builder()
+                    .max_connection_age(age)
+                    .add_service(OutboundDeliveryServer::new(service))
+                    .serve_with_incoming_shutdown(incoming, stopping.cancelled())
+                    .await
+                    .unwrap();
+            });
+            let channels = PeerChannels::default();
+            let mut held_client = OutboundDeliveryClient::new(channels.get(&authority).unwrap());
+            let mut held =
+                tokio::spawn(async move { held_client.deliver(delivery_request(b"held")).await });
+            entered.notified().await;
+            assert_eq!(accepted.load(Ordering::SeqCst), 1);
+            assert!(
+                tokio::time::timeout(age + Duration::from_secs(1), &mut held)
+                    .await
+                    .is_err()
+            );
+            let mut client = OutboundDeliveryClient::new(channels.get(&authority).unwrap());
+            let response = client
+                .deliver(delivery_request(b"next"))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(response.target_run_id, Some(b"next".to_vec()));
+            assert_eq!(accepted.load(Ordering::SeqCst), 2);
+            assert!(!held.is_finished());
+            release.notify_one();
+            let response = held.await.unwrap().unwrap().into_inner();
+            assert_eq!(response.target_run_id, Some(b"held".to_vec()));
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            stop.cancel();
+            server.await.unwrap();
+        })
+        .await
+        .expect("connection retirement and retry must finish within eight seconds");
+    }
+
+    #[test]
+    fn ordinary_errors_do_not_allow_replay() {
+        assert!(!canceled_before_send(&Status::cancelled(
+            "connection closed"
+        )));
+        assert!(!canceled_before_send(&Status::unavailable(
+            "peer unavailable"
+        )));
+        assert!(!canceled_before_send(&std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection closed",
+        )));
+    }
 
     #[test]
     fn authentication_allowlist_does_not_copy_poll_framing() {

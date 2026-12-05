@@ -26,7 +26,7 @@ Run before any push or PR:
 ```bash
 cargo +nightly fmt --all
 cargo lint --locked                     # clippy: workspace + all targets
-cargo check --workspace --locked
+cargo clippy --workspace --locked -- -D warnings
 cargo nextest run --workspace --locked  # tests: one process each
 cargo test --workspace --doc --locked   # doctests
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked

@@ -22,6 +22,9 @@ members = [
     "crates/tokeira-chasm",
     "crates/tokeira-chasm-activity",
     "crates/tokeira-chasm-acceptance",
+    # Spike only. Unlike the other spikes it is a member, not a workspace of its
+    # own: tokeirad's `fastpath` feature builds it in.
+    "spikes/tokeira-fastpath",
     "crates/tokeira-state",
     "crates/tokeira-deployment",
     "crates/tokeira-tkp",

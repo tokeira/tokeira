@@ -1,0 +1,55 @@
+[package]
+name = "tokeira-fastpath"
+# Spike: a CHASM node store whose state lives in memory and whose
+# every transition is made durable by one shared insert into an Aurora DSQL log
+# table. Reads never touch the store; replay at start rebuilds the memory.
+description = "Spike: a durable in-memory CHASM node store over one Aurora DSQL log"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+publish = false
+
+[features]
+default = []
+# The Aurora DSQL log. Without it only the in-memory log exists, which is what
+# the crash, determinism and fence tests run over.
+dsql = ["dep:sqlx", "tokeira-storage/dsql"]
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+metrics.workspace = true
+postcard = { version = "1.0", default-features = false, features = ["alloc"] }
+prost = "0.14"
+serde.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-util = "0.7"
+tonic.workspace = true
+tracing.workspace = true
+tokeira-chasm = { path = "../../crates/tokeira-chasm", version = "0.8.0" }
+tokeira-edge = { path = "../../crates/tokeira-edge", version = "0.8.0" }
+tokeira-chasm-derive = { path = "../../crates/tokeira-chasm-derive", version = "0.8.0" }
+tokeira-kernel = { path = "../../crates/tokeira-kernel", version = "0.8.0" }
+tokeira-observability = { path = "../../crates/tokeira-observability", version = "0.8.0" }
+tokeira-runtime = { path = "../../crates/tokeira-runtime", version = "0.8.0" }
+tokeira-storage = { path = "../../crates/tokeira-storage", version = "0.8.0" }
+tokeira-types = { path = "../../crates/tokeira-types", version = "0.8.0" }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres"], optional = true }
+
+[dev-dependencies]
+proptest = "1.6"
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
+
+[[example]]
+name = "migrate"
+required-features = ["dsql"]

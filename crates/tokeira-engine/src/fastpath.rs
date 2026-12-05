@@ -1,0 +1,168 @@
+//! Spike: the fast-path backend switch.
+//!
+//! With the `fastpath` feature built in and `TOKEIRA_FASTPATH_NAMESPACES` set, the
+//! named namespaces' workflows run on `tokeira-fastpath` — CHASM components held in
+//! memory, made durable by one shared log — and every other namespace runs on the
+//! existing runtime exactly as before. The edge does not change: it is handed a
+//! routing [`WorkflowRuntimeApi`] and a routing [`RunRepository`] in place of the
+//! ones it would otherwise get, and both send a call to the fast path only when the
+//! call names a fast-path namespace or run. The runtime itself is never handed the
+//! routing repository, so nothing it does can reach a fast-path run.
+//!
+//! The switch is environment variables because this is a spike; a production
+//! switch would be a config field.
+//!
+//! | Variable | Meaning |
+//! |---|---|
+//! | `TOKEIRA_FASTPATH_NAMESPACES` | Comma-separated namespace names. Unset or empty: the fast path is off. |
+//! | `TOKEIRA_FASTPATH_LOG` | `memory` (default) or `dsql`. |
+//! | `TOKEIRA_FASTPATH_DSQL_ENDPOINT` | The log's cluster; defaults to the engine's own DSQL endpoint. |
+//! | `TOKEIRA_FASTPATH_DSQL_REGION` | The cluster's region; defaults to `AWS_REGION`. |
+//! | `TOKEIRA_FASTPATH_LOG_ID` | The log's name within the table; defaults to `tokeirad`. |
+//! | `TOKEIRA_FASTPATH_FAULT` | A fault point, `<point>:<n>` (see `tokeira_fastpath::fault`). |
+
+use std::sync::Arc;
+
+use anyhow::{Context as _, Result, bail};
+use tokeira_edge::{
+    HistoryWaitRegistry, NamespaceCache, ResolvedNamespace,
+    translate::to_internal::namespace_id_for, workflow_service::WorkflowRuntimeApi,
+};
+use tokeira_fastpath::{
+    FaultPlan, Log, MemoryLog,
+    backend::{FastPath, FastPathConfig},
+    route::{FastPathRuntime, RoutedRunRepository, RoutedRuntime},
+};
+use tokeira_storage::RunRepository;
+
+const NAMESPACES: &str = "TOKEIRA_FASTPATH_NAMESPACES";
+const LOG: &str = "TOKEIRA_FASTPATH_LOG";
+const DSQL_ENDPOINT: &str = "TOKEIRA_FASTPATH_DSQL_ENDPOINT";
+const DSQL_REGION: &str = "TOKEIRA_FASTPATH_DSQL_REGION";
+const LOG_ID: &str = "TOKEIRA_FASTPATH_LOG_ID";
+/// When set, every 15 seconds the engine logs where open fast-path runs wait.
+const STALL_REPORT: &str = "TOKEIRA_FASTPATH_STALL_REPORT";
+
+/// The edge-facing pair the switch hands the edge when the fast path is on.
+pub(crate) struct FastPathEdge {
+    pub(crate) runtime: Arc<dyn WorkflowRuntimeApi>,
+    pub(crate) repo: Arc<RoutedRunRepository>,
+}
+
+/// Open the fast path if `TOKEIRA_FASTPATH_NAMESPACES` names any namespace, and
+/// wrap `runtime` and `repo` so calls for those namespaces reach it.
+///
+/// Each named namespace is registered in `namespaces` if it is not there yet, so
+/// a worker can use it without a `RegisterNamespace` call first. `waits` is the
+/// edge's history long-poll registry; the fast path notifies it after every
+/// transition, as the existing runtime's notifying repository does.
+pub(crate) async fn open(
+    runtime: Arc<dyn WorkflowRuntimeApi>,
+    repo: Arc<dyn RunRepository>,
+    namespaces: &dyn NamespaceCache,
+    waits: HistoryWaitRegistry,
+    engine_dsql_endpoint: Option<&str>,
+) -> Result<Option<FastPathEdge>> {
+    let names: Vec<String> = std::env::var(NAMESPACES)
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if names.is_empty() {
+        return Ok(None);
+    }
+    for name in &names {
+        if namespaces.get(name).await?.is_none() {
+            namespaces
+                .insert(ResolvedNamespace::active(name.clone()))
+                .await?;
+        }
+    }
+    let log = open_log(engine_dsql_endpoint).await?;
+    let faults = Arc::new(FaultPlan::from_env().context("parse TOKEIRA_FASTPATH_FAULT")?);
+    let config = FastPathConfig::new(names.iter().map(|name| namespace_id_for(name)).collect());
+    let (fast, report) = FastPath::open(log, faults, config, waits).await?;
+    tracing::info!(
+        namespaces = ?names,
+        replayed_segments = report.segments,
+        replayed_records = report.records,
+        replay_millis = report.millis,
+        "fast path open"
+    );
+    tokio::spawn(export_stats(fast.clone()));
+    Ok(Some(FastPathEdge {
+        runtime: Arc::new(RoutedRuntime::new(
+            runtime,
+            Arc::new(FastPathRuntime::new(fast.clone())),
+        )),
+        repo: Arc::new(RoutedRunRepository::new(repo, fast)),
+    }))
+}
+
+/// Publish the store's cumulative counters, the run count and the component's
+/// staleness disagreements to the engine's Prometheus exporter once a second, for
+/// the lifetime of the process. The latency histograms are recorded where they
+/// happen (`tokeira_fastpath::stats`); these are counts already kept elsewhere,
+/// copied rather than re-counted.
+async fn export_stats(fast: Arc<FastPath>) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    let stall_report = std::env::var_os(STALL_REPORT).is_some();
+    let mut ticks: u64 = 0;
+    loop {
+        tick.tick().await;
+        ticks += 1;
+        if stall_report && ticks.is_multiple_of(15) {
+            let report = fast.stall_report().await;
+            tracing::info!(%report, "fast-path stall report");
+        }
+        let stats = fast.store().stats();
+        for (name, value) in [
+            ("tokeira_fastpath_appends_total", stats.appends),
+            ("tokeira_fastpath_append_errors_total", stats.append_errors),
+            (
+                "tokeira_fastpath_resolution_reads_total",
+                stats.resolution_reads,
+            ),
+            ("tokeira_fastpath_replay_reads_total", stats.replay_reads),
+            ("tokeira_fastpath_batches_total", stats.batches),
+            ("tokeira_fastpath_records_total", stats.records),
+            ("tokeira_fastpath_segments_total", stats.segments),
+            ("tokeira_fastpath_bytes_total", stats.bytes),
+            (
+                "tokeira_fastpath_staleness_disagreements_total",
+                tokeira_fastpath::workflow::staleness_disagreements(),
+            ),
+        ] {
+            metrics::counter!(name).absolute(value);
+        }
+        #[allow(clippy::cast_precision_loss)]
+        metrics::gauge!("tokeira_fastpath_runs").set(fast.run_count() as f64);
+        if let Some(reason) = fast.store().stopped() {
+            tracing::error!(?reason, "the fast-path store stopped");
+        }
+    }
+}
+
+async fn open_log(engine_dsql_endpoint: Option<&str>) -> Result<Arc<dyn Log>> {
+    match std::env::var(LOG).as_deref() {
+        Err(_) | Ok("") | Ok("memory") => Ok(Arc::new(MemoryLog::new())),
+        Ok("dsql") => {
+            let endpoint = match std::env::var(DSQL_ENDPOINT) {
+                Ok(endpoint) => endpoint,
+                Err(_) => engine_dsql_endpoint.map(str::to_owned).with_context(|| {
+                    format!("{LOG}=dsql needs {DSQL_ENDPOINT} or a DSQL engine")
+                })?,
+            };
+            let region = std::env::var(DSQL_REGION)
+                .or_else(|_| std::env::var("AWS_REGION"))
+                .with_context(|| format!("{LOG}=dsql needs {DSQL_REGION} or AWS_REGION"))?;
+            let log_id = std::env::var(LOG_ID).unwrap_or_else(|_| "tokeirad".to_owned());
+            let log = tokeira_fastpath::dsql::DsqlLog::new(&endpoint, &region, &log_id)?;
+            log.create_table().await?;
+            Ok(Arc::new(log))
+        }
+        Ok(other) => bail!("{LOG}={other}: expected `memory` or `dsql`"),
+    }
+}

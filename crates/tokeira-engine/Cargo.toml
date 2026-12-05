@@ -65,6 +65,8 @@ tokeira-types = { path = "../tokeira-types", version = "0.9.0" }
 http = "1"
 # Keep SDK code generation self-contained for embedders without a system protoc.
 temporalio-client = { version = "1.0.0", default-features = false, features = ["vendored-protox"], optional = true }
+# Spike only: the fast-path backend behind `--features fastpath`.
+tokeira-fastpath = { path = "../../spikes/tokeira-fastpath", version = "0.8.0", features = ["dsql"], optional = true }
 
 [features]
 # Keeps deterministic fixture construction out of the serving binary.
@@ -73,6 +75,8 @@ test-support = ["tokeira-runtime/test-support", "tokeira-edge/test-support"]
 chasm-extensions = ["dep:tokeira-chasm-derive"]
 default = ["temporalio-client"]
 temporalio-client = ["dep:temporalio-client"]
+# Spike only: route the namespaces in TOKEIRA_FASTPATH_NAMESPACES to the fast path.
+fastpath = ["dep:tokeira-fastpath"]
 # Opt-in SQL integration boundary shared with storage and projection. The live
 # managed-cluster test adds a second explicit acknowledgement before AWS mutation.
 dsql-integration = [

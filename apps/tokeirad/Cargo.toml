@@ -82,6 +82,9 @@ conformance = [
     "tokeira-edge/conformance",
     "tokeira-runtime/conformance",
 ]
+# Spike only: route the namespaces in TOKEIRA_FASTPATH_NAMESPACES to the
+# fast-path backend.
+fastpath = ["tokeira-engine/fastpath"]
 
 [dev-dependencies]
 metrics-util.workspace = true

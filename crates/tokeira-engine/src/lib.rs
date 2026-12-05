@@ -76,6 +76,8 @@ pub mod correlation_format;
 mod distributed_schema_live_tests;
 #[cfg(test)]
 mod embedded_dsql_tests;
+#[cfg(feature = "fastpath")]
+mod fastpath;
 #[doc(hidden)]
 pub mod harness;
 mod http_api_transport;
@@ -4516,10 +4518,32 @@ where
         // `WorkflowRuntimeApi`; only the transport around the callback differs.
         spawn_nexus_callback_server(listener, callback_runtime, background_cancel.clone());
     }
-    let resolver = Arc::new(StoreExecutionResolver::new(
+    let edge_runtime: Arc<dyn WorkflowRuntimeApi> = runtime_adapter.clone();
+    let edge_repo: Arc<dyn RunRepository> = repo.clone();
+    let resolver: Arc<dyn ExecutionResolver> = Arc::new(StoreExecutionResolver::new(
         repo.clone(),
         namespaces.clone(),
     ));
+    // Spike: the fast-path switch replaces only the edge's view of the runtime
+    // and the repository; the runtime keeps the unrouted repository.
+    #[cfg(feature = "fastpath")]
+    let (edge_runtime, edge_repo, resolver) = match fastpath::open(
+        edge_runtime.clone(),
+        edge_repo.clone(),
+        namespaces.as_ref(),
+        history_waits.clone(),
+        dsql_endpoint.as_deref(),
+    )
+    .await?
+    {
+        Some(fast) => (
+            fast.runtime,
+            fast.repo.clone() as Arc<dyn RunRepository>,
+            Arc::new(StoreExecutionResolver::new(fast.repo, namespaces.clone()))
+                as Arc<dyn ExecutionResolver>,
+        ),
+        None => (edge_runtime, edge_repo, resolver),
+    };
     tokeira_projection::seed_predefined_search_attributes(
         &visibility_query_store,
         default_namespace_id,
@@ -4590,10 +4614,10 @@ where
         .with_identity_source(identities.clone());
     let workflow_service =
         WorkflowService::new_with_stores_and_buffered_queries_and_history_wait_registry(
-            runtime_adapter.clone(),
+            edge_runtime,
             resolver,
             visibility.clone(),
-            repo.clone(),
+            edge_repo,
             operator_api.clone(),
             namespaces.clone(),
             interceptors.clone(),

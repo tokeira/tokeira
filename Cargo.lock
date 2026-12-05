@@ -9194,6 +9194,7 @@ dependencies = [
  "tokeira-clock",
  "tokeira-config",
  "tokeira-edge",
+ "tokeira-fastpath",
  "tokeira-kernel",
  "tokeira-managed-dsql",
  "tokeira-observability",
@@ -9229,6 +9230,34 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "tokeira-iac",
+]
+
+[[package]]
+name = "tokeira-fastpath"
+version = "0.8.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "metrics",
+ "postcard",
+ "proptest",
+ "prost",
+ "serde",
+ "sqlx",
+ "thiserror 2.0.18",
+ "time",
+ "tokeira-chasm",
+ "tokeira-chasm-derive",
+ "tokeira-edge",
+ "tokeira-kernel",
+ "tokeira-observability",
+ "tokeira-runtime",
+ "tokeira-storage",
+ "tokeira-types",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "tracing",
 ]
 
 [[package]]

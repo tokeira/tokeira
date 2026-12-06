@@ -1,4 +1,12 @@
-use std::{collections::HashMap, sync::Arc};
+//! Edge namespace registry used for admission and namespace metadata responses.
+//!
+//! Records retain caller metadata across updates and deletion renames; the in-memory
+//! implementation replaces each complete record under its current name.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -24,6 +32,18 @@ pub const DEFAULT_NAMESPACE_RETENTION_SECONDS: i64 = 24 * 60 * 60;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedNamespace {
     pub name: String,
+    /// Caller-supplied description, retained verbatim on registration and replaced
+    /// only by non-empty updates (`service/frontend/namespace_handler.go:184-191,
+    /// 418-421 @ v1.31.0`).
+    pub description: String,
+    /// Caller-supplied owner email, retained without validation and replaced only by
+    /// non-empty updates (`service/frontend/namespace_handler.go:184-191, 422-425
+    /// @ v1.31.0`).
+    pub owner_email: String,
+    /// Caller metadata, retained on registration and merged by key on updates;
+    /// omitted keys are never removed (`service/frontend/namespace_handler.go:184-191,
+    /// 426-430, 930-942 @ v1.31.0`).
+    pub data: BTreeMap<String, String>,
     pub namespace_id: Option<String>,
     pub is_global: bool,
     pub visibility_enabled: bool,
@@ -38,6 +58,9 @@ impl ResolvedNamespace {
     pub fn active(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            description: String::new(),
+            owner_email: String::new(),
+            data: BTreeMap::new(),
             namespace_id: None,
             is_global: false,
             visibility_enabled: true,

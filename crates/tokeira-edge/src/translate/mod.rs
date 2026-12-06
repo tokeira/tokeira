@@ -677,6 +677,9 @@ pub struct NamespaceDescription {
     pub deleted: bool,
     pub description: String,
     pub owner_email: String,
+    /// Stored caller metadata returned unchanged by Describe, List, and Update
+    /// (`service/frontend/namespace_handler.go:853-858 @ v1.31.0`).
+    pub data: BTreeMap<String, String>,
     pub cluster_name: String,
     pub custom_search_attribute_aliases: BTreeMap<String, String>,
     pub capabilities: NamespaceCapabilities,
@@ -688,6 +691,12 @@ pub struct NamespaceDescription {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegisterNamespaceRequest {
     pub namespace: String,
+    /// Caller description to store verbatim.
+    pub description: String,
+    /// Caller owner email to store without validation.
+    pub owner_email: String,
+    /// Caller metadata to store verbatim.
+    pub data: BTreeMap<String, String>,
     /// Requested workflow-execution retention period (defaulted by the gRPC
     /// translator when the request omits a positive value).
     pub retention: time::Duration,
@@ -712,7 +721,7 @@ pub enum NamespaceStateUpdate {
 /// Edge representation of `UpdateNamespaceRequest`.
 ///
 /// Only the fields Tokeira's scoped namespace model can honour are carried: the
-/// target name, an optional state transition, and an optional description update.
+/// target name, an optional state transition, and caller metadata updates.
 /// Replication, config, and security-token fields are accepted at the wire layer
 /// but not modelled here — Tokeira runs a single non-global cluster.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -720,8 +729,16 @@ pub struct UpdateNamespaceRequest {
     pub namespace: String,
     /// Requested new lifecycle state. `Unspecified` leaves the state unchanged.
     pub state: NamespaceStateUpdate,
-    /// Optional new description; `None` leaves it unchanged.
+    /// Non-empty descriptions replace the stored value; `None` or empty leaves it
+    /// unchanged (`service/frontend/namespace_handler.go:418-421 @ v1.31.0`).
     pub description: Option<String>,
+    /// Non-empty owner emails replace the stored value; `None` or empty leaves it
+    /// unchanged (`service/frontend/namespace_handler.go:422-425 @ v1.31.0`).
+    pub owner_email: Option<String>,
+    /// Merge by key, overwriting sent values and retaining every other key. An empty
+    /// map changes nothing (`service/frontend/namespace_handler.go:426-430, 930-942
+    /// @ v1.31.0`).
+    pub data: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

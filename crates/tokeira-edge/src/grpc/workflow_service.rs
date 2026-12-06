@@ -4209,11 +4209,12 @@ mod tests {
 
     use super::*;
     use crate::{
+        grpc::operator_service::OperatorServiceGrpc,
         history_wait::{HistoryNotifyingRepository, HistoryWaitRegistry},
         interceptors::{EdgeInterceptors, PolicyAuthenticator},
         long_poll::{LongPollConfig, LongPollGate},
         namespace_cache::{InMemoryNamespaceCache, NamespaceCache, ResolvedNamespace},
-        operator_service::InMemoryOperatorApi,
+        operator_service::{InMemoryOperatorApi, NamespaceDeletionApi, OperatorService},
         poller_registry::PollerRegistry,
         routing::LocalOnlyRouter,
         scoped_worker_session::{
@@ -4231,7 +4232,11 @@ mod tests {
     use tokeira_proto::public::temporal::api::{
         deployment::v1::{WorkerDeploymentOptions, WorkerDeploymentVersion},
         enums::v1::WorkerVersioningMode,
+        namespace::v1::{NamespaceInfo, UpdateNamespaceInfo},
         nexus::v1 as nexus_v1,
+        operatorservice::v1::{
+            self as operatorservice, operator_service_server::OperatorService as _,
+        },
         worker::v1 as worker_v1,
     };
     use tokeira_runtime::{
@@ -5264,6 +5269,270 @@ mod tests {
             id: id.to_owned(),
             ..Default::default()
         })
+    }
+
+    async fn register_namespace_info(grpc: &WorkflowServiceGrpc, data: BTreeMap<String, String>) {
+        grpc.register_namespace(Request::new(workflowservice::RegisterNamespaceRequest {
+            namespace: "metadata".to_owned(),
+            description: " namespace description \n".to_owned(),
+            owner_email: "owner (primary)".to_owned(),
+            data,
+            ..Default::default()
+        }))
+        .await
+        .expect("register namespace metadata");
+    }
+
+    async fn describe_namespace_info(grpc: &WorkflowServiceGrpc) -> NamespaceInfo {
+        grpc.describe_namespace(describe_by_name("metadata"))
+            .await
+            .expect("describe namespace metadata")
+            .into_inner()
+            .namespace_info
+            .expect("namespace info")
+    }
+
+    async fn update_namespace_info(
+        grpc: &WorkflowServiceGrpc,
+        update_info: Option<UpdateNamespaceInfo>,
+    ) -> NamespaceInfo {
+        grpc.update_namespace(Request::new(workflowservice::UpdateNamespaceRequest {
+            namespace: "metadata".to_owned(),
+            update_info,
+            ..Default::default()
+        }))
+        .await
+        .expect("update namespace metadata")
+        .into_inner()
+        .namespace_info
+        .expect("updated namespace info")
+    }
+
+    #[tokio::test]
+    async fn namespace_info_register_is_returned_by_name_id_and_list() {
+        let grpc = describe_namespace_service(None, false).await;
+        let data = BTreeMap::from([("k".to_owned(), "v".to_owned())]);
+        register_namespace_info(&grpc, data.clone()).await;
+
+        let by_name = describe_namespace_info(&grpc).await;
+        assert_eq!(by_name.description, " namespace description \n");
+        assert_eq!(by_name.owner_email, "owner (primary)");
+        assert_eq!(by_name.data, data);
+        assert!(!by_name.id.is_empty());
+
+        let by_id = grpc
+            .describe_namespace(describe_by_id(&by_name.id))
+            .await
+            .expect("describe by stable ID")
+            .into_inner()
+            .namespace_info
+            .expect("namespace info by ID");
+        assert_eq!(by_id, by_name);
+
+        let listed = grpc
+            .list_namespaces(Request::new(
+                workflowservice::ListNamespacesRequest::default(),
+            ))
+            .await
+            .expect("list namespaces")
+            .into_inner()
+            .namespaces
+            .into_iter()
+            .filter_map(|namespace| namespace.namespace_info)
+            .find(|info| info.name == "metadata")
+            .expect("registered namespace in list");
+        assert_eq!(listed, by_name);
+    }
+
+    #[tokio::test]
+    async fn namespace_info_update_merges_data_and_empty_updates_preserve_it() {
+        let grpc = describe_namespace_service(None, false).await;
+        register_namespace_info(
+            &grpc,
+            BTreeMap::from([
+                ("a".to_owned(), "1".to_owned()),
+                ("b".to_owned(), "2".to_owned()),
+            ]),
+        )
+        .await;
+        let original = describe_namespace_info(&grpc).await;
+        let updated = update_namespace_info(
+            &grpc,
+            Some(UpdateNamespaceInfo {
+                data: BTreeMap::from([
+                    ("b".to_owned(), "3".to_owned()),
+                    ("c".to_owned(), "4".to_owned()),
+                ]),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(
+            updated.data,
+            BTreeMap::from([
+                ("a".to_owned(), "1".to_owned()),
+                ("b".to_owned(), "3".to_owned()),
+                ("c".to_owned(), "4".to_owned()),
+            ])
+        );
+        assert_eq!(updated.description, original.description);
+        assert_eq!(updated.owner_email, original.owner_email);
+        assert_eq!(describe_namespace_info(&grpc).await, updated);
+
+        for update in [Some(UpdateNamespaceInfo::default()), None] {
+            assert_eq!(update_namespace_info(&grpc, update).await, updated);
+            assert_eq!(describe_namespace_info(&grpc).await, updated);
+        }
+
+        let empty_value = update_namespace_info(
+            &grpc,
+            Some(UpdateNamespaceInfo {
+                data: BTreeMap::from([("b".to_owned(), String::new())]),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(
+            empty_value.data,
+            BTreeMap::from([
+                ("a".to_owned(), "1".to_owned()),
+                ("b".to_owned(), String::new()),
+                ("c".to_owned(), "4".to_owned()),
+            ])
+        );
+        assert_eq!(describe_namespace_info(&grpc).await, empty_value);
+    }
+
+    #[tokio::test]
+    async fn namespace_info_update_replaces_only_non_empty_strings() {
+        let grpc = describe_namespace_service(None, false).await;
+        let data = BTreeMap::from([("k".to_owned(), "v".to_owned())]);
+        register_namespace_info(&grpc, data.clone()).await;
+        let mut expected = describe_namespace_info(&grpc).await;
+        for (description, owner_email) in [
+            ("", ""),
+            ("new description", ""),
+            ("", "new-owner@example.com"),
+            (" ", " "),
+            ("", ""),
+        ] {
+            if !description.is_empty() {
+                expected.description = description.to_owned();
+            }
+            if !owner_email.is_empty() {
+                expected.owner_email = owner_email.to_owned();
+            }
+            let updated = update_namespace_info(
+                &grpc,
+                Some(UpdateNamespaceInfo {
+                    description: description.to_owned(),
+                    owner_email: owner_email.to_owned(),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            assert_eq!(updated, expected);
+            assert_eq!(updated.data, data);
+            assert_eq!(describe_namespace_info(&grpc).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn namespace_info_state_updates_preserve_metadata_and_validate_before_mutation() {
+        let grpc = describe_namespace_service(None, false).await;
+        register_namespace_info(&grpc, BTreeMap::from([("k".to_owned(), "v".to_owned())])).await;
+        let mut expected = describe_namespace_info(&grpc).await;
+        expected.state = tokeira_proto::enums::NamespaceState::Deleted as i32;
+        let deleted = update_namespace_info(
+            &grpc,
+            Some(UpdateNamespaceInfo {
+                state: expected.state,
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(deleted, expected);
+        assert_eq!(describe_namespace_info(&grpc).await, expected);
+
+        let error = grpc
+            .update_namespace(Request::new(workflowservice::UpdateNamespaceRequest {
+                namespace: "metadata".to_owned(),
+                update_info: Some(UpdateNamespaceInfo {
+                    state: tokeira_proto::enums::NamespaceState::Registered as i32,
+                    description: "rejected description".to_owned(),
+                    owner_email: "rejected owner".to_owned(),
+                    data: BTreeMap::from([("k".to_owned(), "rejected value".to_owned())]),
+                }),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("deleted namespace cannot become registered");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(describe_namespace_info(&grpc).await, expected);
+    }
+
+    #[derive(Debug, Default)]
+    struct NamespaceReclaimGate {
+        started: Notify,
+        release: Notify,
+    }
+
+    #[async_trait]
+    impl NamespaceDeletionApi for NamespaceReclaimGate {
+        async fn reclaim_namespace_runs(&self, _namespace_id: NamespaceId) -> Result<()> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn namespace_info_delete_rename_preserves_metadata() {
+        let namespaces = Arc::new(InMemoryNamespaceCache::new());
+        let grpc = blocking_poll_grpc(namespaces.clone());
+        let deletion = Arc::new(NamespaceReclaimGate::default());
+        let operator = OperatorServiceGrpc::new(
+            OperatorService::new(
+                Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001")),
+                Arc::new(EdgeInterceptors::permissive(namespaces.clone())),
+            )
+            .with_namespace_deletion(namespaces.clone(), deletion.clone()),
+        );
+        register_namespace_info(&grpc, BTreeMap::from([("k".to_owned(), "v".to_owned())])).await;
+        let mut expected = describe_namespace_info(&grpc).await;
+
+        let deleted = operator
+            .delete_namespace(Request::new(operatorservice::DeleteNamespaceRequest {
+                namespace: "metadata".to_owned(),
+                ..Default::default()
+            }))
+            .await
+            .expect("delete namespace")
+            .into_inner();
+        deletion.started.notified().await;
+        expected.name = deleted.deleted_namespace;
+        expected.state = tokeira_proto::enums::NamespaceState::Deleted as i32;
+        for request in [
+            describe_by_id(&expected.id),
+            describe_by_name(&expected.name),
+        ] {
+            let actual = grpc
+                .describe_namespace(request)
+                .await
+                .expect("describe tombstone")
+                .into_inner()
+                .namespace_info
+                .expect("tombstone info");
+            assert_eq!(actual, expected);
+        }
+        assert!(
+            namespaces
+                .get("metadata")
+                .await
+                .expect("lookup original name")
+                .is_none()
+        );
+        deletion.release.notify_one();
     }
 
     #[tokio::test]

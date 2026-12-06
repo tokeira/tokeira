@@ -38,7 +38,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
-tokio = { version = "1", features = ["sync", "time", "macros", "rt", "test-util"] }
+# `shuttle-tokio` re-exports tokio unchanged unless the `shuttle` feature is on.
+tokio = { package = "shuttle-tokio", version = "1.0.0", features = ["sync", "time", "macros", "rt", "test-util"] }
 tower = "0.5"
 tokio-stream.workspace = true
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -93,6 +94,11 @@ dsql-integration = ["tokeira-storage/dsql-integration"]
 # machinery this crate never links; the serving application installs read
 # functions at boot. Absent from production builds.
 conformance = []
+# Swaps tokio's sync, task, runtime and time for Shuttle-backed versions, so
+# Shuttle can explore schedules of the edge's in-memory coordination code
+# (`tests/shuttle_history_{wait,poll}.rs`). Time is not modelled: timeouts never
+# fire unless a test forces them. Test-only; never part of a production build.
+shuttle = ["tokio/shuttle"]
 
 [dev-dependencies]
 tokeira-behaviour-model = { path = "../tokeira-behaviour-model" }
@@ -105,6 +111,17 @@ proptest = "1"
 tokeira-conformance = { path = "../tokeira-conformance" }
 tokeira-types = { path = "../tokeira-types", features = ["test-support"] }
 tracing-subscriber.workspace = true
+# The schedulers and checks for the `shuttle_history_*` tests; already in the
+# graph through `shuttle-tokio`.
+shuttle = "0.9.11"
+
+[[test]]
+name = "shuttle_history_wait"
+required-features = ["shuttle"]
+
+[[test]]
+name = "shuttle_history_poll"
+required-features = ["shuttle"]
 
 [lints]
 workspace = true

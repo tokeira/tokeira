@@ -404,6 +404,25 @@ pub struct DedupeReceipt {
     pub applied: AppliedRun,
 }
 
+/// Public fields from the exact returned image, used to bind transaction roles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunImage {
+    /// Identity and version of this image.
+    pub applied: AppliedRun,
+    /// Namespace scoping the workflow name.
+    pub namespace: NamespaceId,
+    /// Public workflow name, independent of a particular execution.
+    pub workflow: String,
+    /// Public execution identifier.
+    pub run_id: tokeira_types::RunId,
+    /// Status at this version, never a later load.
+    pub status: tokeira_types::ExecutionStatus,
+    /// Reset successor recorded on the base execution.
+    pub reset_run_id: Option<tokeira_types::RunId>,
+    /// Accepted signals, including signal-with-start's initial signal.
+    pub signal_count: u64,
+}
+
 /// Completion recorded before control returns to the caller.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreCompletion {
@@ -411,6 +430,9 @@ pub struct StoreCompletion {
     pub outcome: StoreOutcome,
     /// Every applied participant of an atomic multi-run operation.
     pub applied_runs: Vec<AppliedRun>,
+    /// Public role metadata captured from returned states; no additional read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_images: Vec<RunImage>,
     /// Intended participants, independent of refusal, deduplication or partial effects.
     #[serde(default)]
     pub declared_runs: Vec<RunKey>,

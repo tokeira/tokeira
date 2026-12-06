@@ -230,22 +230,27 @@ fn source_check_rejects_missing_test_or_wrong_ignore_disposition() {
         "specific difference",
         Some("specific difference")
     ));
-    let (mut ledger, _) = fixture();
+    let mut ledger = Ledger::from_json(include_str!("../../decision-evidence.json")).unwrap();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .parent()
         .unwrap();
     check_sources(&ledger, root).unwrap();
-    ledger.decisions[0].verdict = Verdict::IgnoredDifference;
+    let agrees = ledger
+        .decisions
+        .iter()
+        .position(|decision| decision.verdict == Verdict::Agrees && !decision.tests.is_empty())
+        .unwrap();
+    ledger.decisions[agrees].verdict = Verdict::IgnoredDifference;
     assert!(
         check_sources(&ledger, root)
             .unwrap_err()
             .to_string()
             .contains("ignore")
     );
-    ledger.decisions[0].verdict = Verdict::Agrees;
-    ledger.decisions[0].tests[0].name = "absent".into();
+    ledger.decisions[agrees].verdict = Verdict::Agrees;
+    ledger.decisions[agrees].tests[0].name = "absent".into();
     assert!(
         check_sources(&ledger, root)
             .unwrap_err()
@@ -347,10 +352,10 @@ proptest! {
     // Feature: conformance-harness, Property 15. Input order cannot change provenance, reasons, gaps or row kinds.
     #[test]
     fn generated_evidence_is_deterministic_and_conservative(
-        states in prop::collection::vec(0u8..8, 17),
+        states in prop::collection::vec(0u8..8, RuleCatalog::checked_in().rules.len()),
         reason in "[a-zA-Z0-9|<>&][a-zA-Z0-9 |<>&]{0,63}",
         rotation in any::<usize>(),
-        ranks in prop::collection::vec(any::<u64>(), 17),
+        ranks in prop::collection::vec(any::<u64>(), RuleCatalog::checked_in().rules.len()),
     ) {
         let (mut ledger, mut catalog) = fixture();
         for (decision, state) in ledger.decisions.iter_mut().zip(states) {
@@ -384,7 +389,8 @@ proptest! {
         prop_assert!(first.lines().filter(|line| line.starts_with("| /temporal.")).all(|line| line.ends_with("| no behavioural evidence yet |")));
         prop_assert!(first.contains("rule catalog"));
         prop_assert!(first.contains("17 decision rows | 15 | 2 |"));
-        ledger.decisions.rotate_left(rotation % 17);
+        let count = ledger.decisions.len();
+        ledger.decisions.rotate_left(rotation % count);
         ledger.decisions.reverse();
         ledger.decisions.sort_by_key(|decision| ranks[catalog.rules.iter().position(|rule| rule.key == decision.rule).unwrap()]);
         catalog.rules.reverse();

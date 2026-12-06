@@ -1,9 +1,10 @@
 //! Pure validation of chronological receipts, without scheduling or mutation search.
 //!
 //! Commit positions are fixed by the trace. Only unversioned observations admit
-//! several cuts. Public contracts can subsequently constrain those cuts and the
+//! several cuts. Source-derived public contracts constrain those cuts and the
 //! recorded multi-commit calls without rebuilding or reordering this witness.
 
+mod contracts;
 mod methods;
 
 use super::{Event, HarnessError, TaskKey, adapter::ReplySource};
@@ -97,7 +98,7 @@ pub(super) struct Ambiguity {
     pub(super) resolved_at: Option<usize>,
 }
 
-/// A checked mechanical witness; multi-commit public contracts are separate.
+/// Chronological mechanical and public-contract evidence from one retained trace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Witness {
     /// Matched invocations and returns or explicit cancellations.
@@ -111,6 +112,8 @@ pub(super) struct Witness {
     /// Calls with multiple successful write receipts, including auxiliary writes.
     /// Their public atomicity is deliberately not inferred from these receipts.
     pub(super) multi_commit_calls: Vec<(TaskKey, Vec<usize>)>,
+    /// Source-derived public transactions and their bound execution roles.
+    pub(super) contracts: Vec<contracts::ContractResult>,
 }
 
 type Key = (TaskKey, u64);
@@ -255,6 +258,7 @@ pub(super) fn check(trace: &[Event]) -> Result<Witness, HarnessError> {
         observations: Vec::new(),
         ambiguities: Vec::new(),
         multi_commit_calls: Vec::new(),
+        contracts: Vec::new(),
     };
     let mut entries = BTreeMap::<Key, (usize, &StoreCall)>::new();
     let mut completed = BTreeSet::new();
@@ -364,6 +368,7 @@ pub(super) fn check(trace: &[Event]) -> Result<Witness, HarnessError> {
     check_acknowledged(&witness, &receipts)?;
     finish_observations(trace, &receipts, &mut witness)?;
     finish_ambiguities(trace, &receipts, &mut witness);
+    contracts::check(trace, &receipts, &mut witness)?;
     for interval in &witness.intervals {
         if let Owner::Public(task, _) = &interval.owner {
             let commits: Vec<_> = witness

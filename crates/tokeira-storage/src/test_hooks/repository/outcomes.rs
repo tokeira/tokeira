@@ -13,6 +13,7 @@ pub fn completion(outcome: StoreOutcome) -> StoreCompletion {
     StoreCompletion {
         outcome,
         applied_runs: Vec::new(),
+        run_images: Vec::new(),
         declared_runs: Vec::new(),
         participants_known: true,
         read_versions: Vec::new(),
@@ -68,6 +69,18 @@ fn run(state: &WorkflowState) -> AppliedRun {
         transition_seq: state.transition_seq,
     }
 }
+
+fn image(state: &WorkflowState) -> super::super::RunImage {
+    super::super::RunImage {
+        applied: run(state),
+        namespace: state.namespace_id,
+        workflow: state.workflow_id.0.clone(),
+        run_id: state.run_id,
+        status: state.status,
+        reset_run_id: state.reset_run_id,
+        signal_count: state.signal_count,
+    }
+}
 pub(super) fn commit(result: &CommitResult, noop: bool) -> StoreCompletion {
     match result {
         CommitResult::Applied { new_state } => {
@@ -76,6 +89,7 @@ pub(super) fn commit(result: &CommitResult, noop: bool) -> StoreCompletion {
             // (dsql/run_repository/commit.rs:122–134).
             if !noop {
                 value.applied_runs.push(run(new_state));
+                value.run_images.push(image(new_state));
             }
             value
         }
@@ -92,6 +106,7 @@ pub(super) fn pair(result: &PairCommitResult) -> StoreCompletion {
         } => {
             let mut value = completion(StoreOutcome::Applied);
             value.applied_runs = vec![run(closing_state), run(successor_state)];
+            value.run_images = vec![image(closing_state), image(successor_state)];
             value
         }
         PairCommitResult::Conflict { .. } => completion(StoreOutcome::Conflict),
@@ -110,6 +125,11 @@ pub(super) fn publication(result: &PublicationResult) -> StoreCompletion {
                 .iter()
                 .chain(std::iter::once(new_run.as_ref()))
                 .map(run)
+                .collect();
+            value.run_images = participants
+                .iter()
+                .chain(std::iter::once(new_run.as_ref()))
+                .map(image)
                 .collect();
             value
         }
@@ -160,6 +180,9 @@ pub(super) fn delete_rule(result: &WorkflowRuleDeleteResult) -> StoreCompletion 
 /// A load receipt is the returned image, including retained outbound source state.
 pub(super) fn loaded(result: &LoadedRun, run: RunKey) -> StoreCompletion {
     let mut completion = completion(StoreOutcome::Applied);
+    if let LoadedRun::Existing(state) = result {
+        completion.run_images.push(image(state));
+    }
     completion.read_versions.push(ReadVersion {
         run,
         transition_seq: match result {

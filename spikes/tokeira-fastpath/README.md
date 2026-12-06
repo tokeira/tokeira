@@ -51,12 +51,34 @@ The kernel's effects become CHASM tasks:
 | an activity attempt due later (a retry's backoff) | pure `ActivityRetryDue`, which stages the dispatch |
 | a user timer | pure `TimerFire` |
 | a started workflow task | pure `WorkflowTaskTimeout` (start-to-close) |
-| a scheduled or started activity | pure `ActivityTimeout` (schedule-to-close, start-to-close) |
+| a speculative or sticky workflow task waiting for a poller | pure `WorkflowTaskScheduleTimeout` (schedule-to-start) |
+| a scheduled or started activity | pure `ActivityTimeout` (schedule-to-close, start-to-close, heartbeat) |
+| a run or execution timeout | pure `RunTimeout`, staged at start |
 
-Any other effect (child workflows, signalling or cancelling another workflow,
-Nexus, completion callbacks, speculative workflow tasks) is refused with
-`Unsupported`, and the refused transition commits nothing. What each would cost
-the fast path is estimated under *What the refused features would cost*.
+An activity heartbeat is not a kernel command, so the component records it
+itself, as the existing runtime does (`runtime/activity.rs`): the details, their
+time and a non-empty worker identity, in one durable transition that writes no
+event. The heartbeat deadline is armed once per attempt. When it fires and a
+later heartbeat has moved the deadline, it arms itself again at the new deadline
+rather than timing the attempt out, as v1.31.0's timer does
+(`timer_queue_active_task_executor.go:228-241 @ v1.31.0`). An activity timeout
+records v1.31.0's failures for every timeout kind:
+
+- a retried attempt keeps `activity <Type> timeout` as its last failure;
+- a final timeout's failure carries the last heartbeat details, with the attempt
+  failure before it as its cause;
+- a timeout with no time left for another attempt before schedule-to-close
+  becomes a schedule-to-close timeout with v1.31.0's "not enough time" message.
+
+The failures are encoded in the wire shape (`failure.rs`) from local message
+definitions whose tags match the vendored protos, so the spike needs no new
+dependency.
+
+A speculative workflow task (an update's) is dispatched as a normal one is. Any
+other effect (child workflows, signalling or cancelling another workflow, Nexus,
+completion callbacks) is refused with `Unsupported`, and the refused transition
+commits nothing. What each would cost the fast path is estimated under *What the
+refused features would cost*.
 
 Two pieces of the existing path sit outside the kernel and are copied here, the
 kernel untouched: an activity's retry (`runtime/activity.rs`,
@@ -92,6 +114,13 @@ kernel rejects is counted (`staleness_disagreements`) and dropped.
   fast path and the existing runtime post the same latency (p50 about 80 ms at 20
   in flight): the SDK worker is the bottleneck there, so this says nothing about
   speed. The measurement that counts is against DSQL.
+- Through `tokeirad`, the SDK's `messages` workflow checks queries and updates on
+  each run: update-with-start, a query, updates accepted and completed, one
+  refused by its validator, one completed after a timer, three concurrent updates
+  with a query between them, a query and an update after the run closed, and the
+  update events in history. 200 runs at 20 in flight pass on both paths, and the
+  two histories match except for ids, inputs and the sticky queue name (*Open
+  deviations*).
 
 ## Measurements against DSQL
 
@@ -359,7 +388,7 @@ rather than fixed on this branch.
 | Claim | Result | Evidence |
 |---|---|---|
 | 1. Durable | Held | Over the in-memory log, a kill at every fault point for generated workloads, then replay, reaches the uninterrupted state (`tests/durable.rs`). Through the server on DSQL, a kill at each of the four fault points under 2,000 stage 1 workflows, then replay by a second process: every workflow finished correctly. |
-| 2. Conformant | Not tested | The conformance subset was not run. What there is: the SDK worker completes every stage 1 operation; the one-activity and stage 1 histories match v1.31.0's event for event; the Temporal CLI reads them back; out-of-scope calls are refused (`Unimplemented`, `Unsupported`), and a refused transition commits nothing. The deviations are listed under *Deviations from v1.31.0*. |
+| 2. Conformant | Not held | The functional corpus's in-scope suites ran on both paths. Each fast-path failure that is not a refusal of an out-of-scope feature is one of the open deviations. Beside the corpus: the SDK worker completes every stage 1 operation; the one-activity and stage 1 histories match v1.31.0's event for event; the Temporal CLI reads them back; the SDK's queries-and-updates check passes on both paths with matching histories; out-of-scope calls are refused (`Unimplemented`, `Unsupported`), and a refused transition commits nothing. Twelve deviations remain open, listed under *Conformance with v1.31.0*. |
 | 3. One write per batch | Held | At every rate, appends, statements and round trips were the same number: one `INSERT` per batch. No read on the hot path: no resolution read in any run, the only read being replay's at start. The cluster's transactions tracked the appends. Idle: an hour with a worker connected made no store operation. |
 | 4. Faster per step | Held | The fast path's durable step averaged 10.8 to 12.5 ms at every rate up to 500, waiting for the append in flight included. The existing backend's successful commit averaged 21.3 to 31.4 ms. A workflow's durable writes: 7 records in 7 or fewer appends, against 12 commits and 2 conflicts. Same machine, same cluster. |
 | 5. A known ceiling | Held | The fast path: about 600 workflows a second on a c7g.medium (1 Graviton vCPU, 2 GiB), limited by CPU; the log was not the limit. Past it, nothing refuses work, and latency grows without bound. The existing backend: about 75 a second, limited by its DSQL connection pool. |
@@ -375,17 +404,26 @@ rather than fixed on this branch.
    timers, timeouts and a retry's backoff onto pure tasks (the table under *The
    workflow component*). Two pieces did not come from the kernel: an activity's
    retry and the runtime's retry decision live in `tokeira-runtime`, so they
-   were copied. Queries, updates and child workflows were not attempted (stages
-   2 and 3), so none is shown to come for free. From the kernel's effects, the
-   expectation is:
-   - a query writes nothing, so it needs only a path from the edge to the
-     worker's poll, close to free;
-   - an update needs a new mapping: its speculative workflow task, refused
-     today, must stay in memory with no record until the update is accepted
-     (rule R1 and the speculative-task test);
-   - a child workflow needs a side-effect task that starts the child in the
-     same store, so the parent's record and the child's start can share a
-     batch, with the two executions' locks taken in a fixed order.
+   were copied. Queries and updates were built later (*The edge bridge*):
+   - a query writes nothing; it needed a path from the edge to the worker's
+     poll and the edge's own buffered-query registry, and no kernel change;
+   - an update needed a registry of requests and waiters, reproduced from the
+     existing runtime's because most of that one is crate-private, and the
+     speculative workflow task mapped like a normal one. That works with the
+     kernel unchanged, and history matches v1.31.0's, but it writes log records
+     v1.31.0 avoids; keeping the task in memory until the update is accepted
+     needs an exception to rule R1;
+   - v1.31.0 keeps some state in memory only: a speculative task, the updates
+     no worker has accepted, and the record that a run tried to close. The
+     fast path writes the first two to the log and the third to the component,
+     so a restart would keep what v1.31.0 loses. Open forgets all three
+     (`reset_volatile`), and within one process every admitted update is held.
+     The timer tasks need no access to the update registry for this to hold.
+
+   Child workflows were not attempted (stage 3). From the kernel's effects, a
+   child needs a side-effect task that starts the child in the same store, so
+   the parent's record and the child's start can share a batch, with the two
+   executions' locks taken in a fixed order.
 4. **Two opinions on staleness.** No disagreement anywhere. Every pure task
    carries what it is for, and its CHASM validator drops it once state moves
    on; the kernel then checks the same command again. The kernel rejected no
@@ -575,8 +613,14 @@ routers in place of the runtime and repository it would otherwise get:
 
 Both impls have one body per trait method, with the trait's signature verbatim;
 when a trait changes, the compiler names the method to add. `FastPathRuntime`
-implements the stage 1 methods and answers the rest `Unimplemented`:
-signal-with-start, terminate, cancel, reset, heartbeat, query, update and Nexus.
+implements the stage 1 methods, queries, updates, activity heartbeats (by
+token and by id), activity cancellation and the sticky reset, and answers the
+rest `Unimplemented`: signal-with-start, terminate, cancel, reset, Nexus, and
+the operator calls on activities (options, pause, unpause, reset) and on a run
+(delete, options, pause, unpause). `ResetStickyTaskQueue` writes nothing: the
+fast path strips sticky affinity, so a run never holds a sticky queue, and
+v1.31.0's own reset persists nothing; it answers success on a running run and
+`ErrWorkflowCompleted` on a closed one, as v1.31.0 does.
 
 `FastPath` (`backend.rs`) holds what the bridge needs beside the component:
 
@@ -588,22 +632,98 @@ signal-with-start, terminate, cancel, reset, heartbeat, query, update and Nexus.
   A run is indexed before its start commits, because a worker can complete the
   first workflow task before the start call returns.
 - **The history long-poll.** Every transition notifies the edge's wait
-  registry, from the API path or, for a timer or timeout, from the dispatch
-  executor.
+  registry: from the API path; for a timer or timeout that schedules a workflow
+  task, from the dispatch executor; and for a timeout that closes the run, from
+  the sweeper's `RunTimers` (*A run its timeout closes*).
+- **Queries.** A query writes nothing. It goes straight to a worker when the run
+  is quiescent and a worker has seen it; otherwise it waits behind the workflow
+  task in flight, in the edge's own buffered-query registry, so the edge attaches
+  it to the next task's poll response as it does on the existing path. Direct
+  queries sit in the queue's matching list beside its workflow tasks, which go
+  first. When a completion leaves the run quiescent, the fast path releases the
+  waiting queries itself: the edge's own release would publish them to the
+  existing runtime's matching, which fast-path workers never poll.
+- **Updates** (`update.rs`). The kernel keeps only an update's id; its request
+  and the callers waiting on it live in a registry, as in v1.31.0. The edge puts
+  the requests on a started workflow task and the worker's accept, complete and
+  reject messages reach the kernel in the completion; the registry resolves the
+  waiters after the commit. A registry entry records the task it was last sent
+  on, so a failed or timed-out task needs no hook to make its updates sendable
+  again. A restart loses the requests of updates no worker has accepted, as a
+  reload does in v1.31.0; open forgets their ids and the speculative task that
+  carried them (`forget_lost_updates`), and a client's retry is a new update.
+  Update-with-start admits the update in the start's own transition.
+- **Refusals in v1.31.0's order.** An update to a run whose close bounced off
+  new events (`UnhandledCommand`), while its retried task is started, is refused
+  as `ErrWorkflowClosing`, after the paused and failing-task checks; a new
+  signal is refused the same way below the signal limit. A repeated signal
+  request succeeds and writes nothing. These checks run inside the transition
+  that applies the request (`apply_unless`), as v1.31.0 makes them under the
+  workflow lock (`updateworkflow/api.go`, `signalworkflow/api.go` @ v1.31.0).
+- **A closed run.** The engine refuses any update to a closed execution before
+  the component sees it. The backend answers that refusal as the kernel would:
+  `RunClosed`, v1.31.0's `ErrWorkflowCompleted`, since every command the fast
+  path sends checks that the run is open first. A repeated signal request still
+  succeeds, as v1.31.0 checks it first. A queued task for a closed run is
+  dropped at the poll.
+- **A run its timeout closes.** A run or execution timeout closes the run
+  without scheduling a workflow task, so no dispatch wakes anyone. The engine's
+  sweeper runs a fast-path run's due timers through the backend (`RunTimers`),
+  and when they close the run the backend tells its callers, as v1.31.0's timer
+  executor does once the timeout commits: history long-polls wake, an accepted
+  update fails with "Workflow Update failed because the Workflow completed
+  before the Update completed", and one admitted or sent is aborted
+  (`timer_queue_active_task_executor.go`, `abort_reason.go` @ v1.31.0).
+- **A completion the server refuses.** An invalid command fails the workflow
+  task with its cause, aborts the updates sent on it as `WorkflowNotReady`, and
+  answers the worker `InvalidArgument` (`NotFound` for an unknown update);
+  a command over a limit also terminates the run. A worker that fails a task as
+  `GrpcMessageTooLarge` terminates the run (`respondworkflowtaskcompleted/api.go`,
+  `respondworkflowtaskfailed/api.go` @ v1.31.0).
 
-### Deviations from v1.31.0
+### Conformance with v1.31.0
 
-| Behaviour | Fast path | Why |
+The fast path must not answer a request differently from v1.31.0. Each request
+it accepts is meant to get v1.31.0's answer; what it does not run, it refuses
+with `Unimplemented` before anything commits, so a client knows to use a
+namespace on the existing path.
+
+**Refused, as out of scope:** continue-as-new, a workflow retry policy, a client
+cron schedule, `TerminateExisting` on a running workflow, signal-with-start,
+terminate, cancel, reset, child workflows, signalling or cancelling another
+workflow, Nexus, completion callbacks, and the operator calls on activities
+(`UpdateActivityOptions`, `PauseActivity`, `UnpauseActivity`, `ResetActivity`)
+and on a run (`DeleteWorkflowExecution`, `UpdateWorkflowExecutionOptions`,
+`PauseWorkflowExecution`, `UnpauseWorkflowExecution`).
+
+**Matches v1.31.0's default, not its other settings:** eager activities are
+stripped, which v1.31.0 also does by default (`system.enableActivityEagerExecution`
+is off, `common/dynamicconfig/constants.go` @ v1.31.0). The fast path reads no
+dynamic config, so the conformance harness's overrides (`--features conformance`)
+do not reach it.
+
+**Not visible to clients:** a speculative task's admission, start and completion
+are each a log record, where v1.31.0 writes nothing until an acceptance; history
+is the same. Task tokens carry shard epoch zero; the log's fence replaces shards.
+
+#### Open deviations
+
+Each of these is a defect to close.
+
+| Behaviour | v1.31.0 | Fast path |
 |---|---|---|
-| Sticky queues | stripped; every workflow task goes to the normal queue with full history | one in-memory queue per task queue keeps matching simple; SDKs replay from full history |
-| Sticky polls | served from the poll's normal queue | a sticky poll that waited on a queue nothing feeds would hold a worker slot for its whole timeout (see *Sticky polls*) |
-| Eager activities | stripped | v1.31.0 ships `system.enableActivityEagerExecution` off (`common/dynamicconfig/constants.go` @ v1.31.0) |
-| Inline successor workflow task, eager start | stripped | not in stage 1 |
-| `TerminateExisting` conflict policy | refused | terminate is out of scope |
-| Activity heartbeats | refused | out of scope |
-| Visibility | none; list and count do not see fast-path runs | the projection plane is outside the spike |
-| `describe` history size | 0 | the fast path keeps no history statistics |
-| Shard epoch on tokens | always zero | no shards; the log's fence replaces them |
+| Sticky queues | a cached worker's next task goes to its sticky queue with the new events only | every workflow task goes to the normal queue with full history; the history names the normal queue |
+| Sticky polls | wait on the sticky queue | served from the poll's normal queue, so a sticky poll is not parked on a queue nothing feeds (*Sticky polls*) |
+| Eager workflow start | on by default (`system.enableEagerWorkflowStart`): the first task returns in the start response | stripped; the worker polls for it |
+| Inline workflow task | a completion that asks for it gets the next task in its response | stripped; the worker polls for it |
+| Visibility | list and count see every run | fast-path runs are missing |
+| `describe` history size | the history's size in bytes | 0 |
+| Task-token checks | v1.31.0's rules for stale and mismatched tokens | not compared yet |
+| `OnConflictOptions.AttachRequestId` | attaches the request id and writes `WorkflowExecutionOptionsUpdated` | ignored |
+| Activity schedule-to-start timeout | armed when the attempt is scheduled | not armed |
+| Completed-by-id on an unstarted activity | starts and completes it (`respondactivitytaskcompleted/api.go:89-105`) | not found (the runtime trait's default) |
+| A speculative task's timeouts | the corpus's schedule-to-start and start-to-close timeout histories | differ (not yet diagnosed) |
+| Signalling another workflow | the corpus's `TestSignalExternalWorkflowCommand` completes | hangs (not yet diagnosed) |
 
 ### Running it
 
@@ -706,13 +826,37 @@ at every fault point, for generated workloads, then replay and completion reach
 the uninterrupted state; replay is deterministic; a second process on the log
 stops the first and no segment is written twice; lost responses and failed
 appends resolve by reading; the hot path reads nothing and an idle store calls
-nothing.
+nothing. A unit test in `writer.rs` holds a stopped writer to answering every
+waiter, including one whose submission lands just after the stop. Before that
+fix, such a submission sat in the closed channel with its caller waiting and its
+execution locks held, and the kill-anywhere test hung about one run in fifty.
 
 `tests/workflow.rs` drives the workflow component through the CHASM engine over
 the durable store: the one-activity workflow with a retry, a timer, a
 workflow-task timeout, a refused out-of-scope effect, and the rebuild from the
-log.
+log. For timeouts, a run timeout, an execution timeout counted from the chain's
+first run, a speculative task nobody starts timing out after five seconds, and
+one started in time that its deadline leaves alone. For heartbeats, one that
+records progress without an event, an attempt with no heartbeat timing out and
+retried, a heartbeat that pushes the deadline back, a final timeout carrying the
+heartbeat details and the previous failure, a timeout with no time left
+becoming schedule-to-close, and a failure whose heartbeat details the retry
+keeps.
 
 `tests/backend.rs` drives `FastPath` as the edge does: start, resolve, read and
 poll the first workflow task, and a sticky poll that takes its task from the
-normal queue.
+normal queue. For queries, a direct query and one held behind a workflow task.
+For updates, an update accepted and completed on a speculative task, a rejected
+one that leaves no trace in history, one the worker ignores (rejected as
+unprocessed), a repeated update id, update-with-start, and an update whose
+request a restart lost, forgotten at open. For refusals, a closing run refusing
+updates and new signals, a repeated signal request writing one event, an invalid
+command failing the task and aborting its updates, a task failed as too large
+terminating the run, successor runs and operator calls refused as
+`Unimplemented`, and a sticky reset answering a running run and a closed one. A
+run timeout waking a history long-poll, failing an accepted update and aborting
+a sent one. For activities, by-id tokens resolved in v1.31.0's order, a
+heartbeat on a stale token not found, a closed run refusing a heartbeat and a
+new signal as closed while a repeated signal request still succeeds, and a
+cancel refused until the workflow asks for it, then told to the worker by its
+heartbeat and written as `ActivityTaskCanceled`.

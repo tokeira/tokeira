@@ -14,7 +14,7 @@
 //!
 //! | Variable | Meaning |
 //! |---|---|
-//! | `TOKEIRA_FASTPATH_NAMESPACES` | Comma-separated namespace names. Unset or empty: the fast path is off. |
+//! | `TOKEIRA_FASTPATH_NAMESPACES` | Comma-separated namespace names, or `*` for every namespace but `temporal-system` (for a conformance corpus run, whose namespaces are registered as it goes). Unset or empty: the fast path is off. |
 //! | `TOKEIRA_FASTPATH_LOG` | `memory` (default) or `dsql`. |
 //! | `TOKEIRA_FASTPATH_DSQL_ENDPOINT` | The log's cluster; defaults to the engine's own DSQL endpoint. |
 //! | `TOKEIRA_FASTPATH_DSQL_REGION` | The cluster's region; defaults to `AWS_REGION`. |
@@ -30,9 +30,10 @@ use tokeira_edge::{
 };
 use tokeira_fastpath::{
     FaultPlan, Log, MemoryLog,
-    backend::{FastPath, FastPathConfig},
+    backend::{FastPath, FastPathConfig, NamespaceSelection},
     route::{FastPathRuntime, RoutedRunRepository, RoutedRuntime},
 };
+use tokeira_runtime::BufferedQueryRegistry;
 use tokeira_storage::RunRepository;
 
 const NAMESPACES: &str = "TOKEIRA_FASTPATH_NAMESPACES";
@@ -40,6 +41,10 @@ const LOG: &str = "TOKEIRA_FASTPATH_LOG";
 const DSQL_ENDPOINT: &str = "TOKEIRA_FASTPATH_DSQL_ENDPOINT";
 const DSQL_REGION: &str = "TOKEIRA_FASTPATH_DSQL_REGION";
 const LOG_ID: &str = "TOKEIRA_FASTPATH_LOG_ID";
+/// `TOKEIRA_FASTPATH_NAMESPACES`'s value for every namespace but the system one.
+const EVERY_NAMESPACE: &str = "*";
+/// The engine's own namespace, whose internal workflows stay on the existing path.
+const SYSTEM_NAMESPACE: &str = "temporal-system";
 /// When set, every 15 seconds the engine logs where open fast-path runs wait.
 const STALL_REPORT: &str = "TOKEIRA_FASTPATH_STALL_REPORT";
 
@@ -56,11 +61,15 @@ pub(crate) struct FastPathEdge {
 /// a worker can use it without a `RegisterNamespace` call first. `waits` is the
 /// edge's history long-poll registry; the fast path notifies it after every
 /// transition, as the existing runtime's notifying repository does.
+/// `buffered_queries` is the edge's registry of queries held behind a workflow
+/// task; the edge attaches them to the task's poll response, so both sides must
+/// hold the same one.
 pub(crate) async fn open(
     runtime: Arc<dyn WorkflowRuntimeApi>,
     repo: Arc<dyn RunRepository>,
     namespaces: &dyn NamespaceCache,
     waits: HistoryWaitRegistry,
+    buffered_queries: BufferedQueryRegistry,
     engine_dsql_endpoint: Option<&str>,
 ) -> Result<Option<FastPathEdge>> {
     let names: Vec<String> = std::env::var(NAMESPACES)
@@ -73,16 +82,23 @@ pub(crate) async fn open(
     if names.is_empty() {
         return Ok(None);
     }
-    for name in &names {
-        if namespaces.get(name).await?.is_none() {
-            namespaces
-                .insert(ResolvedNamespace::active(name.clone()))
-                .await?;
+    let selection = if names == [EVERY_NAMESPACE] {
+        NamespaceSelection::AllBut(vec![namespace_id_for(SYSTEM_NAMESPACE)])
+    } else {
+        for name in &names {
+            if namespaces.get(name).await?.is_none() {
+                namespaces
+                    .insert(ResolvedNamespace::active(name.clone()))
+                    .await?;
+            }
         }
-    }
+        NamespaceSelection::Only(names.iter().map(|name| namespace_id_for(name)).collect())
+    };
     let log = open_log(engine_dsql_endpoint).await?;
     let faults = Arc::new(FaultPlan::from_env().context("parse TOKEIRA_FASTPATH_FAULT")?);
-    let config = FastPathConfig::new(names.iter().map(|name| namespace_id_for(name)).collect());
+    let mut config = FastPathConfig::new(Vec::new());
+    config.namespaces = selection;
+    config.buffered_queries = buffered_queries;
     let (fast, report) = FastPath::open(log, faults, config, waits).await?;
     tracing::info!(
         namespaces = ?names,

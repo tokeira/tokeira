@@ -61,7 +61,10 @@ use tokeira_types::{
 
 use crate::{backend::FastPath, workflow::FailOutcome};
 
-fn unimplemented(what: &str) -> anyhow::Error {
+/// Refuse `what` as gRPC `Unimplemented`, which the edge forwards unchanged.
+/// Everything the fast path does not run is refused this way, never answered
+/// differently from v1.31.0, so a client learns to use the existing path.
+pub(crate) fn unimplemented(what: &str) -> anyhow::Error {
     anyhow::Error::new(tonic::Status::unimplemented(format!(
         "{what} is outside the fast path's scope; run this workflow in a namespace on the \
          existing path"
@@ -89,6 +92,20 @@ impl FastPathRuntime {
     /// Serve `backend`.
     pub fn new(backend: Arc<FastPath>) -> Self {
         Self { backend }
+    }
+
+    /// The run `execution` names: its run id's, or the current one, open or
+    /// closed. "execution not found" is the message the edge maps to
+    /// `NotFound` for queries and updates.
+    async fn run_of(&self, execution: &ExecutionRef) -> Result<RunKey> {
+        self.backend
+            .resolve(
+                execution.namespace_id,
+                &execution.workflow_id,
+                execution.run_id,
+            )
+            .await?
+            .ok_or_else(|| anyhow!("execution not found"))
     }
 
     /// Run `call` on its own task and wait for it.
@@ -208,11 +225,9 @@ impl WorkflowRuntimeApi for FastPathRuntime {
         timeout: std::time::Duration,
     ) -> Result<Option<WorkflowActivation>> {
         let queue = normal_queue.unwrap_or(queue);
-        Ok(self
-            .backend
-            .poll_workflow_task(&queue, worker_identity, timeout)
-            .await?
-            .map(WorkflowActivation::WorkflowTask))
+        self.backend
+            .poll_workflow_activation(&queue, worker_identity, timeout)
+            .await
     }
 
     async fn complete_workflow_task(
@@ -225,12 +240,14 @@ impl WorkflowRuntimeApi for FastPathRuntime {
             .await?;
         let mut result = outcome(&state);
         // What the existing adapter derives from the committed image, with no
-        // inline successor and no eager activities (both stripped).
+        // inline successor and no eager activities (both stripped). No quiescent
+        // state either: given one, the edge releases held queries to the
+        // existing runtime's matching, which fast-path workers never poll. The
+        // fast path has released them already (`FastPath::complete_workflow_task`).
         result.completion = Some(Box::new(WorkflowCompletionDetails {
             workflow_task: None,
             activity_tasks: Vec::new(),
-            quiescent_state: (state.is_open() && state.pending_workflow_task.is_none())
-                .then(|| state.clone()),
+            quiescent_state: None,
             reset_history_event_id: if state.previous_started_event_id < started_event_id {
                 state.previous_started_event_id
             } else {
@@ -296,17 +313,17 @@ impl WorkflowRuntimeApi for FastPathRuntime {
         token: ActivityTaskToken,
         failure: Payload,
         failure_classification: tokeira_runtime::retry::ActivityFailure,
-        _last_heartbeat_details: Option<Payloads>,
+        last_heartbeat_details: Option<Payloads>,
         worker_identity: Option<tokeira_types::WorkerIdentity>,
         request: RequestContext,
     ) -> Result<()> {
-        // Heartbeats are outside stage 1, so a failure carries no progress to keep.
         let _: FailOutcome = self
             .detached(move |fast| async move {
                 fast.fail_activity(
                     token,
                     failure,
                     failure_classification,
+                    last_heartbeat_details,
                     worker_identity,
                     request,
                 )
@@ -318,11 +335,117 @@ impl WorkflowRuntimeApi for FastPathRuntime {
 
     async fn record_activity_heartbeat(
         &self,
-        _token: ActivityTaskToken,
-        _details: Option<Payloads>,
-        _identity: Option<tokeira_types::WorkerIdentity>,
+        token: ActivityTaskToken,
+        details: Option<Payloads>,
+        identity: Option<tokeira_types::WorkerIdentity>,
     ) -> Result<tokeira_runtime::ActivityHeartbeatOutcome> {
-        Err(unimplemented("an activity heartbeat"))
+        self.detached(
+            move |fast| async move { fast.record_heartbeat(token, details, identity).await },
+        )
+        .await
+    }
+
+    /// Fast-path runs resolve here: the trait's default answers `RunNotFound`,
+    /// which the edge renders as "workflow not found" for a run that exists.
+    async fn resolve_activity_token(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+    ) -> std::result::Result<ActivityTaskToken, ActivityTokenResolutionError> {
+        self.backend
+            .resolve_activity_token(run_key, activity_id)
+            .await
+    }
+
+    async fn cancel_activity_task(
+        &self,
+        token: ActivityTaskToken,
+        details: Option<Payloads>,
+        worker_identity: Option<tokeira_types::WorkerIdentity>,
+        request: RequestContext,
+    ) -> Result<WorkflowMutationOutcome> {
+        Ok(outcome(
+            &self
+                .detached(move |fast| async move {
+                    fast.cancel_activity(token, details, worker_identity, request)
+                        .await
+                })
+                .await?,
+        ))
+    }
+
+    async fn reset_sticky_task_queue(&self, run_key: RunKey) -> Result<()> {
+        self.backend.reset_sticky_task_queue(run_key).await
+    }
+
+    // The operator calls on activities and on a run below are outside the fast
+    // path's scope. Each is refused before it reads or writes anything; the
+    // trait's defaults would answer them `Internal`.
+
+    async fn update_activity_options(
+        &self,
+        _run_key: RunKey,
+        _req: UpdateActivitiesOptionsRequest,
+    ) -> Result<WorkflowMutationOutcome> {
+        Err(unimplemented("UpdateActivityOptions"))
+    }
+
+    async fn pause_activities(
+        &self,
+        _run_key: RunKey,
+        _req: tokeira_kernel::PauseActivityRequest,
+    ) -> Result<WorkflowMutationOutcome> {
+        Err(unimplemented("PauseActivity"))
+    }
+
+    async fn unpause_activities(
+        &self,
+        _run_key: RunKey,
+        _req: tokeira_runtime::UnpauseActivitiesRequest,
+    ) -> Result<WorkflowMutationOutcome> {
+        Err(unimplemented("UnpauseActivity"))
+    }
+
+    async fn reset_activities(
+        &self,
+        _run_key: RunKey,
+        _req: tokeira_runtime::ResetActivitiesRequest,
+    ) -> Result<WorkflowMutationOutcome> {
+        Err(unimplemented("ResetActivity"))
+    }
+
+    async fn delete_workflow(
+        &self,
+        _run_key: RunKey,
+        _request: DeleteWorkflowRequest,
+    ) -> Result<WorkflowDeletion> {
+        Err(unimplemented("DeleteWorkflowExecution"))
+    }
+
+    async fn update_workflow_execution_options(
+        &self,
+        _run_key: RunKey,
+        _versioning_override: tokeira_kernel::VersioningOverrideChange,
+        _priority: FieldChange<tokeira_kernel::Priority>,
+        _request: RequestContext,
+    ) -> Result<WorkflowMutationOutcome> {
+        Err(unimplemented("UpdateWorkflowExecutionOptions"))
+    }
+
+    async fn pause_workflow(
+        &self,
+        _run_key: RunKey,
+        _req: tokeira_kernel::PauseWorkflowRequest,
+    ) -> Result<WorkflowMutationOutcome> {
+        Err(unimplemented("PauseWorkflowExecution"))
+    }
+
+    async fn unpause_workflow(
+        &self,
+        _run_key: RunKey,
+        _req: tokeira_kernel::UnpauseWorkflowRequest,
+    ) -> Result<WorkflowMutationOutcome> {
+        Err(unimplemented("UnpauseWorkflowExecution"))
     }
 
     async fn terminate_workflow(
@@ -351,38 +474,103 @@ impl WorkflowRuntimeApi for FastPathRuntime {
 
     async fn query_workflow(
         &self,
-        _execution: ExecutionRef,
-        _query_type: String,
-        _query_args: Payloads,
-        _timeout: std::time::Duration,
+        execution: ExecutionRef,
+        query_type: String,
+        query_args: Payloads,
+        timeout: std::time::Duration,
     ) -> Result<QueryResult> {
-        Err(unimplemented("QueryWorkflow (stage 2)"))
+        // The current run, open or closed: v1.31.0 answers a query on a closed
+        // run by worker replay (`service/frontend/workflow_handler.go` @
+        // v1.31.0), and the fast path keeps closed runs.
+        let run_key = self.run_of(&execution).await?;
+        self.backend
+            .query(run_key, query_type, query_args, timeout)
+            .await
     }
 
     async fn update_workflow(
         &self,
-        _execution: ExecutionRef,
-        _update_id: String,
-        _update_name: String,
-        _input: Payloads,
-        _request: RequestContext,
-        _timeout: std::time::Duration,
-        _wait_policy: UpdateWaitPolicy,
-        _request_bytes: u64,
+        execution: ExecutionRef,
+        update_id: String,
+        update_name: String,
+        input: Payloads,
+        request: RequestContext,
+        timeout: std::time::Duration,
+        wait_policy: UpdateWaitPolicy,
+        request_bytes: u64,
     ) -> Result<UpdateLifecycleSnapshot> {
-        Err(unimplemented("UpdateWorkflowExecution (stage 2)"))
+        let run_key = self.run_of(&execution).await?;
+        self.detached(move |fast| async move {
+            fast.update(
+                run_key,
+                update_id,
+                update_name,
+                input,
+                request,
+                timeout,
+                wait_policy,
+                request_bytes,
+            )
+            .await
+        })
+        .await
     }
 
-    // The edge asks these on every workflow-task poll and completion; with no
-    // updates in stage 1 there is never anything pending.
+    async fn execute_multi_operation(
+        &self,
+        start: StartRequest,
+        update_id: String,
+        update_name: String,
+        input: Payloads,
+        request: RequestContext,
+        timeout: std::time::Duration,
+        wait_policy: UpdateWaitPolicy,
+        update_request_bytes: u64,
+    ) -> Result<MultiOperationResult> {
+        if !start.completion_callbacks.is_empty() {
+            return Err(unimplemented("a completion callback"));
+        }
+        self.detached(move |fast| async move {
+            fast.start_and_update(
+                start,
+                update_id,
+                update_name,
+                input,
+                request,
+                timeout,
+                wait_policy,
+                update_request_bytes,
+            )
+            .await
+        })
+        .await
+    }
+
+    async fn poll_workflow_update(
+        &self,
+        execution: ExecutionRef,
+        update_id: String,
+        wait_policy: UpdateWaitPolicy,
+        timeout: std::time::Duration,
+    ) -> Result<UpdateLifecycleSnapshot> {
+        let run_key = self.run_of(&execution).await?;
+        self.backend
+            .wait_for_update(run_key, update_id, wait_policy, timeout)
+            .await
+    }
+
+    // The edge asks for these when it hands out a started workflow task, and
+    // puts each on the task as an update request message.
     async fn pending_update_transports(
         &self,
-        _run_key: RunKey,
-        _include_sent: bool,
+        run_key: RunKey,
+        include_sent: bool,
     ) -> Result<Vec<PendingUpdateTransport>> {
-        Ok(Vec::new())
+        self.backend.updates_to_send(run_key, include_sent).await
     }
 
+    // The edge never calls this; the existing runtime's adapter is its only
+    // caller. Nothing waits on a transport here, so nothing is resolved.
     async fn resolve_update_transport(
         &self,
         _run_key: RunKey,
@@ -392,12 +580,14 @@ impl WorkflowRuntimeApi for FastPathRuntime {
         Ok(false)
     }
 
+    // Asked before a completion that accepts an update commits, so the
+    // acceptance event carries the request's name and input.
     async fn peek_update_info(
         &self,
-        _run_key: RunKey,
-        _update_id: String,
+        run_key: RunKey,
+        update_id: String,
     ) -> Result<Option<(String, Payloads)>> {
-        Ok(None)
+        Ok(self.backend.update_info(run_key, &update_id))
     }
 
     async fn resolve_nexus_operation(

@@ -4532,6 +4532,7 @@ where
         edge_repo.clone(),
         namespaces.as_ref(),
         history_waits.clone(),
+        buffered_queries.clone(),
         dsql_endpoint.as_deref(),
     )
     .await?

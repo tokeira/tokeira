@@ -1,5 +1,0 @@
-kind: fixed
-body: Completing a workflow task that starts, signals or cancels a workflow in an unknown namespace now fails with NotFound and records nothing, as in v1.31.0.
-time: 2026-12-06T00:00:00+00:00
-custom:
-    Slice: 2203c8c1-29bd-48b6-b1f5-b218c40002da

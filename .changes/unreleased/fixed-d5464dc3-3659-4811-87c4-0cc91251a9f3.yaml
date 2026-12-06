@@ -1,5 +1,0 @@
-kind: fixed
-body: A namespace now keeps its description, owner email and data, which an update replaces or merges as v1.31.0 does, and Describe and List return them.
-time: 2026-12-05T00:00:00+00:00
-custom:
-    Slice: d5464dc3-3659-4811-87c4-0cc91251a9f3

@@ -1,5 +1,0 @@
-kind: fixed
-body: A history long poll no longer misses an event that commits just before it starts to wait, which could hold its answer for up to 20 seconds.
-time: 2026-12-05T00:00:00+00:00
-custom:
-    Slice: 2018f61d-e160-43ca-8c92-04fe672488b1

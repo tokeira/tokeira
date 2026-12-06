@@ -174,8 +174,15 @@ pub fn check_sources(ledger: &Ledger, root: &Path) -> Result<(), LedgerError> {
     let mut files = BTreeMap::new();
     for decision in &ledger.decisions {
         for test in &decision.tests {
+            // Cluster tests exercise the real service stack. Other harness tests
+            // check fixture mechanics and cannot substantiate engine behaviour.
+            let harness_mechanics = test.crate_name == "tokeira-behaviour-harness"
+                && !(test
+                    .file
+                    .starts_with("crates/tokeira-behaviour-harness/src/cluster/tests/")
+                    && test.name.starts_with("cluster::tests::"));
             if test.crate_name == "tokeira-behaviour-model"
-                || test.crate_name == "tokeira-behaviour-harness"
+                || harness_mechanics
                 || !test
                     .file
                     .starts_with(&format!("crates/{}/src/", test.crate_name))

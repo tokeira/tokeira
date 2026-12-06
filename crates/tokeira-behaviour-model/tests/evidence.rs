@@ -16,7 +16,7 @@ fn checked_in_catalog_resolves() {
 }
 
 #[test]
-fn only_exact_boundary_rules_have_source_only_support() {
+fn only_unrecordable_rules_have_source_only_support() {
     let catalog = RuleCatalog::checked_in();
     assert_eq!(
         catalog.supports("activity.retry-window"),
@@ -37,7 +37,13 @@ fn only_exact_boundary_rules_have_source_only_support() {
         .collect();
     assert_eq!(
         source_only,
-        ["activity.retry-expiration-equality", "activity.timeout-due"]
+        [
+            "activity.retry-expiration-equality",
+            "activity.timeout-due",
+            "atomicity.start-replacement",
+            "atomicity.signal-with-start-replacement",
+            "atomicity.reset"
+        ]
     );
     for key in source_only {
         assert_eq!(catalog.supports(key), Support::SourceOnly);

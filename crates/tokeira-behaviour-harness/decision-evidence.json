@@ -745,6 +745,129 @@
           "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_schedule_to_start_close_tie_unpolled": "passed"
         }
       }
+    },
+    {
+      "rule": "atomicity.reset",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-runtime/src/runtime/reset.rs",
+          "item": "publish_reset"
+        },
+        {
+          "path": "crates/tokeira-runtime/src/runtime/reset.rs",
+          "item": "reset_workflow"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
+          "name": "cluster::tests::contracts::model_reset_overlapping_reads_writes_and_faults"
+        }
+      ],
+      "rpcs": [
+        "/temporal.api.workflowservice.v1.WorkflowService/ResetWorkflowExecution"
+      ],
+      "verdict": "agrees",
+      "reason": "Prepared publication commits the base, current and new run together under overlapping reads, writes and supported store faults. Gap: pending children, reapply payloads and post-reset operations are not compared.",
+      "fix_commit": null,
+      "run": {
+        "rule_digest": "cf939ebbb127013e740ae86bfffae9929fe3b3ba4804d25975f915b8a0c3038b",
+        "junit_digest": "000584fff1de708c1e637e5c0fd7afd164e346db57cbddaa1fe1ae93a1acfb52",
+        "tests": {
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_reset_overlapping_reads_writes_and_faults": "passed"
+        }
+      }
+    },
+    {
+      "rule": "atomicity.signal-with-start-replacement",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+          "item": "signal_with_start_workflow"
+        },
+        {
+          "path": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+          "item": "terminate_existing_for_conflict"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
+          "name": "cluster::tests::contracts::model_signal_with_start_replacement_contender"
+        },
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
+          "name": "cluster::tests::contracts::model_signal_with_start_replacement_describe"
+        },
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
+          "name": "cluster::tests::contracts::model_signal_with_start_replacement_refused"
+        }
+      ],
+      "rpcs": [
+        "/temporal.api.workflowservice.v1.WorkflowService/SignalWithStartWorkflowExecution"
+      ],
+      "verdict": "differs, ignored with reason",
+      "reason": "differs from v1.31.0: signalled replacement is split; a describe sees the gap, a competing start claims the workflow ID, or refused creation leaves termination applied. Gap: additional signal payload and workflow-ID races are not compared.",
+      "fix_commit": null,
+      "run": {
+        "rule_digest": "fdada3848f73c2feda15f251163c999c956cb3dc15e4b7bbb3419b3e4113564c",
+        "junit_digest": "000584fff1de708c1e637e5c0fd7afd164e346db57cbddaa1fe1ae93a1acfb52",
+        "tests": {
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_signal_with_start_replacement_contender": "failed",
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_signal_with_start_replacement_describe": "failed",
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_signal_with_start_replacement_refused": "failed"
+        }
+      }
+    },
+    {
+      "rule": "atomicity.start-replacement",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+          "item": "start_workflow_with_policy_at_callback_limit"
+        },
+        {
+          "path": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+          "item": "terminate_existing_for_conflict"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
+          "name": "cluster::tests::contracts::model_start_replacement_contender"
+        },
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
+          "name": "cluster::tests::contracts::model_start_replacement_describe"
+        },
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
+          "name": "cluster::tests::contracts::model_start_replacement_refused"
+        }
+      ],
+      "rpcs": [
+        "/temporal.api.workflowservice.v1.WorkflowService/StartWorkflowExecution"
+      ],
+      "verdict": "differs, ignored with reason",
+      "reason": "differs from v1.31.0: replacement is split; a describe sees the gap, a competing start claims the workflow ID, or refused creation leaves termination applied. Gap: eager delivery and additional workflow-ID races are not compared.",
+      "fix_commit": null,
+      "run": {
+        "rule_digest": "656d990e96fd01e9b54464bba1d9d79de8283eb6f1227d45fc67ce99c2e24b0a",
+        "junit_digest": "000584fff1de708c1e637e5c0fd7afd164e346db57cbddaa1fe1ae93a1acfb52",
+        "tests": {
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_start_replacement_contender": "failed",
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_start_replacement_describe": "failed",
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_start_replacement_refused": "failed"
+        }
+      }
     }
   ]
 }

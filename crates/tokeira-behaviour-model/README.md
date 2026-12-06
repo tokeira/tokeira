@@ -1,4 +1,4 @@
-# Independent activity reference decisions
+# Independent reference decisions
 
 This unpublished crate derives expectations from Temporal server v1.31.0. Its pure
 functions accept upstream failure/policy values and explicit time. They have no
@@ -26,6 +26,12 @@ sum would fit. Both module versions are pinned in the server's `go.mod`; the sou
 index cannot check these dependency citations. Validation preserves raw protobuf
 duration fields unless capped; conversion to signed nanoseconds is a separate
 observation.
+
+`src/atomicity.rs` selects public transaction contracts for start and signal-with-start
+under terminate-existing (including the compatible legacy reuse policy), and reset.
+Roles distinguish the current, base and created runs. All public changes share one
+admissible point; errors admit none or an unknown all-or-none outcome. These rules
+are source-only because a recording cannot observe the parts of one transaction.
 
 `rules.json` records the ordered branches, their input domains and observable
 outputs, and evidence for every branch. Ordinary rules await corpus calibration;

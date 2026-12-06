@@ -2,7 +2,7 @@
 
 This unpublished crate contains scenario records, a direct fixture and the
 behavioural ledger. The fixture tests check execution mechanics and repeatability;
-they do not compare Tokeira with Temporal or contribute behavioural evidence.
+source-only public transaction comparisons also contribute decision evidence.
 
 `src/scenario.rs`, `program.rs`, `rpc.rs` and `replay.rs` contain versioned scenario,
 worker-program and replay data. Records use strict JSON, with protobuf JSON for
@@ -187,10 +187,21 @@ participants on potentially effective writes are typed `Witness` failures.
 Unknown participants on certainly ineffective attempts are allowed. The original
 trace and typed rejection remain available beside any execution failure.
 
-These checks establish mechanical consistency. They do not yet judge the public
-atomicity contracts of calls spanning several commits, notification-discovery
-bounds, stale-decision revalidation, or row-removal authority. Properties 9 and 12
-and general coverage counters are not implemented yet.
+Public transaction contracts come from the model's `atomicity` module. The checker
+binds current, reset-base and created-run roles from requests and exact returned
+run images, including setup calls. Multiple run-changing writes without a contract
+fail closed with `Contract`. Preparation and auxiliary writes remain in
+`multi_commit_calls`, with contract results beside it, but do not count as the
+public effect. Replacement and reset require all their changes or none; OK requires
+all. A split is admitted only when no other call or pass observes or acts in its
+gap. Current reads pin observations; unversioned observations keep only cuts
+outside that gap. The checker adds neither a choice nor a store operation.
+
+The deterministic contract tests mutate accepted reset traces and compare scheduled
+replacement/reset histories. Replacement differences retain failing comparisons
+with explicit schedules and `differs from v1.31.0:` ignore reasons. Generated
+Property 9 coverage is not yet implemented. Notification-discovery bounds,
+stale-decision revalidation and row-removal authority remain Property 12 work.
 
 The caller supplies a current-thread paused Tokio runtime. An owned runnable
 sentinel prevents idle auto-advance; clock checks detect any movement outside an
@@ -261,7 +272,7 @@ Keep the JUnit report if its digest must later be audited. No machine-local path
 wall-clock times or production revision claims enter the generated page.
 
 ```sh
-CARGO_NET_OFFLINE=true cargo nextest run --locked --profile behaviour-ledger --run-ignored all -p tokeira-runtime -p tokeira-edge
+CARGO_NET_OFFLINE=true cargo nextest run --locked --profile behaviour-ledger --run-ignored all -p tokeira-runtime -p tokeira-edge -p tokeira-behaviour-harness
 TOKEIRA_LEDGER_WRITE=1 TOKEIRA_LEDGER_JUNIT="target/nextest/behaviour-ledger/junit.xml" CARGO_NET_OFFLINE=true cargo nextest run --locked -p tokeira-behaviour-harness -E 'test(=behavioural_ledger_matches_evidence)'
 CARGO_NET_OFFLINE=true cargo nextest run --locked -p tokeira-behaviour-harness -E 'test(=behavioural_ledger_matches_evidence)'
 ```

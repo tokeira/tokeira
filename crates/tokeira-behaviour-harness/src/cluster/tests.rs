@@ -1,4 +1,6 @@
-//! Mechanics tests do not supply expected Temporal behaviour or ledger evidence.
+//! Mechanics tests do not supply expected Temporal behaviour or ledger evidence. The
+//! exception is `contracts`, whose comparisons take their expectations from the model.
+mod contracts;
 mod faults;
 mod hint_hooks;
 mod records;

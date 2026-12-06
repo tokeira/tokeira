@@ -7,9 +7,10 @@
 //!
 //! Inputs retain upstream policy and failure shapes; time is explicit nanoseconds
 //! since the Unix epoch. No clock, storage, or service topology is modelled.
-//! Ordinary rules await corpus calibration. Exact-time rules are source-only;
+//! Ordinary rules await corpus calibration. Exact-time and transaction rules are source-only;
 //! absent or provisional coverage cannot establish calibrated agreement.
 #![deny(missing_docs)]
 
 pub mod activity;
+pub mod atomicity;
 pub mod catalog;

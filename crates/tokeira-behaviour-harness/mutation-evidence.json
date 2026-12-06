@@ -3355,6 +3355,55 @@
           ]
         }
       ]
+    },
+    {
+      "area": "public-atomicity",
+      "functions": [],
+      "unmutated": [
+        {
+          "file": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+          "function": "start_workflow_with_policy_at_callback_limit",
+          "decisions": [
+            "atomicity.start-replacement"
+          ],
+          "reason": "Comparisons execute in the harness package; a mutation run of this function's package does not execute them."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+          "function": "terminate_existing_for_conflict",
+          "decisions": [
+            "atomicity.start-replacement",
+            "atomicity.signal-with-start-replacement"
+          ],
+          "reason": "Comparisons execute in the harness package; a mutation run of this function's package does not execute them."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+          "function": "signal_with_start_workflow",
+          "decisions": [
+            "atomicity.signal-with-start-replacement"
+          ],
+          "reason": "Comparisons execute in the harness package; a mutation run of this function's package does not execute them."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/runtime/reset.rs",
+          "function": "reset_workflow",
+          "decisions": [
+            "atomicity.reset"
+          ],
+          "reason": "Comparisons execute in the harness package; a mutation run of this function's package does not execute them."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/runtime/reset.rs",
+          "function": "publish_reset",
+          "decisions": [
+            "atomicity.reset"
+          ],
+          "reason": "Comparisons execute in the harness package; a mutation run of this function's package does not execute them."
+        }
+      ],
+      "notes": [],
+      "runs": []
     }
   ]
 }

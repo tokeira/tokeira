@@ -1465,6 +1465,284 @@
       "evidence": {
         "kind": "awaiting-calibration"
       }
+    },
+    {
+      "key": "atomicity.start-replacement",
+      "area": "public-atomicity",
+      "input_domain": "StartWorkflowExecution; upstream conflict and reuse policies; existing current run and running status.",
+      "precondition": "A running current execution; terminate-existing with a compatible reuse policy, or terminate-if-running with unspecified conflict policy. Nonduplicate admitted request.",
+      "observable_outputs": "Current run terminated and new current run created at one point; OK requires all changes; error admits no change or an unknown all-or-none outcome.",
+      "rows": [
+        {
+          "transition": "Reject incompatible policy pairs before any change. Terminate-if-running with unspecified conflict policy migrates to terminate-existing and allow-duplicate.",
+          "citations": [
+            {
+              "function": "validateWorkflowIdReusePolicy",
+              "path": "service/frontend/workflow_handler.go",
+              "start": 6184,
+              "end": 6197,
+              "tag": "v1.31.0",
+              "source_digest": "9e171741b02a844af661eb480af7d5411344533a2ee9178bdcd52e09f5d350c2",
+              "range_digest": "66b75838b930bccb28189b678df3b7eb115c81fa5632754fdc995bea7aee9b61"
+            },
+            {
+              "function": "MigrateWorkflowIDReusePolicyForRunningWorkflow",
+              "path": "service/history/api/workflow_id_dedup.go",
+              "start": 251,
+              "end": 263,
+              "tag": "v1.31.0",
+              "source_digest": "f04a25ac1cbc065171e9c141a87540072853718e77c8cd11d29e0fcf7121fe74",
+              "range_digest": "9dfc59fcfb3fca2c6938f74b591ab44663cdbbf02b46d3bd98c9e7ddfe45dcf3"
+            }
+          ]
+        },
+        {
+          "transition": "Only an existing running execution selects replacement. Closed executions use the reuse policy without changing the old run.",
+          "citations": [
+            {
+              "function": "ResolveDuplicateWorkflowID",
+              "path": "service/history/api/workflow_id_dedup.go",
+              "start": 47,
+              "end": 73,
+              "tag": "v1.31.0",
+              "source_digest": "f04a25ac1cbc065171e9c141a87540072853718e77c8cd11d29e0fcf7121fe74",
+              "range_digest": "eb763ae6d4fedf5b0455960a162e659e0a4624f59a7aecc270c5b1b0d3fc6d42"
+            },
+            {
+              "function": "ResolveWorkflowIDConflictPolicy",
+              "path": "service/history/api/workflow_id_dedup.go",
+              "start": 94,
+              "end": 105,
+              "tag": "v1.31.0",
+              "source_digest": "f04a25ac1cbc065171e9c141a87540072853718e77c8cd11d29e0fcf7121fe74",
+              "range_digest": "5fdb11050de560af07360a68e3071728d9318d8ee3027dcfdac23d8bc0febda6"
+            }
+          ]
+        },
+        {
+          "transition": "Terminate the current execution and create its successor as current at one transaction point; signal-with-start includes the signal in the successor. Refusal before persistence changes nothing. An unknown transaction outcome admits all or none, never partial termination or creation.",
+          "citations": [
+            {
+              "function": "resolveDuplicateWorkflowID",
+              "path": "service/history/api/startworkflow/api.go",
+              "start": 464,
+              "end": 530,
+              "tag": "v1.31.0",
+              "source_digest": "54858b7e512766e72037262e55a887ac7a0bfae00f6212b719f10e8fc1acfba3",
+              "range_digest": "4d906c49993a78e71ad97bdf941e2208772d2936fc3ced3d862c272984b1e67c"
+            },
+            {
+              "function": "UpdateWorkflowWithNew",
+              "path": "service/history/api/update_workflow_util.go",
+              "start": 62,
+              "end": 118,
+              "tag": "v1.31.0",
+              "source_digest": "fd103c75c212cacf7ad1e8a616215035694cf8ab078e4ae07b2938d463ad88f2",
+              "range_digest": "b49f689629e773626eddfc23da069cd3c6938dac00fcbb99f974e48c97f687de"
+            },
+            {
+              "function": "terminateWorkflowAction",
+              "path": "service/history/api/workflow_id_dedup.go",
+              "start": 207,
+              "end": 230,
+              "tag": "v1.31.0",
+              "source_digest": "f04a25ac1cbc065171e9c141a87540072853718e77c8cd11d29e0fcf7121fe74",
+              "range_digest": "70ca7fabfb9a8483b4853e8a55a3c332455baa99da36a00e9692aece7d0b9372"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "source-only",
+        "reason": "A recording cannot place an observation between the parts of one server transaction."
+      }
+    },
+    {
+      "key": "atomicity.signal-with-start-replacement",
+      "area": "public-atomicity",
+      "input_domain": "SignalWithStartWorkflowExecution; upstream conflict and reuse policies; existing current run and running status.",
+      "precondition": "A running current execution; terminate-existing with a compatible reuse policy, or terminate-if-running with unspecified conflict policy. Nonduplicate admitted request.",
+      "observable_outputs": "Current run terminated and new current run created at one point; OK requires all changes; error admits no change or an unknown all-or-none outcome.",
+      "rows": [
+        {
+          "transition": "Reject incompatible policy pairs before any change. Terminate-if-running with unspecified conflict policy migrates to terminate-existing and allow-duplicate.",
+          "citations": [
+            {
+              "function": "validateWorkflowIdReusePolicy",
+              "path": "service/frontend/workflow_handler.go",
+              "start": 6184,
+              "end": 6197,
+              "tag": "v1.31.0",
+              "source_digest": "9e171741b02a844af661eb480af7d5411344533a2ee9178bdcd52e09f5d350c2",
+              "range_digest": "66b75838b930bccb28189b678df3b7eb115c81fa5632754fdc995bea7aee9b61"
+            },
+            {
+              "function": "MigrateWorkflowIDReusePolicyForRunningWorkflow",
+              "path": "service/history/api/workflow_id_dedup.go",
+              "start": 251,
+              "end": 263,
+              "tag": "v1.31.0",
+              "source_digest": "f04a25ac1cbc065171e9c141a87540072853718e77c8cd11d29e0fcf7121fe74",
+              "range_digest": "9dfc59fcfb3fca2c6938f74b591ab44663cdbbf02b46d3bd98c9e7ddfe45dcf3"
+            }
+          ]
+        },
+        {
+          "transition": "Only an existing running execution selects replacement. Closed executions use the reuse policy without changing the old run.",
+          "citations": [
+            {
+              "function": "ResolveDuplicateWorkflowID",
+              "path": "service/history/api/workflow_id_dedup.go",
+              "start": 47,
+              "end": 73,
+              "tag": "v1.31.0",
+              "source_digest": "f04a25ac1cbc065171e9c141a87540072853718e77c8cd11d29e0fcf7121fe74",
+              "range_digest": "eb763ae6d4fedf5b0455960a162e659e0a4624f59a7aecc270c5b1b0d3fc6d42"
+            },
+            {
+              "function": "ResolveWorkflowIDConflictPolicy",
+              "path": "service/history/api/workflow_id_dedup.go",
+              "start": 94,
+              "end": 105,
+              "tag": "v1.31.0",
+              "source_digest": "f04a25ac1cbc065171e9c141a87540072853718e77c8cd11d29e0fcf7121fe74",
+              "range_digest": "5fdb11050de560af07360a68e3071728d9318d8ee3027dcfdac23d8bc0febda6"
+            }
+          ]
+        },
+        {
+          "transition": "Terminate the current execution and create its successor as current at one transaction point; signal-with-start includes the signal in the successor. Refusal before persistence changes nothing. An unknown transaction outcome admits all or none, never partial termination or creation.",
+          "citations": [
+            {
+              "function": "startAndSignalWithCurrentWorkflow",
+              "path": "service/history/api/signalwithstartworkflow/signal_with_start_workflow.go",
+              "start": 193,
+              "end": 214,
+              "tag": "v1.31.0",
+              "source_digest": "7e0bb15a17af80d2f8bce8e95c206c62186bc4d18bab6edf4335c3dc9952cd79",
+              "range_digest": "2a4ad79bcde76ca52bba876e4b99a4c443c8d68d22b95c9800703a1fb0fdbff0"
+            },
+            {
+              "function": "UpdateWorkflowWithNew",
+              "path": "service/history/api/update_workflow_util.go",
+              "start": 62,
+              "end": 118,
+              "tag": "v1.31.0",
+              "source_digest": "fd103c75c212cacf7ad1e8a616215035694cf8ab078e4ae07b2938d463ad88f2",
+              "range_digest": "b49f689629e773626eddfc23da069cd3c6938dac00fcbb99f974e48c97f687de"
+            },
+            {
+              "function": "terminateWorkflowAction",
+              "path": "service/history/api/workflow_id_dedup.go",
+              "start": 207,
+              "end": 230,
+              "tag": "v1.31.0",
+              "source_digest": "f04a25ac1cbc065171e9c141a87540072853718e77c8cd11d29e0fcf7121fe74",
+              "range_digest": "70ca7fabfb9a8483b4853e8a55a3c332455baa99da36a00e9692aece7d0b9372"
+            }
+          ]
+        },
+        {
+          "transition": "The new execution includes the signal; validation and policy refusal precede the transaction.",
+          "citations": [
+            {
+              "function": "startAndSignalWorkflow",
+              "path": "service/history/api/signalwithstartworkflow/signal_with_start_workflow.go",
+              "start": 65,
+              "end": 118,
+              "tag": "v1.31.0",
+              "source_digest": "7e0bb15a17af80d2f8bce8e95c206c62186bc4d18bab6edf4335c3dc9952cd79",
+              "range_digest": "6b33effcdc77adcef3e522cdc76cfc85c554d4c65aa4257962eb164a28dca58f"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "source-only",
+        "reason": "A recording cannot place an observation between the parts of one server transaction."
+      }
+    },
+    {
+      "key": "atomicity.reset",
+      "area": "public-atomicity",
+      "input_domain": "ResetWorkflowExecution; base and current run identities; whether current is running.",
+      "precondition": "A valid reset fork point and an existing current execution; nonduplicate admitted request.",
+      "observable_outputs": "Base links to the new reset run; running current is terminated; new run is created and made current at one point. OK requires all changes; error admits none or an unknown all-or-none outcome.",
+      "rows": [
+        {
+          "transition": "Base is current: link the base to the reset run and terminate it if running; create the new current run in one UpdateWorkflowExecution transaction.",
+          "citations": [
+            {
+              "function": "ResetWorkflow",
+              "path": "service/history/ndc/workflow_resetter.go",
+              "start": 131,
+              "end": 156,
+              "tag": "v1.31.0",
+              "source_digest": "755383bc17e1dcf17940590ef80c30534f9afd3ee542c39a4f7b1b740da4cf0a",
+              "range_digest": "ba9ecbf6abb831d961e36672d0922b0b6001764c4117b491d3b8e4055200bcbd"
+            },
+            {
+              "function": "persistToDB",
+              "path": "service/history/ndc/workflow_resetter.go",
+              "start": 340,
+              "end": 387,
+              "tag": "v1.31.0",
+              "source_digest": "755383bc17e1dcf17940590ef80c30534f9afd3ee542c39a4f7b1b740da4cf0a",
+              "range_digest": "58cdf215990d8d1d066a2367993eb7feae1703d0cc551675690bb510e79f8657"
+            }
+          ]
+        },
+        {
+          "transition": "Base differs from current: link the base, terminate current only if running, and create the new current run in one ConflictResolveWorkflowExecution transaction. A closed current participates without public changes.",
+          "citations": [
+            {
+              "function": "ResetWorkflow",
+              "path": "service/history/ndc/workflow_resetter.go",
+              "start": 131,
+              "end": 156,
+              "tag": "v1.31.0",
+              "source_digest": "755383bc17e1dcf17940590ef80c30534f9afd3ee542c39a4f7b1b740da4cf0a",
+              "range_digest": "ba9ecbf6abb831d961e36672d0922b0b6001764c4117b491d3b8e4055200bcbd"
+            },
+            {
+              "function": "persistToDB",
+              "path": "service/history/ndc/workflow_resetter.go",
+              "start": 391,
+              "end": 432,
+              "tag": "v1.31.0",
+              "source_digest": "755383bc17e1dcf17940590ef80c30534f9afd3ee542c39a4f7b1b740da4cf0a",
+              "range_digest": "b075ef2ad30cbcc258bb166f847260bbc2502389bb6bd126d67b8cf8e13c9efb"
+            }
+          ]
+        },
+        {
+          "transition": "Preparation failures before persistToDB make no public change. A failed transaction admits all or none, never a proper subset of the role changes.",
+          "citations": [
+            {
+              "function": "ResetWorkflow",
+              "path": "service/history/ndc/workflow_resetter.go",
+              "start": 212,
+              "end": 260,
+              "tag": "v1.31.0",
+              "source_digest": "755383bc17e1dcf17940590ef80c30534f9afd3ee542c39a4f7b1b740da4cf0a",
+              "range_digest": "3686157188cdc50fbe9473e29e23095ef4dcdab5dea3641bf10f723d992631cc"
+            },
+            {
+              "function": "persistToDB",
+              "path": "service/history/ndc/workflow_resetter.go",
+              "start": 340,
+              "end": 432,
+              "tag": "v1.31.0",
+              "source_digest": "755383bc17e1dcf17940590ef80c30534f9afd3ee542c39a4f7b1b740da4cf0a",
+              "range_digest": "e1a78a4dba20dfc4dbc593c9e7718643313cb1b78f7fd3e414e9acfa55f93417"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "source-only",
+        "reason": "A recording cannot place an observation between the parts of one server transaction."
+      }
     }
   ]
 }

@@ -39,6 +39,8 @@ pub enum WitnessRule {
     AcknowledgedEffect,
     /// A commit's actual participants differ from its declaration.
     Atomicity,
+    /// The history exposes a partial public transaction or lacks its contract.
+    Contract,
     /// A method requiring a receipt or classification has neither.
     Metadata,
 }

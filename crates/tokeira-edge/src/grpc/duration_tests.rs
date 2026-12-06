@@ -112,7 +112,7 @@ fn capped_start_durations_are_recorded_in_history() {
         request_id: crate::request_id::RequestId::new("request"),
         claims: None,
         auth_principal: None,
-        namespace: None,
+        namespace: Some(crate::namespace_cache::ResolvedNamespace::default()),
         received_at: OffsetDateTime::UNIX_EPOCH,
         is_long_poll: false,
     };
@@ -120,7 +120,8 @@ fn capped_start_durations_are_recorded_in_history() {
         request,
         &context,
         time::OffsetDateTime::now_utc(),
-    );
+    )
+    .unwrap();
     let transition = BasicKernel
         .apply(LoadedRun::Absent, Command::Start(internal))
         .unwrap();
@@ -236,7 +237,7 @@ fn completion(command: WorkflowCommand) -> (WorkflowState, WorkflowTaskCompleted
         request_id: crate::request_id::RequestId::new("request"),
         claims: None,
         auth_principal: None,
-        namespace: None,
+        namespace: Some(crate::namespace_cache::ResolvedNamespace::default()),
         received_at: OffsetDateTime::UNIX_EPOCH,
         is_long_poll: false,
     };
@@ -244,7 +245,8 @@ fn completion(command: WorkflowCommand) -> (WorkflowState, WorkflowTaskCompleted
         start_request_to_edge(start()).unwrap(),
         &context,
         time::OffsetDateTime::now_utc(),
-    );
+    )
+    .unwrap();
     let started = BasicKernel
         .apply(LoadedRun::Absent, Command::Start(request.clone()))
         .unwrap();

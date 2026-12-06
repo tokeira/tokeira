@@ -1,0 +1,5 @@
+kind: fixed
+body: Namespaces are now stored durably and shared by every node, which loads them at startup and reloads them every 2 seconds, as v1.31.0 does.
+time: 2026-12-06T00:00:00+00:00
+custom:
+    Slice: 990a285b-8730-4385-ada5-69043f857e3a

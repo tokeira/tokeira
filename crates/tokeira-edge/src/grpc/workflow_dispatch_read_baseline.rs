@@ -143,7 +143,7 @@ pub(super) async fn owner_service<R: RunRepository + 'static>(
 ) -> WorkflowTaskDispatchGrpc<R> {
     let namespaces = Arc::new(InMemoryNamespaceCache::new());
     namespaces
-        .insert(ResolvedNamespace::active("default"))
+        .insert(ResolvedNamespace::default())
         .await
         .unwrap();
     namespaces
@@ -188,7 +188,7 @@ async fn case<R: RunRepository + LeaseRepository + 'static>(
         request_id: crate::request_id::RequestId::new("read-baseline"),
         claims: None,
         auth_principal: None,
-        namespace: None,
+        namespace: Some(crate::namespace_cache::ResolvedNamespace::default()),
         received_at: time::OffsetDateTime::now_utc(),
         is_long_poll: false,
     };
@@ -198,7 +198,8 @@ async fn case<R: RunRepository + LeaseRepository + 'static>(
         dto,
         &context,
         time::OffsetDateTime::now_utc(),
-    );
+    )
+    .unwrap();
     let normal = QueueKey {
         namespace_id: request.namespace_id,
         task_queue: request.task_queue.clone(),

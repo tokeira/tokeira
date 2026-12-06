@@ -117,8 +117,7 @@ use crate::translate::{
     UpdateWorkflowExecutionOptionsRequest as EdgeUpdateWorkflowExecutionOptionsRequest,
     UpdateWorkflowExecutionOptionsResponse as EdgeUpdateWorkflowExecutionOptionsResponse,
     UserMetadata, VersioningOverride, VersioningOverrideChange, WorkflowExecutionDescription,
-    WorkflowExecutionSummary,
-    to_internal::{namespace_id_for, versioning_override_to_kernel},
+    WorkflowExecutionSummary, to_internal::versioning_override_to_kernel,
 };
 use tokeira_kernel::state::ParentClosePolicy;
 use tokeira_proto::public::temporal::api::command::v1::command::Attributes;
@@ -1052,16 +1051,6 @@ fn parent_close_policy_from_domain(value: ParentClosePolicy) -> i32 {
     }
 }
 
-fn namespace_name_to_domain(value: &str) -> NamespaceId {
-    if value.is_empty() {
-        NamespaceId(Uuid::nil())
-    } else if let Ok(uuid) = Uuid::parse_str(value) {
-        NamespaceId(uuid)
-    } else {
-        namespace_id_for(value)
-    }
-}
-
 fn parse_run_id(value: &str) -> Result<RunId, ProtoConversionError> {
     Ok(RunId(Uuid::parse_str(value)?))
 }
@@ -1745,58 +1734,68 @@ fn sticky_spec_from_attributes(
     }))
 }
 
+/// Translate deployment fields using the namespace ID resolved by admission.
 pub fn create_worker_deployment_to_edge(
     req: workflowservice::CreateWorkerDeploymentRequest,
+    namespace_id: NamespaceId,
 ) -> Result<CreateDeployment, ProtoConversionError> {
     validate_deployment_name(&req.deployment_name)?;
     Ok(CreateDeployment {
-        namespace_id: namespace_id_for(&req.namespace),
+        namespace_id,
         deployment_name: DeploymentName(req.deployment_name),
         request_id: req.request_id,
         identity: req.identity,
     })
 }
 
+/// Translate deployment fields using the namespace ID resolved by admission.
 pub fn describe_worker_deployment_to_edge(
     req: workflowservice::DescribeWorkerDeploymentRequest,
+    namespace_id: NamespaceId,
 ) -> Result<DeploymentKey, ProtoConversionError> {
     require_non_empty(
         &req.deployment_name,
         "DescribeWorkerDeploymentRequest.deployment_name",
     )?;
     Ok(DeploymentKey {
-        namespace_id: namespace_id_for(&req.namespace),
+        namespace_id,
         deployment_name: DeploymentName(req.deployment_name),
     })
 }
 
+/// Translate deployment fields using the namespace ID resolved by admission.
 pub fn delete_worker_deployment_to_edge(
     req: workflowservice::DeleteWorkerDeploymentRequest,
+    namespace_id: NamespaceId,
 ) -> Result<DeleteDeployment, ProtoConversionError> {
     require_non_empty(
         &req.deployment_name,
         "DeleteWorkerDeploymentRequest.deployment_name",
     )?;
     Ok(DeleteDeployment {
-        namespace_id: namespace_id_for(&req.namespace),
+        namespace_id,
         deployment_name: DeploymentName(req.deployment_name),
         conflict_token: None,
     })
 }
 
+/// Translate deployment fields using the namespace ID resolved by admission.
 pub fn list_worker_deployments_to_edge(
     req: workflowservice::ListWorkerDeploymentsRequest,
+    namespace_id: NamespaceId,
 ) -> Result<ListDeployments, ProtoConversionError> {
     Ok(ListDeployments {
-        namespace_id: namespace_id_for(&req.namespace),
+        namespace_id,
         page_size: req.page_size,
         next_page_token: String::from_utf8(req.next_page_token)
             .map_err(|_| ProtoConversionError::MissingField("next_page_token utf8"))?,
     })
 }
 
+/// Translate deployment fields using the namespace ID resolved by admission.
 pub fn create_worker_deployment_version_to_edge(
     req: workflowservice::CreateWorkerDeploymentVersionRequest,
+    namespace_id: NamespaceId,
 ) -> Result<CreateVersion, ProtoConversionError> {
     // Create exposes separate v1.31.0 validation errors for an empty deployment
     // name and build ID. Preserve the empty fields here so the registry can
@@ -1809,7 +1808,7 @@ pub fn create_worker_deployment_version_to_edge(
             "WorkerDeploymentVersion",
         ))?;
     Ok(CreateVersion {
-        namespace_id: namespace_id_for(&req.namespace),
+        namespace_id,
         deployment_name: DeploymentName(version.deployment_name.clone()),
         build_id: DeploymentBuildId(version.build_id.clone()),
         compute_config: compute_config_to_domain(req.compute_config.as_ref()),
@@ -1819,8 +1818,10 @@ pub fn create_worker_deployment_version_to_edge(
 }
 
 #[allow(deprecated)]
+/// Translate deployment fields using the namespace ID resolved by admission.
 pub fn describe_worker_deployment_version_to_edge(
     req: workflowservice::DescribeWorkerDeploymentVersionRequest,
+    namespace_id: NamespaceId,
 ) -> Result<DescribeVersion, ProtoConversionError> {
     let version = req
         .deployment_version
@@ -1828,7 +1829,7 @@ pub fn describe_worker_deployment_version_to_edge(
         .map(|version| worker_deployment_version_to_domain(Some(version)))
         .transpose()?;
     Ok(DescribeVersion {
-        namespace_id: namespace_id_for(&req.namespace),
+        namespace_id,
         deployment_name: version
             .as_ref()
             .map(|version| version.deployment_name.clone())
@@ -1840,8 +1841,10 @@ pub fn describe_worker_deployment_version_to_edge(
 }
 
 #[allow(deprecated)]
+/// Translate deployment fields using the namespace ID resolved by admission.
 pub fn delete_worker_deployment_version_to_edge(
     req: workflowservice::DeleteWorkerDeploymentVersionRequest,
+    namespace_id: NamespaceId,
 ) -> Result<DeleteVersion, ProtoConversionError> {
     let version = req
         .deployment_version
@@ -1849,7 +1852,7 @@ pub fn delete_worker_deployment_version_to_edge(
         .map(|version| worker_deployment_version_to_domain(Some(version)))
         .transpose()?;
     Ok(DeleteVersion {
-        namespace_id: namespace_id_for(&req.namespace),
+        namespace_id,
         deployment_name: version
             .as_ref()
             .map(|version| version.deployment_name.clone())
@@ -1892,8 +1895,10 @@ fn resolve_set_target_build_id(
 }
 
 #[allow(deprecated)]
+/// Translate deployment fields using the namespace ID resolved by admission.
 pub fn set_worker_deployment_current_version_to_edge(
     req: workflowservice::SetWorkerDeploymentCurrentVersionRequest,
+    namespace_id: NamespaceId,
 ) -> Result<SetCurrent, ProtoConversionError> {
     require_non_empty(
         &req.deployment_name,
@@ -1901,7 +1906,7 @@ pub fn set_worker_deployment_current_version_to_edge(
     )?;
     let build_id = resolve_set_target_build_id(&req.deployment_name, &req.version, &req.build_id);
     Ok(SetCurrent {
-        namespace_id: namespace_id_for(&req.namespace),
+        namespace_id,
         deployment_name: DeploymentName(req.deployment_name),
         build_id,
         conflict_token: conflict_token_from_proto(req.conflict_token)?,
@@ -1912,8 +1917,10 @@ pub fn set_worker_deployment_current_version_to_edge(
 }
 
 #[allow(deprecated)]
+/// Translate deployment fields using the namespace ID resolved by admission.
 pub fn set_worker_deployment_ramping_version_to_edge(
     req: workflowservice::SetWorkerDeploymentRampingVersionRequest,
+    namespace_id: NamespaceId,
 ) -> Result<SetRamping, ProtoConversionError> {
     require_non_empty(
         &req.deployment_name,
@@ -1926,7 +1933,7 @@ pub fn set_worker_deployment_ramping_version_to_edge(
     }
     let build_id = resolve_set_target_build_id(&req.deployment_name, &req.version, &req.build_id);
     Ok(SetRamping {
-        namespace_id: namespace_id_for(&req.namespace),
+        namespace_id,
         deployment_name: DeploymentName(req.deployment_name),
         build_id,
         ramping_percentage: req.percentage,
@@ -1937,12 +1944,14 @@ pub fn set_worker_deployment_ramping_version_to_edge(
     })
 }
 
+/// Translate deployment fields using the namespace ID resolved by admission.
 pub fn update_worker_deployment_version_compute_config_to_edge(
     req: workflowservice::UpdateWorkerDeploymentVersionComputeConfigRequest,
+    namespace_id: NamespaceId,
 ) -> Result<UpdateComputeConfig, ProtoConversionError> {
     let version = worker_deployment_version_to_domain(req.deployment_version.as_ref())?;
     Ok(UpdateComputeConfig {
-        namespace_id: namespace_id_for(&req.namespace),
+        namespace_id,
         deployment_name: version.deployment_name,
         build_id: Some(version.build_id),
         updates: compute_config_scaling_group_updates_to_domain(req.compute_config_scaling_groups),
@@ -1955,12 +1964,14 @@ pub fn update_worker_deployment_version_compute_config_to_edge(
     })
 }
 
+/// Translate deployment fields using the namespace ID resolved by admission.
 pub fn validate_worker_deployment_version_compute_config_to_edge(
     req: workflowservice::ValidateWorkerDeploymentVersionComputeConfigRequest,
+    namespace_id: NamespaceId,
 ) -> Result<ValidateComputeConfig, ProtoConversionError> {
     let version = worker_deployment_version_to_domain(req.deployment_version.as_ref())?;
     Ok(ValidateComputeConfig {
-        namespace_id: namespace_id_for(&req.namespace),
+        namespace_id,
         deployment_name: version.deployment_name,
         build_id: Some(version.build_id),
         updates: compute_config_scaling_group_updates_to_domain(req.compute_config_scaling_groups),
@@ -1973,8 +1984,10 @@ pub fn validate_worker_deployment_version_compute_config_to_edge(
 }
 
 #[allow(deprecated)]
+/// Translate deployment fields using the namespace ID resolved by admission.
 pub fn update_worker_deployment_version_metadata_to_edge(
     req: workflowservice::UpdateWorkerDeploymentVersionMetadataRequest,
+    namespace_id: NamespaceId,
 ) -> Result<UpdateMetadata, ProtoConversionError> {
     let version = req
         .deployment_version
@@ -1982,7 +1995,7 @@ pub fn update_worker_deployment_version_metadata_to_edge(
         .map(|version| worker_deployment_version_to_domain(Some(version)))
         .transpose()?;
     Ok(UpdateMetadata {
-        namespace_id: namespace_id_for(&req.namespace),
+        namespace_id,
         deployment_name: version
             .as_ref()
             .map(|version| version.deployment_name.clone())
@@ -1999,8 +2012,10 @@ pub fn update_worker_deployment_version_metadata_to_edge(
     })
 }
 
+/// Translate deployment fields using the namespace ID resolved by admission.
 pub fn set_worker_deployment_manager_to_edge(
     req: workflowservice::SetWorkerDeploymentManagerRequest,
+    namespace_id: NamespaceId,
 ) -> Result<SetManager, ProtoConversionError> {
     require_non_empty(
         &req.deployment_name,
@@ -2022,7 +2037,7 @@ pub fn set_worker_deployment_manager_to_edge(
         }
     };
     Ok(SetManager {
-        namespace_id: namespace_id_for(&req.namespace),
+        namespace_id,
         deployment_name: DeploymentName(req.deployment_name),
         new_manager_identity,
         conflict_token: conflict_token_from_proto(req.conflict_token)?,
@@ -5615,7 +5630,7 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
         }
         Some(Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(attrs)) => {
             Ok(WorkflowCommand::RequestCancelExternalWorkflowExecution {
-                target_namespace_id: namespace_name_to_domain(&attrs.namespace),
+                target_namespace_id: NamespaceId(Uuid::nil()),
                 target_namespace: non_empty(attrs.namespace),
                 target_workflow_id: WorkflowId(attrs.workflow_id),
                 target_run_id: non_empty(attrs.run_id)
@@ -5712,17 +5727,15 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                 .as_ref()
                 .map(task_queue_to_domain)
                 .unwrap_or_default();
-            // A child command that omits `namespace` inherits the parent's
-            // namespace (the WFT-completing worker's namespace). tokeira derives
-            // the namespace id by hashing the name, so an empty name would hash
-            // to a bogus id and leave every downstream ChildWorkflowExecution*
-            // event's `.Namespace`/`.NamespaceId` empty
-            // (`TestChildWorkflowExecution` asserts both against the parent's).
+            // Preserve the inherited name for history; completion admission
+            // binds its stored ID. Temporal fills an omitted child namespace
+            // from the parent (`service/history/api/respondworkflowtaskcompleted/
+            // workflow_task_completed_handler.go:1055 @ v1.31.0`).
             let child_namespace =
                 non_empty(attrs.namespace).unwrap_or_else(|| default_namespace.to_string());
             Ok(WorkflowCommand::StartChildWorkflow {
                 child_workflow_id: WorkflowId(attrs.workflow_id),
-                namespace_id: namespace_name_to_domain(&child_namespace),
+                namespace_id: NamespaceId(Uuid::nil()),
                 namespace: non_empty(child_namespace),
                 workflow_type: WorkflowType(
                     attrs
@@ -5771,7 +5784,7 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
                     "SignalExternalWorkflowExecutionCommandAttributes.execution",
                 ))?;
             Ok(WorkflowCommand::SignalExternalWorkflowExecution {
-                target_namespace_id: namespace_name_to_domain(&attrs.namespace),
+                target_namespace_id: NamespaceId(Uuid::nil()),
                 target_namespace: non_empty(attrs.namespace),
                 target_workflow_id: WorkflowId(execution.workflow_id.clone()),
                 target_run_id: non_empty(execution.run_id.clone())
@@ -11220,11 +11233,12 @@ mod tests {
         overrides.clear(FRONTEND_VISIBILITY_MAX_PAGE_SIZE_KEY);
     }
 
-    /// A child start that names no namespace takes the parent's name and id, as
+    /// A child start that names no namespace takes the parent's name, as
     /// v1.31.0 writes the parent's namespace into the command
     /// (`workflow_task_completed_handler.go:1045-1058 @ v1.31.0`). A signal or
     /// cancel request that names none keeps an empty namespace and the nil id,
-    /// which the kernel defaults to the workflow's own.
+    /// which the kernel defaults to the workflow's own. IDs are bound by the
+    /// service after admission, including the inherited child namespace.
     #[test]
     fn an_empty_command_namespace_is_defaulted_as_v1_31_0_does() {
         let child = command::Command {
@@ -11250,7 +11264,7 @@ mod tests {
             panic!("a child start");
         };
         assert_eq!(namespace.as_deref(), Some("orders"));
-        assert_eq!(namespace_id, namespace_id_for("orders"));
+        assert_eq!(namespace_id, NamespaceId(Uuid::nil()));
 
         let signal = command::Command {
             attributes: Some(

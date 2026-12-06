@@ -15,8 +15,8 @@
 //!   that registration and `MutableContext::add_task` agree on.
 //! - The typed handle [`TypedEngine`] with its outcomes, the
 //!   [`SideEffectExecutor`] contract, the visibility query types, and
-//!   [`namespace_id_for`], which turns a namespace name into the
-//!   [`NamespaceId`] every key and handle for that namespace carries.
+//!   [`NamespaceId`] from the registered namespace record, which every key and
+//!   handle for that namespace carries.
 //!
 //! ## Deriving `Component` through this module
 //!
@@ -73,12 +73,11 @@ pub use tokeira_chasm::{
     archetype_id_for_fqn, task_type_id_for_fqn,
 };
 pub use tokeira_chasm_derive::Component;
-pub use tokeira_edge::translate::to_internal::namespace_id_for;
 pub use tokeira_projection::{
     ComponentPage, ComponentQuery, ComponentQueryError, ComponentSummary, ComponentVisibility,
 };
 pub use tokeira_runtime::chasm::{SideEffectExecutor, StartOutcome, TypedEngine, UpdateOutcome};
 pub use tokeira_types::{
-    ArchetypeId, Memo, NamespaceId, RunId, SearchAttrValue, SearchAttributes, TransitionSeq,
-    VisibilityLifecycleState,
+    ArchetypeId, DEFAULT_NAMESPACE_ID, Memo, NamespaceId, RunId, SearchAttrValue, SearchAttributes,
+    TransitionSeq, VisibilityLifecycleState,
 };

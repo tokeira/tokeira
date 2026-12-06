@@ -33,7 +33,7 @@ fn peer() -> Arc<super::super::super::workflow_offer::PeerOfferEndpoint> {
 async fn interceptors(auth: Arc<WorkerAuth>) -> Arc<EdgeInterceptors> {
     let namespaces = Arc::new(InMemoryNamespaceCache::new());
     namespaces
-        .insert(ResolvedNamespace::active("default"))
+        .insert(ResolvedNamespace::default())
         .await
         .unwrap();
     Arc::new(EdgeInterceptors::configured(namespaces, auth, false))
@@ -283,8 +283,7 @@ proptest! {
             let service = ActivityTaskDispatchGrpc::new(owner.clone(), interceptors(Arc::new(WorkerAuth::default())).await, Some(peer.clone()));
             let mut client = ActivityTaskDispatchClient::new(service.into_service());
             let namespaces = Arc::new(InMemoryNamespaceCache::new());
-            let mut foreign = ResolvedNamespace::active("default");
-            foreign.namespace_id = Some(Uuid::new_v4().to_string());
+            let foreign = ResolvedNamespace { namespace_id: tokeira_types::NamespaceId(Uuid::new_v4()), ..ResolvedNamespace::default() };
             namespaces.insert(foreign).await.unwrap();
             let mut wrong_namespace = ActivityTaskDispatchClient::new(ActivityTaskDispatchGrpc::new(
                 owner.clone(), Arc::new(EdgeInterceptors::configured(namespaces, Arc::new(WorkerAuth::default()), false)), Some(peer.clone()),

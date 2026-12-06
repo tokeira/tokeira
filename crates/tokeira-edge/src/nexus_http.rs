@@ -753,12 +753,7 @@ impl NexusHttpHandler {
 }
 
 fn namespace_id(namespace: &ResolvedNamespace) -> NamespaceId {
-    namespace
-        .namespace_id
-        .as_deref()
-        .and_then(|value| uuid::Uuid::parse_str(value).ok())
-        .map(NamespaceId)
-        .unwrap_or_else(|| crate::translate::to_internal::namespace_id_for(&namespace.name))
+    namespace.namespace_id
 }
 
 fn raw_segments(path: &str) -> Vec<String> {
@@ -2275,7 +2270,7 @@ mod tests {
             };
             let target = ResolvedTarget {
                 namespace: "default".to_owned(),
-                namespace_id: crate::translate::to_internal::namespace_id_for("default"),
+                namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
                 task_queue: "queue".to_owned(),
                 endpoint_name: None,
                 api_name: NAMESPACE_API,
@@ -2327,7 +2322,7 @@ mod tests {
     async fn authentication_failure_uses_nexus_unauthenticated_shape() {
         let namespaces = Arc::new(InMemoryNamespaceCache::new());
         namespaces
-            .insert(ResolvedNamespace::active("default"))
+            .insert(ResolvedNamespace::default())
             .await
             .expect("namespace");
         let handler = NexusHttpHandler::new(
@@ -2643,7 +2638,7 @@ mod tests {
             runtime.block_on(async move {
                 let namespaces = Arc::new(InMemoryNamespaceCache::new());
                 namespaces
-                    .insert(ResolvedNamespace::active("default"))
+                    .insert(ResolvedNamespace::default())
                     .await
                     .expect("namespace");
                 let broker = NexusTaskBroker::default();
@@ -2686,7 +2681,7 @@ mod tests {
                 prop_assert!(
                     broker
                         .poll(
-                            crate::translate::to_internal::namespace_id_for("default"),
+                            tokeira_types::DEFAULT_NAMESPACE_ID,
                             TaskQueueName("queue".to_owned()),
                             tokio::time::Duration::ZERO,
                         )

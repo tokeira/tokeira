@@ -171,6 +171,9 @@ fn repository_adapters_forward_every_declared_method() {
     )));
     declarations.extend(traits(include_str!("../../tokeira-projection/src/sink.rs")));
     declarations.extend(traits(include_str!(
+        "../../tokeira-storage/src/namespace.rs"
+    )));
+    declarations.extend(traits(include_str!(
         "../../tokeira-edge/src/namespace_cache.rs"
     )));
     declarations.extend(traits(include_str!(
@@ -222,6 +225,7 @@ fn repository_adapters_forward_every_declared_method() {
             "VisibilityStore",
             "ProjectionSink",
             "NamespaceCache",
+            "NamespaceRepository",
             "OperatorApi",
             "NexusEndpointStore"
         ]

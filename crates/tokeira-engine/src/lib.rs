@@ -15,6 +15,10 @@
 // The bootstrap facade wires many subsystems and accepts them as parameters.
 #![allow(clippy::too_many_arguments)]
 
+#[cfg(test)]
+use tokeira_edge::InMemoryNamespaceCache;
+use tokeira_storage::NamespaceRepository;
+
 use tokeira_kernel::deadline_after;
 
 use std::{
@@ -76,6 +80,8 @@ mod embedded_dsql_tests;
 pub mod harness;
 mod http_api_transport;
 mod listener;
+#[cfg(test)]
+mod namespace_tests;
 mod nexus_http_transport;
 mod node_claim;
 mod node_transport;
@@ -108,9 +114,9 @@ pub use tokeira_storage::dsql::{SchemaIncompatibility, SchemaIncompatibilityCate
 use tokeira_edge::{
     Authenticator, CacheBackedRouter, CallbackResponse, EdgeInterceptors, EdgeRoutingConfig,
     HistoryNotifyingRepository, HistoryWaitRegistry, HttpApiCatalog, HttpApiPolicy,
-    InMemoryNamespaceCache, InMemoryOperatorApi, InProcessGrpcService, LocalOnlyRouter,
-    LongPollConfig, LongPollGate, NamespaceCache, OperatorService, PendingQueryStore,
-    PollerRegistry, ResolvedNamespace, RoutingCache, ScopedWorkerSessionRegistry,
+    InMemoryOperatorApi, InProcessGrpcService, LocalOnlyRouter, LongPollConfig, LongPollGate,
+    NamespaceCache, OperatorService, PendingQueryStore, PollerRegistry,
+    RepositoryBackedNamespaceCache, ResolvedNamespace, RoutingCache, ScopedWorkerSessionRegistry,
     WorkerComputeNamespaceCatalogAdapter, WorkflowExecutionDescription, WorkflowService,
     conformance::{WireCoverageLayer, WireCoverageRecorder},
     grpc::{
@@ -121,7 +127,6 @@ use tokeira_edge::{
     nexus_http::MAX_NEXUS_PAYLOAD_BYTES,
     operator_service::{ClusterInfo, OperatorApi, SearchAttributeDefinition},
     run_routing_subscription,
-    translate::to_internal::namespace_id_for,
     workflow_service::{ExecutionResolver, WorkflowRuntimeApi},
 };
 pub use tokeira_edge::{InProcessGrpcRequest, InProcessGrpcResponse};
@@ -325,19 +330,24 @@ pub enum BootstrapNexusEndpointTarget {
     },
 }
 
-#[derive(Debug)]
 struct VisibilityRegistryOperatorApi<V> {
     inner: InMemoryOperatorApi,
     visibility_store: V,
     declared_search_attributes: Vec<(String, SearchAttrType)>,
+    namespaces: Arc<dyn NamespaceCache>,
 }
 
 impl<V> VisibilityRegistryOperatorApi<V> {
-    fn new(inner: InMemoryOperatorApi, visibility_store: V) -> Self {
+    fn new(
+        inner: InMemoryOperatorApi,
+        visibility_store: V,
+        namespaces: Arc<dyn NamespaceCache>,
+    ) -> Self {
         Self {
             inner,
             visibility_store,
             declared_search_attributes: Vec::new(),
+            namespaces,
         }
     }
 
@@ -374,7 +384,15 @@ where
         // successful AddSearchAttributes response cannot expose an attribute
         // that the visibility compiler still rejects.
         self.visibility_store
-            .register_attr(namespace_id_for(namespace), attr.name.clone(), attr_type)
+            .register_attr(
+                self.namespaces
+                    .get(namespace)
+                    .await?
+                    .with_context(|| format!("namespace {namespace} not found"))?
+                    .namespace_id,
+                attr.name.clone(),
+                attr_type,
+            )
             .await?;
         self.inner.upsert_search_attribute(namespace, attr).await
     }
@@ -390,18 +408,15 @@ where
     /// created namespace resolve predefined fields exactly as the bootstrapped
     /// `default` namespace does. Routed to the store, not `self.inner`, so the
     /// predefined set stays out of the user-visible catalog.
-    async fn seed_predefined_search_attributes(&self, namespace: &str) -> Result<()> {
-        tokeira_projection::seed_predefined_search_attributes(
-            &self.visibility_store,
-            namespace_id_for(namespace),
-        )
-        .await?;
+    async fn seed_predefined_search_attributes(&self, namespace_id: NamespaceId) -> Result<()> {
+        tokeira_projection::seed_predefined_search_attributes(&self.visibility_store, namespace_id)
+            .await?;
         // Resolve before register: the projection's idempotent registration does
         // not reject an existing key of another type. New namespaces get the same
         // declarations as namespaces present at startup.
         seed_declared_search_attributes(
             &self.visibility_store,
-            namespace_id_for(namespace),
+            namespace_id,
             &self.declared_search_attributes,
         )
         .await?;
@@ -409,16 +424,8 @@ where
     }
 }
 
-/// [`NexusNamespaceResolver`] backed by the edge namespace cache.
-///
-/// The runtime publisher needs a namespace's *name* where it holds only its
-/// [`NamespaceId`]: to tag the External-endpoint outbound Nexus metric with the
-/// originator's namespace, and to name the target namespace in the event that resolves an
-/// external signal or cancel request whose command named none. tokeira namespace ids are a
-/// non-invertible function of the name, so resolution scans the (small) registered set and
-/// matches `namespace_id_for(name)` — the inverse the runtime needs. Returns `None` when no
-/// registered namespace hashes to the id, leaving the metric unrecorded rather than
-/// mistagged, and the resolving event's name empty.
+/// Resolves names through the namespace registry's immutable-ID index, including
+/// renamed deletion records (`service/frontend/workflow_handler.go:1222 @ v1.31.0`).
 struct CacheNexusNamespaceResolver {
     namespaces: Arc<dyn NamespaceCache>,
 }
@@ -428,11 +435,9 @@ impl NexusNamespaceResolver for CacheNexusNamespaceResolver {
     async fn name_for_id(&self, namespace_id: NamespaceId) -> Result<Option<String>> {
         Ok(self
             .namespaces
-            .list_all()
+            .get_by_id(&namespace_id.0.to_string())
             .await?
-            .into_iter()
-            .map(|namespace| namespace.name)
-            .find(|name| namespace_id_for(name) == namespace_id))
+            .map(|namespace| namespace.name))
     }
 }
 
@@ -3462,6 +3467,9 @@ async fn build_dsql_stack(
     let chasm_node_repo = Arc::new(tokeira_storage::dsql::DsqlChasmNodeRepository::new(
         director.clone(),
     ));
+    let namespace_repository: Arc<dyn NamespaceRepository> = Arc::new(
+        tokeira_storage::dsql::DsqlNamespaceRepository::new(director.clone()),
+    );
     let task_queue_config_repository: Arc<dyn TaskQueueConfigRepository> = Arc::new(
         tokeira_storage::dsql::DsqlTaskQueueConfigRepository::new(director.clone()),
     );
@@ -3492,6 +3500,7 @@ async fn build_dsql_stack(
         worker_deployment_repository,
         worker_compute_repository,
         task_queue_config_repository,
+        namespace_repository,
         worker_task_provenance,
         projection_log,
         visibility_store.clone(),
@@ -3581,6 +3590,7 @@ async fn build_in_memory_stack_with_construction(
         .test_storage
         .clone()
         .unwrap_or((chasm_node_repo, visibility_store));
+    let namespace_repository: Arc<dyn NamespaceRepository> = Arc::new(store.clone());
     let worker_deployment_repository: Arc<dyn WorkerDeploymentRepository> = Arc::new(store.clone());
     let worker_task_provenance: Arc<dyn WorkerTaskProvenanceStore> = Arc::new(store.clone());
     let worker_compute_repository = effective_config.policy.worker_compute.enabled.then(|| {
@@ -3599,6 +3609,7 @@ async fn build_in_memory_stack_with_construction(
                 $deployments,
                 $compute,
                 $queues,
+                namespace_repository,
                 $provenance,
                 $log,
                 $visibility,
@@ -3860,6 +3871,7 @@ async fn build_service_stack_with_storage<R, L, S, V, F>(
     worker_deployment_repository: Arc<dyn WorkerDeploymentRepository>,
     worker_compute_repository: Option<Arc<dyn WorkerComputeRepository>>,
     task_queue_config_repository: Arc<dyn TaskQueueConfigRepository>,
+    namespace_repository: Arc<dyn NamespaceRepository>,
     worker_task_provenance: Arc<dyn WorkerTaskProvenanceStore>,
     projection_log: L,
     visibility_query_store: V,
@@ -3941,20 +3953,46 @@ where
         run_repository,
         history_waits.clone(),
     ));
-    let default_namespace = ResolvedNamespace::active("default");
-    let default_namespace_id = namespace_id_for("default");
+    let default_namespace = ResolvedNamespace::default();
 
-    // Bootstrap edge-facing namespace/operator state.
-    let namespaces = Arc::new(InMemoryNamespaceCache::new());
     #[cfg(any(test, feature = "test-support"))]
-    let namespaces: Arc<dyn NamespaceCache> = match store_hook.as_ref() {
+    let namespace_repository: Arc<dyn NamespaceRepository> = match store_hook.as_ref() {
         Some(hook) => Arc::new(tokeira_edge::store_hooks::HookedControlPlane::new(
-            namespaces,
+            namespace_repository,
             hook.clone(),
         )),
-        None => namespaces,
+        None => namespace_repository,
     };
-    namespaces.insert(default_namespace).await?;
+    let namespaces = Arc::new(
+        RepositoryBackedNamespaceCache::new(namespace_repository).with_clock(clock.clone()),
+    );
+    // Keep the compatibility ID for an upgraded store unless a retained
+    // tombstone already owns it. Reusing the name must never alias the runs
+    // being reclaimed; ordinary registration also allocates a fresh UUID
+    // (`service/frontend/namespace_handler.go:185 @ v1.31.0`).
+    if namespaces.load("default").await?.is_none() {
+        let default_namespace = if namespaces
+            .load_by_id(&default_namespace.namespace_id.0.to_string())
+            .await?
+            .is_some()
+        {
+            ResolvedNamespace::active("default")
+        } else {
+            default_namespace
+        };
+        namespaces.ensure_namespace(default_namespace).await?;
+    }
+    // The registry must include tombstones before serving. A failed enumeration
+    // aborts startup (`common/namespace/nsregistry/registry.go:223-227,542-553 @ v1.31.0`).
+    namespaces
+        .hydrate()
+        .await
+        .context("failed to hydrate namespaces")?;
+    let default_namespace_id = namespaces
+        .get("default")
+        .await?
+        .context("default namespace missing after hydration")?
+        .namespace_id;
     // The Nexus endpoint store is the single source of truth shared by runtime
     // dispatch resolution and the OperatorService endpoint-admin CRUD. Seeded empty;
     // endpoints are created at runtime via `CreateNexusEndpoint`.
@@ -4249,6 +4287,8 @@ where
         })
     });
     if background {
+        let namespace_refresh = namespaces.clone().spawn_refresh(background_cancel.clone());
+        let _namespace_refresh = engine_tasks.track_join(namespace_refresh);
         let task_queue_config_refresh = task_queue_config_store
             .clone()
             .spawn_refresh(background_cancel.clone());
@@ -4476,7 +4516,10 @@ where
         // `WorkflowRuntimeApi`; only the transport around the callback differs.
         spawn_nexus_callback_server(listener, callback_runtime, background_cancel.clone());
     }
-    let resolver = Arc::new(StoreExecutionResolver::new(repo.clone()));
+    let resolver = Arc::new(StoreExecutionResolver::new(
+        repo.clone(),
+        namespaces.clone(),
+    ));
     tokeira_projection::seed_predefined_search_attributes(
         &visibility_query_store,
         default_namespace_id,
@@ -4490,6 +4533,7 @@ where
         VisibilityRegistryOperatorApi::new(
             InMemoryOperatorApi::new("tokeira-local", tokeira_build_info::SERVER_VERSION),
             operator_visibility_store,
+            namespaces.clone(),
         )
         .with_declared_search_attributes(declared.clone()),
     );
@@ -4610,6 +4654,16 @@ where
     let operator_service = OperatorService::new(operator_api, interceptors)
         .with_nexus_endpoints(nexus_endpoint_admin)
         .with_namespace_deletion(namespaces.clone(), Arc::new(workflow_service.clone()));
+    if background {
+        let operator = operator_service.clone();
+        let cancel = background_cancel.clone();
+        let _namespace_deletions = engine_tasks.spawn(async move {
+            if let Err(error) = operator.resume_namespace_deletions(cancel).await {
+                tracing::error!(%error, "namespace deletion recovery failed");
+            }
+        });
+    }
+
     let production_nexus_authorizer = authorization.nexus;
     let nexus_http_authorizer: Arc<dyn tokeira_edge::nexus_http::NexusHttpAuthorizer> =
         match background
@@ -4762,7 +4816,7 @@ where
         for namespace in namespaces.list_all().await? {
             seed_declared_search_attributes(
                 &visibility_query_store,
-                namespace_id_for(&namespace.name),
+                namespace.namespace_id,
                 &declared,
             )
             .await
@@ -5316,7 +5370,7 @@ async fn build_nexus_endpoint_store_with_identities(
                 })?;
                 NexusEndpointSpecTarget::Worker {
                     namespace_name: namespace.name.clone(),
-                    namespace_id: namespace_id_for(&namespace.name).0.to_string(),
+                    namespace_id: namespace.namespace_id.0.to_string(),
                     task_queue,
                 }
             }
@@ -5610,18 +5664,17 @@ impl ConnectionBudgetApplier for DsqlConnectionBudgetApplier {
     }
 }
 
-/// Resolves executions and builds describe responses straight from the run
-/// repository. The namespace is taken from each request (via `namespace_id_for`),
-/// not bound at construction — a single server serves every namespace, so freezing
-/// it to one (e.g. `default`) would make query/describe miss every other namespace's
-/// runs while history (which derives the namespace per request) still found them.
+/// Resolves each request name through the registry before looking up its runs
+/// (`service/frontend/workflow_handler.go:546,915 @ v1.31.0`). Names are mutable;
+/// repository keys always use the immutable ID from that record.
 struct StoreExecutionResolver<R> {
     repo: Arc<R>,
+    namespaces: Arc<dyn NamespaceCache>,
 }
 
 impl<R> StoreExecutionResolver<R> {
-    fn new(repo: Arc<R>) -> Self {
-        Self { repo }
+    fn new(repo: Arc<R>, namespaces: Arc<dyn NamespaceCache>) -> Self {
+        Self { repo, namespaces }
     }
 }
 
@@ -5665,7 +5718,10 @@ where
         namespace: &str,
         workflow_id: &str,
     ) -> Result<Option<tokeira_types::RunKey>> {
-        let namespace_id = namespace_id_for(namespace);
+        let Some(namespace) = self.namespaces.get(namespace).await? else {
+            return Ok(None);
+        };
+        let namespace_id = namespace.namespace_id;
         let result = self
             .repo
             .resolve_execution(&ExecutionRef {
@@ -5688,7 +5744,10 @@ where
         workflow_id: &str,
         run_id: Option<tokeira_types::RunId>,
     ) -> Result<Option<WorkflowExecutionDescription>> {
-        let namespace_id = namespace_id_for(namespace);
+        let Some(namespace) = self.namespaces.get(namespace).await? else {
+            return Ok(None);
+        };
+        let namespace_id = namespace.namespace_id;
         let run_key = match self
             .repo
             .resolve_execution(&ExecutionRef {
@@ -5748,7 +5807,7 @@ where
                     );
                 }
                 Ok(Some(WorkflowExecutionDescription {
-                    namespace: namespace.to_string(),
+                    namespace: namespace.name.clone(),
                     workflow_id: state.workflow_id.0,
                     run_key: state.run_key,
                     run_id: state.run_id,
@@ -7406,7 +7465,7 @@ mod tests {
     async fn build_nexus_endpoint_store_resolves_worker_namespace_names() {
         let cache = InMemoryNamespaceCache::new();
         let namespace = ResolvedNamespace::active("payments");
-        let namespace_id = namespace_id_for("payments");
+        let namespace_id = namespace.namespace_id;
         cache.insert(namespace).await.expect("namespace insert");
 
         let store = build_nexus_endpoint_store(

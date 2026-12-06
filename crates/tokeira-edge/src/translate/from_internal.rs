@@ -449,7 +449,7 @@ mod tests {
         fn activity_response_uses_namespace_name_not_stable_id(
             namespace in "[a-z][a-z0-9-]{0,31}"
         ) {
-            let namespace_id = crate::translate::to_internal::namespace_id_for(&namespace);
+            let namespace_id = crate::namespace_cache::ResolvedNamespace::active(&namespace).namespace_id;
             let response = poll_activity_response(
                 started_activity_task(),
                 namespace_id,

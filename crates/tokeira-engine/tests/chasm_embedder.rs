@@ -32,7 +32,7 @@ use tokeira_engine::{
         PureTaskHandler, RegistryBuilder, RootComponent, ScheduledTask, SearchAttrKind,
         SearchAttrValue, SearchAttributeDef, SearchAttributeProvider, SearchAttributes,
         SideEffectExecutor, SideEffectTaskHandler, Task, TaskId, TaskKind, TaskOutcome,
-        TaskValidity, TerminateReason, VisibilityContributor, VisibilitySnapshot, namespace_id_for,
+        TaskValidity, TerminateReason, VisibilityContributor, VisibilitySnapshot,
         task_type_id_for_fqn,
     },
 };
@@ -286,7 +286,7 @@ async fn a_library_builds_and_runs_against_the_engine_alone() {
         .await
         .unwrap();
     let counter = engine.chasm::<Counter>().unwrap();
-    let namespace = namespace_id_for("default");
+    let namespace = tokeira_engine::chasm::DEFAULT_NAMESPACE_ID;
     let key = ExecutionKey::new(
         namespace.0.to_string(),
         "counter-1",

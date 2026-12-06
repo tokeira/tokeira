@@ -184,7 +184,7 @@ mod tests {
     async fn test_handler() -> Arc<NexusHttpHandler> {
         let namespaces = Arc::new(InMemoryNamespaceCache::new());
         namespaces
-            .insert(ResolvedNamespace::active("default"))
+            .insert(ResolvedNamespace::default())
             .await
             .expect("namespace");
         Arc::new(NexusHttpHandler::new(

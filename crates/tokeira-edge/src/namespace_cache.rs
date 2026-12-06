@@ -1,7 +1,7 @@
 //! Edge namespace registry used for admission and namespace metadata responses.
 //!
-//! Records retain caller metadata across updates and deletion renames; the in-memory
-//! implementation replaces each complete record under its current name.
+//! Management reads persistence directly; admission uses a reconstructible per-node
+//! view (`service/frontend/namespace_handler.go:282,325,351-358 @ v1.31.0`).
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -13,9 +13,12 @@ use async_trait::async_trait;
 use tokeira_runtime::{
     WorkerComputeCatalogError, WorkerComputeNamespace, WorkerComputeNamespaceCatalog,
 };
+use tokeira_storage::{NamespaceWriteError, StoredNamespace};
 use tokeira_types::NamespaceId;
 use tokio::sync::RwLock;
-use uuid::Uuid;
+
+mod repository;
+pub use repository::*;
 
 /// Default per-namespace workflow-execution retention, in seconds (24h). Tokeira's
 /// scoped namespace model applies this when a `RegisterNamespace` request omits a
@@ -44,52 +47,107 @@ pub struct ResolvedNamespace {
     /// omitted keys are never removed (`service/frontend/namespace_handler.go:184-191,
     /// 426-430, 930-942 @ v1.31.0`).
     pub data: BTreeMap<String, String>,
-    pub namespace_id: Option<String>,
+    /// Immutable ID from the namespace record, allocated at registration
+    /// (`service/frontend/namespace_handler.go:185 @ v1.31.0`).
+    pub namespace_id: NamespaceId,
+    /// Repository revision used for conditional management writes.
+    pub revision: u64,
     pub is_global: bool,
     pub visibility_enabled: bool,
     pub deleted: bool,
+    /// Requested delay after execution reclaim, persisted when marking deleted
+    /// (`service/worker/deletenamespace/reclaimresources/workflow.go:178-193 @ v1.31.0`).
+    pub delete_delay: time::Duration,
+    /// Earliest record removal, set once with a revision check after reclaim.
+    /// Recovery retains this deadline rather than restarting the delay
+    /// (`service/worker/deletenamespace/reclaimresources/workflow.go:175-200 @ v1.31.0`).
+    pub remove_after: Option<time::OffsetDateTime>,
+
     /// Workflow-execution retention period for this namespace, echoed on
     /// `DescribeNamespace`/`ListNamespaces`. Set from the `RegisterNamespace`
     /// request (or [`DEFAULT_NAMESPACE_RETENTION_SECONDS`] when omitted).
     pub retention: time::Duration,
 }
 
+impl Default for ResolvedNamespace {
+    fn default() -> Self {
+        Self {
+            namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
+            ..Self::active("default")
+        }
+    }
+}
+
 impl ResolvedNamespace {
+    /// Construct metadata with a fresh registration ID. Bootstrap uses `Default`
+    /// to preserve the established default namespace identity.
     pub fn active(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             description: String::new(),
             owner_email: String::new(),
             data: BTreeMap::new(),
-            namespace_id: None,
+            namespace_id: NamespaceId::new(),
+            revision: 0,
             is_global: false,
             visibility_enabled: true,
             deleted: false,
+            delete_delay: time::Duration::ZERO,
+            remove_after: None,
             retention: time::Duration::seconds(DEFAULT_NAMESPACE_RETENTION_SECONDS),
         }
     }
 }
 
+/// Namespace admission registry and direct management access.
+///
+/// Management reads bypass the admission view, matching
+/// `service/frontend/namespace_handler.go:282,325,351-358 @ v1.31.0`.
 #[async_trait]
 pub trait NamespaceCache: Send + Sync + 'static {
+    /// Read persistence by name without consulting the admission cache.
+    async fn load(&self, name: &str) -> Result<Option<ResolvedNamespace>> {
+        self.get(name).await
+    }
+
+    /// Read persistence by ID without consulting the admission cache.
+    async fn load_by_id(&self, namespace_id: &str) -> Result<Option<ResolvedNamespace>> {
+        self.get_by_id(namespace_id).await
+    }
+
+    /// Create atomically and publish the committed record to this node.
+    async fn create(&self, namespace: ResolvedNamespace) -> Result<()> {
+        let _ = namespace;
+        Err(anyhow!("namespace creation is not supported"))
+    }
+
+    /// Replace only at the read revision and publish after commit.
+    async fn replace(
+        &self,
+        namespace: ResolvedNamespace,
+        expected_revision: u64,
+    ) -> Result<ResolvedNamespace> {
+        let _ = (namespace, expected_revision);
+        Err(anyhow!(
+            "conditional namespace replacement is not supported"
+        ))
+    }
+
     /// Resolve a namespace by its current name.
     async fn get(&self, name: &str) -> Result<Option<ResolvedNamespace>>;
 
     /// Resolve a namespace by stable ID, including a deleted-name tombstone.
     ///
-    /// The default scans the small edge registry and derives IDs for legacy entries
-    /// that predate explicit `namespace_id` population.
+    /// Test registries may scan their records; production uses its ID index.
     async fn get_by_id(&self, namespace_id: &str) -> Result<Option<ResolvedNamespace>> {
-        Ok(self.list_all().await?.into_iter().find(|namespace| {
-            namespace.namespace_id.as_deref() == Some(namespace_id)
-                || crate::translate::to_internal::namespace_id_for(&namespace.name)
-                    .0
-                    .to_string()
-                    == namespace_id
-        }))
+        Ok(self
+            .list_all()
+            .await?
+            .into_iter()
+            .find(|namespace| namespace.namespace_id.0.to_string() == namespace_id))
     }
 
-    /// Return every namespace record, including deleted-name tombstones.
+    /// Read every record from persistence, including deleted-name tombstones.
     async fn list_all(&self) -> Result<Vec<ResolvedNamespace>>;
 
     /// Insert or replace a namespace record under its current name.
@@ -103,6 +161,13 @@ pub trait NamespaceCache: Send + Sync + 'static {
     async fn replace_name(&self, current_name: &str, namespace: ResolvedNamespace) -> Result<()> {
         let _ = (current_name, namespace);
         Err(anyhow!("atomic namespace rename is not supported"))
+    }
+
+    /// Remove by immutable ID after reclaim. A missing record is already done;
+    /// a later registration reusing its name must never be removed.
+    async fn remove_by_id(&self, namespace_id: NamespaceId) -> Result<()> {
+        let _ = namespace_id;
+        Err(anyhow!("namespace removal by ID is not supported"))
     }
 
     /// Remove and return a namespace record by its current name.
@@ -157,16 +222,8 @@ impl WorkerComputeNamespaceCatalog for WorkerComputeNamespaceCatalogAdapter {
             .into_iter()
             .filter(|namespace| !namespace.deleted)
             .map(|namespace| {
-                let namespace_id = namespace
-                    .namespace_id
-                    .as_deref()
-                    .map(parse_namespace_id)
-                    .transpose()?
-                    .unwrap_or_else(|| {
-                        crate::translate::to_internal::namespace_id_for(&namespace.name)
-                    });
                 Ok(WorkerComputeNamespace {
-                    namespace_id,
+                    namespace_id: namespace.namespace_id,
                     name: namespace.name,
                 })
             })
@@ -194,14 +251,6 @@ impl WorkerComputeNamespaceCatalog for WorkerComputeNamespaceCatalogAdapter {
     }
 }
 
-fn parse_namespace_id(value: &str) -> Result<NamespaceId, WorkerComputeCatalogError> {
-    Uuid::parse_str(value)
-        .map(NamespaceId)
-        .map_err(|error| WorkerComputeCatalogError {
-            message: format!("invalid durable namespace ID: {error}"),
-        })
-}
-
 fn worker_compute_catalog_error(error: anyhow::Error) -> WorkerComputeCatalogError {
     WorkerComputeCatalogError {
         message: error.to_string(),
@@ -216,6 +265,47 @@ impl InMemoryNamespaceCache {
 
 #[async_trait]
 impl NamespaceCache for InMemoryNamespaceCache {
+    async fn create(&self, mut namespace: ResolvedNamespace) -> Result<()> {
+        let mut inner = self.inner.write().await;
+        if inner.contains_key(&namespace.name) {
+            return Err(NamespaceWriteError::NameExists(namespace.name).into());
+        }
+        let id = namespace.to_stored()?.namespace_id;
+        if inner
+            .values()
+            .any(|ns| ns.to_stored().is_ok_and(|record| record.namespace_id == id))
+        {
+            return Err(NamespaceWriteError::IdExists(id).into());
+        }
+        namespace.revision = 1;
+        inner.insert(namespace.name.clone(), namespace);
+        Ok(())
+    }
+
+    async fn replace(
+        &self,
+        mut namespace: ResolvedNamespace,
+        expected_revision: u64,
+    ) -> Result<ResolvedNamespace> {
+        let mut inner = self.inner.write().await;
+        let id = namespace.to_stored()?.namespace_id;
+        let old_name = inner
+            .values()
+            .find(|ns| ns.to_stored().is_ok_and(|record| record.namespace_id == id))
+            .filter(|ns| ns.revision == expected_revision)
+            .map(|ns| ns.name.clone())
+            .ok_or(NamespaceWriteError::Conflict)?;
+        if old_name != namespace.name && inner.contains_key(&namespace.name) {
+            return Err(NamespaceWriteError::NameExists(namespace.name).into());
+        }
+        namespace.revision = expected_revision
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("namespace revision overflow"))?;
+        inner.remove(&old_name);
+        inner.insert(namespace.name.clone(), namespace.clone());
+        Ok(namespace)
+    }
+
     async fn get(&self, name: &str) -> Result<Option<ResolvedNamespace>> {
         Ok(self.inner.read().await.get(name).cloned())
     }
@@ -236,8 +326,54 @@ impl NamespaceCache for InMemoryNamespaceCache {
         Ok(())
     }
 
+    async fn remove_by_id(&self, namespace_id: NamespaceId) -> Result<()> {
+        self.inner
+            .write()
+            .await
+            .retain(|_, namespace| namespace.namespace_id != namespace_id);
+        Ok(())
+    }
+
     async fn remove(&self, name: &str) -> Result<Option<ResolvedNamespace>> {
         Ok(self.inner.write().await.remove(name))
+    }
+}
+
+impl ResolvedNamespace {
+    fn to_stored(&self) -> Result<StoredNamespace> {
+        Ok(StoredNamespace {
+            namespace_id: self.namespace_id,
+            name: self.name.clone(),
+            description: self.description.clone(),
+            owner_email: self.owner_email.clone(),
+            data: self.data.clone(),
+            is_global: self.is_global,
+            visibility_enabled: self.visibility_enabled,
+            deleted: self.deleted,
+            delete_delay: self.delete_delay,
+            remove_after: self.remove_after,
+            retention: self.retention,
+            revision: self.revision,
+        })
+    }
+}
+
+impl From<StoredNamespace> for ResolvedNamespace {
+    fn from(record: StoredNamespace) -> Self {
+        Self {
+            namespace_id: record.namespace_id,
+            name: record.name,
+            description: record.description,
+            owner_email: record.owner_email,
+            data: record.data,
+            is_global: record.is_global,
+            visibility_enabled: record.visibility_enabled,
+            deleted: record.deleted,
+            delete_delay: record.delete_delay,
+            remove_after: record.remove_after,
+            retention: record.retention,
+            revision: record.revision,
+        }
     }
 }
 
@@ -253,17 +389,17 @@ mod worker_compute_tests {
         for namespace in [
             ResolvedNamespace {
                 name: "second".to_owned(),
-                namespace_id: Some(second.0.to_string()),
+                namespace_id: second,
                 ..ResolvedNamespace::active("second")
             },
             ResolvedNamespace {
                 name: "first".to_owned(),
-                namespace_id: Some(first.0.to_string()),
+                namespace_id: first,
                 ..ResolvedNamespace::active("first")
             },
             ResolvedNamespace {
                 name: "deleted".to_owned(),
-                namespace_id: Some(NamespaceId::new().0.to_string()),
+                namespace_id: NamespaceId::new(),
                 deleted: true,
                 ..ResolvedNamespace::active("deleted")
             },

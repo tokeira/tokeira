@@ -50,7 +50,7 @@ impl SharedPollRuntime {
 
     async fn publish(&self) {
         let queue = tokeira_types::QueueKey {
-            namespace_id: crate::translate::to_internal::namespace_id_for("default"),
+            namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
             task_queue: TaskQueueName(QUEUE.into()),
             task_kind: tokeira_types::TaskKind::Activity,
             deployment: None,

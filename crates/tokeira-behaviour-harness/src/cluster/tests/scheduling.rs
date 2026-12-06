@@ -391,7 +391,7 @@ async fn exhaustive_schedules_visit_every_alternative_once() {
     for (eligible, visited) in branches.values() {
         assert_eq!(*visited, (0..eligible.len() as u32).collect());
     }
-    assert_eq!(exploration.runs.len(), 182);
+    assert_eq!(exploration.runs.len(), 50);
 }
 
 #[tokio::test(start_paused = true)]

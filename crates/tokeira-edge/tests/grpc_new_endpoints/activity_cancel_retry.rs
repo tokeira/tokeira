@@ -162,7 +162,7 @@ async fn cancellation_waits_for_failed_activity(by_id: bool) {
     .await;
     let run_key = store
         .resolve_execution(&ExecutionRef {
-            namespace_id: namespace_id_for("default"),
+            namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
             workflow_id: WorkflowId("cancel-retry".into()),
             run_id: None,
         })
@@ -355,7 +355,7 @@ async fn started_activity() -> (
     assert!(!activity.task_token.is_empty());
     let run_key = store
         .resolve_execution(&ExecutionRef {
-            namespace_id: namespace_id_for("default"),
+            namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
             workflow_id: WorkflowId("cancel-retry".into()),
             run_id: None,
         })

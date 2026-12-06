@@ -865,13 +865,10 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 pub fn broker_queue(
-    namespace: &str,
+    namespace_id: tokeira_types::NamespaceId,
     task_queue: &str,
 ) -> (tokeira_types::NamespaceId, TaskQueueName) {
-    (
-        crate::translate::to_internal::namespace_id_for(namespace),
-        TaskQueueName(task_queue.to_string()),
-    )
+    (namespace_id, TaskQueueName(task_queue.to_string()))
 }
 
 #[cfg(test)]

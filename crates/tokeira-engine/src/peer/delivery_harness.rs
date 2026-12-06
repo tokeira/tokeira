@@ -516,7 +516,7 @@ async fn node_with_activity<R: RunRepository + 'static>(
     );
     let namespaces = Arc::new(InMemoryNamespaceCache::new());
     namespaces
-        .insert(ResolvedNamespace::active("default"))
+        .insert(ResolvedNamespace::default())
         .await
         .unwrap();
     let policy = Arc::new(WorkerPolicy::default());
@@ -726,12 +726,12 @@ pub(super) fn request(index: u32, clock: &TestClock) -> StartRequest {
         request_id: tokeira_edge::request_id::RequestId::new("integration"),
         claims: None,
         auth_principal: None,
-        namespace: None,
+        namespace: Some(tokeira_edge::ResolvedNamespace::default()),
         received_at: clock.now(),
         is_long_poll: false,
     };
     let mut request =
-        tokeira_edge::translate::to_internal::start_request(dto, &context, clock.now());
+        tokeira_edge::translate::to_internal::start_request(dto, &context, clock.now()).unwrap();
     let queue = normal_queue(&request);
     request.workflow_id = (0..100)
         .map(|n| tokeira_types::WorkflowId(format!("integration-{index}-{n}")))

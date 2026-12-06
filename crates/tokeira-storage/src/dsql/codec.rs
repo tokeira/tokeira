@@ -28,11 +28,12 @@ pub use crate::codec::{
     reset_history_batches,
 };
 use crate::{
-    StoredTaskQueueConfig, StoredTaskQueueConfigKind, StoredTaskQueueConfigMetadata,
-    StoredWorkerDeployment, WorkerComputeControllerRecord,
+    StoredNamespace, StoredTaskQueueConfig, StoredTaskQueueConfigKind,
+    StoredTaskQueueConfigMetadata, StoredWorkerDeployment, WorkerComputeControllerRecord,
 };
 
 const TASK_QUEUE_CONFIG_DOCUMENT_VERSION: u32 = 1;
+const NAMESPACE_DOCUMENT_VERSION: u32 = 1;
 
 /// Postcard's encoded empty sequence retained for the locked `projection_log.ops_data` column.
 ///
@@ -53,6 +54,24 @@ struct TaskQueueConfigDocument {
     fairness_key_rate_limit_default: Option<f32>,
     fairness_key_rate_limit_metadata: Option<StoredTaskQueueConfigMetadata>,
     fairness_weight_overrides: BTreeMap<String, f32>,
+}
+
+/// Versioned `namespace.record_data`, so the stored record can evolve.
+#[derive(Serialize, serde::Deserialize)]
+struct NamespaceDocument {
+    version: u32,
+    namespace_id: tokeira_types::NamespaceId,
+    name: String,
+    description: String,
+    owner_email: String,
+    data: BTreeMap<String, String>,
+    is_global: bool,
+    visibility_enabled: bool,
+    deleted: bool,
+    delete_delay: time::Duration,
+    remove_after: Option<time::OffsetDateTime>,
+    retention: time::Duration,
+    revision: u64,
 }
 
 /// Encode a persisted value with postcard.
@@ -193,6 +212,57 @@ fn validate_task_queue_config(record: &StoredTaskQueueConfig) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Serialize one complete namespace record.
+pub fn encode_namespace(record: &StoredNamespace) -> Result<Vec<u8>> {
+    ensure!(
+        record.revision > 0,
+        "stored namespace revision must be positive"
+    );
+    encode(&NamespaceDocument {
+        version: NAMESPACE_DOCUMENT_VERSION,
+        namespace_id: record.namespace_id,
+        name: record.name.clone(),
+        description: record.description.clone(),
+        owner_email: record.owner_email.clone(),
+        data: record.data.clone(),
+        is_global: record.is_global,
+        visibility_enabled: record.visibility_enabled,
+        deleted: record.deleted,
+        delete_delay: record.delete_delay,
+        remove_after: record.remove_after,
+        retention: record.retention,
+        revision: record.revision,
+    })
+}
+
+/// Deserialize and validate one complete namespace record.
+pub fn decode_namespace(bytes: &[u8]) -> Result<StoredNamespace> {
+    let document: NamespaceDocument = decode(bytes)?;
+    ensure!(
+        document.version == NAMESPACE_DOCUMENT_VERSION,
+        "unsupported namespace document version {}",
+        document.version
+    );
+    ensure!(
+        document.revision > 0,
+        "stored namespace revision must be positive"
+    );
+    Ok(StoredNamespace {
+        namespace_id: document.namespace_id,
+        name: document.name,
+        description: document.description,
+        owner_email: document.owner_email,
+        data: document.data,
+        is_global: document.is_global,
+        visibility_enabled: document.visibility_enabled,
+        deleted: document.deleted,
+        delete_delay: document.delete_delay,
+        remove_after: document.remove_after,
+        retention: document.retention,
+        revision: document.revision,
+    })
 }
 
 /// Serialize one namespace Workflow Rule record.
@@ -480,6 +550,66 @@ mod tests {
                 .contains("revision must be positive")
         );
         assert!(decode_task_queue_config(&zero_revision[..zero_revision.len() / 2]).is_err());
+    }
+
+    #[test]
+    fn namespace_codec_round_trips_and_rejects_bad_version_revision_and_truncation() {
+        let record = StoredNamespace {
+            namespace_id: NamespaceId(Uuid::from_u128(7)),
+            name: "orders-deleted-1a2b3".to_owned(),
+            description: " kept verbatim ".to_owned(),
+            owner_email: "not an address".to_owned(),
+            data: BTreeMap::from([("k".to_owned(), String::new())]),
+            is_global: false,
+            visibility_enabled: true,
+            deleted: true,
+            delete_delay: time::Duration::seconds(17),
+            remove_after: Some(time::OffsetDateTime::UNIX_EPOCH),
+            retention: time::Duration::new(86_400, 5),
+            revision: 3,
+        };
+        let encoded = encode_namespace(&record).unwrap();
+        assert_eq!(decode_namespace(&encoded).unwrap(), record);
+        assert!(decode_namespace(&encoded[..encoded.len() / 2]).is_err());
+        assert!(
+            encode_namespace(&StoredNamespace {
+                revision: 0,
+                ..record.clone()
+            })
+            .unwrap_err()
+            .to_string()
+            .contains("revision must be positive")
+        );
+
+        let document = |version, revision| NamespaceDocument {
+            version,
+            namespace_id: record.namespace_id,
+            name: record.name.clone(),
+            description: record.description.clone(),
+            owner_email: record.owner_email.clone(),
+            data: record.data.clone(),
+            is_global: record.is_global,
+            visibility_enabled: record.visibility_enabled,
+            deleted: record.deleted,
+            delete_delay: record.delete_delay,
+            remove_after: record.remove_after,
+            retention: record.retention,
+            revision,
+        };
+        let future = encode(&document(NAMESPACE_DOCUMENT_VERSION + 1, 3)).unwrap();
+        assert!(
+            decode_namespace(&future)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported namespace document version")
+        );
+        let zero_revision = encode(&document(NAMESPACE_DOCUMENT_VERSION, 0)).unwrap();
+        assert!(
+            decode_namespace(&zero_revision)
+                .unwrap_err()
+                .to_string()
+                .contains("revision must be positive")
+        );
     }
 
     #[test]

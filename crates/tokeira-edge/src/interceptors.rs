@@ -1059,6 +1059,17 @@ pub struct EdgeContext {
 }
 
 impl EdgeContext {
+    /// Immutable identity from namespace-scoped admission; translation must not
+    /// derive identity from a name (`service/frontend/workflow_handler.go:546,
+    /// 715,915 @ v1.31.0`). Missing admission returns an internal error so that a
+    /// handler wiring defect fails only this request, even with abort-on-panic.
+    pub fn namespace_id(&self) -> EdgeResult<NamespaceId> {
+        self.namespace
+            .as_ref()
+            .map(|namespace| namespace.namespace_id)
+            .ok_or_else(|| EdgeError::Internal("request had no admitted namespace".to_owned()))
+    }
+
     /// Return the authenticated identity in the transport-neutral form carried
     /// by authoritative requests.
     ///
@@ -1337,7 +1348,10 @@ impl EdgeInterceptors {
         let namespace = match namespace_name.filter(|_| {
             !matches!(
                 action,
-                Action::RegisterNamespace | Action::DescribeNamespace | Action::UpdateNamespace
+                Action::RegisterNamespace
+                    | Action::DescribeNamespace
+                    | Action::UpdateNamespace
+                    | Action::DeleteNamespace
             )
         }) {
             Some(name) => {
@@ -1522,7 +1536,7 @@ impl EdgeInterceptors {
         }
         let namespace = self
             .namespaces
-            .get_by_id(namespace_id)
+            .load_by_id(namespace_id)
             .await
             .map_err(EdgeError::from)?
             .ok_or_else(|| EdgeError::NamespaceNotFound(namespace_id.to_owned()))?;
@@ -1737,12 +1751,7 @@ pub(crate) fn validate_task_token_namespace(
     let namespace = context.namespace.as_ref().ok_or_else(|| {
         EdgeError::Internal("namespace-scoped admission returned no namespace".to_owned())
     })?;
-    let request_namespace_id = namespace.namespace_id.clone().unwrap_or_else(|| {
-        crate::translate::to_internal::namespace_id_for(&namespace.name)
-            .0
-            .to_string()
-    });
-    if request_namespace_id != token_namespace_id.0.to_string() {
+    if namespace.namespace_id != token_namespace_id {
         return Err(EdgeError::BadRequest(
             "Operation requested with a token from a different namespace.".to_owned(),
         ));
@@ -2144,7 +2153,7 @@ mod tests {
         let namespaces = Arc::new(crate::namespace_cache::InMemoryNamespaceCache::new());
         namespaces
             .insert(ResolvedNamespace {
-                namespace_id: Some(namespace_id.0.to_string()),
+                namespace_id,
                 ..ResolvedNamespace::active("payments")
             })
             .await
@@ -2204,7 +2213,7 @@ mod tests {
         let namespaces = Arc::new(crate::namespace_cache::InMemoryNamespaceCache::new());
         namespaces
             .insert(ResolvedNamespace {
-                namespace_id: Some(namespace_id.0.to_string()),
+                namespace_id,
                 ..ResolvedNamespace::active("payments")
             })
             .await
@@ -2243,7 +2252,7 @@ mod tests {
         let namespaces = Arc::new(crate::namespace_cache::InMemoryNamespaceCache::new());
         namespaces
             .insert(ResolvedNamespace {
-                namespace_id: Some(request_namespace_id.0.to_string()),
+                namespace_id: request_namespace_id,
                 ..ResolvedNamespace::active("payments")
             })
             .await

@@ -23,7 +23,6 @@ use std::{
 use anyhow::{Context as _, bail, ensure};
 use tokeira_edge::{
     CacheBackedRouter, EdgeRouter as _, RouteTarget, RoutingCache, subscribe_routing_once,
-    translate::to_internal::namespace_id_for,
 };
 use tokeira_proto::{
     common::{ActivityType, RetryPolicy, WorkflowExecution, WorkflowType},
@@ -856,14 +855,18 @@ async fn pick_queue(
     for index in 0..256 {
         let queue = format!("turmoil-queue-{index}");
         let RouteTarget::Remote { target } = router
-            .route_task_queue(NAMESPACE, &queue, TaskKind::Activity)
+            .route_task_queue(
+                tokeira_types::DEFAULT_NAMESPACE_ID,
+                &queue,
+                TaskKind::Activity,
+            )
             .await?
         else {
             bail!("the edge routed {queue} to an outside node id");
         };
         let edge_host = target.split(':').next().unwrap_or_default().to_owned();
         let home = bundle_for_partition(
-            workflow_queue_partition(namespace_id_for(NAMESPACE), &queue, PARTITIONS),
+            workflow_queue_partition(tokeira_types::DEFAULT_NAMESPACE_ID, &queue, PARTITIONS),
             BUNDLES,
         );
         let home_host = owner_host(snapshot, home)
@@ -904,7 +907,7 @@ fn pick_workflow(
         let workflow_id = format!("{prefix}-{index}");
         let (_, endpoint, _) = routing
             .resolve_execution_home(
-                namespace_id_for(NAMESPACE),
+                tokeira_types::DEFAULT_NAMESPACE_ID,
                 &WorkflowId(workflow_id.clone()),
             )
             .context("a settled placement routes every workflow")?;

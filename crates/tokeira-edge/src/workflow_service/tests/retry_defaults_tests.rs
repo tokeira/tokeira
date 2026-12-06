@@ -71,10 +71,7 @@ async fn fixture() -> (
     runtime.shutdown_nexus_timeout_scanner().await.unwrap();
     let runtime = Arc::new(runtime);
     let cache = Arc::new(InMemoryNamespaceCache::new());
-    cache
-        .insert(ResolvedNamespace::active("default"))
-        .await
-        .unwrap();
+    cache.insert(ResolvedNamespace::default()).await.unwrap();
     let service = WorkflowService::new(
         Arc::new(RuntimeAdapter::new(runtime.clone())),
         Arc::new(NoopResolver),
@@ -164,7 +161,7 @@ fn defaulted_policy() -> RetryPolicy {
 
 fn queue() -> QueueKey {
     QueueKey {
-        namespace_id: namespace_id_for("default"),
+        namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
         task_queue: TaskQueueName("queue".into()),
         task_kind: TaskKind::Workflow,
         deployment: None,
@@ -248,7 +245,7 @@ async fn command_run(child: bool, policy: Option<RetryPolicy>, check_history: bo
         request_id: crate::request_id::RequestId::new("start"),
         claims: None,
         auth_principal: None,
-        namespace: None,
+        namespace: Some(crate::namespace_cache::ResolvedNamespace::default()),
         received_at: clock.now(),
         is_long_poll: false,
     };
@@ -256,7 +253,8 @@ async fn command_run(child: bool, policy: Option<RetryPolicy>, check_history: bo
         start_request_to_edge(wire_start()).unwrap(),
         &context,
         clock.now(),
-    );
+    )
+    .unwrap();
     let parent = start.run_key;
     runtime.start_workflow(start).await.unwrap();
     let task = poll(&runtime).await.unwrap();
@@ -496,6 +494,7 @@ async fn scheduled_retry_defaults(updated: bool, engine: bool) {
                 schedule: Some(schedule(if updated { None } else { policy.clone() })),
                 ..Default::default()
             },
+            tokeira_types::DEFAULT_NAMESPACE_ID,
             clock.now(),
         )
         .unwrap();
@@ -509,6 +508,7 @@ async fn scheduled_retry_defaults(updated: bool, engine: bool) {
                         schedule: Some(schedule(policy.clone())),
                         ..Default::default()
                     },
+                    tokeira_types::DEFAULT_NAMESPACE_ID,
                     clock.now(),
                 )
                 .unwrap();
@@ -523,7 +523,7 @@ async fn scheduled_retry_defaults(updated: bool, engine: bool) {
             tokeira_runtime::trigger_schedule_action(
                 &service.schedule_store,
                 &runtime,
-                namespace_id_for("default"),
+                tokeira_types::DEFAULT_NAMESPACE_ID,
                 &id,
                 clock.now(),
                 clock.now(),
@@ -533,7 +533,7 @@ async fn scheduled_retry_defaults(updated: bool, engine: bool) {
         } else {
             service
                 .trigger_scheduled_workflow(
-                    namespace_id_for("default"),
+                    tokeira_types::DEFAULT_NAMESPACE_ID,
                     &id,
                     clock.now(),
                     clock.now(),
@@ -554,7 +554,7 @@ async fn scheduled_retry_defaults(updated: bool, engine: bool) {
         );
         let entry = service
             .schedule_store
-            .describe(namespace_id_for("default"), &id)
+            .describe(tokeira_types::DEFAULT_NAMESPACE_ID, &id)
             .unwrap();
         let stored = entry.action.start_workflow.retry_policy;
         assert_eq!(

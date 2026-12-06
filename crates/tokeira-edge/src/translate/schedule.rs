@@ -32,8 +32,6 @@ use tokeira_types::{
 };
 use tonic::Status;
 
-use crate::translate::to_internal::namespace_id_for;
-
 /// v1.31.0 limits each repeated spec field in the ListSchedules memo view to
 /// ten entries (`service/worker/scheduler/workflow.go:1151-1161 @ v1.31.0`).
 const SCHEDULE_LIST_SPEC_FIELD_LIMIT: usize = 10;
@@ -45,6 +43,7 @@ const PER_NS_WORKER_TASK_QUEUE: &str = "temporal-sys-per-ns-tq";
 
 pub fn create_schedule_request_to_edge(
     request: workflowservice::CreateScheduleRequest,
+    namespace_id: NamespaceId,
     now: OffsetDateTime,
 ) -> Result<
     (
@@ -59,7 +58,6 @@ pub fn create_schedule_request_to_edge(
         return Err(Status::invalid_argument("schedule_id must not be empty"));
     }
 
-    let namespace_id = namespace_id_for(&request.namespace);
     let schedule = request
         .schedule
         .ok_or_else(|| Status::invalid_argument("schedule is required"))?;
@@ -100,6 +98,7 @@ pub fn create_schedule_request_to_edge(
 
 pub fn update_schedule_request_to_edge(
     request: workflowservice::UpdateScheduleRequest,
+    namespace_id: NamespaceId,
     now: OffsetDateTime,
 ) -> Result<
     (
@@ -114,7 +113,6 @@ pub fn update_schedule_request_to_edge(
         return Err(Status::invalid_argument("schedule_id must not be empty"));
     }
 
-    let namespace_id = namespace_id_for(&request.namespace);
     let schedule = request
         .schedule
         .ok_or_else(|| Status::invalid_argument("schedule is required"))?;
@@ -143,6 +141,7 @@ pub fn update_schedule_request_to_edge(
 
 pub fn patch_schedule_request_to_edge(
     request: workflowservice::PatchScheduleRequest,
+    namespace_id: NamespaceId,
 ) -> Result<(NamespaceId, domain::ScheduleId, domain::SchedulePatch), Status> {
     if request.schedule_id.is_empty() {
         return Err(Status::invalid_argument("schedule_id must not be empty"));
@@ -151,11 +150,7 @@ pub fn patch_schedule_request_to_edge(
         .patch
         .ok_or_else(|| Status::invalid_argument("patch is required"))
         .and_then(schedule_patch_to_domain)?;
-    Ok((
-        namespace_id_for(&request.namespace),
-        domain::ScheduleId(request.schedule_id),
-        patch,
-    ))
+    Ok((namespace_id, domain::ScheduleId(request.schedule_id), patch))
 }
 
 pub fn describe_schedule_response_to_proto(
@@ -914,6 +909,7 @@ mod tests {
                 schedule: Some(minimal_schedule()),
                 ..Default::default()
             },
+            tokeira_types::DEFAULT_NAMESPACE_ID,
             time::OffsetDateTime::now_utc(),
         )
         .expect_err("empty schedule id should be invalid");
@@ -934,6 +930,7 @@ mod tests {
                 }),
                 ..Default::default()
             },
+            tokeira_types::DEFAULT_NAMESPACE_ID,
             time::OffsetDateTime::now_utc(),
         )
         .expect_err("missing spec should be invalid");
@@ -977,6 +974,7 @@ mod tests {
                 schedule: Some(minimal_schedule()),
                 ..Default::default()
             },
+            tokeira_types::DEFAULT_NAMESPACE_ID,
             time::OffsetDateTime::now_utc(),
         )
         .expect("valid schedule");

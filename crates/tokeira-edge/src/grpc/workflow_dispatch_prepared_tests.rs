@@ -83,7 +83,7 @@ async fn fixture(index: u32, sticky: bool, warm: bool) -> Fixture {
         request_id: crate::request_id::RequestId::new("prepared-property"),
         claims: None,
         auth_principal: None,
-        namespace: None,
+        namespace: Some(crate::namespace_cache::ResolvedNamespace::default()),
         received_at: time::OffsetDateTime::now_utc(),
         is_long_poll: false,
     };
@@ -94,7 +94,8 @@ async fn fixture(index: u32, sticky: bool, warm: bool) -> Fixture {
         dto,
         &context,
         time::OffsetDateTime::now_utc(),
-    );
+    )
+    .unwrap();
     let home = execution_home_bundle(
         request.namespace_id.0.as_bytes(),
         request.workflow_id.0.as_bytes(),

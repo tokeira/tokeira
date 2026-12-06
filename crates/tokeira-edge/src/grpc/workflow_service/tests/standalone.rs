@@ -125,9 +125,7 @@ impl Harness {
             clock,
             store,
             mux,
-            namespace: crate::translate::to_internal::namespace_id_for("default")
-                .0
-                .to_string(),
+            namespace: tokeira_types::DEFAULT_NAMESPACE_ID.0.to_string(),
         }
     }
 
@@ -1331,7 +1329,7 @@ async fn standalone_start_checks_search_attributes_around_the_registered_key_che
     let store = tokeira_projection::InMemoryVisibilityStore::default();
     tokeira_projection::store::VisibilityStore::register_attr(
         &store,
-        crate::translate::to_internal::namespace_id_for("default"),
+        tokeira_types::DEFAULT_NAMESPACE_ID,
         "CustomKeywordField".to_owned(),
         tokeira_projection::types::SearchAttrType::Keyword,
     )

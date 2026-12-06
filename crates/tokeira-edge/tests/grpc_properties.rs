@@ -1307,7 +1307,7 @@ fn arb_workflow_command() -> impl Strategy<Value = WorkflowCommand> {
                 WorkflowCommand::StartChildWorkflow {
                     child_workflow_id: tokeira_types::WorkflowId(child_workflow_id),
                     namespace: Some(namespace_id.0.to_string()),
-                    namespace_id,
+                    namespace_id: tokeira_types::NamespaceId(uuid::Uuid::nil()),
                     workflow_type: tokeira_types::WorkflowType(workflow_type),
                     task_queue: tokeira_types::TaskQueueName(task_queue),
                     input,
@@ -1328,7 +1328,7 @@ fn arb_workflow_command() -> impl Strategy<Value = WorkflowCommand> {
             let target_namespace_id = tokeira_types::NamespaceId::new();
             WorkflowCommand::SignalExternalWorkflowExecution {
                 target_namespace: Some(target_namespace_id.0.to_string()),
-                target_namespace_id,
+                target_namespace_id: tokeira_types::NamespaceId(uuid::Uuid::nil()),
                 target_workflow_id: tokeira_types::WorkflowId(target_workflow_id),
                 target_run_id: Some(tokeira_types::RunId::new()),
                 signal_name: "sig".into(),
@@ -1341,7 +1341,7 @@ fn arb_workflow_command() -> impl Strategy<Value = WorkflowCommand> {
             let target_namespace_id = tokeira_types::NamespaceId::new();
             WorkflowCommand::RequestCancelExternalWorkflowExecution {
                 target_namespace: Some(target_namespace_id.0.to_string()),
-                target_namespace_id,
+                target_namespace_id: tokeira_types::NamespaceId(uuid::Uuid::nil()),
                 target_workflow_id: tokeira_types::WorkflowId(target_workflow_id),
                 target_run_id: Some(tokeira_types::RunId::new()),
                 control: "ctl".into(),

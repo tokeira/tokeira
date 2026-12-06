@@ -2,7 +2,7 @@
 //!
 //! The fast path keeps every open run's CHASM nodes in memory and writes nothing
 //! to Aurora DSQL but a log. Each mutating call on the node repository becomes a
-//! [`Record`]; the [writer](writer) gathers the records waiting at that moment
+//! [`Record`]; the [writer] gathers the records waiting at that moment
 //! into one batch and inserts the batch's segments in one transaction; only then
 //! are the records applied to memory and their callers answered. At start the
 //! whole log is replayed into a fresh memory.
@@ -26,12 +26,14 @@
 //! is refused stops ([`log`]).
 
 pub mod backend;
+mod failure;
 pub mod fault;
 pub mod log;
 pub mod record;
 pub mod route;
 pub mod stats;
 pub mod store;
+pub mod update;
 pub mod workflow;
 pub mod writer;
 

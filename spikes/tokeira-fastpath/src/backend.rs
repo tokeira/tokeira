@@ -24,7 +24,7 @@
 //! sticky queue, a sticky poll is served from its normal queue (see the route).
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicUsize, Ordering},
@@ -32,41 +32,51 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
 use time::OffsetDateTime;
 use tokeira_chasm::{
-    BusinessIdPolicy, ChasmError, Component, ComponentRef, ExecutionKey, MutableContext, Registry,
-    ScheduledTask, Task, archetype_id_for_fqn,
+    BusinessIdPolicy, ChasmError, Component, ComponentRef, ExecutionKey, LifecycleState,
+    MutableContext, Registry, ScheduledTask, Task, archetype_id_for_fqn,
 };
 use tokeira_edge::HistoryWaitRegistry;
 use tokeira_kernel::{
     ActivityResolution, ActivityResolvedRequest, ActivityStartMode, ActivityStartRequest, Command,
-    ContinueAsNewAdvicePolicy, HistoryEvent, HistoryEventKind, Reject, SignalRequest, StartRequest,
-    StartWorkflowTaskRequest, WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowState,
-    WorkflowTaskCompletedRequest, WorkflowTaskFailedCause, WorkflowTaskFailedRequest,
-    merge_priority,
+    ContinueAsNewAdvicePolicy, HistoryEvent, HistoryEventKind, Reject, SignalRequest,
+    StartAndUpdateRequest, StartRequest, StartWorkflowTaskRequest,
+    TerminateOnWorkflowTaskFailedRequest, UpdateEventOutcome, UpdateProtocolBody, UpdateRequest,
+    WORKFLOW_START_DELAY_TIMER_ID, WorkflowCommand, WorkflowIdConflictPolicy,
+    WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest, WorkflowTaskFailedCause,
+    WorkflowTaskFailedRequest, limits::FAIL_UPDATE_WORKFLOW_TASK_ATTEMPT, merge_priority,
 };
 use tokeira_runtime::{
-    ActivityTaskNotFound, KernelRejected, MutationMetadata, StartRejectReason, StartWorkflowResult,
-    StartedActivityTask, StartedWorkflowTask,
+    ActivityHeartbeatOutcome, ActivityTaskNotFound, ActivityTokenResolutionError, BufferedQuery,
+    BufferedQueryRegistry, ConsistentQueryBufferExceeded, InvalidWorkflowCommand, KernelRejected,
+    MultiOperationError, MultiOperationResult, MutationMetadata, QueryResult, QueryTask,
+    QueryTimedOut, StartRejectReason, StartWorkflowResult, StartedActivityTask,
+    StartedWorkflowTask, UPDATE_WORKFLOW_TASK_FAILING, UpdateAbortedByClosingWorkflow,
+    UpdateLifecycleError, UpdateLifecycleSnapshot, UpdateLifecycleStage, UpdateMessageNotFound,
+    UpdateOutcome, UpdatePaused, UpdateWaitPolicy, WorkflowActivation, WorkflowClosing,
+    WorkflowNotReady,
     chasm::{
         ChasmEngine, ChasmTimerSweeper, DispatchMultiplexer, NoopVisibilitySink,
-        OutboxRebuildScanner, SideEffectExecutor, TypedEngine,
+        OutboxRebuildScanner, SideEffectExecutor, TimeoutEvaluator, TypedEngine,
     },
     retry::ActivityFailure,
 };
 use tokeira_storage::ChasmNodeRepository;
 use tokeira_types::{
-    ActivityTaskToken, EventPrincipal, ExecutionStatus, LogicalTaskSeq, NamespaceId, Payload,
-    Payloads, QueueKey, RequestContext, RunId, RunKey, ShardEpoch, TaskKind, Uuid, WorkerIdentity,
-    WorkerTaskClass, WorkerTaskOrigin, WorkflowId, WorkflowTaskToken,
+    ActivityTaskToken, EventPrincipal, ExecutionRef, ExecutionStatus, LogicalTaskSeq, NamespaceId,
+    Payload, Payloads, QueueKey, RequestContext, RunId, RunKey, ShardEpoch, TaskKind, Uuid,
+    WorkerIdentity, WorkerTaskClass, WorkerTaskOrigin, WorkflowId, WorkflowTaskToken,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     DurableNodeStore, FaultPlan, Log, ReplayReport, StoreConfig,
+    route::unimplemented,
+    update::{UpdateRegistry, UpdateResolution},
     workflow::{
         ActivityDispatch, FailOutcome, FastPathLibrary, WorkflowError, WorkflowRun,
         WorkflowTaskDispatch, activity_dispatch_type, workflow_task_dispatch_type,
@@ -78,25 +88,51 @@ use crate::{
 /// to move and no epoch to advance.
 const EPOCH: ShardEpoch = ShardEpoch::ZERO;
 
+/// Which namespaces' workflows run on the fast path.
+#[derive(Debug, Clone)]
+pub enum NamespaceSelection {
+    /// Only these.
+    Only(Vec<NamespaceId>),
+    /// Every namespace but these. A test corpus registers its own namespaces as
+    /// it runs, under names nobody knows at start, so a run that sends the
+    /// corpus to the fast path can only name what to keep off it.
+    AllBut(Vec<NamespaceId>),
+}
+
+impl NamespaceSelection {
+    fn contains(&self, namespace_id: NamespaceId) -> bool {
+        match self {
+            Self::Only(namespaces) => namespaces.contains(&namespace_id),
+            Self::AllBut(namespaces) => !namespaces.contains(&namespace_id),
+        }
+    }
+}
+
 /// How the backend is set up.
 #[derive(Debug, Clone)]
 pub struct FastPathConfig {
     /// The namespaces whose workflows run on the fast path.
-    pub namespaces: Vec<NamespaceId>,
+    pub namespaces: NamespaceSelection,
     /// The sweeper's reconciliation backstop. Timers fire at their deadlines; this
     /// only bounds how late a failed evaluation is retried. It reads memory only.
     pub sweep_interval: Duration,
     /// The durable store's tuning.
     pub store: StoreConfig,
+    /// Consistent queries waiting for a workflow task to finish. The edge holds
+    /// the same registry and attaches the ones whose barrier a started task
+    /// satisfies to its poll response, so a serving process passes the edge's
+    /// registry here; the default is a private one.
+    pub buffered_queries: BufferedQueryRegistry,
 }
 
 impl FastPathConfig {
-    /// Defaults for `namespaces`.
+    /// Defaults, with only `namespaces` on the fast path.
     pub fn new(namespaces: Vec<NamespaceId>) -> Self {
         Self {
-            namespaces,
+            namespaces: NamespaceSelection::Only(namespaces),
             sweep_interval: Duration::from_secs(1),
             store: StoreConfig::default(),
+            buffered_queries: BufferedQueryRegistry::default(),
         }
     }
 }
@@ -119,9 +155,20 @@ enum Entry {
     },
 }
 
+/// What a poll takes from a queue.
+#[derive(Debug)]
+enum Popped {
+    Task(Entry),
+    Query(Box<QueryTask>),
+}
+
 #[derive(Debug, Default)]
 struct Queue {
     entries: Mutex<VecDeque<Entry>>,
+    /// Direct queries for a workflow queue. They are memory only, as v1.31.0's
+    /// query tasks are (matching never persists them), so losing them loses a
+    /// reply the caller times out on, never workflow state.
+    queries: Mutex<VecDeque<QueryTask>>,
     // `notify_one` stores a permit when nobody waits, so a push between a
     // poller's empty check and its wait still wakes it.
     ready: Notify,
@@ -171,6 +218,16 @@ impl Matching {
         queue.ready.notify_one();
     }
 
+    fn push_query(&self, id: &QueueId, task: QueryTask) {
+        let queue = self.queue(id);
+        queue
+            .queries
+            .lock()
+            .expect("queue lock poisoned")
+            .push_back(task);
+        queue.ready.notify_one();
+    }
+
     /// Put back an entry a poll took but could not start, ahead of the others.
     fn unpop(&self, id: &QueueId, entry: Entry) {
         let queue = self.queue(id);
@@ -182,17 +239,40 @@ impl Matching {
         queue.ready.notify_one();
     }
 
-    async fn pop(&self, id: &QueueId, deadline: tokio::time::Instant) -> Option<Entry> {
+    /// Take the next entry, or with `include_queries` the next live direct query
+    /// when no entry is ready: workflow tasks go first, as in the existing
+    /// broker, so read-only work never delays progress.
+    async fn pop(
+        &self,
+        id: &QueueId,
+        deadline: tokio::time::Instant,
+        include_queries: bool,
+    ) -> Option<Popped> {
         let queue = self.queue(id);
         loop {
             // One guard for the take and the emptiness check: an `if let` keeps its
             // scrutinee's guard alive through the body, so locking again there
             // would deadlock on this same mutex.
-            let (taken, more) = {
+            let (mut taken, mut more) = {
                 let mut entries = queue.entries.lock().expect("queue lock poisoned");
-                let taken = entries.pop_front();
+                let taken = entries.pop_front().map(Popped::Task);
                 (taken, !entries.is_empty())
             };
+            if include_queries {
+                let mut queries = queue.queries.lock().expect("queue lock poisoned");
+                if taken.is_none() {
+                    // A query whose caller gave up has nobody to answer; drop it
+                    // rather than hand a worker dead work.
+                    let now = OffsetDateTime::now_utc();
+                    while let Some(task) = queries.pop_front() {
+                        if !task.response_tx.is_closed() && task.deadline > now {
+                            taken = Some(Popped::Query(Box::new(task)));
+                            break;
+                        }
+                    }
+                }
+                more |= !queries.is_empty();
+            }
             if let Some(entry) = taken {
                 // Pass the wake on: another entry may be waiting for another poller.
                 if more {
@@ -308,6 +388,64 @@ enum Refusal {
     NotFound(&'static str),
 }
 
+/// Runs a run's due timers for the sweeper, then tells the run's callers when
+/// one of them closed it.
+///
+/// A timer that closes the run (its run or execution timeout) schedules no
+/// workflow task, so no dispatch wakes the run's history long-polls, and no
+/// edge call is waiting on the transition to tell its updates. v1.31.0 does
+/// both after the timeout commits: the commit notifies new history events, and
+/// the timer executor then aborts the update registry as the workflow completed
+/// (`timer_queue_active_task_executor.go:719,835 @ v1.31.0`), which fails an
+/// accepted update and answers an admitted one NotFound (`abort_reason.go:52-64
+/// @ v1.31.0`). Every other timer that makes events visible schedules a
+/// workflow task, whose dispatch wakes the long-polls
+/// ([`WorkflowTaskExecutor`]), so only a close needs telling here.
+struct RunTimers {
+    engine: Arc<ChasmEngine>,
+    typed: TypedEngine<WorkflowRun>,
+    waits: HistoryWaitRegistry,
+    updates: Arc<UpdateRegistry>,
+}
+
+#[async_trait]
+impl TimeoutEvaluator for RunTimers {
+    async fn evaluate_timeouts(&self, key: &ExecutionKey, now: i64) -> Result<Option<i64>> {
+        let next = self.engine.execute_due_pure_tasks(key, now).await?;
+        // Read after the commit. A close is final, so a run seen closed here stays
+        // closed, and telling its callers again on a later stale wake is harmless:
+        // the registry holds nothing more for it and a long-poll re-reads history.
+        // The root's lifecycle answers without decoding the run, which only a
+        // close needs.
+        let closed = self.engine.root_node(key).await?.is_some_and(|root| {
+            root.metadata
+                .lifecycle_state
+                .is_some_and(LifecycleState::is_closed)
+        });
+        if !closed {
+            return Ok(next);
+        }
+        let state = self
+            .typed
+            .read(&reference(key), |c: &WorkflowRun, _| c.state())
+            .await
+            .map_err(|e| anyhow!("read {key:?} after its timers: {e:?}"))?
+            .ok_or_else(|| anyhow!("closed execution {key:?} has no run state"))?;
+        self.updates.observe(state.run_key, &[], true);
+        self.waits.notify(state.run_key, state.last_event_id).await;
+        Ok(next)
+    }
+}
+
+/// What a guard on [`FastPath::apply_unless`] answers in place of applying.
+enum Answer {
+    /// The request repeats one the run already applied: it succeeds with the
+    /// run as it stands and writes nothing.
+    Repeat(Box<WorkflowState>),
+    /// The request is refused with this error.
+    Refuse(anyhow::Error),
+}
+
 /// The fast-path backend.
 pub struct FastPath {
     store: Arc<DurableNodeStore>,
@@ -317,8 +455,13 @@ pub struct FastPath {
     /// Every fast-path run, by run key. The edge addresses runs by key; the engine
     /// by execution key. Rebuilt from memory at open.
     runs: RwLock<HashMap<RunKey, ExecutionKey>>,
-    namespaces: HashSet<NamespaceId>,
+    namespaces: NamespaceSelection,
     waits: HistoryWaitRegistry,
+    /// See [`FastPathConfig::buffered_queries`].
+    queries: BufferedQueryRegistry,
+    /// The requests and waiters of updates no worker has accepted yet. Shared
+    /// with the sweeper's [`RunTimers`], which tells it when a timer closes a run.
+    updates: Arc<UpdateRegistry>,
     cancel: CancellationToken,
     /// Task starts handed off by a poll and not yet finished, for the stall report.
     starting: AtomicUsize,
@@ -382,13 +525,38 @@ impl FastPath {
                 .map_err(|e| anyhow!("read the run key of {key:?}: {e:?}"))?;
             runs.insert(run_key, key);
         }
+        // What v1.31.0 keeps only in memory is gone after a restart: forget it
+        // before the timers start (`WorkflowRun::reset_volatile`). Most runs hold
+        // none, so this reads every run and writes only the few that do.
+        for key in runs.values() {
+            let reference = reference(key);
+            let volatile = typed
+                .read(&reference, |c: &WorkflowRun, _| c.has_volatile_state())
+                .await
+                .map_err(|e| anyhow!("read {key:?}: {e:?}"))?;
+            if volatile {
+                typed
+                    .update(&reference, |c: &mut WorkflowRun, ctx| c.reset_volatile(ctx))
+                    .await
+                    .map_err(|e| anyhow!("reset {key:?} after the restart: {e:?}"))?;
+            }
+        }
         OutboxRebuildScanner::new(nodes, engine.clone(), mux)
             .rebuild_once()
             .await
             .context("rebuild dispatch and timers from the replayed log")?;
 
+        let updates = Arc::new(UpdateRegistry::default());
         let cancel = CancellationToken::new();
-        let sweeper = ChasmTimerSweeper::new(engine.clone());
+        let sweeper = ChasmTimerSweeper::new(engine.clone()).with_evaluator(
+            archetype_id_for_fqn(WorkflowRun::FQN),
+            Arc::new(RunTimers {
+                engine: engine.clone(),
+                typed: TypedEngine::new(engine.clone()),
+                waits: waits.clone(),
+                updates: updates.clone(),
+            }),
+        );
         let sweep_cancel = cancel.clone();
         let interval = config.sweep_interval;
         tokio::spawn(async move { sweeper.run(interval, sweep_cancel).await });
@@ -400,8 +568,10 @@ impl FastPath {
                 typed,
                 matching,
                 runs: RwLock::new(runs),
-                namespaces: config.namespaces.into_iter().collect(),
+                namespaces: config.namespaces,
                 waits,
+                queries: config.buffered_queries,
+                updates,
                 cancel,
                 starting: AtomicUsize::new(0),
             }),
@@ -411,7 +581,7 @@ impl FastPath {
 
     /// Whether `namespace_id`'s workflows run here.
     pub fn owns_namespace(&self, namespace_id: NamespaceId) -> bool {
-        self.namespaces.contains(&namespace_id)
+        self.namespaces.contains(namespace_id)
     }
 
     /// Whether `run_key` is a fast-path run.
@@ -450,44 +620,135 @@ impl FastPath {
         mut check: impl FnMut(&WorkflowRun) -> Result<(), &'static str> + Send,
     ) -> Result<R> {
         let mut refusal = None;
-        let outcome = self
-            .typed
-            .update(&reference(key), |c, ctx| {
-                refusal = None;
-                if let Err(reason) = check(c) {
-                    refusal = Some(Refusal::NotFound(reason));
-                    return Err(ChasmError::FailedPrecondition(reason.into()));
+        // Boxed: the engine's update future is large, and inline it sat in the
+        // state of every caller's future, enough to overflow a 2 MiB test-thread
+        // stack in debug builds once the closed-run answer below was added.
+        let outcome = Box::pin(self.typed.update(&reference(key), |c, ctx| {
+            refusal = None;
+            if let Err(reason) = check(c) {
+                refusal = Some(Refusal::NotFound(reason));
+                return Err(ChasmError::FailedPrecondition(reason.into()));
+            }
+            match f(c, ctx) {
+                Ok(value) => Ok(value),
+                Err(WorkflowError::Rejected(reject)) => {
+                    refusal = Some(Refusal::Kernel(reject));
+                    Err(ChasmError::FailedPrecondition("kernel rejected".into()))
                 }
-                match f(c, ctx) {
-                    Ok(value) => Ok(value),
-                    Err(WorkflowError::Rejected(reject)) => {
-                        refusal = Some(Refusal::Kernel(reject));
-                        Err(ChasmError::FailedPrecondition("kernel rejected".into()))
-                    }
-                    Err(WorkflowError::Chasm(error)) => Err(error),
-                }
-            })
-            .await;
+                Err(WorkflowError::Chasm(error)) => Err(error),
+            }
+        }))
+        .await;
         match (outcome, refusal) {
             (Ok((value, _)), _) => Ok(value),
             (Err(_), Some(Refusal::Kernel(reject))) => Err(KernelRejected(reject).into()),
             (Err(_), Some(Refusal::NotFound(reason))) => {
                 Err(ActivityTaskNotFound { reason }.into())
             }
+            (Err(ChasmError::ExecutionClosed), None) => Err(Box::pin(self.closed(key)).await),
             (Err(error), None) => Err(anyhow!("fast-path transition on {key:?}: {error:?}")),
+        }
+    }
+
+    /// The answer to a transition the engine refused because the run is closed.
+    ///
+    /// The engine refuses any update to a closed execution before the component
+    /// sees it, so neither a token check nor the kernel runs. Every kernel
+    /// command the fast path sends checks that the run is open first and
+    /// answers `RunClosed` (`expect_open`), and so do the activity calls in
+    /// v1.31.0 (`recordactivitytaskheartbeat/api.go:51-53`,
+    /// `respondactivitytaskcompleted/api.go:60-61`,
+    /// `respondactivitytaskfailed/api.go:61-62 @ v1.31.0`); this answers the
+    /// same, with the run's closed status. A closed run never changes, so the
+    /// status read after the refusal is the one that refused.
+    async fn closed(&self, key: &ExecutionKey) -> anyhow::Error {
+        match self.read(key, |c| Ok(c.state()?.map(|s| s.status))).await {
+            Ok(Some(status)) => KernelRejected(Reject::RunClosed(status)).into(),
+            Ok(None) => anyhow!("closed execution {key:?} has no run state"),
+            Err(error) => error,
         }
     }
 
     /// Apply one kernel command and return the committed state, waking history
     /// long-polls when it appended events.
     async fn apply(&self, key: &ExecutionKey, command: Command) -> Result<WorkflowState> {
-        let state = self
+        self.apply_unless(key, command, |_| Ok(None)).await
+    }
+
+    /// [`Self::apply`], unless `answer` answers the request first, in which case
+    /// nothing commits and its answer is returned. The guard runs inside the
+    /// transition that applies the command, so nothing can commit between the
+    /// check and the apply: v1.31.0 makes the same checks under the workflow lock
+    /// (`signalworkflow/api.go`, `updateworkflow/api.go` @ v1.31.0). A guard
+    /// that read first and applied after would let two repeats of one signal
+    /// request both write an event.
+    async fn apply_unless(
+        &self,
+        key: &ExecutionKey,
+        command: Command,
+        mut answer: impl FnMut(&WorkflowRun) -> Result<Option<Answer>, ChasmError> + Send,
+    ) -> Result<WorkflowState> {
+        let updates = &self.updates;
+        let mut answered = None;
+        let outcome = self
             .transition(
                 key,
-                |c, ctx| c.apply(command.clone(), ctx).map(|t| t.next_state),
+                |c, ctx| {
+                    // The closure may run again on a commit conflict; only the
+                    // last run's answer counts.
+                    answered = None;
+                    answered = answer(c).map_err(WorkflowError::Chasm)?;
+                    if answered.is_some() {
+                        return Err(WorkflowError::Chasm(ChasmError::FailedPrecondition(
+                            "answered before applying".into(),
+                        )));
+                    }
+                    let run_key = c.run_key().map_err(WorkflowError::Chasm)?;
+                    let mut command = command.clone();
+                    // The in-flight payload the kernel's limit sums is the held
+                    // requests' (the existing runtime's `reconcile_held_updates`).
+                    if let Command::Update(update) = &mut command
+                        && let Some(state) = c.state().map_err(WorkflowError::Chasm)?
+                    {
+                        update.in_flight_request_bytes = updates.held_request_bytes(
+                            run_key,
+                            state.admitted_updates.iter(),
+                            &update.update_id,
+                        );
+                    }
+                    // The closure may run again on a retry, so it only reads the
+                    // registry; what changes it waits for the commit below.
+                    // Boxed: a `Transition` is about 17 KiB, and debug builds
+                    // give every temporary of it along this path its own stack
+                    // slot, which overflowed a 2 MiB test-thread stack.
+                    c.apply_holding(command, &|id| updates.holds(run_key, id), ctx)
+                        .map(Box::new)
+                },
                 |_| Ok(()),
             )
-            .await?;
+            .await;
+        // A closed run refuses before the guard runs, but a guard's answer comes
+        // before the closed check in v1.31.0: a repeated signal request succeeds
+        // on a closed run (`signalworkflow/api.go:40-52 @ v1.31.0`). A closed run
+        // never changes, so the guard reads the state that refused.
+        if answered.is_none()
+            && let Err(error) = &outcome
+            && let Some(KernelRejected(Reject::RunClosed(_))) = error.downcast_ref()
+        {
+            answered = Box::pin(self.read(key, |c| answer(c))).await?;
+        }
+        match answered {
+            Some(Answer::Repeat(state)) => return Ok(*state),
+            Some(Answer::Refuse(error)) => return Err(error),
+            None => {}
+        }
+        let transition = outcome?;
+        let state = transition.next_state;
+        self.updates.observe(
+            state.run_key,
+            &transition.history_events,
+            state.closed_at.is_some(),
+        );
         self.waits.notify(state.run_key, state.last_event_id).await;
         Ok(state)
     }
@@ -507,7 +768,18 @@ impl FastPath {
     /// existing runtime does (`runtime/lifecycle.rs`, `resolve_conflict`, after
     /// v1.31.0's `startworkflow/api.go` handleConflict). Terminate-existing is out
     /// of the spike's scope and refused.
-    pub async fn start(&self, mut req: StartRequest) -> Result<StartWorkflowResult> {
+    pub async fn start(&self, req: StartRequest) -> Result<StartWorkflowResult> {
+        self.start_command(req, None).await
+    }
+
+    /// [`Self::start`], admitting the update `update_id` in the start's own
+    /// transition when one is given (`Command::StartAndUpdate`).
+    async fn start_command(
+        &self,
+        mut req: StartRequest,
+        update_id: Option<String>,
+    ) -> Result<StartWorkflowResult> {
+        refuse_successor_start(&req)?;
         req.eager_execution_accepted = false;
         req.reserved_poller_identity = None;
         let key = execution_key(req.namespace_id, &req.workflow_id, req.run_id);
@@ -538,7 +810,7 @@ impl FastPath {
             .write()
             .expect("run index poisoned")
             .insert(run_key, key.clone());
-        let result = self.start_new(req, key, request_id).await;
+        let result = self.start_new(req, key, request_id, update_id).await;
         let keep = match &result {
             Ok(StartWorkflowResult::Started { .. }) => true,
             Ok(StartWorkflowResult::Deduped { run_key: kept, .. }) => *kept == run_key,
@@ -559,7 +831,15 @@ impl FastPath {
         req: StartRequest,
         key: ExecutionKey,
         request_id: String,
+        update_id: Option<String>,
     ) -> Result<StartWorkflowResult> {
+        let command = match update_id {
+            Some(update_id) => Command::StartAndUpdate(StartAndUpdateRequest {
+                start: req.clone(),
+                update_id,
+            }),
+            None => Command::Start(req.clone()),
+        };
         let mut refusal = None;
         let outcome = self
             .typed
@@ -568,7 +848,7 @@ impl FastPath {
                 WorkflowRun::initial(&req.run_key)?,
                 Some(request_id),
                 BusinessIdPolicy::default(),
-                |c, ctx| match c.start(req.clone(), ctx) {
+                |c, ctx| match c.apply(command.clone(), ctx) {
                     Ok(_) => Ok(()),
                     Err(WorkflowError::Rejected(reject)) => {
                         refusal = Some(reject);
@@ -628,9 +908,27 @@ impl FastPath {
     }
 
     /// Signal a run.
+    ///
+    /// A request id the run already applied succeeds and writes nothing, before
+    /// any other check, even on a closed run (`signalworkflow/api.go:40-45` @
+    /// v1.31.0). A run trying to close then refuses a new signal as
+    /// `ErrWorkflowClosing`, unless it is at the signal-count limit, which the
+    /// kernel answers (`signal_workflow_util.go:53-70` @ v1.31.0).
     pub async fn signal(&self, run_key: RunKey, req: SignalRequest) -> Result<WorkflowState> {
         let key = self.key_of(run_key)?;
-        self.apply(&key, Command::Signal(req)).await
+        let request_id = req.request.request_id.0.clone();
+        self.apply_unless(&key, Command::Signal(req), |c| {
+            let Some(state) = c.state()? else {
+                return Ok(None);
+            };
+            if !request_id.is_empty() && c.has_request(&request_id)? {
+                return Ok(Some(Answer::Repeat(Box::new(state))));
+            }
+            let below_limit =
+                state.signal_count < tokeira_kernel::limits::MAXIMUM_SIGNALS_PER_EXECUTION;
+            Ok((below_limit && c.closing()?).then(|| Answer::Refuse(WorkflowClosing.into())))
+        })
+        .await
     }
 
     /// Wait up to `timeout` for a workflow task on `queue` and start it.
@@ -647,6 +945,35 @@ impl FastPath {
         identity: WorkerIdentity,
         timeout: Duration,
     ) -> Result<Option<StartedWorkflowTask>> {
+        Ok(self
+            .poll_workflow(queue, identity, timeout, false)
+            .await?
+            .and_then(|activation| match activation {
+                WorkflowActivation::WorkflowTask(task) => Some(task),
+                WorkflowActivation::QueryTask(_) => None,
+            }))
+    }
+
+    /// Poll a workflow queue as `PollWorkflowTaskQueue` does: a started workflow
+    /// task, or a direct query when no task is ready
+    /// (`service/matching/matching_engine.go` @ v1.31.0 answers a workflow-task
+    /// poll with either).
+    pub async fn poll_workflow_activation(
+        self: &Arc<Self>,
+        queue: &QueueKey,
+        identity: WorkerIdentity,
+        timeout: Duration,
+    ) -> Result<Option<WorkflowActivation>> {
+        self.poll_workflow(queue, identity, timeout, true).await
+    }
+
+    async fn poll_workflow(
+        self: &Arc<Self>,
+        queue: &QueueKey,
+        identity: WorkerIdentity,
+        timeout: Duration,
+        include_queries: bool,
+    ) -> Result<Option<WorkflowActivation>> {
         let deadline = tokio::time::Instant::now() + timeout;
         let id = (
             queue.namespace_id,
@@ -654,8 +981,12 @@ impl FastPath {
             TaskKind::Workflow,
         );
         loop {
-            let Some(entry) = self.matching.pop(&id, deadline).await else {
-                return Ok(None);
+            let entry = match self.matching.pop(&id, deadline, include_queries).await {
+                None => return Ok(None),
+                Some(Popped::Query(task)) => {
+                    return Ok(Some(WorkflowActivation::QueryTask(*task)));
+                }
+                Some(Popped::Task(entry)) => entry,
             };
             let (fast, id, queue, identity) = (
                 Arc::clone(self),
@@ -671,7 +1002,7 @@ impl FastPath {
             .await
             .map_err(|error| anyhow!("a workflow-task start did not finish: {error}"))??;
             if let Some(task) = started {
-                return Ok(Some(task));
+                return Ok(Some(WorkflowActivation::WorkflowTask(task)));
             }
         }
     }
@@ -732,15 +1063,797 @@ impl FastPath {
         &self,
         mut req: WorkflowTaskCompletedRequest,
     ) -> Result<WorkflowState> {
-        let key = self.key_of(req.token.run_key)?;
+        let run_key = req.token.run_key;
+        let key = self.key_of(run_key)?;
+        refuse_successor_commands(&req.commands)?;
         req.sticky = None;
         req.eager_activities = Default::default();
         req.inline_workflow_task = None;
-        self.apply(&key, Command::WorkflowTaskCompleted(req)).await
+        let token = req.token.clone();
+        let identity = req.identity.clone();
+        let failure_request = req.request.clone();
+        let now = req.now;
+        let task = token.logical_seq.0;
+        let heartbeat = req.force_new_workflow_task;
+        // The updates sent on this task: the kernel prunes the ones the worker
+        // neither accepted nor rejected from the run's admitted set, so the next
+        // task does not carry them again.
+        req.delivered_update_ids = self.updates.delivered_on(run_key, task);
+        // A rejection writes no event, so nothing after the commit can find its
+        // waiters. Claim them now, so that a close in this same completion
+        // cannot abort them first, and tell them once the completion is durable
+        // (the existing runtime's `complete_workflow_task`, after v1.31.0's
+        // rejection-as-effect).
+        let rejected: Vec<_> = req
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                WorkflowCommand::ProtocolMessage {
+                    body: UpdateProtocolBody::Rejected { update_id, failure },
+                    ..
+                }
+                | WorkflowCommand::UpdateRejected { update_id, failure } => Some((
+                    update_id.clone(),
+                    failure.clone(),
+                    self.updates.claim_waiters(run_key, update_id),
+                )),
+                _ => None,
+            })
+            .collect();
+        let state = match self.apply(&key, Command::WorkflowTaskCompleted(req)).await {
+            Ok(state) => state,
+            Err(error) => {
+                let Some(failure) = server_failed_completion(&error) else {
+                    return Err(error);
+                };
+                // v1.31.0 discards the whole completion, so no rejection in it
+                // happened: those updates are still sent on this task, and are
+                // aborted with the rest of them.
+                for (_, _, waiters) in rejected {
+                    for waiter in waiters {
+                        waiter.resolve(UpdateResolution::AbortedByWorkflowTaskFailure);
+                    }
+                }
+                return Err(self
+                    .fail_completion(&key, token, identity, failure_request, now, failure)
+                    .await);
+            }
+        };
+        for (update_id, failure, mut waiters) in rejected {
+            waiters.extend(self.updates.take_waiters(run_key, &update_id));
+            for waiter in waiters {
+                waiter.resolve(UpdateResolution::Rejected {
+                    failure: failure.clone(),
+                });
+            }
+        }
+        // Updates sent on this task that the worker ignored are rejected as
+        // unprocessed and never sent again (`rejectUnprocessedUpdates`,
+        // `workflow_task_completed_handler.go:213-262` @ v1.31.0).
+        if !heartbeat && state.closed_at.is_none() {
+            self.updates.reject_unprocessed(run_key, task);
+        }
+        self.release_queries(&state);
+        Ok(state)
     }
 
-    /// Fail a started workflow task. A message-too-large failure force-terminates
-    /// the run in v1.31.0 and is out of the spike's scope.
+    /// v1.31.0's answer to a completion it refuses for an invalid command or
+    /// update message (`respondworkflowtaskcompleted/api.go:454-510` @ v1.31.0,
+    /// as the existing runtime's `complete_workflow_task` follows it): abort the
+    /// updates sent on the task, fail the task with the cause in history, and
+    /// answer the worker with the cause. A transient attempt that fails again
+    /// for any cause but `UnhandledCommand` writes nothing and is left to time
+    /// out (api.go:478-481). Returns the error for the worker.
+    async fn fail_completion(
+        &self,
+        key: &ExecutionKey,
+        token: WorkflowTaskToken,
+        identity: WorkerIdentity,
+        request: RequestContext,
+        now: OffsetDateTime,
+        failure: ServerFailedCompletion,
+    ) -> anyhow::Error {
+        self.updates.abort_sent(token.run_key, token.logical_seq.0);
+        let drop_without_failing =
+            token.attempt > 1 && failure.cause != WorkflowTaskFailedCause::UnhandledCommand;
+        if !drop_without_failing
+            && let Err(error) = self
+                .apply(
+                    key,
+                    Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                        logical_seq: token.logical_seq,
+                        started_event_id: token.started_event_id,
+                        failure_cause: failure.cause,
+                        failure_details: Some(server_failure(&failure.persisted)),
+                        worker_identity: identity,
+                        request,
+                        now,
+                        reset_reapply: Vec::new(),
+                        history_size_bytes: 0,
+                        advice_policy: ContinueAsNewAdvicePolicy::V1_31_0,
+                        terminate_reason: failure.terminates.then(|| failure.persisted.clone()),
+                    }),
+                )
+                .await
+        {
+            tracing::warn!(?error, run_key = ?token.run_key, "could not fail the workflow task");
+        }
+        failure.answer
+    }
+
+    /// The update requests to put on the started workflow task of `run_key`,
+    /// marked as sent on it (see [`UpdateRegistry::take_to_send`]).
+    pub async fn updates_to_send(
+        &self,
+        run_key: RunKey,
+        include_sent: bool,
+    ) -> Result<Vec<tokeira_runtime::PendingUpdateTransport>> {
+        let Some(state) = self.load_run(run_key).await? else {
+            return Ok(Vec::new());
+        };
+        let Some(task) = state.pending_workflow_task else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .updates
+            .take_to_send(run_key, task.logical_seq.0, include_sent))
+    }
+
+    /// The name and input of an update this process holds.
+    pub fn update_info(&self, run_key: RunKey, update_id: &str) -> Option<(String, Payloads)> {
+        self.updates.info(run_key, update_id)
+    }
+
+    /// Update a running workflow (`UpdateWorkflowExecution`): attach to the
+    /// update if the id is known, otherwise hold its request and admit it, then
+    /// wait for the stage `policy` asks for. The existing runtime's
+    /// `update_workflow` (`runtime/query.rs`), after
+    /// `service/history/api/updateworkflow/api.go` @ v1.31.0.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update(
+        &self,
+        run_key: RunKey,
+        update_id: String,
+        update_name: String,
+        input: Payloads,
+        request: RequestContext,
+        timeout: Duration,
+        policy: UpdateWaitPolicy,
+        request_bytes: u64,
+    ) -> Result<UpdateLifecycleSnapshot> {
+        let key = self.key_of(run_key)?;
+        let (state, closing) = self.read(&key, |c| Ok((c.state()?, c.closing()?))).await?;
+        let state = state.ok_or_else(|| anyhow!("execution not found"))?;
+        refuse_update(&state, closing)?;
+        let readmit = match self.look_up_update(&state, &update_id).await? {
+            UpdateLookup::Found(_) => {
+                return self
+                    .wait_for_update(run_key, update_id, policy, timeout)
+                    .await;
+            }
+            UpdateLookup::Lost => true,
+            UpdateLookup::Unknown => false,
+        };
+        let (tx, rx) = oneshot::channel();
+        if !self.updates.register(
+            run_key,
+            &update_id,
+            update_name.clone(),
+            input.clone(),
+            request.caller_identity.clone().unwrap_or_default(),
+            request_bytes,
+            policy.clone(),
+            tx,
+        ) {
+            // Another request holds this id and admits it; wait with it.
+            return self
+                .wait_with(run_key, update_id, policy, timeout, rx)
+                .await;
+        }
+        let command = Command::Update(UpdateRequest {
+            update_id: update_id.clone(),
+            update_name,
+            input,
+            request,
+            now: OffsetDateTime::now_utc(),
+            limits: crate::update::update_limits(),
+            request_bytes,
+            in_flight_request_bytes: 0,
+            readmit,
+        });
+        // The refusals above ran on a read; they run again with the apply, so a
+        // run that started closing in between refuses as v1.31.0 would.
+        let refused = self
+            .apply_unless(&key, command, |c| {
+                let Some(state) = c.state()? else {
+                    return Ok(None);
+                };
+                Ok(refuse_update(&state, c.closing()?)
+                    .err()
+                    .map(Answer::Refuse))
+            })
+            .await;
+        match refused {
+            Ok(_) => {}
+            // Admitted already by a request the lookup above missed: that
+            // admission delivers it, and this caller's waiter is attached.
+            Err(error) if is_duplicate_update(&error) => {}
+            Err(error) => {
+                self.updates.remove(run_key, &update_id);
+                return Err(update_refusal(error));
+            }
+        }
+        self.wait_with(run_key, update_id, policy, timeout, rx)
+            .await
+    }
+
+    /// Wait for a known update to reach the stage `policy` asks for
+    /// (`PollWorkflowExecutionUpdate`).
+    pub async fn wait_for_update(
+        &self,
+        run_key: RunKey,
+        update_id: String,
+        policy: UpdateWaitPolicy,
+        timeout: Duration,
+    ) -> Result<UpdateLifecycleSnapshot> {
+        let snapshot = self.snapshot_or_not_found(run_key, &update_id).await?;
+        let requested = requested_stage(&policy);
+        if requested <= UpdateLifecycleStage::Admitted || snapshot.stage >= requested {
+            return Ok(snapshot);
+        }
+        let (tx, rx) = oneshot::channel();
+        if self.updates.attach(run_key, &update_id, policy.clone(), tx) {
+            return self
+                .wait_with(run_key, update_id, policy, timeout, rx)
+                .await;
+        }
+        // Known from history alone (accepted before a restart): watch history.
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut latest = snapshot;
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        while tokio::time::Instant::now() < deadline {
+            tick.tick().await;
+            let snapshot = self.snapshot_or_not_found(run_key, &update_id).await?;
+            if snapshot.stage >= requested {
+                return Ok(snapshot);
+            }
+            latest = snapshot;
+        }
+        Ok(latest)
+    }
+
+    /// Wait on a registered waiter, answering as the existing runtime's
+    /// `wait_for_update_stage_with_receiver` does. A timeout is not an error: it
+    /// answers with the stage reached.
+    async fn wait_with(
+        &self,
+        run_key: RunKey,
+        update_id: String,
+        policy: UpdateWaitPolicy,
+        timeout: Duration,
+        rx: oneshot::Receiver<UpdateResolution>,
+    ) -> Result<UpdateLifecycleSnapshot> {
+        let requested = requested_stage(&policy);
+        if requested <= UpdateLifecycleStage::Admitted {
+            return self.snapshot_or_not_found(run_key, &update_id).await;
+        }
+        if let Some(snapshot) = self
+            .update_snapshot(run_key, &update_id)
+            .await?
+            .filter(|snapshot| snapshot.stage >= requested)
+        {
+            return Ok(snapshot);
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(UpdateResolution::Accepted { .. } | UpdateResolution::Completed)) => {
+                self.snapshot_or_not_found(run_key, &update_id).await
+            }
+            // A rejection leaves no event, so the resolution is the outcome
+            // (`update.go:141-239` @ v1.31.0).
+            Ok(Ok(UpdateResolution::Rejected { failure })) => {
+                self.completed(
+                    run_key,
+                    &update_id,
+                    UpdateOutcome::Rejected {
+                        accepted_event_id: 0,
+                        failure,
+                    },
+                )
+                .await
+            }
+            Ok(Ok(UpdateResolution::AbortedByClosingWorkflow)) => {
+                Err(UpdateAbortedByClosingWorkflow.into())
+            }
+            Ok(Ok(UpdateResolution::WorkflowContinuing)) => Err(WorkflowClosing.into()),
+            Ok(Ok(UpdateResolution::AcceptedRunClosed)) => {
+                self.completed(run_key, &update_id, UpdateOutcome::AcceptedRunClosed)
+                    .await
+            }
+            Ok(Ok(UpdateResolution::RejectedUnprocessed)) => {
+                self.completed(run_key, &update_id, UpdateOutcome::RejectedUnprocessed)
+                    .await
+            }
+            Ok(Ok(UpdateResolution::AbortedByWorkflowTaskFailure)) => Err(WorkflowNotReady {
+                message: UPDATE_WORKFLOW_TASK_FAILED,
+            }
+            .into()),
+            Ok(Err(_)) => Err(anyhow!("update response channel closed")),
+            Err(_) => {
+                self.updates.clear_closed_waiters(run_key, &update_id);
+                self.snapshot_or_not_found(run_key, &update_id).await
+            }
+        }
+    }
+
+    /// A completed snapshot carrying an outcome no event records.
+    async fn completed(
+        &self,
+        run_key: RunKey,
+        update_id: &str,
+        outcome: UpdateOutcome,
+    ) -> Result<UpdateLifecycleSnapshot> {
+        let state = self
+            .load_run(run_key)
+            .await?
+            .ok_or_else(|| anyhow!("execution not found"))?;
+        Ok(UpdateLifecycleSnapshot {
+            workflow_execution: execution_of(&state),
+            update_id: update_id.to_owned(),
+            update_name: String::new(),
+            stage: UpdateLifecycleStage::Completed,
+            outcome: Some(outcome),
+        })
+    }
+
+    async fn snapshot_or_not_found(
+        &self,
+        run_key: RunKey,
+        update_id: &str,
+    ) -> Result<UpdateLifecycleSnapshot> {
+        self.update_snapshot(run_key, update_id)
+            .await?
+            .ok_or_else(|| {
+                UpdateLifecycleError::UpdateNotFound {
+                    run_key,
+                    update_id: update_id.to_owned(),
+                }
+                .into()
+            })
+    }
+
+    async fn update_snapshot(
+        &self,
+        run_key: RunKey,
+        update_id: &str,
+    ) -> Result<Option<UpdateLifecycleSnapshot>> {
+        let Some(state) = self.load_run(run_key).await? else {
+            return Ok(None);
+        };
+        Ok(match self.look_up_update(&state, update_id).await? {
+            UpdateLookup::Found(snapshot) => Some(snapshot),
+            UpdateLookup::Lost | UpdateLookup::Unknown => None,
+        })
+    }
+
+    /// Find an update as a client sees it: in history, as an update this process
+    /// holds, as an admitted id whose request a restart lost, or nowhere. The
+    /// existing runtime's `look_up_update_in`, which cites v1.31.0's registry
+    /// rebuild (`update/registry.go:168-236, 455-484` @ v1.31.0).
+    async fn look_up_update(&self, state: &WorkflowState, update_id: &str) -> Result<UpdateLookup> {
+        let execution = execution_of(state);
+        let found = |update_name: String, stage, outcome| {
+            UpdateLookup::Found(UpdateLifecycleSnapshot {
+                workflow_execution: execution.clone(),
+                update_id: update_id.to_owned(),
+                update_name,
+                stage,
+                outcome,
+            })
+        };
+        let history = self.history(state.run_key, 0, usize::MAX).await?;
+        let mut accepted: Option<String> = None;
+        for (event, _) in history {
+            match event.kind {
+                HistoryEventKind::WorkflowExecutionUpdateAccepted {
+                    update_id: id,
+                    update_name,
+                    ..
+                } if id == update_id => accepted = Some(update_name),
+                HistoryEventKind::WorkflowExecutionUpdateCompleted {
+                    update_id: id,
+                    accepted_event_id,
+                    result,
+                } if id == update_id => {
+                    return Ok(found(
+                        accepted.unwrap_or_default(),
+                        UpdateLifecycleStage::Completed,
+                        Some(UpdateOutcome::Completed {
+                            accepted_event_id,
+                            result,
+                        }),
+                    ));
+                }
+                HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
+                    update_id: id,
+                    update_name,
+                    accepted_event_id,
+                    outcome,
+                } if id == update_id => {
+                    let name = if update_name.is_empty() {
+                        accepted.unwrap_or_default()
+                    } else {
+                        update_name
+                    };
+                    let outcome = match outcome {
+                        UpdateEventOutcome::Success(result) => UpdateOutcome::Completed {
+                            accepted_event_id,
+                            result,
+                        },
+                        UpdateEventOutcome::Failure(failure) => UpdateOutcome::Rejected {
+                            accepted_event_id,
+                            failure,
+                        },
+                    };
+                    return Ok(found(name, UpdateLifecycleStage::Completed, Some(outcome)));
+                }
+                HistoryEventKind::WorkflowExecutionUpdateRejected {
+                    update_id: id,
+                    failure,
+                    rejected_request_sequencing_event_id,
+                    ..
+                } if id == update_id => {
+                    return Ok(found(
+                        accepted.unwrap_or_default(),
+                        UpdateLifecycleStage::Completed,
+                        Some(UpdateOutcome::Rejected {
+                            accepted_event_id: rejected_request_sequencing_event_id,
+                            failure,
+                        }),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if let Some(name) = accepted {
+            return Ok(if state.is_open() {
+                found(name, UpdateLifecycleStage::Accepted, None)
+            } else {
+                // Accepted, never completed, run closed: completed with the
+                // completed-before outcome (`registry.go:455-484` @ v1.31.0).
+                found(
+                    name,
+                    UpdateLifecycleStage::Completed,
+                    Some(UpdateOutcome::AcceptedRunClosed),
+                )
+            });
+        }
+        if self.updates.holds(state.run_key, update_id)
+            || state.history_admitted_updates.contains(update_id)
+        {
+            let (name, _) = self
+                .updates
+                .info(state.run_key, update_id)
+                .unwrap_or_default();
+            return Ok(found(name, UpdateLifecycleStage::Admitted, None));
+        }
+        if state.admitted_updates.contains(update_id) {
+            return Ok(UpdateLookup::Lost);
+        }
+        Ok(UpdateLookup::Unknown)
+    }
+
+    /// Update-with-start (`ExecuteMultiOperation` with `[Start, Update]`,
+    /// `service/history/api/multioperation/api.go` @ v1.31.0), as the existing
+    /// runtime's `execute_multi_operation` runs it: attach to an update the
+    /// workflow already knows; otherwise start the workflow with the update
+    /// admitted in the same transition, or, when the start policy keeps an
+    /// existing run, update that run.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_and_update(
+        &self,
+        start: StartRequest,
+        update_id: String,
+        update_name: String,
+        input: Payloads,
+        request: RequestContext,
+        timeout: Duration,
+        policy: UpdateWaitPolicy,
+        request_bytes: u64,
+    ) -> Result<MultiOperationResult> {
+        // An update the current run already knows: attach, start nothing.
+        if let Some(current) = self
+            .resolve(start.namespace_id, &start.workflow_id, None)
+            .await?
+            && let Some(state) = self.load_run(current).await?
+            && let UpdateLookup::Found(_) = self.look_up_update(&state, &update_id).await?
+        {
+            if requested_stage(&policy) < UpdateLifecycleStage::Completed {
+                let closing = self.closing(current).await?;
+                refuse_update(&state, closing).map_err(|source| {
+                    MultiOperationError::UpdateFailed {
+                        started: false,
+                        source,
+                    }
+                })?;
+            }
+            let update = self
+                .wait_for_update(current, update_id, policy, timeout)
+                .await
+                .map_err(|source| MultiOperationError::UpdateFailed {
+                    started: false,
+                    source,
+                })?;
+            return Ok(MultiOperationResult {
+                run_key: state.run_key,
+                run_id: state.run_id,
+                started: false,
+                execution_status: state.status,
+                update,
+            });
+        }
+
+        let run_key = start.run_key;
+        let (tx, rx) = oneshot::channel();
+        self.updates.register(
+            run_key,
+            &update_id,
+            update_name.clone(),
+            input.clone(),
+            request.caller_identity.clone().unwrap_or_default(),
+            request_bytes,
+            policy.clone(),
+            tx,
+        );
+        let started = self.start_command(start, Some(update_id.clone())).await;
+        let existing = match started {
+            Ok(StartWorkflowResult::Started { run_id, .. }) => {
+                let update = self
+                    .wait_with(run_key, update_id, policy, timeout, rx)
+                    .await
+                    .map_err(|source| MultiOperationError::UpdateFailed {
+                        started: true,
+                        source,
+                    })?;
+                let status = self
+                    .load_run(run_key)
+                    .await?
+                    .map_or(ExecutionStatus::Running, |state| state.status);
+                return Ok(MultiOperationResult {
+                    run_key,
+                    run_id,
+                    started: true,
+                    execution_status: status,
+                    update,
+                });
+            }
+            Ok(StartWorkflowResult::Rejected {
+                run_key: conflicting,
+                run_id,
+                reason,
+            }) => {
+                self.updates.remove(run_key, &update_id);
+                return Err(MultiOperationError::StartRejected {
+                    run_key: conflicting,
+                    run_id,
+                    reason,
+                }
+                .into());
+            }
+            Ok(StartWorkflowResult::UsedExisting {
+                run_key: existing, ..
+            })
+            | Ok(StartWorkflowResult::Deduped {
+                run_key: existing, ..
+            }) => existing,
+            Err(error) => {
+                self.updates.remove(run_key, &update_id);
+                return Err(error);
+            }
+        };
+        // The start policy kept another run: the update goes to it, as a plain
+        // update would.
+        self.updates.remove(run_key, &update_id);
+        let update = self
+            .update(
+                existing,
+                update_id,
+                update_name,
+                input,
+                request,
+                timeout,
+                policy,
+                request_bytes,
+            )
+            .await
+            .map_err(|source| MultiOperationError::UpdateFailed {
+                started: false,
+                source,
+            })?;
+        let state = self
+            .load_run(existing)
+            .await?
+            .ok_or_else(|| anyhow!("execution not found"))?;
+        Ok(MultiOperationResult {
+            run_key: existing,
+            run_id: state.run_id,
+            started: false,
+            execution_status: state.status,
+            update,
+        })
+    }
+
+    /// Run a consistent query (`service/history/api/queryworkflow/api.go` @
+    /// v1.31.0): refuse what no worker can answer, then hand the query to a
+    /// worker directly when the run is quiescent, or hold it behind the run's
+    /// last event until the workflow task in flight finishes.
+    ///
+    /// Nothing here is written: a query reads state that is already in memory
+    /// and its task lives in matching only, as in v1.31.0.
+    pub async fn query(
+        &self,
+        run_key: RunKey,
+        query_type: String,
+        query_args: Payloads,
+        timeout: Duration,
+    ) -> Result<QueryResult> {
+        let key = self.key_of(run_key)?;
+        let state = self
+            .read(&key, |c| c.state())
+            .await?
+            .ok_or_else(|| anyhow!("run {run_key:?} has no state"))?;
+        let now = OffsetDateTime::now_utc();
+        let deadline = now
+            .checked_add(time::Duration::try_from(timeout)?)
+            .ok_or_else(|| anyhow!("query deadline exceeds the supported time range"))?;
+
+        // The guards of `queryworkflow/api.go:116-143` @ v1.31.0, with the
+        // existing runtime's messages (`runtime/query.rs`).
+        let has_completed_any_wft = state.previous_started_event_id > 0;
+        if !has_completed_any_wft {
+            if !state.status.is_open() {
+                return Err(WorkflowNotReady {
+                    message: "Workflow execution closed before WorkflowTaskStarted event",
+                }
+                .into());
+            }
+            if let Some(delay) = state
+                .timers
+                .get(WORKFLOW_START_DELAY_TIMER_ID)
+                .filter(|_| state.pending_workflow_task.is_none())
+                && deadline < delay.fire_at
+            {
+                return Err(WorkflowNotReady {
+                    message: "Workflow task is not scheduled yet.",
+                }
+                .into());
+            }
+        }
+        if state.workflow_task_attempt >= 3 {
+            return Err(WorkflowNotReady {
+                message: "Unable to query workflow due to Workflow Task in failed state.",
+            }
+            .into());
+        }
+
+        let (response_tx, response_rx) = oneshot::channel();
+        // Direct only when a worker has seen the run and no workflow task is in
+        // flight (`safeToDispatchDirectly`, queryworkflow/api.go:147-183 @
+        // v1.31.0); otherwise the query waits for the task and rides the next
+        // one, or is released when the run goes quiescent.
+        let direct = has_completed_any_wft
+            && (!state.status.is_open() || state.pending_workflow_task.is_none());
+        let query_id = Uuid::new_v4().to_string();
+        if direct {
+            self.dispatch_query(&state, query_type, query_args, deadline, response_tx);
+        } else {
+            self.queries
+                .buffer(
+                    run_key,
+                    BufferedQuery {
+                        query_id: query_id.clone(),
+                        query_type,
+                        query_args,
+                        required_barrier: state.last_event_id,
+                        enqueued_at: std::time::Instant::now(),
+                        deadline,
+                        response_tx,
+                    },
+                )
+                .map_err(|_| anyhow::Error::new(ConsistentQueryBufferExceeded))?;
+            // The task in flight may have finished between the read above and
+            // the buffer: then the completion's release ran before this query
+            // was there to release. Read again and release it here; the
+            // registry's take is atomic, so the query goes out once either way.
+            if let Some(now_state) = self.read(&key, |c| c.state()).await? {
+                self.release_queries(&now_state);
+            }
+        }
+
+        let answer = tokio::time::timeout(timeout, response_rx).await;
+        if !direct {
+            // No-op once the query went out; otherwise it frees the buffer slot.
+            self.queries.remove(run_key, &query_id);
+        }
+        match answer {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(_)) => Err(anyhow!("query response channel closed")),
+            Err(_) => Err(QueryTimedOut.into()),
+        }
+    }
+
+    /// Hand the run's held queries to a worker once the run is quiescent: closed,
+    /// or open with no workflow task scheduled or started. With a task still to
+    /// come, the edge attaches them to that task's poll response instead.
+    ///
+    /// The fast path does this itself rather than leaving it to the edge, whose
+    /// release after a completion publishes to the existing runtime's matching,
+    /// which fast-path workers never poll.
+    fn release_queries(&self, state: &WorkflowState) {
+        if state.status.is_open() && state.pending_workflow_task.is_some() {
+            return;
+        }
+        let released = self
+            .queries
+            .drain_satisfied(state.run_key, state.last_event_id);
+        for query in released {
+            self.dispatch_query(
+                state,
+                query.query_type,
+                query.query_args,
+                query.deadline,
+                query.response_tx,
+            );
+        }
+    }
+
+    fn dispatch_query(
+        &self,
+        state: &WorkflowState,
+        query_type: String,
+        query_args: Payloads,
+        deadline: OffsetDateTime,
+        response_tx: oneshot::Sender<QueryResult>,
+    ) {
+        let queue = QueueKey {
+            namespace_id: state.namespace_id,
+            task_queue: state.task_queue.clone(),
+            task_kind: TaskKind::Workflow,
+            deployment: state.deployment.clone(),
+            build_id: state.build_id.clone(),
+        };
+        let origin = WorkerTaskOrigin::from_queue_key(
+            &queue,
+            state.task_queue.clone(),
+            WorkerTaskClass::Query,
+        );
+        let id = (
+            queue.namespace_id,
+            queue.task_queue.0.clone(),
+            TaskKind::Workflow,
+        );
+        // No sticky preference: the fast path strips sticky affinity (module
+        // documentation), so the run has no sticky worker to prefer.
+        self.matching.push_query(
+            &id,
+            QueryTask {
+                run_key: state.run_key,
+                query_type,
+                query_args,
+                queue,
+                sticky_preferred: None,
+                sticky_queue: None,
+                sticky_deadline: None,
+                deadline,
+                response_tx,
+                origin,
+            },
+        );
+    }
+
+    /// Fail a started workflow task. A message-too-large failure terminates the
+    /// run instead of retrying the task, as v1.31.0 does (the existing runtime's
+    /// `fail_workflow_task`). An explicit failure leaves the updates sent on the
+    /// task admitted, and the next task carries them again.
     #[allow(clippy::too_many_arguments)]
     pub async fn fail_workflow_task(
         &self,
@@ -751,37 +1864,34 @@ impl FastPath {
         request: RequestContext,
         now: OffsetDateTime,
     ) -> Result<()> {
-        if matches!(failure_cause, WorkflowTaskFailedCause::GrpcMessageTooLarge) {
-            bail!("the fast path does not terminate runs on a message-too-large failure");
-        }
         let key = self.key_of(token.run_key)?;
-        let state = self
-            .transition(
-                &key,
-                |c, ctx| {
-                    let history_size_bytes = i64::try_from(c.history_bytes()?).unwrap_or(i64::MAX);
-                    c.apply(
-                        Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
-                            logical_seq: token.logical_seq,
-                            started_event_id: token.started_event_id,
-                            failure_cause: failure_cause.clone(),
-                            failure_details: failure_details.clone(),
-                            worker_identity: worker_identity.clone(),
-                            request: request.clone(),
-                            now,
-                            reset_reapply: Vec::new(),
-                            history_size_bytes,
-                            advice_policy: ContinueAsNewAdvicePolicy::V1_31_0,
-                            terminate_reason: None,
-                        }),
-                        ctx,
-                    )
-                    .map(|t| t.next_state)
-                },
-                |_| Ok(()),
-            )
-            .await?;
-        self.waits.notify(state.run_key, state.last_event_id).await;
+        let command = if matches!(failure_cause, WorkflowTaskFailedCause::GrpcMessageTooLarge) {
+            Command::TerminateOnWorkflowTaskFailed(TerminateOnWorkflowTaskFailedRequest {
+                logical_seq: token.logical_seq,
+                started_event_id: token.started_event_id,
+                reason: "GrpcMessageTooLarge".to_owned(),
+                identity: "history-service".to_owned(),
+                request,
+                now,
+            })
+        } else {
+            Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                logical_seq: token.logical_seq,
+                started_event_id: token.started_event_id,
+                failure_cause,
+                failure_details,
+                worker_identity,
+                request,
+                now,
+                reset_reapply: Vec::new(),
+                // Consulted only when a reset synthesizes a started event; a
+                // worker-reported failure never does.
+                history_size_bytes: 0,
+                advice_policy: ContinueAsNewAdvicePolicy::V1_31_0,
+                terminate_reason: None,
+            })
+        };
+        self.apply(&key, command).await?;
         Ok(())
     }
 
@@ -801,7 +1911,7 @@ impl FastPath {
             TaskKind::Activity,
         );
         loop {
-            let Some(entry) = self.matching.pop(&id, deadline).await else {
+            let Some(Popped::Task(entry)) = self.matching.pop(&id, deadline, false).await else {
                 return Ok(None);
             };
             let (fast, id, queue, identity) = (
@@ -928,13 +2038,78 @@ impl FastPath {
         Ok(state)
     }
 
+    /// Cancel the started attempt `token` names: the worker's answer to a cancel
+    /// the workflow requested (`RespondActivityTaskCanceled`), which writes
+    /// `ActivityTaskCanceled` and schedules a workflow task.
+    ///
+    /// v1.31.0 checks, in this order, that the run is running, that the token
+    /// names the started attempt, and that a cancel was requested
+    /// (`respondactivitytaskcanceled/api.go:58-88 @ v1.31.0`). Here the engine
+    /// answers a closed run first (`FastPath::transition`), the token check comes
+    /// next, and the kernel refuses an unrequested cancel
+    /// (`Reject::ActivityCancelNotRequested`), which the edge answers with
+    /// v1.31.0's `InvalidArgument`.
+    pub async fn cancel_activity(
+        &self,
+        token: ActivityTaskToken,
+        details: Option<Payloads>,
+        identity: Option<WorkerIdentity>,
+        request: RequestContext,
+    ) -> Result<WorkflowState> {
+        let key = self.key_of(token.run_key)?;
+        let state = self
+            .transition(
+                &key,
+                |c, ctx| {
+                    let now = at(ctx.now_unix_nanos());
+                    c.apply(
+                        Command::ActivityResolved(ActivityResolvedRequest {
+                            activity_id: token.activity_id.clone(),
+                            resolution: ActivityResolution::Canceled {
+                                details: details.clone(),
+                            },
+                            worker_identity: identity.clone(),
+                            request: request.clone(),
+                            now,
+                        }),
+                        ctx,
+                    )
+                    .map(|t| t.next_state)
+                },
+                |c| check_token(c, &token),
+            )
+            .await?;
+        self.waits.notify(state.run_key, state.last_event_id).await;
+        Ok(state)
+    }
+
+    /// `ResetStickyTaskQueue`. The fast path strips sticky affinity from every
+    /// completion (module documentation), so a run never holds a sticky queue
+    /// and there is nothing to clear: this only answers as v1.31.0 does, success
+    /// for a running run and `ErrWorkflowCompleted` (the kernel's `RunClosed`)
+    /// for a closed one. v1.31.0 writes nothing either: its clear is a no-op
+    /// update that persists nothing (`resetstickytaskqueue/api.go:35-43 @ v1.31.0`).
+    pub async fn reset_sticky_task_queue(&self, run_key: RunKey) -> Result<()> {
+        let key = self.key_of(run_key)?;
+        let status = self
+            .read(&key, |c| Ok(c.state()?.map(|s| (s.is_open(), s.status))))
+            .await?;
+        match status {
+            Some((true, _)) => Ok(()),
+            Some((false, status)) => Err(KernelRejected(Reject::RunClosed(status)).into()),
+            None => Err(anyhow!("fast-path run {run_key:?} has no state")),
+        }
+    }
+
     /// Fail the started attempt `token` names: retry it if its policy allows,
-    /// else fail the activity.
+    /// else fail the activity. `last_heartbeat_details` is the progress the
+    /// worker sent with the failure ([`WorkflowRun::fail_activity`]).
     pub async fn fail_activity(
         &self,
         token: ActivityTaskToken,
         failure: Payload,
         classification: ActivityFailure,
+        last_heartbeat_details: Option<Payloads>,
         identity: Option<WorkerIdentity>,
         request: RequestContext,
     ) -> Result<FailOutcome> {
@@ -947,6 +2122,7 @@ impl FastPath {
                         &token.activity_id,
                         failure.clone(),
                         &classification,
+                        last_heartbeat_details.clone(),
                         identity.clone(),
                         request.clone(),
                         ctx,
@@ -964,12 +2140,98 @@ impl FastPath {
         Ok(outcome)
     }
 
+    /// Record a heartbeat from the started attempt `token` names
+    /// ([`WorkflowRun::record_heartbeat`]). It appends no history, so no
+    /// history long-poll is woken.
+    ///
+    /// A closed run answers v1.31.0's `ErrWorkflowCompleted` (the kernel's
+    /// `RunClosed`) before the token is checked, since v1.31.0 tests that the
+    /// run is running before it looks the activity up
+    /// (`recordactivitytaskheartbeat/api.go:51-53 @ v1.31.0`). Any token that
+    /// does not name the started attempt answers `ErrActivityTaskNotFound`
+    /// (`api.go:73-75`, `IsActivityTaskNotFoundForToken`).
+    pub async fn record_heartbeat(
+        &self,
+        token: ActivityTaskToken,
+        details: Option<Payloads>,
+        identity: Option<WorkerIdentity>,
+    ) -> Result<ActivityHeartbeatOutcome> {
+        let key = self
+            .key_of(token.run_key)
+            .map_err(|_| ActivityTaskNotFound {
+                reason: "run not found for activity heartbeat",
+            })?;
+        self.transition(
+            &key,
+            |c, ctx| c.record_heartbeat(&token.activity_id, details.clone(), identity.clone(), ctx),
+            |c| {
+                if c.state().ok().flatten().is_some_and(|s| !s.is_open()) {
+                    // Let the transition answer `RunClosed`.
+                    return Ok(());
+                }
+                check_token(c, &token)
+            },
+        )
+        .await
+    }
+
+    /// The token of `activity_id`'s started attempt, for the by-id activity
+    /// calls (`RecordActivityTaskHeartbeatById`, `RespondActivityTask*ById`).
+    ///
+    /// The same checks, in the same order, as the existing runtime's
+    /// `resolve_activity_token` (`runtime/activity.rs`): every by-id verb in
+    /// v1.31.0 tests that the run is running before it resolves the activity
+    /// id, so a closed run answers `RunClosed` whether or not the activity
+    /// exists (`recordactivitytaskheartbeat/api.go:51-53`,
+    /// `respondactivitytaskcompleted/api.go:60-61`,
+    /// `respondactivitytaskfailed/api.go:61-62`,
+    /// `respondactivitytaskcanceled/api.go:59-60 @ v1.31.0`).
+    pub async fn resolve_activity_token(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+    ) -> std::result::Result<ActivityTaskToken, ActivityTokenResolutionError> {
+        let state = self
+            .load_run(run_key)
+            .await
+            .map_err(|error| ActivityTokenResolutionError::Runtime(error.to_string()))?
+            .ok_or(ActivityTokenResolutionError::RunNotFound { run_key })?;
+        if !state.is_open() {
+            return Err(ActivityTokenResolutionError::RunClosed { run_key });
+        }
+        let activity = state.activities.get(activity_id).ok_or_else(|| {
+            ActivityTokenResolutionError::ActivityNotFound {
+                run_key,
+                activity_id: activity_id.to_owned(),
+            }
+        })?;
+        if activity.started_event_id.is_none() {
+            return Err(ActivityTokenResolutionError::ActivityNotStarted {
+                run_key,
+                activity_id: activity_id.to_owned(),
+            });
+        }
+        Ok(ActivityTaskToken {
+            run_key,
+            activity_id: activity_id.to_owned(),
+            schedule_event_id: activity.schedule_event_id,
+            attempt: activity.attempt,
+            shard_epoch: EPOCH,
+        })
+    }
+
     /// A fast-path run's state; `None` when `run_key` is not one.
     pub async fn load_run(&self, run_key: RunKey) -> Result<Option<WorkflowState>> {
         let Ok(key) = self.key_of(run_key) else {
             return Ok(None);
         };
         self.read(&key, |c| c.state()).await
+    }
+
+    /// Whether `run_key` is trying to close ([`WorkflowRun::closing`]).
+    async fn closing(&self, run_key: RunKey) -> Result<bool> {
+        let key = self.key_of(run_key)?;
+        self.read(&key, |c| c.closing()).await
     }
 
     /// The events after `after_event_id`, at most `limit`, with principals.
@@ -1101,6 +2363,225 @@ impl FastPath {
 
 /// The existing runtime's conflict and reuse matrix against the id's current run
 /// (`runtime/lifecycle.rs`, `resolve_conflict`). `None` means start a new run.
+/// What a client finds for an update id.
+enum UpdateLookup {
+    /// In history, or held by this process.
+    Found(UpdateLifecycleSnapshot),
+    /// Admitted, but its request is gone (a restart): a retry is a new update.
+    Lost,
+    /// No such update.
+    Unknown,
+}
+
+fn requested_stage(policy: &UpdateWaitPolicy) -> UpdateLifecycleStage {
+    match policy {
+        UpdateWaitPolicy::Unspecified => UpdateLifecycleStage::Unspecified,
+        UpdateWaitPolicy::Admitted => UpdateLifecycleStage::Admitted,
+        UpdateWaitPolicy::Accepted => UpdateLifecycleStage::Accepted,
+        UpdateWaitPolicy::Completed => UpdateLifecycleStage::Completed,
+    }
+}
+
+/// Refuse an update request to a running workflow in v1.31.0's order: paused,
+/// then a workflow task that keeps failing, then a workflow already trying to
+/// close (`updateworkflow/api.go:118-155` @ v1.31.0). `closing` is
+/// [`WorkflowRun::closing`]. The kernel refuses an update to a closed run.
+fn refuse_update(state: &WorkflowState, closing: bool) -> Result<()> {
+    if !state.status.is_open() {
+        return Ok(());
+    }
+    if state.status == ExecutionStatus::Paused {
+        return Err(UpdatePaused.into());
+    }
+    if state.workflow_task_attempt >= FAIL_UPDATE_WORKFLOW_TASK_ATTEMPT {
+        return Err(WorkflowNotReady {
+            message: UPDATE_WORKFLOW_TASK_FAILING,
+        }
+        .into());
+    }
+    if closing {
+        return Err(WorkflowClosing.into());
+    }
+    Ok(())
+}
+
+/// `workflowTaskFailErr`'s message (`errors_failures.go:14` @ v1.31.0).
+const UPDATE_WORKFLOW_TASK_FAILED: &str =
+    "Unable to perform workflow execution update due to unexpected workflow task failure.";
+
+/// A completion the kernel refused for a reason v1.31.0 answers by failing the
+/// workflow task: what to write and what to tell the worker.
+struct ServerFailedCompletion {
+    cause: WorkflowTaskFailedCause,
+    /// The failure's message, `wtFailedCause.Message()`
+    /// (`workflow_task_completed_handler.go:1502-1510` @ v1.31.0).
+    persisted: String,
+    /// A command over a size limit also terminates the run
+    /// (`workflow_task_completed_handler.go:1477-1491` @ v1.31.0).
+    terminates: bool,
+    answer: anyhow::Error,
+}
+
+/// Classify a completion's error as the existing runtime's
+/// `complete_workflow_task` does: an invalid command, a command over a limit, or
+/// a bad update message fail the task; anything else is returned as it is.
+fn server_failed_completion(error: &anyhow::Error) -> Option<ServerFailedCompletion> {
+    let rendered = |cause: &WorkflowTaskFailedCause, message: Option<&str>| match message {
+        Some(message) => format!("{}: {message}", cause.as_str()),
+        None => cause.as_str().to_owned(),
+    };
+    match error.downcast_ref::<KernelRejected>() {
+        Some(KernelRejected(Reject::InvalidCommandAttributes { cause, message })) => {
+            let persisted = rendered(cause, message.as_deref());
+            Some(ServerFailedCompletion {
+                cause: cause.clone(),
+                answer: InvalidWorkflowCommand {
+                    message: persisted.clone(),
+                }
+                .into(),
+                persisted,
+                terminates: false,
+            })
+        }
+        Some(KernelRejected(Reject::CommandExceedsLimit { cause, message })) => {
+            let persisted = rendered(cause, Some(message));
+            Some(ServerFailedCompletion {
+                cause: cause.clone(),
+                answer: InvalidWorkflowCommand {
+                    message: persisted.clone(),
+                }
+                .into(),
+                persisted,
+                terminates: true,
+            })
+        }
+        // The worker hears the cause's error alone: NotFound for an update the
+        // server does not know, InvalidArgument otherwise
+        // (`respondworkflowtaskcompleted/api.go:454-485` @ v1.31.0).
+        Some(KernelRejected(Reject::BadUpdateMessage { message, not_found })) => {
+            let cause = WorkflowTaskFailedCause::BadUpdateWorkflowExecutionMessage;
+            Some(ServerFailedCompletion {
+                persisted: rendered(&cause, Some(message)),
+                cause,
+                terminates: false,
+                answer: if *not_found {
+                    UpdateMessageNotFound {
+                        message: message.clone(),
+                    }
+                    .into()
+                } else {
+                    InvalidWorkflowCommand {
+                        message: message.clone(),
+                    }
+                    .into()
+                },
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The two fields of `temporal.api.failure.v1.Failure` a server failure sets
+/// (`proto/upstream/temporal/api/failure/v1/message.proto`): its message (1) and
+/// an empty `server_failure_info` (9). Encoded here rather than through the
+/// generated type to keep the spike's dependencies as they are; the bytes are
+/// the same.
+#[derive(Clone, PartialEq, prost::Message)]
+struct ServerFailureProto {
+    #[prost(string, tag = "1")]
+    message: String,
+    #[prost(message, optional, tag = "9")]
+    server_failure_info: Option<ServerFailureInfoProto>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ServerFailureInfoProto {
+    #[prost(bool, tag = "1")]
+    non_retryable: bool,
+}
+
+/// `failure.NewServerFailure(message, false)` as a failure payload, as the
+/// existing runtime writes it on a workflow task the server failed
+/// (`respondworkflowtaskcompleted/api.go:1049-1059` @ v1.31.0).
+fn server_failure(message: &str) -> Payload {
+    use prost::Message as _;
+    let failure = ServerFailureProto {
+        message: message.to_owned(),
+        server_failure_info: Some(ServerFailureInfoProto {
+            non_retryable: false,
+        }),
+    };
+    Payload {
+        data: failure.encode_to_vec(),
+        metadata: [("encoding".to_owned(), "temporal/failure+proto".to_owned())]
+            .into_iter()
+            .collect(),
+        external_payloads: Vec::new(),
+    }
+}
+
+/// Refuse a completion that would need a successor run: the fast path does not
+/// start one, and closing the run without it would answer differently from
+/// v1.31.0.
+fn refuse_successor_commands(commands: &[WorkflowCommand]) -> Result<()> {
+    if commands.iter().any(|command| {
+        matches!(
+            command.semantic_command(),
+            WorkflowCommand::ContinueAsNew { .. }
+                | WorkflowCommand::ContinueAsNewWithBackoff { .. }
+        )
+    }) {
+        return Err(unimplemented("continue-as-new"));
+    }
+    Ok(())
+}
+
+/// Refuse a start whose run could need a successor: a workflow retry policy
+/// (a failure or run timeout retries the workflow) or a client cron schedule.
+/// The fast path does not start successor runs, so it accepts only runs whose
+/// failure and timeout end the chain. (`cron_schedule` on its own is the
+/// schedule engine's marker on a single run and starts no successor.)
+fn refuse_successor_start(req: &StartRequest) -> Result<()> {
+    if req.retry_policy.is_some() {
+        return Err(unimplemented("a workflow retry policy"));
+    }
+    if req
+        .client_cron_schedule
+        .as_deref()
+        .is_some_and(|schedule| !schedule.is_empty())
+    {
+        return Err(unimplemented("a cron schedule"));
+    }
+    Ok(())
+}
+
+/// The kernel's paused and failing refusals, raised when the run changed between
+/// the read and the commit, answered as [`refuse_update`] answers them.
+fn update_refusal(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<KernelRejected>() {
+        Some(KernelRejected(Reject::WorkflowPaused)) => UpdatePaused.into(),
+        Some(KernelRejected(Reject::UpdateWorkflowTaskFailing)) => WorkflowNotReady {
+            message: UPDATE_WORKFLOW_TASK_FAILING,
+        }
+        .into(),
+        _ => error,
+    }
+}
+
+fn is_duplicate_update(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<KernelRejected>()
+        .is_some_and(|rejected| matches!(rejected.0, Reject::DuplicateUpdateId(_)))
+}
+
+fn execution_of(state: &WorkflowState) -> ExecutionRef {
+    ExecutionRef {
+        namespace_id: state.namespace_id,
+        workflow_id: state.workflow_id.clone(),
+        run_id: Some(state.run_id),
+    }
+}
+
 fn resolve_conflict(
     state: &WorkflowState,
     request_id: &str,
@@ -1134,9 +2615,9 @@ fn resolve_conflict(
                 run_key: state.run_key,
                 run_id: state.run_id,
             })),
-            WorkflowIdConflictPolicy::TerminateExisting => {
-                bail!("the fast path does not terminate an existing run to start a new one")
-            }
+            WorkflowIdConflictPolicy::TerminateExisting => Err(unimplemented(
+                "terminating a running workflow to start a new one",
+            )),
         };
     }
     match reuse_policy {

@@ -13,6 +13,13 @@
 //! - `one-activity`: the measured workflow, one activity then completion.
 //! - `failing`: the workflow fails, and the starter checks that it failed.
 //! - `held`: waits for a signal that never comes, to hold a population open.
+//! - `messages`: queries and updates. The run starts with update-with-start, then
+//!   takes queries, a sync update, an update its validator rejects, an update
+//!   that waits on a timer before it completes, three updates sent at once with a
+//!   query alongside, and an update that ends the workflow. The starter checks
+//!   every answer, the result, and that the history holds an accepted and a
+//!   completed event for each update that got through and nothing for the
+//!   rejected one.
 //!
 //! Modes:
 //!
@@ -38,15 +45,18 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Parser, ValueEnum};
 use temporalio_client::{
     Client, ClientOptions, Connection, ConnectionOptions, RegisterNamespaceOptions,
-    WorkflowGetResultOptions, WorkflowSignalOptions, WorkflowStartOptions, tonic,
+    WorkflowExecuteUpdateOptions, WorkflowFetchHistoryOptions, WorkflowGetResultOptions,
+    WorkflowIdConflictPolicy, WorkflowQueryOptions, WorkflowSignalOptions, WorkflowStartOptions,
+    WorkflowStartUpdateOptions, WorkflowUpdateWithStartOptions, errors::WorkflowUpdateError, tonic,
 };
 use temporalio_common::{
-    RetryPolicy, protos::temporal::api::workflowservice::v1::RegisterNamespaceRequest,
+    RetryPolicy,
+    protos::temporal::api::{enums::v1::EventType, workflowservice::v1::RegisterNamespaceRequest},
 };
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
     ActivityOptions, ApplicationFailure, Runtime, SyncWorkflowContext, Worker, WorkerOptions,
-    WorkflowContext, WorkflowResult,
+    WorkflowContext, WorkflowContextView, WorkflowResult,
     activities::{ActivityContext, ActivityError},
     runtime::PollerBehavior,
 };
@@ -61,6 +71,7 @@ enum Kind {
     OneActivity,
     Failing,
     Held,
+    Messages,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -241,6 +252,62 @@ impl Held {
     }
 }
 
+#[workflow]
+#[derive(Default)]
+struct Messages {
+    counter: i32,
+    done: bool,
+}
+
+#[workflow_methods]
+impl Messages {
+    #[run]
+    async fn run(ctx: &mut WorkflowContext<Self>, _name: String) -> WorkflowResult<i32> {
+        ctx.wait_condition(|s| s.done).await?;
+        Ok(ctx.state(|s| s.counter))
+    }
+
+    #[query]
+    fn counter(&self, _ctx: &WorkflowContextView) -> i32 {
+        self.counter
+    }
+
+    #[update_validator(add)]
+    fn validate_add(
+        &self,
+        _ctx: &WorkflowContextView,
+        value: &i32,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if *value < 0 {
+            Err("a negative amount is refused on purpose".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    #[update]
+    fn add(&mut self, _ctx: &mut SyncWorkflowContext<Self>, value: i32) -> i32 {
+        self.counter += value;
+        self.counter
+    }
+
+    /// Accepted on one workflow task, completed on a later one after the timer.
+    #[update]
+    async fn add_later(ctx: &mut WorkflowContext<Self>, value: i32) -> i32 {
+        ctx.timer(Duration::from_millis(100)).await;
+        ctx.state_mut(|s| {
+            s.counter += value;
+            s.counter
+        })
+    }
+
+    #[update]
+    fn finish(&mut self, _ctx: &mut SyncWorkflowContext<Self>) -> i32 {
+        self.done = true;
+        self.counter
+    }
+}
+
 struct Activities;
 
 #[activities]
@@ -391,6 +458,138 @@ async fn run_one(client: &Client, args: &Args, id: String, retries: &AtomicU64) 
                 .await
                 .context("start")?;
         }
+        Kind::Messages => messages(client, args, &id).await?,
+    }
+    Ok(())
+}
+
+/// The `messages` run: see the module doc.
+async fn messages(client: &Client, args: &Args, id: &str) -> Result<()> {
+    let first: i32 = client
+        .execute_update_with_start_workflow(
+            Messages::run,
+            id.to_owned(),
+            Messages::add,
+            1,
+            WorkflowUpdateWithStartOptions::new(
+                args.task_queue.clone(),
+                id.to_owned(),
+                WorkflowIdConflictPolicy::Fail,
+            )
+            .build(),
+        )
+        .await
+        .context("update-with-start")?;
+    expect(id, "update-with-start", first, 1)?;
+    let handle = client.get_workflow_handle::<Messages>(id.to_owned());
+    let query = || async {
+        handle
+            .query(Messages::counter, (), WorkflowQueryOptions::default())
+            .await
+            .context("query")
+    };
+    let update = |value: i32| {
+        let handle = &handle;
+        async move {
+            handle
+                .execute_update(
+                    Messages::add,
+                    value,
+                    WorkflowExecuteUpdateOptions::default(),
+                )
+                .await
+        }
+    };
+    expect(id, "first query", query().await?, 1)?;
+    expect(id, "add 2", update(2).await.context("add 2")?, 3)?;
+    match update(-1).await {
+        Err(WorkflowUpdateError::Failed(failure))
+            if format!("{failure:?}").contains("refused on purpose") => {}
+        other => bail!("{id}: add -1: want the validator's rejection, got {other:?}"),
+    }
+    expect(id, "query after the rejection", query().await?, 3)?;
+    // Wait only for acceptance, then fetch the outcome with a separate poll.
+    let later = handle
+        .start_update(
+            Messages::add_later,
+            4,
+            WorkflowStartUpdateOptions::default(),
+        )
+        .await
+        .context("add_later 4")?
+        .get_result(Default::default())
+        .await
+        .context("add_later 4 result")?;
+    expect(id, "add_later 4", later, 7)?;
+    // Three updates and a query at once: the updates may share a workflow task,
+    // and the query lands while one is in flight.
+    let (mut together, during) = tokio::join!(
+        futures::future::join_all((0..3).map(|_| update(1))),
+        query()
+    );
+    let during = during?;
+    if !(7..=10).contains(&during) {
+        bail!("{id}: query during the updates: got {during}, want 7 to 10");
+    }
+    let mut seen = Vec::new();
+    for result in together.drain(..) {
+        seen.push(result.context("add 1")?);
+    }
+    seen.sort_unstable();
+    if seen != [8, 9, 10] {
+        bail!("{id}: three adds of 1: got {seen:?}, want [8, 9, 10]");
+    }
+    let finished = handle
+        .execute_update(
+            Messages::finish,
+            (),
+            WorkflowExecuteUpdateOptions::default(),
+        )
+        .await
+        .context("finish")?;
+    expect(id, "finish", finished, 10)?;
+    let result: i32 = handle
+        .get_result(WorkflowGetResultOptions::default())
+        .await
+        .context("result")?;
+    expect(id, "result", result, 10)?;
+    // A closed run still answers queries: the worker replays it.
+    expect(id, "query after close", query().await?, 10)?;
+    // An update to a closed run is refused before it reaches a worker.
+    match update(1).await {
+        Err(WorkflowUpdateError::NotFound(status))
+            if status.message().contains("already completed") => {}
+        other => bail!("{id}: update after close: want not found, got {other:?}"),
+    }
+    let events = handle
+        .fetch_history(WorkflowFetchHistoryOptions::default())
+        .into_events()
+        .await
+        .context("history")?;
+    let count = |kind: EventType| {
+        events
+            .iter()
+            .filter(|e| e.event_type == kind as i32)
+            .count()
+    };
+    // Update-with-start, add 2, add_later, three adds, finish.
+    let (accepted, completed, rejected) = (
+        count(EventType::WorkflowExecutionUpdateAccepted),
+        count(EventType::WorkflowExecutionUpdateCompleted),
+        count(EventType::WorkflowExecutionUpdateRejected),
+    );
+    if (accepted, completed, rejected) != (7, 7, 0) {
+        bail!(
+            "{id}: history has {accepted} accepted, {completed} completed, {rejected} rejected \
+             update events; want 7, 7, 0"
+        );
+    }
+    Ok(())
+}
+
+fn expect(id: &str, what: &str, got: i32, want: i32) -> Result<()> {
+    if got != want {
+        bail!("{id}: {what}: got {got}, want {want}");
     }
     Ok(())
 }
@@ -675,6 +874,7 @@ async fn main() -> Result<()> {
         .register_workflow::<OneActivity>()?
         .register_workflow::<Failing>()?
         .register_workflow::<Held>()?
+        .register_workflow::<Messages>()?
         .register_activities(Activities)
         .workflow_task_poller_behavior(PollerBehavior::SimpleMaximum(args.wft_pollers))
         .activity_task_poller_behavior(PollerBehavior::SimpleMaximum(args.activity_pollers))

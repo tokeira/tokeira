@@ -13,11 +13,20 @@
 //! | `DispatchOp::EnqueueActivityTask`, due later (a retry's backoff) | pure [`ActivityRetryDue`], which stages the dispatch when it fires |
 //! | `TimerOp::Upsert` | pure [`TimerFire`] at the timer's `fire_at` |
 //! | a workflow task starts | pure [`WorkflowTaskTimeout`] at start + the task timeout |
-//! | an activity is first scheduled, or starts | pure [`ActivityTimeout`] for schedule-to-close, start-to-close |
+//! | a workflow task is scheduled with a schedule-to-start deadline (speculative, or sticky) | pure [`WorkflowTaskScheduleTimeout`] at the deadline |
+//! | a run starts with an execution or run timeout | pure [`RunTimeout`] at each deadline |
+//! | an activity is first scheduled, or starts | pure [`ActivityTimeout`] for schedule-to-close, start-to-close, heartbeat |
 //!
+//! A speculative workflow task (an update's) is dispatched as a normal one is.
 //! Any other dispatch op (child workflows, external signals and cancels, Nexus,
-//! completion callbacks) and any speculative workflow task is out of the spike's
-//! stage 1 and is refused with [`ChasmError::Unsupported`], never ignored.
+//! completion callbacks) is out of the spike's scope and is refused with
+//! [`ChasmError::Unsupported`], never ignored.
+//!
+//! **What v1.31.0 keeps only in memory.** Two things v1.31.0 holds outside
+//! durable state, and so loses when it reloads a run, live in this component's
+//! data: admitted updates (with an idle speculative task to deliver them) and
+//! the close-attempt record. [`WorkflowRun::reset_volatile`] drops both when the
+//! fast path opens, so a restart here forgets what a reload forgets there.
 //!
 //! **Two opinions on staleness.** Every pure task carries the identity of what it
 //! is for — a timer's id and start event, a workflow task's sequence and start
@@ -52,20 +61,24 @@ use tokeira_chasm_derive::Component;
 use tokeira_kernel::{
     ActivityResolution, ActivityResolvedRequest, ActivityStartRequest, ActivityState, BasicKernel,
     Command, DispatchOp, HistoryEvent, Kernel as _, LoadedRun, Reject, RetryState, StartRequest,
-    TimerDueRequest, TimerOp, Transition, WorkflowState, WorkflowTaskTimedOutRequest,
-    WorkflowTaskTimeoutType, deadline_after,
+    TimerDueRequest, TimerOp, Transition, WorkflowExecutionTimedOutRequest, WorkflowState,
+    WorkflowTaskFailedCause, WorkflowTaskTimedOutRequest, WorkflowTaskTimeoutType,
+    WorkflowTimeoutType, deadline_after, forget_lost_updates,
 };
-use tokeira_runtime::retry::{
-    ActivityFailure, RetryDecision, RetryExhaustedReason, evaluate_activity_retry,
+use tokeira_runtime::{
+    ActivityHeartbeatOutcome,
+    retry::{ActivityFailure, RetryDecision, RetryExhaustedReason, evaluate_activity_retry},
 };
 use tokeira_storage::codec::{
     decode_history_events, decode_history_principals, decode_workflow_state, encode_history_events,
     encode_history_principals, encode_workflow_state,
 };
 use tokeira_types::{
-    EventPrincipal, ExecutionStatus, LogicalTaskSeq, Payload, RequestContext, RunKey,
+    EventPrincipal, ExecutionStatus, LogicalTaskSeq, Payload, Payloads, RequestContext, RunKey,
     WorkerIdentity,
 };
+
+use crate::failure;
 
 /// The library name the component registers under.
 pub const LIBRARY: &str = "fastpath";
@@ -103,6 +116,19 @@ pub struct WorkflowData {
     /// Request ids the kernel asked to keep for deduplication.
     #[prost(string, repeated, tag = "6")]
     pub request_ids: Vec<String>,
+    /// The worker tried to close the run and the close bounced off events that
+    /// arrived meanwhile (a workflow task failed with `UnhandledCommand`), and no
+    /// started workflow task has closed since. v1.31.0 keeps this as
+    /// `workflowCloseAttempted` on mutable state, in memory only
+    /// (`mutable_state_impl.go:191`, set at
+    /// `workflow_task_state_machine.go:924-928`, cleared at :1094-1108 @
+    /// v1.31.0); while it holds and a workflow task is started, new signals and
+    /// updates are refused as `ErrWorkflowClosing`. It is kept here, not in a
+    /// process-local set, because a timer-driven workflow-task timeout clears it
+    /// and timers run inside the engine. Like v1.31.0's, it does not survive a
+    /// restart: [`WorkflowRun::reset_volatile`] clears it when the fast path opens.
+    #[prost(bool, tag = "7")]
+    pub close_attempted: bool,
 }
 
 /// One workflow run on the fast path (archetype `"fastpath.workflow"`).
@@ -265,19 +291,106 @@ impl WorkflowRun {
         Ok(self.data()?.history.iter().map(Vec::len).sum())
     }
 
+    /// Whether v1.31.0 would refuse a new signal or update as `ErrWorkflowClosing`:
+    /// a close attempt is recorded and a workflow task is started
+    /// (`IsWorkflowCloseAttempted() && HasStartedWorkflowTask()`,
+    /// `signal_workflow_util.go:63-70`, `updateworkflow/api.go:147-155` @ v1.31.0).
+    pub fn closing(&self) -> Result<bool, ChasmError> {
+        if !self.data()?.close_attempted {
+            return Ok(false);
+        }
+        Ok(self.state()?.is_some_and(|state| {
+            state.status.is_open()
+                && state
+                    .pending_workflow_task
+                    .is_some_and(|task| task.started_event_id.is_some())
+        }))
+    }
+
+    /// Whether the run holds state that v1.31.0 keeps only in memory and so loses
+    /// on a reload: admitted updates whose requests a restart lost, an idle
+    /// speculative workflow task left to deliver them, and a close attempt.
+    pub fn has_volatile_state(&self) -> Result<bool, ChasmError> {
+        let Some(state) = self.state()? else {
+            return Ok(false);
+        };
+        let mut reset = state.clone();
+        forget_lost_updates(&mut reset, |_| false);
+        Ok(self.data()?.close_attempted
+            || reset.admitted_updates != state.admitted_updates
+            || reset.pending_workflow_task != state.pending_workflow_task)
+    }
+
+    /// Drop what [`Self::has_volatile_state`] finds, as a v1.31.0 reload does
+    /// (`update/registry.go:189-204` @ v1.31.0 for updates). The fast path runs
+    /// this on every run when it opens, after replay and before any timer can
+    /// fire, and only then. That is what lets every later command assume the
+    /// registry holds each admitted update (see [`Self::apply`]). It writes no
+    /// history: v1.31.0's reload writes none either. A workflow task it drops
+    /// leaves its staged dispatch and timeouts behind, and their validators drop
+    /// them.
+    pub fn reset_volatile(&mut self, ctx: &mut dyn MutableContext) -> Result<(), ChasmError> {
+        let Some(mut state) = self.state()? else {
+            return Ok(());
+        };
+        forget_lost_updates(&mut state, |_| false);
+        let data = self.data_mut()?;
+        data.state = encode_workflow_state(&state).map_err(internal("encode workflow state"))?;
+        data.close_attempted = false;
+        ctx.mark_dirty()
+    }
+
     /// Apply a kernel command; on success store the result and stage its tasks.
+    ///
+    /// Every admitted update counts as held. Within one process that is true:
+    /// the fast path admits an update only after registering its request, and
+    /// drops a registered request only once the kernel no longer holds the update
+    /// admitted. A restart loses requests, and [`Self::reset_volatile`] forgets
+    /// them before anything applies a command. Timer handlers run inside the
+    /// engine, which cannot reach the fast path's registry, so they rely on this;
+    /// requests from the edge go through [`Self::apply_holding`] with the
+    /// registry's own answer.
     pub fn apply(
         &mut self,
         command: Command,
         ctx: &mut dyn MutableContext,
     ) -> Result<Transition, WorkflowError> {
+        self.apply_holding(command, &|_| true, ctx)
+    }
+
+    /// [`Self::apply`], first forgetting the admitted updates whose request
+    /// `held` says this process no longer holds: a restart lost them, as a
+    /// reload loses them in v1.31.0 (`update/registry.go` @ v1.31.0), and an id
+    /// left admitted with no request would schedule empty workflow tasks to
+    /// deliver it. The kernel's own [`forget_lost_updates`] does the forgetting.
+    pub fn apply_holding(
+        &mut self,
+        command: Command,
+        held: &dyn Fn(&str) -> bool,
+        ctx: &mut dyn MutableContext,
+    ) -> Result<Transition, WorkflowError> {
         let started_task = matches!(command, Command::WorkflowTaskStarted(_));
+        let mut loaded = self.loaded()?;
+        let starting = matches!(loaded, LoadedRun::Absent);
+        if let LoadedRun::Existing(state) = &mut loaded {
+            forget_lost_updates(state, held);
+        }
+        let close_attempt = close_attempt_after(&command);
         let transition = BasicKernel
-            .apply(self.loaded()?, command)
+            .apply(loaded, command)
             .map_err(WorkflowError::Rejected)?;
         self.commit(&transition, ctx)?;
+        if let Some(attempted) = close_attempt {
+            self.data_mut()?.close_attempted =
+                attempted && transition.next_state.closed_at.is_none();
+        } else if transition.next_state.closed_at.is_some() {
+            self.data_mut()?.close_attempted = false;
+        }
         if started_task {
             self.stage_workflow_task_timeout(&transition.next_state, ctx)?;
+        }
+        if starting {
+            stage_run_timeouts(&transition.next_state, ctx)?;
         }
         Ok(transition)
     }
@@ -302,31 +415,114 @@ impl WorkflowRun {
             .apply_activity_started(self.loaded()?, request)
             .map_err(WorkflowError::Rejected)?;
         self.commit(&transition, ctx)?;
-        if let Some(activity) = transition.next_state.activities.get(&activity_id)
-            && let (Some(started), Some(timeout)) =
+        if let Some(activity) = transition.next_state.activities.get(&activity_id) {
+            if let (Some(started), Some(timeout)) =
                 (activity.started_at, activity.start_to_close_timeout)
-        {
-            stage(
-                ctx,
-                &ActivityTimeout {
-                    activity_id,
-                    attempt: activity.attempt,
-                    stamp: activity.stamp,
-                    kind: TimeoutKind::StartToClose,
-                    fire_at_nanos: nanos(deadline_after(started, timeout)),
-                },
-            )?;
+            {
+                stage(
+                    ctx,
+                    &ActivityTimeout {
+                        activity_id: activity_id.clone(),
+                        attempt: activity.attempt,
+                        stamp: activity.stamp,
+                        kind: TimeoutKind::StartToClose,
+                        fire_at_nanos: nanos(deadline_after(started, timeout)),
+                    },
+                )?;
+            }
+            // One heartbeat deadline per attempt, armed at its start. Heartbeats
+            // move the deadline without arming another; the armed one re-arms
+            // itself when it fires early (see [`ActivityTimeoutHandler`]).
+            if let Some(deadline) = heartbeat_deadline(activity) {
+                stage(
+                    ctx,
+                    &ActivityTimeout {
+                        activity_id,
+                        attempt: activity.attempt,
+                        stamp: activity.stamp,
+                        kind: TimeoutKind::Heartbeat,
+                        fire_at_nanos: nanos(deadline),
+                    },
+                )?;
+            }
         }
         Ok(transition)
     }
 
+    /// Record a heartbeat from the started attempt of `activity_id`: its details,
+    /// their time and the worker's identity, with no history event. The caller
+    /// has checked the token names that attempt.
+    ///
+    /// This is v1.31.0's `RecordActivityTaskHeartbeat`
+    /// (`recordactivitytaskheartbeat/api.go:51-97 @ v1.31.0`): a closed run
+    /// answers `ErrWorkflowCompleted` before anything else; a non-empty identity
+    /// becomes `RetryLastWorkerIdentity`; `UpdateActivityProgress` stores the
+    /// details and the time (`mutable_state_impl.go:1956-1966 @ v1.31.0`); the
+    /// answer carries cancel, pause and reset independently. The existing
+    /// runtime makes the same change by hand (`runtime/activity.rs`,
+    /// `record_activity_heartbeat_inner`), since a heartbeat is not a kernel
+    /// command.
+    ///
+    /// Through the engine a closed run never gets here: the engine refuses an
+    /// update to a closed execution first, and the backend answers that refusal
+    /// as `RunClosed` (`FastPath::transition`). The check below keeps the
+    /// method's own answer right for any other caller.
+    ///
+    /// No task is staged: the attempt's armed heartbeat deadline finds the new
+    /// time when it fires.
+    pub fn record_heartbeat(
+        &mut self,
+        activity_id: &str,
+        details: Option<Payloads>,
+        identity: Option<WorkerIdentity>,
+        ctx: &mut dyn MutableContext,
+    ) -> Result<ActivityHeartbeatOutcome, WorkflowError> {
+        let now = at(ctx.now_unix_nanos());
+        let mut state = self
+            .state()?
+            .ok_or(WorkflowError::Chasm(ChasmError::ExecutionNotFound))?;
+        if !state.is_open() {
+            return Err(WorkflowError::Rejected(Reject::RunClosed(state.status)));
+        }
+        let mut activity =
+            state.activities.get(activity_id).cloned().ok_or_else(|| {
+                ChasmError::FailedPrecondition(format!("no activity {activity_id}"))
+            })?;
+        activity.heartbeat_details = details;
+        activity.last_heartbeat_at = Some(now);
+        if let Some(identity) = identity.filter(|identity| !identity.0.is_empty()) {
+            activity.retry_last_worker_identity = Some(identity);
+        }
+        let outcome = ActivityHeartbeatOutcome {
+            cancel_requested: activity.cancel_requested,
+            activity_paused: activity.pause_info.is_some(),
+            activity_reset: activity.activity_reset,
+        };
+        state.transition_seq = state.transition_seq.next();
+        state
+            .activities
+            .insert(activity.activity_id.clone(), activity);
+        let data = self.data_mut()?;
+        data.state = encode_workflow_state(&state).map_err(internal("encode workflow state"))?;
+        ctx.mark_dirty()?;
+        Ok(outcome)
+    }
+
     /// Resolve a failed attempt: retry it if its policy allows, else fail the
     /// activity through the kernel.
+    ///
+    /// `last_heartbeat_details` is the progress the worker reported with the
+    /// failure. v1.31.0 saves it as a heartbeat does, details and time, before
+    /// deciding the retry (`respondactivitytaskfailed/api.go:87-94 @ v1.31.0`),
+    /// so the next attempt is dispatched with it. A terminal failure removes the
+    /// activity, so there it changes nothing.
+    #[allow(clippy::too_many_arguments)]
     pub fn fail_activity(
         &mut self,
         activity_id: &str,
         failure: Payload,
         classification: &ActivityFailure,
+        last_heartbeat_details: Option<Payloads>,
         identity: Option<WorkerIdentity>,
         request: RequestContext,
         ctx: &mut dyn MutableContext,
@@ -335,10 +531,14 @@ impl WorkflowRun {
         let state = self
             .state()?
             .ok_or(WorkflowError::Chasm(ChasmError::ExecutionNotFound))?;
-        let activity =
+        let mut activity =
             state.activities.get(activity_id).cloned().ok_or_else(|| {
                 ChasmError::FailedPrecondition(format!("no activity {activity_id}"))
             })?;
+        if let Some(details) = last_heartbeat_details {
+            activity.heartbeat_details = Some(details);
+            activity.last_heartbeat_at = Some(now);
+        }
         match retry_decision(&activity, classification, now) {
             Retry::Again { attempt, backoff } => {
                 let dispatch_at = deadline_after(now, backoff);
@@ -455,19 +655,39 @@ impl WorkflowRun {
         }
         for op in &transition.dispatch_ops {
             match op {
-                DispatchOp::EnqueueWorkflowTask {
-                    logical_seq,
-                    speculative: false,
-                    ..
-                } => stage(
-                    ctx,
-                    &WorkflowTaskDispatch {
-                        logical_seq: logical_seq.0,
-                        task_queue: state.current_workflow_task_queue().0.clone(),
-                        run_key: state.run_key,
-                        last_event_id: state.last_event_id,
-                    },
-                )?,
+                // A speculative task (an update's, on a run with no task pending)
+                // goes through the same durable dispatch as a normal one, where
+                // v1.31.0 adds it to matching directly
+                // (`updateworkflow/api.go:218-252` @ v1.31.0). What a client sees
+                // is the same: the kernel writes no events for it until it
+                // completes with something to keep. Its schedule-to-start
+                // deadline, the five seconds v1.31.0 gives a speculative task on
+                // the normal queue (`workflow_task_timer.go:14-19` @ v1.31.0) or a
+                // sticky task's window, is the kernel's, armed here as a timer.
+                DispatchOp::EnqueueWorkflowTask { logical_seq, .. } => {
+                    stage(
+                        ctx,
+                        &WorkflowTaskDispatch {
+                            logical_seq: logical_seq.0,
+                            task_queue: state.current_workflow_task_queue().0.clone(),
+                            run_key: state.run_key,
+                            last_event_id: state.last_event_id,
+                        },
+                    )?;
+                    if let Some(task) = &state.pending_workflow_task
+                        && task.logical_seq == *logical_seq
+                        && task.started_event_id.is_none()
+                        && let Some(deadline) = task.schedule_to_start_deadline
+                    {
+                        stage(
+                            ctx,
+                            &WorkflowTaskScheduleTimeout {
+                                logical_seq: logical_seq.0,
+                                fire_at_nanos: nanos(deadline),
+                            },
+                        )?;
+                    }
+                }
                 DispatchOp::EnqueueActivityTask {
                     activity_id,
                     dispatch_at,
@@ -495,6 +715,9 @@ impl WorkflowRun {
                         )?;
                     }
                 }
+                // Metrics the existing runtime counts; the fast path keeps none.
+                DispatchOp::RecordSpeculativeOutcome { .. }
+                | DispatchOp::RecordSpeculativeTimeout { .. } => {}
                 other => {
                     return Err(ChasmError::Unsupported(format!(
                         "the fast path's stage 1 does not support {}",
@@ -530,8 +753,8 @@ impl WorkflowRun {
 
 fn dispatch_name(op: &DispatchOp) -> &'static str {
     match op {
-        DispatchOp::EnqueueWorkflowTask { .. } => "speculative workflow tasks",
-        DispatchOp::RecordSpeculativeOutcome { .. }
+        DispatchOp::EnqueueWorkflowTask { .. }
+        | DispatchOp::RecordSpeculativeOutcome { .. }
         | DispatchOp::RecordSpeculativeTimeout { .. } => "speculative workflow tasks",
         DispatchOp::EnqueueActivityTask { .. } => "activities",
         DispatchOp::StartChildWorkflow { .. }
@@ -544,6 +767,63 @@ fn dispatch_name(op: &DispatchOp) -> &'static str {
         }
         DispatchOp::DispatchCompletionCallback { .. } => "completion callbacks",
     }
+}
+
+/// How `command` leaves the run's close-attempt record, if it closes a started
+/// workflow task: set by a failure for `UnhandledCommand` (a close command that
+/// bounced off events that arrived meanwhile), cleared by any other closure
+/// (`workflow_task_state_machine.go:923-925, 1094-1108` @ v1.31.0; the existing
+/// runtime's lane applies the same rule). `None` leaves the record as it is.
+fn close_attempt_after(command: &Command) -> Option<bool> {
+    match command {
+        Command::WorkflowTaskFailed(request) => {
+            Some(request.failure_cause == WorkflowTaskFailedCause::UnhandledCommand)
+        }
+        Command::TerminateOnWorkflowTaskFailed(_)
+        | Command::WorkflowTaskCompleted(_)
+        | Command::WorkflowTaskCompletedWithCron { .. }
+        | Command::WorkflowTaskCompletedWithRetry { .. } => Some(false),
+        Command::WorkflowTaskTimedOut(request) => {
+            (request.timeout_type == WorkflowTaskTimeoutType::StartToClose).then_some(false)
+        }
+        _ => None,
+    }
+}
+
+/// Arm a new run's execution and run timeouts, at the deadlines v1.31.0 sets
+/// when it writes the started event (`task_generator.go`
+/// `GenerateWorkflowStartTasks` @ v1.31.0): the execution timeout from the first
+/// run's start, the run timeout from when the run begins executing, after any
+/// start delay. The existing runtime computes the same deadlines
+/// (`tokeira-runtime`, `timeout.rs`).
+fn stage_run_timeouts(
+    state: &WorkflowState,
+    ctx: &mut dyn MutableContext,
+) -> Result<(), ChasmError> {
+    if let Some(timeout) = state.workflow_execution_timeout {
+        let anchor = state.first_run_started_at.unwrap_or(state.started_at);
+        stage(
+            ctx,
+            &RunTimeout {
+                execution: true,
+                fire_at_nanos: nanos(deadline_after(anchor, timeout)),
+            },
+        )?;
+    }
+    if let Some(timeout) = state.workflow_run_timeout {
+        let anchor = deadline_after(
+            state.started_at,
+            state.workflow_start_delay.unwrap_or(Duration::ZERO),
+        );
+        stage(
+            ctx,
+            &RunTimeout {
+                execution: false,
+                fire_at_nanos: nanos(deadline_after(anchor, timeout)),
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// Stage an activity attempt's dispatch: now if due, else a pure task at its time.
@@ -796,6 +1076,37 @@ postcard_task!(
     |t| Some(t.fire_at_nanos)
 );
 
+/// An unstarted workflow task's schedule-to-start deadline: a speculative task's
+/// five seconds on the normal queue, or a sticky task's window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowTaskScheduleTimeout {
+    /// The task's logical sequence.
+    pub logical_seq: u64,
+    /// The deadline.
+    pub fire_at_nanos: i64,
+}
+postcard_task!(
+    WorkflowTaskScheduleTimeout,
+    TaskKind::Pure,
+    "fastpath.workflow_task_schedule_timeout",
+    |t| Some(t.fire_at_nanos)
+);
+
+/// A run's execution or run timeout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunTimeout {
+    /// The execution timeout, else the run timeout.
+    pub execution: bool,
+    /// The deadline.
+    pub fire_at_nanos: i64,
+}
+postcard_task!(
+    RunTimeout,
+    TaskKind::Pure,
+    "fastpath.run_timeout",
+    |t| Some(t.fire_at_nanos)
+);
+
 /// Which activity timeout a deadline is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimeoutKind {
@@ -803,6 +1114,8 @@ pub enum TimeoutKind {
     StartToClose,
     /// Schedule-to-close: the whole activity, across attempts, ran too long.
     ScheduleToClose,
+    /// Heartbeat: a started attempt went too long without a heartbeat.
+    Heartbeat,
 }
 
 impl TimeoutKind {
@@ -811,15 +1124,82 @@ impl TimeoutKind {
         match self {
             Self::StartToClose => 1,
             Self::ScheduleToClose => 3,
+            Self::Heartbeat => 4,
         }
     }
 
+    /// The enum-name form v1.31.0 puts in failure messages
+    /// (`enumspb.TimeoutType.String()`, api-go v1.62.8).
     fn name(self) -> &'static str {
         match self {
             Self::StartToClose => "StartToClose",
             Self::ScheduleToClose => "ScheduleToClose",
+            Self::Heartbeat => "Heartbeat",
         }
     }
+
+    /// The failure an attempt that timed out and will be retried keeps as its
+    /// last failure: `"activity <Type> timeout"`
+    /// (`common.FailureReasonActivityTimeout`, `common/util.go:95 @ v1.31.0`).
+    /// No heartbeat details: v1.31.0 adds those to the terminal failure only
+    /// (`timer_queue_active_task_executor.go:341 @ v1.31.0`).
+    fn retry_failure(self) -> Payload {
+        failure::timeout_failure(
+            format!("activity {} timeout", self.name()),
+            self.proto(),
+            None,
+            None,
+        )
+    }
+
+    /// The failure on the `ActivityTaskTimedOut` event when retries are over
+    /// (`processSingleActivityTimeoutTask`,
+    /// `timer_queue_active_task_executor.go:307-345 @ v1.31.0`). When the retry
+    /// state is TIMEOUT there was no time for another attempt, and the failure
+    /// becomes a ScheduleToClose one with v1.31.0's "not enough time" message
+    /// (the fast path arms no ScheduleToStart timeout, the one kind exempt).
+    /// The last heartbeat details ride along, and the previous attempt's
+    /// failure is the cause, since this timeout never replaced it
+    /// (`AddActivityTaskTimedOutEvent`, `mutable_state_impl.go:4327 @ v1.31.0`).
+    fn terminal_failure(
+        self,
+        retry_state: &RetryState,
+        activity: &ActivityState,
+    ) -> (&'static str, Payload) {
+        let (kind, message) = if *retry_state == RetryState::Timeout {
+            (
+                Self::ScheduleToClose,
+                "Not enough time to schedule next retry before activity ScheduleToClose \
+                 timeout, giving up retrying"
+                    .to_owned(),
+            )
+        } else {
+            (self, format!("activity {} timeout", self.name()))
+        };
+        (
+            kind.name(),
+            failure::timeout_failure(
+                message,
+                kind.proto(),
+                activity.heartbeat_details.as_ref(),
+                activity.last_failure.as_ref(),
+            ),
+        )
+    }
+}
+
+/// When a started attempt's heartbeat deadline falls, if it has a heartbeat
+/// timeout: its heartbeat timeout after the later of its start and its latest
+/// heartbeat. A heartbeat kept from an earlier attempt cannot move the deadline
+/// before this attempt's start (`evaluate_activity_timeout`,
+/// `tokeira-runtime` `activity_timeout.rs`; `timer_sequence.go @ v1.31.0`).
+fn heartbeat_deadline(activity: &ActivityState) -> Option<OffsetDateTime> {
+    let started = activity.started_at?;
+    let timeout = activity
+        .heartbeat_timeout
+        .filter(|timeout| *timeout > Duration::ZERO)?;
+    let anchor = activity.last_heartbeat_at.unwrap_or(started).max(started);
+    Some(deadline_after(anchor, timeout))
 }
 
 /// An activity's timeout deadline.
@@ -1044,6 +1424,93 @@ impl PureTaskHandler for WorkflowTaskTimeoutHandler {
     }
 }
 
+/// Times out a workflow task no worker started in time. The kernel decides what
+/// follows: a sticky task moves to the normal queue, a speculative one becomes a
+/// normal attempt written into history.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WorkflowTaskScheduleTimeoutHandler;
+
+impl PureTaskHandler for WorkflowTaskScheduleTimeoutHandler {
+    type Component = WorkflowRun;
+    type Task = WorkflowTaskScheduleTimeout;
+
+    fn validate(
+        &self,
+        c: &WorkflowRun,
+        t: &WorkflowTaskScheduleTimeout,
+        _: &dyn Context,
+    ) -> TaskValidity {
+        validity(current_state(c).is_some_and(|s| {
+            s.pending_workflow_task.as_ref().is_some_and(|p| {
+                p.logical_seq == LogicalTaskSeq(t.logical_seq)
+                    && p.started_event_id.is_none()
+                    && p.schedule_to_start_deadline.map(nanos) == Some(t.fire_at_nanos)
+            })
+        }))
+    }
+
+    fn execute(
+        &self,
+        c: &mut WorkflowRun,
+        t: &WorkflowTaskScheduleTimeout,
+        ctx: &mut dyn MutableContext,
+    ) -> Result<(), ChasmError> {
+        let now = at(ctx.now_unix_nanos());
+        apply_from_task(
+            c,
+            Command::WorkflowTaskTimedOut(WorkflowTaskTimedOutRequest {
+                logical_seq: LogicalTaskSeq(t.logical_seq),
+                // An unstarted task has no started event; the kernel matches a
+                // schedule-to-start timeout on the sequence alone.
+                started_event_id: 0,
+                timeout_type: WorkflowTaskTimeoutType::ScheduleToStart,
+                now,
+            }),
+            ctx,
+            WorkflowTaskScheduleTimeout::FQN,
+        )
+    }
+}
+
+/// Times out a run. The fast path refuses workflow retry policies and cron
+/// schedules, so a timeout always ends the chain, with the retry state v1.31.0
+/// reports for a run without a retry policy.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RunTimeoutHandler;
+
+impl PureTaskHandler for RunTimeoutHandler {
+    type Component = WorkflowRun;
+    type Task = RunTimeout;
+
+    fn validate(&self, c: &WorkflowRun, _: &RunTimeout, _: &dyn Context) -> TaskValidity {
+        validity(current_state(c).is_some_and(|s| s.status.is_open()))
+    }
+
+    fn execute(
+        &self,
+        c: &mut WorkflowRun,
+        t: &RunTimeout,
+        ctx: &mut dyn MutableContext,
+    ) -> Result<(), ChasmError> {
+        let now = at(ctx.now_unix_nanos());
+        apply_from_task(
+            c,
+            Command::WorkflowExecutionTimedOut(WorkflowExecutionTimedOutRequest {
+                timeout_type: if t.execution {
+                    WorkflowTimeoutType::ExecutionTimeout
+                } else {
+                    WorkflowTimeoutType::RunTimeout
+                },
+                retry_state: RetryState::RetryPolicyNotSet,
+                new_execution_run_id: None,
+                now,
+            }),
+            ctx,
+            RunTimeout::FQN,
+        )
+    }
+}
+
 /// Times out an activity: retries the attempt if its policy allows, else resolves
 /// it as timed out.
 #[derive(Debug, Clone, Copy, Default)]
@@ -1058,7 +1525,8 @@ impl PureTaskHandler for ActivityTimeoutHandler {
             s.activities
                 .get(&t.activity_id)
                 .is_some_and(|a| match t.kind {
-                    TimeoutKind::StartToClose => {
+                    // Per attempt: holds while the attempt it was armed for runs.
+                    TimeoutKind::StartToClose | TimeoutKind::Heartbeat => {
                         a.attempt == t.attempt && a.stamp == t.stamp && a.started_event_id.is_some()
                     }
                     // Spans every attempt: holds while the activity is open.
@@ -1078,28 +1546,59 @@ impl PureTaskHandler for ActivityTimeoutHandler {
         let Some(activity) = state.activities.get(&t.activity_id).cloned() else {
             return Ok(());
         };
-        let failure = ActivityFailure::Timeout(t.kind.proto());
-        match retry_decision(&activity, &failure, now) {
+        // A heartbeat since this deadline was armed moved it later: arm the new
+        // deadline instead of timing out. v1.31.0 keeps one heartbeat timer per
+        // attempt the same way: a fired heartbeat timer clears its mark, and
+        // the attempt's next timer is created at the deadline the latest
+        // heartbeat gives (`timer_queue_active_task_executor.go:228-241`,
+        // `timer_sequence.go` `CreateNextActivityTimer` @ v1.31.0).
+        if t.kind == TimeoutKind::Heartbeat
+            && let Some(deadline) = heartbeat_deadline(&activity)
+            && nanos(deadline) > t.fire_at_nanos
+        {
+            stage(
+                ctx,
+                &ActivityTimeout {
+                    fire_at_nanos: nanos(deadline),
+                    ..t.clone()
+                },
+            )?;
+            return ctx.mark_dirty();
+        }
+        let classification = ActivityFailure::Timeout(t.kind.proto());
+        match retry_decision(&activity, &classification, now) {
             Retry::Again { attempt, backoff } => {
                 let dispatch_at = deadline_after(now, backoff);
-                c.retry(state, activity, attempt, dispatch_at, None, now, ctx)
-            }
-            Retry::No(retry_state) => apply_from_task(
-                c,
-                Command::ActivityResolved(ActivityResolvedRequest {
-                    activity_id: t.activity_id.clone(),
-                    resolution: ActivityResolution::TimedOut {
-                        timeout_type: t.kind.name().to_owned(),
-                        retry_state,
-                        failure: None,
-                    },
-                    worker_identity: None,
-                    request: RequestContext::unattributed(now),
+                let failure = t.kind.retry_failure();
+                c.retry(
+                    state,
+                    activity,
+                    attempt,
+                    dispatch_at,
+                    Some(failure),
                     now,
-                }),
-                ctx,
-                ActivityTimeout::FQN,
-            ),
+                    ctx,
+                )
+            }
+            Retry::No(retry_state) => {
+                let (timeout_type, failure) = t.kind.terminal_failure(&retry_state, &activity);
+                apply_from_task(
+                    c,
+                    Command::ActivityResolved(ActivityResolvedRequest {
+                        activity_id: t.activity_id.clone(),
+                        resolution: ActivityResolution::TimedOut {
+                            timeout_type: timeout_type.to_owned(),
+                            retry_state,
+                            failure: Some(failure),
+                        },
+                        worker_identity: None,
+                        request: RequestContext::unattributed(now),
+                        now,
+                    }),
+                    ctx,
+                    ActivityTimeout::FQN,
+                )
+            }
         }
     }
 }
@@ -1119,6 +1618,8 @@ impl Library for FastPathLibrary {
             .register_pure_task(Self::NAME, TimerFireHandler)?
             .register_pure_task(Self::NAME, ActivityRetryDueHandler)?
             .register_pure_task(Self::NAME, WorkflowTaskTimeoutHandler)?
+            .register_pure_task(Self::NAME, WorkflowTaskScheduleTimeoutHandler)?
+            .register_pure_task(Self::NAME, RunTimeoutHandler)?
             .register_pure_task(Self::NAME, ActivityTimeoutHandler)?;
         Ok(())
     }

@@ -164,8 +164,23 @@ impl Writer {
                 error!(%reason, "fast-path store stopped");
                 self.stop.stop(reason);
                 // Closing refuses new submissions; dropping the queued ones and the
-                // carried one answers their waiters with an error.
+                // carried one answers their waiters with an error and releases
+                // their execution locks.
+                //
+                // Returning straight after the close would not reach them all. A
+                // submitter whose slot was reserved before the close still lands
+                // its submission after it (tokio's send does not check for a
+                // close), and a dropped receiver empties its queue only once, so a
+                // late submission would sit in the channel until the store's last
+                // sender went: its caller waiting forever, its locks blocking every
+                // later write to its stripes. Receiving until `None`, which tokio
+                // returns only once every reserved slot is used or released, drops
+                // each one (`Receiver::close`'s documented shutdown).
                 rx.close();
+                drop(carry.take());
+                while let Some(late) = rx.recv().await {
+                    drop(late);
+                }
                 return;
             }
         }
@@ -271,4 +286,64 @@ impl Writer {
 
 fn inc() -> std::sync::atomic::Ordering {
     std::sync::atomic::Ordering::Relaxed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{log::MemoryLog, record::encode_frame};
+
+    fn submission(name: &str) -> (Submission, oneshot::Receiver<()>) {
+        let record = Record::SetBackfillMarker {
+            name: name.to_owned(),
+        };
+        let (reply, done) = oneshot::channel();
+        let submission = Submission {
+            frame: encode_frame(&record).unwrap(),
+            record,
+            submitted: Instant::now(),
+            reply,
+            _guards: Vec::new(),
+        };
+        (submission, done)
+    }
+
+    // Every waiter of a stopped writer is answered, including one whose slot was
+    // reserved before the stop and whose submission lands after it.
+    #[tokio::test]
+    async fn a_submission_landing_after_a_stop_is_answered() {
+        let stop = Arc::new(StopState::default());
+        let writer = Writer {
+            log: Arc::new(MemoryLog::new()),
+            memory: Arc::new(InMemoryChasmNodeStore::new()),
+            faults: Arc::new(FaultPlan::at(
+                FaultPoint::BeforeAppend,
+                1,
+                FaultAction::Halt,
+            )),
+            stats: Arc::new(Stats::default()),
+            stop: stop.clone(),
+            config: WriterConfig::default(),
+            next: 1,
+        };
+        let (tx, rx) = mpsc::channel(8);
+        let late = tx.reserve().await.unwrap();
+        let (first, first_done) = submission("first");
+        tx.send(first).await.unwrap();
+        let running = tokio::spawn(writer.run(rx));
+
+        assert!(first_done.await.is_err());
+        let (second, second_done) = submission("second");
+        late.send(second);
+        tokio::time::timeout(Duration::from_secs(5), second_done)
+            .await
+            .expect("a submission landing after the stop was left waiting")
+            .unwrap_err();
+        running.await.unwrap();
+        assert_eq!(
+            stop.reason(),
+            Some(StopReason::Halted(FaultPoint::BeforeAppend))
+        );
+        assert!(tx.send(submission("third").0).await.is_err());
+    }
 }

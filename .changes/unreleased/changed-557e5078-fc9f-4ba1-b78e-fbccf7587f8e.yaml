@@ -1,5 +1,0 @@
-kind: changed
-body: Namespaces registered at runtime lived only in memory before; register them again after upgrading, and they get new IDs.
-time: 2026-12-06T00:00:00+00:00
-custom:
-    Slice: 557e5078-fc9f-4ba1-b78e-fbccf7587f8e

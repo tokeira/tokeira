@@ -2,6 +2,71 @@
 
 All notable user-facing changes to this project are documented here.
 
+## 0.9.0 on 2026-12-06
+
+### Added
+
+* An application can serve its own CHASM components from nodes it builds with `NodeBuilder`, which starts, serves and drains as `tokeirad` does with its libraries registered.
+
+### Changed
+
+* tokeirad now retires each gRPC client connection after five minutes, as Temporal v1.31.0 does, and node-to-node calls retry once when a retiring connection cancels them unsent.
+* tokeirad moves to tonic 0.14.9, so an HTTP/1 client that sends no request headers for 30 seconds is now disconnected.
+* Namespaces registered at runtime lived only in memory before; register them again after upgrading, and they get new IDs.
+* Upgrade with every node stopped and apply migrations V135 and V136; the default namespace keeps its ID.
+
+### Fixed
+
+* Activity and workflow retries now match v1.31.0 when the next attempt would start exactly at the expiration, after an activity timeout, and after an options update.
+* Shutdown now stops a running visibility repair pass rather than spending its whole deadline and leaving the embedded owner claim to expire, and its error names each failed stage.
+* Child workflows, continue-as-new runs and scheduled starts now fill unset retry policy fields with v1.31.0's defaults, so their retries back off as they do there.
+* Workflow activities now retry and time out as they do in v1.31.0, honour a failure's requested retry delay, and refuse a worker's cancel unless cancellation was requested.
+* Workflow activities now default and validate their retry policy as v1.31.0 does, so an invalid policy fails the workflow task with v1.31.0's message.
+* Timeout failures now name the server as their source, and an activity's final timeout failure carries the previous attempt's failure as its cause.
+* A namespace now keeps its description, owner email and data, which an update replaces or merges as v1.31.0 does, and Describe and List return them.
+* A history long poll now waits 20 seconds in all rather than 20 after each wake, and ends a second before a sooner caller deadline with an empty page, as v1.31.0 does.
+* A history long poll no longer misses an event that commits just before it starts to wait, which could hold its answer for up to 20 seconds.
+* tokeirad now sets TCP_NODELAY and TCP keepalive on accepted connections and pings idle gRPC clients, as Temporal v1.31.0 does, so small replies no longer wait for a delayed ACK.
+* Completing a workflow task that starts, signals or cancels a workflow in an unknown namespace now fails with NotFound and records nothing, as in v1.31.0.
+* A namespace deletion now carries on after a restart, removing the namespace once its runs are gone and its delete delay has passed.
+* Each namespace now gets a random ID when it is registered, as in v1.31.0, rather than one derived from its name.
+* Namespaces are now stored durably and shared by every node, which loads them at startup and reloads them every 2 seconds, as v1.31.0 does.
+
+### Security
+
+* kube 4.2.1 closes RUSTSEC-2026-0600.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 ## 0.8.0 on 2026-11-25
 
 ### Added

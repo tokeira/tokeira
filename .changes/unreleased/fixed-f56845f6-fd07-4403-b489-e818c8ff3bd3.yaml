@@ -1,5 +1,0 @@
-kind: fixed
-body: Each namespace now gets a random ID when it is registered, as in v1.31.0, rather than one derived from its name.
-time: 2026-12-06T00:00:00+00:00
-custom:
-    Slice: f56845f6-fd07-4403-b489-e818c8ff3bd3

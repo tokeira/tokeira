@@ -1,5 +1,0 @@
-kind: fixed
-body: Timeout failures now name the server as their source, and an activity's final timeout failure carries the previous attempt's failure as its cause.
-time: 2026-11-30T00:00:00+00:00
-custom:
-    Slice: 91f4d470-06dd-41f0-8318-d22dd5943e4e

@@ -1,5 +1,0 @@
-kind: fixed
-body: A namespace deletion now carries on after a restart, removing the namespace once its runs are gone and its delete delay has passed.
-time: 2026-12-06T00:00:00+00:00
-custom:
-    Slice: 477cc23b-922d-4071-b939-aa042349be51

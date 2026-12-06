@@ -13,9 +13,9 @@ use tokeira_fastpath::{
     route::FastPathRuntime,
 };
 use tokeira_kernel::{
-    ContinueAsNewAdvicePolicy, Reject, SignalRequest, StartRequest, UpdateProtocolBody,
-    WorkflowCommand, WorkflowTaskCompletedRequest, WorkflowTaskCompletionLimits,
-    WorkflowTaskFailedCause, WorkflowTaskType,
+    CancelRequest, ContinueAsNewAdvicePolicy, Reject, SignalRequest, StartRequest,
+    TerminateRequest, UpdateProtocolBody, WorkflowCommand, WorkflowTaskCompletedRequest,
+    WorkflowTaskCompletionLimits, WorkflowTaskFailedCause, WorkflowTaskType,
 };
 use tokeira_runtime::{
     ActivityHeartbeatOutcome, ActivityTaskNotFound, ActivityTokenResolutionError,
@@ -1308,6 +1308,182 @@ async fn a_sticky_reset_answers_and_operator_calls_are_refused() {
                 ExecutionStatus::Completed
             )))
         ),
+        "{error:?}"
+    );
+}
+
+fn terminate_request(request_id: &str) -> TerminateRequest {
+    let now = OffsetDateTime::now_utc();
+    TerminateRequest {
+        reason: "operator".into(),
+        details: Some(payloads("why")),
+        identity: "tester".into(),
+        links: Vec::new(),
+        request: request(request_id, now),
+        now,
+    }
+}
+
+fn cancel_request(request_id: &str) -> CancelRequest {
+    let now = OffsetDateTime::now_utc();
+    CancelRequest {
+        reason: "no longer needed".into(),
+        external_initiator: None,
+        external_initiated_event_id: 0,
+        links: Vec::new(),
+        request: request(request_id, now),
+        now,
+    }
+}
+
+fn is_run_closed(error: &anyhow::Error, status: ExecutionStatus) -> bool {
+    matches!(
+        error.downcast_ref::<KernelRejected>(),
+        Some(KernelRejected(Reject::RunClosed(closed))) if *closed == status
+    )
+}
+
+// Terminate closes the run at once. A started workflow task (here an update's
+// speculative one, which converts first) is failed before the terminated event,
+// a history long-poll wakes, an update the worker was sent but never accepted
+// is aborted, and the activity the run scheduled can no longer heartbeat.
+// A second terminate finds the run completed (terminateworkflow/api.go:47-74,
+// workflow/util.go:105-140, workflow_lease.go:33-36,
+// update_workflow_util.go:120-122 @ v1.31.0).
+#[tokio::test]
+async fn a_terminate_closes_the_run_and_ends_what_it_held() {
+    let (namespace_id, .., run_key) = ids();
+    let waits = HistoryWaitRegistry::default();
+    let (fast, _) = tokio::time::timeout(
+        StdDuration::from_secs(5),
+        FastPath::open(
+            Arc::new(MemoryLog::new()),
+            Arc::new(FaultPlan::none()),
+            FastPathConfig::new(vec![namespace_id]),
+            waits.clone(),
+        ),
+    )
+    .await
+    .expect("open timed out")
+    .unwrap();
+    let runtime = FastPathRuntime::new(fast.clone());
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        poll(&fast).await,
+        Some(WorkflowActivation::WorkflowTask(_))
+    ));
+    complete(&fast, vec![schedule_activity()]).await;
+    let token = tokio::time::timeout(
+        StdDuration::from_secs(5),
+        runtime.poll_activity_task(
+            activity_queue(),
+            WorkerIdentity("worker".into()),
+            StdDuration::from_secs(2),
+        ),
+    )
+    .await
+    .expect("activity poll timed out")
+    .unwrap()
+    .expect("an activity task")
+    .token;
+    let sent = send_update(&fast, "u1");
+    assert_eq!(deliver(&fast).await, vec!["u1".to_owned()]);
+
+    let seen = fast.load_run(run_key).await.unwrap().unwrap().last_event_id;
+    let mut history = waits.receiver(run_key, seen).await;
+    let outcome = runtime
+        .terminate_workflow(run_key, terminate_request("terminate"))
+        .await
+        .unwrap();
+    assert_eq!(outcome.execution_status, ExecutionStatus::Terminated);
+    tokio::time::timeout(StdDuration::from_secs(5), history.changed())
+        .await
+        .expect("the terminate woke no history long-poll")
+        .unwrap();
+    let kinds = kinds(&fast).await;
+    assert_eq!(
+        kinds[kinds.len() - 4..],
+        [
+            "WorkflowTaskScheduled",
+            "WorkflowTaskStarted",
+            "WorkflowTaskFailed",
+            "WorkflowExecutionTerminated"
+        ]
+    );
+    let error = sent.await.unwrap().unwrap_err();
+    assert!(error.is::<UpdateAbortedByClosingWorkflow>(), "{error:?}");
+    let error = runtime
+        .record_activity_heartbeat(token, None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        is_run_closed(&error, ExecutionStatus::Terminated),
+        "{error:?}"
+    );
+    let error = runtime
+        .terminate_workflow(run_key, terminate_request("terminate-again"))
+        .await
+        .unwrap_err();
+    assert!(
+        is_run_closed(&error, ExecutionStatus::Terminated),
+        "{error:?}"
+    );
+}
+
+// A cancel request writes `WorkflowExecutionCancelRequested` and schedules a
+// workflow task; a second request, under any request id, succeeds and writes
+// nothing, and so does one after the worker has closed the run with its cancel
+// command (requestcancelworkflow/api.go:46-53,73-80 @ v1.31.0). Terminate
+// then finds the run completed.
+#[tokio::test]
+async fn a_cancel_request_is_written_once_and_the_worker_closes_the_run() {
+    let fast = waiting_run().await;
+    let runtime = FastPathRuntime::new(fast.clone());
+    let run_key = ids().3;
+    let outcome = runtime
+        .cancel_workflow(run_key, cancel_request("cancel-1"))
+        .await
+        .unwrap();
+    assert_eq!(outcome.execution_status, ExecutionStatus::Running);
+    let requested = kinds(&fast).await;
+    assert_eq!(
+        requested[requested.len() - 2..],
+        ["WorkflowExecutionCancelRequested", "WorkflowTaskScheduled"]
+    );
+    runtime
+        .cancel_workflow(run_key, cancel_request("cancel-2"))
+        .await
+        .unwrap();
+    assert_eq!(kinds(&fast).await, requested);
+
+    assert!(matches!(
+        poll(&fast).await,
+        Some(WorkflowActivation::WorkflowTask(_))
+    ));
+    complete(
+        &fast,
+        vec![WorkflowCommand::CancelWorkflow {
+            details: Some(payloads("cancelled")),
+        }],
+    )
+    .await;
+    assert_eq!(status(&fast).await, ExecutionStatus::Cancelled);
+    let closed = kinds(&fast).await;
+    assert_eq!(closed.last().unwrap(), "WorkflowExecutionCanceled");
+    let outcome = runtime
+        .cancel_workflow(run_key, cancel_request("cancel-3"))
+        .await
+        .unwrap();
+    assert_eq!(outcome.execution_status, ExecutionStatus::Cancelled);
+    assert_eq!(kinds(&fast).await, closed);
+    let error = runtime
+        .terminate_workflow(run_key, terminate_request("terminate"))
+        .await
+        .unwrap_err();
+    assert!(
+        is_run_closed(&error, ExecutionStatus::Cancelled),
         "{error:?}"
     );
 }

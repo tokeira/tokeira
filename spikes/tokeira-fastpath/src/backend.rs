@@ -41,11 +41,11 @@ use tokeira_chasm::{
 };
 use tokeira_edge::HistoryWaitRegistry;
 use tokeira_kernel::{
-    ActivityResolution, ActivityResolvedRequest, ActivityStartMode, ActivityStartRequest, Command,
-    ContinueAsNewAdvicePolicy, HistoryEvent, HistoryEventKind, Reject, SignalRequest,
-    StartAndUpdateRequest, StartRequest, StartWorkflowTaskRequest,
-    TerminateOnWorkflowTaskFailedRequest, UpdateEventOutcome, UpdateProtocolBody, UpdateRequest,
-    WORKFLOW_START_DELAY_TIMER_ID, WorkflowCommand, WorkflowIdConflictPolicy,
+    ActivityResolution, ActivityResolvedRequest, ActivityStartMode, ActivityStartRequest,
+    CancelRequest, Command, ContinueAsNewAdvicePolicy, HistoryEvent, HistoryEventKind, Reject,
+    SignalRequest, StartAndUpdateRequest, StartRequest, StartWorkflowTaskRequest,
+    TerminateOnWorkflowTaskFailedRequest, TerminateRequest, UpdateEventOutcome, UpdateProtocolBody,
+    UpdateRequest, WORKFLOW_START_DELAY_TIMER_ID, WorkflowCommand, WorkflowIdConflictPolicy,
     WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest, WorkflowTaskFailedCause,
     WorkflowTaskFailedRequest, limits::FAIL_UPDATE_WORKFLOW_TASK_ATTEMPT, merge_priority,
 };
@@ -927,6 +927,53 @@ impl FastPath {
             let below_limit =
                 state.signal_count < tokeira_kernel::limits::MAXIMUM_SIGNALS_PER_EXECUTION;
             Ok((below_limit && c.closing()?).then(|| Answer::Refuse(WorkflowClosing.into())))
+        })
+        .await
+    }
+
+    /// Terminate a run.
+    ///
+    /// The kernel fails a started workflow task, flushes buffered events, writes
+    /// `WorkflowExecutionTerminated` and drops the run's activities and timers,
+    /// as v1.31.0's `TerminateWorkflow` does (`workflow/util.go:105` @ v1.31.0). The
+    /// commit wakes history long-polls and ends held updates, as every close
+    /// through the backend's `apply` does: v1.31.0's terminate action aborts the
+    /// update registry once it commits (`UpdateWorkflowTerminate`,
+    /// `workflow_lease.go:33-36` and `update_workflow_util.go:120-122` @ v1.31.0).
+    ///
+    /// A closed run answers `RunClosed`, v1.31.0's `ErrWorkflowCompleted`
+    /// (`terminateworkflow/api.go:47-48` @ v1.31.0). A held query is left to its
+    /// caller's deadline, as in v1.31.0, which unblocks buffered queries only
+    /// when a workflow task completes (`respondworkflowtaskcompleted/api.go:942`
+    /// @ v1.31.0).
+    pub async fn terminate(&self, run_key: RunKey, req: TerminateRequest) -> Result<WorkflowState> {
+        let key = self.key_of(run_key)?;
+        self.apply(&key, Command::Terminate(req)).await
+    }
+
+    /// Request a run's cancellation.
+    ///
+    /// A closed run, or one already asked to cancel, succeeds and writes
+    /// nothing (`requestcancelworkflow/api.go:46-53,73-80` @ v1.31.0). The kernel
+    /// makes the same check, but the CHASM engine refuses any update to a closed
+    /// execution before the kernel sees it, so the guard answers both cases
+    /// here; `apply_unless` runs it again on a read when the engine
+    /// refuses. Otherwise the kernel writes `WorkflowExecutionCancelRequested`
+    /// (buffered behind a started workflow task) and schedules a workflow task
+    /// if none is pending; the worker then closes the run with its
+    /// `CancelWorkflowExecution` command.
+    pub async fn request_cancel(
+        &self,
+        run_key: RunKey,
+        req: CancelRequest,
+    ) -> Result<WorkflowState> {
+        let key = self.key_of(run_key)?;
+        self.apply_unless(&key, Command::Cancel(req), |c| {
+            let Some(state) = c.state()? else {
+                return Ok(None);
+            };
+            Ok((!state.is_open() || state.cancel_requested)
+                .then(|| Answer::Repeat(Box::new(state))))
         })
         .await
     }

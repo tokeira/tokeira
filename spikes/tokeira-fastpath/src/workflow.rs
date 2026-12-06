@@ -921,13 +921,20 @@ impl EngineComponent for WorkflowRun {
 }
 
 impl RootComponent for WorkflowRun {
+    // A run is terminated through the kernel's `Terminate` command
+    // (`FastPath::terminate`), which writes v1.31.0's history for it. The
+    // engine's generic hook carries only a reason, with no identity, details or
+    // request, so it could not write that history, and nothing on the fast path
+    // calls it.
     fn terminate(
         &mut self,
         _ctx: &mut dyn MutableContext,
         _reason: &TerminateReason,
     ) -> Result<(), ChasmError> {
         Err(ChasmError::Unsupported(
-            "terminating a workflow is out of the fast path's stage 1".into(),
+            "a fast-path run is terminated through its kernel command, not the engine's \
+             terminate"
+                .into(),
         ))
     }
 

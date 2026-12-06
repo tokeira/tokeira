@@ -450,18 +450,26 @@ impl WorkflowRuntimeApi for FastPathRuntime {
 
     async fn terminate_workflow(
         &self,
-        _run_key: RunKey,
-        _req: TerminateRequest,
+        run_key: RunKey,
+        req: TerminateRequest,
     ) -> Result<WorkflowMutationOutcome> {
-        Err(unimplemented("TerminateWorkflowExecution"))
+        Ok(outcome(
+            &self
+                .detached(move |fast| async move { fast.terminate(run_key, req).await })
+                .await?,
+        ))
     }
 
     async fn cancel_workflow(
         &self,
-        _run_key: RunKey,
-        _req: CancelRequest,
+        run_key: RunKey,
+        req: CancelRequest,
     ) -> Result<WorkflowMutationOutcome> {
-        Err(unimplemented("RequestCancelWorkflowExecution"))
+        Ok(outcome(
+            &self
+                .detached(move |fast| async move { fast.request_cancel(run_key, req).await })
+                .await?,
+        ))
     }
 
     async fn reset_workflow(

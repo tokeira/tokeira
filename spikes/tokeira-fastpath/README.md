@@ -614,9 +614,9 @@ routers in place of the runtime and repository it would otherwise get:
 Both impls have one body per trait method, with the trait's signature verbatim;
 when a trait changes, the compiler names the method to add. `FastPathRuntime`
 implements the stage 1 methods, queries, updates, activity heartbeats (by
-token and by id), activity cancellation and the sticky reset, and answers the
-rest `Unimplemented`: signal-with-start, terminate, cancel, reset, Nexus, and
-the operator calls on activities (options, pause, unpause, reset) and on a run
+token and by id), activity cancellation, the sticky reset, terminate and
+cancel, and answers the rest `Unimplemented`: signal-with-start, reset, Nexus,
+and the operator calls on activities (options, pause, unpause, reset) and on a run
 (delete, options, pause, unpause). `ResetStickyTaskQueue` writes nothing: the
 fast path strips sticky affinity, so a run never holds a sticky queue, and
 v1.31.0's own reset persists nothing; it answers success on a running run and
@@ -674,6 +674,18 @@ v1.31.0's own reset persists nothing; it answers success on a running run and
   update fails with "Workflow Update failed because the Workflow completed
   before the Update completed", and one admitted or sent is aborted
   (`timer_queue_active_task_executor.go`, `abort_reason.go` @ v1.31.0).
+- **Terminate and cancel.** Both go through the kernel's own commands. A
+  terminate fails a started workflow task, flushes buffered events and closes
+  the run; the commit wakes history long-polls and aborts held updates, as
+  v1.31.0's terminate action does once it commits (`workflow/util.go`,
+  `update_workflow_util.go` @ v1.31.0). A terminate of a closed run answers
+  `ErrWorkflowCompleted`. A cancel request writes
+  `WorkflowExecutionCancelRequested` and schedules a workflow task, and the
+  worker closes the run with its cancel command. A cancel of a closed run, or
+  of one already asked to cancel, succeeds and writes nothing
+  (`requestcancelworkflow/api.go` @ v1.31.0). The kernel makes that check
+  too, but the engine refuses a closed execution before the kernel runs, so
+  the backend answers it in the transition's guard.
 - **A completion the server refuses.** An invalid command fails the workflow
   task with its cause, aborts the updates sent on it as `WorkflowNotReady`, and
   answers the worker `InvalidArgument` (`NotFound` for an unknown update);
@@ -690,8 +702,7 @@ namespace on the existing path.
 
 **Refused, as out of scope:** continue-as-new, a workflow retry policy, a client
 cron schedule, `TerminateExisting` on a running workflow, signal-with-start,
-terminate, cancel, reset, child workflows, signalling or cancelling another
-workflow, Nexus, completion callbacks, and the operator calls on activities
+reset, child workflows, signalling or cancelling another workflow, Nexus, completion callbacks, and the operator calls on activities
 (`UpdateActivityOptions`, `PauseActivity`, `UnpauseActivity`, `ResetActivity`)
 and on a run (`DeleteWorkflowExecution`, `UpdateWorkflowExecutionOptions`,
 `PauseWorkflowExecution`, `UnpauseWorkflowExecution`).
@@ -723,7 +734,7 @@ Each of these is a defect to close.
 | Activity schedule-to-start timeout | armed when the attempt is scheduled | not armed |
 | Completed-by-id on an unstarted activity | starts and completes it (`respondactivitytaskcompleted/api.go:89-105`) | not found (the runtime trait's default) |
 | A speculative task's timeouts | the corpus's schedule-to-start and start-to-close timeout histories | differ (not yet diagnosed) |
-| Signalling another workflow | the corpus's `TestSignalExternalWorkflowCommand` completes | hangs (not yet diagnosed) |
+| A workflow command outside the scope (a child, signalling or cancelling another workflow, Nexus, continue-as-new) | carries it out | refuses the task completion after the run has started, so the run cannot move on until it is terminated or times out; the refusal is `Internal` for the effects the component refuses (`Unsupported`) and `Unimplemented` for continue-as-new. The corpus's `TestSignalExternalWorkflowCommand` hangs on it, and `TestRequestCancelWorkflowCommandExecution_*` fail |
 
 ### Running it
 
@@ -855,7 +866,11 @@ command failing the task and aborting its updates, a task failed as too large
 terminating the run, successor runs and operator calls refused as
 `Unimplemented`, and a sticky reset answering a running run and a closed one. A
 run timeout waking a history long-poll, failing an accepted update and aborting
-a sent one. For activities, by-id tokens resolved in v1.31.0's order, a
+a sent one. A terminate failing a started speculative task before the
+terminated event, waking a history long-poll, aborting a sent update and
+leaving its activity unable to heartbeat; a cancel request written once,
+repeats writing nothing before and after the worker's cancel command closes
+the run. For activities, by-id tokens resolved in v1.31.0's order, a
 heartbeat on a stale token not found, a closed run refusing a heartbeat and a
 new signal as closed while a repeated signal request still succeeds, and a
 cancel refused until the workflow asks for it, then told to the worker by its

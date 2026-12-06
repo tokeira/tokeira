@@ -32,7 +32,7 @@ use tokeira_kernel::{
     ActivityRetryPolicyPatch, CancelRequest, FieldChange, HistoryEvent, HistoryEventKind,
     LoadedRun, NexusCancellationAttemptOutcome, NexusResolution, PendingNexusOperation,
     ResetRequest, SignalRequest, SignalWithStartRequest, StartRequest, TerminateRequest,
-    WorkflowTaskCompletedRequest,
+    WorkflowCommand, WorkflowTaskCompletedRequest,
 };
 use tokeira_proto::{
     conversions::common::failure_to_payload,
@@ -2035,7 +2035,7 @@ impl WorkflowService {
 
     fn record_worker_poll(
         &self,
-        namespace: &str,
+        namespace_id: tokeira_types::NamespaceId,
         task_queue: &str,
         task_kind: TaskKind,
         worker_identity: &str,
@@ -2053,7 +2053,7 @@ impl WorkflowService {
         self.worker_registry.register(
             WorkerRegistrationKey {
                 worker_identity: WorkerIdentity(worker_identity.to_string()),
-                namespace_id: to_internal::namespace_id_for(namespace),
+                namespace_id,
                 task_queue: TaskQueueName(task_queue.to_string()),
                 task_kind,
             },
@@ -2408,9 +2408,7 @@ impl WorkflowService {
             .await
             .map_err(EdgeError::from)?
         {
-            Some(resolved) if !resolved.deleted => {
-                Ok(to_internal::namespace_id_for(&resolved.name))
-            }
+            Some(resolved) if !resolved.deleted => Ok(resolved.namespace_id),
             Some(_) => Err(EdgeError::NamespaceDeleted(namespace.to_string())),
             None => Err(EdgeError::NamespaceNotFound(namespace.to_string())),
         }
@@ -2509,7 +2507,7 @@ impl WorkflowService {
         if self.router.routes_locally() {
             return Ok(crate::RouteTarget::Local);
         }
-        let (token, _, _, namespace, _) = self
+        let (token, _, context, _, _) = self
             .admit_json_task_token::<tokeira_types::WorkflowTaskToken>(
                 headers, namespace, task_token, action,
             )
@@ -2518,9 +2516,12 @@ impl WorkflowService {
             // Leave the existing handler responsible for its missing-task reply.
             return Ok(crate::RouteTarget::Local);
         };
-        validate_authoritative_task_namespace(&namespace, state.namespace_id)?;
+        validate_authoritative_task_namespace(
+            context.namespace.as_ref().map(|ns| ns.namespace_id),
+            state.namespace_id,
+        )?;
         self.router
-            .route_workflow(&namespace, &state.workflow_id.0)
+            .route_workflow(state.namespace_id, &state.workflow_id.0)
             .await
     }
 
@@ -2535,7 +2536,10 @@ impl WorkflowService {
             && let LoadedRun::Existing(state) =
                 self.repo.load_run(run_key).await.map_err(EdgeError::from)?
         {
-            validate_authoritative_task_namespace(effective_namespace, state.namespace_id)?;
+            validate_authoritative_task_namespace(
+                Some(self.resolve_namespace_id(effective_namespace).await?),
+                state.namespace_id,
+            )?;
         }
         Ok(())
     }
@@ -2603,7 +2607,7 @@ impl WorkflowService {
                             .to_owned(),
                     )
                 })?;
-                let namespace_id = to_internal::namespace_id_for(&resolved_namespace.name);
+                let namespace_id = resolved_namespace.namespace_id;
                 self.interceptors
                     .authorize_worker_target(
                         &context,
@@ -2726,7 +2730,11 @@ impl WorkflowService {
                 );
                 ensure_local(
                     self.router
-                        .route_task_queue(&req.namespace, &req.task_queue, TaskKind::Workflow)
+                        .route_task_queue(
+                            context.namespace_id()?,
+                            &req.task_queue,
+                            TaskKind::Workflow,
+                        )
                         .await?,
                 )?;
 
@@ -2751,7 +2759,7 @@ impl WorkflowService {
                 }
                 let _permit = self.long_polls.acquire().await?;
                 let (_, task_queue) =
-                    crate::translate::nexus::broker_queue(&req.namespace, &req.task_queue);
+                    crate::translate::nexus::broker_queue(context.namespace_id()?, &req.task_queue);
                 let queue_key =
                     NexusQueueKey::from_version(namespace_id, task_queue, req.deployment.as_ref());
                 let task = self
@@ -3338,12 +3346,13 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                self.interceptors
+                let ctx = self
+                    .interceptors
                     .begin(headers, Some(&namespace), Action::WorkflowRulesWrite, false)
                     .await?;
                 self.workflow_rules
                     .create(
-                        to_internal::namespace_id_for(&namespace),
+                        ctx.namespace_id()?,
                         spec,
                         identity,
                         description,
@@ -3370,11 +3379,12 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                self.interceptors
+                let ctx = self
+                    .interceptors
                     .begin(headers, Some(&namespace), Action::WorkflowRulesRead, false)
                     .await?;
                 self.workflow_rules
-                    .describe(to_internal::namespace_id_for(&namespace), &rule_id)
+                    .describe(ctx.namespace_id()?, &rule_id)
                     .await
                     .map_err(workflow_rule_error_to_edge)
             },
@@ -3396,11 +3406,12 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                self.interceptors
+                let ctx = self
+                    .interceptors
                     .begin(headers, Some(&namespace), Action::WorkflowRulesWrite, false)
                     .await?;
                 self.workflow_rules
-                    .delete(to_internal::namespace_id_for(&namespace), &rule_id)
+                    .delete(ctx.namespace_id()?, &rule_id)
                     .await
                     .map_err(workflow_rule_error_to_edge)
             },
@@ -3421,11 +3432,12 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                self.interceptors
+                let ctx = self
+                    .interceptors
                     .begin(headers, Some(&namespace), Action::WorkflowRulesRead, false)
                     .await?;
                 self.workflow_rules
-                    .list(to_internal::namespace_id_for(&namespace))
+                    .list(ctx.namespace_id()?)
                     .await
                     .map_err(workflow_rule_error_to_edge)
             },
@@ -3454,7 +3466,7 @@ impl WorkflowService {
                         false,
                     )
                     .await?;
-                let namespace_id = to_internal::namespace_id_for(&req.namespace);
+                let namespace_id = ctx.namespace_id()?;
                 let identity = if req.operation_params.identity().trim().is_empty() {
                     ctx.claims
                         .as_ref()
@@ -3523,7 +3535,7 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(
                         headers,
@@ -3533,12 +3545,7 @@ impl WorkflowService {
                     )
                     .await?;
                 self.batch_store
-                    .stop(
-                        to_internal::namespace_id_for(&req.namespace),
-                        &req.job_id,
-                        req.reason,
-                        req.identity,
-                    )
+                    .stop(ctx.namespace_id()?, &req.job_id, req.reason, req.identity)
                     .map_err(|err| batch_error_to_edge(err, &req.namespace, &req.job_id))
             },
         )
@@ -3557,7 +3564,7 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(
                         headers,
@@ -3567,7 +3574,7 @@ impl WorkflowService {
                     )
                     .await?;
                 self.batch_store
-                    .describe(to_internal::namespace_id_for(&req.namespace), &req.job_id)
+                    .describe(ctx.namespace_id()?, &req.job_id)
                     .map_err(|err| batch_error_to_edge(err, &req.namespace, &req.job_id))
             },
         )
@@ -3586,7 +3593,7 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(
                         headers,
@@ -3595,11 +3602,9 @@ impl WorkflowService {
                         false,
                     )
                     .await?;
-                Ok(self.batch_store.list(
-                    to_internal::namespace_id_for(&req.namespace),
-                    req.page_size,
-                    &req.next_page_token,
-                ))
+                Ok(self
+                    .batch_store
+                    .list(ctx.namespace_id()?, req.page_size, &req.next_page_token))
             },
         )
         .await
@@ -3613,7 +3618,7 @@ impl WorkflowService {
     ) -> EdgeResult<ListWorkflowExecutionsResponse> {
         self.visibility
             .list_workflows(ListWorkflowExecutionsRequest {
-                namespace: ctx.namespace_name.clone(),
+                namespace: ctx.namespace_id.0.to_string(),
                 query,
                 page_size: 100,
                 next_page_token,
@@ -3631,7 +3636,7 @@ impl WorkflowService {
     ) -> EdgeResult<()> {
         ensure_local(
             self.router
-                .route_workflow(&ctx.namespace_name, &workflow_ref.workflow_id)
+                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
                 .await?,
         )?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
@@ -3662,7 +3667,7 @@ impl WorkflowService {
     ) -> EdgeResult<()> {
         ensure_local(
             self.router
-                .route_workflow(&ctx.namespace_name, &workflow_ref.workflow_id)
+                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
                 .await?,
         )?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
@@ -3695,7 +3700,7 @@ impl WorkflowService {
     ) -> EdgeResult<()> {
         ensure_local(
             self.router
-                .route_workflow(&ctx.namespace_name, &workflow_ref.workflow_id)
+                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
                 .await?,
         )?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
@@ -3727,7 +3732,7 @@ impl WorkflowService {
     ) -> EdgeResult<()> {
         ensure_local(
             self.router
-                .route_workflow(&ctx.namespace_name, &workflow_ref.workflow_id)
+                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
                 .await?,
         )?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
@@ -3762,7 +3767,7 @@ impl WorkflowService {
     ) -> EdgeResult<()> {
         ensure_local(
             self.router
-                .route_workflow(&ctx.namespace_name, &workflow_ref.workflow_id)
+                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
                 .await?,
         )?;
         let execution = self.execution_ref_from_batch(ctx, workflow_ref)?;
@@ -3810,7 +3815,7 @@ impl WorkflowService {
     ) -> EdgeResult<()> {
         ensure_local(
             self.router
-                .route_workflow(&ctx.namespace_name, &workflow_ref.workflow_id)
+                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
                 .await?,
         )?;
         validate_activity_jitter(jitter)?;
@@ -3852,7 +3857,7 @@ impl WorkflowService {
         }
         ensure_local(
             self.router
-                .route_workflow(&ctx.namespace_name, &workflow_ref.workflow_id)
+                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
                 .await?,
         )?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
@@ -3913,7 +3918,7 @@ impl WorkflowService {
     ) -> EdgeResult<()> {
         ensure_local(
             self.router
-                .route_workflow(&ctx.namespace_name, &workflow_ref.workflow_id)
+                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
                 .await?,
         )?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
@@ -4611,14 +4616,18 @@ impl WorkflowService {
                     )
                     .await?;
 
-                ensure_local(self.router.route_workflow(&namespace, &workflow_id).await?)?;
+                ensure_local(
+                    self.router
+                        .route_workflow(ctx.namespace_id()?, &workflow_id)
+                        .await?,
+                )?;
 
                 let internal = to_internal::start_request_with_identities(
                     req,
                     &ctx,
                     self.clock().now(),
                     self.identities().as_ref(),
-                );
+                )?;
                 let pinned = self
                     .validate_pinned_override(
                         internal.namespace_id,
@@ -4797,7 +4806,7 @@ impl WorkflowService {
                                 .map_err(|error| EdgeError::BadRequest(error.to_string()))?;
                         worker_deployments
                             .apply_version_drainage(
-                                to_internal::namespace_id_for(&req.namespace),
+                                ctx.namespace_id()?,
                                 tokeira_storage::DeploymentName(deployment_name),
                                 tokeira_storage::BuildId(build_id),
                                 status,
@@ -4824,7 +4833,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -4935,7 +4944,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_task_queue(&req.namespace, &req.task_queue, TaskKind::Workflow)
+                        .route_task_queue(ctx.namespace_id()?, &req.task_queue, TaskKind::Workflow)
                         .await?,
                 )?;
 
@@ -4954,7 +4963,7 @@ impl WorkflowService {
                 let _permit = self.long_polls.acquire().await?;
                 let poller = self.poller_registry.register(
                     queue_key_for_poll(
-                        &req.namespace,
+                        namespace_id,
                         &req.task_queue,
                         TaskKind::Workflow,
                         req.deployment.clone(),
@@ -4964,7 +4973,7 @@ impl WorkflowService {
                     self.clock().now(),
                 );
                 self.record_worker_poll(
-                    &req.namespace,
+                    namespace_id,
                     &req.task_queue,
                     TaskKind::Workflow,
                     &req.worker_identity,
@@ -4983,7 +4992,7 @@ impl WorkflowService {
                 ) {
                     worker_deployments
                         .register_polled_deployment(RegisterPolledDeployment {
-                            namespace_id: to_internal::namespace_id_for(&req.namespace),
+                            namespace_id: ctx.namespace_id()?,
                             deployment_name: DeploymentName(deployment.0.clone()),
                             build_id: tokeira_storage::BuildId(build_id.0.clone()),
                             task_queue: req.task_queue.clone(),
@@ -5003,7 +5012,7 @@ impl WorkflowService {
                 };
                 let is_sticky = req.is_sticky;
                 let caller_deadline = req.caller_deadline;
-                let internal = to_internal::poll_request(req);
+                let internal = to_internal::poll_request(req, &ctx)?;
                 let scaling_queue = internal.queue.clone();
                 if internal.queue.deployment.is_some() {
                     // A start can publish before this version's first poll has
@@ -5245,7 +5254,10 @@ impl WorkflowService {
                         .await
                         .map_err(EdgeError::from)?
                 {
-                    validate_authoritative_task_namespace(&req.namespace, state.namespace_id)?;
+                    validate_authoritative_task_namespace(
+                        context.namespace.as_ref().map(|ns| ns.namespace_id),
+                        state.namespace_id,
+                    )?;
                 }
                 let namespace_id = match context.namespace.as_ref() {
                     Some(_) => resolved_namespace_id(&context, &req.namespace)?,
@@ -5256,7 +5268,11 @@ impl WorkflowService {
                         .map_err(EdgeError::from)?
                     {
                         LoadedRun::Existing(state) => state.namespace_id,
-                        LoadedRun::Absent => to_internal::namespace_id_for(&req.namespace),
+                        LoadedRun::Absent => {
+                            return Err(EdgeError::BadRequest(
+                                "task namespace cannot be resolved".to_owned(),
+                            ));
+                        }
                     },
                 };
                 let cross_namespace_targets =
@@ -5278,6 +5294,39 @@ impl WorkflowService {
                         self.interceptors
                             .authorize_existing_context(&context, action, &target_namespace)
                             .await?;
+                    }
+                }
+                // Commands retain their wire namespace name through translation.
+                // Bind their keys only after admission, using the source record for
+                // same-namespace commands. Resolve every explicit target before
+                // any completion effects so a missing namespace rejects the whole
+                // batch (`service/history/api/respondworkflowtaskcompleted/
+                // workflow_task_completed_handler.go:878,1055,1163 @ v1.31.0`).
+                for command in &mut req.commands {
+                    let (name, id) = match command {
+                        WorkflowCommand::StartChildWorkflow {
+                            namespace,
+                            namespace_id,
+                            ..
+                        } => (namespace.as_deref(), namespace_id),
+                        WorkflowCommand::SignalExternalWorkflowExecution {
+                            target_namespace,
+                            target_namespace_id,
+                            ..
+                        }
+                        | WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                            target_namespace,
+                            target_namespace_id,
+                            ..
+                        } => (target_namespace.as_deref(), target_namespace_id),
+                        _ => continue,
+                    };
+                    if let Some(name) = name.filter(|name| !name.is_empty()) {
+                        *id = if name == req.namespace {
+                            namespace_id
+                        } else {
+                            self.resolve_namespace_id(name).await?
+                        };
                     }
                 }
                 let query_only = task_token.logical_seq.0 == 0;
@@ -5643,7 +5692,7 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(
                         headers,
@@ -5655,7 +5704,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -5688,7 +5737,7 @@ impl WorkflowService {
     pub async fn list_workflow_executions(
         &self,
         headers: &HeaderMap,
-        req: ListWorkflowExecutionsRequest,
+        mut req: ListWorkflowExecutionsRequest,
     ) -> EdgeResult<ListWorkflowExecutionsResponse> {
         let namespace_label = req.namespace.clone();
         self.observe_edge_call(
@@ -5697,7 +5746,7 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(
                         headers,
@@ -5707,6 +5756,7 @@ impl WorkflowService {
                     )
                     .await?;
 
+                req.namespace = ctx.namespace_id()?.0.to_string();
                 self.visibility
                     .list_workflows(req)
                     .await
@@ -5719,7 +5769,7 @@ impl WorkflowService {
     pub async fn count_workflow_executions(
         &self,
         headers: &HeaderMap,
-        req: CountWorkflowExecutionsRequest,
+        mut req: CountWorkflowExecutionsRequest,
     ) -> EdgeResult<CountWorkflowExecutionsResponse> {
         let namespace_label = req.namespace.clone();
         self.observe_edge_call(
@@ -5728,7 +5778,7 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(
                         headers,
@@ -5738,6 +5788,7 @@ impl WorkflowService {
                     )
                     .await?;
 
+                req.namespace = ctx.namespace_id()?.0.to_string();
                 self.visibility
                     .count_workflows(req)
                     .await
@@ -5754,7 +5805,7 @@ impl WorkflowService {
         &self,
         headers: &HeaderMap,
         archetype_id: ArchetypeId,
-        req: ListActivityExecutionsRequest,
+        mut req: ListActivityExecutionsRequest,
     ) -> EdgeResult<ListActivityExecutionsResponse> {
         let namespace_label = req.namespace.clone();
         self.observe_edge_call(
@@ -5763,7 +5814,7 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(
                         headers,
@@ -5773,6 +5824,7 @@ impl WorkflowService {
                     )
                     .await?;
 
+                req.namespace = ctx.namespace_id()?.0.to_string();
                 self.visibility
                     .list_activities(archetype_id, req)
                     .await
@@ -5787,7 +5839,7 @@ impl WorkflowService {
         &self,
         headers: &HeaderMap,
         archetype_id: ArchetypeId,
-        req: CountActivityExecutionsRequest,
+        mut req: CountActivityExecutionsRequest,
     ) -> EdgeResult<CountActivityExecutionsResponse> {
         let namespace_label = req.namespace.clone();
         self.observe_edge_call(
@@ -5796,7 +5848,7 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(
                         headers,
@@ -5806,6 +5858,7 @@ impl WorkflowService {
                     )
                     .await?;
 
+                req.namespace = ctx.namespace_id()?.0.to_string();
                 self.visibility
                     .count_activities(archetype_id, req)
                     .await
@@ -5875,6 +5928,8 @@ impl WorkflowService {
         .await
     }
 
+    /// Read namespace metadata directly from persistence, keeping the existing
+    /// unpaged active-only output (`service/frontend/namespace_handler.go:282 @ v1.31.0`).
     pub async fn list_namespaces(
         &self,
         headers: &HeaderMap,
@@ -5900,6 +5955,8 @@ impl WorkflowService {
         .await
     }
 
+    /// Read current persisted metadata by name, bypassing admission staleness
+    /// (`service/frontend/namespace_handler.go:325 @ v1.31.0`).
     pub async fn describe_namespace(
         &self,
         headers: &HeaderMap,
@@ -5936,7 +5993,7 @@ impl WorkflowService {
 
                 let namespace = self
                     .namespaces
-                    .get(namespace_name)
+                    .load(namespace_name)
                     .await
                     .map_err(EdgeError::from)?
                     .ok_or_else(|| EdgeError::NamespaceNotFound(namespace_name.to_string()))?;
@@ -5973,6 +6030,8 @@ impl WorkflowService {
         .await
     }
 
+    /// Check and atomically create in persistence; duplicate names are refused
+    /// (`service/frontend/namespace_handler.go:118,241 @ v1.31.0`).
     pub async fn register_namespace(
         &self,
         headers: &HeaderMap,
@@ -6004,7 +6063,7 @@ impl WorkflowService {
 
                 if self
                     .namespaces
-                    .get(&req.namespace)
+                    .load(&req.namespace)
                     .await
                     .map_err(EdgeError::from)?
                     .is_some()
@@ -6012,26 +6071,23 @@ impl WorkflowService {
                     return Err(EdgeError::NamespaceAlreadyExists(req.namespace));
                 }
 
+                // Allocate once and seed before publishing the record: a failed seed
+                // cannot expose an unusable namespace. Unreferenced seed rows after a
+                // failed create are harmless (`namespace_handler.go:185 @ v1.31.0`).
+                let namespace_id = tokeira_types::NamespaceId(self.identities().next_uuid());
+                self.operator_api
+                    .seed_predefined_search_attributes(namespace_id)
+                    .await
+                    .map_err(EdgeError::from)?;
                 self.namespaces
-                    .insert(ResolvedNamespace {
-                        namespace_id: Some(
-                            to_internal::namespace_id_for(&req.namespace).0.to_string(),
-                        ),
+                    .create(ResolvedNamespace {
+                        namespace_id,
                         description: req.description,
                         owner_email: req.owner_email,
                         data: req.data,
                         retention: req.retention,
-                        ..ResolvedNamespace::active(req.namespace.clone())
+                        ..ResolvedNamespace::active(req.namespace)
                     })
-                    .await
-                    .map_err(EdgeError::from)?;
-
-                // Seed the namespace's predefined search attributes so visibility
-                // queries in it resolve the map-backed predefined fields, matching the
-                // bootstrapped `default` namespace. Without this, list/count in a
-                // runtime-created namespace rejects predefined attributes as unknown.
-                self.operator_api
-                    .seed_predefined_search_attributes(&req.namespace)
                     .await
                     .map_err(EdgeError::from)
             },
@@ -6040,6 +6096,10 @@ impl WorkflowService {
     }
 
     /// Update a namespace's lifecycle state and caller metadata.
+    ///
+    /// Reads persistence and replaces at the read revision; a concurrent update
+    /// fails with Unavailable (`service/frontend/namespace_handler.go:347-355,579;
+    /// common/persistence/sql/common.go:64-75 @ v1.31.0`).
     ///
     /// Tokeira runs a single non-global cluster, so the replication, config,
     /// and security-token request fields are accepted at the wire layer but
@@ -6082,7 +6142,7 @@ impl WorkflowService {
 
                 let mut namespace = self
                     .namespaces
-                    .get(&req.namespace)
+                    .load(&req.namespace)
                     .await
                     .map_err(EdgeError::from)?
                     .ok_or_else(|| EdgeError::NamespaceNotFound(req.namespace.clone()))?;
@@ -6101,8 +6161,10 @@ impl WorkflowService {
                 }
                 namespace.data.extend(req.data);
 
-                self.namespaces
-                    .insert(namespace.clone())
+                let expected_revision = namespace.revision;
+                let namespace = self
+                    .namespaces
+                    .replace(namespace, expected_revision)
                     .await
                     .map_err(EdgeError::from)?;
 
@@ -6145,13 +6207,18 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_task_queue(&req.namespace, &req.task_queue, req.task_kind)
+                        .route_task_queue(context.namespace_id()?, &req.task_queue, req.task_kind)
                         .await?,
                 )?;
 
-                let queue =
-                    queue_key_for_poll(&req.namespace, &req.task_queue, req.task_kind, None, None);
-                let namespace_id = to_internal::namespace_id_for(&req.namespace);
+                let queue = queue_key_for_poll(
+                    context.namespace_id()?,
+                    &req.task_queue,
+                    req.task_kind,
+                    None,
+                    None,
+                );
+                let namespace_id = context.namespace_id()?;
                 let task_queue = TaskQueueName(req.task_queue.clone());
                 let config = self
                     .task_queue_config_store
@@ -6188,14 +6255,14 @@ impl WorkflowService {
                 let stats_build_id =
                     stats_version.map(|version| BuildId(version.build_id.0.clone()));
                 let workflow_queue = queue_key_for_poll(
-                    &req.namespace,
+                    namespace_id,
                     &req.task_queue,
                     TaskKind::Workflow,
                     stats_deployment.clone(),
                     stats_build_id.clone(),
                 );
                 let activity_queue = queue_key_for_poll(
-                    &req.namespace,
+                    namespace_id,
                     &req.task_queue,
                     TaskKind::Activity,
                     stats_deployment,
@@ -6224,7 +6291,7 @@ impl WorkflowService {
                         let unversioned_workflow = self
                             .runtime
                             .task_queue_backlog_stats_by_priority(&queue_key_for_poll(
-                                &req.namespace,
+                                namespace_id,
                                 &req.task_queue,
                                 TaskKind::Workflow,
                                 None,
@@ -6235,7 +6302,7 @@ impl WorkflowService {
                         let unversioned_activity = self
                             .runtime
                             .task_queue_backlog_stats_by_priority(&queue_key_for_poll(
-                                &req.namespace,
+                                namespace_id,
                                 &req.task_queue,
                                 TaskKind::Activity,
                                 None,
@@ -6505,7 +6572,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -6571,7 +6638,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -6605,7 +6672,7 @@ impl WorkflowService {
                 };
                 let base_run_id = Some(base_state.run_id);
                 let execution = ExecutionRef {
-                    namespace_id: to_internal::namespace_id_for(&req.namespace),
+                    namespace_id: ctx.namespace_id()?,
                     workflow_id: tokeira_types::WorkflowId(req.workflow_id.clone()),
                     run_id: base_run_id,
                 };
@@ -6704,7 +6771,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
                 let internal = to_internal::signal_with_start_request_with_identities(
@@ -6712,7 +6779,7 @@ impl WorkflowService {
                     &ctx,
                     self.clock().now(),
                     self.identities().as_ref(),
-                );
+                )?;
                 let pinned = self
                     .validate_pinned_override(
                         internal.namespace_id,
@@ -6726,11 +6793,8 @@ impl WorkflowService {
                     .await
                     .map_err(EdgeError::from)?;
                 if !matches!(&outcome, SignalWithStartResult::Rejected { .. }) {
-                    self.reactivate_pinned_override(
-                        to_internal::namespace_id_for(&req.namespace),
-                        pinned,
-                    )
-                    .await;
+                    self.reactivate_pinned_override(ctx.namespace_id()?, pinned)
+                        .await;
                 }
                 match outcome {
                     SignalWithStartResult::Started { run_key, run_id } => {
@@ -6800,7 +6864,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.start.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.start.workflow_id)
                         .await?,
                 )?;
 
@@ -6810,7 +6874,7 @@ impl WorkflowService {
                     &ctx,
                     self.clock().now(),
                     self.identities().as_ref(),
-                );
+                )?;
 
                 // Wait-policy defaulting mirrors standalone update
                 // (`update_workflow_execution` above): Unspecified waits for
@@ -7046,7 +7110,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_task_queue(&req.namespace, &req.task_queue, TaskKind::Activity)
+                        .route_task_queue(ctx.namespace_id()?, &req.task_queue, TaskKind::Activity)
                         .await?,
                 )?;
 
@@ -7067,7 +7131,7 @@ impl WorkflowService {
                 let _permit = self.long_polls.acquire().await?;
                 let poller = self.poller_registry.register(
                     queue_key_for_poll(
-                        &req.namespace,
+                        namespace_id,
                         &req.task_queue,
                         TaskKind::Activity,
                         req.deployment.clone(),
@@ -7077,7 +7141,7 @@ impl WorkflowService {
                     self.clock().now(),
                 );
                 self.record_worker_poll(
-                    &req.namespace,
+                    namespace_id,
                     &req.task_queue,
                     TaskKind::Activity,
                     &req.worker_identity,
@@ -7095,7 +7159,7 @@ impl WorkflowService {
                 ) {
                     worker_deployments
                         .register_polled_deployment(RegisterPolledDeployment {
-                            namespace_id: to_internal::namespace_id_for(&req.namespace),
+                            namespace_id: ctx.namespace_id()?,
                             deployment_name: DeploymentName(deployment.0.clone()),
                             build_id: tokeira_storage::BuildId(build_id.0.clone()),
                             task_queue: req.task_queue.clone(),
@@ -7115,7 +7179,7 @@ impl WorkflowService {
                     namespace_id,
                 );
                 let caller_deadline = req.caller_deadline;
-                let internal = to_internal::poll_activity_request(req);
+                let internal = to_internal::poll_activity_request(req, &ctx)?;
                 let scaling_queue = internal.queue.clone();
                 if internal.queue.deployment.is_some() {
                     self.runtime
@@ -8086,7 +8150,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -8139,7 +8203,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -8192,7 +8256,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -8239,7 +8303,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -8283,14 +8347,14 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(headers, Some(&req.namespace), Action::QueryWorkflow, false)
                     .await?;
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -8301,7 +8365,7 @@ impl WorkflowService {
                 let workflow_id = req.workflow_id.clone();
                 let execution =
                     ExecutionRef {
-                        namespace_id: to_internal::namespace_id_for(&req.namespace),
+                        namespace_id: ctx.namespace_id()?,
                         workflow_id: tokeira_types::WorkflowId(workflow_id),
                         // A run-id-pinned query targets exactly that run
                         // (queryworkflow/api.go:53-62 resolves the current run
@@ -8375,7 +8439,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -8421,7 +8485,7 @@ impl WorkflowService {
                     req.update_id
                 };
                 let execution = ExecutionRef {
-                    namespace_id: to_internal::namespace_id_for(&req.namespace),
+                    namespace_id: ctx.namespace_id()?,
                     workflow_id: tokeira_types::WorkflowId(req.workflow_id.clone()),
                     run_id: Some(state.run_id),
                 };
@@ -8488,7 +8552,7 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(
                         headers,
@@ -8498,7 +8562,11 @@ impl WorkflowService {
                     )
                     .await?;
 
-                ensure_local(self.router.route_workflow(&namespace, &workflow_id).await?)?;
+                ensure_local(
+                    self.router
+                        .route_workflow(ctx.namespace_id()?, &workflow_id)
+                        .await?,
+                )?;
 
                 let run_key = self
                     .resolve_execution_run_key(
@@ -8517,7 +8585,7 @@ impl WorkflowService {
                     }
                 };
                 let execution = ExecutionRef {
-                    namespace_id: to_internal::namespace_id_for(&namespace),
+                    namespace_id: ctx.namespace_id()?,
                     workflow_id: tokeira_types::WorkflowId(workflow_id.clone()),
                     run_id: Some(state.run_id),
                 };
@@ -8561,7 +8629,7 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(
                         headers,
@@ -8573,7 +8641,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -8752,7 +8820,7 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(
                         headers,
@@ -8764,7 +8832,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -8942,7 +9010,7 @@ impl WorkflowService {
             None => None,
         };
         let execution = ExecutionRef {
-            namespace_id: to_internal::namespace_id_for(namespace),
+            namespace_id: self.resolve_namespace_id(namespace).await?,
             workflow_id: tokeira_types::WorkflowId(workflow_id.to_string()),
             run_id,
         };
@@ -9092,7 +9160,7 @@ impl crate::operator_service::NamespaceDeletionApi for WorkflowService {
 }
 
 fn validate_authoritative_task_namespace(
-    request_namespace: &str,
+    request_namespace_id: Option<tokeira_types::NamespaceId>,
     token_namespace_id: tokeira_types::NamespaceId,
 ) -> EdgeResult<()> {
     // Task-token namespace takes precedence, but v1.31.0 still rejects a request
@@ -9100,9 +9168,7 @@ fn validate_authoritative_task_namespace(
     // (`checkNamespaceMatch`, `common/rpc/interceptor/namespace_validator.go @
     // v1.31.0`). Calling this before consuming query results keeps rejection free of
     // edge effects. An omitted namespace deliberately defers to the token.
-    if !request_namespace.is_empty()
-        && to_internal::namespace_id_for(request_namespace) != token_namespace_id
-    {
+    if request_namespace_id.is_some_and(|id| id != token_namespace_id) {
         return Err(EdgeError::BadRequest(
             "Operation requested with a token from a different namespace.".to_owned(),
         ));
@@ -9112,26 +9178,14 @@ fn validate_authoritative_task_namespace(
 
 pub(crate) fn resolved_namespace_id(
     context: &EdgeContext,
-    request_namespace: &str,
+    _request_namespace: &str,
 ) -> EdgeResult<tokeira_types::NamespaceId> {
     let Some(namespace) = context.namespace.as_ref() else {
         return Err(EdgeError::Internal(
             "namespace-scoped admission returned no namespace".to_owned(),
         ));
     };
-    match namespace.namespace_id.as_deref() {
-        Some(namespace_id) => Uuid::parse_str(namespace_id)
-            .map(tokeira_types::NamespaceId)
-            .map_err(|error| {
-                EdgeError::Internal(format!(
-                    "namespace registry contains invalid stable id {namespace_id}: {error}"
-                ))
-            }),
-        // Legacy/bootstrap entries predate explicit stable-ID storage. Their
-        // deterministic identity is the same value used by run construction
-        // and `NamespaceCache::get_by_id`, so issued tokens remain resolvable.
-        None => Ok(to_internal::namespace_id_for(request_namespace)),
-    }
+    Ok(namespace.namespace_id)
 }
 
 fn scoped_worker_denied() -> EdgeError {
@@ -9878,14 +9932,7 @@ fn validate_namespace_state_update(deleted: bool, target: NamespaceStateUpdate) 
 }
 
 fn namespace_to_description(namespace: ResolvedNamespace) -> NamespaceDescription {
-    // Report the namespace's real id. Tokeira derives it by hashing the name
-    // (the same value `resolve_namespace_id` returns and every history event
-    // carries), so Describe/List must surface it rather than the unset stored
-    // id — otherwise callers that read `NamespaceInfo.Id` (e.g. to compare
-    // against a child event's `NamespaceId`) see an empty string.
-    let namespace_id = namespace
-        .namespace_id
-        .or_else(|| Some(to_internal::namespace_id_for(&namespace.name).0.to_string()));
+    let namespace_id = Some(namespace.namespace_id.0.to_string());
     NamespaceDescription {
         name: namespace.name,
         namespace_id,
@@ -9909,14 +9956,14 @@ fn namespace_to_description(namespace: ResolvedNamespace) -> NamespaceDescriptio
 }
 
 fn queue_key_for_poll(
-    namespace: &str,
+    namespace_id: tokeira_types::NamespaceId,
     task_queue: &str,
     task_kind: TaskKind,
     deployment: Option<tokeira_types::DeploymentId>,
     build_id: Option<tokeira_types::BuildId>,
 ) -> tokeira_types::QueueKey {
     tokeira_types::QueueKey {
-        namespace_id: to_internal::namespace_id_for(namespace),
+        namespace_id,
         task_queue: TaskQueueName(task_queue.to_string()),
         task_kind,
         deployment,
@@ -10167,7 +10214,6 @@ mod tests {
         operator_service::InMemoryOperatorApi,
         poller_registry::PollerRegistry,
         routing::LocalOnlyRouter,
-        to_internal::namespace_id_for,
         translate::{
             ActivityOptions, PollWorkflowTaskQueueRequest, Priority,
             RespondWorkflowTaskCompletedRequest, SignalWorkflowExecutionRequest,
@@ -10407,14 +10453,16 @@ mod tests {
             request_namespace in "[a-z][a-z0-9-]{0,20}",
             token_namespace in "[a-z][a-z0-9-]{0,20}",
         ) {
-            let token_namespace_id = namespace_id_for(&token_namespace);
+            let request_record = ResolvedNamespace::active(&request_namespace);
+            let token_record = if request_namespace == token_namespace { request_record.clone() } else { ResolvedNamespace::active(&token_namespace) };
+            let token_namespace_id = token_record.namespace_id;
             let result = super::validate_authoritative_task_namespace(
-                &request_namespace,
+                Some(request_record.namespace_id),
                 token_namespace_id,
             );
             prop_assert_eq!(
                 result.is_ok(),
-                namespace_id_for(&request_namespace) == token_namespace_id
+                request_record.namespace_id == token_namespace_id
             );
         }
     }
@@ -10437,7 +10485,7 @@ mod tests {
             )
             .expect("scope");
             let context = scoped_edge_context(scope);
-            let expected_namespace_id = namespace_id_for("payments");
+            let expected_namespace_id = payments_namespace().namespace_id;
             let origin = WorkerTaskOrigin {
                 namespace_id: expected_namespace_id,
                 normal_task_queue: TaskQueueName("payments-worker".to_owned()),
@@ -10511,7 +10559,7 @@ mod tests {
                 (WorkerTaskClass::Activity, Action::PollActivityTaskQueue)
             };
             let origin = WorkerTaskOrigin {
-                namespace_id: namespace_id_for("payments"),
+                namespace_id: payments_namespace().namespace_id,
                 normal_task_queue: TaskQueueName(if in_scope {
                     "payments-worker".to_owned()
                 } else {
@@ -10562,10 +10610,17 @@ mod tests {
             request_id: crate::request_id::RequestId::new("edge-request"),
             claims: None,
             auth_principal: None,
-            namespace: None,
+            namespace: Some(ResolvedNamespace::default()),
             received_at: time::OffsetDateTime::UNIX_EPOCH,
             is_long_poll: false,
         }
+    }
+
+    fn payments_namespace() -> ResolvedNamespace {
+        static NAMESPACE: std::sync::OnceLock<ResolvedNamespace> = std::sync::OnceLock::new();
+        NAMESPACE
+            .get_or_init(|| ResolvedNamespace::active("payments"))
+            .clone()
     }
 
     fn scoped_edge_context(scope: WorkerScope) -> EdgeContext {
@@ -10577,7 +10632,7 @@ mod tests {
                 ..Claims::default()
             }),
             auth_principal: None,
-            namespace: Some(ResolvedNamespace::active("payments")),
+            namespace: Some(payments_namespace()),
             received_at: time::OffsetDateTime::UNIX_EPOCH,
             is_long_poll: false,
         }
@@ -10748,8 +10803,8 @@ mod tests {
             WorkflowTimeoutScannerConfig::default(),
         ));
         let cache = Arc::new(InMemoryNamespaceCache::new());
-        cache.insert(ResolvedNamespace::active("default")).await?;
-        cache.insert(ResolvedNamespace::active("payments")).await?;
+        cache.insert(ResolvedNamespace::default()).await?;
+        cache.insert(payments_namespace()).await?;
         let service = WorkflowService::new(
             Arc::new(RuntimeAdapter::new(runtime.clone())),
             Arc::new(NoopResolver),
@@ -10765,7 +10820,7 @@ mod tests {
             Arc::new(LocalOnlyRouter),
         );
 
-        let namespace_id = namespace_id_for("default");
+        let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
         let workflow_id = WorkflowId("update-edge-workflow".to_string());
         let run_id = RunId::new();
         let result = runtime
@@ -10833,7 +10888,7 @@ mod tests {
 
     fn scoped_activity_origin() -> WorkerTaskOrigin {
         WorkerTaskOrigin {
-            namespace_id: namespace_id_for("payments"),
+            namespace_id: payments_namespace().namespace_id,
             normal_task_queue: TaskQueueName("payments-worker".to_owned()),
             task_class: WorkerTaskClass::Activity,
             deployment: DeploymentId("payments".to_owned()),
@@ -10856,7 +10911,7 @@ mod tests {
         workflow_id: &str,
         workflow_task_timeout: Duration,
     ) -> Result<(RunKey, RunId, tokeira_types::QueueKey)> {
-        let namespace_id = namespace_id_for("payments");
+        let namespace_id = payments_namespace().namespace_id;
         let run_id = RunId::new();
         let run_key = RunKey::new();
         let queue = tokeira_types::QueueKey {
@@ -12319,7 +12374,7 @@ mod tests {
 
         let cross_namespace = WorkflowCommand::StartChildWorkflow {
             child_workflow_id: WorkflowId("cross-namespace-child".to_owned()),
-            namespace_id: namespace_id_for("other"),
+            namespace_id: ResolvedNamespace::active("other").namespace_id,
             namespace: Some("other".to_owned()),
             workflow_type: WorkflowType("child-type".to_owned()),
             task_queue: TaskQueueName("other-queue".to_owned()),
@@ -12564,7 +12619,7 @@ mod tests {
         let observed_after = OffsetDateTime::now_utc();
 
         service.record_worker_poll(
-            "default",
+            tokeira_types::DEFAULT_NAMESPACE_ID,
             "queue-a",
             TaskKind::Workflow,
             "worker-a",

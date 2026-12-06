@@ -39,7 +39,6 @@ use tokeira_runtime::nexus::{
 use crate::{
     errors::{EdgeError, EdgeResult},
     namespace_cache::NamespaceCache,
-    translate::to_internal::namespace_id_for,
 };
 
 /// `^[a-zA-Z][a-zA-Z0-9\-]*[a-zA-Z0-9]$` — the endpoint-name regex
@@ -100,7 +99,7 @@ pub trait NexusNamespaceResolver: Send + Sync {
 }
 
 /// [`NexusNamespaceResolver`] backed by the edge namespace cache: a namespace exists
-/// iff the cache has it, and its id is the edge's canonical `namespace_id_for(name)`
+/// iff the cache has it, using the immutable ID stored in that record
 /// (the deterministic id the rest of the edge routes on, so dispatch resolves the
 /// same namespace).
 pub struct CacheNamespaceResolver {
@@ -125,7 +124,7 @@ impl CacheNamespaceResolver {
 impl NexusNamespaceResolver for CacheNamespaceResolver {
     async fn namespace_id(&self, name: &str) -> Option<String> {
         match self.cache.get(name).await {
-            Ok(Some(_)) => Some(namespace_id_for(name).0.to_string()),
+            Ok(Some(namespace)) => Some(namespace.namespace_id.0.to_string()),
             _ => None,
         }
     }

@@ -23,7 +23,6 @@ use tokeira_edge::{
         operator_service::OperatorServiceGrpc, runtime_adapter::RuntimeAdapter,
         workflow_service::WorkflowServiceGrpc,
     },
-    translate::to_internal::namespace_id_for,
     workflow_service::ExecutionResolver,
 };
 use tokeira_kernel::LoadedRun;
@@ -838,9 +837,7 @@ async fn spawn_test_server() -> Result<(
     let buffered_queries = runtime.buffered_queries();
 
     let namespaces = Arc::new(InMemoryNamespaceCache::new());
-    namespaces
-        .insert(ResolvedNamespace::active("default"))
-        .await?;
+    namespaces.insert(ResolvedNamespace::default()).await?;
 
     let interceptors = Arc::new(EdgeInterceptors::permissive(namespaces.clone()));
     let operator_api = Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001"));
@@ -858,7 +855,10 @@ async fn spawn_test_server() -> Result<(
     let workflow_broker = runtime.broker();
     let workflow_service = WorkflowService::new_with_buffered_queries(
         Arc::new(RuntimeAdapter::new(runtime)),
-        Arc::new(StoreExecutionResolver::new(Arc::new(store.clone()))),
+        Arc::new(StoreExecutionResolver::new(
+            Arc::new(store.clone()),
+            namespaces.clone(),
+        )),
         Arc::new(VisibilityQueryService::new(visibility_store)),
         Arc::new(store.clone()),
         operator_api.clone(),
@@ -900,11 +900,12 @@ async fn spawn_test_server() -> Result<(
 
 struct StoreExecutionResolver<R> {
     repo: Arc<R>,
+    namespaces: Arc<dyn NamespaceCache>,
 }
 
 impl<R> StoreExecutionResolver<R> {
-    fn new(repo: Arc<R>) -> Self {
-        Self { repo }
+    fn new(repo: Arc<R>, namespaces: Arc<dyn NamespaceCache>) -> Self {
+        Self { repo, namespaces }
     }
 }
 
@@ -920,7 +921,12 @@ where
     ) -> Result<Option<tokeira_types::RunKey>> {
         self.repo
             .resolve_execution(&ExecutionRef {
-                namespace_id: namespace_id_for(namespace),
+                namespace_id: self
+                    .namespaces
+                    .get(namespace)
+                    .await?
+                    .expect("registered namespace")
+                    .namespace_id,
                 workflow_id: WorkflowId(workflow_id.to_string()),
                 run_id: None,
             })
@@ -936,7 +942,12 @@ where
         let Some(run_key) = self
             .repo
             .resolve_execution(&ExecutionRef {
-                namespace_id: namespace_id_for(namespace),
+                namespace_id: self
+                    .namespaces
+                    .get(namespace)
+                    .await?
+                    .expect("registered namespace")
+                    .namespace_id,
                 workflow_id: WorkflowId(workflow_id.to_string()),
                 run_id,
             })

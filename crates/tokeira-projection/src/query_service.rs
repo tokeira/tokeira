@@ -238,21 +238,7 @@ where
 }
 
 fn parse_namespace(input: &str) -> Result<NamespaceId> {
-    if let Ok(uuid) = Uuid::parse_str(input) {
-        return Ok(NamespaceId(uuid));
-    }
-    Ok(namespace_id_for(input))
-}
-
-fn namespace_id_for(name: &str) -> NamespaceId {
-    let mut bytes = *b"tokeira-edge-ns!";
-    for (idx, byte) in name.as_bytes().iter().enumerate() {
-        let slot = idx % 16;
-        bytes[slot] = bytes[slot]
-            .wrapping_add(*byte)
-            .rotate_left((idx % 8) as u32);
-    }
-    NamespaceId(Uuid::from_bytes(bytes))
+    Ok(NamespaceId(Uuid::parse_str(input)?))
 }
 
 async fn parse_group_by<S: VisibilityStore>(

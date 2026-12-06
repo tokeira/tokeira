@@ -326,6 +326,17 @@ impl EdgeError {
 
 impl From<anyhow::Error> for EdgeError {
     fn from(value: anyhow::Error) -> Self {
+        if let Some(error) = value.downcast_ref::<tokeira_storage::NamespaceWriteError>() {
+            return match error {
+                tokeira_storage::NamespaceWriteError::NameExists(name) => {
+                    Self::NamespaceAlreadyExists(name.clone())
+                }
+                tokeira_storage::NamespaceWriteError::IdExists(_)
+                | tokeira_storage::NamespaceWriteError::Conflict => {
+                    Self::ServiceUnavailable(error.to_string())
+                }
+            };
+        }
         if value.is::<tokeira_storage::PersistenceCapacityExhausted>() {
             return Self::PersistenceLimitExceeded;
         }

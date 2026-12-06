@@ -1,0 +1,5 @@
+kind: changed
+body: Upgrade with every node stopped and apply migrations V135 and V136; the default namespace keeps its ID.
+time: 2026-12-06T00:00:00+00:00
+custom:
+    Slice: e59279fc-a1f3-4a95-8319-7f76f3cda268

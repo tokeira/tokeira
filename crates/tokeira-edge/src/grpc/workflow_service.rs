@@ -48,7 +48,7 @@ use crate::{
         peer_transport::PeerChannel,
         translate,
     },
-    translate::{batch, nexus, schedule, to_internal, worker_heartbeat},
+    translate::{batch, nexus, schedule, worker_heartbeat},
     workflow_service::WorkflowService,
 };
 
@@ -2359,7 +2359,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let namespace_id = context
             .namespace
             .as_ref()
-            .map(|namespace| crate::to_internal::namespace_id_for(&namespace.name))
+            .map(|namespace| namespace.namespace_id)
             .ok_or_else(|| Status::internal("worker heartbeat admitted without namespace"))?;
         let heartbeat_count = req.worker_heartbeat.len();
         let heartbeats = req
@@ -2427,7 +2427,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let namespace_id = context
             .namespace
             .as_ref()
-            .map(|namespace| crate::to_internal::namespace_id_for(&namespace.name))
+            .map(|namespace| namespace.namespace_id)
             .ok_or_else(|| Status::internal("worker shutdown admitted without namespace"))?;
         let shutdown_heartbeat = req.worker_heartbeat.map(|proto| {
             worker_heartbeat::worker_heartbeat_from_proto(namespace_id, proto, context.received_at)
@@ -2542,9 +2542,12 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::CreateScheduleRequest>,
     ) -> Result<Response<workflowservice::CreateScheduleResponse>, Status> {
         let store = self.inner.schedule_store();
+        let request = request.into_inner();
+        let namespace_id = self.resolve_namespace_id(&request.namespace).await?;
         let (namespace_id, schedule_id, entry, initial_patch) =
             schedule::create_schedule_request_to_edge(
-                request.into_inner(),
+                request,
+                namespace_id,
                 self.inner.clock().now(),
             )?;
         let conflict_token = match store.create(entry) {
@@ -2577,7 +2580,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::DescribeScheduleRequest>,
     ) -> Result<Response<workflowservice::DescribeScheduleResponse>, Status> {
         let req = request.into_inner();
-        let namespace_id = to_internal::namespace_id_for(&req.namespace);
+        let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
         let schedule_id = tokeira_runtime::ScheduleId(req.schedule_id);
         let store = self.inner.schedule_store();
         let mut entry = store
@@ -2603,9 +2606,14 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 "memo updates are not supported on workflow-backed schedules",
             ));
         }
+        let namespace_id = self.resolve_namespace_id(&request.namespace).await?;
         let replace_search_attributes = request.search_attributes.is_some();
         let (namespace_id, schedule_id, token, replacement) =
-            schedule::update_schedule_request_to_edge(request, self.inner.clock().now())?;
+            schedule::update_schedule_request_to_edge(
+                request,
+                namespace_id,
+                self.inner.clock().now(),
+            )?;
         let store = self.inner.schedule_store();
         store
             .update(namespace_id, &schedule_id, &token, |entry| {
@@ -2629,8 +2637,10 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::PatchScheduleRequest>,
     ) -> Result<Response<workflowservice::PatchScheduleResponse>, Status> {
+        let request = request.into_inner();
+        let namespace_id = self.resolve_namespace_id(&request.namespace).await?;
         let (namespace_id, schedule_id, patch) =
-            schedule::patch_schedule_request_to_edge(request.into_inner())?;
+            schedule::patch_schedule_request_to_edge(request, namespace_id)?;
         self.inner
             .apply_schedule_patch(namespace_id, &schedule_id, patch)
             .await?;
@@ -2642,7 +2652,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::ListScheduleMatchingTimesRequest>,
     ) -> Result<Response<workflowservice::ListScheduleMatchingTimesResponse>, Status> {
         let req = request.into_inner();
-        let namespace_id = to_internal::namespace_id_for(&req.namespace);
+        let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
         let schedule_id = tokeira_runtime::ScheduleId(req.schedule_id);
         let store = self.inner.schedule_store();
         let entry = store
@@ -2677,7 +2687,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::DeleteScheduleRequest>,
     ) -> Result<Response<workflowservice::DeleteScheduleResponse>, Status> {
         let req = request.into_inner();
-        let namespace_id = to_internal::namespace_id_for(&req.namespace);
+        let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
         let schedule_id = tokeira_runtime::ScheduleId(req.schedule_id);
         self.inner
             .schedule_store()
@@ -2691,7 +2701,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::ListSchedulesRequest>,
     ) -> Result<Response<workflowservice::ListSchedulesResponse>, Status> {
         let req = request.into_inner();
-        let namespace_id = to_internal::namespace_id_for(&req.namespace);
+        let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
         let page_size = if req.maximum_page_size <= 0 {
             100
         } else {
@@ -3015,9 +3025,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::DescribeWorkerDeploymentVersionResponse>, Status> {
         let req = request.into_inner();
         let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
-        let mut edge_req = translate::describe_worker_deployment_version_to_edge(req)
+        let edge_req = translate::describe_worker_deployment_version_to_edge(req, namespace_id)
             .map_err(proto_conversion_status)?;
-        edge_req.namespace_id = namespace_id;
         let view = self
             .inner
             .worker_deployment_runtime()?
@@ -3034,9 +3043,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::SetWorkerDeploymentCurrentVersionResponse>, Status> {
         let req = request.into_inner();
         let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
-        let mut edge_req = translate::set_worker_deployment_current_version_to_edge(req)
+        let edge_req = translate::set_worker_deployment_current_version_to_edge(req, namespace_id)
             .map_err(proto_conversion_status)?;
-        edge_req.namespace_id = namespace_id;
         let outcome = self
             .inner
             .worker_deployment_runtime()?
@@ -3053,9 +3061,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::DescribeWorkerDeploymentResponse>, Status> {
         let req = request.into_inner();
         let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
-        let mut edge_req =
-            translate::describe_worker_deployment_to_edge(req).map_err(proto_conversion_status)?;
-        edge_req.namespace_id = namespace_id;
+        let edge_req = translate::describe_worker_deployment_to_edge(req, namespace_id)
+            .map_err(proto_conversion_status)?;
         let view = self
             .inner
             .worker_deployment_runtime()?
@@ -3072,9 +3079,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::DeleteWorkerDeploymentResponse>, Status> {
         let req = request.into_inner();
         let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
-        let mut edge_req =
-            translate::delete_worker_deployment_to_edge(req).map_err(proto_conversion_status)?;
-        edge_req.namespace_id = namespace_id;
+        let edge_req = translate::delete_worker_deployment_to_edge(req, namespace_id)
+            .map_err(proto_conversion_status)?;
         self.inner
             .worker_deployment_runtime()?
             .delete_worker_deployment(edge_req)
@@ -3090,9 +3096,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::DeleteWorkerDeploymentVersionResponse>, Status> {
         let req = request.into_inner();
         let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
-        let mut edge_req = translate::delete_worker_deployment_version_to_edge(req)
+        let edge_req = translate::delete_worker_deployment_version_to_edge(req, namespace_id)
             .map_err(proto_conversion_status)?;
-        edge_req.namespace_id = namespace_id;
         self.inner
             .worker_deployment_runtime()?
             .delete_worker_deployment_version(edge_req)
@@ -3108,9 +3113,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::SetWorkerDeploymentRampingVersionResponse>, Status> {
         let req = request.into_inner();
         let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
-        let mut edge_req = translate::set_worker_deployment_ramping_version_to_edge(req)
+        let edge_req = translate::set_worker_deployment_ramping_version_to_edge(req, namespace_id)
             .map_err(proto_conversion_status)?;
-        edge_req.namespace_id = namespace_id;
         let outcome = self
             .inner
             .worker_deployment_runtime()?
@@ -3127,9 +3131,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::ListWorkerDeploymentsResponse>, Status> {
         let req = request.into_inner();
         let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
-        let mut edge_req =
-            translate::list_worker_deployments_to_edge(req).map_err(proto_conversion_status)?;
-        edge_req.namespace_id = namespace_id;
+        let edge_req = translate::list_worker_deployments_to_edge(req, namespace_id)
+            .map_err(proto_conversion_status)?;
         let page = self
             .inner
             .worker_deployment_runtime()?
@@ -3146,9 +3149,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::CreateWorkerDeploymentResponse>, Status> {
         let req = request.into_inner();
         let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
-        let mut edge_req =
-            translate::create_worker_deployment_to_edge(req).map_err(proto_conversion_status)?;
-        edge_req.namespace_id = namespace_id;
+        let edge_req = translate::create_worker_deployment_to_edge(req, namespace_id)
+            .map_err(proto_conversion_status)?;
         let outcome = self
             .inner
             .worker_deployment_runtime()?
@@ -3165,9 +3167,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::CreateWorkerDeploymentVersionResponse>, Status> {
         let req = request.into_inner();
         let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
-        let mut edge_req = translate::create_worker_deployment_version_to_edge(req)
+        let edge_req = translate::create_worker_deployment_version_to_edge(req, namespace_id)
             .map_err(proto_conversion_status)?;
-        edge_req.namespace_id = namespace_id;
         self.inner
             .worker_deployment_runtime()?
             .create_worker_deployment_version(edge_req)
@@ -3184,10 +3185,9 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     {
         let req = request.into_inner();
         let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
-        let edge_req = translate::update_worker_deployment_version_compute_config_to_edge(req)
-            .map_err(proto_conversion_status)?;
-        let mut edge_req = edge_req;
-        edge_req.namespace_id = namespace_id;
+        let edge_req =
+            translate::update_worker_deployment_version_compute_config_to_edge(req, namespace_id)
+                .map_err(proto_conversion_status)?;
         self.inner
             .worker_deployment_runtime()?
             .update_worker_deployment_version_compute_config(edge_req)
@@ -3206,10 +3206,9 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     > {
         let req = request.into_inner();
         let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
-        let edge_req = translate::validate_worker_deployment_version_compute_config_to_edge(req)
-            .map_err(proto_conversion_status)?;
-        let mut edge_req = edge_req;
-        edge_req.namespace_id = namespace_id;
+        let edge_req =
+            translate::validate_worker_deployment_version_compute_config_to_edge(req, namespace_id)
+                .map_err(proto_conversion_status)?;
         self.inner
             .worker_deployment_runtime()?
             .validate_worker_deployment_version_compute_config(edge_req)
@@ -3226,9 +3225,9 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     {
         let req = request.into_inner();
         let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
-        let mut edge_req = translate::update_worker_deployment_version_metadata_to_edge(req)
-            .map_err(proto_conversion_status)?;
-        edge_req.namespace_id = namespace_id;
+        let edge_req =
+            translate::update_worker_deployment_version_metadata_to_edge(req, namespace_id)
+                .map_err(proto_conversion_status)?;
         let metadata = self
             .inner
             .worker_deployment_runtime()?
@@ -3245,9 +3244,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::SetWorkerDeploymentManagerResponse>, Status> {
         let req = request.into_inner();
         let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
-        let mut edge_req = translate::set_worker_deployment_manager_to_edge(req)
+        let edge_req = translate::set_worker_deployment_manager_to_edge(req, namespace_id)
             .map_err(proto_conversion_status)?;
-        edge_req.namespace_id = namespace_id;
         let outcome = self
             .inner
             .worker_deployment_runtime()?
@@ -3275,7 +3273,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let namespace_id = context
             .namespace
             .as_ref()
-            .map(|namespace| crate::to_internal::namespace_id_for(&namespace.name))
+            .map(|namespace| namespace.namespace_id)
             .ok_or_else(|| Status::internal("worker describe admitted without namespace"))?;
         let key = tokeira_types::WorkerInstanceKey(req.worker_instance_key);
         let heartbeat = self
@@ -3309,7 +3307,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let namespace_id = context
             .namespace
             .as_ref()
-            .map(|namespace| crate::to_internal::namespace_id_for(&namespace.name))
+            .map(|namespace| namespace.namespace_id)
             .ok_or_else(|| Status::internal("worker list admitted without namespace"))?;
         let heartbeats = self
             .inner
@@ -4220,7 +4218,6 @@ mod tests {
         scoped_worker_session::{
             ScopedWorkerSessionError, ScopedWorkerSessionKey, ScopedWorkerSessionRegistry,
         },
-        to_internal::namespace_id_for,
         workflow_service::{
             EmptyVisibilityApi, ExecutionResolver, WorkflowMutationOutcome, WorkflowRuntimeApi,
         },
@@ -5131,11 +5128,20 @@ mod tests {
     #[async_trait]
     impl NamespaceCache for StaticNamespaceCache {
         async fn get(&self, name: &str) -> Result<Option<ResolvedNamespace>> {
-            Ok(Some(ResolvedNamespace::active(name)))
+            let namespace_id = match name {
+                "default" => tokeira_types::DEFAULT_NAMESPACE_ID,
+                "external" => NamespaceId(uuid::uuid!("0b4b398a-4a9e-4d9b-9c5a-f6ae8cdc4671")),
+                _ => return Ok(None),
+            };
+            Ok(Some(ResolvedNamespace {
+                name: name.to_owned(),
+                namespace_id,
+                ..ResolvedNamespace::default()
+            }))
         }
 
         async fn list_all(&self) -> Result<Vec<ResolvedNamespace>> {
-            Ok(vec![ResolvedNamespace::active("default")])
+            Ok(vec![ResolvedNamespace::default()])
         }
 
         async fn insert(&self, _ns: ResolvedNamespace) -> Result<()> {
@@ -5170,7 +5176,7 @@ mod tests {
     -> (WorkflowServiceGrpc, tokeira_runtime::InMemoryBroker) {
         let cache = Arc::new(InMemoryNamespaceCache::new());
         cache
-            .insert(ResolvedNamespace::active("default"))
+            .insert(ResolvedNamespace::default())
             .await
             .expect("default namespace should seed");
         let operator_api = Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001"));
@@ -5221,9 +5227,11 @@ mod tests {
         deleted: bool,
     ) -> WorkflowServiceGrpc {
         let cache = Arc::new(InMemoryNamespaceCache::new());
-        let mut namespace = ResolvedNamespace::active("default");
-        namespace.namespace_id = Some(DESCRIBE_NAMESPACE_ID.to_owned());
-        namespace.deleted = deleted;
+        let namespace = ResolvedNamespace {
+            namespace_id: NamespaceId(Uuid::parse_str(DESCRIBE_NAMESPACE_ID).unwrap()),
+            deleted,
+            ..ResolvedNamespace::default()
+        };
         cache
             .insert(namespace)
             .await
@@ -5642,7 +5650,7 @@ mod tests {
     ) {
         let cache = Arc::new(InMemoryNamespaceCache::new());
         cache
-            .insert(ResolvedNamespace::active("default"))
+            .insert(ResolvedNamespace::default())
             .await
             .expect("default namespace should seed");
         let scope = WorkerScope::try_new(
@@ -5896,7 +5904,7 @@ mod tests {
         assert_eq!(rejected.code(), tonic::Code::InvalidArgument);
         let stored = store
             .get(&tokeira_runtime::TaskQueueConfigKey {
-                namespace_id: namespace_id_for("default"),
+                namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
                 task_queue: TaskQueueName("queue".to_owned()),
                 kind: tokeira_runtime::TaskQueueConfigKind::Activity,
             })
@@ -6561,7 +6569,7 @@ mod tests {
     #[tokio::test]
     async fn shutdown_worker_is_idempotent_and_blocks_workflow_delivery() {
         let (grpc, broker) = worker_heartbeat_test_service().await;
-        let namespace_id = namespace_id_for("default");
+        let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
         let queue = QueueKey {
             namespace_id,
             task_queue: TaskQueueName("sticky-queue".to_string()),
@@ -6640,7 +6648,7 @@ mod tests {
 
         let stored = store
             .get_worker(
-                &namespace_id_for("default"),
+                &tokeira_types::DEFAULT_NAMESPACE_ID,
                 &WorkerInstanceKey("worker-a".to_string()),
             )
             .expect("store read should succeed")
@@ -6775,7 +6783,7 @@ mod tests {
 
         let stored = store
             .get_worker(
-                &namespace_id_for("default"),
+                &tokeira_types::DEFAULT_NAMESPACE_ID,
                 &WorkerInstanceKey("worker-a".to_string()),
             )
             .expect("store read should succeed");
@@ -6843,7 +6851,7 @@ mod tests {
         assert!(
             heartbeat_store
                 .get_worker(
-                    &namespace_id_for("default"),
+                    &tokeira_types::DEFAULT_NAMESPACE_ID,
                     &WorkerInstanceKey("instance-a".to_owned()),
                 )
                 .expect("heartbeat lookup")
@@ -6852,7 +6860,7 @@ mod tests {
         );
 
         let queue = QueueKey {
-            namespace_id: namespace_id_for("default"),
+            namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
             task_queue: TaskQueueName("sticky-a".to_owned()),
             task_kind: TaskKind::Workflow,
             deployment: Some(tokeira_types::DeploymentId("deployment-a".to_owned())),
@@ -6917,7 +6925,7 @@ mod tests {
         assert!(
             heartbeat_store
                 .get_worker(
-                    &namespace_id_for("default"),
+                    &tokeira_types::DEFAULT_NAMESPACE_ID,
                     &WorkerInstanceKey("instance-nexus".to_owned()),
                 )
                 .expect("heartbeat lookup")
@@ -6926,7 +6934,7 @@ mod tests {
         assert_eq!(
             sessions.authorize_shutdown(
                 &ScopedWorkerSessionKey {
-                    namespace_id: namespace_id_for("default"),
+                    namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
                     subject: "scoped-worker".to_owned(),
                     worker_instance_key: WorkerInstanceKey("instance-nexus".to_owned()),
                 },
@@ -6963,10 +6971,7 @@ mod tests {
     #[tokio::test]
     async fn poll_none_returns_default_proto_response() {
         let cache = Arc::new(InMemoryNamespaceCache::new());
-        cache
-            .insert(ResolvedNamespace::active("default"))
-            .await
-            .unwrap();
+        cache.insert(ResolvedNamespace::default()).await.unwrap();
         let operator_api = Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001"));
 
         let service = WorkflowService::new(
@@ -7012,10 +7017,7 @@ mod tests {
     #[tokio::test]
     async fn activity_poll_none_returns_default_response() {
         let cache = Arc::new(InMemoryNamespaceCache::new());
-        cache
-            .insert(ResolvedNamespace::active("default"))
-            .await
-            .unwrap();
+        cache.insert(ResolvedNamespace::default()).await.unwrap();
         let operator_api = Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001"));
 
         let service = WorkflowService::new(
@@ -7061,10 +7063,7 @@ mod tests {
     #[tokio::test]
     async fn activity_poll_shares_long_poll_gate() {
         let cache = Arc::new(InMemoryNamespaceCache::new());
-        cache
-            .insert(ResolvedNamespace::active("default"))
-            .await
-            .unwrap();
+        cache.insert(ResolvedNamespace::default()).await.unwrap();
         let operator_api = Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001"));
 
         // Create a gate with max_concurrent = 1 and
@@ -7157,10 +7156,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn task_polls_near_the_caller_deadline_answer_empty_at_once() {
         let cache = Arc::new(InMemoryNamespaceCache::new());
-        cache
-            .insert(ResolvedNamespace::active("default"))
-            .await
-            .unwrap();
+        cache.insert(ResolvedNamespace::default()).await.unwrap();
         let grpc = blocking_poll_grpc(cache);
         let task_queue = Some(
             tokeira_proto::public::temporal::api::taskqueue::v1::TaskQueue {
@@ -7216,10 +7212,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn workflow_poll_with_time_to_spare_waits_for_work() {
         let cache = Arc::new(InMemoryNamespaceCache::new());
-        cache
-            .insert(ResolvedNamespace::active("default"))
-            .await
-            .unwrap();
+        cache.insert(ResolvedNamespace::default()).await.unwrap();
         let grpc = blocking_poll_grpc(cache);
         let waiting = tokio::time::timeout(
             std::time::Duration::from_secs(1),
@@ -7245,10 +7238,7 @@ mod tests {
     #[tokio::test]
     async fn describe_task_queue_lists_active_pollers() {
         let cache = Arc::new(InMemoryNamespaceCache::new());
-        cache
-            .insert(ResolvedNamespace::active("default"))
-            .await
-            .unwrap();
+        cache.insert(ResolvedNamespace::default()).await.unwrap();
         let ready = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
 
@@ -7334,10 +7324,7 @@ mod tests {
     #[tokio::test]
     async fn delete_workflow_execution_missing_returns_not_found() {
         let cache = Arc::new(InMemoryNamespaceCache::new());
-        cache
-            .insert(ResolvedNamespace::active("default"))
-            .await
-            .unwrap();
+        cache.insert(ResolvedNamespace::default()).await.unwrap();
 
         let service = WorkflowService::new(
             Arc::new(PollNoneRuntime),
@@ -7445,10 +7432,7 @@ mod tests {
     #[tokio::test]
     async fn reset_workflow_execution_missing_returns_not_found() {
         let cache = Arc::new(InMemoryNamespaceCache::new());
-        cache
-            .insert(ResolvedNamespace::active("default"))
-            .await
-            .unwrap();
+        cache.insert(ResolvedNamespace::default()).await.unwrap();
 
         let service = WorkflowService::new(
             Arc::new(PollNoneRuntime),
@@ -7489,10 +7473,7 @@ mod tests {
     #[tokio::test]
     async fn respond_query_task_completed_without_waiter_returns_success() {
         let cache = Arc::new(InMemoryNamespaceCache::new());
-        cache
-            .insert(ResolvedNamespace::active("default"))
-            .await
-            .unwrap();
+        cache.insert(ResolvedNamespace::default()).await.unwrap();
 
         let service = WorkflowService::new(
             Arc::new(PollNoneRuntime),
@@ -7510,7 +7491,7 @@ mod tests {
         );
         let grpc = WorkflowServiceGrpc::new(service);
 
-        let namespace_id = crate::translate::to_internal::namespace_id_for("default");
+        let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
         let response = grpc
             .respond_query_task_completed(Request::new(
                 workflowservice::RespondQueryTaskCompletedRequest {
@@ -7537,10 +7518,7 @@ mod tests {
     #[tokio::test]
     async fn respond_query_task_completed_routes_legacy_result() {
         let cache = Arc::new(InMemoryNamespaceCache::new());
-        cache
-            .insert(ResolvedNamespace::active("default"))
-            .await
-            .unwrap();
+        cache.insert(ResolvedNamespace::default()).await.unwrap();
 
         let service = WorkflowService::new(
             Arc::new(PollNoneRuntime),
@@ -7557,7 +7535,7 @@ mod tests {
             Arc::new(LocalOnlyRouter),
         );
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let namespace_id = crate::translate::to_internal::namespace_id_for("default");
+        let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
         let task_token = format!("query-task:{}:queue:legacy-query", namespace_id.0).into_bytes();
         service
             .insert_legacy_query_waiter(task_token.clone(), tx)
@@ -7620,10 +7598,7 @@ mod tests {
         RunId,
     ) {
         let cache = Arc::new(InMemoryNamespaceCache::new());
-        cache
-            .insert(ResolvedNamespace::active("default"))
-            .await
-            .unwrap();
+        cache.insert(ResolvedNamespace::default()).await.unwrap();
 
         let store = Arc::new(tokeira_storage::InMemoryStore::default());
         let repo = Arc::new(HistoryNotifyingRepository::new(store, waits.clone()));
@@ -7660,7 +7635,7 @@ mod tests {
             advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
             initiator: None,
             run_key,
-            namespace_id: namespace_id_for("default"),
+            namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
             workflow_id: WorkflowId("wf".to_string()),
             run_id,
             workflow_type: WorkflowType("wf-type".to_string()),
@@ -8287,11 +8262,11 @@ mod tests {
         tokio::task::yield_now().await;
         broker
             .publish(
-                namespace_id_for("default"),
+                tokeira_types::DEFAULT_NAMESPACE_ID,
                 TaskQueueName("nexus-q".to_string()),
                 NexusTask {
                     token: NexusTaskToken {
-                        namespace_id: namespace_id_for("default").0.to_string(),
+                        namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID.0.to_string(),
                         task_queue: "nexus-q".to_string(),
                         task_id: Uuid::from_u128(7).to_string(),
                     },
@@ -8305,7 +8280,7 @@ mod tests {
                         callback_token: None,
                     },
                     origin: tokeira_runtime::NexusQueueKey::unversioned(
-                        namespace_id_for("default"),
+                        tokeira_types::DEFAULT_NAMESPACE_ID,
                         TaskQueueName("nexus-q".to_string()),
                     )
                     .worker_task_origin(),
@@ -8328,7 +8303,7 @@ mod tests {
             .inner
             .heartbeat_store()
             .get_worker(
-                &namespace_id_for("default"),
+                &tokeira_types::DEFAULT_NAMESPACE_ID,
                 &WorkerInstanceKey("nexus-worker".to_owned()),
             )
             .expect("heartbeat store read should succeed")
@@ -8369,7 +8344,7 @@ mod tests {
         let (grpc, _broker) = nexus_test_service(Arc::new(NexusRecordingRuntime::new(true)));
 
         let token = NexusTaskToken {
-            namespace_id: namespace_id_for("default").0.to_string(),
+            namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID.0.to_string(),
             task_queue: "nexus-q".to_string(),
             task_id: Uuid::new_v4().to_string(),
         }
@@ -8420,7 +8395,7 @@ mod tests {
         for (token, expected) in [
             (
                 NexusTaskToken {
-                    namespace_id: namespace_id_for("default").0.to_string(),
+                    namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID.0.to_string(),
                     task_queue: String::new(),
                     task_id: Uuid::new_v4().to_string(),
                 },
@@ -8454,7 +8429,7 @@ mod tests {
     #[tokio::test]
     async fn poll_nexus_task_queue_routes_by_exact_deployment_version() {
         let (grpc, broker) = nexus_test_service(Arc::new(PollNoneRuntime));
-        let namespace_id = namespace_id_for("default");
+        let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
         let task_queue = TaskQueueName("versioned-nexus".to_owned());
         let queue_key = NexusQueueKey {
             namespace_id,
@@ -8514,7 +8489,7 @@ mod tests {
     async fn respond_nexus_task_methods_reject_token_namespace_mismatch_before_delivery_lookup() {
         let (grpc, _broker) = nexus_test_service(Arc::new(NexusRecordingRuntime::new(true)));
         let token = NexusTaskToken {
-            namespace_id: namespace_id_for("default").0.to_string(),
+            namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID.0.to_string(),
             task_queue: "nexus-q".to_string(),
             task_id: Uuid::new_v4().to_string(),
         }
@@ -8781,7 +8756,7 @@ mod tests {
         let mut waiter = waiters.register();
         let runtime = Arc::new(NexusRecordingRuntime::new(true));
         let (grpc, broker) = nexus_test_service_with_waiters(runtime.clone(), waiters);
-        let namespace_id = namespace_id_for("default");
+        let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
         let task_queue = TaskQueueName("nexus-q".to_string());
         let _lease = broker
             .publish_http(
@@ -8894,7 +8869,7 @@ mod tests {
         let (grpc, _broker) = nexus_test_service(Arc::new(NexusRecordingRuntime::new(true)));
 
         let token = NexusTaskToken {
-            namespace_id: namespace_id_for("default").0.to_string(),
+            namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID.0.to_string(),
             task_queue: "nexus-q".to_string(),
             task_id: Uuid::new_v4().to_string(),
         }
@@ -8942,7 +8917,7 @@ mod tests {
         broker: &NexusTaskBroker,
         run_key: RunKey,
     ) -> Vec<u8> {
-        let namespace_id = namespace_id_for("default");
+        let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
         let task_queue = TaskQueueName("nexus-q".to_string());
         broker
             .publish_workflow(

@@ -45,7 +45,7 @@ impl SideEffectTaskHandler for StagedActivityHandler {
 #[tokio::test]
 async fn component_started_activity_is_listed_by_attribute_and_describes_metadata() {
     let store = InMemoryVisibilityStore::default();
-    let namespace = crate::translate::to_internal::namespace_id_for("default");
+    let namespace = tokeira_types::DEFAULT_NAMESPACE_ID;
     store
         .register_attr(namespace, "ComponentId".into(), SearchAttrType::Keyword)
         .await

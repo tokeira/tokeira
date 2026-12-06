@@ -180,7 +180,7 @@ async fn every_example_preserves_responses_and_records_repeatable_store_keys() {
                         | "WorkerComputeRepository"
                         | "VisibilityStore"
                         | "ProjectionSink"
-                        | "NamespaceCache"
+                        | "NamespaceRepository"
                         | "OperatorApi"
                         | "NexusEndpointStore"
                 ));
@@ -972,7 +972,7 @@ async fn control_plane_and_projection_calls_share_complete_task_records() {
     for name in [
         "VisibilityStore",
         "ProjectionSink",
-        "NamespaceCache",
+        "NamespaceRepository",
         "OperatorApi",
         "NexusEndpointStore",
     ] {

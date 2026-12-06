@@ -12,8 +12,7 @@ use tokeira_edge::{
     EdgeInterceptors, EmptyVisibilityApi, InMemoryNamespaceCache, InMemoryOperatorApi,
     LocalOnlyRouter, LongPollConfig, LongPollGate, NamespaceCache, PendingQueryStore,
     PollerRegistry, ResolvedNamespace, WorkflowExecutionDescription, WorkflowService,
-    grpc::workflow_service::WorkflowServiceGrpc, translate::to_internal::namespace_id_for,
-    workflow_service::ExecutionResolver,
+    grpc::workflow_service::WorkflowServiceGrpc, workflow_service::ExecutionResolver,
 };
 use tokeira_kernel::LoadedRun;
 use tokeira_proto::{
@@ -252,14 +251,14 @@ impl StoreExecutionResolver {
 }
 
 async fn build_grpc(store: Arc<InMemoryStore>) -> WorkflowServiceGrpc {
-    build_grpc_with_namespaces(store, vec![ResolvedNamespace::active("default")]).await
+    build_grpc_with_namespaces(store, vec![ResolvedNamespace::default()]).await
 }
 
 async fn build_grpc_with_namespaces(
     store: Arc<InMemoryStore>,
     namespaces_to_seed: Vec<ResolvedNamespace>,
 ) -> WorkflowServiceGrpc {
-    let ns_id = namespace_id_for("default");
+    let ns_id = tokeira_types::DEFAULT_NAMESPACE_ID;
     let worker_deployments: Arc<dyn WorkerDeploymentRepository> = store.clone();
     let runtime = Arc::new(
         TokeiraRuntime::new(
@@ -783,7 +782,7 @@ async fn worker_deployment_registry_recovers_after_runtime_restart() {
     assert!(!pre_restart_token.is_empty());
 
     let recovered_records = store
-        .list_all_for_namespace(namespace_id_for("default"))
+        .list_all_for_namespace(tokeira_types::DEFAULT_NAMESPACE_ID)
         .await
         .expect("list all deployments for recovery");
     assert_eq!(recovered_records.len(), 1);
@@ -941,7 +940,7 @@ async fn worker_deployment_routing_cycle_projects_describe_versioning_info() {
 
     let run_key = store
         .resolve_execution(&ExecutionRef {
-            namespace_id: namespace_id_for("default"),
+            namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
             workflow_id: WorkflowId("routing-wf".to_string()),
             run_id: Some(tokeira_types::RunId(
                 uuid::Uuid::parse_str(&run_id).expect("valid run id"),
@@ -1151,7 +1150,7 @@ async fn terminate_workflow_via_grpc() {
 
     // Verify the workflow is terminated by loading
     // the run directly from the store
-    let ns_id = namespace_id_for("default");
+    let ns_id = tokeira_types::DEFAULT_NAMESPACE_ID;
     let run_key = store
         .resolve_execution(&ExecutionRef {
             namespace_id: ns_id,

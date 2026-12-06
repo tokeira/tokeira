@@ -72,7 +72,10 @@ impl OperatorApi for Untouched {
     async fn remove_search_attribute(&self, _namespace: &str, _attr_name: &str) -> Result<()> {
         panic!("backend must not be touched")
     }
-    async fn seed_predefined_search_attributes(&self, _namespace: &str) -> Result<()> {
+    async fn seed_predefined_search_attributes(
+        &self,
+        _namespace_id: tokeira_types::NamespaceId,
+    ) -> Result<()> {
         panic!("backend must not be touched")
     }
 }
@@ -120,7 +123,7 @@ async fn all_catalog_methods_refuse_every_fault_before_access() {
                     .await
                     .unwrap_err(),
                 store
-                    .seed_predefined_search_attributes("ns")
+                    .seed_predefined_search_attributes(tokeira_types::DEFAULT_NAMESPACE_ID)
                     .await
                     .unwrap_err(),
             ];

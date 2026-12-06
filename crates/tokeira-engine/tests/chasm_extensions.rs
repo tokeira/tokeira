@@ -13,7 +13,6 @@ use tokeira_chasm::{ExecutionKey, ScheduledTask};
 use tokeira_chasm_activity::{
     ActivityExecution, ActivityState, statemachine::ActivityEvent, tasks::DISPATCH_TASK_ID,
 };
-use tokeira_edge::translate::to_internal::namespace_id_for;
 use tokeira_engine::{
     EmbeddedEngineConfig, EmbeddedEngineStartError, Engine, InProcessGrpcRequest,
     chasm::{ChasmError, Library, RegistryBuilder, SideEffectExecutor},
@@ -55,7 +54,7 @@ async fn builder_exposes_roots_seeds_attributes_and_uses_chasm_clock() {
         .unwrap();
     let root = engine.chasm::<Root<0>>().unwrap();
     let key = ExecutionKey::new(
-        namespace_id_for("default").0.to_string(),
+        tokeira_types::DEFAULT_NAMESPACE_ID.0.to_string(),
         "builder-root",
         "00000000-0000-0000-0000-000000000011",
     );
@@ -91,14 +90,14 @@ async fn builder_exposes_roots_seeds_attributes_and_uses_chasm_clock() {
     let activity = engine.chasm::<ActivityExecution>().unwrap();
     assert!(
         engine
-            .chasm_visibility::<Root<3>>(namespace_id_for("default"))
+            .chasm_visibility::<Root<3>>(tokeira_types::DEFAULT_NAMESPACE_ID)
             .unwrap_err()
             .to_string()
             .contains("absent.root")
     );
     assert_eq!(
         engine
-            .chasm_visibility::<Root<0>>(namespace_id_for("default"))
+            .chasm_visibility::<Root<0>>(tokeira_types::DEFAULT_NAMESPACE_ID)
             .unwrap()
             .count(None)
             .await
@@ -106,7 +105,7 @@ async fn builder_exposes_roots_seeds_attributes_and_uses_chasm_clock() {
         0
     );
     let key = ExecutionKey::new(
-        namespace_id_for("default").0.to_string(),
+        tokeira_types::DEFAULT_NAMESPACE_ID.0.to_string(),
         "clock-activity",
         "00000000-0000-0000-0000-000000000012",
     );

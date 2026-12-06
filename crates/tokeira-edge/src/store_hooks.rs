@@ -1,7 +1,7 @@
 //! Per-stack observations of the namespace registry and operator catalog.
 //!
-//! Both stores are in memory in production too: async entry may park, but every
-//! injected fault is invalid. Backend errors pass through unchanged. The engine's
+//! Async entry may park, but injected faults remain unsupported at these
+//! observation boundaries. Backend errors pass through unchanged. The engine's
 //! operator adapter can call an independently hooked visibility store; both entries
 //! keep the caller's task identity. No wrapper acquires a backend lock at entry.
 
@@ -12,10 +12,14 @@ use crate::{
 use anyhow::Result;
 use async_trait::async_trait;
 use std::sync::Arc;
-use tokeira_storage::test_hooks::{
-    ResourceKey, StoreAccess, StoreHook, WriteDomain,
-    repository::{HookedRepository, applied},
+use tokeira_storage::{
+    NamespaceRepository, StoredNamespace,
+    test_hooks::{
+        ResourceKey, StoreAccess, StoreHook, WriteDomain,
+        repository::{HookedRepository, applied},
+    },
 };
+use tokeira_types::NamespaceId;
 
 /// Observation-only adapter for namespace and operator handles. All methods are
 /// asynchronous; none permits an injected persistence failure.
@@ -41,6 +45,54 @@ fn named(domain: &str, key: impl Into<String>) -> ResourceKey {
 }
 #[async_trait]
 impl<S: NamespaceCache + ?Sized> NamespaceCache for HookedControlPlane<S> {
+    async fn load(&self, name: &str) -> Result<Option<ResolvedNamespace>> {
+        let call = self.boundary.call(
+            "NamespaceCache",
+            "load",
+            StoreAccess::Read,
+            vec![named("namespace-name", name)],
+        )?;
+        self.boundary
+            .observe(call, self.inner.load(name), applied)
+            .await
+    }
+    async fn load_by_id(&self, id: &str) -> Result<Option<ResolvedNamespace>> {
+        let call = self.boundary.call(
+            "NamespaceCache",
+            "load_by_id",
+            StoreAccess::Read,
+            vec![named("namespace-id", id)],
+        )?;
+        self.boundary
+            .observe(call, self.inner.load_by_id(id), applied)
+            .await
+    }
+    async fn create(&self, namespace: ResolvedNamespace) -> Result<()> {
+        let call = self.boundary.call(
+            "NamespaceCache",
+            "create",
+            StoreAccess::Write(vec![WriteDomain::ControlPlane]),
+            vec![named("namespace-name", &namespace.name)],
+        )?;
+        self.boundary
+            .observe(call, self.inner.create(namespace), applied)
+            .await
+    }
+    async fn replace(
+        &self,
+        namespace: ResolvedNamespace,
+        revision: u64,
+    ) -> Result<ResolvedNamespace> {
+        let call = self.boundary.call(
+            "NamespaceCache",
+            "replace",
+            StoreAccess::Write(vec![WriteDomain::ControlPlane]),
+            vec![named("namespace-name", &namespace.name)],
+        )?;
+        self.boundary
+            .observe(call, self.inner.replace(namespace, revision), applied)
+            .await
+    }
     async fn get(&self, name: &str) -> Result<Option<ResolvedNamespace>> {
         let call = self.boundary.call(
             "NamespaceCache",
@@ -101,6 +153,17 @@ impl<S: NamespaceCache + ?Sized> NamespaceCache for HookedControlPlane<S> {
                 self.inner.replace_name(current_name, namespace),
                 applied,
             )
+            .await
+    }
+    async fn remove_by_id(&self, namespace_id: NamespaceId) -> Result<()> {
+        let call = self.boundary.call(
+            "NamespaceCache",
+            "remove_by_id",
+            StoreAccess::Write(vec![WriteDomain::ControlPlane]),
+            vec![named("namespace-id", namespace_id.0.to_string())],
+        )?;
+        self.boundary
+            .observe(call, self.inner.remove_by_id(namespace_id), applied)
             .await
     }
     async fn remove(&self, name: &str) -> Result<Option<ResolvedNamespace>> {
@@ -182,21 +245,109 @@ impl<S: OperatorApi + ?Sized> OperatorApi for HookedControlPlane<S> {
             )
             .await
     }
-    async fn seed_predefined_search_attributes(&self, namespace: &str) -> Result<()> {
+    async fn seed_predefined_search_attributes(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+    ) -> Result<()> {
         let call = self.boundary.call(
             "OperatorApi",
             "seed_predefined_search_attributes",
             StoreAccess::Write(vec![WriteDomain::ControlPlane]),
-            vec![named("namespace-name", namespace)],
+            vec![named("namespace-id", namespace_id.0.to_string())],
         )?;
         self.boundary
             .observe(
                 call,
-                self.inner.seed_predefined_search_attributes(namespace),
+                self.inner.seed_predefined_search_attributes(namespace_id),
                 applied,
             )
             .await
     }
 }
+
+#[async_trait]
+impl<S: NamespaceRepository + ?Sized> NamespaceRepository for HookedControlPlane<S> {
+    async fn create_namespace(&self, record: StoredNamespace) -> Result<StoredNamespace> {
+        let call = self.boundary.call(
+            "NamespaceRepository",
+            "create_namespace",
+            StoreAccess::Write(vec![WriteDomain::ControlPlane]),
+            vec![
+                named("namespace-name", &record.name),
+                named("namespace-id", record.namespace_id.0.to_string()),
+            ],
+        )?;
+        self.boundary
+            .observe(call, self.inner.create_namespace(record), applied)
+            .await
+    }
+    async fn load_namespace(&self, name: &str) -> Result<Option<StoredNamespace>> {
+        let call = self.boundary.call(
+            "NamespaceRepository",
+            "load_namespace",
+            StoreAccess::Read,
+            vec![named("namespace-name", name)],
+        )?;
+        self.boundary
+            .observe(call, self.inner.load_namespace(name), applied)
+            .await
+    }
+    async fn load_namespace_by_id(&self, id: NamespaceId) -> Result<Option<StoredNamespace>> {
+        let call = self.boundary.call(
+            "NamespaceRepository",
+            "load_namespace_by_id",
+            StoreAccess::Read,
+            vec![named("namespace-id", id.0.to_string())],
+        )?;
+        self.boundary
+            .observe(call, self.inner.load_namespace_by_id(id), applied)
+            .await
+    }
+    async fn list_namespaces(&self) -> Result<Vec<StoredNamespace>> {
+        let call = self.boundary.call(
+            "NamespaceRepository",
+            "list_namespaces",
+            StoreAccess::Read,
+            vec![named("namespaces", "all")],
+        )?;
+        self.boundary
+            .observe(call, self.inner.list_namespaces(), applied)
+            .await
+    }
+    async fn replace_namespace(
+        &self,
+        record: StoredNamespace,
+        expected_revision: u64,
+    ) -> Result<StoredNamespace> {
+        let call = self.boundary.call(
+            "NamespaceRepository",
+            "replace_namespace",
+            StoreAccess::Write(vec![WriteDomain::ControlPlane]),
+            vec![
+                named("namespace-name", &record.name),
+                named("namespace-id", record.namespace_id.0.to_string()),
+            ],
+        )?;
+        self.boundary
+            .observe(
+                call,
+                self.inner.replace_namespace(record, expected_revision),
+                applied,
+            )
+            .await
+    }
+    async fn delete_namespace(&self, id: NamespaceId) -> Result<bool> {
+        let call = self.boundary.call(
+            "NamespaceRepository",
+            "delete_namespace",
+            StoreAccess::Write(vec![WriteDomain::ControlPlane]),
+            vec![named("namespace-id", id.0.to_string())],
+        )?;
+        self.boundary
+            .observe(call, self.inner.delete_namespace(id), applied)
+            .await
+    }
+}
+
 #[cfg(test)]
 mod tests;

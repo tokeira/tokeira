@@ -13,6 +13,8 @@
 //! ([`InMemoryStore::from_snapshot`]). The format is deliberately unstable
 //! across Tokeira versions — mismatched snapshots are refused, never migrated.
 
+mod namespace;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     ops::Bound,
@@ -203,6 +205,8 @@ struct StoreState {
     worker_deployments: HashMap<DeploymentKey, StoredWorkerDeployment>,
     /// Durable namespace Workflow Rules in deterministic id order.
     workflow_rules: HashMap<NamespaceId, BTreeMap<String, WorkflowRuleRecord>>,
+    /// Durable namespace records by immutable ID, tombstones included.
+    namespaces: HashMap<NamespaceId, crate::StoredNamespace>,
     /// Public task-queue delivery policy, independent from workflow history.
     task_queue_configs: HashMap<StoredTaskQueueConfigKey, StoredTaskQueueConfig>,
     /// Scoped Worker token evidence, independent of authoritative run state.
@@ -1019,6 +1023,10 @@ pub const BULK_WRITE_SECTION: u32 = 2;
 /// Physical placement and startup progress, outside the frozen run-state layout.
 pub const PLACEMENT_SECTION: u32 = 3;
 
+/// Namespace records in ID order, outside the existing positional snapshot layout.
+/// Older snapshots have no section and startup seeds the default namespace.
+pub const NAMESPACE_SECTION: u32 = 4;
+
 /// Errors from the [`InMemoryStore`] snapshot persist/restore surface.
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotError {
@@ -1129,12 +1137,35 @@ fn snapshot_extension(state: &StoreState) -> Result<Vec<u8>, SnapshotError> {
         });
     }
     placement::capture_extension(state, &mut sections)?;
+    if !state.namespaces.is_empty() {
+        sections.push(ExtensionSection {
+            tag: NAMESPACE_SECTION,
+            payload: postcard::to_allocvec(&sorted_pairs(&state.namespaces))
+                .map_err(SnapshotError::Encode)?,
+        });
+    }
     encode_extension(SNAPSHOT_EXTENSION_MAGIC, &sections).map_err(SnapshotError::Encode)
 }
 
 /// Apply a snapshot extension to the store restored from the same snapshot.
 fn apply_snapshot_extension(state: &mut StoreState, bytes: &[u8]) -> Result<(), &'static str> {
     for section in decode_extension(SNAPSHOT_EXTENSION_MAGIC, bytes)? {
+        if section.tag == NAMESPACE_SECTION {
+            let records =
+                decode_exact::<Vec<(NamespaceId, crate::StoredNamespace)>>(&section.payload)
+                    .ok_or("undecodable namespace section")?;
+            let mut names = BTreeSet::new();
+            for (id, record) in records {
+                if id != record.namespace_id
+                    || record.revision == 0
+                    || !names.insert(record.name.clone())
+                    || state.namespaces.insert(id, record).is_some()
+                {
+                    return Err("invalid or duplicate namespace in snapshot extension");
+                }
+            }
+            continue;
+        }
         if section.tag == PLACEMENT_SECTION {
             placement::apply_extension(state, &section.payload)?;
             continue;
@@ -1207,6 +1238,7 @@ impl SnapshotDoc {
             history_size,
             worker_deployments,
             workflow_rules,
+            namespaces: _,
             task_queue_configs,
             worker_task_provenance,
             deployment_token_hwm,
@@ -1340,6 +1372,7 @@ impl SnapshotDoc {
                 .into_iter()
                 .map(|(namespace_id, rules)| (namespace_id, rules.into_iter().collect()))
                 .collect(),
+            namespaces: HashMap::new(),
             task_queue_configs: self.task_queue_configs.into_iter().collect(),
             worker_task_provenance: self.worker_task_provenance.into_iter().collect(),
             deployment_token_hwm: self.deployment_token_hwm.into_iter().collect(),
@@ -8692,8 +8725,8 @@ mod tests {
         #[test]
         fn property_malformed_snapshot_extensions_are_rejected(
             malformed in arb_malformed_snapshot_extension(),
-            // Tags 1–3 hold run state, bulk writes and physical placement.
-            unknown_tag in 4u32..64,
+            // Tags 1–4 hold run state, bulk writes, physical placement and namespaces.
+            unknown_tag in (NAMESPACE_SECTION + 1)..64,
         ) {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

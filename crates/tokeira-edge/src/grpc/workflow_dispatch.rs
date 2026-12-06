@@ -807,12 +807,13 @@ mod tests {
             request_id: crate::request_id::RequestId::new("forwarded-start"),
             claims: None,
             auth_principal: None,
-            namespace: None,
+            namespace: Some(crate::namespace_cache::ResolvedNamespace::default()),
             received_at: clock.now(),
             is_long_poll: false,
         };
         let request =
-            crate::translate::to_internal::start_request(start_dto(), &context, clock.now());
+            crate::translate::to_internal::start_request(start_dto(), &context, clock.now())
+                .unwrap();
         let key = request.run_key;
         let queue = QueueKey {
             namespace_id: request.namespace_id,
@@ -855,7 +856,7 @@ mod tests {
         let query_reply = buffer_query(&runtime, key, 0, query_bytes.clone());
         let namespaces = Arc::new(InMemoryNamespaceCache::new());
         namespaces
-            .insert(ResolvedNamespace::active("default"))
+            .insert(ResolvedNamespace::default())
             .await
             .unwrap();
         let auth = Arc::new(WorkerAuth(AtomicUsize::new(0)));
@@ -1159,7 +1160,8 @@ mod tests {
         let mut future_dto = start_dto();
         future_dto.workflow_id = "future-query-barrier".into();
         let future_request =
-            crate::translate::to_internal::start_request(future_dto, &context, clock.now());
+            crate::translate::to_internal::start_request(future_dto, &context, clock.now())
+                .unwrap();
         let future_key = future_request.run_key;
         runtime.start_workflow(future_request).await.unwrap();
         let _future_reply = buffer_query(&runtime, future_key, i64::MAX, Vec::new());
@@ -1208,7 +1210,7 @@ mod tests {
         let mut large_dto = start_dto();
         large_dto.workflow_id = "oversized-attachments".into();
         let large_request =
-            crate::translate::to_internal::start_request(large_dto, &context, clock.now());
+            crate::translate::to_internal::start_request(large_dto, &context, clock.now()).unwrap();
         let large_key = large_request.run_key;
         runtime.start_workflow(large_request).await.unwrap();
         let _large_reply = buffer_query(&runtime, large_key, 0, vec![255; 1_100_000]);

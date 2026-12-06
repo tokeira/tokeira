@@ -117,7 +117,7 @@ fn context() -> EdgeContext {
         request_id: crate::request_id::RequestId::new("activity-wire"),
         claims: None,
         auth_principal: None,
-        namespace: None,
+        namespace: Some(crate::namespace_cache::ResolvedNamespace::default()),
         received_at: OffsetDateTime::now_utc(),
         is_long_poll: false,
     }
@@ -200,7 +200,8 @@ async fn seed_with_reads<R: RunRepository + 'static>(
     )
     .unwrap();
     let start =
-        crate::translate::to_internal::start_request(start, &context(), runtime.clock().now());
+        crate::translate::to_internal::start_request(start, &context(), runtime.clock().now())
+            .unwrap();
     let run = start.run_key;
     let publication = tokeira_storage::read_probe::ReadProbe::start(run, "activity/publication");
     let namespace_id = start.namespace_id;
@@ -371,7 +372,7 @@ impl<R: RunRepository + tokeira_storage::LeaseRepository + 'static> Fixture<R> {
         let request = seed(store.as_ref(), &runtime, data, header, priority, homes).await;
         let namespaces = Arc::new(InMemoryNamespaceCache::new());
         namespaces
-            .insert(ResolvedNamespace::active("default"))
+            .insert(ResolvedNamespace::default())
             .await
             .unwrap();
         let interceptors = Arc::new(EdgeInterceptors::configured(
@@ -483,7 +484,7 @@ impl<R: RunRepository + tokeira_storage::LeaseRepository + 'static> Fixture<R> {
             offered: DispatchableActivityTask {
                 run_key: self.run(),
                 queue: QueueKey {
-                    namespace_id: crate::translate::to_internal::namespace_id_for("default"),
+                    namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
                     task_queue: TaskQueueName(self.request.task_queue.clone()),
                     task_kind: TaskKind::Activity,
                     deployment: None,

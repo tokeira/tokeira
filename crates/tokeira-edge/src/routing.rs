@@ -13,7 +13,8 @@
 
 use async_trait::async_trait;
 use tokeira_types::{
-    IncarnationId, NodeEndpoint, QueuePartitionKey, TaskKind, TaskQueueName, WorkflowId,
+    IncarnationId, NamespaceId, NodeEndpoint, QueuePartitionKey, TaskKind, TaskQueueName,
+    WorkflowId,
 };
 
 use crate::{
@@ -40,11 +41,16 @@ pub trait EdgeRouter: Send + Sync + 'static {
         false
     }
 
-    async fn route_workflow(&self, namespace: &str, workflow_id: &str) -> EdgeResult<RouteTarget>;
+    async fn route_workflow(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &str,
+    ) -> EdgeResult<RouteTarget>;
 
+    /// Choose a queue owner using the same resolved ID as its durable queue key.
     async fn route_task_queue(
         &self,
-        namespace: &str,
+        namespace_id: NamespaceId,
         task_queue: &str,
         task_kind: TaskKind,
     ) -> EdgeResult<RouteTarget>;
@@ -61,7 +67,7 @@ impl EdgeRouter for LocalOnlyRouter {
 
     async fn route_workflow(
         &self,
-        _namespace: &str,
+        _namespace_id: NamespaceId,
         _workflow_id: &str,
     ) -> EdgeResult<RouteTarget> {
         Ok(RouteTarget::Local)
@@ -69,7 +75,7 @@ impl EdgeRouter for LocalOnlyRouter {
 
     async fn route_task_queue(
         &self,
-        _namespace: &str,
+        _namespace_id: NamespaceId,
         _task_queue: &str,
         _task_kind: TaskKind,
     ) -> EdgeResult<RouteTarget> {
@@ -114,8 +120,11 @@ impl CacheBackedRouter {
 
 #[async_trait]
 impl EdgeRouter for CacheBackedRouter {
-    async fn route_workflow(&self, namespace: &str, workflow_id: &str) -> EdgeResult<RouteTarget> {
-        let namespace_id = crate::translate::to_internal::namespace_id_for(namespace);
+    async fn route_workflow(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &str,
+    ) -> EdgeResult<RouteTarget> {
         let workflow_id = WorkflowId(workflow_id.to_owned());
         let Some(route) = self
             .cache
@@ -128,7 +137,7 @@ impl EdgeRouter for CacheBackedRouter {
 
     async fn route_task_queue(
         &self,
-        namespace: &str,
+        namespace_id: NamespaceId,
         task_queue: &str,
         task_kind: TaskKind,
     ) -> EdgeResult<RouteTarget> {
@@ -136,14 +145,14 @@ impl EdgeRouter for CacheBackedRouter {
         // Workflow, activity and Nexus tasks share a queue home: use the same
         // workflow-key partition as PlacementQueueHomes::local_home for every kind.
         let partition = tokeira_types::workflow_queue_partition(
-            crate::translate::to_internal::namespace_id_for(namespace),
+            namespace_id,
             task_queue,
             snapshot.placement_config.partition_count,
         );
         drop(snapshot);
 
         let key = QueuePartitionKey {
-            namespace_id: crate::translate::to_internal::namespace_id_for(namespace),
+            namespace_id,
             task_queue: TaskQueueName(task_queue.to_owned()),
             task_kind,
             partition,
@@ -207,9 +216,8 @@ mod tests {
         let config = placement_config();
         let local = incarnation(1);
         let remote = incarnation(2);
-        let namespace = "default";
+        let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
         let workflow_id = "wf";
-        let namespace_id = crate::translate::to_internal::namespace_id_for(namespace);
         let bundle_id = execution_home_bundle(namespace_id.0.as_bytes(), workflow_id.as_bytes(), 8);
         let mut snapshot = RoutingSnapshot {
             execution_bundle_owners: HashMap::new(),
@@ -231,7 +239,10 @@ mod tests {
         let router = CacheBackedRouter::new(cache, local);
 
         assert_eq!(
-            router.route_workflow(namespace, workflow_id).await.unwrap(),
+            router
+                .route_workflow(namespace_id, workflow_id)
+                .await
+                .unwrap(),
             RouteTarget::Remote {
                 target: "127.0.0.1:7234".to_owned()
             }
@@ -244,6 +255,7 @@ mod tests {
         let local = incarnation(1);
         let remote = incarnation(2);
         let namespace = "default";
+        let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
         let task_queue = "worker";
         let placement_key = format!(
             "{namespace}\0{task_queue}\0{}",
@@ -252,11 +264,7 @@ mod tests {
         let old_activity_partition =
             queue_partition_for(placement_key.as_bytes(), config.partition_count);
         let old_activity_bundle = bundle_for_partition(old_activity_partition, config.bundle_count);
-        let partition = workflow_queue_partition(
-            crate::translate::to_internal::namespace_id_for(namespace),
-            task_queue,
-            config.partition_count,
-        );
+        let partition = workflow_queue_partition(namespace_id, task_queue, config.partition_count);
         let bundle_id = bundle_for_partition(partition, config.bundle_count);
         assert_ne!(old_activity_bundle, bundle_id);
         let mut snapshot = RoutingSnapshot {
@@ -293,7 +301,7 @@ mod tests {
         for kind in POLL_TASK_KINDS {
             assert_eq!(
                 router
-                    .route_task_queue(namespace, task_queue, kind)
+                    .route_task_queue(namespace_id, task_queue, kind)
                     .await
                     .unwrap(),
                 RouteTarget::Remote {
@@ -315,6 +323,7 @@ mod tests {
             partition_count in 1u32..257,
             owners in prop::collection::vec(0u16..4, 1..33),
         ) {
+            let namespace_id = crate::ResolvedNamespace::active(&namespace).namespace_id;
             let config = PlacementConfig {
                 shard_count: owners.len() as u32,
                 bundle_count: owners.len() as u32,
@@ -333,7 +342,7 @@ mod tests {
             }
             let home = bundle_for_partition(
                 workflow_queue_partition(
-                    crate::translate::to_internal::namespace_id_for(&namespace),
+                    namespace_id,
                     &task_queue,
                     partition_count,
                 ),
@@ -352,7 +361,7 @@ mod tests {
                     RouteTarget::Remote { target: endpoint(8234 + expected_owner).as_authority() }
                 };
                 for kind in POLL_TASK_KINDS {
-                    let actual = runtime.block_on(router.route_task_queue(&namespace, &task_queue, kind)).unwrap();
+                    let actual = runtime.block_on(router.route_task_queue(namespace_id, &task_queue, kind)).unwrap();
                     prop_assert_eq!(&actual, &expected, "kind={:?}, local={}", kind, local);
                 }
             }

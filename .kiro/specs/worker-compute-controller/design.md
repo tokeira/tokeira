@@ -1018,7 +1018,7 @@ pub enum ControllerHealth {
 ```
 
 `tkr diagnostics worker-compute --namespace <name>` opens the selected deployment's
-storage with the existing read-only DSQL path, derives the namespace ID, and calls
+storage with the existing read-only DSQL path, reads the namespace's stored ID by name, and calls
 the namespace-scoped `WorkerComputeRepository::list_health`. Human output is sorted
 by Deployment, Build ID, and Scaling Group. Global `--json` emits stable records
 including namespace name, fingerprint, health, last decision/action, next poll/retry,

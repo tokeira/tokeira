@@ -46,5 +46,5 @@ Tokeira handles the three commands differently:
 
 ### Out of Scope
 
-- A command that names a namespace that doesn't exist. v1.31.0 fails the workflow task completion with the registry's error (`workflow_task_completed_handler.go:875-880, 1161-1166 @ v1.31.0`); Tokeira derives the namespace id from the name and fails the request as not found when it delivers it.
+- A command that names a namespace that doesn't exist. v1.31.0 fails the workflow task completion with the registry's error (`workflow_task_completed_handler.go:875-880, 1161-1166 @ v1.31.0`); Tokeira now does the same when it resolves the name to the namespace's stored ID.
 - Events that runs already recorded with the nil namespace id. They stay as they are.

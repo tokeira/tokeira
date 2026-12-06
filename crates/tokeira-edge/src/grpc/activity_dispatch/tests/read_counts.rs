@@ -91,7 +91,7 @@ async fn serving<R: RunRepository + LeaseRepository + 'static>(
 ) -> Fixture<R> {
     let namespaces = Arc::new(InMemoryNamespaceCache::new());
     namespaces
-        .insert(ResolvedNamespace::active("default"))
+        .insert(ResolvedNamespace::default())
         .await
         .unwrap();
     let interceptors = Arc::new(EdgeInterceptors::configured(

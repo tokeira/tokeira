@@ -315,10 +315,7 @@ mod tests {
         ChasmNode, Component, ExecutionKey, Library, LifecycleState, NodeMetadata,
         archetype_id_for_fqn,
     };
-    use tokeira_edge::{
-        InMemoryOperatorApi, operator_service::OperatorApi,
-        translate::to_internal::namespace_id_for,
-    };
+    use tokeira_edge::{InMemoryOperatorApi, operator_service::OperatorApi};
     use tokeira_projection::InMemoryVisibilityStore;
     use tokeira_storage::{
         ChasmNodeRepository, CurrentRun, ExpectedVersion, InMemoryChasmNodeStore, NodeWrite,
@@ -383,7 +380,7 @@ mod tests {
                 let store = InMemoryVisibilityStore::default();
                 let declared: Vec<_> = entries.iter().enumerate().map(|(i, (kind, _))| (format!("Declared{i}"), attr_type(*kind))).collect();
                 for namespace_index in 0..3 {
-                    let namespace = namespace_id_for(&format!("property-{namespace_index}"));
+                    let namespace = tokeira_edge::ResolvedNamespace::active(format!("property-{namespace_index}")).namespace_id;
                     for (index, (kind, state)) in entries.iter().enumerate() {
                         if *state != 0 {
                             let kind = attr_type(kind + u8::from(*state == 2));
@@ -417,7 +414,7 @@ mod tests {
                         }
                     }
                 }
-                let fresh = namespace_id_for("created-after-start");
+                let fresh = tokeira_edge::ResolvedNamespace::active("created-after-start").namespace_id;
                 seed_declared_search_attributes(&store, fresh, &declared).await.unwrap();
                 for (key, kind) in &declared { prop_assert_eq!(store.resolve_attr(fresh, key).await.unwrap().unwrap().attr_type, *kind); }
                 Ok(())
@@ -475,7 +472,7 @@ mod tests {
     #[tokio::test]
     async fn startup_names_attribute_conflict() {
         let store = InMemoryVisibilityStore::default();
-        let namespace = namespace_id_for("default");
+        let namespace = tokeira_types::DEFAULT_NAMESPACE_ID;
         store
             .register_attr(namespace, "BuilderValue".into(), SearchAttrType::Keyword)
             .await
@@ -527,7 +524,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .resolve_attr(namespace_id_for("default"), "BuilderValue")
+                .resolve_attr(tokeira_types::DEFAULT_NAMESPACE_ID, "BuilderValue")
                 .await
                 .unwrap()
                 .unwrap()
@@ -537,15 +534,18 @@ mod tests {
         let operator = VisibilityRegistryOperatorApi::new(
             InMemoryOperatorApi::new("test", "test"),
             store.clone(),
+            Arc::new(tokeira_edge::InMemoryNamespaceCache::new()),
         )
         .with_declared_search_attributes(declarations);
+        let later = tokeira_edge::ResolvedNamespace::active("later").namespace_id;
+        let conflict = tokeira_edge::ResolvedNamespace::active("conflict").namespace_id;
         operator
-            .seed_predefined_search_attributes("later")
+            .seed_predefined_search_attributes(later)
             .await
             .unwrap();
         assert_eq!(
             store
-                .resolve_attr(namespace_id_for("later"), "BuilderValue")
+                .resolve_attr(later, "BuilderValue")
                 .await
                 .unwrap()
                 .unwrap()
@@ -553,15 +553,11 @@ mod tests {
             SearchAttrType::Int
         );
         store
-            .register_attr(
-                namespace_id_for("conflict"),
-                "BuilderValue".into(),
-                SearchAttrType::Bool,
-            )
+            .register_attr(conflict, "BuilderValue".into(), SearchAttrType::Bool)
             .await
             .unwrap();
         let error = operator
-            .seed_predefined_search_attributes("conflict")
+            .seed_predefined_search_attributes(conflict)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("BuilderValue"));
@@ -621,7 +617,7 @@ mod tests {
         // node registered the library over the store it was given, not an empty one.
         assert_eq!(
             store
-                .resolve_attr(namespace_id_for("default"), "BuilderValue")
+                .resolve_attr(tokeira_types::DEFAULT_NAMESPACE_ID, "BuilderValue")
                 .await
                 .unwrap()
                 .map(|attr| attr.attr_type),

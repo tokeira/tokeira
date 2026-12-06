@@ -600,3 +600,22 @@ that runtime size fallback reaches the successor lane while the node drains.
 
 The missing-successor-write control must fail the first part. The skipped-pointer-condition control
 must fail the third part. No live success is implied by compilation or the URL-unset early return.
+
+## Namespace repository
+
+The namespace contract exercises create, duplicate-name and duplicate-ID refusal,
+name/ID reads, enumeration including tombstones, revision-conditional replacement,
+rename and rename collision, stale-write refusal, and deletion. It creates unique
+names and deletes its records on success. The live entry is ignored by default;
+missing configuration fails an explicitly selected run.
+
+```bash
+cargo nextest run -p tokeira-storage --features dsql --locked --profile dsql-live --run-ignored all --no-tests fail -E 'test(dsql_namespace_contract)'
+```
+
+Select an ephemeral cluster with `TOKEIRA_DSQL_TEST_DATABASE_URL`. This entry
+applies the embedded migrations before testing, including V135 (namespace records)
+and V136 (the asynchronous unique name index).
+
+The namespace contract also checks deletion-delay/deadline persistence and verifies
+that deleting a renamed record by ID preserves a new registration of its old name.

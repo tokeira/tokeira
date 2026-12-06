@@ -140,7 +140,7 @@ async fn case(warm: bool, conflict: bool, value: u8, hinted: bool) -> ReadReport
     let auth = Arc::new(WorkerAuth::default());
     let namespaces = Arc::new(InMemoryNamespaceCache::new());
     namespaces
-        .insert(ResolvedNamespace::active("default"))
+        .insert(ResolvedNamespace::default())
         .await
         .unwrap();
     let service = ActivityTaskDispatchGrpc::new(

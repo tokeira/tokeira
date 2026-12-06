@@ -6017,6 +6017,9 @@ impl WorkflowService {
                         namespace_id: Some(
                             to_internal::namespace_id_for(&req.namespace).0.to_string(),
                         ),
+                        description: req.description,
+                        owner_email: req.owner_email,
+                        data: req.data,
                         retention: req.retention,
                         ..ResolvedNamespace::active(req.namespace.clone())
                     })
@@ -6036,11 +6039,14 @@ impl WorkflowService {
         .await
     }
 
-    /// Update a namespace's lifecycle state and/or description.
+    /// Update a namespace's lifecycle state and caller metadata.
     ///
     /// Tokeira runs a single non-global cluster, so the replication, config,
     /// and security-token request fields are accepted at the wire layer but
-    /// ignored here. Only the state transition and description are honoured.
+    /// ignored here. Non-empty descriptions and owner emails replace their stored
+    /// values; empty strings leave them unchanged. Data merges by key, overwriting
+    /// sent values without removing omitted keys; an empty map changes nothing
+    /// (`service/frontend/namespace_handler.go:418-430, 930-942 @ v1.31.0`).
     ///
     /// State-transition validity mirrors v1.31.0 `validateStateUpdate`
     /// (`service/frontend/namespace_handler.go @ v1.31.0`): `Unspecified` or a
@@ -6087,17 +6093,20 @@ impl WorkflowService {
                     namespace.deleted = true;
                 }
 
-                let mut description = namespace_to_description(namespace.clone());
-                if let Some(new_description) = req.description {
-                    description.description = new_description;
+                if let Some(description) = req.description.filter(|value| !value.is_empty()) {
+                    namespace.description = description;
                 }
+                if let Some(owner_email) = req.owner_email.filter(|value| !value.is_empty()) {
+                    namespace.owner_email = owner_email;
+                }
+                namespace.data.extend(req.data);
 
                 self.namespaces
-                    .insert(namespace)
+                    .insert(namespace.clone())
                     .await
                     .map_err(EdgeError::from)?;
 
-                Ok(description)
+                Ok(namespace_to_description(namespace))
             },
         )
         .await
@@ -9883,8 +9892,9 @@ fn namespace_to_description(namespace: ResolvedNamespace) -> NamespaceDescriptio
         is_global: namespace.is_global,
         visibility_enabled: namespace.visibility_enabled,
         deleted: namespace.deleted,
-        description: String::new(),
-        owner_email: String::new(),
+        description: namespace.description,
+        owner_email: namespace.owner_email,
+        data: namespace.data,
         cluster_name: "local".to_string(),
         custom_search_attribute_aliases: std::collections::BTreeMap::new(),
         capabilities: NamespaceCapabilities {

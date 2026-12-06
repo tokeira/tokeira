@@ -3484,6 +3484,9 @@ pub fn register_namespace_request_to_edge(
         });
     Ok(EdgeRegisterNamespaceRequest {
         namespace: req.namespace,
+        description: req.description,
+        owner_email: req.owner_email,
+        data: req.data,
         retention,
     })
 }
@@ -3492,13 +3495,14 @@ pub fn register_namespace_request_to_edge(
 ///
 /// `update_info` is optional on the wire; when absent the request changes
 /// nothing, which maps to `NamespaceStateUpdate::Unspecified` with no
-/// description change (v1.31.0 `validateStateUpdate` treats `UpdateInfo == nil`
-/// as "no change"). An empty `description` string is the proto default and is
-/// treated as "leave unchanged" rather than "set to empty".
+/// metadata changes (v1.31.0 `validateStateUpdate` treats `UpdateInfo == nil`
+/// as "no change"). Empty descriptions and owner emails leave stored values
+/// unchanged; data is merged by key, with an empty map changing nothing
+/// (`service/frontend/namespace_handler.go:418-430, 930-942 @ v1.31.0`).
 pub fn update_namespace_request_to_edge(
     req: workflowservice::UpdateNamespaceRequest,
 ) -> Result<EdgeUpdateNamespaceRequest, ProtoConversionError> {
-    let (state, description) = match req.update_info {
+    let (state, description, owner_email, data) = match req.update_info {
         Some(info) => {
             let state = match enums::NamespaceState::try_from(info.state).map_err(|_| {
                 ProtoConversionError::MissingField("UpdateNamespaceRequest.update_info.state")
@@ -3508,14 +3512,26 @@ pub fn update_namespace_request_to_edge(
                 enums::NamespaceState::Deprecated => NamespaceStateUpdate::Deprecated,
                 enums::NamespaceState::Deleted => NamespaceStateUpdate::Deleted,
             };
-            (state, non_empty(info.description))
+            (
+                state,
+                non_empty(info.description),
+                non_empty(info.owner_email),
+                info.data,
+            )
         }
-        None => (NamespaceStateUpdate::Unspecified, None),
+        None => (
+            NamespaceStateUpdate::Unspecified,
+            None,
+            None,
+            Default::default(),
+        ),
     };
     Ok(EdgeUpdateNamespaceRequest {
         namespace: req.namespace,
         state,
         description,
+        owner_email,
+        data,
     })
 }
 
@@ -4325,7 +4341,7 @@ pub fn namespace_to_proto(
             },
             description: namespace.description,
             owner_email: namespace.owner_email,
-            data: std::collections::BTreeMap::new(),
+            data: namespace.data,
             id: namespace.namespace_id.unwrap_or_default(),
             capabilities: Some(namespace_proto::namespace_info::Capabilities {
                 // Namespace capability mirrors the v1.31.0 enabled default
@@ -9386,6 +9402,7 @@ mod tests {
                 deleted: false,
                 description: String::new(),
                 owner_email: String::new(),
+                data: BTreeMap::new(),
                 cluster_name: "local".to_string(),
                 custom_search_attribute_aliases: std::collections::BTreeMap::new(),
                 capabilities: crate::translate::NamespaceCapabilities {
@@ -9428,6 +9445,7 @@ mod tests {
                 deleted: false,
                 description: String::new(),
                 owner_email: String::new(),
+                data: BTreeMap::new(),
                 cluster_name: "local".to_string(),
                 custom_search_attribute_aliases: std::collections::BTreeMap::new(),
                 capabilities: crate::translate::NamespaceCapabilities {
@@ -9457,6 +9475,7 @@ mod tests {
                     deleted: false,
                     description: String::new(),
                     owner_email: String::new(),
+                    data: BTreeMap::new(),
                     cluster_name: "local".to_string(),
                     custom_search_attribute_aliases: std::collections::BTreeMap::new(),
                     capabilities: crate::translate::NamespaceCapabilities {

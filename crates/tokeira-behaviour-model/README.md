@@ -28,10 +28,16 @@ duration fields unless capped; conversion to signed nanoseconds is a separate
 observation.
 
 `src/atomicity.rs` selects public transaction contracts for start and signal-with-start
-under terminate-existing (including the compatible legacy reuse policy), and reset.
-Roles distinguish the current, base and created runs. All public changes share one
-admissible point; errors admit none or an unknown all-or-none outcome. These rules
-are source-only because a recording cannot observe the parts of one transaction.
+under terminate-existing (including the compatible legacy reuse policy), reset, and
+completion by ID of a scheduled, unstarted workflow activity. `select_activity` binds
+the latter to its containing run: fabricated start, completion and conditional
+workflow-task scheduling share one update. An existing workflow task or a paused
+workflow suppresses new task scheduling
+(`service/history/api/update_workflow_util.go:79-89 @ v1.31.0`). Roles distinguish
+the current, base, created and activity-containing runs. The activity-containing run
+need not be current. All public changes share one admissible point; errors admit
+none or an unknown all-or-none outcome. These rules are source-only because a
+recording cannot observe the parts of one transaction.
 
 `rules.json` records the ordered branches, their input domains and observable
 outputs, and evidence for every branch. Ordinary rules await corpus calibration;

@@ -1,8 +1,10 @@
 //! Mechanics tests do not supply expected Temporal behaviour or ledger evidence. The
 //! exception is `contracts`, whose comparisons take their expectations from the model.
+mod activity_contracts;
 mod contracts;
 mod faults;
 mod hint_hooks;
+mod property9;
 mod records;
 mod scheduling;
 mod store_hooks;

@@ -79,6 +79,27 @@ fn image(state: &WorkflowState) -> super::super::RunImage {
         status: state.status,
         reset_run_id: state.reset_run_id,
         signal_count: state.signal_count,
+        activity: Some(super::super::ActivityRunImage {
+            pending: state
+                .activities
+                .iter()
+                .map(|(id, activity)| {
+                    (
+                        id.clone(),
+                        super::super::ActivityImage {
+                            scheduled: activity.schedule_event_id,
+                            started: activity.started_event_id,
+                        },
+                    )
+                })
+                .collect(),
+            events: state.last_event_id
+                + i64::try_from(state.buffered_events.len()).expect("buffered events fit i64"),
+            workflow_task: state
+                .pending_workflow_task
+                .as_ref()
+                .map(|task| task.scheduled_event_id),
+        }),
     }
 }
 pub(super) fn commit(result: &CommitResult, noop: bool) -> StoreCompletion {

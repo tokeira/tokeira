@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::rpc::RpcRequest;
-use tokeira_behaviour_model::atomicity::{self, Change, Contract, Method, Role};
+use tokeira_behaviour_model::atomicity::{self, ActivityState, Change, Contract, Method, Role};
 use tokeira_proto::enums::{
     WorkflowExecutionStatus, WorkflowIdConflictPolicy, WorkflowIdReusePolicy,
 };
@@ -108,8 +108,100 @@ fn workflow_request(request: &RpcRequest) -> Option<(&str, &str)> {
         RpcRequest::RequestCancelWorkflowExecution(r) => {
             Some((&r.namespace, &r.workflow_execution.as_ref()?.workflow_id))
         }
+        RpcRequest::RespondActivityTaskCompletedById(r) => Some((&r.namespace, &r.workflow_id)),
+        RpcRequest::RespondActivityTaskFailedById(r) => Some((&r.namespace, &r.workflow_id)),
+        RpcRequest::RespondActivityTaskCanceledById(r) => Some((&r.namespace, &r.workflow_id)),
         _ => None,
     }
+}
+
+type BoundContract = (Contract, RunKey, Option<RunKey>, RunImage);
+
+// The containing run may be an explicitly addressed noncurrent execution. Bind
+// from the call's own resolution, then use the version immediately before its
+// first write so a racing real start does not become a fabricated-start claim.
+fn activity_contract(
+    input: &RpcRequest,
+    owned: &[&Receipt<'_>],
+    receipts: &[Receipt<'_>],
+    first: usize,
+) -> Result<Option<BoundContract>, HarnessError> {
+    let RpcRequest::RespondActivityTaskCompletedById(request) = input else {
+        return Ok(None);
+    };
+    let Some(run) = resolved(owned, "resolve_execution", first) else {
+        return Ok(None);
+    };
+    let before = image_before(receipts, run, first)
+        .ok_or_else(|| reject(WitnessRule::Contract, first, "missing activity run image"))?;
+    let activity = before
+        .activity
+        .as_ref()
+        .ok_or_else(|| reject(WitnessRule::Contract, first, "missing activity state"))?;
+    let state = match activity.pending.get(&request.activity_id) {
+        None => ActivityState::Absent,
+        Some(activity) if activity.started.is_some() => ActivityState::Started,
+        Some(_) => ActivityState::Scheduled,
+    };
+    Ok(
+        atomicity::select_activity(Method::RespondActivityTaskCompletedById, state)
+            .map(|contract| (contract, run, None, before.clone())),
+    )
+}
+
+fn activity_changes(input: &RpcRequest, before: &RunImage, after: &RunImage) -> bool {
+    let RpcRequest::RespondActivityTaskCompletedById(request) = input else {
+        return false;
+    };
+    let (Some(old), Some(new)) = (&before.activity, &after.activity) else {
+        return false;
+    };
+    let mut remaining = old.pending.clone();
+    if remaining.remove(&request.activity_id).is_none() {
+        return false;
+    }
+    let needs_task = old.workflow_task.is_none() && before.status != ExecutionStatus::Paused;
+    // Returned states do not retain completed activity records. Removal plus
+    // the exact event budget accounts for both start and completion, including
+    // events buffered behind a started workflow task. Unrelated pending state
+    // and the preexisting task must survive this one public effect.
+    new.pending == remaining
+        && new.events == old.events + 2 + i64::from(needs_task)
+        && if needs_task {
+            new.workflow_task.is_some()
+        } else {
+            new.workflow_task == old.workflow_task
+        }
+        && before.status == after.status
+        && before.signal_count == after.signal_count
+        && before.reset_run_id == after.reset_run_id
+}
+
+fn activity_prefix(input: &RpcRequest, before: &RunImage, after: &RunImage) -> bool {
+    if activity_changes(input, before, after) {
+        return true;
+    }
+    let RpcRequest::RespondActivityTaskCompletedById(request) = input else {
+        return false;
+    };
+    let (Some(old), Some(new)) = (&before.activity, &after.activity) else {
+        return false;
+    };
+    let mut expected = old.pending.clone();
+    let (Some(target), Some(started)) = (
+        expected.get_mut(&request.activity_id),
+        new.pending.get(&request.activity_id),
+    ) else {
+        return false;
+    };
+    target.started = started.started;
+    started.started.is_some()
+        && expected == new.pending
+        && new.events == old.events + 1
+        && new.workflow_task == old.workflow_task
+        && before.status == after.status
+        && before.signal_count == after.signal_count
+        && before.reset_run_id == after.reset_run_id
 }
 
 fn affects(call: &StoreCall, runs: &BTreeSet<RunKey>, workflow: &str) -> bool {
@@ -175,6 +267,11 @@ pub(super) fn check(
             )?;
             Some((contract, current, base, image.clone()))
         });
+        let selected = if selected.is_some() || potential.is_empty() && writes.is_empty() {
+            selected
+        } else {
+            activity_contract(input, &owned, receipts, first)?
+        };
         let Some((contract, current, base, before)) = selected else {
             if potential.len() > 1 || writes.len() > 1 {
                 return Err(reject(
@@ -189,7 +286,18 @@ pub(super) fn check(
         if potential.is_empty() && writes.is_empty() {
             continue;
         }
-        let mut roles = BTreeMap::from([(Role::Current, current)]);
+        let activity = matches!(
+            input.as_ref(),
+            RpcRequest::RespondActivityTaskCompletedById(_)
+        );
+        let mut roles = BTreeMap::from([(
+            if activity {
+                Role::ActivityRun
+            } else {
+                Role::Current
+            },
+            current,
+        )]);
         if let Some(base) = base.filter(|base| *base != current) {
             roles.insert(Role::Base, base);
         }
@@ -210,6 +318,13 @@ pub(super) fn check(
                         WitnessRule::Contract,
                         commit.at,
                         "effect belongs to another workflow",
+                    ));
+                }
+                if activity && (applied.run != current || !activity_prefix(input, &before, image)) {
+                    return Err(reject(
+                        WitnessRule::Contract,
+                        commit.at,
+                        "write exceeds the activity completion contract",
                     ));
                 }
                 if !existing.contains(&applied.run) {
@@ -257,6 +372,9 @@ pub(super) fn check(
                 Change::Create { signalled } => {
                     image.status.is_open() && (!signalled || image.signal_count > 0)
                 }
+                Change::FabricateActivityStart
+                | Change::CompleteActivity
+                | Change::EnsureWorkflowTask => activity_changes(input, &before, image),
             };
         }
         // A closed, distinct current reset participant carries a new persistence

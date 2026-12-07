@@ -193,15 +193,41 @@ run images, including setup calls. Multiple run-changing writes without a contra
 fail closed with `Contract`. Preparation and auxiliary writes remain in
 `multi_commit_calls`, with contract results beside it, but do not count as the
 public effect. Replacement and reset require all their changes or none; OK requires
-all. A split is admitted only when no other call or pass observes or acts in its
-gap. Current reads pin observations; unversioned observations keep only cuts
-outside that gap. The checker adds neither a choice nor a store operation.
+all. Completion by ID of a scheduled, unstarted activity binds its containing
+run, fabricated start, completion and conditional workflow-task scheduling.
+Test-only returned images add pending activity schedule/start identities, pending
+workflow-task identity, and assigned plus buffered event counts; no extra read or
+operation key is introduced. A split is admitted only when no other call or pass
+observes or acts in its gap. Current reads pin observations; unversioned
+observations keep only cuts outside that gap. The checker adds neither a choice
+nor a store operation.
 
 The deterministic contract tests mutate accepted reset traces and compare scheduled
-replacement/reset histories. Replacement differences retain failing comparisons
-with explicit schedules and `differs from v1.31.0:` ignore reasons. Generated
-Property 9 coverage is not yet implemented. Notification-discovery bounds,
-stale-decision revalidation and row-removal authority remain Property 12 work.
+replacement/reset and completion-by-ID histories. Completion-by-ID comparisons
+cover a describe, a competing failure and a refused second write; a started-activity
+control passes in ordinary CI. Failure and cancellation by ID refuse unstarted
+activities without writes, but separate ignored comparisons preserve their status
+difference. Replacement and completion differences retain failing comparisons
+with explicit schedules and `differs from v1.31.0:` ignore reasons.
+
+Property 9 runs 100 fixed generated cases with one to three overlaps of two to four
+actions on one or two workflow IDs. It combines client calls, workflow/activity
+polls and responses, reset, continuation, reads and passes with zero to two store
+faults, including late landings. Each fault comes from an executed baseline; a
+second intervention follows the first effect so it cannot invalidate that claim.
+Counts point to the actual fault events. Open outcomes must include the actual
+effect, and later current reads must resolve it. Ten trace mutations assert their
+typed rejection and aggregate nonzero coverage. Full replay data accompanies a
+failure; the fixed campaign does not mix shrink attempts into coverage counts.
+
+Terminate-existing, legacy reuse on possibly running executions, unstarted by-ID
+completion, and gated activity polls remain outside that generator. Legacy reuse
+still occurs on absent workflow IDs. The ignored contract comparisons name the
+first three exclusions; pause rules and deployment transitions can make a gated
+poll write several runs without a public contract. A separate ignored comparison
+records replacement under the incompatible legacy/explicit-conflict policy pair.
+Notification-discovery bounds, stale-decision revalidation and row-removal
+authority remain Property 12 work.
 
 The caller supplies a current-thread paused Tokio runtime. An owned runnable
 sentinel prevents idle auto-advance; clock checks detect any movement outside an

@@ -6,6 +6,8 @@
 //! may split persistence only when the resulting history still admits one point
 //! for all these changes. Refusal before that point changes nothing; an unknown
 //! transaction outcome admits all or none, never a proper subset.
+//! Completion by ID can fabricate an activity start; that start, completion and
+//! any required workflow task belong to one update, even for an explicit old run.
 
 use serde::{Deserialize, Serialize};
 use tokeira_proto::enums::{
@@ -21,6 +23,8 @@ pub enum Method {
     SignalWithStart,
     /// Reconstruct a new execution from a completed workflow task.
     Reset,
+    /// Complete a workflow activity addressed by its public activity ID.
+    RespondActivityTaskCompletedById,
 }
 
 /// Identity relative to the call, independent of backend run identifiers.
@@ -32,11 +36,19 @@ pub enum Role {
     Base,
     /// Execution created by this transaction.
     New,
+    /// Execution containing the addressed activity, which need not be current.
+    ActivityRun,
 }
 
 /// Public changes that must share a single admissible observation point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Change {
+    /// Record the start of the addressed, previously unstarted activity.
+    FabricateActivityStart,
+    /// Record completion and remove the addressed pending activity.
+    CompleteActivity,
+    /// Schedule a workflow task unless one is pending or the workflow is paused.
+    EnsureWorkflowTask,
     /// Close the running execution by termination.
     Terminate,
     /// Record the reset successor on the base execution, terminating it if running.
@@ -60,6 +72,40 @@ pub struct Contract {
     pub changes: Vec<(Role, Change)>,
 }
 
+/// Public lifecycle state of the addressed activity before the update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActivityState {
+    /// There is no pending activity with this ID.
+    Absent,
+    /// Scheduled, with no started event yet.
+    Scheduled,
+    /// A worker or a previous completion attempt has started the activity.
+    Started,
+}
+
+/// Select the by-ID fabrication contract independently of workflow-ID policies.
+///
+/// The frontend supplies an empty scheduled event ID (`service/frontend/
+/// workflow_handler.go:1691-1707,1741-1754 @ v1.31.0`). The history update resolves
+/// the activity ID and fabricates a start only for an unstarted activity
+/// (`service/history/api/respondactivitytaskcompleted/api.go:64-128 @ v1.31.0`).
+/// Workflow-task creation is conditional on no pending task and no pause
+/// (`service/history/api/update_workflow_util.go:79-89 @ v1.31.0`). All changes
+/// persist together; refusal before persistence changes nothing, and an unknown
+/// outcome admits all or none (`update_workflow_util.go:70-118 @ v1.31.0`).
+pub fn select_activity(method: Method, state: ActivityState) -> Option<Contract> {
+    (method == Method::RespondActivityTaskCompletedById && state == ActivityState::Scheduled).then(
+        || Contract {
+            rule: "atomicity.activity-completion-by-id".into(),
+            changes: vec![
+                (Role::ActivityRun, Change::FabricateActivityStart),
+                (Role::ActivityRun, Change::CompleteActivity),
+                (Role::ActivityRun, Change::EnsureWorkflowTask),
+            ],
+        },
+    )
+}
+
 /// Select from upstream policies and the current execution's observed status.
 ///
 /// Policy validation precedes persistence (`service/frontend/workflow_handler.go:
@@ -75,6 +121,9 @@ pub fn select(
     current: Option<WorkflowExecutionStatus>,
     base_is_current: bool,
 ) -> Option<Contract> {
+    if method == Method::RespondActivityTaskCompletedById {
+        return None;
+    }
     let running = current == Some(WorkflowExecutionStatus::Running);
     if method == Method::Reset {
         current?;
@@ -113,6 +162,7 @@ pub fn select(
             Method::Start => "atomicity.start-replacement",
             Method::SignalWithStart => "atomicity.signal-with-start-replacement",
             Method::Reset => unreachable!("reset selected above"),
+            Method::RespondActivityTaskCompletedById => unreachable!("activity requires its state"),
         }
         .into(),
         changes: vec![

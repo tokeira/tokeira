@@ -42,7 +42,8 @@ fn only_unrecordable_rules_have_source_only_support() {
             "activity.timeout-due",
             "atomicity.start-replacement",
             "atomicity.signal-with-start-replacement",
-            "atomicity.reset"
+            "atomicity.reset",
+            "atomicity.activity-completion-by-id"
         ]
     );
     for key in source_only {

@@ -1743,6 +1743,70 @@
         "kind": "source-only",
         "reason": "A recording cannot place an observation between the parts of one server transaction."
       }
+    },
+    {
+      "key": "atomicity.activity-completion-by-id",
+      "area": "public-atomicity",
+      "input_domain": "RespondActivityTaskCompletedById; the addressed workflow activity is scheduled and not started.",
+      "precondition": "Admitted completion of an existing scheduled, unstarted activity on a running workflow; result fits the frontend size limit.",
+      "observable_outputs": "On the addressed run, fabricate the activity start, complete it and schedule a workflow task when none is pending and the workflow is not paused, at one update point. Refusal before update changes nothing; unknown update outcome admits all or none, never a part.",
+      "rows": [
+        {
+          "transition": "The frontend encodes the workflow and activity IDs in a token with an empty scheduled event ID and forwards an admitted result to the completion handler.",
+          "citations": [
+            {
+              "function": "RespondActivityTaskCompletedById",
+              "path": "service/frontend/workflow_handler.go",
+              "start": 1691,
+              "end": 1707,
+              "tag": "v1.31.0",
+              "source_digest": "9e171741b02a844af661eb480af7d5411344533a2ee9178bdcd52e09f5d350c2",
+              "range_digest": "26d4a47a8e909e9fc5896c6627ff0d7c1b32ed5766334067e5183ebef122725d"
+            },
+            {
+              "function": "RespondActivityTaskCompletedById",
+              "path": "service/frontend/workflow_handler.go",
+              "start": 1717,
+              "end": 1754,
+              "tag": "v1.31.0",
+              "source_digest": "9e171741b02a844af661eb480af7d5411344533a2ee9178bdcd52e09f5d350c2",
+              "range_digest": "886af0e434986cc6152d9d392aecbdd1e7dea9bb61d33d1d50664216dfe4de15"
+            }
+          ]
+        },
+        {
+          "transition": "Resolve the activity by ID; refuse a closed workflow or missing activity before the update. For an unstarted activity fabricate its start and complete it inside the same update, requesting a workflow task.",
+          "citations": [
+            {
+              "function": "Invoke",
+              "path": "service/history/api/respondactivitytaskcompleted/api.go",
+              "start": 49,
+              "end": 128,
+              "tag": "v1.31.0",
+              "source_digest": "9d333f3ea4323108213968fcfbb88e4d15d74cd2ff5d7816cf8602a5c2fe1915",
+              "range_digest": "65b61eacb021c1e6d772fbcd13fc912fbf2b74ee9049c1907e9096b900681473"
+            }
+          ]
+        },
+        {
+          "transition": "Create a workflow task only if none is pending and the workflow is not paused. Persist the start, completion and any new workflow task in one update. Errors before persistence leave no effect; an unknown persistence outcome allows all or none.",
+          "citations": [
+            {
+              "function": "UpdateWorkflowWithNew",
+              "path": "service/history/api/update_workflow_util.go",
+              "start": 62,
+              "end": 118,
+              "tag": "v1.31.0",
+              "source_digest": "fd103c75c212cacf7ad1e8a616215035694cf8ab078e4ae07b2938d463ad88f2",
+              "range_digest": "b49f689629e773626eddfc23da069cd3c6938dac00fcbb99f974e48c97f687de"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "source-only",
+        "reason": "A recording cannot place an observation between the fabricated start, completion and workflow-task scheduling within one server update."
+      }
     }
   ]
 }

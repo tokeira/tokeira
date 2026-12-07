@@ -269,6 +269,59 @@ uses (`startworkflow/api.go`, `handleUseExistingWorkflowOnConflictOptions`
 A repeat of an attaching start, known by its request id, is answered with the
 run, not started, and writes nothing (`handleConflict`, same file).
 
+## Visibility
+
+List, count and scan find fast-path runs through the same query service, store
+and search-attribute registry as the existing path's runs. The fast path writes
+no visibility into its log. It writes visibility as v1.31.0's visibility worker
+does: a little after the change, from the run's state as it is then
+(`service/history/visibility_queue_task_executor.go:127-300` @ v1.31.0).
+
+- **Mark.** Every commit of a run reaches the CHASM engine's visibility hook,
+  which notes the run in a set (`visibility.rs`, `DirtyRuns`). The workflow
+  component offers the hook an empty snapshot so that it fires. Nothing else
+  happens on the request's path.
+- **Write.** Once a second, the writer reads each noted run from memory. It
+  builds the run's image with the existing path's own builder
+  (`tokeira_storage::prepare_workflow_projection`, made public for this) and
+  applies it through the engine's projection sink. Runs in one rollup stripe
+  are applied one at a time, as the projector applies them.
+- **Only visible changes.** An image is written only when its visible fields
+  changed since the run's last applied image. Those changes are v1.31.0's write
+  moments:
+  - start;
+  - a search-attribute or memo change;
+  - a change to an attribute the server owns, such as `BuildIds`;
+  - close.
+
+  An open run's counters (history length and size, transitions) are therefore
+  as of its last write. v1.31.0's open records carry none of them, and its
+  close record carries them all.
+- **Retry.** A failed apply fails only its run, and the run stays noted for
+  the next pass.
+- **Recover.** When the fast path opens, it notes every run, so a change lost
+  in a crash is written again. An image the store already holds changes nothing.
+- **Wiring.** The engine hands the fast path its projection sink and partition
+  count. For a namespace the fast path registers by name, the engine seeds the
+  predefined search attributes, as `RegisterNamespace` does.
+
+`DeleteWorkflowExecution` stays refused: it needs a tombstone, and the run
+removed from the log.
+
+In the corpus, the visibility, alias, cron and cron-child tests now pass on
+the fast path, as they do on the existing path. The rest still fail for
+reasons outside visibility:
+- six advanced-visibility tests (three in each suite) read the inline workflow
+  task (*Open deviations*);
+- one memo test starts its run with signal-with-start, which is refused;
+- the four delete tests call `DeleteWorkflowExecution`, which is refused.
+
+On DSQL, a run costs one visibility transaction for each second in which
+something visible changed. That is one transaction for a run that starts and
+closes within a second, and two or three for most others. The DSQL
+measurements below were taken before the fast path wrote visibility, and have
+not been repeated with it.
+
 ## What the tests show so far
 
 - A one-activity workflow whose first attempt fails, retries after its backoff and
@@ -567,8 +620,8 @@ rather than fixed on this branch.
 | Claim | Result | Evidence |
 |---|---|---|
 | 1. Durable | Held | Over the in-memory log, a kill at every fault point for generated workloads, then replay, reaches the uninterrupted state (`tests/durable.rs`). Through the server on DSQL, a kill at each of the four fault points under 2,000 stage 1 workflows, then replay by a second process: every workflow finished correctly. |
-| 2. Conformant | Not held | The functional corpus's in-scope suites ran on both paths. Each fast-path failure that is not a refusal of an out-of-scope feature is one of the open deviations. Beside the corpus: the SDK worker completes every stage 1 operation; the one-activity and stage 1 histories match v1.31.0's event for event; the Temporal CLI reads them back; the SDK's queries-and-updates check passes on both paths with matching histories; out-of-scope calls are refused (`Unimplemented`, `Unsupported`), and a refused transition commits nothing. Eight deviations remain open, listed under *Conformance with v1.31.0*. |
-| 3. One write per batch | Held | At every rate, appends, statements and round trips were the same number: one `INSERT` per batch. No read on the hot path: no resolution read in any run, the only read being replay's at start. The cluster's transactions tracked the appends. Idle: an hour with a worker connected made no store operation. |
+| 2. Conformant | Not held | The functional corpus's in-scope suites ran on both paths. Each fast-path failure that is not a refusal of an out-of-scope feature is one of the open deviations. Beside the corpus: the SDK worker completes every stage 1 operation; the one-activity and stage 1 histories match v1.31.0's event for event; the Temporal CLI reads them back; the SDK's queries-and-updates check passes on both paths with matching histories; out-of-scope calls are refused (`Unimplemented`, `Unsupported`), and a refused transition commits nothing. Seven deviations remain open, listed under *Conformance with v1.31.0*. |
+| 3. One write per batch | Held | At every rate, appends, statements and round trips were the same number: one `INSERT` per batch. No read on the hot path: no resolution read in any run, the only read being replay's at start. The cluster's transactions tracked the appends. Idle: an hour with a worker connected made no store operation. These runs wrote no visibility. The fast path now writes visibility, outside the log (*Visibility*), and its DSQL cost has not been measured. |
 | 4. Faster per step | Held | The fast path's durable step averaged 10.8 to 12.5 ms at every rate up to 500, waiting for the append in flight included. The existing backend's successful commit averaged 21.3 to 31.4 ms. A workflow's durable writes: 7 records in 7 or fewer appends, against 12 commits and 2 conflicts. Same machine, same cluster. |
 | 5. A known ceiling | Held | The fast path: about 600 workflows a second on a c7g.medium (1 Graviton vCPU, 2 GiB), limited by CPU; the log was not the limit. Past it, nothing refuses work, and latency grows without bound. The existing backend: about 75 a second, limited by its DSQL connection pool. |
 | 6. Bounded memory | Held, as measured | 7.3 KiB per open run, from 5,000 held open (the existing backend: 9.9 KiB). Not bounded over time: closed runs stay in memory at about 6.3 KiB each, because eviction is outside the spike. |
@@ -947,8 +1000,7 @@ Each of these is a defect to close.
 | Sticky queues | a cached worker's next task goes to its sticky queue with the new events only; a speculative task no sticky worker takes times out schedule-to-start and moves to the normal queue | every workflow task goes to the normal queue with full history; the history names the normal queue; a speculative task never waits on a sticky queue, so never times out there |
 | Sticky polls | wait on the sticky queue | served from the poll's normal queue, so a sticky poll is not parked on a queue nothing feeds (*Sticky polls*) |
 | Eager workflow start | on by default (`system.enableEagerWorkflowStart`): the first task returns in the start response | stripped; the worker polls for it |
-| Inline workflow task | a completion that asks for it gets the next task in its response | stripped; the worker polls for it. Four update-suite tests read that task; a fifth (`TestSpeculativeWorkflowTask_Heartbeat`) dereferences it and stops the suite's process, so the suite's other tests only run with that one skipped |
-| Visibility | list and count see every run | fast-path runs are missing |
+| Inline workflow task | a completion that asks for it gets the next task in its response | stripped; the worker polls for it. The tests that read that task fail: four in the update suite, three in each advanced-visibility suite, and `TestCompleteWorkflowTaskAndCreateNewOne`. A fifth update-suite test (`TestSpeculativeWorkflowTask_Heartbeat`) dereferences it and stops the suite's process, so the suite's other tests only run with that one skipped |
 | A chain's next run (continue-as-new, retry, cron) | created in the close's own transaction and dated at the close's time; its task ids still rise along the chain, drawn from the shard's sequence | started after the close commits and dated at that start, so its started event, its first task and its run timeout are a few milliseconds late, or, after a crash between the two, late by the time the fast path was down. The edge derives a task id from the event's time plus its event id, so a successor dated at the close would carry task ids below the close's (`TestWorkflowContinueAsNewTaskID`); closing this needs an edge task id that rises along a chain. The existing runtime dates its successors after the close too |
 | A schedule's runs in a fast-path namespace | start in that namespace as any run does | start on the existing runtime; moving them to the fast path needs a change to `tokeira-runtime` |
 | A worker endpoint's unanswered Nexus start or cancel | each request times out after `component.nexusoperations.request.timeout` (10 s) and is retried with backoff (`components/nexusoperations/executors.go:222-260, 514-531`) | the task waits for a worker until the operation's own deadline, without an attempt failure; the existing runtime does the same. An external endpoint's request gets v1.31.0's timeout from the shared HTTP client |
@@ -1114,4 +1166,10 @@ worker and recorded, and an unanswered operation timing out; a unit test maps
 an external endpoint's answers. For completion callbacks, a closed run's
 callback delivered, a retryable failure tried again, a delivery a restart cut
 off made by the next open, a `USE_EXISTING` start attaching to the running
-run, and a start dropping the links its Nexus callbacks already carry.
+run, and a start dropping the links its Nexus callbacks already carry. For
+visibility:
+- a run listed open, then closed with its close time and history length;
+- an upserted search attribute and memo found by a query;
+- a signal, which changes nothing visible, not written;
+- a restart writing every run again;
+- a failed apply retried at the next pass without holding up other runs.

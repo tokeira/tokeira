@@ -4538,6 +4538,11 @@ where
             completions: chasm_nexus_client.clone(),
             completion_config: chasm_nexus_config.clone(),
         },
+        tokeira_fastpath::visibility::VisibilityConfig::new(
+            Arc::new(projection_sink()),
+            effective_config.infrastructure.placement.partition_count,
+        ),
+        &visibility_query_store,
         dsql_endpoint.as_deref(),
     )
     .await?

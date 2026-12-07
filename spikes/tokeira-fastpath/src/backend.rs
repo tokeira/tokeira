@@ -62,7 +62,7 @@ use tokeira_runtime::{
     WorkflowActivation, WorkflowClosing, WorkflowNotReady,
     chasm::{
         ChasmEngine, ChasmTimerSweeper, DispatchMultiplexer, NoopVisibilitySink,
-        OutboxRebuildScanner, SideEffectExecutor, TimeoutEvaluator, TypedEngine,
+        OutboxRebuildScanner, SideEffectExecutor, TimeoutEvaluator, TypedEngine, VisibilitySink,
     },
     retry::ActivityFailure,
 };
@@ -88,6 +88,7 @@ use crate::{
     route::unimplemented,
     successor::{self, Continuation},
     update::{UpdateRegistry, UpdateResolution},
+    visibility::{DirtyRuns, VisibilityConfig, VisibilityPass, VisibilityWriter},
     workflow::{
         ActivityDispatch, FailOutcome, FastPathLibrary, WorkflowError, WorkflowRun,
         WorkflowTaskDispatch, activity_dispatch_type, workflow_task_dispatch_type,
@@ -149,6 +150,9 @@ pub struct FastPathConfig {
     /// endpoints, so every operation fails as one whose endpoint does not
     /// exist.
     pub nexus: NexusDeps,
+    /// Where runs' visibility records go ([`crate::visibility`]). Without one,
+    /// nothing is written and list, count and scan find no fast-path run.
+    pub visibility: Option<VisibilityConfig>,
 }
 
 impl std::fmt::Debug for FastPathConfig {
@@ -159,6 +163,7 @@ impl std::fmt::Debug for FastPathConfig {
             .field("store", &self.store)
             .field("namespace_names", &self.namespace_names.is_some())
             .field("nexus", &self.nexus)
+            .field("visibility", &self.visibility)
             .finish_non_exhaustive()
     }
 }
@@ -173,6 +178,7 @@ impl FastPathConfig {
             buffered_queries: BufferedQueryRegistry::default(),
             namespace_names: None,
             nexus: NexusDeps::default(),
+            visibility: None,
         }
     }
 }
@@ -583,6 +589,8 @@ pub struct FastPath {
     cancel: CancellationToken,
     /// Task starts handed off by a poll and not yet finished, for the stall report.
     starting: AtomicUsize,
+    /// See [`FastPathConfig::visibility`].
+    visibility: Option<VisibilityWriter>,
 }
 
 impl std::fmt::Debug for FastPath {
@@ -641,17 +649,25 @@ impl FastPath {
         }))
         .map_err(|e| anyhow!("register the callback executor: {e:?}"))?;
         let nodes: Arc<dyn ChasmNodeRepository> = store.clone();
+        let workflow_archetype = archetype_id_for_fqn(WorkflowRun::FQN);
+        // The engine's visibility hook only notes which runs committed; the
+        // writer builds and applies their images later ([`crate::visibility`]).
+        let visibility = config.visibility.map(|config| {
+            VisibilityWriter::new(config, Arc::new(DirtyRuns::new(workflow_archetype)))
+        });
+        let visibility_hook: Arc<dyn VisibilitySink> = match &visibility {
+            Some(writer) => writer.dirty.clone(),
+            None => Arc::new(NoopVisibilitySink),
+        };
         let engine = Arc::new(ChasmEngine::new(
             nodes.clone(),
             Arc::new(registry.build()),
             mux.clone(),
-            // List and count are out of scope: nothing is projected.
-            Arc::new(NoopVisibilitySink),
+            visibility_hook,
         ));
         let typed = TypedEngine::new(engine.clone());
 
         let mut runs = HashMap::new();
-        let workflow_archetype = archetype_id_for_fqn(WorkflowRun::FQN);
         for (key, root) in store.memory().scan_executions().await? {
             // Callback deliveries are executions of their own archetype.
             if root.metadata.component_type_id != workflow_archetype {
@@ -710,6 +726,7 @@ impl FastPath {
             nexus: config.nexus,
             cancel,
             starting: AtomicUsize::new(0),
+            visibility,
         });
         // The cross-run executor carries its work out through the backend, so
         // the rebuild that hands it the effects the log still holds runs once
@@ -724,7 +741,85 @@ impl FastPath {
         fast.recover_post_close()
             .await
             .context("carry out what closed runs left owed")?;
+        fast.start_visibility();
         Ok((fast, report))
+    }
+
+    /// Note every run for the writer and start its loop. The noted set lives in
+    /// memory, so a change a crash lost is written by this first pass; an image the
+    /// store already holds comes back `Current` and changes nothing.
+    fn start_visibility(self: &Arc<Self>) {
+        let Some(writer) = &self.visibility else {
+            return;
+        };
+        for key in self.runs.read().expect("run index poisoned").values() {
+            writer.dirty.mark(key.clone());
+        }
+        let interval = writer.config.interval;
+        let fast = Arc::downgrade(self);
+        let cancel = self.cancel.clone();
+        tokio::spawn(async move {
+            let mut tick =
+                tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => return,
+                    _ = tick.tick() => {}
+                }
+                let Some(fast) = fast.upgrade() else {
+                    return;
+                };
+                fast.write_visibility().await;
+            }
+        });
+    }
+
+    /// Write the visibility of every run noted since the last pass whose visible
+    /// fields changed ([`crate::visibility`]). The writer's loop calls this once
+    /// per interval; a test calls it to write without waiting.
+    pub async fn write_visibility(&self) -> VisibilityPass {
+        let mut pass = VisibilityPass::default();
+        let Some(writer) = &self.visibility else {
+            return pass;
+        };
+        let (_one_pass, keys) = writer.begin().await;
+        let mut records = Vec::with_capacity(keys.len());
+        for key in keys {
+            let read = self
+                .typed
+                .read(&reference(&key), |c: &WorkflowRun, _| {
+                    Ok((c.state()?, c.history_bytes()?))
+                })
+                .await;
+            let (state, history_bytes) = match read {
+                Ok((Some(state), bytes)) => (state, bytes),
+                // Not started yet: its start transition notes it again.
+                Ok((None, _)) => continue,
+                Err(error) => {
+                    tracing::warn!(?error, ?key, "read a fast-path run for visibility");
+                    continue;
+                }
+            };
+            // The same size the run's workflow tasks and describe report
+            // ([`FastPath::load_run_with_history_size`]).
+            let history_size = i64::try_from(history_bytes).unwrap_or(i64::MAX);
+            let built = tokeira_storage::prepare_workflow_projection(&state, history_size)
+                .and_then(|context| {
+                    writer.record_for(state.transition_seq, state.run_key, context)
+                });
+            match built {
+                Ok(Some((record, fingerprint))) => records.push((key, record, fingerprint)),
+                Ok(None) => pass.unchanged += 1,
+                // Building reads only the run's state, so it would fail again:
+                // the run is not noted again until it next commits.
+                Err(error) => {
+                    tracing::warn!(?error, run_key = %state.run_key.0, "build a fast-path visibility image");
+                }
+            }
+        }
+        writer.apply(records, &mut pass).await;
+        pass
     }
 
     /// Whether `namespace_id`'s workflows run here.

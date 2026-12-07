@@ -17,6 +17,7 @@ use tokeira_fastpath::{
     FaultPlan, MemoryLog,
     backend::{FastPath, FastPathConfig, NexusDeps},
     route::{FastPathRuntime, RoutedRunRepository},
+    visibility::{VisibilityConfig, VisibilityPass},
 };
 use tokeira_kernel::{
     CallbackSpec, CallbackState, CancelRequest, CompletionCallback, ContinueAsNewAdvicePolicy,
@@ -26,6 +27,11 @@ use tokeira_kernel::{
     UpdateProtocolBody, WorkflowCommand, WorkflowIdConflictPolicy, WorkflowIdReusePolicy,
     WorkflowState, WorkflowTaskCompletedRequest, WorkflowTaskCompletionLimits,
     WorkflowTaskFailedCause, WorkflowTaskType, WorkflowTimeoutType,
+};
+use tokeira_projection::{
+    CountWorkflowExecutionsRequest, InMemoryVisibilityStore, ListWorkflowExecutionsRequest,
+    SearchAttrType, VisibilityApi, VisibilityQueryService, VisibilitySink, VisibilityStore,
+    WorkflowExecutionSummary, seed_predefined_search_attributes,
 };
 use tokeira_runtime::{
     ActivityHeartbeatOutcome, ActivityTaskNotFound, ActivityTokenResolutionError,
@@ -42,8 +48,9 @@ use tokeira_runtime::{
 use tokeira_storage::{InMemoryStore, RunRepository};
 use tokeira_types::{
     ActivityTaskToken, ExecutionRef, ExecutionStatus, Memo, NamespaceId, Payload, Payloads,
-    QueueKey, RequestContext, RequestId, RetryPolicy, RunId, RunKey, SearchAttributes, ShardEpoch,
-    TaskKind, TaskQueueName, WorkerIdentity, WorkflowId, WorkflowTaskToken, WorkflowType,
+    QueueKey, RequestContext, RequestId, RetryPolicy, RunId, RunKey, SearchAttrValue,
+    SearchAttributes, ShardEpoch, TaskKind, TaskQueueName, WorkerIdentity, WorkflowId,
+    WorkflowTaskToken, WorkflowType,
 };
 
 const QUEUE: &str = "fastpath-queue";
@@ -3251,4 +3258,227 @@ async fn a_cron_child_waits_for_its_schedule() {
         }
         other => panic!("expected a delayed started event, got {other:?}"),
     }
+}
+/// A fast path whose runs' visibility goes to `store` through the sink the
+/// engine uses for the in-memory store. The writer's own loop waits an hour, so
+/// only a test's `write_visibility` calls write.
+async fn open_visible(log: Arc<MemoryLog>, store: &InMemoryVisibilityStore) -> Arc<FastPath> {
+    let (namespace_id, ..) = ids();
+    // As the engine seeds every namespace: a workflow task's image carries the
+    // predefined `BuildIds`, and the sink refuses an attribute it does not know.
+    seed_predefined_search_attributes(store, namespace_id)
+        .await
+        .unwrap();
+    let mut config = FastPathConfig::new(vec![namespace_id]);
+    let mut visibility = VisibilityConfig::new(Arc::new(VisibilitySink::new(store.clone())), 4);
+    visibility.interval = StdDuration::from_secs(3600);
+    config.visibility = Some(visibility);
+    let (fast, _) = tokio::time::timeout(
+        StdDuration::from_secs(5),
+        FastPath::open(
+            log,
+            Arc::new(FaultPlan::none()),
+            config,
+            HistoryWaitRegistry::default(),
+        ),
+    )
+    .await
+    .expect("open timed out")
+    .unwrap();
+    fast
+}
+
+async fn list(
+    store: &InMemoryVisibilityStore,
+    query: Option<&str>,
+) -> Vec<WorkflowExecutionSummary> {
+    VisibilityQueryService::new(store.clone())
+        .list_workflows(ListWorkflowExecutionsRequest {
+            namespace: ids().0.0.to_string(),
+            query: query.map(str::to_owned),
+            page_size: 100,
+            next_page_token: None,
+        })
+        .await
+        .unwrap()
+        .executions
+}
+
+fn pass(advanced: usize, unchanged: usize, failed: usize) -> VisibilityPass {
+    VisibilityPass {
+        advanced,
+        current: 0,
+        unchanged,
+        failed,
+    }
+}
+
+/// [`start_request`] for another run, `workflow`'s run `run`.
+fn start_request_for(workflow: &str, run: u128, now: OffsetDateTime) -> StartRequest {
+    let mut req = start_request(now);
+    let workflow_id = WorkflowId(workflow.into());
+    let run_id = RunId(tokeira_types::Uuid::from_u128(run));
+    req.run_key = RunKey::derive(req.namespace_id, &workflow_id, run_id);
+    req.workflow_id = workflow_id;
+    req.run_id = run_id;
+    req.first_execution_run_id = Some(run_id);
+    req.original_execution_run_id = Some(run_id);
+    req.request = request(&format!("start-{workflow}"), now);
+    req
+}
+
+// v1.31.0 writes a start record and a close record; the close record carries the
+// history length (visibility_queue_task_executor.go:548-592 @ v1.31.0).
+#[tokio::test]
+async fn a_run_is_listed_open_and_then_closed() {
+    let store = InMemoryVisibilityStore::default();
+    let fast = open_visible(Arc::new(MemoryLog::new()), &store).await;
+    assert!(list(&store, None).await.is_empty());
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert_eq!(fast.write_visibility().await, pass(1, 0, 0));
+    let open = list(&store, Some("ExecutionStatus = 'Running'")).await;
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].workflow_id, "fastpath-workflow");
+    assert_eq!(open[0].close_time, None);
+
+    assert!(matches!(
+        poll(&fast).await,
+        Some(WorkflowActivation::WorkflowTask(_))
+    ));
+    complete(&fast, vec![complete_workflow()]).await;
+    assert_eq!(fast.write_visibility().await, pass(1, 0, 0));
+    let state = fast.load_run(ids().3).await.unwrap().unwrap();
+    let closed = list(&store, Some("ExecutionStatus = 'Completed'")).await;
+    assert_eq!(closed.len(), 1, "{closed:?}");
+    assert_eq!(closed[0].close_time, state.closed_at);
+    assert_eq!(closed[0].history_length, state.last_event_id);
+    assert!(
+        list(&store, Some("ExecutionStatus = 'Running'"))
+            .await
+            .is_empty()
+    );
+    let count = VisibilityQueryService::new(store.clone())
+        .count_workflows(CountWorkflowExecutionsRequest {
+            namespace: ids().0.0.to_string(),
+            query: None,
+            group_by: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(count.total_count, 1);
+}
+
+// v1.31.0 writes when search attributes or the memo change
+// (mutable_state_impl.go:4900, 4928 @ v1.31.0).
+#[tokio::test]
+async fn an_upserted_search_attribute_and_memo_are_found_by_a_query() {
+    let store = InMemoryVisibilityStore::default();
+    store
+        .register_attr(ids().0, "CustomKeyword".into(), SearchAttrType::Keyword)
+        .await
+        .unwrap();
+    let fast = open_visible(Arc::new(MemoryLog::new()), &store).await;
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        poll(&fast).await,
+        Some(WorkflowActivation::WorkflowTask(_))
+    ));
+    complete(
+        &fast,
+        vec![
+            WorkflowCommand::UpsertSearchAttributes(SearchAttributes(BTreeMap::from([(
+                "CustomKeyword".to_owned(),
+                SearchAttrValue::Keyword("blue".into()),
+            )]))),
+            WorkflowCommand::UpsertMemo(Memo(BTreeMap::from([(
+                "note".to_owned(),
+                Payload::new(b"hello".to_vec()),
+            )]))),
+        ],
+    )
+    .await;
+    assert_eq!(fast.write_visibility().await, pass(1, 0, 0));
+    let found = list(&store, Some("CustomKeyword = 'blue'")).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        found[0].memo.0.get("note"),
+        Some(&Payload::new(b"hello".to_vec()))
+    );
+    assert!(list(&store, Some("CustomKeyword = 'red'")).await.is_empty());
+}
+
+// A signal changes nothing a list shows, and v1.31.0 writes no record for it.
+#[tokio::test]
+async fn a_transition_that_changes_nothing_visible_is_not_written() {
+    let store = InMemoryVisibilityStore::default();
+    let fast = open_visible(Arc::new(MemoryLog::new()), &store).await;
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert_eq!(fast.write_visibility().await, pass(1, 0, 0));
+    fast.signal(ids().3, signal_request("signal-1"))
+        .await
+        .unwrap();
+    assert_eq!(fast.write_visibility().await, pass(0, 1, 0));
+    assert_eq!(fast.write_visibility().await, pass(0, 0, 0));
+}
+
+// The noted runs are memory; open notes every run again, so a crash loses no
+// visibility change.
+#[tokio::test]
+async fn a_restart_writes_every_run_again() {
+    let log = Arc::new(MemoryLog::new());
+    let lost = InMemoryVisibilityStore::default();
+    let fast = open_visible(log.clone(), &lost).await;
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    drop(fast);
+    assert!(list(&lost, None).await.is_empty());
+
+    let store = InMemoryVisibilityStore::default();
+    let fast = open_visible(log, &store).await;
+    assert_eq!(fast.write_visibility().await, pass(1, 0, 0));
+    assert_eq!(list(&store, None).await.len(), 1);
+}
+
+// A failed apply fails only its run, and the run is tried again at the next pass.
+#[tokio::test]
+async fn a_failed_apply_is_retried_without_holding_up_other_runs() {
+    let store = InMemoryVisibilityStore::default();
+    let fast = open_visible(Arc::new(MemoryLog::new()), &store).await;
+    let now = OffsetDateTime::now_utc();
+    fast.start(start_request(now)).await.unwrap();
+    assert!(matches!(
+        poll(&fast).await,
+        Some(WorkflowActivation::WorkflowTask(_))
+    ));
+    // The sink refuses an attribute the namespace does not know.
+    complete(
+        &fast,
+        vec![WorkflowCommand::UpsertSearchAttributes(SearchAttributes(
+            BTreeMap::from([(
+                "LateKeyword".to_owned(),
+                SearchAttrValue::Keyword("x".into()),
+            )]),
+        ))],
+    )
+    .await;
+    fast.start(start_request_for("other-workflow", 7, now))
+        .await
+        .unwrap();
+    assert_eq!(fast.write_visibility().await, pass(1, 0, 1));
+    assert_eq!(list(&store, None).await.len(), 1);
+    assert_eq!(fast.write_visibility().await, pass(0, 0, 1));
+
+    store
+        .register_attr(ids().0, "LateKeyword".into(), SearchAttrType::Keyword)
+        .await
+        .unwrap();
+    assert_eq!(fast.write_visibility().await, pass(1, 0, 0));
+    assert_eq!(list(&store, Some("LateKeyword = 'x'")).await.len(), 1);
 }

@@ -32,7 +32,9 @@ use tokeira_fastpath::{
     FaultPlan, Log, MemoryLog,
     backend::{FastPath, FastPathConfig, NamespaceSelection, NexusDeps},
     route::{FastPathRuntime, RoutedRunRepository, RoutedRuntime},
+    visibility::VisibilityConfig,
 };
+use tokeira_projection::VisibilityStore;
 use tokeira_runtime::{BufferedQueryRegistry, NexusNamespaceResolver};
 use tokeira_storage::RunRepository;
 
@@ -67,6 +69,11 @@ pub(crate) struct FastPathEdge {
 /// names namespaces with, for the same events. `nexus` is what the runtime's
 /// Nexus calls go through: its endpoints, clients, worker task broker and
 /// callback listener, so a fast-path run's operations reach the same places.
+/// `visibility` is the engine's projection sink and partition count: runs'
+/// records go through it to the store the edge's one query service reads, so
+/// list, count and scan find fast-path runs beside the existing path's.
+/// `visibility_store` is that store, for the named namespaces' predefined
+/// search attributes.
 #[allow(clippy::too_many_arguments)] // spike wiring: each is an engine handle
 pub(crate) async fn open(
     runtime: Arc<dyn WorkflowRuntimeApi>,
@@ -76,6 +83,8 @@ pub(crate) async fn open(
     buffered_queries: BufferedQueryRegistry,
     namespace_names: Arc<dyn NexusNamespaceResolver>,
     nexus: NexusDeps,
+    visibility: VisibilityConfig,
+    visibility_store: &dyn VisibilityStore,
     engine_dsql_endpoint: Option<&str>,
 ) -> Result<Option<FastPathEdge>> {
     let names: Vec<String> = std::env::var(NAMESPACES)
@@ -97,6 +106,17 @@ pub(crate) async fn open(
                     .insert(ResolvedNamespace::active(name.clone()))
                     .await?;
             }
+            // `RegisterNamespace` gives a namespace the predefined search
+            // attributes; one registered here by name gets them the same way.
+            // The sink refuses an image with an attribute the namespace does not
+            // know, so without them a run's first upsert of one would never
+            // become visible. Seeding is an idempotent upsert.
+            tokeira_projection::seed_predefined_search_attributes(
+                visibility_store,
+                namespace_id_for(name),
+            )
+            .await
+            .with_context(|| format!("seed the predefined search attributes of {name}"))?;
         }
         NamespaceSelection::Only(names.iter().map(|name| namespace_id_for(name)).collect())
     };
@@ -107,6 +127,7 @@ pub(crate) async fn open(
     config.buffered_queries = buffered_queries;
     config.namespace_names = Some(namespace_names);
     config.nexus = nexus;
+    config.visibility = Some(visibility);
     let (fast, report) = FastPath::open(log, faults, config, waits).await?;
     tracing::info!(
         namespaces = ?names,

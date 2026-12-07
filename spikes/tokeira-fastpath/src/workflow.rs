@@ -1406,17 +1406,32 @@ impl RootComponent for WorkflowRun {
     }
 }
 
-// List and count are out of the spike's scope: the component contributes no
-// visibility, and the engine's visibility sink is never asked to project it.
+// A run's visibility record is built from its kernel state by the fast path's
+// writer (`crate::visibility`), with the existing path's own image builder, so the
+// component's CHASM search attributes stay empty.
 impl SearchAttributeProvider for WorkflowRun {
     fn search_attributes(&self) -> SearchAttributes {
         Vec::new()
     }
 }
 
+// The engine hands a component's snapshot to its visibility hook after every
+// commit, and only when there is one. The fast path's hook takes it as the note
+// that the run committed (`crate::visibility::DirtyRuns`) and ignores its fields,
+// so the snapshot is empty: building a real one here would decode the run's state
+// on every request for nothing.
 impl VisibilityContributor for WorkflowRun {
     fn visibility_snapshot(&self) -> Option<VisibilitySnapshot> {
-        None
+        Some(VisibilitySnapshot {
+            status_keyword: String::new(),
+            lifecycle_state: self.lifecycle(),
+            execution_type: None,
+            task_queue: None,
+            start_time_unix_nanos: None,
+            close_time_unix_nanos: None,
+            search_attributes: Default::default(),
+            memo: Default::default(),
+        })
     }
 }
 

@@ -4760,6 +4760,7 @@ impl WorkflowService {
             },
         )
         .await
+        .map_err(public_start_error)
     }
 
     pub async fn signal_workflow_execution(
@@ -6823,6 +6824,7 @@ impl WorkflowService {
             },
         )
         .await
+        .map_err(public_start_error)
     }
 
     /// Execute the composed Update-with-Start: exactly `[Start, Update]`
@@ -6953,11 +6955,11 @@ impl WorkflowService {
                         Ok(MultiOperationError::UpdateFailed { started, source }) => Ok(
                             ExecuteMultiOperationOutcome::Failed(MultiOperationFailure::Update {
                                 started,
-                                error: map_update_lifecycle_error(
+                                error: public_start_error(map_update_lifecycle_error(
                                     source,
                                     &req.namespace,
                                     &workflow_id,
-                                ),
+                                )),
                             }),
                         ),
                         // Anything else is a plain edge failure with no
@@ -6969,6 +6971,7 @@ impl WorkflowService {
             },
         )
         .await
+        .map_err(public_start_error)
     }
 
     // ── Activity endpoints ──
@@ -9789,6 +9792,20 @@ fn pinned_override_ref(
     Some((version.deployment_name.clone(), version.build_id.clone()))
 }
 
+// Backend diagnostics can contain storage identities. The hash correlates the
+// masked error with its server log without changing the classified status
+// (`common/rpc/interceptor/mask_internal_error.go` and `common/util.go @ v1.31.0`).
+fn public_start_error(error: EdgeError) -> EdgeError {
+    match error {
+        EdgeError::Internal(message) => {
+            let hash = format!("{:08x}", tokeira_runtime::fingerprint32(message.as_bytes()));
+            tracing::warn!(%message, %hash, "workflow start failed");
+            EdgeError::Internal(format!("something went wrong, please retry ({hash})"))
+        }
+        error => error,
+    }
+}
+
 fn map_workflow_deletion_error(
     error: anyhow::Error,
     namespace: &str,
@@ -10163,6 +10180,46 @@ pub fn not_wired_runtime() -> anyhow::Error {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn start_internal_errors_hide_storage_identifiers_without_changing_status() {
+        let original = "run-key=private bundle=17 shard=4 store-reason";
+        let expected = format!(
+            "something went wrong, please retry ({:08x})",
+            tokeira_runtime::fingerprint32(original.as_bytes())
+        );
+        assert_eq!(expected, "something went wrong, please retry (a0df9fde)");
+        let error = super::public_start_error(crate::EdgeError::Internal(original.into()));
+        assert!(matches!(error, crate::EdgeError::Internal(ref message) if message == &expected));
+        let status = tonic::Status::from(error);
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(status.message(), expected);
+        for identifier in ["run-key", "private", "bundle=17", "shard=4", "store-reason"] {
+            assert!(!status.message().contains(identifier));
+        }
+        assert!(
+            matches!(super::public_start_error(crate::EdgeError::BadRequest("invalid policy".into())),
+            crate::EdgeError::BadRequest(message) if message == "invalid policy")
+        );
+    }
+
+    #[test]
+    fn start_owner_errors_preserve_the_routing_contract() {
+        let error = || crate::EdgeError::NotShardOwner {
+            bundle_id: tokeira_types::ShardId(4),
+            current_epoch: tokeira_types::ShardEpoch(11),
+            current_owner_node_id: None,
+        };
+        let expected = tonic::Status::from(error());
+        let status = tonic::Status::from(super::public_start_error(error()));
+        assert_eq!(status.code(), tonic::Code::Aborted);
+        assert_eq!(status.message(), expected.message());
+        assert_eq!(status.metadata().get("tokeira-bundle-id").unwrap(), "4");
+        assert_eq!(
+            status.metadata().get("tokeira-current-epoch").unwrap(),
+            "11"
+        );
+    }
+
     mod retry_defaults_tests;
     use std::{collections::BTreeMap, sync::Arc};
 

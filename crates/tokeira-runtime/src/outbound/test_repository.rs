@@ -27,6 +27,11 @@ use tokeira_types::{
 pub(super) struct Repository {
     pub(super) inner: InMemoryStore,
     pub(super) refuse_pair: AtomicBool,
+    pub(super) child_pair_calls: AtomicUsize,
+    pub(super) hold_child_pair: AtomicBool,
+    pub(super) child_pair_entered: tokio::sync::Notify,
+    pub(super) child_pair_release: tokio::sync::Notify,
+    pub(super) contender_pair: Mutex<Option<(Transition, Transition)>>,
     pub(super) fail_reset: AtomicBool,
     pub(super) lose_publication_reply: AtomicBool,
     pub(super) lose_outbound_reply: AtomicU8,
@@ -269,6 +274,60 @@ impl RunRepository for Repository {
         self.outbound_committed.notify_one();
         if bit != 0 && self.lose_outbound_reply.fetch_and(!bit, Ordering::SeqCst) & bit != 0 {
             bail!("injected lost outbound commit reply");
+        }
+        Ok(result)
+    }
+
+    async fn commit_outbound_transition_pair(
+        &self,
+        run_key: RunKey,
+        closing: Transition,
+        successor_run_key: RunKey,
+        successor: Transition,
+        guard: tokeira_storage::DeliveryGuard,
+        source_fence: WriteFence,
+        fence: WriteFence,
+    ) -> Result<PairCommitResult> {
+        self.child_pair_calls.fetch_add(1, Ordering::SeqCst);
+        if self.hold_child_pair.swap(false, Ordering::SeqCst) {
+            self.child_pair_entered.notify_one();
+            self.child_pair_release.notified().await;
+        }
+        if self.refuse_pair.load(Ordering::SeqCst) {
+            return Ok(PairCommitResult::SizeRefused);
+        }
+        if self.fail_outbound_before.fetch_and(!1, Ordering::SeqCst) & 1 != 0 {
+            bail!("injected interruption before outbound pair commit");
+        }
+        let contender = self.contender_pair.lock().unwrap().take();
+        if let Some((close, start)) = contender {
+            assert!(matches!(
+                self.inner
+                    .commit_transition_pair(
+                        close.next_state.run_key,
+                        close,
+                        start.next_state.run_key,
+                        start,
+                        fence.clone()
+                    )
+                    .await?,
+                PairCommitResult::Applied { .. }
+            ));
+        }
+        let result = self
+            .inner
+            .commit_outbound_transition_pair(
+                run_key,
+                closing,
+                successor_run_key,
+                successor,
+                guard,
+                source_fence,
+                fence,
+            )
+            .await?;
+        if self.lose_outbound_reply.fetch_and(!1, Ordering::SeqCst) & 1 != 0 {
+            bail!("injected lost outbound pair reply");
         }
         Ok(result)
     }

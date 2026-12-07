@@ -610,6 +610,43 @@ where
         Ok(result)
     }
 
+    async fn commit_outbound_transition_pair(
+        &self,
+        run_key: RunKey,
+        closing: Transition,
+        successor_run_key: RunKey,
+        successor: Transition,
+        guard: tokeira_storage::DeliveryGuard,
+        source_fence: WriteFence,
+        fence: WriteFence,
+    ) -> Result<PairCommitResult> {
+        let closing_last = closing.history_events.last().map(|event| event.event_id);
+        let successor_last = successor.history_events.last().map(|event| event.event_id);
+        let result = self
+            .inner
+            .commit_outbound_transition_pair(
+                run_key,
+                closing,
+                successor_run_key,
+                successor,
+                guard,
+                source_fence,
+                fence,
+            )
+            .await?;
+        // Both histories are durable before either waiter wakes. Conflicts and
+        // size refusals publish nothing and must not announce uncommitted events.
+        if matches!(result, PairCommitResult::Applied { .. }) {
+            if let Some(last_event_id) = closing_last {
+                self.waits.notify(run_key, last_event_id).await;
+            }
+            if let Some(last_event_id) = successor_last {
+                self.waits.notify(successor_run_key, last_event_id).await;
+            }
+        }
+        Ok(result)
+    }
+
     async fn commit_transition_for_bundle(
         &self,
         run_key: RunKey,
@@ -1079,6 +1116,124 @@ mod tests {
                 .expect("commit pinned start"),
             CommitResult::Applied { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn guarded_child_pair_notifies_both_histories_only_after_application() {
+        let inner = Arc::new(InMemoryStore::default());
+        let waits = HistoryWaitRegistry::default();
+        let repo = HistoryNotifyingRepository::new(inner.clone(), waits.clone());
+        let namespace = NamespaceId::new();
+        let version = WorkerDeploymentVersionKey {
+            deployment_name: DeploymentName("deployment".into()),
+            build_id: BuildId("build".into()),
+        };
+        let start = pinned_start_transition(namespace, &version);
+        let old = start.next_state.clone();
+        inner
+            .commit_transition(old.run_key, start, WriteFence::Unfenced)
+            .await
+            .unwrap();
+        let mut source = pinned_start_transition(namespace, &version);
+        source.next_state.workflow_id = WorkflowId("parent".into());
+        source.next_state.children.insert(
+            old.workflow_id.clone(),
+            tokeira_kernel::ChildWorkflowState {
+                child_workflow_id: old.workflow_id.clone(),
+                namespace_id: namespace,
+                namespace: None,
+                workflow_type: old.workflow_type.clone(),
+                header: None,
+                child_run_id: None,
+                initiated_event_id: 1,
+                started_event_id: None,
+                parent_close_policy: tokeira_kernel::ParentClosePolicy::Terminate,
+            },
+        );
+        let row = tokeira_storage::derive_operations(&source.next_state, ShardId(0))
+            .unwrap()
+            .remove(0);
+        inner
+            .commit_transition(source.next_state.run_key, source, WriteFence::Unfenced)
+            .await
+            .unwrap();
+        let successor = pinned_start_transition(namespace, &version);
+        let new = successor.next_state.run_key;
+        let closing = BasicKernel
+            .apply(
+                LoadedRun::Existing(old.clone()),
+                Command::WorkflowExecutionTimedOut(WorkflowExecutionTimedOutRequest {
+                    timeout_type: WorkflowTimeoutType::RunTimeout,
+                    retry_state: RetryState::InProgress,
+                    new_execution_run_id: Some(successor.next_state.run_id),
+                    now: old.started_at + Duration::seconds(10),
+                }),
+            )
+            .unwrap();
+        let last_old = closing.history_events.last().unwrap().event_id;
+        let last_new = successor.history_events.last().unwrap().event_id;
+        let mut old_waiter = waits.receiver(old.run_key, old.last_event_id).await;
+        let mut new_waiter = waits.receiver(new, 0).await;
+        let guard = tokeira_storage::DeliveryGuard::ChildStart {
+            incarnation: row.incarnation,
+            expected_current: Some(old.run_key),
+        };
+        assert!(
+            repo.commit_outbound_transition_pair(
+                old.run_key,
+                closing.clone(),
+                old.run_key,
+                successor.clone(),
+                guard,
+                WriteFence::Unfenced,
+                WriteFence::Unfenced
+            )
+            .await
+            .is_err()
+        );
+        assert!(!old_waiter.has_changed().unwrap());
+        assert!(!new_waiter.has_changed().unwrap());
+        assert!(matches!(
+            repo.commit_outbound_transition_pair(
+                old.run_key,
+                closing,
+                new,
+                successor,
+                guard,
+                WriteFence::Unfenced,
+                WriteFence::Unfenced
+            )
+            .await
+            .unwrap(),
+            PairCommitResult::Applied { .. }
+        ));
+        assert_eq!(*old_waiter.borrow_and_update(), last_old);
+        assert_eq!(*new_waiter.borrow_and_update(), last_new);
+        assert_eq!(
+            inner
+                .read_history_event(old.run_key, last_old)
+                .await
+                .unwrap()
+                .unwrap()
+                .event_id,
+            last_old
+        );
+        assert_eq!(
+            inner
+                .read_history_event(new, last_new)
+                .await
+                .unwrap()
+                .unwrap()
+                .event_id,
+            last_new
+        );
+        assert_eq!(
+            inner
+                .find_latest_run(namespace, &old.workflow_id)
+                .await
+                .unwrap(),
+            Some(new)
+        );
     }
 
     #[tokio::test]

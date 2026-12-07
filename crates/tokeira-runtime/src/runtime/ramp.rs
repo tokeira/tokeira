@@ -1,4 +1,4 @@
-//! Deterministic workflow-ID selection for Worker Deployment ramps.
+//! Deterministic workflow-ID selection for Worker Deployment ramps and shared fingerprints.
 //!
 //! The sending node, receiving node, and task-start path must select the same
 //! target from the same routing config; this threshold is computed, never stored.
@@ -66,7 +66,8 @@ pub(super) fn threshold(workflow_id: &str) -> f64 {
 ///
 /// All arithmetic wraps at 32 bits, including the length, matching go-farm
 /// v0.0.0-20240924180020-3414d57e47da independently of host endianness or CPU.
-pub(super) fn fingerprint32(mut bytes: &[u8]) -> u32 {
+/// Also used for frontend error correlation (`common/util.go @ v1.31.0`).
+pub fn fingerprint32(mut bytes: &[u8]) -> u32 {
     let len = bytes.len();
     match len {
         0..=4 => {

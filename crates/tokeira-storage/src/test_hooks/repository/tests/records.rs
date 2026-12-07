@@ -321,3 +321,40 @@ async fn missing_lane_submitter_remains_missing_in_the_store_record() {
     .unwrap();
     assert_eq!(hook.entries.lock().unwrap()[0].origin, None);
 }
+
+#[tokio::test]
+async fn guarded_child_pair_receipt_declares_and_applies_both_destinations() {
+    let (store, repo, hook) = fixture();
+    let (source, old, closing, successor, guard) =
+        crate::child_replacement_test_support::seed(&store)
+            .await
+            .unwrap();
+    let child = successor.next_state.run_key;
+    in_task(
+        TaskKey::root("child-pair"),
+        repo.commit_outbound_transition_pair(
+            old.run_key,
+            closing,
+            child,
+            successor,
+            guard,
+            WriteFence::Unfenced,
+            WriteFence::Unfenced,
+        ),
+    )
+    .await
+    .unwrap();
+    let receipt = hook.last();
+    let mut declared = receipt.declared_runs.clone();
+    declared.sort();
+    let mut wanted = vec![old.run_key, child];
+    wanted.sort();
+    assert_eq!(declared, wanted);
+    let mut applied: Vec<_> = receipt.applied_runs.iter().map(|run| run.run).collect();
+    applied.sort();
+    assert_eq!(applied, wanted);
+    assert!(!receipt.declared_runs.contains(&source.run_key));
+    let completions = hook.completions.lock().unwrap();
+    let (call, _) = completions.last().unwrap();
+    assert!(call.resources.contains(&ResourceKey::Run(source.run_key)));
+}

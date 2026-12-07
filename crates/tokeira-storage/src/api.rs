@@ -1156,6 +1156,36 @@ pub trait RunRepository: Send + Sync {
             "atomic successor commits are not implemented by this repository"
         ))
     }
+    /// Atomically replace a destination while validating its outbound source.
+    ///
+    /// The pair has the same requirements as `commit_transition_pair`; source
+    /// authority and its fence are checked in the transaction publishing both runs.
+    /// Both dedupe records retain the operation provenance. An exact redelivery is
+    /// duplicate even after confirmation retires the source operation. A refused
+    /// guard, stale fence, moved pointer or size refusal publishes neither run.
+    async fn commit_outbound_transition_pair(
+        &self,
+        run_key: RunKey,
+        closing: Transition,
+        successor_run_key: RunKey,
+        successor: Transition,
+        guard: crate::DeliveryGuard,
+        source_fence: WriteFence,
+        fence: WriteFence,
+    ) -> Result<PairCommitResult> {
+        let _ = (
+            run_key,
+            closing,
+            successor_run_key,
+            successor,
+            guard,
+            source_fence,
+            fence,
+        );
+        Err(anyhow!(
+            "guarded atomic successor commits are not implemented by this repository"
+        ))
+    }
     /// Required outbound-format gate, checked before runtime construction.
     fn outbound_ready(&self) -> bool {
         true
@@ -3403,6 +3433,28 @@ where
     ) -> Result<PairCommitResult> {
         (**self)
             .commit_transition_pair(run_key, closing, successor_run_key, successor, fence)
+            .await
+    }
+    async fn commit_outbound_transition_pair(
+        &self,
+        run_key: RunKey,
+        closing: Transition,
+        successor_run_key: RunKey,
+        successor: Transition,
+        guard: crate::DeliveryGuard,
+        source_fence: WriteFence,
+        fence: WriteFence,
+    ) -> Result<PairCommitResult> {
+        (**self)
+            .commit_outbound_transition_pair(
+                run_key,
+                closing,
+                successor_run_key,
+                successor,
+                guard,
+                source_fence,
+                fence,
+            )
             .await
     }
     fn placement_ready(&self) -> bool {

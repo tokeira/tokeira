@@ -86,3 +86,6 @@ pub use workflow_dispatch::*;
 
 mod legacy_workflow_backlog;
 pub use legacy_workflow_backlog::{LEGACY_WORKFLOW_KEYS, WorkflowBacklogDisposal};
+
+#[cfg(test)]
+mod child_replacement_test_support;

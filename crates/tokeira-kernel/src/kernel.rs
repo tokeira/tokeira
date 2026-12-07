@@ -906,6 +906,16 @@ impl BasicKernel {
             // not reserve an inline first-WFT worker.
             eager_execution_accepted: false,
         });
+        // Every started event records its request for Describe and subsequent
+        // start deduplication (service/history/workflow/mutable_state_impl.go:2795-2796 @ v1.31.0).
+        builder.state.request_id_infos.insert(
+            req.request.request_id.0.clone(),
+            RequestIdInfo {
+                event_id: builder.state.last_event_id,
+                event_type: EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+                buffered: false,
+            },
+        );
         builder.emit(HistoryEventKind::WorkflowExecutionSignaled {
             signal_name: req.signal_name,
             input: req.signal_input,

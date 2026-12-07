@@ -1725,3 +1725,64 @@ async fn query_paused_workflow_returns_rejection_via_grpc() {
         "rejected query must not carry a result"
     );
 }
+
+#[tokio::test]
+async fn signal_with_start_request_is_exposed_by_describe_and_later_start() {
+    let grpc = build_grpc(Arc::new(InMemoryStore::default())).await;
+    let start = workflowservice::StartWorkflowExecutionRequest {
+        namespace: "default".into(),
+        workflow_id: "signal-start-request".into(),
+        workflow_type: Some(tokeira_proto::common::WorkflowType {
+            name: "example".into(),
+        }),
+        task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
+            name: "queue".into(),
+            ..Default::default()
+        }),
+        request_id: "signal-start-request".into(),
+        ..Default::default()
+    };
+    let created = grpc
+        .signal_with_start_workflow_execution(Request::new(
+            workflowservice::SignalWithStartWorkflowExecutionRequest {
+                namespace: start.namespace.clone(),
+                workflow_id: start.workflow_id.clone(),
+                workflow_type: start.workflow_type.clone(),
+                task_queue: start.task_queue.clone(),
+                request_id: start.request_id.clone(),
+                signal_name: "initial".into(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let described = grpc
+        .describe_workflow_execution(Request::new(
+            workflowservice::DescribeWorkflowExecutionRequest {
+                namespace: start.namespace.clone(),
+                execution: Some(tokeira_proto::common::WorkflowExecution {
+                    workflow_id: start.workflow_id.clone(),
+                    run_id: created.run_id.clone(),
+                }),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let extended = described.workflow_extended_info.unwrap();
+    let info = &extended.request_id_infos[&start.request_id];
+    assert_eq!(info.event_id, 1);
+    assert_eq!(
+        info.event_type,
+        enums::EventType::WorkflowExecutionStarted as i32
+    );
+    assert!(!info.buffered);
+    let retried = grpc
+        .start_workflow_execution(Request::new(start))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(retried.run_id, created.run_id);
+    assert!(retried.started);
+}

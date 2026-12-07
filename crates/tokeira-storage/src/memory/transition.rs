@@ -337,6 +337,7 @@ impl InMemoryStore {
         closing: Transition,
         successor_run_key: RunKey,
         successor: Transition,
+        guard: Option<(crate::DeliveryGuard, WriteFence)>,
         fence: WriteFence,
     ) -> Result<PairCommitResult> {
         crate::api::validate_transition_pair(run_key, &closing, successor_run_key, &successor)?;
@@ -350,6 +351,50 @@ impl InMemoryStore {
         fence.ensure_home(home)?;
         store.check_fence(&fence)?;
         pair_checkpoint(&mut store, 1)?;
+        if let Some((authority, source_fence)) = &guard {
+            store.check_fence(source_fence)?;
+            // Provenance proves this exact pair already published. Confirmation
+            // may have retired its operation and moved the pointer since then.
+            if let Some(incarnation) = authority.operation() {
+                if let Some(source) = store.runs.get(&incarnation.key.source_run) {
+                    source_fence.ensure_home(tokeira_types::execution_home_bundle(
+                        source.namespace_id.0.as_bytes(),
+                        source.workflow_id.0.as_bytes(),
+                        Self::effective_shard_count(&store),
+                    ))?;
+                }
+                if [&closing, &successor].into_iter().all(|transition| {
+                    let state = &transition.next_state;
+                    !transition.request_dedupe_ops.is_empty()
+                        && transition.request_dedupe_ops.iter().all(|op| {
+                            store
+                                .request_dedupe
+                                .get(&(
+                                    state.namespace_id,
+                                    state.workflow_id.0.clone(),
+                                    op.request_id.0.clone(),
+                                ))
+                                .is_some_and(|record| {
+                                    record.run_key == state.run_key
+                                        && record.run_id == state.run_id
+                                        && record
+                                            .outbound_origin
+                                            .as_ref()
+                                            .is_some_and(|origin| origin.incarnation == incarnation)
+                                })
+                        })
+                }) {
+                    return Ok(PairCommitResult::Duplicate);
+                }
+            }
+            super::outbound::validate_guard(
+                &store,
+                *authority,
+                source_fence,
+                &successor.next_state,
+            )?;
+        }
+
         if super::preparation::target_is_preparing(&store, successor_run_key) {
             return Err(
                 crate::RecoveryError::InvalidPreparation("successor is being prepared").into(),
@@ -377,9 +422,15 @@ impl InMemoryStore {
         }
         super::successor::guard_pointer(&store, &successor.next_state)?;
         pair_checkpoint(&mut store, 4)?;
-        let closing = prepare(&store, run_key, closing)?;
+        let mut closing = prepare(&store, run_key, closing)?;
         pair_checkpoint(&mut store, 5)?;
-        let successor = prepare(&store, successor_run_key, successor)?;
+        let mut successor = prepare(&store, successor_run_key, successor)?;
+        let origin = guard
+            .as_ref()
+            .and_then(|(guard, _)| guard.operation())
+            .map(|incarnation| tokeira_kernel::OutboundOrigin { incarnation });
+        closing.outbound_origin = origin;
+        successor.outbound_origin = origin;
         validate_activity_batch([&closing, &successor].into_iter())?;
         pair_checkpoint(&mut store, 6)?;
         // Publication cannot fail or yield. Both complete write sets have been

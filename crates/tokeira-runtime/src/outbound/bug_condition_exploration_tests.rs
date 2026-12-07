@@ -1960,3 +1960,6 @@ proptest! {
         })?;
     }
 }
+
+#[path = "child_replacement_tests.rs"]
+mod child_replacement_tests;

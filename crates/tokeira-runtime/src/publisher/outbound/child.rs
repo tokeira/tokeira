@@ -300,6 +300,15 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 anyhow::bail!("current child execution is temporarily unavailable");
             };
             if existing.is_open() && reuse_policy == WorkflowIdReusePolicy::TerminateIfRunning {
+                // Temporal's start-child task retains the parent's lock while
+                // start tries to acquire the incumbent lock. Its BUSY_WORKFLOW
+                // refusal retries until the parent closes, then skips the child
+                // (service/history/transfer_queue_active_task_executor.go:774-837, 1032-1054;
+                // service/history/workflow/cache/cache.go:318-348 @ v1.31.0).
+                anyhow::ensure!(
+                    current != source.run_key,
+                    "child start is waiting for its parent"
+                );
                 self.destination(
                     current,
                     (namespace_id, child_workflow_id),
@@ -309,8 +318,24 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     owner,
                 )
                 .await?;
-                // Yield to discovery after one side effect. A retry revalidates
-                // both the original source and the current execution pointer.
+                if let LoadedRun::Existing(child) = self.repo.load_outbound_source(target).await? {
+                    self.verify_child_start(&source, initiating_event, &seed, &child, &row)
+                        .await?;
+                    return self
+                        .confirm_child(
+                            &row,
+                            &attempt,
+                            owner,
+                            child_workflow_id.clone(),
+                            ChildStartResult::Started {
+                                child_run_id: seed.child_run_id,
+                                workflow_type: workflow_type.clone(),
+                            },
+                        )
+                        .await;
+                }
+                // Only a size refusal leaves the terminate without a child. A
+                // fresh discovery also resumes this state after a release cutover.
                 return Ok(());
             }
             let denied = existing.is_open()

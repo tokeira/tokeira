@@ -367,7 +367,7 @@ pub(super) fn purge_pinned(store: &StoreState, run: RunKey) -> Result<bool> {
     }))
 }
 
-fn validate_guard(
+pub(super) fn validate_guard(
     store: &StoreState,
     guard: DeliveryGuard,
     source_fence: &WriteFence,

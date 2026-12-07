@@ -376,7 +376,7 @@ pub(super) fn before_tests(text: &str) -> &str {
 /// a deletion's first transaction, and a takeover's recovery switch. A new
 /// writer fails the audit until its fence is checked and it is listed here.
 const FENCED_WRITERS: [(&str, usize); 9] = [
-    ("lane.rs", 5),
+    ("lane.rs", 8),
     ("outbound/successor.rs", 4),
     ("publisher/outbound/close.rs", 2),
     ("publisher/outbound.rs", 1),
@@ -409,6 +409,7 @@ fn every_runtime_write_takes_its_fence_from_the_ownership_state() {
         let count = [
             ".commit_transition(",
             ".commit_transition_pair(",
+            ".commit_outbound_transition_pair(",
             ".commit_transition_for_bundle(",
             ".delete_run_for_bundle(",
             ".materialize_reset_successor(",

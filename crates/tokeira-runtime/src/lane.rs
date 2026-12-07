@@ -357,6 +357,26 @@ impl SubmitReservation {
             .await
     }
 
+    /// Keep the incumbent's lane ownership through both runs' post-commit effects.
+    /// The second result carries the exact new image, or none for a refused pair
+    /// or the explicitly selected size fallback.
+    pub(crate) async fn submit_replacement(
+        self,
+        command: Command,
+        replacement: Command,
+        reserve_poller: bool,
+    ) -> Result<(CommitResult, Option<Box<tokeira_kernel::WorkflowState>>)> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let (replacement_tx, replacement_rx) = oneshot::channel();
+        let mut message = LaneMessage::new(self.lane_id, self.run_key, command, reply_tx);
+        message.reserve_poller = reserve_poller;
+        message.replacement = Some(Box::new(replacement));
+        message.replacement_reply = Some(replacement_tx);
+        self.enqueue(LaneItem::Command(message));
+        let result = reply_rx.await??;
+        Ok((result, replacement_rx.await?))
+    }
+
     /// Carry owner validation with a start while preserving ordinary lane admission.
     pub(crate) async fn submit_checked_start(
         self,
@@ -422,10 +442,12 @@ impl LaneHandle {
         run_key: RunKey,
         command: Command,
         submission: OutboundSubmission,
+        replacement: Option<Box<Command>>,
     ) -> Result<CommitResult> {
         let (reply, received) = oneshot::channel();
         let mut message = LaneMessage::new(self.lane_id, run_key, command, reply);
         message.outbound = Some(submission);
+        message.replacement = replacement;
         self.send(message, received).await
     }
 
@@ -622,6 +644,8 @@ struct LaneMessage {
     /// A start asking its lane for a parked poll (`reserved-poll-handoff`).
     reserve_poller: bool,
     successor_plan: Option<SuccessorPlan>,
+    replacement: Option<Box<Command>>,
+    replacement_reply: Option<oneshot::Sender<Option<Box<tokeira_kernel::WorkflowState>>>>,
     outbound: Option<OutboundSubmission>,
     observed: Option<ObservedSubmission>,
     activity_timeout: Option<crate::activity_timeout::ActivityTimeoutCheck>,
@@ -650,6 +674,8 @@ impl LaneMessage {
             origin: tokeira_storage::test_hooks::current_task().map(|task| task.key().clone()),
             reserve_poller: false,
             successor_plan: None,
+            replacement: None,
+            replacement_reply: None,
             outbound: None,
             observed: None,
             activity_timeout: None,
@@ -1415,7 +1441,14 @@ async fn run_activation_with_cache<K, R, P, C>(
             // it: until then the poll takes other work, so a start waiting behind
             // a busy lane holds none.
             let reserved_poller = if message.reserve_poller {
-                reserve_start_poller(publisher, &mut message.command).await
+                reserve_start_poller(
+                    publisher,
+                    message
+                        .replacement
+                        .as_deref_mut()
+                        .unwrap_or(&mut message.command),
+                )
+                .await
             } else {
                 None
             };
@@ -1426,7 +1459,7 @@ async fn run_activation_with_cache<K, R, P, C>(
             let processing_span = lane_processing_span(&message, command_type);
             let mut write_admission = None;
             let mut successor_effect = None;
-            let result = Box::pin(handle_message_with_successor(
+            let result = Box::pin(handle_message_with_replacement(
                 kernel,
                 repo,
                 shard_owner,
@@ -1434,6 +1467,7 @@ async fn run_activation_with_cache<K, R, P, C>(
                 message.run_key,
                 message.command,
                 message.successor_plan.as_ref(),
+                message.replacement.as_deref(),
                 message.outbound.as_ref(),
                 message.observed.as_ref(),
                 message.activity_timeout.as_ref(),
@@ -1451,12 +1485,16 @@ async fn run_activation_with_cache<K, R, P, C>(
             // committed command so every post-commit step runs for it, and answer
             // the caller with the breach (`run-growth-limits` criteria 2.1-2.3,
             // 2.5 and 2.6).
-            let breach = result.as_ref().err().and_then(|error| {
-                crate::run_growth::terminating_breach(
-                    error,
-                    crate::run_growth::completes_workflow_task(&committed_command),
-                )
-            });
+            let breach = result
+                .as_ref()
+                .err()
+                .filter(|_| message.replacement_reply.is_none())
+                .and_then(|error| {
+                    crate::run_growth::terminating_breach(
+                        error,
+                        crate::run_growth::completes_workflow_task(&committed_command),
+                    )
+                });
             let (result, committed_command) = match &breach {
                 Some(breach) => {
                     let terminate =
@@ -1489,6 +1527,7 @@ async fn run_activation_with_cache<K, R, P, C>(
             };
 
             let stop_draining = result.is_err() || breach.is_some();
+            let mut replacement_state = None;
             let reply = match result {
                 Ok((
                     commit_result,
@@ -1777,9 +1816,16 @@ async fn run_activation_with_cache<K, R, P, C>(
                                 SuccessorEffect::Committed(committed) => {
                                     let CommittedSuccessor {
                                         state,
-                                        dispatch,
+                                        mut dispatch,
                                         history,
                                     } = *committed;
+                                    if let Some(command) = message.replacement.as_deref()
+                                        && reserved_start_has_direct_delivery(command)
+                                    {
+                                        dispatch.retain(|op| {
+                                            !matches!(op, DispatchOp::EnqueueWorkflowTask { .. })
+                                        });
+                                    }
                                     let home =
                                         shard_id.expect("paired close has an execution home");
                                     track_committed_run(
@@ -1789,9 +1835,12 @@ async fn run_activation_with_cache<K, R, P, C>(
                                         workflow_timeout_tracking,
                                         wft_timeout_tracking,
                                     );
-                                    if let Err(error) =
+                                    let published = if message.replacement_reply.is_some() {
+                                        publisher.publish_committed(&state, home, &dispatch).await
+                                    } else {
                                         publisher.publish(state.run_key, home, &dispatch).await
-                                    {
+                                    };
+                                    if let Err(error) = published {
                                         tracing::warn!(?error, run_key = ?state.run_key, "failed to publish successor dispatch");
                                     }
                                     activity_tracking.refresh_eligibility(
@@ -1799,6 +1848,11 @@ async fn run_activation_with_cache<K, R, P, C>(
                                         home,
                                         clock.now(),
                                     );
+                                    // Move the committed image into the reply rather than
+                                    // keeping extra inline state copies in the lane future.
+                                    if message.replacement_reply.is_some() {
+                                        replacement_state = Some(Box::new(state));
+                                    }
                                 }
                             }
                         }
@@ -1820,12 +1874,22 @@ async fn run_activation_with_cache<K, R, P, C>(
                 None => reply,
             };
             if let Some(reserved) = reserved_poller {
-                hand_over_start_poller(publisher, shard_owner, &reply, reserved).await;
+                let state = if message.replacement_reply.is_some() {
+                    replacement_state.as_deref()
+                } else if let Ok(CommitResult::Applied { new_state }) = &reply {
+                    Some(new_state)
+                } else {
+                    None
+                };
+                hand_over_start_poller(publisher, shard_owner, state, reserved).await;
             }
             runtime_metrics::record_lane_processing_duration(
                 command_type,
                 processing_start.elapsed(),
             );
+            if let Some(sender) = message.replacement_reply {
+                let _ = sender.send(replacement_state);
+            }
             let _ = message.reply_tx.send(reply);
 
             stop_draining
@@ -2025,376 +2089,514 @@ where
     R: RunRepository + 'static,
     C: ActivationCache,
 {
-    if matches!(command, Command::Reset(_)) {
-        return Err(
-            crate::KernelRejected(tokeira_kernel::Reject::ResetConstraintViolation {
-                reason: "reset must use the atomic runtime reset coordinator".into(),
-            })
-            .into(),
-        );
-    }
-    // Start timing is frozen across OCC retries, independently of the retry/cron
-    // delay evaluation clock carried in the plan (see successor::build_successor_start).
-    let successor_now = clock.now();
-    let mut attempts = 0u32;
-    let mut original_acquisition = outbound
-        .map(|submission| &submission.attempt)
-        .or_else(|| observed.map(|submission| &submission.attempt))
-        .map(|attempt| (attempt.acquisition.clone(), attempt.fence.clone()));
-    loop {
-        let transition_span = tracing::info_span!(
-            "kernel.transition",
-            command_type = command_type_name(&command),
-            run_key = %run_key.0,
-            tokeira.run_id = tracing::field::Empty,
-            tokeira.workflow_type = tracing::field::Empty,
-            tokeira.transition_number = tracing::field::Empty,
-            transition_seq = tracing::field::Empty,
-        );
-        cache.synchronize_generation(shard_owner);
-        let mut loaded = match cache.get(run_key) {
-            Some(loaded)
-                if activity_timeout.is_none_or(|check| !check.predates_observation(&loaded)) =>
+    Box::pin(handle_message_with_replacement(
+        kernel,
+        repo,
+        shard_owner,
+        update_registry,
+        run_key,
+        command,
+        successor_plan,
+        None,
+        outbound,
+        observed,
+        activity_timeout,
+        workflow_start,
+        successor_effect,
+        max_retries,
+        cache,
+        write_admission,
+        clock,
+    ))
+    .await
+}
+
+// Empty SmallVecs still carry their inline history storage. Constructing these
+// together keeps every refusal branch from adding another large poll-frame temporary.
+fn without_commit_effects(
+    result: CommitResult,
+) -> (
+    CommitResult,
+    SmallVec<[DispatchOp; 4]>,
+    SmallVec<[HistoryEvent; 8]>,
+    SmallVec<[String; 4]>,
+    bool,
+) {
+    (
+        result,
+        SmallVec::new(),
+        SmallVec::new(),
+        SmallVec::new(),
+        false,
+    )
+}
+
+// Ownership, command guards and derived effects share this fenced write boundary.
+#[allow(clippy::too_many_arguments)]
+fn handle_message_with_replacement<'a, K, R, C>(
+    kernel: &'a K,
+    repo: &'a R,
+    shard_owner: &'a Arc<RwLock<ShardOwner>>,
+    update_registry: &'a UpdateRegistry,
+    run_key: RunKey,
+    command: Command,
+    successor_plan: Option<&'a SuccessorPlan>,
+    replacement: Option<&'a Command>,
+    outbound: Option<&'a OutboundSubmission>,
+    observed: Option<&'a ObservedSubmission>,
+    activity_timeout: Option<&'a crate::activity_timeout::ActivityTimeoutCheck>,
+    workflow_start: Option<&'a crate::runtime::workflow_task::WorkflowStartCheck>,
+    successor_effect: &'a mut Option<SuccessorEffect>,
+    max_retries: u32,
+    cache: &'a mut C,
+    write_admission: &'a mut Option<crate::serving_gate::WritePermit>,
+    clock: &'a dyn Clock,
+) -> impl std::future::Future<
+    Output = Result<(
+        CommitResult,
+        SmallVec<[DispatchOp; 4]>,
+        SmallVec<[HistoryEvent; 8]>,
+        SmallVec<[String; 4]>,
+        bool,
+    )>,
+> + 'a
+where
+    K: Kernel + Send + Sync + 'static,
+    R: RunRepository + 'static,
+    C: ActivationCache,
+{
+    // Allocate the processing state before polling it. Two transitions and
+    // instrumented repository receipts otherwise stack their inline histories
+    // while nested wrappers construct this future.
+    Box::pin(async move {
+        if matches!(command, Command::Reset(_)) {
+            return Err(
+                crate::KernelRejected(tokeira_kernel::Reject::ResetConstraintViolation {
+                    reason: "reset must use the atomic runtime reset coordinator".into(),
+                })
+                .into(),
+            );
+        }
+        // Start timing is frozen across OCC retries, independently of the retry/cron
+        // delay evaluation clock carried in the plan (see successor::build_successor_start).
+        let successor_now = clock.now();
+        let mut attempts = 0u32;
+        let mut original_acquisition = outbound
+            .map(|submission| &submission.attempt)
+            .or_else(|| observed.map(|submission| &submission.attempt))
+            .map(|attempt| (attempt.acquisition.clone(), attempt.fence.clone()));
+        loop {
+            let transition_span = tracing::info_span!(
+                "kernel.transition",
+                command_type = command_type_name(&command),
+                run_key = %run_key.0,
+                tokeira.run_id = tracing::field::Empty,
+                tokeira.workflow_type = tracing::field::Empty,
+                tokeira.transition_number = tracing::field::Empty,
+                transition_seq = tracing::field::Empty,
+            );
+            cache.synchronize_generation(shard_owner);
+            let mut loaded = match cache.get(run_key) {
+                Some(loaded)
+                    if activity_timeout
+                        .is_none_or(|check| !check.predates_observation(&loaded)) =>
+                {
+                    loaded
+                }
+                _ => {
+                    let loaded = tokeira_storage::read_probe::scope(
+                        "execution-owner/lane-cache-or-retry",
+                        repo.load_run(run_key),
+                    )
+                    .await?;
+                    cache.insert(run_key, loaded.clone());
+                    loaded
+                }
+            };
+            // A replacement must re-resolve a displaced or closed incumbent at the
+            // facade. Reapplying terminate to it would turn a pointer race into a
+            // false kernel refusal (startworkflow/api.go:523-529 @ v1.31.0).
+            if replacement.is_some()
+                && !matches!(&loaded, LoadedRun::Existing(state) if state.status.is_open())
             {
-                loaded
+                cache.evict(run_key);
+                return Ok(without_commit_effects(CommitResult::Conflict {
+                    reason: "replacement incumbent changed".into(),
+                }));
             }
-            _ => {
-                let loaded = tokeira_storage::read_probe::scope(
+            let (namespace, workflow) = match (&loaded, &command) {
+                (LoadedRun::Existing(state), _) => (state.namespace_id, state.workflow_id.clone()),
+                (LoadedRun::Absent, Command::Start(start)) => {
+                    (start.namespace_id, start.workflow_id.clone())
+                }
+                (LoadedRun::Absent, Command::StartAndUpdate(request)) => (
+                    request.start.namespace_id,
+                    request.start.workflow_id.clone(),
+                ),
+                (LoadedRun::Absent, Command::SignalWithStart(start)) => {
+                    (start.namespace_id, start.workflow_id.clone())
+                }
+                _ => {
+                    return Err(anyhow::Error::new(KernelRejected(
+                        tokeira_kernel::Reject::MissingRun,
+                    )));
+                }
+            };
+            let execution_home_bundle = {
+                let owner = shard_owner.read().expect("shard owner lock poisoned");
+                execution_home_bundle(
+                    namespace.0.as_bytes(),
+                    workflow.0.as_bytes(),
+                    owner.shard_count(),
+                )
+            };
+            if original_acquisition.is_none() {
+                let owner = shard_owner.read().expect("shard owner lock poisoned");
+                let Some(acquisition) = owner.acquisition(execution_home_bundle) else {
+                    return Ok(without_commit_effects(CommitResult::Conflict {
+                        reason: format!(
+                            "not owner of execution-home shard {execution_home_bundle:?}"
+                        ),
+                    }));
+                };
+                let fence = owner.fence_at(execution_home_bundle, acquisition.epoch);
+                original_acquisition = Some((acquisition, fence));
+            }
+            if write_admission.is_none() {
+                *write_admission =
+                    crate::serving_gate::admit(shard_owner, execution_home_bundle).await?;
+            }
+            let (acquisition, fence) = original_acquisition
+                .as_ref()
+                .expect("acquisition selected above");
+            crate::serving_gate::validate(shard_owner, acquisition)?;
+            anyhow::ensure!(
+                acquisition.shard_id == execution_home_bundle,
+                "outbound destination home mismatch"
+            );
+            if let Some(submission) = outbound {
+                submission.attempt.validate(shard_owner)?;
+            }
+            let fence = fence.clone();
+            // A reset may publish while this command waits for the home barrier.
+            // Refresh after admission, before applying the kernel: stale state can
+            // otherwise return a false no-op or rejection without any OCC check.
+            if cache.synchronize_generation(shard_owner) {
+                loaded = tokeira_storage::read_probe::scope(
                     "execution-owner/lane-cache-or-retry",
                     repo.load_run(run_key),
                 )
                 .await?;
                 cache.insert(run_key, loaded.clone());
-                loaded
             }
-        };
-        let (namespace, workflow) = match (&loaded, &command) {
-            (LoadedRun::Existing(state), _) => (state.namespace_id, state.workflow_id.clone()),
-            (LoadedRun::Absent, Command::Start(start)) => {
-                (start.namespace_id, start.workflow_id.clone())
-            }
-            (LoadedRun::Absent, Command::StartAndUpdate(request)) => (
-                request.start.namespace_id,
-                request.start.workflow_id.clone(),
-            ),
-            (LoadedRun::Absent, Command::SignalWithStart(start)) => {
-                (start.namespace_id, start.workflow_id.clone())
-            }
-            _ => {
-                return Err(anyhow::Error::new(KernelRejected(
-                    tokeira_kernel::Reject::MissingRun,
-                )));
-            }
-        };
-        let execution_home_bundle = {
-            let owner = shard_owner.read().expect("shard owner lock poisoned");
-            execution_home_bundle(
-                namespace.0.as_bytes(),
-                workflow.0.as_bytes(),
-                owner.shard_count(),
-            )
-        };
-        if original_acquisition.is_none() {
-            let owner = shard_owner.read().expect("shard owner lock poisoned");
-            let Some(acquisition) = owner.acquisition(execution_home_bundle) else {
-                return Ok((
-                    CommitResult::Conflict {
-                        reason: format!(
-                            "not owner of execution-home shard {execution_home_bundle:?}"
-                        ),
-                    },
-                    SmallVec::new(),
-                    SmallVec::new(),
-                    SmallVec::new(),
-                    false,
-                ));
-            };
-            let fence = owner.fence_at(execution_home_bundle, acquisition.epoch);
-            original_acquisition = Some((acquisition, fence));
-        }
-        if write_admission.is_none() {
-            *write_admission =
-                crate::serving_gate::admit(shard_owner, execution_home_bundle).await?;
-        }
-        let (acquisition, fence) = original_acquisition
-            .as_ref()
-            .expect("acquisition selected above");
-        crate::serving_gate::validate(shard_owner, acquisition)?;
-        anyhow::ensure!(
-            acquisition.shard_id == execution_home_bundle,
-            "outbound destination home mismatch"
-        );
-        if let Some(submission) = outbound {
-            submission.attempt.validate(shard_owner)?;
-        }
-        let fence = fence.clone();
-        // A reset may publish while this command waits for the home barrier.
-        // Refresh after admission, before applying the kernel: stale state can
-        // otherwise return a false no-op or rejection without any OCC check.
-        if cache.synchronize_generation(shard_owner) {
-            loaded = tokeira_storage::read_probe::scope(
-                "execution-owner/lane-cache-or-retry",
-                repo.load_run(run_key),
-            )
-            .await?;
-            cache.insert(run_key, loaded.clone());
-        }
-        if let Some(observed) = observed {
-            observed.attempt.validate(shard_owner)?;
-            if !matches!(&loaded, LoadedRun::Existing(state)
+            if let Some(observed) = observed {
+                observed.attempt.validate(shard_owner)?;
+                if !matches!(&loaded, LoadedRun::Existing(state)
                 if state.transition_seq == observed.sequence && state.run_id == observed.run_id)
-            {
-                // A cache predating a direct activity start is also obsolete.
-                // Recompute the decision outside the lane from a fresh read.
-                cache.evict(run_key);
-                return Ok((
-                    CommitResult::Conflict {
+                {
+                    // A cache predating a direct activity start is also obsolete.
+                    // Recompute the decision outside the lane from a fresh read.
+                    cache.evict(run_key);
+                    return Ok(without_commit_effects(CommitResult::Conflict {
                         reason: "observed run image changed".into(),
-                    },
-                    SmallVec::new(),
-                    SmallVec::new(),
-                    SmallVec::new(),
-                    false,
-                ));
+                    }));
+                }
             }
-        }
-        if let Some(check) = activity_timeout
-            && let Err(error) = check.validate(&loaded)
-        {
-            // This rejected image may itself have been superseded. Evict it
-            // before the scanner reloads. Successful validation is fenced by
-            // the transition sequence; OCC conflicts reload and revalidate.
-            cache.evict(run_key);
-            return Err(error.into());
-        }
-        if let Some(check) = workflow_start {
-            // Re-derive decisions synchronously from this image, including after
-            // an OCC reload. Preparation never overwrites fresher lane state.
-            if let Err(error) = check.validate(&loaded) {
+            if let Some(check) = activity_timeout
+                && let Err(error) = check.validate(&loaded)
+            {
+                // This rejected image may itself have been superseded. Evict it
+                // before the scanner reloads. Successful validation is fenced by
+                // the transition sequence; OCC conflicts reload and revalidate.
                 cache.evict(run_key);
-                return Err(error);
+                return Err(error.into());
             }
-        }
-        let processing_span = tracing::Span::current();
-        processing_span.record("tokeira.shard_id", execution_home_bundle.0);
-        processing_span.record("tokeira.bundle_id", execution_home_bundle.0);
-        let (loaded, attempt_command) =
-            reconcile_held_updates(loaded, command.clone(), update_registry, run_key);
-        let mut transition = transition_span.in_scope(|| {
-            kernel
-                .apply(loaded, attempt_command)
-                .map_err(|reject| anyhow::Error::new(KernelRejected(reject)))
-        })?;
-        // The store checks the commit's growth against these limits and writes
-        // nothing of a commit over one (`run-growth-limits`).
-        transition.growth_limits = Some(crate::run_growth::run_growth_limits());
-        transition_span.record("tokeira.run_id", transition.next_state.run_id.0.to_string());
-        transition_span.record(
-            "tokeira.workflow_type",
-            transition.next_state.workflow_type.0.as_str(),
-        );
-        transition_span.record(
-            "tokeira.transition_number",
-            transition.next_state.transition_seq.0 as i64,
-        );
-        transition_span.record(
-            "transition_seq",
-            transition.next_state.transition_seq.0 as i64,
-        );
-        if transition.is_noop() && outbound.is_none() && observed.is_none() {
-            // A state-equivalent options update is linearized by this lane
-            // load/apply turn but has no durable write set. Temporal returns
-            // `Noop=true` without persisting mutable state in the equivalent
-            // lease-protected path (`updateworkflowoptions/api.go @ v1.31.0`).
-            // Ownership was checked above, so returning the authoritative
-            // loaded state cannot bypass shard routing or a fencing decision.
-            return Ok((
-                CommitResult::Applied {
+            if let Some(check) = workflow_start {
+                // Re-derive decisions synchronously from this image, including after
+                // an OCC reload. Preparation never overwrites fresher lane state.
+                if let Err(error) = check.validate(&loaded) {
+                    cache.evict(run_key);
+                    return Err(error);
+                }
+            }
+            let processing_span = tracing::Span::current();
+            processing_span.record("tokeira.shard_id", execution_home_bundle.0);
+            processing_span.record("tokeira.bundle_id", execution_home_bundle.0);
+            let (loaded, attempt_command) =
+                reconcile_held_updates(loaded, command.clone(), update_registry, run_key);
+            let mut transition = transition_span.in_scope(|| {
+                kernel
+                    .apply(loaded, attempt_command)
+                    .map_err(|reject| anyhow::Error::new(KernelRejected(reject)))
+            })?;
+            // The store checks the commit's growth against these limits and writes
+            // nothing of a commit over one (`run-growth-limits`).
+            transition.growth_limits = Some(crate::run_growth::run_growth_limits());
+            transition_span.record("tokeira.run_id", transition.next_state.run_id.0.to_string());
+            transition_span.record(
+                "tokeira.workflow_type",
+                transition.next_state.workflow_type.0.as_str(),
+            );
+            transition_span.record(
+                "tokeira.transition_number",
+                transition.next_state.transition_seq.0 as i64,
+            );
+            transition_span.record(
+                "transition_seq",
+                transition.next_state.transition_seq.0 as i64,
+            );
+            if transition.is_noop() && outbound.is_none() && observed.is_none() {
+                // A state-equivalent options update is linearized by this lane
+                // load/apply turn but has no durable write set. Temporal returns
+                // `Noop=true` without persisting mutable state in the equivalent
+                // lease-protected path (`updateworkflowoptions/api.go @ v1.31.0`).
+                // Ownership was checked above, so returning the authoritative
+                // loaded state cannot bypass shard routing or a fencing decision.
+                return Ok(without_commit_effects(CommitResult::Applied {
                     new_state: transition.next_state,
-                },
-                SmallVec::new(),
-                SmallVec::new(),
-                SmallVec::new(),
-                false,
-            ));
-        }
-        let timer_due = crate::scanner::earliest_timer_write(&transition.timer_ops);
-        let dispatch_ops = transition.dispatch_ops.clone();
-        let history_events = transition.history_events.clone();
-        let activity_starts = newly_started_activity_ids(&transition.activity_ops);
-        // Use the final attempted transition, not a pre-lane read or emitted
-        // history: OCC may observe a real start, and fabricated events may buffer.
-        let fabricated_activity_start = matches!(command, Command::ActivityCompletedById(_))
-            && transition.activity_ops.iter().any(|op| {
-                matches!(op,
+                }));
+            }
+            let timer_due = crate::scanner::earliest_timer_write(&transition.timer_ops);
+            let dispatch_ops = transition.dispatch_ops.clone();
+            let history_events = transition.history_events.clone();
+            let activity_starts = newly_started_activity_ids(&transition.activity_ops);
+            // Use the final attempted transition, not a pre-lane read or emitted
+            // history: OCC may observe a real start, and fabricated events may buffer.
+            let fabricated_activity_start = matches!(command, Command::ActivityCompletedById(_))
+                && transition.activity_ops.iter().any(|op| {
+                    matches!(op,
                 ActivityOp::Upsert(activity) if activity.started_event_id.is_some())
-            });
-        let heartbeat_timed_out = transition.workflow_task_heartbeat_timed_out;
+                });
+            let heartbeat_timed_out = transition.workflow_task_heartbeat_timed_out;
 
-        let commit_result = if let Some(submission) = outbound {
-            repo.commit_outbound_transition(
-                run_key,
-                transition,
-                submission.authority,
-                submission.source_fence.clone(),
-                fence,
-            )
-            .await
-            .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
-        } else if let Some(start) =
-            build_successor_start(&transition, successor_plan, successor_now)?
-        {
-            // Temporal rejects a completion whose new run cannot be set up:
-            // workflow_task_completed_handler.go:1029-1039, 1354-1369 @ v1.31.0.
-            // Apply before committing either run, so rejection cannot strand a close.
-            let mut successor = kernel
-                .apply(LoadedRun::Absent, Command::Start(start.clone()))
-                .map_err(|reject| anyhow::Error::new(KernelRejected(reject)))?;
-            successor.growth_limits = transition.growth_limits;
-            let successor_timer_due = crate::scanner::earliest_timer_write(&successor.timer_ops);
-            let successor_dispatch = successor.dispatch_ops.clone();
-            let successor_history = successor.history_events.clone();
-            match repo
-                .commit_transition_pair(
+            let successor_start = if replacement.is_none() && outbound.is_none() {
+                build_successor_start(&transition, successor_plan, successor_now)?
+            } else {
+                None
+            };
+            let commit_result = if replacement.is_some() || successor_start.is_some() {
+                // Temporal rejects a completion whose new run cannot be set up:
+                // workflow_task_completed_handler.go:1029-1039, 1354-1369 @ v1.31.0.
+                // Replacements have the same all-or-none boundary (service/history/api/
+                // startworkflow/api.go:464-530 and signalwithstartworkflow/
+                // signal_with_start_workflow.go:193-214 @ v1.31.0). Apply before
+                // committing either run, so rejection cannot strand a close.
+                let mut successor = kernel
+                    .apply(
+                        LoadedRun::Absent,
+                        replacement.cloned().unwrap_or_else(|| {
+                            Command::Start(
+                                successor_start
+                                    .as_ref()
+                                    .expect("successor start prepared")
+                                    .clone(),
+                            )
+                        }),
+                    )
+                    .map_err(|reject| anyhow::Error::new(KernelRejected(reject)))?;
+                successor.growth_limits = transition.growth_limits;
+                let successor_timer_due =
+                    crate::scanner::earliest_timer_write(&successor.timer_ops);
+                let successor_dispatch = successor.dispatch_ops.clone();
+                let successor_history = successor.history_events.clone();
+                // Select the boxed store future before awaiting it. Each pair
+                // result owns two inline states; separate await branches would
+                // retain extra large result temporaries on the polling stack.
+                let pair = if let Some(submission) = outbound {
+                    repo.commit_outbound_transition_pair(
+                        run_key,
+                        transition.clone(),
+                        successor.next_state.run_key,
+                        successor,
+                        submission.authority,
+                        submission.source_fence.clone(),
+                        fence.clone(),
+                    )
+                } else {
+                    repo.commit_transition_pair(
+                        run_key,
+                        transition.clone(),
+                        successor.next_state.run_key,
+                        successor,
+                        fence.clone(),
+                    )
+                };
+                match pair
+                    .await
+                    .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
+                {
+                    PairCommitResult::Applied {
+                        closing_state,
+                        successor_state,
+                    } => {
+                        if let Some(due) = successor_timer_due {
+                            shard_owner
+                                .read()
+                                .expect("shard owner lock poisoned")
+                                .timer_wake
+                                .changed(execution_home_bundle, due);
+                        }
+                        *successor_effect =
+                            Some(SuccessorEffect::Committed(Box::new(CommittedSuccessor {
+                                state: successor_state,
+                                dispatch: successor_dispatch,
+                                history: successor_history,
+                            })));
+                        CommitResult::Applied {
+                            new_state: closing_state,
+                        }
+                    }
+                    PairCommitResult::Conflict { reason } => {
+                        if replacement.is_some() {
+                            // The facade must re-resolve the workflow ID; retrying
+                            // this incumbent cannot recover a moved current pointer.
+                            cache.evict(run_key);
+                            return Ok(without_commit_effects(CommitResult::Conflict { reason }));
+                        }
+                        CommitResult::Conflict { reason }
+                    }
+                    PairCommitResult::Duplicate => CommitResult::Duplicate,
+                    PairCommitResult::SizeRefused => {
+                        if replacement.is_some() {
+                            // The refused pair wrote nothing. This is the sole
+                            // replacement fallback: commit the terminate here, then
+                            // let the facade start after the old run's close effects.
+                            let terminate = if let Some(submission) = outbound {
+                                // A size refusal wrote neither run. Keep the source
+                                // guard on the legacy terminate; discovery creates
+                                // the child on its next attempt.
+                                repo.commit_outbound_transition(
+                                    run_key,
+                                    transition,
+                                    submission.authority,
+                                    submission.source_fence.clone(),
+                                    fence,
+                                )
+                            } else {
+                                repo.commit_transition_for_bundle(
+                                    run_key,
+                                    execution_home_bundle,
+                                    transition,
+                                    fence,
+                                )
+                            };
+                            terminate
+                                .await
+                                .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
+                        } else {
+                            repo.commit_successor_fallback(
+                                run_key,
+                                transition,
+                                Box::new(
+                                    successor_start.expect("continuation has a start request"),
+                                ),
+                                fence,
+                            )
+                            .await
+                            .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
+                        }
+                    }
+                }
+            } else if let Some(submission) = outbound {
+                repo.commit_outbound_transition(
                     run_key,
-                    transition.clone(),
-                    start.run_key,
-                    successor,
-                    fence.clone(),
+                    transition,
+                    submission.authority,
+                    submission.source_fence.clone(),
+                    fence,
                 )
                 .await
                 .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
-            {
-                PairCommitResult::Applied {
-                    closing_state,
-                    successor_state,
-                } => {
-                    if let Some(due) = successor_timer_due {
+            } else {
+                repo.commit_transition_for_bundle(run_key, execution_home_bundle, transition, fence)
+                    .instrument(storage_commit_span(
+                        execution_home_bundle,
+                        "commit_transition_for_bundle",
+                        attempts,
+                    ))
+                    .await
+                    .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
+            };
+            match commit_result {
+                CommitResult::Applied { new_state } => {
+                    if fabricated_activity_start {
+                        runtime_metrics::record_activity_task_started(
+                            tokeira_observability::OutcomeLabel::Success,
+                        );
+                    }
+                    if let Some(due) = timer_due {
                         shard_owner
                             .read()
                             .expect("shard owner lock poisoned")
                             .timer_wake
                             .changed(execution_home_bundle, due);
                     }
-                    *successor_effect =
-                        Some(SuccessorEffect::Committed(Box::new(CommittedSuccessor {
-                            state: successor_state,
-                            dispatch: successor_dispatch,
-                            history: successor_history,
-                        })));
-                    CommitResult::Applied {
-                        new_state: closing_state,
+                    cache.insert(run_key, LoadedRun::Existing(new_state.clone()));
+                    if attempts > 0 {
+                        storage_metrics::record_dsql_retry(
+                            tokeira_observability::StorageOperationLabel::CommitTransitionForBundle,
+                            RetryOutcomeLabel::Success,
+                        );
                     }
-                }
-                PairCommitResult::Conflict { reason } => CommitResult::Conflict { reason },
-                PairCommitResult::Duplicate => CommitResult::Duplicate,
-                PairCommitResult::SizeRefused => repo
-                    .commit_successor_fallback(run_key, transition, Box::new(start), fence)
-                    .await
-                    .map_err(|error| crate::errors::lease_loss(error, shard_owner))?,
-            }
-        } else {
-            repo.commit_transition_for_bundle(run_key, execution_home_bundle, transition, fence)
-                .instrument(storage_commit_span(
-                    execution_home_bundle,
-                    "commit_transition_for_bundle",
-                    attempts,
-                ))
-                .await
-                .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
-        };
-        match commit_result {
-            CommitResult::Applied { new_state } => {
-                if fabricated_activity_start {
-                    runtime_metrics::record_activity_task_started(
-                        tokeira_observability::OutcomeLabel::Success,
+                    runtime_metrics::record_transition_committed(
+                        &new_state.namespace_id.0.to_string(),
+                        command_type_name(&command),
                     );
-                }
-                if let Some(due) = timer_due {
-                    shard_owner
-                        .read()
-                        .expect("shard owner lock poisoned")
-                        .timer_wake
-                        .changed(execution_home_bundle, due);
-                }
-                cache.insert(run_key, LoadedRun::Existing(new_state.clone()));
-                if attempts > 0 {
-                    storage_metrics::record_dsql_retry(
-                        tokeira_observability::StorageOperationLabel::CommitTransitionForBundle,
-                        RetryOutcomeLabel::Success,
-                    );
-                }
-                runtime_metrics::record_transition_committed(
-                    &new_state.namespace_id.0.to_string(),
-                    command_type_name(&command),
-                );
-                runtime_metrics::record_commands_processed(command_type_name(&command));
-                for event in &history_events {
-                    runtime_metrics::record_events_emitted(history_event_type_name(event), 1);
-                }
-                return Ok((
-                    CommitResult::Applied { new_state },
-                    dispatch_ops,
-                    history_events,
-                    activity_starts,
-                    heartbeat_timed_out,
-                ));
-            }
-            CommitResult::Duplicate => {
-                return Ok((
-                    CommitResult::Duplicate,
-                    SmallVec::new(),
-                    SmallVec::new(),
-                    SmallVec::new(),
-                    false,
-                ));
-            }
-            CommitResult::CurrentExecutionConflict {
-                existing_run_key,
-                existing_status,
-                request_ids,
-            } => {
-                // A current-execution conflict is terminal, not a stale-base OCC
-                // collision: retrying re-runs the same losing start forever (this
-                // is the old `lane OCC retry exhausted` bug). Propagate it up so
-                // the start path resolves it by the request's conflict policy.
-                return Ok((
-                    CommitResult::CurrentExecutionConflict {
-                        existing_run_key,
-                        existing_status,
-                        request_ids,
-                    },
-                    SmallVec::new(),
-                    SmallVec::new(),
-                    SmallVec::new(),
-                    false,
-                ));
-            }
-            CommitResult::Conflict { reason } => {
-                // A conflict means our loaded base state was stale relative to
-                // what storage committed. Evict so the retry reloads fresh
-                // state and re-runs the kernel against it — retrying against the
-                // cached (losing) base would just conflict again.
-                cache.evict(run_key);
-                runtime_metrics::record_occ_retry(RetryOutcomeLabel::Retry);
-                if attempts >= max_retries {
-                    runtime_metrics::record_occ_retry(RetryOutcomeLabel::Exhausted);
-                    storage_metrics::record_dsql_retry(
-                        tokeira_observability::StorageOperationLabel::CommitTransitionForBundle,
-                        RetryOutcomeLabel::Exhausted,
-                    );
-                    mark_error_biased_sample(ErrorBiasedSamplingReason::OccRetryExhausted);
-                    return Err(anyhow!(
-                        "lane OCC retry exhausted after {} conflicts for {:?}: {}",
-                        attempts + 1,
-                        run_key,
-                        reason
+                    runtime_metrics::record_commands_processed(command_type_name(&command));
+                    for event in &history_events {
+                        runtime_metrics::record_events_emitted(history_event_type_name(event), 1);
+                    }
+                    return Ok((
+                        CommitResult::Applied { new_state },
+                        dispatch_ops,
+                        history_events,
+                        activity_starts,
+                        heartbeat_timed_out,
                     ));
                 }
-                attempts += 1;
+                CommitResult::Duplicate => {
+                    return Ok(without_commit_effects(CommitResult::Duplicate));
+                }
+                CommitResult::CurrentExecutionConflict {
+                    existing_run_key,
+                    existing_status,
+                    request_ids,
+                } => {
+                    // A current-execution conflict is terminal, not a stale-base OCC
+                    // collision: retrying re-runs the same losing start forever (this
+                    // is the old `lane OCC retry exhausted` bug). Propagate it up so
+                    // the start path resolves it by the request's conflict policy.
+                    return Ok(without_commit_effects(
+                        CommitResult::CurrentExecutionConflict {
+                            existing_run_key,
+                            existing_status,
+                            request_ids,
+                        },
+                    ));
+                }
+                CommitResult::Conflict { reason } => {
+                    // A conflict means our loaded base state was stale relative to
+                    // what storage committed. Evict so the retry reloads fresh
+                    // state and re-runs the kernel against it — retrying against the
+                    // cached (losing) base would just conflict again.
+                    cache.evict(run_key);
+                    runtime_metrics::record_occ_retry(RetryOutcomeLabel::Retry);
+                    if attempts >= max_retries {
+                        runtime_metrics::record_occ_retry(RetryOutcomeLabel::Exhausted);
+                        storage_metrics::record_dsql_retry(
+                            tokeira_observability::StorageOperationLabel::CommitTransitionForBundle,
+                            RetryOutcomeLabel::Exhausted,
+                        );
+                        mark_error_biased_sample(ErrorBiasedSamplingReason::OccRetryExhausted);
+                        tracing::warn!(?run_key, conflicts = attempts + 1, %reason,
+                        "lane OCC retry exhausted");
+                        return Err(anyhow!("lane OCC retry exhausted"));
+                    }
+                    attempts += 1;
+                }
             }
         }
-    }
+    })
 }
 
 // Lane-owned starts are completion starts: scheduling emits an unstarted upsert
@@ -2546,12 +2748,12 @@ where
 async fn hand_over_start_poller<P>(
     publisher: &P,
     shard_owner: &Arc<RwLock<ShardOwner>>,
-    reply: &Result<CommitResult>,
+    state: Option<&tokeira_kernel::WorkflowState>,
     reserved: ReservedPoller,
 ) where
     P: DispatchPublisher + ?Sized,
 {
-    let Ok(CommitResult::Applied { new_state }) = reply else {
+    let Some(new_state) = state else {
         publisher.return_start_poller(reserved).await;
         return;
     };
@@ -4814,7 +5016,7 @@ mod tests {
         #[test]
         fn property_retry_bound_and_exhaustion(max_retries in 0u32..8) {
             let rt = Runtime::new().unwrap();
-            let (message, load_calls, commit_calls) = rt.block_on(async move {
+            let (message, load_calls, commit_calls, run_key) = rt.block_on(async move {
                 let run_key = RunKey::new();
                 let state = sample_state(run_key);
                 let repo = MockRepo::new(
@@ -4829,9 +5031,11 @@ mod tests {
                     .await
                     .expect_err("retry exhaustion should surface as an error");
                 let (load_calls, commit_calls, _) = repo.snapshot().await;
-                (error.to_string(), load_calls, commit_calls)
+                (error.to_string(), load_calls, commit_calls, run_key)
             });
             prop_assert!(message.contains("retry exhausted"));
+            prop_assert!(!message.contains(&run_key.0.to_string()));
+            prop_assert!(!message.contains("conflict"));
             prop_assert_eq!(load_calls, max_retries as usize + 1);
             prop_assert_eq!(commit_calls, max_retries as usize + 1);
         }

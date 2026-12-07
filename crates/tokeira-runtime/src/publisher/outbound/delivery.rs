@@ -36,7 +36,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             attempt.acquisition.shard_id == reference.destination_home,
             RecoveryError::Obsolete
         );
-        let (command, guard, namespace, workflow) =
+        let (command, replacement, guard, namespace, workflow) =
             self.hydrate_delivery(reference).await.map_err(|error| {
                 // A missing recipe dependency is not a definitive external target
                 // refusal. Only the admitted destination command can produce one.
@@ -65,6 +65,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     authority: guard,
                     source_fence: reference.source_fence.clone(),
                 },
+                replacement,
             )
             .await
     }
@@ -99,6 +100,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         reference: &OutboundDeliveryReference,
     ) -> Result<(
         Command,
+        Option<Box<Command>>,
         DeliveryGuard,
         tokeira_types::NamespaceId,
         tokeira_types::WorkflowId,
@@ -106,6 +108,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         let now = self.clock.now();
         let target = reference.destination;
         let mut guard = reference.authority;
+        let mut replacement = None;
         let (command, namespace, workflow) = match guard {
             DeliveryGuard::Operation { incarnation }
             | DeliveryGuard::ChildStart { incarnation, .. } => {
@@ -130,6 +133,15 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         DeliveryPhase::ChildStart | DeliveryPhase::ChildReplace,
                         OperationKind::ChildStart,
                     ) => {
+                        // The transfer task holds the parent's workflow lock in
+                        // v1.31.0; replacing that same parent stays retryable until
+                        // it closes (service/history/transfer_queue_active_task_executor.go:774-778,
+                        // 1032-1054; service/history/workflow/cache/cache.go:318-348 @ v1.31.0).
+                        ensure!(
+                            reference.phase != DeliveryPhase::ChildReplace
+                                || target != source.run_key,
+                            "child start is waiting for its parent"
+                        );
                         let event = self.delivery_event(source.run_key, initiation).await?;
                         let start = super::child::child_start_request(&source, &event, now)?;
                         let current = self
@@ -165,12 +177,9 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                                     && child.workflow_id == start.workflow_id,
                                 RecoveryError::Obsolete
                             );
-                            Command::Terminate(TerminateRequest {
-                                reason: "TerminateIfRunning WorkflowIdReusePolicy".into(),
-                                details: None,
-                                identity: "history-service".into(),
-                                links: Vec::new(),
-                                request: internal_request(
+                            let termination = crate::runtime::replacement_termination(
+                                start.run_id,
+                                internal_request(
                                     format!(
                                         "child-replace:{}:{target:?}",
                                         start.request.request_id.0
@@ -178,7 +187,9 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                                     now,
                                 ),
                                 now,
-                            })
+                            );
+                            replacement = Some(Box::new(Command::Start(start.clone())));
+                            Command::Terminate(termination)
                         };
                         // The accepted reuse decision and current pointer must
                         // survive until the same transaction creates/replaces it.
@@ -408,7 +419,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 }
             }
         };
-        Ok((command, guard, namespace, workflow))
+        Ok((command, replacement, guard, namespace, workflow))
     }
 }
 

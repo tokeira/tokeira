@@ -790,6 +790,34 @@ impl RunRepository for DsqlRunRepository {
             closing,
             successor_run_key,
             successor,
+            None,
+            fence,
+        ))
+    }
+    fn commit_outbound_transition_pair<'life0, 'async_trait>(
+        &'life0 self,
+        run_key: RunKey,
+        closing: Transition,
+        successor_run_key: RunKey,
+        successor: Transition,
+        guard: crate::DeliveryGuard,
+        source_fence: WriteFence,
+        fence: WriteFence,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<crate::PairCommitResult>> + Send + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(self.do_commit_transition_pair(
+            run_key,
+            closing,
+            successor_run_key,
+            successor,
+            Some((guard, source_fence)),
             fence,
         ))
     }
@@ -2463,6 +2491,7 @@ mod tests {
             closing.clone(),
             successor.next_state.run_key,
             successor.clone(),
+            None,
             WriteFence::Unfenced,
         );
         let pair_bytes = std::mem::size_of_val(&pair);

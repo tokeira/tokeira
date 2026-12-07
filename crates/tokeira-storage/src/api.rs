@@ -3241,6 +3241,13 @@ pub struct DbPermit {
     pub class: DbClass,
 }
 
+/// The future a forwarding commit method returns: the inner method's boxed
+/// future, not a future of its own that awaits it. A debug build gives every
+/// forwarding future a polling frame that copies the transitions, so each layer
+/// of `Arc` or of forwarding would add one such frame to every commit's stack.
+pub(crate) type ForwardedCommit<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>;
+
 #[async_trait]
 impl<T> RunRepository for std::sync::Arc<T>
 where
@@ -3313,16 +3320,18 @@ where
         (**self).complete_run_preparation(token, fence).await
     }
 
-    async fn commit_successor_fallback(
-        &self,
+    fn commit_successor_fallback<'life0, 'async_trait>(
+        &'life0 self,
         run: tokeira_types::RunKey,
         closing: tokeira_kernel::Transition,
         start: Box<tokeira_kernel::StartRequest>,
         fence: crate::WriteFence,
-    ) -> anyhow::Result<crate::CommitResult> {
-        (**self)
-            .commit_successor_fallback(run, closing, start, fence)
-            .await
+    ) -> ForwardedCommit<'async_trait, crate::CommitResult>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        (**self).commit_successor_fallback(run, closing, start, fence)
     }
 
     async fn find_run_preparation(
@@ -3410,33 +3419,37 @@ where
         (**self).load_outbound_source(run).await
     }
 
-    async fn commit_outbound_transition(
-        &self,
+    fn commit_outbound_transition<'life0, 'async_trait>(
+        &'life0 self,
         run: tokeira_types::RunKey,
         transition: tokeira_kernel::Transition,
         guard: crate::DeliveryGuard,
         source_fence: crate::WriteFence,
         fence: crate::WriteFence,
-    ) -> anyhow::Result<crate::CommitResult> {
-        (**self)
-            .commit_outbound_transition(run, transition, guard, source_fence, fence)
-            .await
+    ) -> ForwardedCommit<'async_trait, crate::CommitResult>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        (**self).commit_outbound_transition(run, transition, guard, source_fence, fence)
     }
 
-    async fn commit_transition_pair(
-        &self,
+    fn commit_transition_pair<'life0, 'async_trait>(
+        &'life0 self,
         run_key: RunKey,
         closing: Transition,
         successor_run_key: RunKey,
         successor: Transition,
         fence: WriteFence,
-    ) -> Result<PairCommitResult> {
-        (**self)
-            .commit_transition_pair(run_key, closing, successor_run_key, successor, fence)
-            .await
+    ) -> ForwardedCommit<'async_trait, PairCommitResult>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        (**self).commit_transition_pair(run_key, closing, successor_run_key, successor, fence)
     }
-    async fn commit_outbound_transition_pair(
-        &self,
+    fn commit_outbound_transition_pair<'life0, 'async_trait>(
+        &'life0 self,
         run_key: RunKey,
         closing: Transition,
         successor_run_key: RunKey,
@@ -3444,18 +3457,20 @@ where
         guard: crate::DeliveryGuard,
         source_fence: WriteFence,
         fence: WriteFence,
-    ) -> Result<PairCommitResult> {
-        (**self)
-            .commit_outbound_transition_pair(
-                run_key,
-                closing,
-                successor_run_key,
-                successor,
-                guard,
-                source_fence,
-                fence,
-            )
-            .await
+    ) -> ForwardedCommit<'async_trait, PairCommitResult>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        (**self).commit_outbound_transition_pair(
+            run_key,
+            closing,
+            successor_run_key,
+            successor,
+            guard,
+            source_fence,
+            fence,
+        )
     }
     fn placement_ready(&self) -> bool {
         (**self).placement_ready()
@@ -3624,16 +3639,18 @@ where
         (**self).commit_transition(run_key, transition, fence).await
     }
 
-    async fn commit_transition_for_bundle(
-        &self,
+    fn commit_transition_for_bundle<'life0, 'async_trait>(
+        &'life0 self,
         run_key: RunKey,
         execution_home_bundle: ShardId,
         transition: Transition,
         fence: WriteFence,
-    ) -> Result<CommitResult> {
-        (**self)
-            .commit_transition_for_bundle(run_key, execution_home_bundle, transition, fence)
-            .await
+    ) -> ForwardedCommit<'async_trait, CommitResult>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        (**self).commit_transition_for_bundle(run_key, execution_home_bundle, transition, fence)
     }
 
     async fn delete_run_for_bundle(

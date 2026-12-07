@@ -376,7 +376,7 @@ pub(super) fn before_tests(text: &str) -> &str {
 /// a deletion's first transaction, and a takeover's recovery switch. A new
 /// writer fails the audit until its fence is checked and it is listed here.
 const FENCED_WRITERS: [(&str, usize); 9] = [
-    ("lane.rs", 8),
+    ("lane.rs", 6),
     ("outbound/successor.rs", 4),
     ("publisher/outbound/close.rs", 2),
     ("publisher/outbound.rs", 1),

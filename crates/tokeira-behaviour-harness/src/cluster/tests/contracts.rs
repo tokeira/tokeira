@@ -456,3 +456,57 @@ async fn setup_calls_receive_the_same_public_contract() {
         witness::Owner::Construction(..)
     ));
 }
+
+async fn incompatible_policy_comparison(signalled: bool, legacy: bool) {
+    let mut case = replacement_case(signalled, false, 2);
+    let Step::Call { call } = case.scenario.steps.last_mut().unwrap() else {
+        unreachable!()
+    };
+    let reuse = if legacy { 4 } else { 3 };
+    match &mut call.request {
+        RpcRequest::StartWorkflowExecution(r) => r.workflow_id_reuse_policy = reuse,
+        RpcRequest::SignalWithStartWorkflowExecution(r) => r.workflow_id_reuse_policy = reuse,
+        _ => unreachable!(),
+    }
+    let run = exploration::replay(&case).await.unwrap();
+    assert!(run.witness.is_ok(), "{:?}", run.witness);
+    let checked = run.witness.unwrap();
+    let interval = checked.intervals.last().unwrap();
+    let Event::Return {
+        result: Ok(reply), ..
+    } = &run.trace[interval.returned.unwrap()]
+    else {
+        unreachable!()
+    };
+    let error = reply.outcome.as_ref().unwrap_err();
+    assert_eq!(error.code, tonic::Code::InvalidArgument as i32);
+    assert_eq!(
+        error.message,
+        if legacy {
+            "Invalid WorkflowIDReusePolicy: WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING cannot be used together with a WorkflowIDConflictPolicy"
+        } else {
+            "Invalid WorkflowIDReusePolicy: WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE cannot be used together with WorkflowIdConflictPolicy WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING"
+        }
+    );
+    assert!(
+        !checked
+            .commits
+            .iter()
+            .any(|c| c.owner == interval.owner && !c.receipt.applied_runs.is_empty())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn model_reject_duplicate_with_terminate_existing() {
+    incompatible_policy_comparison(false, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn model_signal_with_start_legacy_reuse_with_explicit_conflict() {
+    incompatible_policy_comparison(true, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn model_signal_with_start_reject_duplicate_with_terminate_existing() {
+    incompatible_policy_comparison(true, false).await;
+}

@@ -94,36 +94,40 @@ async fn comparison(started: bool, competition: u8, choices: &[u32]) -> explorat
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "differs from v1.31.0: completion by ID splits the fabricated start from completion; a describe observes the gap, failure by ID acts in it, or refused completion leaves only the start. Gap: paused workflows and buffered completions are not compared."]
 async fn model_activity_completion_by_id_describe() {
-    let run = comparison(false, 0, &[0, 0, 0, 0, 0, 0, 0, 1, 0, 0]).await;
-    assert!(
-        run.witness.is_ok(),
-        "choices {:?}: {:?}",
-        run.case.choices,
-        run.witness
-    );
+    for (choices, before) in [
+        (&[0, 0, 0, 0, 1, 1][..], true),
+        (&[0, 0, 0, 0, 1, 0, 1][..], false),
+    ] {
+        let run = comparison(false, 0, choices).await;
+        assert!(
+            run.witness.is_ok(),
+            "choices {:?}: {:?}",
+            run.case.choices,
+            run.witness
+        );
+        assert!(adjacent_read(&run, before));
+    }
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "differs from v1.31.0: completion by ID splits the fabricated start from completion; a describe observes the gap, failure by ID acts in it, or refused completion leaves only the start. Gap: paused workflows and buffered completions are not compared."]
 async fn model_activity_completion_by_id_failure() {
-    let run = comparison(
-        false,
-        1,
-        &[0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0],
-    )
-    .await;
-    assert!(
-        run.witness.is_ok(),
-        "choices {:?}: {:?}",
-        run.case.choices,
-        run.witness
-    );
+    for (choices, before) in [
+        (&[0, 0, 0, 0, 1, 1][..], true),
+        (&[0, 0, 0, 0, 1, 0, 1][..], false),
+    ] {
+        let run = comparison(false, 1, choices).await;
+        assert!(
+            run.witness.is_ok(),
+            "choices {:?}: {:?}",
+            run.case.choices,
+            run.witness
+        );
+        assert!(adjacent_read(&run, before));
+    }
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "differs from v1.31.0: completion by ID splits the fabricated start from completion; a describe observes the gap, failure by ID acts in it, or refused completion leaves only the start. Gap: paused workflows and buffered completions are not compared."]
 async fn model_activity_completion_by_id_refused() {
     let run = comparison(false, 2, &[]).await;
     assert_eq!(run.faults.len(), 1);
@@ -148,62 +152,94 @@ async fn model_activity_completion_by_id_started() {
     assert!(run.witness.unwrap().contracts.is_empty());
 }
 
+// Retain witnesses on either side of the atomic completion, so pinning checks
+// an actual adjacent state read instead of a vector's now-obsolete ordinal.
+fn adjacent_read(run: &exploration::Run, before: bool) -> bool {
+    let checked = run.witness.as_ref().unwrap();
+    let owner = &checked.contracts[0].owner;
+    let commit = checked
+        .commits
+        .iter()
+        .find(|c| &c.owner == owner && !c.receipt.applied_runs.is_empty())
+        .unwrap();
+    let completions: Vec<_> = run
+        .trace
+        .iter()
+        .enumerate()
+        .filter_map(|(at, event)| match event {
+            Event::Complete { call, .. } => Some((at, call)),
+            _ => None,
+        })
+        .collect();
+    let index = completions
+        .iter()
+        .position(|(at, _)| *at == commit.at)
+        .unwrap();
+    let neighbor = if before {
+        index.checked_sub(1)
+    } else {
+        Some(index + 1)
+    };
+    neighbor
+        .and_then(|n| completions.get(n))
+        .is_some_and(|(_, call)| {
+            matches!(call.method.as_str(), "load_run" | "load_run_with_stats")
+                && call.origin != commit.call.origin
+        })
+}
+
 #[tokio::test(start_paused = true)]
-#[ignore = "local bounded exhaustive discovery of completion-by-ID schedules"]
+#[ignore = "local bounded checks of completion-by-ID schedules"]
+// Local schedule discovery prints the retained witnesses and traversal count.
+#[allow(clippy::print_stderr)]
 async fn find_activity_completion_schedules() {
-    let mut case = case(false, 1);
-    for leaf in 0..10000 {
-        let run = exploration::replay(&case).await.unwrap();
-        let failure = run
-            .trace
-            .iter()
-            .find_map(|e| match e {
-                Event::Invoke { task, request, .. }
-                    if matches!(
-                        request.as_ref(),
-                        RpcRequest::RespondActivityTaskFailedById(_)
-                    ) =>
-                {
-                    Some(task)
-                }
-                _ => None,
-            })
-            .unwrap();
-        let failure_applied = run.trace.iter().any(|e| {
-            let Event::Complete { call, completion } = e else {
-                return false;
-            };
-            call.origin.as_ref() == Some(failure) && !completion.applied_runs.is_empty()
-        });
-        if failure_applied && run.witness.is_err() {
-            assert_eq!(
+    for competition in [0, 1] {
+        let began = std::time::Instant::now();
+        let mut case = case(false, competition);
+        let mut leaves = 0;
+        let mut adjacent = [None, None];
+        for _ in 0..10000 {
+            let run = exploration::replay(&case).await.unwrap();
+            assert!(
+                run.witness.is_ok(),
+                "choices {:?}: {:?}",
                 run.case.choices,
-                [0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0],
-                "leaf {leaf}"
+                run.witness
             );
-            return;
+            leaves += 1;
+            for (slot, before) in adjacent.iter_mut().zip([true, false]) {
+                if slot.is_none() && adjacent_read(&run, before) {
+                    *slot = Some(run.case.choices.clone());
+                }
+            }
+            let widths: Vec<_> = run
+                .trace
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Decision { runnable, .. } if runnable.len() > 1 => Some(runnable.len()),
+                    _ => None,
+                })
+                .collect();
+            let mut next = run.case.choices;
+            let Some(branch) = next
+                .iter()
+                .zip(&widths)
+                .rposition(|(&choice, &width)| choice as usize + 1 < width)
+            else {
+                break;
+            };
+            next.truncate(branch + 1);
+            next[branch] += 1;
+            case.choices = next;
         }
-        let widths: Vec<_> = run
-            .trace
-            .iter()
-            .filter_map(|e| match e {
-                Event::Decision { runnable, .. } if runnable.len() > 1 => Some(runnable.len()),
-                _ => None,
-            })
-            .collect();
-        let mut next = run.case.choices;
-        let Some(branch) = next
-            .iter()
-            .zip(&widths)
-            .rposition(|(&choice, &width)| choice as usize + 1 < width)
-        else {
-            break;
-        };
-        next.truncate(branch + 1);
-        next[branch] += 1;
-        case.choices = next;
+        eprintln!(
+            "competition={competition}; leaves={leaves}; elapsed={:?}; before={:?}; after={:?}",
+            began.elapsed(),
+            adjacent[0],
+            adjacent[1]
+        );
+        assert!(adjacent.iter().all(Option::is_some));
     }
-    panic!("bounded search found no failure acting in the completion gap");
 }
 
 fn rejects(trace: &[Event]) {
@@ -474,23 +510,34 @@ async fn compare_unstarted_status(canceled: bool) {
         reply.outcome.as_ref().unwrap_err().code,
         tonic::Code::NotFound as i32
     );
+    assert_eq!(
+        reply.outcome.as_ref().unwrap_err().message,
+        "invalid activityID or activity already timed out or invoking workflow is completed"
+    );
+    assert!(
+        !checked
+            .commits
+            .iter()
+            .any(|c| c.owner == interval.owner && !c.receipt.applied_runs.is_empty())
+    );
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "differs from v1.31.0: failure by ID of an unstarted activity returns FailedPrecondition instead of NotFound; neither changes the run"]
 async fn model_unstarted_activity_failure_by_id_status() {
     compare_unstarted_status(false).await;
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "differs from v1.31.0: cancellation by ID of an unstarted activity returns FailedPrecondition instead of NotFound; neither changes the run"]
 async fn model_unstarted_activity_cancellation_by_id_status() {
     compare_unstarted_status(true).await;
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "local bounded exhaustive discovery of started completion-by-ID schedules"]
+#[ignore = "local bounded check of started completion-by-ID schedules"]
+// Local traversal reports its finite coverage.
+#[allow(clippy::print_stderr)]
 async fn find_started_completion_schedules() {
+    let began = std::time::Instant::now();
     let mut case = case(true, 0);
     case.schedule_bounds = Some(crate::replay::ScheduleBounds {
         max_choices: 128,
@@ -498,11 +545,10 @@ async fn find_started_completion_schedules() {
     });
     let explored = exploration::exhaustive(&case).await.unwrap();
     assert!(explored.runs.iter().all(|r| r.witness.is_ok()));
-    assert_eq!(
-        explored.runs[0].case.choices,
-        vec![0; 7],
-        "{} leaves; {:?}",
+    eprintln!(
+        "leaves={}; elapsed={:?}; bound={:?}",
         explored.runs.len(),
+        began.elapsed(),
         explored.result
     );
 }

@@ -9290,6 +9290,7 @@ dependencies = [
  "tokeira-edge",
  "tokeira-kernel",
  "tokeira-observability",
+ "tokeira-projection",
  "tokeira-runtime",
  "tokeira-storage",
  "tokeira-types",

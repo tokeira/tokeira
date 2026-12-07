@@ -38,6 +38,7 @@ tokeira-edge = { path = "../../crates/tokeira-edge", version = "0.8.0" }
 tokeira-chasm-derive = { path = "../../crates/tokeira-chasm-derive", version = "0.8.0" }
 tokeira-kernel = { path = "../../crates/tokeira-kernel", version = "0.8.0" }
 tokeira-observability = { path = "../../crates/tokeira-observability", version = "0.8.0" }
+tokeira-projection = { path = "../../crates/tokeira-projection", version = "0.8.0" }
 tokeira-runtime = { path = "../../crates/tokeira-runtime", version = "0.8.0" }
 tokeira-storage = { path = "../../crates/tokeira-storage", version = "0.8.0" }
 tokeira-types = { path = "../../crates/tokeira-types", version = "0.8.0" }

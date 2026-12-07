@@ -37,6 +37,7 @@ pub mod stats;
 pub mod store;
 pub mod successor;
 pub mod update;
+pub mod visibility;
 pub mod workflow;
 pub mod writer;
 

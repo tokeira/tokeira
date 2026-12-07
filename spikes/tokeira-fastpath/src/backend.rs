@@ -784,7 +784,9 @@ impl FastPath {
             return pass;
         };
         let (_one_pass, keys) = writer.begin().await;
-        let mut records = Vec::with_capacity(keys.len());
+        let started = std::time::Instant::now();
+        let noted = keys.len();
+        let mut records = Vec::with_capacity(noted);
         for key in keys {
             let read = self
                 .typed
@@ -819,6 +821,7 @@ impl FastPath {
             }
         }
         writer.apply(records, &mut pass).await;
+        pass.record_metrics(noted, started.elapsed());
         pass
     }
 

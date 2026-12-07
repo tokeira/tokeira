@@ -136,6 +136,17 @@ impl VisibilitySink for DirtyRuns {
     }
 }
 
+/// Seconds one writer pass took, from taking the noted runs to the last apply's
+/// answer. A run's record lags its change by at most the interval plus a pass, so
+/// this is the writer's lag without a list query to measure it.
+pub const PASS_SECONDS: &str = "tokeira_fastpath_visibility_pass_seconds";
+/// Runs noted for a pass when it began. It grows when passes take longer than the
+/// interval: the writer is falling behind.
+pub const PASS_RUNS: &str = "tokeira_fastpath_visibility_pass_runs";
+/// Runs the passes handled, by `outcome`: `advanced`, `current`, `unchanged` or
+/// `failed` (the fields of [`VisibilityPass`]).
+pub const RUNS_TOTAL: &str = "tokeira_fastpath_visibility_runs_total";
+
 /// What one pass of the writer did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VisibilityPass {
@@ -147,6 +158,27 @@ pub struct VisibilityPass {
     pub unchanged: usize,
     /// Applies that failed; their runs are noted for the next pass.
     pub failed: usize,
+}
+
+impl VisibilityPass {
+    /// Report a pass that had runs to handle to the engine's metrics. Empty passes,
+    /// one a second while idle, are left out so they do not dilute the timings.
+    pub(crate) fn record_metrics(&self, noted: usize, took: Duration) {
+        if noted == 0 {
+            return;
+        }
+        metrics::histogram!(PASS_SECONDS).record(took.as_secs_f64());
+        #[allow(clippy::cast_precision_loss)]
+        metrics::histogram!(PASS_RUNS).record(noted as f64);
+        for (outcome, count) in [
+            ("advanced", self.advanced),
+            ("current", self.current),
+            ("unchanged", self.unchanged),
+            ("failed", self.failed),
+        ] {
+            metrics::counter!(RUNS_TOTAL, "outcome" => outcome).increment(count as u64);
+        }
+    }
 }
 
 /// The writer's state between passes.

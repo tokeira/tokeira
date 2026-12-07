@@ -20,6 +20,7 @@
 //! | `TOKEIRA_FASTPATH_DSQL_REGION` | The cluster's region; defaults to `AWS_REGION`. |
 //! | `TOKEIRA_FASTPATH_LOG_ID` | The log's name within the table; defaults to `tokeirad`. |
 //! | `TOKEIRA_FASTPATH_FAULT` | A fault point, `<point>:<n>` (see `tokeira_fastpath::fault`). |
+//! | `TOKEIRA_FASTPATH_VISIBILITY` | `on` (default) or `off`. Off, fast-path runs never reach list, count or scan; it exists only so a measurement can run the same engine with and without visibility writes. |
 
 use std::sync::Arc;
 
@@ -43,6 +44,7 @@ const LOG: &str = "TOKEIRA_FASTPATH_LOG";
 const DSQL_ENDPOINT: &str = "TOKEIRA_FASTPATH_DSQL_ENDPOINT";
 const DSQL_REGION: &str = "TOKEIRA_FASTPATH_DSQL_REGION";
 const LOG_ID: &str = "TOKEIRA_FASTPATH_LOG_ID";
+const VISIBILITY: &str = "TOKEIRA_FASTPATH_VISIBILITY";
 /// `TOKEIRA_FASTPATH_NAMESPACES`'s value for every namespace but the system one.
 const EVERY_NAMESPACE: &str = "*";
 /// The engine's own namespace, whose internal workflows stay on the existing path.
@@ -127,7 +129,7 @@ pub(crate) async fn open(
     config.buffered_queries = buffered_queries;
     config.namespace_names = Some(namespace_names);
     config.nexus = nexus;
-    config.visibility = Some(visibility);
+    config.visibility = visibility_on()?.then_some(visibility);
     let (fast, report) = FastPath::open(log, faults, config, waits).await?;
     tracing::info!(
         namespaces = ?names,
@@ -187,6 +189,22 @@ async fn export_stats(fast: Arc<FastPath>) {
         if let Some(reason) = fast.store().stopped() {
             tracing::error!(?reason, "the fast-path store stopped");
         }
+    }
+}
+
+/// Whether the fast path writes its runs' visibility. Off breaks list, count and
+/// scan for fast-path runs (a v1.31.0 deviation); it is a measurement control, so
+/// an unknown value fails the open rather than silently picking one.
+fn visibility_on() -> Result<bool> {
+    match std::env::var(VISIBILITY).as_deref() {
+        Err(_) | Ok("") | Ok("on") => Ok(true),
+        Ok("off") => {
+            tracing::warn!(
+                "{VISIBILITY}=off: fast-path runs will not appear in list, count or scan"
+            );
+            Ok(false)
+        }
+        Ok(other) => bail!("{VISIBILITY}={other}: expected `on` or `off`"),
     }
 }
 

@@ -26,7 +26,7 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -36,28 +36,29 @@ use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
 use time::OffsetDateTime;
 use tokeira_chasm::{
-    BusinessIdPolicy, ChasmError, Component, ComponentRef, ExecutionKey, LifecycleState,
-    MutableContext, Registry, ScheduledTask, Task, archetype_id_for_fqn,
+    BusinessIdPolicy, ChasmError, Component, ComponentRef, ExecutionKey, MutableContext, Registry,
+    ScheduledTask, Task, archetype_id_for_fqn,
 };
 use tokeira_edge::HistoryWaitRegistry;
 use tokeira_kernel::{
     ActivityResolution, ActivityResolvedRequest, ActivityStartMode, ActivityStartRequest,
-    CancelRequest, Command, ContinueAsNewAdvicePolicy, HistoryEvent, HistoryEventKind, Reject,
-    SignalRequest, StartAndUpdateRequest, StartRequest, StartWorkflowTaskRequest,
-    TerminateOnWorkflowTaskFailedRequest, TerminateRequest, UpdateEventOutcome, UpdateProtocolBody,
-    UpdateRequest, WORKFLOW_START_DELAY_TIMER_ID, WorkflowCommand, WorkflowIdConflictPolicy,
+    CancelRequest, Command, ContinueAsNewAdvicePolicy, FieldChange, HistoryEvent, HistoryEventKind,
+    Reject, SignalRequest, StartAndUpdateRequest, StartRequest, StartWorkflowTaskRequest,
+    TerminateOnWorkflowTaskFailedRequest, TerminateRequest, UpdateEventOutcome,
+    UpdateExecutionOptionsRequest, UpdateProtocolBody, UpdateRequest, VersioningOverrideChange,
+    WORKFLOW_START_DELAY_TIMER_ID, WorkflowCommand, WorkflowIdConflictPolicy,
     WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest, WorkflowTaskFailedCause,
     WorkflowTaskFailedRequest, limits::FAIL_UPDATE_WORKFLOW_TASK_ATTEMPT, merge_priority,
 };
 use tokeira_runtime::{
     ActivityHeartbeatOutcome, ActivityTaskNotFound, ActivityTokenResolutionError, BufferedQuery,
     BufferedQueryRegistry, ConsistentQueryBufferExceeded, InvalidWorkflowCommand, KernelRejected,
-    MultiOperationError, MultiOperationResult, MutationMetadata, QueryResult, QueryTask,
-    QueryTimedOut, StartRejectReason, StartWorkflowResult, StartedActivityTask,
-    StartedWorkflowTask, UPDATE_WORKFLOW_TASK_FAILING, UpdateAbortedByClosingWorkflow,
-    UpdateLifecycleError, UpdateLifecycleSnapshot, UpdateLifecycleStage, UpdateMessageNotFound,
-    UpdateOutcome, UpdatePaused, UpdateWaitPolicy, WorkflowActivation, WorkflowClosing,
-    WorkflowNotReady,
+    MultiOperationError, MultiOperationResult, MutationMetadata, NexusNamespaceResolver,
+    QueryResult, QueryTask, QueryTimedOut, StartRejectReason, StartWorkflowResult,
+    StartedActivityTask, StartedWorkflowTask, UPDATE_WORKFLOW_TASK_FAILING,
+    UpdateAbortedByClosingWorkflow, UpdateLifecycleError, UpdateLifecycleSnapshot,
+    UpdateLifecycleStage, UpdateMessageNotFound, UpdateOutcome, UpdatePaused, UpdateWaitPolicy,
+    WorkflowActivation, WorkflowClosing, WorkflowNotReady,
     chasm::{
         ChasmEngine, ChasmTimerSweeper, DispatchMultiplexer, NoopVisibilitySink,
         OutboxRebuildScanner, SideEffectExecutor, TimeoutEvaluator, TypedEngine,
@@ -73,8 +74,16 @@ use tokeira_types::{
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 
+mod callbacks;
+mod children;
+mod cross_run;
+mod nexus;
+
+pub use self::nexus::NexusDeps;
+use self::{callbacks::CallbackExecutor, cross_run::CrossRunExecutor};
 use crate::{
     DurableNodeStore, FaultPlan, Log, ReplayReport, StoreConfig,
+    callback::CallbackDelivery,
     route::unimplemented,
     update::{UpdateRegistry, UpdateResolution},
     workflow::{
@@ -87,6 +96,9 @@ use crate::{
 /// (the log's primary key fences a second one), so there is no shard ownership
 /// to move and no epoch to advance.
 const EPOCH: ShardEpoch = ShardEpoch::ZERO;
+
+/// How many owed successors one lookup starts before it gives up.
+const MAX_SUCCESSOR_HOPS: usize = 100;
 
 /// Which namespaces' workflows run on the fast path.
 #[derive(Debug, Clone)]
@@ -109,7 +121,7 @@ impl NamespaceSelection {
 }
 
 /// How the backend is set up.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FastPathConfig {
     /// The namespaces whose workflows run on the fast path.
     pub namespaces: NamespaceSelection,
@@ -123,6 +135,28 @@ pub struct FastPathConfig {
     /// satisfies to its poll response, so a serving process passes the edge's
     /// registry here; the default is a private one.
     pub buffered_queries: BufferedQueryRegistry,
+    /// Namespace names by id, for the event that records a signal or cancel
+    /// sent to another workflow: it names the target namespace, and an
+    /// unregistered one fails the request (`NAMESPACE_NOT_FOUND`). A serving
+    /// process passes the edge's namespace registry; without one, every
+    /// namespace counts as registered and the name is left out.
+    pub namespace_names: Option<Arc<dyn NexusNamespaceResolver>>,
+    /// What runs' Nexus operations call through. The default knows no
+    /// endpoints, so every operation fails as one whose endpoint does not
+    /// exist.
+    pub nexus: NexusDeps,
+}
+
+impl std::fmt::Debug for FastPathConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FastPathConfig")
+            .field("namespaces", &self.namespaces)
+            .field("sweep_interval", &self.sweep_interval)
+            .field("store", &self.store)
+            .field("namespace_names", &self.namespace_names.is_some())
+            .field("nexus", &self.nexus)
+            .finish_non_exhaustive()
+    }
 }
 
 impl FastPathConfig {
@@ -133,6 +167,8 @@ impl FastPathConfig {
             sweep_interval: Duration::from_secs(1),
             store: StoreConfig::default(),
             buffered_queries: BufferedQueryRegistry::default(),
+            namespace_names: None,
+            nexus: NexusDeps::default(),
         }
     }
 }
@@ -415,22 +451,16 @@ impl TimeoutEvaluator for RunTimers {
         // Read after the commit. A close is final, so a run seen closed here stays
         // closed, and telling its callers again on a later stale wake is harmless:
         // the registry holds nothing more for it and a long-poll re-reads history.
-        // The root's lifecycle answers without decoding the run, which only a
-        // close needs.
-        let closed = self.engine.root_node(key).await?.is_some_and(|root| {
-            root.metadata
-                .lifecycle_state
-                .is_some_and(LifecycleState::is_closed)
-        });
-        if !closed {
-            return Ok(next);
-        }
         let state = self
             .typed
-            .read(&reference(key), |c: &WorkflowRun, _| c.state())
+            .read(&reference(key), |c: &WorkflowRun, _| {
+                if c.is_closed()? { c.state() } else { Ok(None) }
+            })
             .await
-            .map_err(|e| anyhow!("read {key:?} after its timers: {e:?}"))?
-            .ok_or_else(|| anyhow!("closed execution {key:?} has no run state"))?;
+            .map_err(|e| anyhow!("read {key:?} after its timers: {e:?}"))?;
+        let Some(state) = state else {
+            return Ok(next);
+        };
         self.updates.observe(state.run_key, &[], true);
         self.waits.notify(state.run_key, state.last_event_id).await;
         Ok(next)
@@ -451,6 +481,8 @@ pub struct FastPath {
     store: Arc<DurableNodeStore>,
     engine: Arc<ChasmEngine>,
     typed: TypedEngine<WorkflowRun>,
+    /// Closed runs' callback deliveries ([`crate::callback`]).
+    callbacks: TypedEngine<CallbackDelivery>,
     matching: Arc<Matching>,
     /// Every fast-path run, by run key. The edge addresses runs by key; the engine
     /// by execution key. Rebuilt from memory at open.
@@ -462,6 +494,10 @@ pub struct FastPath {
     /// The requests and waiters of updates no worker has accepted yet. Shared
     /// with the sweeper's [`RunTimers`], which tells it when a timer closes a run.
     updates: Arc<UpdateRegistry>,
+    /// See [`FastPathConfig::namespace_names`].
+    namespace_names: Option<Arc<dyn NexusNamespaceResolver>>,
+    /// See [`FastPathConfig::nexus`].
+    nexus: NexusDeps,
     cancel: CancellationToken,
     /// Task starts handed off by a poll and not yet finished, for the stall report.
     starting: AtomicUsize,
@@ -507,6 +543,17 @@ impl FastPath {
             matching: matching.clone(),
         }))
         .map_err(|e| anyhow!("register the activity executor: {e:?}"))?;
+        // The executors carry their work out through the backend, which is
+        // built after them; they share one handle it fills.
+        let handle = Arc::new(OnceLock::new());
+        mux.register(Arc::new(CrossRunExecutor {
+            fast: handle.clone(),
+        }))
+        .map_err(|e| anyhow!("register the cross-run executor: {e:?}"))?;
+        mux.register(Arc::new(CallbackExecutor {
+            fast: handle.clone(),
+        }))
+        .map_err(|e| anyhow!("register the callback executor: {e:?}"))?;
         let nodes: Arc<dyn ChasmNodeRepository> = store.clone();
         let engine = Arc::new(ChasmEngine::new(
             nodes.clone(),
@@ -518,7 +565,12 @@ impl FastPath {
         let typed = TypedEngine::new(engine.clone());
 
         let mut runs = HashMap::new();
-        for (key, _) in store.memory().scan_executions().await? {
+        let workflow_archetype = archetype_id_for_fqn(WorkflowRun::FQN);
+        for (key, root) in store.memory().scan_executions().await? {
+            // Callback deliveries are executions of their own archetype.
+            if root.metadata.component_type_id != workflow_archetype {
+                continue;
+            }
             let run_key = typed
                 .read(&reference(&key), |c: &WorkflowRun, _| c.run_key())
                 .await
@@ -541,11 +593,6 @@ impl FastPath {
                     .map_err(|e| anyhow!("reset {key:?} after the restart: {e:?}"))?;
             }
         }
-        OutboxRebuildScanner::new(nodes, engine.clone(), mux)
-            .rebuild_once()
-            .await
-            .context("rebuild dispatch and timers from the replayed log")?;
-
         let updates = Arc::new(UpdateRegistry::default());
         let cancel = CancellationToken::new();
         let sweeper = ChasmTimerSweeper::new(engine.clone()).with_evaluator(
@@ -561,22 +608,36 @@ impl FastPath {
         let interval = config.sweep_interval;
         tokio::spawn(async move { sweeper.run(interval, sweep_cancel).await });
 
-        Ok((
-            Arc::new(Self {
-                store,
-                engine,
-                typed,
-                matching,
-                runs: RwLock::new(runs),
-                namespaces: config.namespaces,
-                waits,
-                queries: config.buffered_queries,
-                updates,
-                cancel,
-                starting: AtomicUsize::new(0),
-            }),
-            report,
-        ))
+        let fast = Arc::new(Self {
+            store,
+            engine: engine.clone(),
+            typed,
+            callbacks: TypedEngine::new(engine.clone()),
+            matching,
+            runs: RwLock::new(runs),
+            namespaces: config.namespaces,
+            waits,
+            queries: config.buffered_queries,
+            updates,
+            namespace_names: config.namespace_names,
+            nexus: config.nexus,
+            cancel,
+            starting: AtomicUsize::new(0),
+        });
+        // The cross-run executor carries its work out through the backend, so
+        // the rebuild that hands it the effects the log still holds runs once
+        // the backend exists.
+        handle
+            .set(Arc::downgrade(&fast))
+            .expect("the cross-run handle is set once");
+        OutboxRebuildScanner::new(nodes, engine, mux)
+            .rebuild_once()
+            .await
+            .context("rebuild dispatch and timers from the replayed log")?;
+        fast.recover_post_close()
+            .await
+            .context("carry out what closed runs left owed")?;
+        Ok((fast, report))
     }
 
     /// Whether `namespace_id`'s workflows run here.
@@ -769,7 +830,18 @@ impl FastPath {
     /// v1.31.0's `startworkflow/api.go` handleConflict). Terminate-existing is out
     /// of the spike's scope and refused.
     pub async fn start(&self, req: StartRequest) -> Result<StartWorkflowResult> {
-        self.start_command(req, None).await
+        self.start_command(req, None, None).await
+    }
+
+    /// [`Self::start`], with the limit on how many completion callbacks the
+    /// running run may hold after a `USE_EXISTING` start attaches its own
+    /// (`system.maxCallbacksPerWorkflow`, resolved by the edge).
+    pub async fn start_with_callback_limit(
+        &self,
+        req: StartRequest,
+        callback_limit: usize,
+    ) -> Result<StartWorkflowResult> {
+        self.start_command(req, None, Some(callback_limit)).await
     }
 
     /// [`Self::start`], admitting the update `update_id` in the start's own
@@ -778,29 +850,88 @@ impl FastPath {
         &self,
         mut req: StartRequest,
         update_id: Option<String>,
+        callback_limit: Option<usize>,
     ) -> Result<StartWorkflowResult> {
         refuse_successor_start(&req)?;
         req.eager_execution_accepted = false;
         req.reserved_poller_identity = None;
+        let request_id = req.request.request_id.0.clone();
+        if let Some((key, state)) = self.current(req.namespace_id, &req.workflow_id).await?
+            && let Some(result) =
+                resolve_conflict(&state, &request_id, req.conflict_policy, req.reuse_policy)?
+        {
+            // An update-with-start attaches nothing: the existing runtime
+            // applies the options on a plain start only. A request id the run
+            // already knows was answered by `resolve_conflict` as a repeat.
+            if update_id.is_none()
+                && !state.request_id_infos.contains_key(&request_id)
+                && matches!(result, StartWorkflowResult::UsedExisting { .. })
+            {
+                self.attach_on_conflict(&key, &req, callback_limit).await?;
+            }
+            return Ok(result);
+        }
+        self.start_indexed(req, update_id).await
+    }
+
+    /// Apply a `USE_EXISTING` start's `OnConflictOptions` to the running run:
+    /// v1.31.0 attaches the request id, completion callbacks and links it
+    /// names to that run and records `WorkflowExecutionOptionsUpdated`
+    /// (`startworkflow/api.go`, `handleUseExistingWorkflowOnConflictOptions`
+    /// @ v1.31.0), as the existing runtime does with the same kernel command
+    /// (`runtime/lifecycle.rs`, `apply_start_on_conflict_options`).
+    async fn attach_on_conflict(
+        &self,
+        key: &ExecutionKey,
+        req: &StartRequest,
+        callback_limit: Option<usize>,
+    ) -> Result<()> {
+        let Some(options) = &req.on_conflict_options else {
+            return Ok(());
+        };
+        let attached_request_id = options
+            .attach_request_id
+            .then(|| req.request.request_id.0.clone());
+        let attached_completion_callbacks = if options.attach_completion_callbacks {
+            req.completion_callbacks.clone()
+        } else {
+            Vec::new()
+        };
+        let attached_links = if options.attach_links {
+            req.links.clone()
+        } else {
+            Vec::new()
+        };
+        if attached_request_id.is_none()
+            && attached_completion_callbacks.is_empty()
+            && attached_links.is_empty()
+        {
+            return Ok(());
+        }
+        let command = Command::UpdateExecutionOptions(UpdateExecutionOptionsRequest {
+            versioning_override: VersioningOverrideChange::Unchanged,
+            completion_callbacks: FieldChange::Unchanged,
+            priority: FieldChange::Unchanged,
+            attached_completion_callbacks,
+            attached_links,
+            attached_request_id,
+            request: req.request.clone(),
+            now: req.now,
+            completion_callback_limit: callback_limit,
+        });
+        self.apply(key, command).await.map(drop)
+    }
+
+    /// Start a run with no current run to resolve against, or one the start
+    /// may follow (a closed run under a reuse policy that allows it, or the
+    /// run a successor continues).
+    async fn start_indexed(
+        &self,
+        req: StartRequest,
+        update_id: Option<String>,
+    ) -> Result<StartWorkflowResult> {
         let key = execution_key(req.namespace_id, &req.workflow_id, req.run_id);
         let request_id = req.request.request_id.0.clone();
-
-        if let Some(current) = self
-            .typed
-            .reference(&key.namespace_id, &key.business_id)
-            .await?
-        {
-            let state = self
-                .read(&current.execution_key, |c| c.state())
-                .await?
-                .ok_or_else(|| anyhow!("current run of {:?} has no state", key.business_id))?;
-            if let Some(result) =
-                resolve_conflict(&state, &request_id, req.conflict_policy, req.reuse_policy)?
-            {
-                return Ok(result);
-            }
-        }
-
         // Index the run before its start commits. The engine dispatches the first
         // workflow task as soon as the commit is durable, so a worker can poll and
         // complete it before `start_with` returns here; completion looks the run up
@@ -1113,6 +1244,7 @@ impl FastPath {
         let run_key = req.token.run_key;
         let key = self.key_of(run_key)?;
         refuse_successor_commands(&req.commands)?;
+        self.refuse_foreign_targets(&req.commands)?;
         req.sticky = None;
         req.eager_activities = Default::default();
         req.inline_workflow_task = None;
@@ -1651,7 +1783,9 @@ impl FastPath {
             policy.clone(),
             tx,
         );
-        let started = self.start_command(start, Some(update_id.clone())).await;
+        let started = self
+            .start_command(start, Some(update_id.clone()), None)
+            .await;
         let existing = match started {
             Ok(StartWorkflowResult::Started { run_id, .. }) => {
                 let update = self
@@ -2268,11 +2402,23 @@ impl FastPath {
     }
 
     /// A fast-path run's state; `None` when `run_key` is not one.
+    ///
+    /// A closed run's completion callbacks are shown as their delivery has
+    /// left them ([`crate::callback`]): the run itself keeps them as its close
+    /// scheduled them.
     pub async fn load_run(&self, run_key: RunKey) -> Result<Option<WorkflowState>> {
         let Ok(key) = self.key_of(run_key) else {
             return Ok(None);
         };
-        self.read(&key, |c| c.state()).await
+        let Some(mut state) = self.read(&key, |c| c.state()).await? else {
+            return Ok(None);
+        };
+        if callbacks::delivers_callbacks(&state)
+            && let Some(callbacks) = self.delivered_callbacks(&state).await?
+        {
+            state.completion_callbacks = callbacks;
+        }
+        Ok(Some(state))
     }
 
     /// Whether `run_key` is trying to close ([`WorkflowRun::closing`]).
@@ -2304,19 +2450,61 @@ impl FastPath {
         workflow_id: &WorkflowId,
         run_id: Option<RunId>,
     ) -> Result<Option<RunKey>> {
-        if let Some(run_id) = run_id {
-            let run_key = RunKey::derive(namespace_id, workflow_id, run_id);
-            return Ok(self.owns_run(run_key).then_some(run_key));
-        }
-        let Some(current) = self
-            .typed
-            .reference(&namespace_id.0.to_string(), &workflow_id.0)
-            .await?
-        else {
-            return Ok(None);
+        let Some(run_id) = run_id else {
+            return Ok(self
+                .current(namespace_id, workflow_id)
+                .await?
+                .map(|(_, state)| state.run_key));
         };
-        Ok(Some(
-            self.read(&current.execution_key, |c| c.run_key()).await?,
+        let run_key = RunKey::derive(namespace_id, workflow_id, run_id);
+        if self.owns_run(run_key) {
+            return Ok(Some(run_key));
+        }
+        // The run may be a successor its predecessor's close named but has not
+        // started yet: whoever read that close can ask for it. Looking the
+        // workflow up starts it.
+        self.current(namespace_id, workflow_id).await?;
+        Ok(self.owns_run(run_key).then_some(run_key))
+    }
+
+    /// The current run of a workflow, with its state.
+    ///
+    /// A current run that closed as continued-as-new and has not started its
+    /// successor yet (the close's delivery is still on its way, or a crash cut
+    /// it off) starts it first, and the successor is the answer: v1.31.0 starts
+    /// the successor in the close's own transaction, so no lookup there can see
+    /// the closed run as current. Every lookup of a workflow by id comes here,
+    /// so none can see it here either, and no start can take the id from the
+    /// successor.
+    async fn current(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+    ) -> Result<Option<(ExecutionKey, WorkflowState)>> {
+        // A chain of successors each started on a lookup would be a chain of
+        // closes no delivery got to; it ends at a run that owes none.
+        for _ in 0..MAX_SUCCESSOR_HOPS {
+            let Some(current) = self
+                .typed
+                .reference(&namespace_id.0.to_string(), &workflow_id.0)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let key = current.execution_key;
+            let (state, successor) = self
+                .read(&key, |c| Ok((c.state()?, c.continued_as()?)))
+                .await?;
+            let state =
+                state.ok_or_else(|| anyhow!("current run of {:?} has no state", workflow_id.0))?;
+            let Some(run_id) = successor else {
+                return Ok(Some((key, state)));
+            };
+            Box::pin(self.start_successor(&key, run_id)).await?;
+        }
+        Err(anyhow!(
+            "workflow {:?} has more than {MAX_SUCCESSOR_HOPS} successors waiting to start",
+            workflow_id.0
         ))
     }
 
@@ -2567,20 +2755,68 @@ fn server_failure(message: &str) -> Payload {
     }
 }
 
-/// Refuse a completion that would need a successor run: the fast path does not
-/// start one, and closing the run without it would answer differently from
-/// v1.31.0.
+/// Refuse a completion whose commands ask for what a start would be refused
+/// for ([`refuse_successor_start`], [`resolve_conflict`]): a continue-as-new or
+/// a child with a workflow retry policy, a child with a cron schedule, and a
+/// child that would terminate a running workflow to take its id
+/// (`TerminateIfRunning`). Nothing commits.
 fn refuse_successor_commands(commands: &[WorkflowCommand]) -> Result<()> {
-    if commands.iter().any(|command| {
-        matches!(
-            command.semantic_command(),
-            WorkflowCommand::ContinueAsNew { .. }
-                | WorkflowCommand::ContinueAsNewWithBackoff { .. }
-        )
-    }) {
-        return Err(unimplemented("continue-as-new"));
+    for command in commands {
+        match command.semantic_command() {
+            WorkflowCommand::ContinueAsNew {
+                retry_policy: Some(_),
+                ..
+            }
+            | WorkflowCommand::StartChildWorkflow {
+                retry_policy: Some(_),
+                ..
+            } => return Err(unimplemented("a workflow retry policy")),
+            WorkflowCommand::StartChildWorkflow {
+                cron_schedule: Some(schedule),
+                ..
+            } if !schedule.is_empty() => return Err(unimplemented("a cron schedule")),
+            WorkflowCommand::StartChildWorkflow {
+                reuse_policy: WorkflowIdReusePolicy::TerminateIfRunning,
+                ..
+            } => {
+                return Err(unimplemented(
+                    "terminating a running workflow to start a new one",
+                ));
+            }
+            _ => {}
+        }
     }
     Ok(())
+}
+
+impl FastPath {
+    /// Refuse a completion with a command aimed at a workflow in a namespace
+    /// whose runs are not on the fast path: only fast-path runs can be reached
+    /// from here ([`cross_run`]). Nothing commits. v1.31.0 refuses commands aimed
+    /// at another namespace by default (`system.enableCrossNamespaceCommands`),
+    /// so with the default every target is in the source's own namespace.
+    fn refuse_foreign_targets(&self, commands: &[WorkflowCommand]) -> Result<()> {
+        for command in commands {
+            let target = match command.semantic_command() {
+                WorkflowCommand::StartChildWorkflow { namespace_id, .. } => namespace_id,
+                WorkflowCommand::SignalExternalWorkflowExecution {
+                    target_namespace_id,
+                    ..
+                }
+                | WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                    target_namespace_id,
+                    ..
+                } => target_namespace_id,
+                _ => continue,
+            };
+            if !self.owns_namespace(*target) {
+                return Err(unimplemented(
+                    "a command aimed at a namespace whose workflows are not on the fast path",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Refuse a start whose run could need a successor: a workflow retry policy
@@ -2635,17 +2871,25 @@ fn resolve_conflict(
     conflict_policy: WorkflowIdConflictPolicy,
     reuse_policy: WorkflowIdReusePolicy,
 ) -> Result<Option<StartWorkflowResult>> {
-    // A retried start whose request id authored this run's start event is deduped
-    // before any policy applies, open or closed (startworkflow/api.go handleConflict
-    // @ v1.31.0).
-    if state.request_id_infos.get(request_id).is_some_and(|info| {
-        info.event_type == tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_STARTED
-    }) {
-        return Ok(Some(StartWorkflowResult::Deduped {
+    // A start whose request id the run already knows is a repeat, deduped
+    // before any policy applies, open or closed (startworkflow/api.go
+    // handleConflict @ v1.31.0). One that authored the start event is answered
+    // as the original start; one an earlier `USE_EXISTING` start attached is
+    // answered with the run, not started, and writes nothing more. The
+    // existing runtime reaches the same answer for an open run through its
+    // request-id dedupe of the attaching transition.
+    if let Some(info) = state.request_id_infos.get(request_id) {
+        if info.event_type == tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_STARTED {
+            return Ok(Some(StartWorkflowResult::Deduped {
+                run_key: state.run_key,
+                run_id: state.run_id,
+                execution_status: state.status,
+                eager_workflow_task: None,
+            }));
+        }
+        return Ok(Some(StartWorkflowResult::UsedExisting {
             run_key: state.run_key,
             run_id: state.run_id,
-            execution_status: state.status,
-            eager_workflow_task: None,
         }));
     }
     let rejected = |reason| {

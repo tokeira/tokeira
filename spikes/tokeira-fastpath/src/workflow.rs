@@ -15,12 +15,28 @@
 //! | a workflow task starts | pure [`WorkflowTaskTimeout`] at start + the task timeout |
 //! | a workflow task is scheduled with a schedule-to-start deadline (speculative, or sticky) | pure [`WorkflowTaskScheduleTimeout`] at the deadline |
 //! | a run starts with an execution or run timeout | pure [`RunTimeout`] at each deadline |
-//! | an activity is first scheduled, or starts | pure [`ActivityTimeout`] for schedule-to-close, start-to-close, heartbeat |
+//! | an activity is first scheduled | pure [`ActivityTimeout`] for schedule-to-close |
+//! | an activity attempt is scheduled | pure [`ActivityTimeout`] for schedule-to-start |
+//! | an activity attempt starts | pure [`ActivityTimeout`] for start-to-close, heartbeat |
+//! | `DispatchOp::SignalExternalWorkflow`, `RequestCancelExternalWorkflow`, `StartChildWorkflow` | side-effect [`CrossRunEffect`] |
+//! | a `ChildWorkflowExecutionStarted` event | side-effect [`CrossRunEffect::ReleaseChild`] |
+//! | a close: a continue-as-new, `DispatchOp::TerminateChild`, `CancelChild`, an `ABANDON` child's release, a child's result | side-effect [`CrossRunEffect`], also written to [`WorkflowData::post_close`] |
+//! | `DispatchOp::ScheduleNexusOperation` | side-effect [`CrossRunEffect::NexusStart`]; on the first, pure [`NexusTimeout`] at the operation's first deadline |
+//! | `DispatchOp::CancelNexusOperation` | side-effect [`CrossRunEffect::NexusCancel`] |
+//! | a Nexus operation starts | pure [`NexusTimeout`] at its start-to-close deadline |
+//! | a Nexus start or cancel attempt fails retryably | pure [`NexusRetryDue`] or [`NexusCancelRetryDue`] at the backoff's end |
+//! | `DispatchOp::DispatchCompletionCallback` (a close) | side-effect [`CrossRunEffect::DeliverCallbacks`], also written to [`WorkflowData::post_close`] |
 //!
 //! A speculative workflow task (an update's) is dispatched as a normal one is.
-//! Any other dispatch op (child workflows, external signals and cancels, Nexus,
-//! completion callbacks) is out of the spike's scope and is refused with
-//! [`ChasmError::Unsupported`], never ignored.
+//!
+//! **Work on other runs.** A [`CrossRunEffect`] is carried out by the backend
+//! after the commit that owes it, as v1.31.0 carries out a transfer task, and
+//! its outcome is recorded on this run by an ordinary kernel command. Work a
+//! close leaves owed cannot be recorded back: the engine accepts no transition
+//! on a closed run. So the close writes that work down once
+//! ([`WorkflowData::post_close`]), and whether it is done is read from the
+//! other run: the successor exists, the child is closed, the parent no longer
+//! holds the child pending.
 //!
 //! **What v1.31.0 keeps only in memory.** Two things v1.31.0 holds outside
 //! durable state, and so loses when it reloads a run, live in this component's
@@ -60,13 +76,17 @@ use tokeira_chasm::{
 use tokeira_chasm_derive::Component;
 use tokeira_kernel::{
     ActivityResolution, ActivityResolvedRequest, ActivityStartRequest, ActivityState, BasicKernel,
-    Command, DispatchOp, HistoryEvent, Kernel as _, LoadedRun, Reject, RetryState, StartRequest,
-    TimerDueRequest, TimerOp, Transition, WorkflowExecutionTimedOutRequest, WorkflowState,
+    ChildStartSeed, Command, DispatchOp, HistoryEvent, HistoryEventKind, Kernel as _, LoadedRun,
+    NexusCancellationAttemptedRequest, NexusCancellationRetryRequest,
+    NexusOperationCancellationState, NexusOperationResolvedRequest, NexusOperationRetryRequest,
+    NexusResolution, ParentClosePolicy, PendingNexusOperation, Reject, RetryState, StartRequest,
+    TimerDueRequest, TimerOp, Transition, WORKFLOW_START_DELAY_TIMER_ID,
+    WorkflowExecutionTimedOutRequest, WorkflowStartDelayElapsedRequest, WorkflowState,
     WorkflowTaskFailedCause, WorkflowTaskTimedOutRequest, WorkflowTaskTimeoutType,
     WorkflowTimeoutType, deadline_after, forget_lost_updates,
 };
 use tokeira_runtime::{
-    ActivityHeartbeatOutcome,
+    ActivityHeartbeatOutcome, evaluate_nexus_timeout,
     retry::{ActivityFailure, RetryDecision, RetryExhaustedReason, evaluate_activity_retry},
 };
 use tokeira_storage::codec::{
@@ -74,11 +94,14 @@ use tokeira_storage::codec::{
     encode_history_principals, encode_workflow_state,
 };
 use tokeira_types::{
-    EventPrincipal, ExecutionStatus, LogicalTaskSeq, Payload, Payloads, RequestContext, RunKey,
-    WorkerIdentity,
+    EventPrincipal, ExecutionStatus, LogicalTaskSeq, NamespaceId, Payload, Payloads,
+    RequestContext, RunId, RunKey, WorkerIdentity, WorkflowId,
 };
 
-use crate::failure;
+use crate::{
+    callback::{CallbackAttemptHandler, CallbackDelivery, CallbackRetryDueHandler},
+    child, failure,
+};
 
 /// The library name the component registers under.
 pub const LIBRARY: &str = "fastpath";
@@ -129,6 +152,14 @@ pub struct WorkflowData {
     /// restart: [`WorkflowRun::reset_volatile`] clears it when the fast path opens.
     #[prost(bool, tag = "7")]
     pub close_attempted: bool,
+    /// The [`CrossRunEffect`]s the run's close left owed to other runs (its
+    /// successor, its children, its parent), postcard encoded. The close writes
+    /// it and nothing changes it after: the engine accepts no transition on a
+    /// closed run, so whether an effect is done is read from the other run,
+    /// never recorded here. It is what a restart reads to finish them; see the
+    /// backend's `cross_run` module.
+    #[prost(bytes = "vec", repeated, tag = "8")]
+    pub post_close: Vec<Vec<u8>>,
 }
 
 /// One workflow run on the fast path (archetype `"fastpath.workflow"`).
@@ -185,16 +216,16 @@ pub enum FailOutcome {
     Failed(RetryState),
 }
 
-fn internal(context: &str) -> impl Fn(anyhow::Error) -> ChasmError + '_ {
+pub(crate) fn internal(context: &str) -> impl Fn(anyhow::Error) -> ChasmError + '_ {
     move |e| ChasmError::Internal(format!("{context}: {e:#}"))
 }
 
-fn at(nanos: i64) -> OffsetDateTime {
+pub(crate) fn at(nanos: i64) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos))
         .unwrap_or(OffsetDateTime::UNIX_EPOCH)
 }
 
-fn nanos(time: OffsetDateTime) -> i64 {
+pub(crate) fn nanos(time: OffsetDateTime) -> i64 {
     i64::try_from(time.unix_timestamp_nanos()).unwrap_or(i64::MAX)
 }
 
@@ -206,7 +237,7 @@ fn lifecycle_code(status: ExecutionStatus) -> i32 {
     }
 }
 
-fn stage<T: Task>(ctx: &mut dyn MutableContext, task: &T) -> Result<(), ChasmError> {
+pub(crate) fn stage<T: Task>(ctx: &mut dyn MutableContext, task: &T) -> Result<(), ChasmError> {
     ctx.add_task(
         T::KIND,
         task_type_id_for_fqn(T::FQN),
@@ -279,6 +310,165 @@ impl WorkflowRun {
             out.extend(events.into_iter().zip(principals));
         }
         Ok(out)
+    }
+
+    /// One history event, by id.
+    pub fn event(&self, event_id: i64) -> Result<Option<HistoryEvent>, ChasmError> {
+        Ok(self
+            .history()?
+            .into_iter()
+            .map(|(event, _)| event)
+            .find(|event| event.event_id == event_id))
+    }
+
+    /// Whether the run still owes `effect`. An open run owes what its kernel
+    /// state still holds a pending entry for; a closed run owes only what its
+    /// close wrote down ([`WorkflowData::post_close`]), and whether that is done
+    /// shows on the other run.
+    pub fn owes(&self, effect: &CrossRunEffect) -> bool {
+        let Ok(Some(state)) = self.state() else {
+            return false;
+        };
+        if !state.is_open() {
+            return self.post_close().is_ok_and(|owed| owed.contains(effect));
+        }
+        match effect {
+            CrossRunEffect::SignalExternal { initiated_event_id } => state
+                .pending_external_signals
+                .contains_key(initiated_event_id),
+            CrossRunEffect::CancelExternal { initiated_event_id } => state
+                .pending_external_cancels
+                .contains_key(initiated_event_id),
+            CrossRunEffect::StartChild { initiated_event_id } => {
+                unstarted_child(&state, *initiated_event_id)
+            }
+            CrossRunEffect::ReleaseChild { initiated_event_id } => state
+                .outbound
+                .as_ref()
+                .and_then(|outbound| outbound.child_releases.get(initiated_event_id))
+                .is_some_and(|release| release.parent_started_event_id.is_some()),
+            CrossRunEffect::NexusStart {
+                scheduled_event_id,
+                attempt,
+            } => pending_nexus(&state, *scheduled_event_id).is_some_and(|op| {
+                !op.started && op.attempt == *attempt && op.next_attempt_at.is_none()
+            }),
+            CrossRunEffect::NexusCancel {
+                scheduled_event_id,
+                requested_event_id,
+                attempt,
+            } => pending_nexus(&state, *scheduled_event_id)
+                .and_then(|op| op.cancellation.as_ref())
+                .is_some_and(|cancel| {
+                    cancel.requested_event_id == *requested_event_id
+                        && cancel.attempt == *attempt
+                        && cancel.state == NexusOperationCancellationState::Scheduled
+                }),
+            CrossRunEffect::StartSuccessor { .. }
+            | CrossRunEffect::ChildResult
+            | CrossRunEffect::ParentClose { .. }
+            | CrossRunEffect::DeliverCallbacks => false,
+        }
+    }
+
+    /// The cross-run effects the run's close left owed, in the order the close
+    /// wrote them; empty for an open run.
+    pub fn post_close(&self) -> Result<Vec<CrossRunEffect>, ChasmError> {
+        self.data()?
+            .post_close
+            .iter()
+            .map(|bytes| {
+                postcard::from_bytes(bytes)
+                    .map_err(|e| ChasmError::Internal(format!("decode a post-close effect: {e}")))
+            })
+            .collect()
+    }
+
+    /// Choose, once, the identity the start of the child initiated at
+    /// `initiated_event_id` uses: the seed already committed, or else
+    /// `candidate`, committed now. `None` once the child is started or failed.
+    ///
+    /// Every attempt at the start (a retry, a restart's redelivery) reuses the
+    /// winner, so the child is started with one run id and one request id
+    /// however often the start is tried. The existing runtime commits its seed
+    /// the same way, by hand, as metadata the kernel does not author
+    /// (`tokeira-runtime`, `publisher/outbound/child.rs` `drive_child_start`).
+    pub fn seed_child(
+        &mut self,
+        initiated_event_id: i64,
+        candidate: &ChildStartSeed,
+        ctx: &mut dyn MutableContext,
+    ) -> Result<Option<ChildStartSeed>, ChasmError> {
+        let Some(mut state) = self.state()? else {
+            return Ok(None);
+        };
+        if !state.is_open() || !unstarted_child(&state, initiated_event_id) {
+            return Ok(None);
+        }
+        let outbound = state.outbound.as_mut().ok_or_else(|| {
+            ChasmError::Internal("a fast-path run has no outbound metadata".into())
+        })?;
+        if let Some(seed) = outbound.child_seeds.get(&initiated_event_id) {
+            return Ok(Some(seed.clone()));
+        }
+        outbound
+            .child_seeds
+            .insert(initiated_event_id, candidate.clone());
+        state.transition_seq = state.transition_seq.next();
+        self.data_mut()?.state =
+            encode_workflow_state(&state).map_err(internal("encode workflow state"))?;
+        ctx.mark_dirty()?;
+        Ok(Some(candidate.clone()))
+    }
+
+    /// Drop the release of the child initiated at `initiated_event_id` once the
+    /// child holds it: the existing runtime does the same, by hand
+    /// (`publisher/outbound/child.rs` `drive_child_release`). The commit drops
+    /// the [`CrossRunEffect::ReleaseChild`] task with it.
+    pub fn forget_child_release(
+        &mut self,
+        initiated_event_id: i64,
+        ctx: &mut dyn MutableContext,
+    ) -> Result<(), ChasmError> {
+        let Some(mut state) = self.state()? else {
+            return Ok(());
+        };
+        let removed = state
+            .outbound
+            .as_mut()
+            .and_then(|outbound| outbound.child_releases.remove(&initiated_event_id));
+        if removed.is_none() {
+            return Ok(());
+        }
+        state.transition_seq = state.transition_seq.next();
+        self.data_mut()?.state =
+            encode_workflow_state(&state).map_err(internal("encode workflow state"))?;
+        ctx.mark_dirty()
+    }
+
+    /// The run this one continued as, if it closed continued-as-new: the close
+    /// event names it, and the kernel state does not keep it.
+    pub fn continued_as(&self) -> Result<Option<RunId>, ChasmError> {
+        if self.data()?.lifecycle == 0
+            || self.state()?.map(|state| state.status) != Some(ExecutionStatus::ContinuedAsNew)
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .history()?
+            .into_iter()
+            .rev()
+            .find_map(|(event, _)| match event.kind {
+                HistoryEventKind::WorkflowExecutionContinuedAsNew { new_run_id, .. } => {
+                    Some(new_run_id)
+                }
+                _ => None,
+            }))
+    }
+
+    /// Whether the run's status is closed, whatever it still owes.
+    pub fn is_closed(&self) -> Result<bool, ChasmError> {
+        Ok(self.data()?.lifecycle != 0)
     }
 
     /// Whether the kernel asked to remember `request_id`.
@@ -402,6 +592,72 @@ impl WorkflowRun {
         ctx: &mut dyn MutableContext,
     ) -> Result<Transition, WorkflowError> {
         self.apply(Command::Start(request), ctx)
+    }
+
+    /// Apply a Nexus operation's outcome (a call's answer, a worker's response,
+    /// an async completion, a timeout) and arm what it leaves waiting: the next
+    /// attempt of a call that failed retryably, and the start-to-close deadline
+    /// of an operation that started. The kernel writes no event for a
+    /// retryable failure, and v1.31.0 arms a backoff timer for it
+    /// (`BackoffTask`, `components/nexusoperations/executors.go` @ v1.31.0).
+    pub fn resolve_nexus(
+        &mut self,
+        request: NexusOperationResolvedRequest,
+        ctx: &mut dyn MutableContext,
+    ) -> Result<Transition, WorkflowError> {
+        let scheduled = request.scheduled_event_id;
+        let started = matches!(request.resolution, NexusResolution::Started { .. });
+        let transition = self.apply(Command::NexusOperationResolved(request), ctx)?;
+        if let Some(op) = pending_nexus(&transition.next_state, scheduled) {
+            if let Some(due) = op.next_attempt_at {
+                stage(
+                    ctx,
+                    &NexusRetryDue {
+                        scheduled_event_id: scheduled,
+                        attempt: op.attempt,
+                        fire_at_nanos: nanos(due),
+                    },
+                )?;
+            }
+            if started && let Some(deadline) = nexus_deadline(op) {
+                stage(
+                    ctx,
+                    &NexusTimeout {
+                        scheduled_event_id: scheduled,
+                        fire_at_nanos: nanos(deadline),
+                    },
+                )?;
+            }
+        }
+        Ok(transition)
+    }
+
+    /// Apply a Nexus cancellation attempt's outcome, and arm the next attempt
+    /// of one that failed retryably.
+    pub fn record_nexus_cancellation(
+        &mut self,
+        request: NexusCancellationAttemptedRequest,
+        ctx: &mut dyn MutableContext,
+    ) -> Result<Transition, WorkflowError> {
+        let (scheduled, requested) = (request.scheduled_event_id, request.requested_event_id);
+        let transition = self.apply(Command::NexusCancellationAttempted(request), ctx)?;
+        if let Some(cancel) =
+            pending_nexus(&transition.next_state, scheduled).and_then(|op| op.cancellation.as_ref())
+            && cancel.requested_event_id == requested
+            && cancel.state == NexusOperationCancellationState::BackingOff
+            && let Some(due) = cancel.next_attempt_at
+        {
+            stage(
+                ctx,
+                &NexusCancelRetryDue {
+                    scheduled_event_id: scheduled,
+                    requested_event_id: requested,
+                    attempt: cancel.attempt,
+                    fire_at_nanos: nanos(due),
+                },
+            )?;
+        }
+        Ok(transition)
     }
 
     /// Record an activity attempt's start.
@@ -623,6 +879,8 @@ impl WorkflowRun {
     ) -> Result<(), ChasmError> {
         let now = at(ctx.now_unix_nanos());
         let state = &transition.next_state;
+        let closing = self.data()?.lifecycle == 0 && !state.is_open();
+        let mut post_close = Vec::new();
         {
             let data = self.data_mut()?;
             data.state = encode_workflow_state(state).map_err(internal("encode workflow state"))?;
@@ -639,6 +897,27 @@ impl WorkflowRun {
             }
             for op in &transition.request_dedupe_ops {
                 data.request_ids.push(op.request_id.0.clone());
+            }
+        }
+        for event in &transition.history_events {
+            match &event.kind {
+                HistoryEventKind::WorkflowExecutionContinuedAsNew { new_run_id, .. } => {
+                    post_close.push(CrossRunEffect::StartSuccessor {
+                        run_id: *new_run_id,
+                    });
+                }
+                // The release waits for this event to be durable: one buffered
+                // behind a started workflow task is written here once that task
+                // completes, and only then does the release carry its id.
+                HistoryEventKind::ChildWorkflowExecutionStarted {
+                    initiated_event_id, ..
+                } => stage(
+                    ctx,
+                    &CrossRunEffect::ReleaseChild {
+                        initiated_event_id: *initiated_event_id,
+                    },
+                )?,
+                _ => {}
             }
         }
         for op in &transition.timer_ops {
@@ -715,16 +994,137 @@ impl WorkflowRun {
                         )?;
                     }
                 }
+                DispatchOp::SignalExternalWorkflow {
+                    initiated_event_id, ..
+                } => stage(
+                    ctx,
+                    &CrossRunEffect::SignalExternal {
+                        initiated_event_id: *initiated_event_id,
+                    },
+                )?,
+                DispatchOp::RequestCancelExternalWorkflow {
+                    initiated_event_id, ..
+                } => stage(
+                    ctx,
+                    &CrossRunEffect::CancelExternal {
+                        initiated_event_id: *initiated_event_id,
+                    },
+                )?,
+                DispatchOp::StartChildWorkflow {
+                    initiated_event_id, ..
+                } => stage(
+                    ctx,
+                    &CrossRunEffect::StartChild {
+                        initiated_event_id: *initiated_event_id,
+                    },
+                )?,
+                // The kernel emits these only as the parent closes, for each
+                // started child (`apply_parent_close_policy`).
+                DispatchOp::TerminateChild {
+                    namespace_id,
+                    child_workflow_id,
+                    child_run_id,
+                    ..
+                }
+                | DispatchOp::CancelChild {
+                    namespace_id,
+                    child_workflow_id,
+                    child_run_id,
+                    ..
+                } => post_close.push(CrossRunEffect::ParentClose {
+                    namespace_id: *namespace_id,
+                    child_workflow_id: child_workflow_id.clone(),
+                    child_run_id: *child_run_id,
+                    terminate: matches!(op, DispatchOp::TerminateChild { .. }),
+                }),
+                DispatchOp::ScheduleNexusOperation {
+                    operation_id,
+                    scheduled_event_id,
+                    ..
+                } => {
+                    let op = state
+                        .pending_nexus_operations
+                        .get(operation_id)
+                        .ok_or_else(|| {
+                            ChasmError::Internal(format!(
+                                "dispatch of unknown operation {operation_id}"
+                            ))
+                        })?;
+                    stage(
+                        ctx,
+                        &CrossRunEffect::NexusStart {
+                            scheduled_event_id: *scheduled_event_id,
+                            attempt: op.attempt,
+                        },
+                    )?;
+                    // The deadlines count from the schedule, so a retry's
+                    // dispatch moves none of them; only the first arms one.
+                    if op.attempt == 0
+                        && let Some(deadline) = nexus_deadline(op)
+                    {
+                        stage(
+                            ctx,
+                            &NexusTimeout {
+                                scheduled_event_id: *scheduled_event_id,
+                                fire_at_nanos: nanos(deadline),
+                            },
+                        )?;
+                    }
+                }
+                DispatchOp::CancelNexusOperation {
+                    operation_id,
+                    scheduled_event_id,
+                    requested_event_id,
+                    ..
+                } => {
+                    let attempt = state
+                        .pending_nexus_operations
+                        .get(operation_id)
+                        .and_then(|op| op.cancellation.as_ref())
+                        .map(|cancel| cancel.attempt)
+                        .ok_or_else(|| {
+                            ChasmError::Internal(format!(
+                                "cancel dispatch of unknown operation {operation_id}"
+                            ))
+                        })?;
+                    stage(
+                        ctx,
+                        &CrossRunEffect::NexusCancel {
+                            scheduled_event_id: *scheduled_event_id,
+                            requested_event_id: *requested_event_id,
+                            attempt,
+                        },
+                    )?;
+                }
+                // The kernel schedules every callback the close fires in the
+                // closing transition, one op each; one delivery execution
+                // takes them all.
+                DispatchOp::DispatchCompletionCallback { .. } => {
+                    if !post_close.contains(&CrossRunEffect::DeliverCallbacks) {
+                        post_close.push(CrossRunEffect::DeliverCallbacks);
+                    }
+                }
                 // Metrics the existing runtime counts; the fast path keeps none.
                 DispatchOp::RecordSpeculativeOutcome { .. }
                 | DispatchOp::RecordSpeculativeTimeout { .. } => {}
-                other => {
-                    return Err(ChasmError::Unsupported(format!(
-                        "the fast path's stage 1 does not support {}",
-                        dispatch_name(other)
-                    )));
-                }
             }
+        }
+        if closing {
+            post_close.extend(closing_effects(transition));
+            let data = self.data_mut()?;
+            for effect in &post_close {
+                data.post_close.push(
+                    postcard::to_allocvec(effect)
+                        .map_err(|e| ChasmError::Internal(format!("encode an effect: {e}")))?,
+                );
+            }
+            for effect in &post_close {
+                stage(ctx, effect)?;
+            }
+        } else if !post_close.is_empty() {
+            return Err(ChasmError::Internal(format!(
+                "work owed after a close, from a transition that does not close: {post_close:?}"
+            )));
         }
         ctx.mark_dirty()
     }
@@ -748,24 +1148,6 @@ impl WorkflowRun {
             )?;
         }
         Ok(())
-    }
-}
-
-fn dispatch_name(op: &DispatchOp) -> &'static str {
-    match op {
-        DispatchOp::EnqueueWorkflowTask { .. }
-        | DispatchOp::RecordSpeculativeOutcome { .. }
-        | DispatchOp::RecordSpeculativeTimeout { .. } => "speculative workflow tasks",
-        DispatchOp::EnqueueActivityTask { .. } => "activities",
-        DispatchOp::StartChildWorkflow { .. }
-        | DispatchOp::TerminateChild { .. }
-        | DispatchOp::CancelChild { .. } => "child workflows",
-        DispatchOp::SignalExternalWorkflow { .. } => "signalling another workflow",
-        DispatchOp::RequestCancelExternalWorkflow { .. } => "cancelling another workflow",
-        DispatchOp::ScheduleNexusOperation { .. } | DispatchOp::CancelNexusOperation { .. } => {
-            "Nexus operations"
-        }
-        DispatchOp::DispatchCompletionCallback { .. } => "completion callbacks",
     }
 }
 
@@ -834,7 +1216,7 @@ fn stage_activity(
     now: OffsetDateTime,
 ) -> Result<(), ChasmError> {
     if dispatch_at <= now {
-        stage(ctx, &ActivityDispatch::of(activity))
+        stage(ctx, &ActivityDispatch::of(activity))?;
     } else {
         stage(
             ctx,
@@ -844,7 +1226,71 @@ fn stage_activity(
                 stamp: activity.stamp,
                 fire_at_nanos: nanos(dispatch_at),
             },
-        )
+        )?;
+    }
+    // Every attempt gets its own schedule-to-start deadline, from the time the
+    // attempt is scheduled for (after any backoff), as v1.31.0 arms one per
+    // attempt from `ScheduledTime` (`getActivityScheduleToStartTimeout`,
+    // timer_sequence.go:228-258 @ v1.31.0).
+    if let Some(deadline) = schedule_to_start_deadline(activity) {
+        stage(
+            ctx,
+            &ActivityTimeout {
+                activity_id: activity.activity_id.clone(),
+                attempt: activity.attempt,
+                stamp: activity.stamp,
+                kind: TimeoutKind::ScheduleToStart,
+                fire_at_nanos: nanos(deadline),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// The current attempt's schedule-to-start deadline, if it has one.
+fn schedule_to_start_deadline(activity: &ActivityState) -> Option<OffsetDateTime> {
+    activity
+        .schedule_to_start_timeout
+        .filter(|timeout| timeout.is_positive())
+        .map(|timeout| {
+            deadline_after(
+                activity
+                    .current_attempt_scheduled_at
+                    .unwrap_or(activity.scheduled_at),
+                timeout,
+            )
+        })
+}
+
+/// The timeout an attempt resolves with when the deadline `t` fires. Deadlines
+/// that fall together fire in timeout-type order (`TimerSequenceIDs.Less`,
+/// timer_sequence.go:394-420 @ v1.31.0), and the first resolves the attempt; the
+/// engine gives no such order to tasks due at the same instant. So a
+/// schedule-to-close deadline that the attempt's start-to-close or
+/// schedule-to-start deadline has reached resolves as that one. The common case
+/// is an activity with only a schedule-to-close timeout: its schedule-to-start
+/// timeout defaults to the same, and an attempt that never starts times out as
+/// ScheduleToStart.
+fn fired_kind(t: &ActivityTimeout, activity: &ActivityState) -> TimeoutKind {
+    if t.kind != TimeoutKind::ScheduleToClose {
+        return t.kind;
+    }
+    let reached = |deadline: Option<OffsetDateTime>| {
+        deadline.is_some_and(|deadline| nanos(deadline) <= t.fire_at_nanos)
+    };
+    match activity.started_at {
+        Some(started)
+            if reached(
+                activity
+                    .start_to_close_timeout
+                    .filter(|timeout| timeout.is_positive())
+                    .map(|timeout| deadline_after(started, timeout)),
+            ) =>
+        {
+            TimeoutKind::StartToClose
+        }
+        None if reached(schedule_to_start_deadline(activity)) => TimeoutKind::ScheduleToStart,
+        _ => TimeoutKind::ScheduleToClose,
     }
 }
 
@@ -892,6 +1338,11 @@ fn retry_decision(
 
 impl WorkflowRun {
     /// The CHASM lifecycle, read from the stored code without decoding the state.
+    ///
+    /// It closes with the run. The engine accepts nothing more on a closed root,
+    /// so work a close leaves owed to other runs (a successor to start, ...) is
+    /// staged by the close itself and carried out by the backend after it
+    /// commits, never recorded back here; see the backend's `cross_run` module.
     pub fn lifecycle(&self) -> LifecycleState {
         match self.data.value().map_or(0, |d| d.lifecycle) {
             0 => LifecycleState::Running,
@@ -980,6 +1431,7 @@ macro_rules! postcard_task {
         }
     };
 }
+pub(crate) use postcard_task;
 
 /// Hand a scheduled workflow task to matching.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1019,6 +1471,117 @@ postcard_task!(
     ActivityDispatch,
     TaskKind::SideEffect,
     "fastpath.activity_dispatch",
+    |_| None
+);
+
+/// Work outside this run that a kernel effect of this run calls for, on another
+/// run or on a Nexus endpoint, carried out after the commit by the backend's
+/// cross-run executor.
+///
+/// v1.31.0 carries each of these out as a transfer task (or, for Nexus, an
+/// outbound invocation task) of the source run, asynchronously, retrying
+/// transient failures, and records the outcome on the source with a second
+/// transition (`transfer_queue_active_task_executor.go`,
+/// `components/nexusoperations/executors.go` @ v1.31.0). The task names only
+/// what identifies the work; the executor reads everything else from the
+/// source's state and history, as the transfer task reads it from mutable state
+/// and the initiated event. Variants are only ever appended: the payload is
+/// postcard, which encodes a variant by its index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CrossRunEffect {
+    /// Signal the workflow a `SignalExternalWorkflowExecutionInitiated` event
+    /// names, then record `ExternalWorkflowExecutionSignaled` or
+    /// `SignalExternalWorkflowExecutionFailed` on this run.
+    SignalExternal {
+        /// The initiated event.
+        initiated_event_id: i64,
+    },
+    /// Request cancellation of the workflow a
+    /// `RequestCancelExternalWorkflowExecutionInitiated` event names, then record
+    /// the outcome on this run.
+    CancelExternal {
+        /// The initiated event.
+        initiated_event_id: i64,
+    },
+    /// Start the run this closed run continued as. v1.31.0 creates it in the
+    /// close's own transaction (`workflow_task_completed_handler.go`
+    /// `handleCommandContinueAsNewWorkflow` @ v1.31.0); here it starts right
+    /// after the close commits. The engine never delivers a closed run's tasks
+    /// again, so this one stays in the closed run's outbox, inert; the backend's
+    /// `cross_run` module covers a start the close's delivery did not finish.
+    StartSuccessor {
+        /// The successor's run id, from the close event.
+        run_id: RunId,
+    },
+    /// Start the child a `StartChildWorkflowExecutionInitiated` event asks for,
+    /// then record `ChildWorkflowExecutionStarted` or
+    /// `StartChildWorkflowExecutionFailed` on this run (v1.31.0's
+    /// `processStartChildExecution`, `transfer_queue_active_task_executor.go:
+    /// 767-1000` @ v1.31.0). Owed while the run is open and the child is
+    /// neither started nor failed; a closed parent's unstarted child is never
+    /// started (:816-834 there).
+    StartChild {
+        /// The initiated event.
+        initiated_event_id: i64,
+    },
+    /// Let a started child's first workflow task be scheduled. v1.31.0 creates
+    /// it only once the parent has recorded `ChildWorkflowExecutionStarted`
+    /// (`createFirstWorkflowTask`, :838-860 there); the kernel holds the child
+    /// behind a gate until then. Owed while this run holds the release; after
+    /// the close only for an `ABANDON` child, the one case v1.31.0 still
+    /// releases for a closed parent.
+    ReleaseChild {
+        /// The child's initiated event.
+        initiated_event_id: i64,
+    },
+    /// Report this closed child's outcome to its parent: the last run of a
+    /// child's chain owes it (`processCloseExecution`, :347-483 there).
+    ChildResult,
+    /// Apply a child's parent close policy once this run closed
+    /// (`processParentClosePolicy`, :1779-1900 there).
+    ParentClose {
+        /// The child's namespace.
+        namespace_id: NamespaceId,
+        /// The child's workflow id.
+        child_workflow_id: WorkflowId,
+        /// The child's first run: the policy applies to whichever run of its
+        /// chain is current.
+        child_run_id: RunId,
+        /// Terminate the child; otherwise request its cancellation.
+        terminate: bool,
+    },
+    /// Call attempt `attempt` of the Nexus operation scheduled at
+    /// `scheduled_event_id` and record its outcome (`executeInvocationTask`,
+    /// `components/nexusoperations/executors.go` @ v1.31.0). Owed while the
+    /// operation is unstarted, not backing off, and at that attempt, the same
+    /// fence v1.31.0's `InvocationTask.Validate` applies (`tasks.go` there).
+    NexusStart {
+        /// The operation's scheduled event.
+        scheduled_event_id: i64,
+        /// The attempt this call is (the kernel's count of earlier attempts).
+        attempt: u32,
+    },
+    /// Deliver attempt `attempt` of the cancellation requested at
+    /// `requested_event_id` to the started Nexus operation scheduled at
+    /// `scheduled_event_id` (`executeCancelationTask`, there). Owed while that
+    /// cancellation is scheduled and at that attempt.
+    NexusCancel {
+        /// The operation's scheduled event.
+        scheduled_event_id: i64,
+        /// The cancel request's event.
+        requested_event_id: i64,
+        /// The attempt this delivery is.
+        attempt: u32,
+    },
+    /// Create the execution that delivers the closed run's completion
+    /// callbacks ([`crate::callback`]). Owed by a closed run; done once that
+    /// execution exists, which a repeat of its creation finds.
+    DeliverCallbacks,
+}
+postcard_task!(
+    CrossRunEffect,
+    TaskKind::SideEffect,
+    "fastpath.cross_run",
     |_| None
 );
 
@@ -1119,6 +1682,8 @@ postcard_task!(
 pub enum TimeoutKind {
     /// Start-to-close: one attempt ran too long.
     StartToClose,
+    /// Schedule-to-start: one attempt waited too long for a worker.
+    ScheduleToStart,
     /// Schedule-to-close: the whole activity, across attempts, ran too long.
     ScheduleToClose,
     /// Heartbeat: a started attempt went too long without a heartbeat.
@@ -1130,6 +1695,7 @@ impl TimeoutKind {
     fn proto(self) -> i32 {
         match self {
             Self::StartToClose => 1,
+            Self::ScheduleToStart => 2,
             Self::ScheduleToClose => 3,
             Self::Heartbeat => 4,
         }
@@ -1140,6 +1706,7 @@ impl TimeoutKind {
     fn name(self) -> &'static str {
         match self {
             Self::StartToClose => "StartToClose",
+            Self::ScheduleToStart => "ScheduleToStart",
             Self::ScheduleToClose => "ScheduleToClose",
             Self::Heartbeat => "Heartbeat",
         }
@@ -1163,8 +1730,9 @@ impl TimeoutKind {
     /// (`processSingleActivityTimeoutTask`,
     /// `timer_queue_active_task_executor.go:307-345 @ v1.31.0`). When the retry
     /// state is TIMEOUT there was no time for another attempt, and the failure
-    /// becomes a ScheduleToClose one with v1.31.0's "not enough time" message
-    /// (the fast path arms no ScheduleToStart timeout, the one kind exempt).
+    /// becomes a ScheduleToClose one with v1.31.0's "not enough time" message,
+    /// except for a ScheduleToStart timeout, which is never retried and keeps
+    /// its own failure (`:311` there).
     /// The last heartbeat details ride along, and the previous attempt's
     /// failure is the cause, since this timeout never replaced it
     /// (`AddActivityTaskTimedOutEvent`, `mutable_state_impl.go:4327 @ v1.31.0`).
@@ -1173,16 +1741,17 @@ impl TimeoutKind {
         retry_state: &RetryState,
         activity: &ActivityState,
     ) -> (&'static str, Payload) {
-        let (kind, message) = if *retry_state == RetryState::Timeout {
-            (
-                Self::ScheduleToClose,
-                "Not enough time to schedule next retry before activity ScheduleToClose \
+        let (kind, message) =
+            if *retry_state == RetryState::Timeout && self != Self::ScheduleToStart {
+                (
+                    Self::ScheduleToClose,
+                    "Not enough time to schedule next retry before activity ScheduleToClose \
                  timeout, giving up retrying"
-                    .to_owned(),
-            )
-        } else {
-            (self, format!("activity {} timeout", self.name()))
-        };
+                        .to_owned(),
+                )
+            } else {
+                (self, format!("activity {} timeout", self.name()))
+            };
         (
             kind.name(),
             failure::timeout_failure(
@@ -1230,11 +1799,89 @@ postcard_task!(
     |t| Some(t.fire_at_nanos)
 );
 
+/// The run's state while it is open. Every task a run holds is for an open run:
+/// a close ends its workflow tasks, activities and timers, and v1.31.0 skips the
+/// transfer tasks of a closed source (`transfer_queue_active_task_executor.go:501-503,
+/// 644-647` @ v1.31.0). So every validator starts here, and the close's own
+/// commit drops them all.
 fn current_state(c: &WorkflowRun) -> Option<WorkflowState> {
-    c.state().ok().flatten()
+    c.state().ok().flatten().filter(WorkflowState::is_open)
 }
 
-fn validity(keep: bool) -> TaskValidity {
+/// Whether the child initiated at `initiated_event_id` is pending and not yet
+/// started: neither `ChildWorkflowExecutionStarted` nor
+/// `StartChildWorkflowExecutionFailed` is recorded.
+fn unstarted_child(state: &WorkflowState, initiated_event_id: i64) -> bool {
+    state
+        .children
+        .values()
+        .any(|child| child.initiated_event_id == initiated_event_id && child.child_run_id.is_none())
+}
+
+/// The pending Nexus operation scheduled at `scheduled_event_id`. The kernel
+/// keys them by operation id; tasks name the scheduled event, which is unique
+/// to one operation for the run's life.
+pub(crate) fn pending_nexus(
+    state: &WorkflowState,
+    scheduled_event_id: i64,
+) -> Option<&PendingNexusOperation> {
+    state
+        .pending_nexus_operations
+        .values()
+        .find(|op| op.scheduled_event_id == scheduled_event_id)
+}
+
+/// A pending Nexus operation's earliest deadline still to come, under the
+/// rules [`evaluate_nexus_timeout`] applies: schedule-to-close from the
+/// schedule, schedule-to-start from the schedule until it starts,
+/// start-to-close from its start; an unset or zero timeout has no deadline.
+fn nexus_deadline(op: &PendingNexusOperation) -> Option<OffsetDateTime> {
+    let set = |timeout: Option<Duration>| timeout.filter(|timeout| !timeout.is_zero());
+    [
+        set(op.schedule_to_close_timeout).map(|t| deadline_after(op.scheduled_at, t)),
+        set(op.schedule_to_start_timeout)
+            .filter(|_| !op.started)
+            .map(|t| deadline_after(op.scheduled_at, t)),
+        op.started_at
+            .zip(set(op.start_to_close_timeout))
+            .map(|(started, t)| deadline_after(started, t)),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+}
+
+/// What a closing transition leaves owed beyond the kernel's own effects: the
+/// release of each started `ABANDON` child (the kernel keeps only those
+/// releases at the close, `apply_parent_close_policy`), and, for the last run
+/// of a child's chain, its result to the parent. The existing runtime derives
+/// the same obligations from a close (`tokeira-storage`, `outbound.rs`).
+fn closing_effects(transition: &Transition) -> Vec<CrossRunEffect> {
+    let state = &transition.next_state;
+    let mut effects: Vec<CrossRunEffect> = state
+        .outbound
+        .iter()
+        .flat_map(|outbound| outbound.child_releases.values())
+        .filter(|release| {
+            release.parent_close_policy == ParentClosePolicy::Abandon
+                && release.parent_started_event_id.is_some()
+        })
+        .map(|release| CrossRunEffect::ReleaseChild {
+            initiated_event_id: release.initiating_event,
+        })
+        .collect();
+    let continues = transition
+        .history_events
+        .iter()
+        .rev()
+        .find_map(|event| child::continues(&event.kind));
+    if state.parent_run_key.is_some() && continues == Some(false) {
+        effects.push(CrossRunEffect::ChildResult);
+    }
+    effects
+}
+
+pub(crate) fn validity(keep: bool) -> TaskValidity {
     if keep {
         TaskValidity::Valid
     } else {
@@ -1325,6 +1972,41 @@ impl SideEffectTaskHandler for ActivityDispatchHandler {
     }
 }
 
+/// Holds a [`CrossRunEffect`] while the work is still owed.
+///
+/// For an open run the executor records the outcome with an ordinary kernel
+/// command on this run (`ExternalSignalResolvedV2`, `ChildStartConfirmed`,
+/// ...), which removes the pending entry the validator looks for, so that same
+/// commit drops the task. A duplicate delivery (a restart's rebuild racing a
+/// retry) finds the entry gone, or the kernel refuses the second resolution,
+/// and does nothing. A closed run's effects stay valid while its post-close
+/// list names them, which is for good: the engine never delivers a closed
+/// run's tasks again, so they sit inert, and the backend finishes any a crash
+/// cut off when it opens.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CrossRunHandler;
+
+impl SideEffectTaskHandler for CrossRunHandler {
+    type Component = WorkflowRun;
+    type Task = CrossRunEffect;
+
+    fn validate(&self, c: &WorkflowRun, t: &CrossRunEffect, _: &dyn Context) -> TaskValidity {
+        validity(c.owes(t))
+    }
+
+    fn on_outcome(
+        &self,
+        _: &mut WorkflowRun,
+        _: &CrossRunEffect,
+        _: &TaskOutcome,
+        _: &mut dyn MutableContext,
+    ) -> Result<(), ChasmError> {
+        Err(ChasmError::Unsupported(
+            "a cross-run effect's outcome arrives as a kernel command".into(),
+        ))
+    }
+}
+
 /// Fires a user timer.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TimerFireHandler;
@@ -1348,15 +2030,210 @@ impl PureTaskHandler for TimerFireHandler {
         ctx: &mut dyn MutableContext,
     ) -> Result<(), ChasmError> {
         let fired_at = at(ctx.now_unix_nanos());
-        apply_from_task(
-            c,
+        // The kernel keeps a delayed first workflow task (a start delay, or the
+        // backoff v1.31.0 puts between continue-as-new runs) as a timer, but it
+        // is a workflow backoff timer, which schedules the first task and
+        // records no `TimerFired` (`executeWorkflowBackoffTimerTask` vs
+        // `executeUserTimerTimeoutTask`, timer_queue_active_task_executor.go:137,
+        // 462 @ v1.31.0). The existing runtime makes the same split
+        // (`scanner.rs`, `command_for_due_timer`).
+        let command = if t.timer_id == WORKFLOW_START_DELAY_TIMER_ID {
+            Command::WorkflowStartDelayElapsed(WorkflowStartDelayElapsedRequest { fired_at })
+        } else {
             Command::TimerDue(TimerDueRequest {
                 timer_id: t.timer_id.clone(),
                 fired_at,
-            }),
-            ctx,
-            TimerFire::FQN,
+            })
+        };
+        apply_from_task(c, command, ctx, TimerFire::FQN)
+    }
+}
+
+/// A pending Nexus operation's next deadline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NexusTimeout {
+    /// The operation's scheduled event.
+    pub scheduled_event_id: i64,
+    /// The deadline.
+    pub fire_at_nanos: i64,
+}
+postcard_task!(
+    NexusTimeout,
+    TaskKind::Pure,
+    "fastpath.nexus_timeout",
+    |t| { Some(t.fire_at_nanos) }
+);
+
+/// The end of a Nexus call's backoff: the operation's next attempt is due.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NexusRetryDue {
+    /// The operation's scheduled event.
+    pub scheduled_event_id: i64,
+    /// The attempt count the backoff followed.
+    pub attempt: u32,
+    /// When the next attempt is due.
+    pub fire_at_nanos: i64,
+}
+postcard_task!(
+    NexusRetryDue,
+    TaskKind::Pure,
+    "fastpath.nexus_retry_due",
+    |t| { Some(t.fire_at_nanos) }
+);
+
+/// The end of a Nexus cancellation's backoff: its next delivery is due.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NexusCancelRetryDue {
+    /// The operation's scheduled event.
+    pub scheduled_event_id: i64,
+    /// The cancel request's event.
+    pub requested_event_id: i64,
+    /// The attempt count the backoff followed.
+    pub attempt: u32,
+    /// When the next delivery is due.
+    pub fire_at_nanos: i64,
+}
+postcard_task!(
+    NexusCancelRetryDue,
+    TaskKind::Pure,
+    "fastpath.nexus_cancel_retry_due",
+    |t| Some(t.fire_at_nanos)
+);
+
+/// Times out a pending Nexus operation whose deadline passed, or re-arms at
+/// its next deadline when none has (one armed at schedule-to-start, say, for
+/// an operation that has started since). v1.31.0 checks the same deadlines
+/// when its timeout task fires (`components/nexusoperations/executors.go`
+/// @ v1.31.0); the existing runtime's scanner uses the same evaluation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NexusTimeoutHandler;
+
+impl PureTaskHandler for NexusTimeoutHandler {
+    type Component = WorkflowRun;
+    type Task = NexusTimeout;
+
+    fn validate(&self, c: &WorkflowRun, t: &NexusTimeout, _: &dyn Context) -> TaskValidity {
+        validity(
+            current_state(c).is_some_and(|s| pending_nexus(&s, t.scheduled_event_id).is_some()),
         )
+    }
+
+    fn execute(
+        &self,
+        c: &mut WorkflowRun,
+        t: &NexusTimeout,
+        ctx: &mut dyn MutableContext,
+    ) -> Result<(), ChasmError> {
+        let now = at(ctx.now_unix_nanos());
+        let state = c.state()?.ok_or(ChasmError::ExecutionNotFound)?;
+        let Some(op) = pending_nexus(&state, t.scheduled_event_id).cloned() else {
+            return Ok(());
+        };
+        match evaluate_nexus_timeout(&op, now) {
+            Some(timeout_type) => apply_from_task(
+                c,
+                Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                    // A timeout ends the operation whatever attempt is in
+                    // flight (the kernel's fence applies to call outcomes).
+                    expected_attempt: None,
+                    operation_id: op.operation_id,
+                    scheduled_event_id: op.scheduled_event_id,
+                    resolution: NexusResolution::TimedOut { timeout_type },
+                    now,
+                }),
+                ctx,
+                NexusTimeout::FQN,
+            ),
+            None => {
+                if let Some(deadline) = nexus_deadline(&op) {
+                    stage(
+                        ctx,
+                        &NexusTimeout {
+                            scheduled_event_id: t.scheduled_event_id,
+                            fire_at_nanos: nanos(deadline),
+                        },
+                    )?;
+                }
+                ctx.mark_dirty()
+            }
+        }
+    }
+}
+
+/// Dispatches a Nexus operation's next attempt once its backoff ends: the
+/// kernel's retry clears the backoff and dispatches the call again.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NexusRetryDueHandler;
+
+impl PureTaskHandler for NexusRetryDueHandler {
+    type Component = WorkflowRun;
+    type Task = NexusRetryDue;
+
+    fn validate(&self, c: &WorkflowRun, t: &NexusRetryDue, _: &dyn Context) -> TaskValidity {
+        validity(current_state(c).is_some_and(|s| {
+            pending_nexus(&s, t.scheduled_event_id)
+                .is_some_and(|op| op.attempt == t.attempt && op.next_attempt_at.is_some())
+        }))
+    }
+
+    fn execute(
+        &self,
+        c: &mut WorkflowRun,
+        t: &NexusRetryDue,
+        ctx: &mut dyn MutableContext,
+    ) -> Result<(), ChasmError> {
+        let now = at(ctx.now_unix_nanos());
+        let state = c.state()?.ok_or(ChasmError::ExecutionNotFound)?;
+        let Some(op) = pending_nexus(&state, t.scheduled_event_id) else {
+            return Ok(());
+        };
+        let command = Command::NexusOperationRetry(NexusOperationRetryRequest {
+            operation_id: op.operation_id.clone(),
+            scheduled_event_id: op.scheduled_event_id,
+            now,
+        });
+        apply_from_task(c, command, ctx, NexusRetryDue::FQN)
+    }
+}
+
+/// Dispatches a Nexus cancellation's next delivery once its backoff ends.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NexusCancelRetryDueHandler;
+
+impl PureTaskHandler for NexusCancelRetryDueHandler {
+    type Component = WorkflowRun;
+    type Task = NexusCancelRetryDue;
+
+    fn validate(&self, c: &WorkflowRun, t: &NexusCancelRetryDue, _: &dyn Context) -> TaskValidity {
+        validity(current_state(c).is_some_and(|s| {
+            pending_nexus(&s, t.scheduled_event_id)
+                .and_then(|op| op.cancellation.as_ref())
+                .is_some_and(|cancel| {
+                    cancel.requested_event_id == t.requested_event_id
+                        && cancel.attempt == t.attempt
+                        && cancel.state == NexusOperationCancellationState::BackingOff
+                })
+        }))
+    }
+
+    fn execute(
+        &self,
+        c: &mut WorkflowRun,
+        t: &NexusCancelRetryDue,
+        ctx: &mut dyn MutableContext,
+    ) -> Result<(), ChasmError> {
+        let now = at(ctx.now_unix_nanos());
+        let state = c.state()?.ok_or(ChasmError::ExecutionNotFound)?;
+        let Some(op) = pending_nexus(&state, t.scheduled_event_id) else {
+            return Ok(());
+        };
+        let command = Command::NexusCancellationRetry(NexusCancellationRetryRequest {
+            operation_id: op.operation_id.clone(),
+            scheduled_event_id: op.scheduled_event_id,
+            requested_event_id: t.requested_event_id,
+            now,
+        });
+        apply_from_task(c, command, ctx, NexusCancelRetryDue::FQN)
     }
 }
 
@@ -1536,6 +2413,10 @@ impl PureTaskHandler for ActivityTimeoutHandler {
                     TimeoutKind::StartToClose | TimeoutKind::Heartbeat => {
                         a.attempt == t.attempt && a.stamp == t.stamp && a.started_event_id.is_some()
                     }
+                    // Per attempt: holds while the attempt it was armed for waits.
+                    TimeoutKind::ScheduleToStart => {
+                        a.attempt == t.attempt && a.stamp == t.stamp && a.started_event_id.is_none()
+                    }
                     // Spans every attempt: holds while the activity is open.
                     TimeoutKind::ScheduleToClose => true,
                 })
@@ -1572,11 +2453,12 @@ impl PureTaskHandler for ActivityTimeoutHandler {
             )?;
             return ctx.mark_dirty();
         }
-        let classification = ActivityFailure::Timeout(t.kind.proto());
+        let kind = fired_kind(t, &activity);
+        let classification = ActivityFailure::Timeout(kind.proto());
         match retry_decision(&activity, &classification, now) {
             Retry::Again { attempt, backoff } => {
                 let dispatch_at = deadline_after(now, backoff);
-                let failure = t.kind.retry_failure();
+                let failure = kind.retry_failure();
                 c.retry(
                     state,
                     activity,
@@ -1588,7 +2470,7 @@ impl PureTaskHandler for ActivityTimeoutHandler {
                 )
             }
             Retry::No(retry_state) => {
-                let (timeout_type, failure) = t.kind.terminal_failure(&retry_state, &activity);
+                let (timeout_type, failure) = kind.terminal_failure(&retry_state, &activity);
                 apply_from_task(
                     c,
                     Command::ActivityResolved(ActivityResolvedRequest {
@@ -1622,12 +2504,19 @@ impl Library for FastPathLibrary {
             .register_root::<WorkflowRun>(Self::NAME)?
             .register_side_effect_task(Self::NAME, WorkflowTaskDispatchHandler)?
             .register_side_effect_task(Self::NAME, ActivityDispatchHandler)?
+            .register_side_effect_task(Self::NAME, CrossRunHandler)?
             .register_pure_task(Self::NAME, TimerFireHandler)?
             .register_pure_task(Self::NAME, ActivityRetryDueHandler)?
             .register_pure_task(Self::NAME, WorkflowTaskTimeoutHandler)?
             .register_pure_task(Self::NAME, WorkflowTaskScheduleTimeoutHandler)?
             .register_pure_task(Self::NAME, RunTimeoutHandler)?
-            .register_pure_task(Self::NAME, ActivityTimeoutHandler)?;
+            .register_pure_task(Self::NAME, ActivityTimeoutHandler)?
+            .register_pure_task(Self::NAME, NexusTimeoutHandler)?
+            .register_pure_task(Self::NAME, NexusRetryDueHandler)?
+            .register_pure_task(Self::NAME, NexusCancelRetryDueHandler)?
+            .register_root::<CallbackDelivery>(Self::NAME)?
+            .register_side_effect_task(Self::NAME, CallbackAttemptHandler)?
+            .register_pure_task(Self::NAME, CallbackRetryDueHandler)?;
         Ok(())
     }
 }
@@ -1640,6 +2529,11 @@ pub fn workflow_task_dispatch_type() -> u32 {
 /// The task type id for an activity dispatch.
 pub fn activity_dispatch_type() -> u32 {
     task_type_id_for_fqn(ActivityDispatch::FQN)
+}
+
+/// The task type id for a cross-run effect.
+pub fn cross_run_type() -> u32 {
+    task_type_id_for_fqn(CrossRunEffect::FQN)
 }
 
 /// Encode component data for a start request.

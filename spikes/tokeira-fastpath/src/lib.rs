@@ -26,6 +26,8 @@
 //! is refused stops ([`log`]).
 
 pub mod backend;
+pub mod callback;
+pub mod child;
 mod failure;
 pub mod fault;
 pub mod log;
@@ -33,6 +35,7 @@ pub mod record;
 pub mod route;
 pub mod stats;
 pub mod store;
+pub mod successor;
 pub mod update;
 pub mod workflow;
 pub mod writer;

@@ -4164,6 +4164,10 @@ where
 
     let chasm_nexus_client = nexus_completion_deps.client.clone();
     let chasm_nexus_config = nexus_completion_deps.config.clone();
+    // Spike: the fast path's Nexus calls go through the runtime's endpoints
+    // and HTTP client, which the runtime takes below.
+    #[cfg(feature = "fastpath")]
+    let fastpath_nexus = (nexus_registry.clone(), nexus_http_client.clone());
 
     let worker_compute_deployment_repository = worker_deployment_repository.clone();
     let runtime = TokeiraRuntime::new_with_construction(
@@ -4509,15 +4513,6 @@ where
     let worker_registry = runtime.worker_registry();
     let nexus_task_broker = runtime.nexus_task_broker();
     let runtime_adapter = Arc::new(RuntimeAdapter::new(runtime.clone()));
-    let callback_runtime = runtime_adapter.clone() as Arc<dyn WorkflowRuntimeApi>;
-    if let Some(client) = in_process_nexus_client {
-        client.attach(&callback_runtime)?;
-    }
-    if let Some(listener) = nexus_callback_listener {
-        // Listener-backed and embedded completion both delegate to this same
-        // `WorkflowRuntimeApi`; only the transport around the callback differs.
-        spawn_nexus_callback_server(listener, callback_runtime, background_cancel.clone());
-    }
     let edge_runtime: Arc<dyn WorkflowRuntimeApi> = runtime_adapter.clone();
     let edge_repo: Arc<dyn RunRepository> = repo.clone();
     let resolver: Arc<dyn ExecutionResolver> = Arc::new(StoreExecutionResolver::new(
@@ -4533,6 +4528,16 @@ where
         namespaces.as_ref(),
         history_waits.clone(),
         buffered_queries.clone(),
+        Arc::new(CacheNexusNamespaceResolver {
+            namespaces: namespaces.clone(),
+        }),
+        tokeira_fastpath::backend::NexusDeps {
+            endpoints: fastpath_nexus.0,
+            http: fastpath_nexus.1,
+            tasks: nexus_task_broker.clone(),
+            completions: chasm_nexus_client.clone(),
+            completion_config: chasm_nexus_config.clone(),
+        },
         dsql_endpoint.as_deref(),
     )
     .await?
@@ -4545,6 +4550,18 @@ where
         ),
         None => (edge_runtime, edge_repo, resolver),
     };
+    // A Nexus completion names its caller's run, which may be a fast-path run,
+    // so the callback paths take the edge's runtime: the routing one when the
+    // fast path is on, the runtime adapter otherwise.
+    let callback_runtime = edge_runtime.clone();
+    if let Some(client) = in_process_nexus_client {
+        client.attach(&callback_runtime)?;
+    }
+    if let Some(listener) = nexus_callback_listener {
+        // Listener-backed and embedded completion both delegate to this same
+        // `WorkflowRuntimeApi`; only the transport around the callback differs.
+        spawn_nexus_callback_server(listener, callback_runtime, background_cancel.clone());
+    }
     tokeira_projection::seed_predefined_search_attributes(
         &visibility_query_store,
         default_namespace_id,

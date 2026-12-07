@@ -1,6 +1,7 @@
 //! The workflow component driven through the real CHASM engine over the durable
 //! store: a one-activity workflow with a retry, a timer, a workflow-task timeout,
-//! a refused out-of-scope effect, and the run rebuilt from the log alone.
+//! an effect on another run committed with its pending entry, and the run rebuilt
+//! from the log alone.
 // Helpers outside `#[test]` functions are not covered by clippy.toml's test
 // allowance; this file is test-only.
 #![allow(clippy::unwrap_used)]
@@ -619,9 +620,10 @@ async fn a_workflow_task_times_out_and_is_scheduled_again() {
     assert_eq!(stack.workflow_tasks(), 2);
 }
 
-// An effect outside stage 1 is refused, and the refusal commits nothing.
+// An effect on another run commits with the source's pending entry, which the
+// cross-run delivery resolves later (the backend's tests cover the delivery).
 #[tokio::test]
-async fn an_out_of_scope_effect_is_refused_and_nothing_commits() {
+async fn an_effect_on_another_run_commits_with_its_pending_entry() {
     let log = Arc::new(MemoryLog::new());
     let stack = Stack::open(&log, T0).await;
     start(&stack).await;
@@ -646,12 +648,15 @@ async fn an_out_of_scope_effect_is_refused_and_nothing_commits() {
             )
         })
         .await;
-    let error = stack
+    stack
         .update(move |c, ctx| Ok(c.apply(command.clone(), ctx).map(|_| ())?))
         .await
-        .unwrap_err();
-    assert!(matches!(error, ChasmError::Unsupported(_)), "{error:?}");
-    assert_eq!(log.snapshot().len(), before);
+        .unwrap();
+    assert!(log.snapshot().len() > before);
+    let pending = stack
+        .read(|c| c.state().unwrap().unwrap().pending_external_signals.len())
+        .await;
+    assert_eq!(pending, 1);
 }
 
 async fn status(stack: &Stack) -> ExecutionStatus {
@@ -1052,6 +1057,91 @@ async fn a_timeout_with_no_time_left_to_retry_gives_up_as_schedule_to_close() {
     assert_eq!(timeout_type, "ScheduleToClose");
     assert_eq!(retry_state, RetryState::Timeout);
     assert!(mentions(&failure, "Not enough time to schedule next retry"));
+}
+/// `schedule_activity()` with the given schedule-to-start, schedule-to-close and
+/// start-to-close timeouts, in seconds.
+fn timed_activity(
+    schedule_to_start: Option<i64>,
+    schedule_to_close: Option<i64>,
+    start_to_close: Option<i64>,
+) -> WorkflowCommand {
+    let mut command = schedule_activity();
+    let WorkflowCommand::ScheduleActivity {
+        schedule_to_start_timeout,
+        schedule_to_close_timeout,
+        start_to_close_timeout,
+        ..
+    } = &mut command
+    else {
+        unreachable!("schedule_activity schedules an activity")
+    };
+    *schedule_to_start_timeout = schedule_to_start.map(Duration::seconds);
+    *schedule_to_close_timeout = schedule_to_close.map(Duration::seconds);
+    *start_to_close_timeout = start_to_close.map(Duration::seconds);
+    command
+}
+
+/// A run whose first workflow task scheduled `command`, no attempt started.
+async fn waiting_activity(stack: &Stack, command: WorkflowCommand) {
+    start(stack).await;
+    start_workflow_task(stack).await;
+    complete_workflow_task(stack, vec![command]).await;
+}
+
+// An attempt no worker starts in time times out as schedule-to-start, which is
+// never retried (RetryActivity, mutable_state_impl.go:6250-6265;
+// processSingleActivityTimeoutTask, timer_queue_active_task_executor.go:307-325
+// @ v1.31.0).
+#[tokio::test]
+async fn an_attempt_no_worker_starts_times_out_as_schedule_to_start() {
+    let log = Arc::new(MemoryLog::new());
+    let stack = Stack::open(&log, T0).await;
+    waiting_activity(&stack, timed_activity(Some(5), None, Some(30))).await;
+
+    stack.advance(Duration::seconds(4));
+    stack.sweeper.sweep_once().await;
+    assert_eq!(activity(&stack).await.unwrap().attempt, 1);
+    stack.advance(Duration::seconds(1));
+    stack.sweeper.sweep_once().await;
+
+    assert_eq!(activity(&stack).await, None);
+    let (timeout_type, retry_state, failure) = timed_out(&stack).await;
+    assert_eq!(timeout_type, "ScheduleToStart");
+    assert_eq!(retry_state, RetryState::Timeout);
+    assert!(mentions(&failure, "activity ScheduleToStart timeout"));
+}
+
+// An activity with only a schedule-to-close timeout gets a schedule-to-start
+// timeout of the same length; when an attempt that never started reaches both
+// at once, schedule-to-start fires first, as v1.31.0 orders equal deadlines by
+// timeout type (`TimerSequenceIDs.Less`, timer_sequence.go:394-420 @ v1.31.0).
+#[tokio::test]
+async fn a_tie_with_schedule_to_close_times_out_as_schedule_to_start() {
+    let log = Arc::new(MemoryLog::new());
+    let stack = Stack::open(&log, T0).await;
+    waiting_activity(&stack, timed_activity(None, Some(10), None)).await;
+
+    stack.advance(Duration::seconds(10));
+    stack.sweeper.sweep_once().await;
+
+    assert_eq!(activity(&stack).await, None);
+    let (timeout_type, retry_state, _) = timed_out(&stack).await;
+    assert_eq!(timeout_type, "ScheduleToStart");
+    assert_eq!(retry_state, RetryState::Timeout);
+}
+
+// A started attempt is past its schedule-to-start deadline's reach.
+#[tokio::test]
+async fn a_started_attempt_ignores_its_schedule_to_start_deadline() {
+    let log = Arc::new(MemoryLog::new());
+    let stack = Stack::open(&log, T0).await;
+    running_activity(&stack, timed_activity(Some(5), None, Some(30))).await;
+
+    stack.advance(Duration::seconds(6));
+    stack.sweeper.sweep_once().await;
+    let a1 = activity(&stack).await.unwrap();
+    assert_eq!(a1.attempt, 1);
+    assert!(a1.started_at.is_some());
 }
 
 // Progress sent with a failed attempt is saved as a heartbeat before the retry

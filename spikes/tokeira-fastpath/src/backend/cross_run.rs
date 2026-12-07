@@ -214,10 +214,12 @@ impl FastPath {
         }
     }
 
-    /// Start the run the closed run at `source` continued as, unless it has
-    /// started. Every caller may race another (the close's delivery, a lookup,
-    /// the sweep at open); the start's request id is keyed on (predecessor,
-    /// successor), so the loser is answered with the run the winner started.
+    /// Start the run the closed run at `source` continued as (a
+    /// continue-as-new's successor, or the next run of a retry or cron chain),
+    /// unless it has started. Every caller may race another (the close's
+    /// delivery, a lookup, the sweep at open); the start's request id is keyed
+    /// on (predecessor, successor), so the loser is answered with the run the
+    /// winner started.
     pub(super) async fn start_successor(&self, source: &ExecutionKey, run_id: RunId) -> Result<()> {
         let owed = self
             .read(source, |c| {
@@ -235,32 +237,37 @@ impl FastPath {
                     return Ok(None);
                 }
                 let history = c.history()?;
-                let links = history
+                let started = history
                     .first()
-                    .and_then(|(event, _)| successor::started_links(event))
-                    .unwrap_or_default();
+                    .and_then(|(event, _)| successor::started_inputs(event));
                 let close = history
                     .into_iter()
                     .rev()
                     .map(|(event, _)| event)
-                    .find(|event| {
-                        matches!(
-                            &event.kind,
-                            HistoryEventKind::WorkflowExecutionContinuedAsNew { new_run_id, .. }
-                                if *new_run_id == run_id
-                        )
-                    });
-                Ok(close.map(|close| (state, close, links)))
+                    .find(|event| successor::next_run(&event.kind) == Some(run_id));
+                Ok(close.map(|close| (state, close, started)))
             })
             .await?;
-        let Some((state, close, links)) = owed else {
+        let Some((state, close, started)) = owed else {
             return Ok(());
         };
-        let start =
-            successor::continue_as_new_start(&state, &close, links, OffsetDateTime::now_utc())
-                .ok_or_else(|| {
-                    anyhow!("event {} is not a continue-as-new close", close.event_id)
-                })?;
+        let now = OffsetDateTime::now_utc();
+        let start = if matches!(
+            close.kind,
+            HistoryEventKind::WorkflowExecutionContinuedAsNew { .. }
+        ) {
+            let links = started.map(|started| started.links).unwrap_or_default();
+            successor::continue_as_new_start(&state, &close, links, now)
+        } else {
+            started
+                .and_then(|started| successor::retry_or_cron_start(&state, &started, &close, now))
+        }
+        .ok_or_else(|| {
+            anyhow!(
+                "event {} names a successor whose start cannot be built",
+                close.event_id
+            )
+        })?;
         match Box::pin(self.start_indexed(start, None)).await {
             Ok(StartWorkflowResult::Started { .. } | StartWorkflowResult::Deduped { .. }) => Ok(()),
             // Every lookup of the workflow starts an owed successor before it

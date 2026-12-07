@@ -14,12 +14,18 @@
 //! `common/v1/message.proto`). A real decoder reads the bytes exactly as it
 //! reads the generated types' output.
 //!
-//! Only the fields these failures set are defined. Payload `external_payloads`
-//! (tag 3) is left out: the payloads involved reach the server inline.
+//! The same definitions decode a workflow's own failure far enough to decide
+//! whether its retry policy retries it ([`retry_class`]): the outer failure's
+//! kind, its type, its non-retryable flag and its next retry delay.
+//!
+//! Only the fields these failures set or the retry decision reads are defined.
+//! Payload `external_payloads` (tag 3) is left out: the payloads involved reach
+//! the server inline.
 
 use std::collections::BTreeMap;
 
 use prost::Message as _;
+use tokeira_runtime::retry::ActivityFailure;
 use tokeira_types::{Payload, Payloads};
 
 /// The payload encoding of a serialized failure
@@ -50,6 +56,8 @@ pub(crate) struct WireFailure {
     canceled_failure_info: Option<WireCanceledFailureInfo>,
     #[prost(message, optional, tag = "8")]
     terminated_failure_info: Option<WireTerminatedFailureInfo>,
+    #[prost(message, optional, tag = "9")]
+    server_failure_info: Option<WireServerFailureInfo>,
     #[prost(message, optional, tag = "13")]
     nexus_operation_execution_failure_info: Option<WireNexusOperationFailureInfo>,
     #[prost(message, optional, tag = "14")]
@@ -65,6 +73,24 @@ struct WireApplicationFailureInfo {
     non_retryable: bool,
     #[prost(message, optional, tag = "3")]
     details: Option<WirePayloads>,
+    #[prost(message, optional, tag = "4")]
+    next_retry_delay: Option<WireDuration>,
+}
+
+/// `google.protobuf.Duration`.
+#[derive(Clone, PartialEq, prost::Message)]
+struct WireDuration {
+    #[prost(int64, tag = "1")]
+    seconds: i64,
+    #[prost(int32, tag = "2")]
+    nanos: i32,
+}
+
+/// `temporal.api.failure.v1.ServerFailureInfo`.
+#[derive(Clone, PartialEq, prost::Message)]
+struct WireServerFailureInfo {
+    #[prost(bool, tag = "1")]
+    non_retryable: bool,
 }
 
 /// `temporal.api.failure.v1.CanceledFailureInfo`.
@@ -184,6 +210,7 @@ pub(crate) fn application(
             r#type: kind.to_owned(),
             non_retryable,
             details: details.map(wire_payloads),
+            next_retry_delay: None,
         }),
         ..WireFailure::default()
     }
@@ -260,6 +287,54 @@ pub(crate) fn untyped_timeout(message: String) -> WireFailure {
         timeout_failure_info: Some(WireTimeoutFailureInfo::default()),
         ..WireFailure::default()
     }
+}
+
+/// The failure a run timeout hands a retry or cron successor as its
+/// `continued_failure`: v1.31.0's `failure.NewTimeoutFailure("workflow
+/// timeout", TIMEOUT_TYPE_START_TO_CLOSE)`
+/// (`timer_queue_active_task_executor.go:680` @ v1.31.0).
+pub(crate) fn run_timeout() -> Payload {
+    timeout_failure("workflow timeout".to_owned(), START_TO_CLOSE, None, None)
+}
+
+/// `temporal.api.enums.v1.TimeoutType.TIMEOUT_TYPE_START_TO_CLOSE`.
+pub(crate) const START_TO_CLOSE: i32 = 1;
+
+/// How a workflow's failure stands under its retry policy: the outer failure's
+/// kind, which is all v1.31.0's `isRetryable` and `nextRetryDelayFrom` read
+/// (`service/history/workflow/retry.go:56-68,115-151` @ v1.31.0). The edge
+/// classifies an activity's failure the same way (`tokeira-edge`,
+/// `grpc/translate.rs`, `activity_retry_classification`), and v1.31.0 decides
+/// both retries with the same function. A payload that does not decode as a
+/// failure is retryable, as the existing runtime treats one.
+pub(crate) fn retry_class(failure: &Payload) -> ActivityFailure {
+    let Ok(decoded) = WireFailure::decode(failure.data.as_slice()) else {
+        return ActivityFailure::Other;
+    };
+    if let Some(info) = decoded.application_failure_info {
+        return ActivityFailure::Application {
+            error_type: info.r#type,
+            non_retryable: info.non_retryable,
+            next_retry_delay: info
+                .next_retry_delay
+                .map(|delay| time::Duration::new(delay.seconds, delay.nanos)),
+        };
+    }
+    if let Some(info) = decoded.timeout_failure_info {
+        return ActivityFailure::Timeout(info.timeout_type);
+    }
+    if let Some(info) = decoded.server_failure_info {
+        return ActivityFailure::Server {
+            non_retryable: info.non_retryable,
+        };
+    }
+    if decoded.canceled_failure_info.is_some() {
+        return ActivityFailure::Canceled;
+    }
+    if decoded.terminated_failure_info.is_some() {
+        return ActivityFailure::Terminated;
+    }
+    ActivityFailure::Other
 }
 
 /// `value` as a JSON string literal, quotes included (RFC 8259 section 7).
@@ -365,6 +440,63 @@ mod tests {
     #[test]
     fn a_json_string_escapes_what_json_requires() {
         assert_eq!(json_string("a\"b\\c\nd\u{1}"), r#""a\"b\\c\nd\u0001""#);
+    }
+
+    #[test]
+    fn an_application_failure_is_classed_by_its_type_flag_and_delay() {
+        let mut failure = application("boom".to_owned(), "Flaky", true, None);
+        if let Some(info) = failure.application_failure_info.as_mut() {
+            info.next_retry_delay = Some(WireDuration {
+                seconds: 3,
+                nanos: 500_000_000,
+            });
+        }
+        assert_eq!(
+            retry_class(&super::payload(&failure)),
+            ActivityFailure::Application {
+                error_type: "Flaky".to_owned(),
+                non_retryable: true,
+                next_retry_delay: Some(time::Duration::milliseconds(3_500)),
+            }
+        );
+    }
+
+    #[test]
+    fn each_failure_kind_is_classed_by_its_outer_info() {
+        let server = WireFailure {
+            server_failure_info: Some(WireServerFailureInfo {
+                non_retryable: true,
+            }),
+            ..WireFailure::default()
+        };
+        assert_eq!(
+            retry_class(&super::payload(&server)),
+            ActivityFailure::Server {
+                non_retryable: true
+            }
+        );
+        assert_eq!(
+            retry_class(&run_timeout()),
+            ActivityFailure::Timeout(START_TO_CLOSE)
+        );
+        assert_eq!(
+            retry_class(&super::payload(&canceled("stop".to_owned(), None))),
+            ActivityFailure::Canceled
+        );
+        assert_eq!(
+            retry_class(&super::payload(&terminated("stop".to_owned()))),
+            ActivityFailure::Terminated
+        );
+        // A Nexus failure's application cause does not class the outer failure.
+        let nexus = nexus_operation(
+            7,
+            "endpoint",
+            "service",
+            "op",
+            application("boom".to_owned(), "CallError", true, None),
+        );
+        assert_eq!(retry_class(&super::payload(&nexus)), ActivityFailure::Other);
+        assert_eq!(retry_class(&payload(b"\xff\xff")), ActivityFailure::Other);
     }
 
     #[test]

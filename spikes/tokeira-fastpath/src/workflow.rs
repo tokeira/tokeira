@@ -20,7 +20,7 @@
 //! | an activity attempt starts | pure [`ActivityTimeout`] for start-to-close, heartbeat |
 //! | `DispatchOp::SignalExternalWorkflow`, `RequestCancelExternalWorkflow`, `StartChildWorkflow` | side-effect [`CrossRunEffect`] |
 //! | a `ChildWorkflowExecutionStarted` event | side-effect [`CrossRunEffect::ReleaseChild`] |
-//! | a close: a continue-as-new, `DispatchOp::TerminateChild`, `CancelChild`, an `ABANDON` child's release, a child's result | side-effect [`CrossRunEffect`], also written to [`WorkflowData::post_close`] |
+//! | a close: a continue-as-new, retry or cron close (its successor), `DispatchOp::TerminateChild`, `CancelChild`, an `ABANDON` child's release, a child's result | side-effect [`CrossRunEffect`], also written to [`WorkflowData::post_close`] |
 //! | `DispatchOp::ScheduleNexusOperation` | side-effect [`CrossRunEffect::NexusStart`]; on the first, pure [`NexusTimeout`] at the operation's first deadline |
 //! | `DispatchOp::CancelNexusOperation` | side-effect [`CrossRunEffect::NexusCancel`] |
 //! | a Nexus operation starts | pure [`NexusTimeout`] at its start-to-close deadline |
@@ -95,12 +95,13 @@ use tokeira_storage::codec::{
 };
 use tokeira_types::{
     EventPrincipal, ExecutionStatus, LogicalTaskSeq, NamespaceId, Payload, Payloads,
-    RequestContext, RunId, RunKey, WorkerIdentity, WorkflowId,
+    RequestContext, RunId, RunKey, Uuid, WorkerIdentity, WorkflowId,
 };
 
 use crate::{
     callback::{CallbackAttemptHandler, CallbackDelivery, CallbackRetryDueHandler},
     child, failure,
+    successor::{self, Continuation},
 };
 
 /// The library name the component registers under.
@@ -446,11 +447,20 @@ impl WorkflowRun {
         ctx.mark_dirty()
     }
 
-    /// The run this one continued as, if it closed continued-as-new: the close
-    /// event names it, and the kernel state does not keep it.
+    /// The run this one continued as, if its close named one: a
+    /// continue-as-new's successor, or the next run of a retry or cron chain.
+    /// The close event names it, and the kernel state does not keep it.
     pub fn continued_as(&self) -> Result<Option<RunId>, ChasmError> {
         if self.data()?.lifecycle == 0
-            || self.state()?.map(|state| state.status) != Some(ExecutionStatus::ContinuedAsNew)
+            || !matches!(
+                self.state()?.map(|state| state.status),
+                Some(
+                    ExecutionStatus::ContinuedAsNew
+                        | ExecutionStatus::Completed
+                        | ExecutionStatus::Failed
+                        | ExecutionStatus::TimedOut
+                )
+            )
         {
             return Ok(None);
         }
@@ -458,12 +468,10 @@ impl WorkflowRun {
             .history()?
             .into_iter()
             .rev()
-            .find_map(|(event, _)| match event.kind {
-                HistoryEventKind::WorkflowExecutionContinuedAsNew { new_run_id, .. } => {
-                    Some(new_run_id)
-                }
-                _ => None,
-            }))
+            .find_map(|(event, _)| {
+                child::continues(&event.kind).map(|_| successor::next_run(&event.kind))
+            })
+            .flatten())
     }
 
     /// Whether the run's status is closed, whatever it still owes.
@@ -900,24 +908,24 @@ impl WorkflowRun {
             }
         }
         for event in &transition.history_events {
-            match &event.kind {
-                HistoryEventKind::WorkflowExecutionContinuedAsNew { new_run_id, .. } => {
-                    post_close.push(CrossRunEffect::StartSuccessor {
-                        run_id: *new_run_id,
-                    });
-                }
-                // The release waits for this event to be durable: one buffered
-                // behind a started workflow task is written here once that task
-                // completes, and only then does the release carry its id.
-                HistoryEventKind::ChildWorkflowExecutionStarted {
-                    initiated_event_id, ..
-                } => stage(
+            // A continue-as-new, retry or cron close names the run that
+            // carries the workflow on.
+            if let Some(run_id) = successor::next_run(&event.kind) {
+                post_close.push(CrossRunEffect::StartSuccessor { run_id });
+            }
+            // The release waits for this event to be durable: one buffered
+            // behind a started workflow task is written here once that task
+            // completes, and only then does the release carry its id.
+            if let HistoryEventKind::ChildWorkflowExecutionStarted {
+                initiated_event_id, ..
+            } = &event.kind
+            {
+                stage(
                     ctx,
                     &CrossRunEffect::ReleaseChild {
                         initiated_event_id: *initiated_event_id,
                     },
-                )?,
-                _ => {}
+                )?;
             }
         }
         for op in &transition.timer_ops {
@@ -1503,10 +1511,11 @@ pub enum CrossRunEffect {
         /// The initiated event.
         initiated_event_id: i64,
     },
-    /// Start the run this closed run continued as. v1.31.0 creates it in the
-    /// close's own transaction (`workflow_task_completed_handler.go`
-    /// `handleCommandContinueAsNewWorkflow` @ v1.31.0); here it starts right
-    /// after the close commits. The engine never delivers a closed run's tasks
+    /// Start the run this closed run continued as: a continue-as-new's
+    /// successor, or the next run of a retry or cron chain. v1.31.0 creates it
+    /// in the close's own transaction (`workflow_task_completed_handler.go`
+    /// `handleCommandContinueAsNewWorkflow`, `handleRetry`, `handleCron` @
+    /// v1.31.0); here it starts right after the close commits. The engine never delivers a closed run's tasks
     /// again, so this one stays in the closed run's outbox, inert; the backend's
     /// `cross_run` module covers a start the close's delivery did not finish.
     StartSuccessor {
@@ -2356,9 +2365,16 @@ impl PureTaskHandler for WorkflowTaskScheduleTimeoutHandler {
     }
 }
 
-/// Times out a run. The fast path refuses workflow retry policies and cron
-/// schedules, so a timeout always ends the chain, with the retry state v1.31.0
-/// reports for a run without a retry policy.
+/// Times out a run. An execution timeout ends the workflow's whole chain and
+/// records `Timeout` (`executeWorkflowExecutionTimeoutTask`,
+/// `timer_queue_active_task_executor.go:826` @ v1.31.0). A run timeout retries
+/// the run or continues it on its cron schedule when v1.31.0 would
+/// ([`successor::timeout_continuation`]); the close then names the next run,
+/// which the close's post-close work starts.
+///
+/// The existing runtime records `RetryPolicyNotSet` on an execution timeout of
+/// a run with no retry policy; v1.31.0 records `Timeout`, and this follows
+/// v1.31.0.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RunTimeoutHandler;
 
@@ -2377,6 +2393,27 @@ impl PureTaskHandler for RunTimeoutHandler {
         ctx: &mut dyn MutableContext,
     ) -> Result<(), ChasmError> {
         let now = at(ctx.now_unix_nanos());
+        let (retry_state, new_execution_run_id) = if t.execution {
+            (RetryState::Timeout, None)
+        } else {
+            let state = current_state(c)
+                .ok_or_else(|| ChasmError::Internal("a timed-out run has no state".into()))?;
+            let cron_schedule = c
+                .event(1)?
+                .and_then(|event| successor::started_inputs(&event))
+                .and_then(|started| started.cron_schedule);
+            // The successor's run id is chosen here and committed with the
+            // close; a timeout that does not commit chose nothing.
+            match successor::timeout_continuation(&state, cron_schedule.as_deref(), now) {
+                Continuation::Retry => (RetryState::InProgress, Some(RunId(Uuid::new_v4()))),
+                Continuation::Cron { retry_state, .. } => {
+                    (retry_state, Some(RunId(Uuid::new_v4())))
+                }
+                Continuation::Ends { retry_state } => {
+                    (retry_state.unwrap_or(RetryState::Timeout), None)
+                }
+            }
+        };
         apply_from_task(
             c,
             Command::WorkflowExecutionTimedOut(WorkflowExecutionTimedOutRequest {
@@ -2385,8 +2422,8 @@ impl PureTaskHandler for RunTimeoutHandler {
                 } else {
                     WorkflowTimeoutType::RunTimeout
                 },
-                retry_state: RetryState::RetryPolicyNotSet,
-                new_execution_run_id: None,
+                retry_state,
+                new_execution_run_id,
                 now,
             }),
             ctx,

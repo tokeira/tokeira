@@ -42,8 +42,9 @@ use tokeira_chasm::{
 use tokeira_edge::HistoryWaitRegistry;
 use tokeira_kernel::{
     ActivityResolution, ActivityResolvedRequest, ActivityStartMode, ActivityStartRequest,
-    CancelRequest, Command, ContinueAsNewAdvicePolicy, FieldChange, HistoryEvent, HistoryEventKind,
-    Reject, SignalRequest, StartAndUpdateRequest, StartRequest, StartWorkflowTaskRequest,
+    CallbackSpec, CancelRequest, Command, ContinueAsNewAdvicePolicy, CronContinuation, FieldChange,
+    HistoryEvent, HistoryEventKind, Reject, RetryContinuation, SignalRequest,
+    StartAndUpdateRequest, StartRequest, StartWorkflowTaskRequest,
     TerminateOnWorkflowTaskFailedRequest, TerminateRequest, UpdateEventOutcome,
     UpdateExecutionOptionsRequest, UpdateProtocolBody, UpdateRequest, VersioningOverrideChange,
     WORKFLOW_START_DELAY_TIMER_ID, WorkflowCommand, WorkflowIdConflictPolicy,
@@ -85,6 +86,7 @@ use crate::{
     DurableNodeStore, FaultPlan, Log, ReplayReport, StoreConfig,
     callback::CallbackDelivery,
     route::unimplemented,
+    successor::{self, Continuation},
     update::{UpdateRegistry, UpdateResolution},
     workflow::{
         ActivityDispatch, FailOutcome, FastPathLibrary, WorkflowError, WorkflowRun,
@@ -852,7 +854,8 @@ impl FastPath {
         update_id: Option<String>,
         callback_limit: Option<usize>,
     ) -> Result<StartWorkflowResult> {
-        refuse_successor_start(&req)?;
+        dedup_callback_links(&mut req);
+        apply_client_cron(&mut req)?;
         req.eager_execution_accepted = false;
         req.reserved_poller_identity = None;
         let request_id = req.request.request_id.0.clone();
@@ -1243,7 +1246,7 @@ impl FastPath {
     ) -> Result<WorkflowState> {
         let run_key = req.token.run_key;
         let key = self.key_of(run_key)?;
-        refuse_successor_commands(&req.commands)?;
+        refuse_terminate_if_running(&req.commands)?;
         self.refuse_foreign_targets(&req.commands)?;
         req.sticky = None;
         req.eager_activities = Default::default();
@@ -1279,7 +1282,8 @@ impl FastPath {
                 _ => None,
             })
             .collect();
-        let state = match self.apply(&key, Command::WorkflowTaskCompleted(req)).await {
+        let command = self.completion_command(&key, req).await?;
+        let state = match self.apply(&key, command).await {
             Ok(state) => state,
             Err(error) => {
                 let Some(failure) = server_failed_completion(&error) else {
@@ -1314,6 +1318,89 @@ impl FastPath {
         }
         self.release_queries(&state);
         Ok(state)
+    }
+
+    /// The kernel command for a workflow task completion: plain, or carrying
+    /// the retry or cron continuation its first close command calls for
+    /// ([`successor::close_continuation`]), as the existing runtime's
+    /// `prepare_completion_successor` (`runtime/workflow_task.rs`) selects it.
+    /// v1.31.0 acts on the first close command and ignores any later one
+    /// (`workflow_task_completed_handler.go:713-721,770-778` @ v1.31.0).
+    ///
+    /// The decision reads only what a run never changes (its retry policy,
+    /// attempt, start, timeouts and started event), so reading it before the
+    /// commit cannot race the commit. A run with a retry policy always gets a
+    /// retry continuation for a failure, a terminal one if it does not retry:
+    /// without one the kernel records the failure as still retrying.
+    async fn completion_command(
+        &self,
+        key: &ExecutionKey,
+        req: WorkflowTaskCompletedRequest,
+    ) -> Result<Command> {
+        let close = req
+            .commands
+            .iter()
+            .map(WorkflowCommand::semantic_command)
+            .find(|command| {
+                matches!(
+                    command,
+                    WorkflowCommand::CompleteWorkflow { .. }
+                        | WorkflowCommand::FailWorkflow { .. }
+                        | WorkflowCommand::ContinueAsNew { .. }
+                        | WorkflowCommand::CancelWorkflow { .. }
+                )
+            });
+        let failure = match close {
+            Some(WorkflowCommand::CompleteWorkflow { .. }) => None,
+            Some(WorkflowCommand::FailWorkflow { failure }) => Some(failure.clone()),
+            _ => return Ok(Command::WorkflowTaskCompleted(req)),
+        };
+        let (state, started) = self
+            .read(key, |c| {
+                Ok((
+                    c.state()?,
+                    c.event(1)?
+                        .and_then(|event| successor::started_inputs(&event)),
+                ))
+            })
+            .await?;
+        let (Some(state), Some(started)) = (state, started) else {
+            return Ok(Command::WorkflowTaskCompleted(req));
+        };
+        let continuation = successor::close_continuation(
+            &state,
+            started.cron_schedule.as_deref(),
+            failure.as_ref(),
+            req.now,
+        );
+        Ok(match continuation {
+            Continuation::Retry => Command::WorkflowTaskCompletedWithRetry {
+                request: req,
+                retry_continuation: RetryContinuation::Retry {
+                    new_run_id: RunId(Uuid::new_v4()),
+                },
+            },
+            Continuation::Cron {
+                backoff,
+                retry_state,
+            } => Command::WorkflowTaskCompletedWithCron {
+                request: req,
+                cron_continuation: CronContinuation {
+                    failure_retry_state: retry_state,
+                    new_run_id: RunId(Uuid::new_v4()),
+                    first_workflow_task_backoff: backoff,
+                    input: started.input,
+                    cron_schedule: started.cron_schedule.unwrap_or_default(),
+                },
+            },
+            Continuation::Ends {
+                retry_state: Some(retry_state),
+            } => Command::WorkflowTaskCompletedWithRetry {
+                request: req,
+                retry_continuation: RetryContinuation::Terminal { retry_state },
+            },
+            Continuation::Ends { retry_state: None } => Command::WorkflowTaskCompleted(req),
+        })
     }
 
     /// v1.31.0's answer to a completion it refuses for an invalid command or
@@ -2755,35 +2842,19 @@ fn server_failure(message: &str) -> Payload {
     }
 }
 
-/// Refuse a completion whose commands ask for what a start would be refused
-/// for ([`refuse_successor_start`], [`resolve_conflict`]): a continue-as-new or
-/// a child with a workflow retry policy, a child with a cron schedule, and a
-/// child that would terminate a running workflow to take its id
-/// (`TerminateIfRunning`). Nothing commits.
-fn refuse_successor_commands(commands: &[WorkflowCommand]) -> Result<()> {
+/// Refuse a completion with a child that would terminate a running workflow
+/// to take its id (`TerminateIfRunning`), as a start that would do so is
+/// refused ([`resolve_conflict`]). Nothing commits.
+fn refuse_terminate_if_running(commands: &[WorkflowCommand]) -> Result<()> {
     for command in commands {
-        match command.semantic_command() {
-            WorkflowCommand::ContinueAsNew {
-                retry_policy: Some(_),
-                ..
-            }
-            | WorkflowCommand::StartChildWorkflow {
-                retry_policy: Some(_),
-                ..
-            } => return Err(unimplemented("a workflow retry policy")),
-            WorkflowCommand::StartChildWorkflow {
-                cron_schedule: Some(schedule),
-                ..
-            } if !schedule.is_empty() => return Err(unimplemented("a cron schedule")),
-            WorkflowCommand::StartChildWorkflow {
-                reuse_policy: WorkflowIdReusePolicy::TerminateIfRunning,
-                ..
-            } => {
-                return Err(unimplemented(
-                    "terminating a running workflow to start a new one",
-                ));
-            }
-            _ => {}
+        if let WorkflowCommand::StartChildWorkflow {
+            reuse_policy: WorkflowIdReusePolicy::TerminateIfRunning,
+            ..
+        } = command.semantic_command()
+        {
+            return Err(unimplemented(
+                "terminating a running workflow to start a new one",
+            ));
         }
     }
     Ok(())
@@ -2819,22 +2890,41 @@ impl FastPath {
     }
 }
 
-/// Refuse a start whose run could need a successor: a workflow retry policy
-/// (a failure or run timeout retries the workflow) or a client cron schedule.
-/// The fast path does not start successor runs, so it accepts only runs whose
-/// failure and timeout end the chain. (`cron_schedule` on its own is the
-/// schedule engine's marker on a single run and starts no successor.)
-fn refuse_successor_start(req: &StartRequest) -> Result<()> {
-    if req.retry_policy.is_some() {
-        return Err(unimplemented("a workflow retry policy"));
-    }
-    if req
+/// Drop a start's links that one of its Nexus completion callbacks already
+/// carries, as v1.31.0 does before the start reaches history
+/// (`dedupLinksFromCallbacks`, `service/frontend/workflow_handler.go:675,
+/// 6230-6257` @ v1.31.0) and the existing runtime does when it prepares a
+/// start (`runtime/lifecycle.rs`, `prepare_start_request`). The started event
+/// then carries only the other links, and so does every later run of the
+/// chain, which inherits them from it.
+fn dedup_callback_links(req: &mut StartRequest) {
+    let callbacks = &req.completion_callbacks;
+    req.links.retain(|link| {
+        !callbacks.iter().any(|callback| {
+            matches!(callback.spec, CallbackSpec::Nexus { .. }) && callback.links.contains(link)
+        })
+    });
+}
+
+/// Delay a client cron start's first workflow task to the schedule's first
+/// time: v1.31.0 turns the schedule into `FirstWorkflowTaskBackoff` before
+/// history is written (`common/util.go:550` @ v1.31.0), as the existing runtime
+/// does (`runtime/lifecycle.rs`, `apply_client_cron_start_backoff`). The edge
+/// sets the start's `CRON_SCHEDULE` initiator.
+fn apply_client_cron(req: &mut StartRequest) -> Result<()> {
+    let Some(schedule) = req
         .client_cron_schedule
         .as_deref()
-        .is_some_and(|schedule| !schedule.is_empty())
-    {
-        return Err(unimplemented("a cron schedule"));
+        .filter(|schedule| !schedule.is_empty())
+    else {
+        return Ok(());
+    };
+    if req.workflow_start_delay.is_some() {
+        return Err(anyhow!(
+            "CronSchedule and WorkflowStartDelay may not be used together."
+        ));
     }
+    req.workflow_start_delay = Some(tokeira_runtime::cron_initial_backoff(schedule, req.now)?);
     Ok(())
 }
 

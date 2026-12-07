@@ -52,8 +52,15 @@ The kernel's effects become CHASM tasks:
 | a user timer | pure `TimerFire` |
 | a started workflow task | pure `WorkflowTaskTimeout` (start-to-close) |
 | a speculative or sticky workflow task waiting for a poller | pure `WorkflowTaskScheduleTimeout` (schedule-to-start) |
-| a scheduled or started activity | pure `ActivityTimeout` (schedule-to-close, start-to-close, heartbeat) |
+| a scheduled or started activity | pure `ActivityTimeout` (schedule-to-close, schedule-to-start, start-to-close, heartbeat) |
 | a run or execution timeout | pure `RunTimeout`, staged at start |
+| a signal or cancel aimed at another workflow, a child to start | side-effect `CrossRunEffect` |
+| a child's `ChildWorkflowExecutionStarted` | side-effect `CrossRunEffect::ReleaseChild` |
+| a close that leaves work on other runs (a successor, a child's close policy, an `ABANDON` child's release, a child's result) | side-effect `CrossRunEffect`, also written to the run's post-close list |
+| a Nexus operation to start or cancel | side-effect `CrossRunEffect::NexusStart` or `NexusCancel` |
+| a Nexus operation's deadlines (schedule-to-close, schedule-to-start, start-to-close) | pure `NexusTimeout` |
+| a Nexus start or cancel attempt that failed retryably | pure `NexusRetryDue` or `NexusCancelRetryDue`, at the backoff's end |
+| a close that fires completion callbacks | side-effect `CrossRunEffect::DeliverCallbacks`, also written to the post-close list |
 
 An activity heartbeat is not a kernel command, so the component records it
 itself, as the existing runtime does (`runtime/activity.rs`): the details, their
@@ -74,11 +81,10 @@ The failures are encoded in the wire shape (`failure.rs`) from local message
 definitions whose tags match the vendored protos, so the spike needs no new
 dependency.
 
-A speculative workflow task (an update's) is dispatched as a normal one is. Any
-other effect (child workflows, signalling or cancelling another workflow, Nexus,
-completion callbacks) is refused with `Unsupported`, and the refused transition
-commits nothing. What each would cost the fast path is estimated under *What the
-refused features would cost*.
+A speculative workflow task (an update's) is dispatched as a normal one is.
+Work on another run is carried out after the commit (*Work on other runs*), and
+so are Nexus calls and completion callbacks (*Nexus operations and completion
+callbacks*). Every effect the kernel can ask for has a task; none is refused.
 
 Two pieces of the existing path sit outside the kernel and are copied here, the
 kernel untouched: an activity's retry (`runtime/activity.rs`,
@@ -89,6 +95,118 @@ Every pure task carries what it is for (timer id and start event, task sequence 
 start event, attempt and stamp), and its CHASM validator drops it once state moves
 on. The kernel then checks the same command again. A task CHASM keeps that the
 kernel rejects is counted (`staleness_disagreements`) and dropped.
+
+## Work on other runs
+
+Signalling or cancelling another workflow, starting a child, a child's result
+and a parent's close policy, and a continue-as-new's successor: each is work one
+run's transition calls for on another run. v1.31.0 carries each out as a
+transfer task of the source run, after the commit, and records the outcome on the
+source with a second transition (`transfer_queue_active_task_executor.go` @
+v1.31.0). The fast path does the same with a side-effect task,
+`CrossRunEffect`, on the source run:
+
+1. The transition that calls for the work stages the task. The engine hands it
+   to `CrossRunExecutor` once the commit is durable.
+2. The executor spawns a delivery loop, so the request that committed it is
+   answered without waiting, as v1.31.0 answers it before its transfer task
+   runs. The loop retries a failure with backoff (100 ms, doubling, to 64 s)
+   until the work is done or no longer owed.
+3. The work applies the kernel commands the existing runtime applies, on the
+   target and then on the source: a signal, then `ExternalSignalResolvedV2`; a
+   child's start, then `ChildStartConfirmed`, then the child's first-task
+   release (`ParentChildStartRecorded`); a child's close, then
+   `ChildResolvedV2` on the parent; a close policy's terminate or cancel.
+
+**Idempotent, not atomic.** Each piece is two transitions on two runs with
+nothing atomic between them, as in v1.31.0. The target's is made with a request
+id derived from the source run and the initiating event, so a repeat writes
+nothing; the source's removes the pending entry the task is for, so the kernel
+refuses a repeat. A child's run id and request id are chosen once and committed
+on the parent (the existing runtime's seed) before the first attempt. A crash
+between the two transitions repeats the first, harmlessly.
+
+**Work a close leaves.** The engine accepts no transition on a closed run, so
+nothing can be recorded back on it. The close therefore writes what it leaves
+owed into the run's post-close list, once, and whether each item is done is read
+from the other run: the successor exists, the child is closed, the parent no
+longer holds the child pending. The engine never delivers a closed run's tasks
+again; when the fast path opens, it reads every closed run's list and finishes
+what a crash cut off. Signals, cancels and child starts a closed run had not
+carried out are dropped, as v1.31.0 drops a closed source's transfer tasks
+(:501-503, 644-647, 816-834 there).
+
+**A successor starts after its close.** v1.31.0 creates a continue-as-new
+successor in the close's own transaction. Here it starts right after the close
+commits, before the worker that closed the run is answered. In between, a
+lookup of the workflow by id starts the successor first and answers with it,
+and every start looks the id up first, so no client sees the closed run as
+current and no start takes the id.
+
+**Scope.** The other run must be in a fast-path namespace; a command aimed at
+another namespace is refused before its completion commits (v1.31.0 refuses
+commands across namespaces by default anyway,
+`system.enableCrossNamespaceCommands`). Options a start is refused for are
+refused on a child and a continue-as-new too: a workflow retry policy, a cron
+schedule, and `TerminateIfRunning`. Worker versioning is out of the spike's
+scope, so a child inherits none.
+
+**Ground truth followed over the existing runtime.** A child's started event
+carries no identity, as v1.31.0's child start sends none (`startWorkflow`,
+:1606-1685 there); the existing runtime's names its orchestrator.
+
+## Nexus operations and completion callbacks
+
+**Calling an operation.** A scheduled operation stages a side-effect
+`CrossRunEffect::NexusStart` for its attempt, carried out by the same delivery
+loop as work on other runs, as v1.31.0's outbound queue runs an invocation task
+after the workflow task that scheduled it (`components/nexusoperations/
+executors.go` @ v1.31.0). The call follows the existing runtime's driver
+(`publisher/outbound/nexus.rs`) and goes through the engine's own endpoint
+registry, HTTP client and Nexus task broker, which `tokeirad` hands the fast
+path:
+
+- an external endpoint is called over HTTP, and its answer is recorded at once;
+  the call is counted in `nexus_outbound_requests` and its latency, tagged as
+  the existing runtime tags them (`OutboundRequestCounter`, `executors.go:320-331`
+  @ v1.31.0);
+- a worker endpoint's request goes to the shared broker with a completion
+  callback to the engine's listener; the worker's answer, and an async
+  operation's completion, come back through the edge, which routes them to the
+  fast path by run key;
+- an unknown endpoint fails a start, and fails a cancel without retry, as the
+  existing runtime records both.
+
+The kernel keeps the attempt count and backoff. The run arms a pure task at the
+end of each backoff and at each deadline, and a call checks the deadlines again
+before it is made, so a late call never outlives its operation. Each outcome is
+recorded with the attempt it was made for: the kernel refuses a stale one, and
+the effect is owed only while its attempt is current. A repeat after a crash
+calls again with the same request id, as v1.31.0 retries an invocation it could
+not record. A cancel works the same way, with `CrossRunEffect::NexusCancel`.
+
+**Delivering completion callbacks.** A run started with completion callbacks
+(by a Nexus handler, or by a start that attaches them) fires them when it
+closes. The engine accepts no transition on a closed run, so delivery cannot be
+recorded on the run itself. The close writes one
+`CrossRunEffect::DeliverCallbacks` into its post-close list, and that effect
+creates a second execution beside the run, `CallbackDelivery` (`callback.rs`),
+holding the closed run's state and outcome. It records each callback's
+attempts, backoff and final state through the kernel's own
+`CompletionCallbackAttempted`, and closes once none is pending. v1.31.0 also
+keeps callbacks in CHASM components beside the workflow (`chasm/lib/callback`
+@ v1.31.0). A read of the closed run shows its callbacks as their delivery has
+left them, so `DescribeWorkflowExecution` reports their state and attempts. A
+restart finds the delivery execution, or creates it from the post-close list,
+and carries on.
+
+**Attaching on conflict.** A `USE_EXISTING` start's `OnConflictOptions` attach
+its request id, callbacks and links to the running run and write
+`WorkflowExecutionOptionsUpdated`, with the kernel command the existing runtime
+uses (`startworkflow/api.go`, `handleUseExistingWorkflowOnConflictOptions`
+@ v1.31.0). An update-with-start attaches nothing, as in the existing runtime.
+A repeat of an attaching start, known by its request id, is answered with the
+run, not started, and writes nothing (`handleConflict`, same file).
 
 ## What the tests show so far
 
@@ -388,7 +506,7 @@ rather than fixed on this branch.
 | Claim | Result | Evidence |
 |---|---|---|
 | 1. Durable | Held | Over the in-memory log, a kill at every fault point for generated workloads, then replay, reaches the uninterrupted state (`tests/durable.rs`). Through the server on DSQL, a kill at each of the four fault points under 2,000 stage 1 workflows, then replay by a second process: every workflow finished correctly. |
-| 2. Conformant | Not held | The functional corpus's in-scope suites ran on both paths. Each fast-path failure that is not a refusal of an out-of-scope feature is one of the open deviations. Beside the corpus: the SDK worker completes every stage 1 operation; the one-activity and stage 1 histories match v1.31.0's event for event; the Temporal CLI reads them back; the SDK's queries-and-updates check passes on both paths with matching histories; out-of-scope calls are refused (`Unimplemented`, `Unsupported`), and a refused transition commits nothing. Twelve deviations remain open, listed under *Conformance with v1.31.0*. |
+| 2. Conformant | Not held | The functional corpus's in-scope suites ran on both paths. Each fast-path failure that is not a refusal of an out-of-scope feature is one of the open deviations. Beside the corpus: the SDK worker completes every stage 1 operation; the one-activity and stage 1 histories match v1.31.0's event for event; the Temporal CLI reads them back; the SDK's queries-and-updates check passes on both paths with matching histories; out-of-scope calls are refused (`Unimplemented`, `Unsupported`), and a refused transition commits nothing. Ten deviations remain open, listed under *Conformance with v1.31.0*. |
 | 3. One write per batch | Held | At every rate, appends, statements and round trips were the same number: one `INSERT` per batch. No read on the hot path: no resolution read in any run, the only read being replay's at start. The cluster's transactions tracked the appends. Idle: an hour with a worker connected made no store operation. |
 | 4. Faster per step | Held | The fast path's durable step averaged 10.8 to 12.5 ms at every rate up to 500, waiting for the append in flight included. The existing backend's successful commit averaged 21.3 to 31.4 ms. A workflow's durable writes: 7 records in 7 or fewer appends, against 12 commits and 2 conflicts. Same machine, same cluster. |
 | 5. A known ceiling | Held | The fast path: about 600 workflows a second on a c7g.medium (1 Graviton vCPU, 2 GiB), limited by CPU; the log was not the limit. Past it, nothing refuses work, and latency grows without bound. The existing backend: about 75 a second, limited by its DSQL connection pool. |
@@ -513,8 +631,12 @@ rather than fixed on this branch.
 
 ## What the refused features would cost
 
-An estimate, not a measurement: none of these features was built. It rests on
-stage 1's figures and on how v1.31.0 implements each feature. A workflow that
+An estimate, not a measurement. When it was written none of these features was
+built; signalling or cancelling another workflow, child workflows,
+continue-as-new, Nexus operations and completion callbacks have since been
+built (*Work on other runs*, *Nexus operations and completion callbacks*), not
+measured. It
+rests on stage 1's figures and on how v1.31.0 implements each feature. A workflow that
 uses none of them pays nothing extra; the cost lands on the workflows that do.
 
 The stage 1 figures it uses:
@@ -615,8 +737,8 @@ Both impls have one body per trait method, with the trait's signature verbatim;
 when a trait changes, the compiler names the method to add. `FastPathRuntime`
 implements the stage 1 methods, queries, updates, activity heartbeats (by
 token and by id), activity cancellation, the sticky reset, terminate and
-cancel, and answers the rest `Unimplemented`: signal-with-start, reset, Nexus,
-and the operator calls on activities (options, pause, unpause, reset) and on a run
+cancel, Nexus outcomes and cancel attempts, and answers the rest
+`Unimplemented`: signal-with-start, reset, and the operator calls on activities (options, pause, unpause, reset) and on a run
 (delete, options, pause, unpause). `ResetStickyTaskQueue` writes nothing: the
 fast path strips sticky affinity, so a run never holds a sticky queue, and
 v1.31.0's own reset persists nothing; it answers success on a running run and
@@ -700,9 +822,11 @@ it accepts is meant to get v1.31.0's answer; what it does not run, it refuses
 with `Unimplemented` before anything commits, so a client knows to use a
 namespace on the existing path.
 
-**Refused, as out of scope:** continue-as-new, a workflow retry policy, a client
-cron schedule, `TerminateExisting` on a running workflow, signal-with-start,
-reset, child workflows, signalling or cancelling another workflow, Nexus, completion callbacks, and the operator calls on activities
+**Refused, as out of scope:** a workflow retry policy (on a start, a child or a
+continue-as-new), a cron schedule (on a start or a child), `TerminateExisting`
+on a running workflow and a child's `TerminateIfRunning`, a command aimed at a
+namespace not on the fast path, signal-with-start, reset, and the operator
+calls on activities
 (`UpdateActivityOptions`, `PauseActivity`, `UnpauseActivity`, `ResetActivity`)
 and on a run (`DeleteWorkflowExecution`, `UpdateWorkflowExecutionOptions`,
 `PauseWorkflowExecution`, `UnpauseWorkflowExecution`).
@@ -711,7 +835,11 @@ and on a run (`DeleteWorkflowExecution`, `UpdateWorkflowExecutionOptions`,
 stripped, which v1.31.0 also does by default (`system.enableActivityEagerExecution`
 is off, `common/dynamicconfig/constants.go` @ v1.31.0). The fast path reads no
 dynamic config, so the conformance harness's overrides (`--features conformance`)
-do not reach it.
+do not reach it. The corpus tests that lower a pending-work limit
+(`TestTooManyChildWorkflows`, `TestTooManyPendingActivities`,
+`TestTooManyPendingSignals`, `TestTooManyCancelRequests`) therefore fail on the
+fast path: it keeps v1.31.0's default of 2,000 for each, which is also what a
+production server uses.
 
 **Not visible to clients:** a speculative task's admission, start and completion
 are each a log record, where v1.31.0 writes nothing until an acceptance; history
@@ -730,11 +858,9 @@ Each of these is a defect to close.
 | Visibility | list and count see every run | fast-path runs are missing |
 | `describe` history size | the history's size in bytes | 0 |
 | Task-token checks | v1.31.0's rules for stale and mismatched tokens | not compared yet |
-| `OnConflictOptions.AttachRequestId` | attaches the request id and writes `WorkflowExecutionOptionsUpdated` | ignored |
-| Activity schedule-to-start timeout | armed when the attempt is scheduled | not armed |
 | Completed-by-id on an unstarted activity | starts and completes it (`respondactivitytaskcompleted/api.go:89-105`) | not found (the runtime trait's default) |
 | A speculative task's timeouts | the corpus's schedule-to-start and start-to-close timeout histories | differ (not yet diagnosed) |
-| A workflow command outside the scope (a child, signalling or cancelling another workflow, Nexus, continue-as-new) | carries it out | refuses the task completion after the run has started, so the run cannot move on until it is terminated or times out; the refusal is `Internal` for the effects the component refuses (`Unsupported`) and `Unimplemented` for continue-as-new. The corpus's `TestSignalExternalWorkflowCommand` hangs on it, and `TestRequestCancelWorkflowCommandExecution_*` fail |
+| A worker endpoint's unanswered Nexus start or cancel | each request times out after `component.nexusoperations.request.timeout` (10 s) and is retried with backoff (`components/nexusoperations/executors.go:222-260, 514-531`) | the task waits for a worker until the operation's own deadline, without an attempt failure; the existing runtime does the same. An external endpoint's request gets v1.31.0's timeout from the shared HTTP client |
 
 ### Running it
 
@@ -844,8 +970,8 @@ execution locks held, and the kill-anywhere test hung about one run in fifty.
 
 `tests/workflow.rs` drives the workflow component through the CHASM engine over
 the durable store: the one-activity workflow with a retry, a timer, a
-workflow-task timeout, a refused out-of-scope effect, and the rebuild from the
-log. For timeouts, a run timeout, an execution timeout counted from the chain's
+workflow-task timeout, an effect on another run committed with its pending
+entry, and the rebuild from the log. For timeouts, a run timeout, an execution timeout counted from the chain's
 first run, a speculative task nobody starts timing out after five seconds, and
 one started in time that its deadline leaves alone. For heartbeats, one that
 records progress without an event, an attempt with no heartbeat timing out and
@@ -874,4 +1000,16 @@ the run. For activities, by-id tokens resolved in v1.31.0's order, a
 heartbeat on a stale token not found, a closed run refusing a heartbeat and a
 new signal as closed while a repeated signal request still succeeds, and a
 cancel refused until the workflow asks for it, then told to the worker by its
-heartbeat and written as `ActivityTaskCanceled`.
+heartbeat and written as `ActivityTaskCanceled`. For work on other runs, a
+signal and a cancel request reaching another workflow, a missing target failing
+on the sender, a successor started by continue-as-new, a child started, run
+and reported to its parent, a child whose workflow id is running failing to
+start, a closing parent terminating its child, an abandoned child outliving its
+parent, refused child options, and a restart that redoes no post-close work
+that was done. For Nexus, an unknown endpoint failing the
+operation, a worker operation started and completed once, a cancel reaching the
+worker and recorded, and an unanswered operation timing out; a unit test maps
+an external endpoint's answers. For completion callbacks, a closed run's
+callback delivered, a retryable failure tried again, a delivery a restart cut
+off made by the next open, and a `USE_EXISTING` start attaching to the running
+run.

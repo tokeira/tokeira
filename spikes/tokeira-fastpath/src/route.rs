@@ -163,9 +163,6 @@ impl WorkflowRuntimeApi for FastPathRuntime {
     }
 
     async fn start_workflow_with_policy(&self, req: StartRequest) -> Result<StartWorkflowResult> {
-        if !req.completion_callbacks.is_empty() {
-            return Err(unimplemented("a completion callback"));
-        }
         self.detached(move |fast| async move { fast.start(req).await })
             .await
     }
@@ -173,9 +170,13 @@ impl WorkflowRuntimeApi for FastPathRuntime {
     async fn start_workflow_with_policy_and_callback_limit(
         &self,
         req: StartRequest,
-        _completion_callback_limit: usize,
+        completion_callback_limit: usize,
     ) -> Result<StartWorkflowResult> {
-        self.start_workflow_with_policy(req).await
+        self.detached(move |fast| async move {
+            fast.start_with_callback_limit(req, completion_callback_limit)
+                .await
+        })
+        .await
     }
 
     async fn signal_with_start_workflow(
@@ -535,9 +536,6 @@ impl WorkflowRuntimeApi for FastPathRuntime {
         wait_policy: UpdateWaitPolicy,
         update_request_bytes: u64,
     ) -> Result<MultiOperationResult> {
-        if !start.completion_callbacks.is_empty() {
-            return Err(unimplemented("a completion callback"));
-        }
         self.detached(move |fast| async move {
             fast.start_and_update(
                 start,
@@ -600,25 +598,42 @@ impl WorkflowRuntimeApi for FastPathRuntime {
 
     async fn resolve_nexus_operation(
         &self,
-        _run_key: RunKey,
-        _operation_id: String,
-        _scheduled_event_id: i64,
-        _expected_attempt: Option<u32>,
-        _resolution: NexusResolution,
+        run_key: RunKey,
+        operation_id: String,
+        scheduled_event_id: i64,
+        expected_attempt: Option<u32>,
+        resolution: NexusResolution,
     ) -> Result<bool> {
-        Err(unimplemented("a Nexus operation"))
+        self.backend
+            .resolve_nexus_operation(
+                run_key,
+                operation_id,
+                scheduled_event_id,
+                expected_attempt,
+                resolution,
+            )
+            .await
     }
 
     async fn record_nexus_cancellation_attempt(
         &self,
-        _run_key: RunKey,
-        _operation_id: String,
-        _scheduled_event_id: i64,
-        _requested_event_id: i64,
-        _expected_attempt: u32,
-        _outcome: tokeira_kernel::NexusCancellationAttemptOutcome,
+        run_key: RunKey,
+        operation_id: String,
+        scheduled_event_id: i64,
+        requested_event_id: i64,
+        expected_attempt: u32,
+        outcome: tokeira_kernel::NexusCancellationAttemptOutcome,
     ) -> Result<bool> {
-        Err(unimplemented("a Nexus operation"))
+        self.backend
+            .record_nexus_cancellation_attempt(
+                run_key,
+                operation_id,
+                scheduled_event_id,
+                requested_event_id,
+                expected_attempt,
+                outcome,
+            )
+            .await
     }
 }
 

@@ -30,10 +30,10 @@ use tokeira_edge::{
 };
 use tokeira_fastpath::{
     FaultPlan, Log, MemoryLog,
-    backend::{FastPath, FastPathConfig, NamespaceSelection},
+    backend::{FastPath, FastPathConfig, NamespaceSelection, NexusDeps},
     route::{FastPathRuntime, RoutedRunRepository, RoutedRuntime},
 };
-use tokeira_runtime::BufferedQueryRegistry;
+use tokeira_runtime::{BufferedQueryRegistry, NexusNamespaceResolver};
 use tokeira_storage::RunRepository;
 
 const NAMESPACES: &str = "TOKEIRA_FASTPATH_NAMESPACES";
@@ -63,13 +63,19 @@ pub(crate) struct FastPathEdge {
 /// transition, as the existing runtime's notifying repository does.
 /// `buffered_queries` is the edge's registry of queries held behind a workflow
 /// task; the edge attaches them to the task's poll response, so both sides must
-/// hold the same one.
+/// hold the same one. `namespace_names` is the registry the runtime's publisher
+/// names namespaces with, for the same events. `nexus` is what the runtime's
+/// Nexus calls go through: its endpoints, clients, worker task broker and
+/// callback listener, so a fast-path run's operations reach the same places.
+#[allow(clippy::too_many_arguments)] // spike wiring: each is an engine handle
 pub(crate) async fn open(
     runtime: Arc<dyn WorkflowRuntimeApi>,
     repo: Arc<dyn RunRepository>,
     namespaces: &dyn NamespaceCache,
     waits: HistoryWaitRegistry,
     buffered_queries: BufferedQueryRegistry,
+    namespace_names: Arc<dyn NexusNamespaceResolver>,
+    nexus: NexusDeps,
     engine_dsql_endpoint: Option<&str>,
 ) -> Result<Option<FastPathEdge>> {
     let names: Vec<String> = std::env::var(NAMESPACES)
@@ -99,6 +105,8 @@ pub(crate) async fn open(
     let mut config = FastPathConfig::new(Vec::new());
     config.namespaces = selection;
     config.buffered_queries = buffered_queries;
+    config.namespace_names = Some(namespace_names);
+    config.nexus = nexus;
     let (fast, report) = FastPath::open(log, faults, config, waits).await?;
     tracing::info!(
         namespaces = ?names,

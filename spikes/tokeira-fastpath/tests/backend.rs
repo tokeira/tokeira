@@ -3,23 +3,35 @@
 // allowance; this file is test-only.
 #![allow(clippy::unwrap_used)]
 
-use std::{sync::Arc, time::Duration as StdDuration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::Duration as StdDuration,
+};
+
+use async_trait::async_trait;
 
 use time::{Duration, OffsetDateTime};
 use tokeira_edge::{HistoryWaitRegistry, workflow_service::WorkflowRuntimeApi};
 use tokeira_fastpath::{
     FaultPlan, MemoryLog,
-    backend::{FastPath, FastPathConfig},
+    backend::{FastPath, FastPathConfig, NexusDeps},
     route::FastPathRuntime,
 };
 use tokeira_kernel::{
-    CancelRequest, ContinueAsNewAdvicePolicy, Reject, SignalRequest, StartRequest,
-    TerminateRequest, UpdateProtocolBody, WorkflowCommand, WorkflowTaskCompletedRequest,
-    WorkflowTaskCompletionLimits, WorkflowTaskFailedCause, WorkflowTaskType,
+    CallbackSpec, CallbackState, CancelRequest, CompletionCallback, ContinueAsNewAdvicePolicy,
+    Link, NexusCancellationAttemptOutcome, NexusCompletionOutcome, NexusResolution,
+    OnConflictOptions, ParentClosePolicy, PendingNexusOperation, Reject, SignalRequest,
+    StartRequest, TerminateRequest, UpdateProtocolBody, WorkflowCommand, WorkflowIdConflictPolicy,
+    WorkflowIdReusePolicy, WorkflowTaskCompletedRequest, WorkflowTaskCompletionLimits,
+    WorkflowTaskFailedCause, WorkflowTaskType,
 };
 use tokeira_runtime::{
     ActivityHeartbeatOutcome, ActivityTaskNotFound, ActivityTokenResolutionError,
-    BufferedQueryRegistry, InvalidWorkflowCommand, KernelRejected, QueryResult,
+    BufferedQueryRegistry, CompletionDeliveryOutcome, InMemoryNexusEndpointStore,
+    InvalidWorkflowCommand, KernelRejected, NexusCompletion, NexusCompletionClient,
+    NexusCompletionRuntimeConfig, NexusEndpointRegistry, NexusEndpointSpec,
+    NexusEndpointSpecTarget, NexusEndpointStore, NexusTaskBroker, NexusTaskRequest, QueryResult,
     StartWorkflowResult, UpdateAbortedByClosingWorkflow, UpdateLifecycleSnapshot,
     UpdateLifecycleStage, UpdateOutcome, UpdateWaitPolicy, WorkflowActivation, WorkflowClosing,
     WorkflowNotReady,
@@ -280,7 +292,16 @@ async fn complete(fast: &Arc<FastPath>, commands: Vec<WorkflowCommand>) {
 /// Complete the run's started workflow task with `commands`, returning the
 /// server's answer.
 async fn try_complete(fast: &Arc<FastPath>, commands: Vec<WorkflowCommand>) -> anyhow::Result<()> {
-    let state = fast.load_run(ids().3).await.unwrap().unwrap();
+    try_complete_run(fast, ids().3, commands).await
+}
+
+/// [`try_complete`] for the run `run_key`.
+async fn try_complete_run(
+    fast: &Arc<FastPath>,
+    run_key: RunKey,
+    commands: Vec<WorkflowCommand>,
+) -> anyhow::Result<()> {
+    let state = fast.load_run(run_key).await.unwrap().unwrap();
     let pending = state.pending_workflow_task.unwrap();
     let now = OffsetDateTime::now_utc();
     tokio::time::timeout(
@@ -694,7 +715,12 @@ fn signal_request(request_id: &str) -> SignalRequest {
 
 /// Event kind names, in history order.
 async fn kinds(fast: &Arc<FastPath>) -> Vec<String> {
-    fast.history(ids().3, 0, usize::MAX)
+    kinds_of(fast, ids().3).await
+}
+
+/// [`kinds`] for the run `run_key`.
+async fn kinds_of(fast: &Arc<FastPath>, run_key: RunKey) -> Vec<String> {
+    fast.history(run_key, 0, usize::MAX)
         .await
         .unwrap()
         .iter()
@@ -898,19 +924,43 @@ fn is_unimplemented(error: &anyhow::Error) -> bool {
         .is_some_and(|status| status.code() == tonic::Code::Unimplemented)
 }
 
-// What the fast path does not run it refuses as Unimplemented, before anything
-// commits, rather than answering differently from v1.31.0.
-#[tokio::test]
-async fn successor_runs_are_refused_as_unimplemented() {
-    let fast = open_with(BufferedQueryRegistry::default()).await;
-    let mut retrying = start_request(OffsetDateTime::now_utc());
-    retrying.retry_policy = Some(RetryPolicy {
+fn retry_policy() -> RetryPolicy {
+    RetryPolicy {
         initial_interval: Duration::seconds(1),
         backoff_coefficient: 2.0,
         maximum_interval: None,
         maximum_attempts: 3,
         non_retryable_error_types: Vec::new(),
-    });
+    }
+}
+
+/// Continue the run as a new run with id `run`.
+fn continue_as_new(run: u128, retry_policy: Option<RetryPolicy>) -> WorkflowCommand {
+    WorkflowCommand::ContinueAsNew {
+        new_run_id: RunId(tokeira_types::Uuid::from_u128(run)),
+        workflow_type: WorkflowType("one-activity".into()),
+        task_queue: TaskQueueName(QUEUE.into()),
+        input: payloads("input"),
+        memo: Memo::default(),
+        search_attributes: SearchAttributes::default(),
+        workflow_execution_timeout: None,
+        workflow_run_timeout: None,
+        workflow_task_timeout: Duration::seconds(10),
+        retry_policy,
+        header: None,
+        initial_versioning_behavior: Default::default(),
+        successor_versioning_info: None,
+    }
+}
+
+// What the fast path does not run it refuses as Unimplemented, before anything
+// commits, rather than answering differently from v1.31.0: a workflow retry
+// policy, at start or on a continue-as-new, and a cron schedule.
+#[tokio::test]
+async fn retrying_and_cron_runs_are_refused_as_unimplemented() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    let mut retrying = start_request(OffsetDateTime::now_utc());
+    retrying.retry_policy = Some(retry_policy());
     let error = fast.start(retrying).await.unwrap_err();
     assert!(is_unimplemented(&error), "{error:?}");
     let mut cron = start_request(OffsetDateTime::now_utc());
@@ -927,28 +977,90 @@ async fn successor_runs_are_refused_as_unimplemented() {
         Some(WorkflowActivation::WorkflowTask(_))
     ));
     let before = kinds(&fast).await;
-    let error = try_complete(
-        &fast,
-        vec![WorkflowCommand::ContinueAsNew {
-            new_run_id: RunId(tokeira_types::Uuid::from_u128(3)),
-            workflow_type: WorkflowType("one-activity".into()),
-            task_queue: TaskQueueName(QUEUE.into()),
-            input: payloads("input"),
-            memo: Memo::default(),
-            search_attributes: SearchAttributes::default(),
-            workflow_execution_timeout: None,
-            workflow_run_timeout: None,
-            workflow_task_timeout: Duration::seconds(10),
-            retry_policy: None,
-            header: None,
-            initial_versioning_behavior: Default::default(),
-            successor_versioning_info: None,
-        }],
-    )
-    .await
-    .unwrap_err();
+    let error = try_complete(&fast, vec![continue_as_new(3, Some(retry_policy()))])
+        .await
+        .unwrap_err();
     assert!(is_unimplemented(&error), "{error:?}");
     assert_eq!(kinds(&fast).await, before);
+}
+
+// The successor starts with the close, as v1.31.0 starts it in the close's own
+// transaction: by the time the worker is answered, the workflow's current run
+// is the successor, its started event names the run it continues, and its
+// first workflow task is out. The closed run answers RunClosed and owes
+// nothing more (handleCommandContinueAsNewWorkflow,
+// workflow_task_completed_handler.go @ v1.31.0).
+#[tokio::test]
+async fn a_run_continued_as_new_starts_its_successor() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert_eq!(polled_runs(&fast, 1).await, [ids().3]);
+    complete(&fast, vec![continue_as_new(30, None)]).await;
+    assert_eq!(status(&fast).await, ExecutionStatus::ContinuedAsNew);
+    assert_eq!(
+        kinds(&fast).await.last().unwrap(),
+        "WorkflowExecutionContinuedAsNew"
+    );
+
+    let (namespace_id, workflow_id, run_id, _) = ids();
+    let successor_id = RunId(tokeira_types::Uuid::from_u128(30));
+    let successor = RunKey::derive(namespace_id, &workflow_id, successor_id);
+    assert_eq!(
+        fast.resolve(namespace_id, &workflow_id, None)
+            .await
+            .unwrap(),
+        Some(successor)
+    );
+    let history = fast.history(successor, 0, usize::MAX).await.unwrap();
+    let continued = match &history[0].0.kind {
+        tokeira_kernel::HistoryEventKind::WorkflowExecutionStarted {
+            continued_execution_run_id,
+            ..
+        }
+        | tokeira_kernel::HistoryEventKind::WorkflowExecutionStartedV2 {
+            continued_execution_run_id,
+            ..
+        } => *continued_execution_run_id,
+        other => panic!("expected a started event, got {other:?}"),
+    };
+    assert_eq!(continued, Some(run_id));
+    assert_eq!(polled_runs(&fast, 1).await, [successor]);
+    // The predecessor ran for less than v1.31.0's minimum interval between
+    // continue-as-new runs, so the successor's first task waited out a backoff
+    // timer, which writes no `TimerFired` (executeWorkflowBackoffTimerTask,
+    // timer_queue_active_task_executor.go:462 @ v1.31.0).
+    assert_eq!(
+        kinds_of(&fast, successor).await[1..],
+        ["WorkflowTaskScheduled", "WorkflowTaskStarted"]
+    );
+
+    let error = FastPathRuntime::new(fast.clone())
+        .terminate_workflow(ids().3, terminate_request("terminate"))
+        .await
+        .unwrap_err();
+    assert!(
+        is_run_closed(&error, ExecutionStatus::ContinuedAsNew),
+        "{error:?}"
+    );
+    let root = fast
+        .engine()
+        .root_node(&tokeira_chasm::ExecutionKey::new(
+            namespace_id.0.to_string(),
+            workflow_id.0.clone(),
+            run_id.0.to_string(),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        root.metadata
+            .lifecycle_state
+            .is_some_and(tokeira_chasm::LifecycleState::is_closed),
+        "the closed run still owes work: {:?}",
+        root.metadata.lifecycle_state
+    );
 }
 
 fn schedule_activity() -> WorkflowCommand {
@@ -1486,4 +1598,941 @@ async fn a_cancel_request_is_written_once_and_the_worker_closes_the_run() {
         is_run_closed(&error, ExecutionStatus::Cancelled),
         "{error:?}"
     );
+}
+/// A second workflow in the same namespace, for commands aimed at another run.
+fn target_start(now: OffsetDateTime) -> StartRequest {
+    let (namespace_id, ..) = ids();
+    let workflow_id = WorkflowId("fastpath-target".into());
+    let run_id = RunId(tokeira_types::Uuid::from_u128(3));
+    StartRequest {
+        run_key: RunKey::derive(namespace_id, &workflow_id, run_id),
+        workflow_id,
+        run_id,
+        request: request("start-target", now),
+        ..start_request(now)
+    }
+}
+
+/// The runs whose workflow tasks the next `count` polls start, sorted.
+async fn polled_runs(fast: &Arc<FastPath>, count: usize) -> Vec<RunKey> {
+    let mut runs = Vec::new();
+    for _ in 0..count {
+        match poll(fast).await {
+            Some(WorkflowActivation::WorkflowTask(task)) => runs.push(task.run_key),
+            other => panic!("expected a workflow task, got {other:?}"),
+        }
+    }
+    runs.sort();
+    runs
+}
+
+/// A waiting target run, and the source run (`ids()`) with its first workflow
+/// task started, ready to complete with a command aimed at the target.
+async fn source_and_target() -> (Arc<FastPath>, RunKey) {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    let now = OffsetDateTime::now_utc();
+    let target = target_start(now);
+    let target_run = target.run_key;
+    fast.start(target).await.unwrap();
+    assert_eq!(polled_runs(&fast, 1).await, [target_run]);
+    try_complete_run(&fast, target_run, Vec::new())
+        .await
+        .unwrap();
+    fast.start(start_request(now)).await.unwrap();
+    assert_eq!(polled_runs(&fast, 1).await, [ids().3]);
+    (fast, target_run)
+}
+
+fn signal_target(workflow_id: &str) -> WorkflowCommand {
+    WorkflowCommand::SignalExternalWorkflowExecution {
+        target_namespace_id: ids().0,
+        target_namespace: Some("fastpath".into()),
+        target_workflow_id: WorkflowId(workflow_id.into()),
+        target_run_id: None,
+        signal_name: "nudge".into(),
+        input: payloads("across"),
+        header: None,
+        control: String::new(),
+    }
+}
+
+fn cancel_target(workflow_id: &str) -> WorkflowCommand {
+    WorkflowCommand::RequestCancelExternalWorkflowExecution {
+        target_namespace_id: ids().0,
+        target_namespace: Some("fastpath".into()),
+        target_workflow_id: WorkflowId(workflow_id.into()),
+        target_run_id: None,
+        control: String::new(),
+    }
+}
+
+/// Both runs, sorted, as [`polled_runs`] reports them.
+fn both(target: RunKey) -> Vec<RunKey> {
+    let mut both = vec![ids().3, target];
+    both.sort();
+    both
+}
+
+// The signal reaches the target as an ordinary signal and the sender records
+// that it was delivered; each gets a workflow task for it
+// (transfer_queue_active_task_executor.go:610-766 @ v1.31.0).
+#[tokio::test]
+async fn a_signal_to_another_workflow_reaches_it_and_is_recorded() {
+    let (fast, target) = source_and_target().await;
+    complete(&fast, vec![signal_target("fastpath-target")]).await;
+    assert_eq!(polled_runs(&fast, 2).await, both(target));
+    let target_kinds = kinds_of(&fast, target).await;
+    assert_eq!(
+        target_kinds[target_kinds.len() - 3..],
+        [
+            "WorkflowExecutionSignaled",
+            "WorkflowTaskScheduled",
+            "WorkflowTaskStarted"
+        ]
+    );
+    let source_kinds = kinds(&fast).await;
+    assert_eq!(
+        source_kinds[source_kinds.len() - 4..],
+        [
+            "SignalExternalWorkflowExecutionInitiated",
+            "ExternalWorkflowExecutionSignaledV2",
+            "WorkflowTaskScheduled",
+            "WorkflowTaskStarted"
+        ]
+    );
+}
+
+// The cancel request reaches the target as a cancel request naming the sender,
+// and the sender records it (transfer_queue_active_task_executor.go:484-609 @
+// v1.31.0).
+#[tokio::test]
+async fn a_cancel_request_to_another_workflow_reaches_it_and_is_recorded() {
+    let (fast, target) = source_and_target().await;
+    complete(&fast, vec![cancel_target("fastpath-target")]).await;
+    assert_eq!(polled_runs(&fast, 2).await, both(target));
+    let target_state = fast.load_run(target).await.unwrap().unwrap();
+    assert!(target_state.cancel_requested);
+    let target_kinds = kinds_of(&fast, target).await;
+    assert_eq!(
+        target_kinds[target_kinds.len() - 3..],
+        [
+            "WorkflowExecutionCancelRequested",
+            "WorkflowTaskScheduled",
+            "WorkflowTaskStarted"
+        ]
+    );
+    let source_kinds = kinds(&fast).await;
+    assert_eq!(
+        source_kinds[source_kinds.len() - 4..],
+        [
+            "RequestCancelExternalWorkflowExecutionInitiated",
+            "ExternalWorkflowExecutionCancelRequested",
+            "WorkflowTaskScheduled",
+            "WorkflowTaskStarted"
+        ]
+    );
+}
+
+// A missing target, and the sender's own workflow id, fail the request on the
+// sender without reaching a target
+// (transfer_queue_active_task_executor.go:682-696, 706-730 @ v1.31.0).
+#[tokio::test]
+async fn a_signal_or_cancel_with_no_target_fails_on_the_sender() {
+    let (fast, target) = source_and_target().await;
+    let before = kinds_of(&fast, target).await;
+    complete(
+        &fast,
+        vec![signal_target("nobody"), cancel_target("fastpath-workflow")],
+    )
+    .await;
+    // Each failure schedules a workflow task unless one is pending; the second
+    // can land while the first's task is started, and then waits for the next.
+    let failures = [
+        "SignalExternalWorkflowExecutionFailedV2",
+        "RequestCancelExternalWorkflowExecutionFailedV2",
+    ];
+    let mut recorded = false;
+    for _ in 0..3 {
+        assert_eq!(polled_runs(&fast, 1).await, [ids().3]);
+        let source_kinds = kinds(&fast).await;
+        recorded = failures
+            .iter()
+            .all(|failure| source_kinds.iter().any(|kind| kind == failure));
+        if recorded {
+            break;
+        }
+        complete_empty(&fast).await;
+    }
+    assert!(recorded, "{:?}", kinds(&fast).await);
+    assert_eq!(kinds_of(&fast, target).await, before);
+}
+/// A command starting the child `workflow_id` on the parent's queue, with the
+/// close policy `policy`.
+fn start_child(workflow_id: &str, policy: ParentClosePolicy) -> WorkflowCommand {
+    WorkflowCommand::StartChildWorkflow {
+        child_workflow_id: WorkflowId(workflow_id.into()),
+        namespace_id: ids().0,
+        namespace: Some("fastpath".into()),
+        workflow_type: WorkflowType("child".into()),
+        task_queue: TaskQueueName(QUEUE.into()),
+        input: payloads("child-input"),
+        header: None,
+        memo: Memo::default(),
+        search_attributes: SearchAttributes::default(),
+        workflow_execution_timeout: None,
+        workflow_run_timeout: None,
+        workflow_task_timeout: Duration::seconds(10),
+        retry_policy: None,
+        cron_schedule: None,
+        parent_close_policy: policy,
+        reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
+        priority: None,
+    }
+}
+
+/// The fast path, and the history wait registry it wakes.
+async fn open_watched() -> (Arc<FastPath>, HistoryWaitRegistry) {
+    let waits = HistoryWaitRegistry::default();
+    let (fast, _) = tokio::time::timeout(
+        StdDuration::from_secs(5),
+        FastPath::open(
+            Arc::new(MemoryLog::new()),
+            Arc::new(FaultPlan::none()),
+            FastPathConfig::new(vec![ids().0]),
+            waits.clone(),
+        ),
+    )
+    .await
+    .expect("open timed out")
+    .unwrap();
+    (fast, waits)
+}
+
+/// The parent (`ids()`) started and polled, then completed with a command
+/// starting the child "fastpath-child" under `policy`; once both have a
+/// workflow task started, the child's run.
+async fn parent_and_child(fast: &Arc<FastPath>, policy: ParentClosePolicy) -> RunKey {
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert_eq!(polled_runs(fast, 1).await, [ids().3]);
+    complete(fast, vec![start_child("fastpath-child", policy)]).await;
+    let runs = polled_runs(fast, 2).await;
+    let child = *runs.iter().find(|run| **run != ids().3).unwrap();
+    assert!(runs.contains(&ids().3), "{runs:?}");
+    child
+}
+
+// The parent's command starts the child; the parent records the start, and
+// only then does the child get its first workflow task, as v1.31.0 creates it
+// after `recordChildExecutionStarted`. The child's started event names its
+// parent and carries no identity, as v1.31.0's start sends none. The child's
+// close reaches the parent as `ChildWorkflowExecutionCompleted`
+// (transfer_queue_active_task_executor.go:347-483, 767-1100, 1606-1685 @
+// v1.31.0).
+#[tokio::test]
+async fn a_child_starts_runs_and_reports_its_result_to_the_parent() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    let child = parent_and_child(&fast, ParentClosePolicy::Terminate).await;
+    let parent_kinds = kinds(&fast).await;
+    assert_eq!(
+        parent_kinds[parent_kinds.len() - 4..],
+        [
+            "StartChildWorkflowExecutionInitiatedV2",
+            "ChildWorkflowExecutionStarted",
+            "WorkflowTaskScheduled",
+            "WorkflowTaskStarted"
+        ]
+    );
+    let history = fast.history(child, 0, usize::MAX).await.unwrap();
+    match &history[0].0.kind {
+        tokeira_kernel::HistoryEventKind::WorkflowExecutionStartedV2 {
+            identity,
+            parent_workflow_id,
+            parent_initiated_event_id,
+            ..
+        } => {
+            assert_eq!(identity, "");
+            assert_eq!(parent_workflow_id.as_ref(), Some(&ids().1));
+            assert_eq!(
+                *parent_initiated_event_id,
+                i64::try_from(parent_kinds.len() - 3).unwrap()
+            );
+        }
+        other => panic!("expected a started event, got {other:?}"),
+    }
+    assert_eq!(
+        kinds_of(&fast, child).await,
+        [
+            "WorkflowExecutionStartedV2",
+            "WorkflowTaskScheduled",
+            "WorkflowTaskStarted"
+        ]
+    );
+
+    complete_empty(&fast).await;
+    try_complete_run(&fast, child, vec![complete_workflow()])
+        .await
+        .unwrap();
+    assert_eq!(polled_runs(&fast, 1).await, [ids().3]);
+    let parent_kinds = kinds(&fast).await;
+    assert_eq!(
+        parent_kinds[parent_kinds.len() - 3..],
+        [
+            "ChildWorkflowExecutionCompleted",
+            "WorkflowTaskScheduled",
+            "WorkflowTaskStarted"
+        ]
+    );
+}
+
+// A child whose workflow id is running fails to start, and the parent records
+// why (transfer_queue_active_task_executor.go:1050-1075 @ v1.31.0).
+#[tokio::test]
+async fn a_child_whose_workflow_id_is_running_fails_to_start() {
+    let (fast, target) = source_and_target().await;
+    let before = kinds_of(&fast, target).await;
+    complete(
+        &fast,
+        vec![start_child("fastpath-target", ParentClosePolicy::Terminate)],
+    )
+    .await;
+    assert_eq!(polled_runs(&fast, 1).await, [ids().3]);
+    let history = fast.history(ids().3, 0, usize::MAX).await.unwrap();
+    let failed = history
+        .iter()
+        .find_map(|(event, _)| match &event.kind {
+            tokeira_kernel::HistoryEventKind::StartChildWorkflowExecutionFailed {
+                cause, ..
+            } => Some(cause.clone()),
+            _ => None,
+        })
+        .expect("no start failure recorded");
+    assert!(failed.contains("WORKFLOW_ALREADY_EXISTS"), "{failed}");
+    assert_eq!(kinds_of(&fast, target).await, before);
+}
+
+// A parent's close applies each started child's close policy: TERMINATE
+// terminates the child as "by parent close policy", from the history service
+// (transfer_queue_active_task_executor.go:1779-1920 @ v1.31.0).
+#[tokio::test]
+async fn a_closing_parent_terminates_its_child() {
+    let (fast, waits) = open_watched().await;
+    let child = parent_and_child(&fast, ParentClosePolicy::Terminate).await;
+    let seen = fast.load_run(child).await.unwrap().unwrap().last_event_id;
+    let mut history = waits.receiver(child, seen).await;
+    complete(&fast, vec![complete_workflow()]).await;
+    tokio::time::timeout(StdDuration::from_secs(10), history.changed())
+        .await
+        .expect("the parent's close did not reach its child")
+        .unwrap();
+    let state = fast.load_run(child).await.unwrap().unwrap();
+    assert_eq!(state.status, ExecutionStatus::Terminated);
+    let events = fast.history(child, 0, usize::MAX).await.unwrap();
+    match &events.last().unwrap().0.kind {
+        tokeira_kernel::HistoryEventKind::WorkflowExecutionTerminated {
+            reason, identity, ..
+        } => {
+            assert_eq!(reason, "by parent close policy");
+            assert_eq!(identity, "history-service");
+        }
+        other => panic!("expected a terminated event, got {other:?}"),
+    }
+}
+
+// An ABANDON child outlives its parent: the parent's close leaves it running,
+// and it closes on its own (transfer_queue_active_task_executor.go:1846-1860 @
+// v1.31.0).
+#[tokio::test]
+async fn an_abandoned_child_outlives_its_parent() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    let child = parent_and_child(&fast, ParentClosePolicy::Abandon).await;
+    complete(&fast, vec![complete_workflow()]).await;
+    assert_eq!(status(&fast).await, ExecutionStatus::Completed);
+    try_complete_run(&fast, child, vec![complete_workflow()])
+        .await
+        .unwrap();
+    let state = fast.load_run(child).await.unwrap().unwrap();
+    assert_eq!(state.status, ExecutionStatus::Completed);
+}
+
+// A child command with an option a start is refused for (a workflow retry
+// policy, a cron schedule, terminating a running workflow) is refused as
+// Unimplemented, and nothing commits.
+#[tokio::test]
+async fn a_child_with_an_option_a_start_refuses_is_refused() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert_eq!(polled_runs(&fast, 1).await, [ids().3]);
+    let before = kinds(&fast).await;
+    let with = |change: fn(&mut WorkflowCommand)| {
+        let mut command = start_child("fastpath-child", ParentClosePolicy::Terminate);
+        change(&mut command);
+        command
+    };
+    let refused = [
+        with(|command| {
+            if let WorkflowCommand::StartChildWorkflow {
+                retry_policy: policy,
+                ..
+            } = command
+            {
+                *policy = Some(retry_policy());
+            }
+        }),
+        with(|command| {
+            if let WorkflowCommand::StartChildWorkflow { cron_schedule, .. } = command {
+                *cron_schedule = Some("* * * * *".into());
+            }
+        }),
+        with(|command| {
+            if let WorkflowCommand::StartChildWorkflow { reuse_policy, .. } = command {
+                *reuse_policy = WorkflowIdReusePolicy::TerminateIfRunning;
+            }
+        }),
+    ];
+    for command in refused {
+        let error = try_complete(&fast, vec![command]).await.unwrap_err();
+        assert!(is_unimplemented(&error), "{error:?}");
+        assert_eq!(kinds(&fast).await, before);
+    }
+}
+
+// A restart finishes what a close left owed, reading each closed run's list,
+// and redoes nothing that was done: the child the parent's close terminated
+// stays terminated, its result to the closed parent stays unsent, and neither
+// history grows.
+#[tokio::test]
+async fn a_restart_redoes_no_post_close_work_that_was_done() {
+    let log = Arc::new(MemoryLog::new());
+    let fast = open_on(log.clone(), BufferedQueryRegistry::default()).await;
+    let child = parent_and_child(&fast, ParentClosePolicy::Terminate).await;
+    complete(&fast, vec![complete_workflow()]).await;
+    while fast.load_run(child).await.unwrap().unwrap().status != ExecutionStatus::Terminated {
+        tokio::task::yield_now().await;
+    }
+    let parent_before = kinds(&fast).await;
+    let child_before = kinds_of(&fast, child).await;
+    drop(fast);
+
+    let fast = open_on(log, BufferedQueryRegistry::default()).await;
+    assert_eq!(kinds(&fast).await, parent_before);
+    assert_eq!(kinds_of(&fast, child).await, child_before);
+    assert_eq!(
+        fast.load_run(child).await.unwrap().unwrap().status,
+        ExecutionStatus::Terminated
+    );
+}
+const NEXUS_QUEUE: &str = "fastpath-nexus-queue";
+
+/// Completion callback deliveries, answered from a script (delivered once it
+/// runs out) or never, each one recorded.
+#[derive(Default)]
+struct Completions {
+    answers: Mutex<VecDeque<CompletionDeliveryOutcome>>,
+    hang: bool,
+    delivered: Mutex<Vec<(String, NexusCompletion)>>,
+    called: tokio::sync::Notify,
+}
+
+impl Completions {
+    fn answering(answers: Vec<CompletionDeliveryOutcome>) -> Arc<Self> {
+        Arc::new(Self {
+            answers: Mutex::new(answers.into()),
+            ..Self::default()
+        })
+    }
+
+    fn delivered(&self) -> Vec<(String, NexusCompletion)> {
+        self.delivered.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl NexusCompletionClient for Completions {
+    async fn complete_operation(
+        &self,
+        url: &str,
+        _token: &str,
+        _operation_token: &str,
+        completion: NexusCompletion,
+        _links: &[Link],
+    ) -> anyhow::Result<CompletionDeliveryOutcome> {
+        self.delivered
+            .lock()
+            .unwrap()
+            .push((url.to_owned(), completion));
+        self.called.notify_one();
+        if self.hang {
+            std::future::pending::<()>().await;
+        }
+        Ok(self
+            .answers
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(CompletionDeliveryOutcome::Delivered))
+    }
+}
+
+/// Nexus dependencies with one worker endpoint, `worker-endpoint`, on
+/// [`NEXUS_QUEUE`] in the test namespace.
+fn worker_endpoint_deps() -> NexusDeps {
+    let store = InMemoryNexusEndpointStore::new();
+    store
+        .create(
+            NexusEndpointSpec {
+                name: "worker-endpoint".into(),
+                description: Vec::new(),
+                target: NexusEndpointSpecTarget::Worker {
+                    namespace_name: "fastpath".into(),
+                    namespace_id: ids().0.0.to_string(),
+                    task_queue: NEXUS_QUEUE.into(),
+                },
+            },
+            0,
+        )
+        .unwrap();
+    NexusDeps {
+        endpoints: NexusEndpointRegistry::new(Arc::new(store)),
+        ..NexusDeps::default()
+    }
+}
+
+async fn open_nexus(log: Arc<MemoryLog>, nexus: NexusDeps) -> Arc<FastPath> {
+    let (namespace_id, ..) = ids();
+    let mut config = FastPathConfig::new(vec![namespace_id]);
+    config.nexus = nexus;
+    let (fast, _) = tokio::time::timeout(
+        StdDuration::from_secs(5),
+        FastPath::open(
+            log,
+            Arc::new(FaultPlan::none()),
+            config,
+            HistoryWaitRegistry::default(),
+        ),
+    )
+    .await
+    .expect("open timed out")
+    .unwrap();
+    fast
+}
+
+/// Wait, by yielding, until `$done` (an expression that may await) holds.
+macro_rules! eventually {
+    ($what:expr, $done:expr) => {
+        tokio::time::timeout(StdDuration::from_secs(10), async {
+            while !$done {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {}", $what))
+    };
+}
+
+fn schedule_nexus(endpoint: &str, schedule_to_close: Option<Duration>) -> WorkflowCommand {
+    WorkflowCommand::ScheduleNexusOperation {
+        operation_id: "op-1".into(),
+        endpoint: endpoint.into(),
+        service: "greeter".into(),
+        operation: "greet".into(),
+        input: payloads("hello"),
+        schedule_to_close_timeout: schedule_to_close,
+        schedule_to_start_timeout: None,
+        start_to_close_timeout: None,
+    }
+}
+
+/// The run's history kinds that are a Nexus operation's.
+async fn nexus_kinds(fast: &Arc<FastPath>) -> Vec<String> {
+    kinds(fast)
+        .await
+        .into_iter()
+        .filter(|kind| kind.starts_with("NexusOperation"))
+        .collect()
+}
+
+async fn pending_op(fast: &Arc<FastPath>) -> PendingNexusOperation {
+    let state = fast.load_run(ids().3).await.unwrap().unwrap();
+    state
+        .pending_nexus_operations
+        .values()
+        .next()
+        .cloned()
+        .expect("a pending Nexus operation")
+}
+
+async fn nexus_task(tasks: &NexusTaskBroker) -> NexusTaskRequest {
+    tokio::time::timeout(
+        StdDuration::from_secs(5),
+        tasks.poll(
+            ids().0,
+            TaskQueueName(NEXUS_QUEUE.into()),
+            StdDuration::from_secs(4),
+        ),
+    )
+    .await
+    .expect("Nexus poll timed out")
+    .expect("no Nexus task was queued")
+    .request
+}
+
+/// A run that scheduled an operation on the worker endpoint, whose start
+/// task a worker has taken and answered as started, async.
+async fn started_worker_operation() -> (Arc<FastPath>, NexusTaskBroker, PendingNexusOperation) {
+    let deps = worker_endpoint_deps();
+    let tasks = deps.tasks.clone();
+    let fast = open_nexus(Arc::new(MemoryLog::new()), deps).await;
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert_eq!(polled_runs(&fast, 1).await, [ids().3]);
+    complete(&fast, vec![schedule_nexus("worker-endpoint", None)]).await;
+    let NexusTaskRequest::StartOperation {
+        request_id,
+        callback_url,
+        callback_token,
+        ..
+    } = nexus_task(&tasks).await
+    else {
+        panic!("expected a start task");
+    };
+    assert_eq!(request_id, "op-1");
+    assert!(callback_url.is_some() && callback_token.is_some());
+    let op = pending_op(&fast).await;
+    assert!(
+        fast.resolve_nexus_operation(
+            ids().3,
+            op.operation_id.clone(),
+            op.scheduled_event_id,
+            Some(op.attempt),
+            NexusResolution::Started {
+                operation_token: "token-1".into(),
+                links: Vec::new(),
+            },
+        )
+        .await
+        .unwrap()
+    );
+    let op = pending_op(&fast).await;
+    (fast, tasks, op)
+}
+
+// An operation on an endpoint that does not exist fails at once, unwrapped,
+// as the existing runtime records it.
+#[tokio::test]
+async fn an_operation_on_an_unknown_endpoint_fails() {
+    let fast = open_nexus(Arc::new(MemoryLog::new()), NexusDeps::default()).await;
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert_eq!(polled_runs(&fast, 1).await, [ids().3]);
+    complete(&fast, vec![schedule_nexus("no-such-endpoint", None)]).await;
+    eventually!("the operation to fail", nexus_kinds(&fast).await.len() == 2);
+    assert_eq!(
+        nexus_kinds(&fast).await,
+        ["NexusOperationScheduled", "NexusOperationFailed"]
+    );
+    assert_eq!(polled_runs(&fast, 1).await, [ids().3]);
+}
+
+// A worker endpoint's start goes to the worker with a callback to the
+// engine; the async completion that comes back through it closes the
+// operation once, and a repeat is refused as stale.
+#[tokio::test]
+async fn a_worker_operation_starts_and_completes_once() {
+    let (fast, _tasks, op) = started_worker_operation().await;
+    assert!(op.started);
+    let completed = NexusResolution::CompletionReceived {
+        operation_token: "token-1".into(),
+        outcome: NexusCompletionOutcome::Succeeded {
+            result: payloads("done"),
+            links: Vec::new(),
+        },
+    };
+    assert!(
+        fast.resolve_nexus_operation(
+            ids().3,
+            op.operation_id.clone(),
+            op.scheduled_event_id,
+            None,
+            completed.clone(),
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !fast
+            .resolve_nexus_operation(
+                ids().3,
+                op.operation_id,
+                op.scheduled_event_id,
+                None,
+                completed,
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        nexus_kinds(&fast).await,
+        [
+            "NexusOperationScheduled",
+            "NexusOperationStarted",
+            "NexusOperationCompleted"
+        ]
+    );
+}
+
+// A cancel of a started operation goes to the worker, and the worker's
+// acknowledgement is recorded on the run (executeCancelationTask,
+// components/nexusoperations/executors.go @ v1.31.0).
+#[tokio::test]
+async fn a_cancel_reaches_the_worker_and_its_answer_is_recorded() {
+    let (fast, tasks, op) = started_worker_operation().await;
+    assert_eq!(polled_runs(&fast, 1).await, [ids().3]);
+    complete(
+        &fast,
+        vec![WorkflowCommand::CancelNexusOperation {
+            scheduled_event_id: op.scheduled_event_id,
+        }],
+    )
+    .await;
+    let NexusTaskRequest::CancelOperation {
+        operation_token, ..
+    } = nexus_task(&tasks).await
+    else {
+        panic!("expected a cancel task");
+    };
+    assert_eq!(operation_token, "token-1");
+    let cancellation = pending_op(&fast).await.cancellation.unwrap();
+    assert!(
+        fast.record_nexus_cancellation_attempt(
+            ids().3,
+            op.operation_id,
+            op.scheduled_event_id,
+            cancellation.requested_event_id,
+            cancellation.attempt,
+            NexusCancellationAttemptOutcome::Succeeded,
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+        nexus_kinds(&fast).await,
+        [
+            "NexusOperationScheduled",
+            "NexusOperationStarted",
+            "NexusOperationCancelRequested",
+            "NexusOperationCancelRequestCompleted"
+        ]
+    );
+}
+
+// An operation no worker answers times out at its schedule-to-close
+// deadline.
+#[tokio::test]
+async fn an_unanswered_operation_times_out() {
+    let deps = worker_endpoint_deps();
+    let tasks = deps.tasks.clone();
+    let fast = open_nexus(Arc::new(MemoryLog::new()), deps).await;
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert_eq!(polled_runs(&fast, 1).await, [ids().3]);
+    complete(
+        &fast,
+        vec![schedule_nexus(
+            "worker-endpoint",
+            Some(Duration::seconds(1)),
+        )],
+    )
+    .await;
+    assert!(matches!(
+        nexus_task(&tasks).await,
+        NexusTaskRequest::StartOperation { .. }
+    ));
+    eventually!(
+        "the operation to time out",
+        nexus_kinds(&fast).await.len() == 2
+    );
+    assert_eq!(
+        nexus_kinds(&fast).await,
+        ["NexusOperationScheduled", "NexusOperationTimedOut"]
+    );
+}
+
+fn callback(url: &str) -> CompletionCallback {
+    CompletionCallback {
+        spec: CallbackSpec::Nexus {
+            url: url.into(),
+            header: BTreeMap::new(),
+        },
+        links: Vec::new(),
+        trigger: Default::default(),
+        registration_time: Some(OffsetDateTime::now_utc()),
+        state: CallbackState::Standby,
+        attempt: 0,
+        last_attempt_failure: None,
+        next_attempt_at: None,
+        last_attempt_complete_time: None,
+    }
+}
+
+/// Start the run with one completion callback and close it.
+async fn close_with_callback(fast: &Arc<FastPath>) {
+    let mut start = start_request(OffsetDateTime::now_utc());
+    start.completion_callbacks = vec![callback("http://caller.test/callback")];
+    fast.start(start).await.unwrap();
+    assert_eq!(polled_runs(fast, 1).await, [ids().3]);
+    complete(fast, vec![complete_workflow()]).await;
+}
+
+async fn callbacks(fast: &Arc<FastPath>) -> Vec<CompletionCallback> {
+    fast.load_run(ids().3)
+        .await
+        .unwrap()
+        .unwrap()
+        .completion_callbacks
+}
+
+// The close delivers the run's completion callback with its result, and
+// the run shows it delivered on the first attempt.
+#[tokio::test]
+async fn a_closed_runs_callback_is_delivered() {
+    let completions = Completions::answering(Vec::new());
+    let fast = open_nexus(
+        Arc::new(MemoryLog::new()),
+        NexusDeps {
+            completions: completions.clone(),
+            ..NexusDeps::default()
+        },
+    )
+    .await;
+    close_with_callback(&fast).await;
+    eventually!(
+        "the callback to be delivered",
+        callbacks(&fast).await[0].state == CallbackState::Succeeded
+    );
+    assert_eq!(callbacks(&fast).await[0].attempt, 1);
+    assert_eq!(
+        completions.delivered(),
+        [(
+            "http://caller.test/callback".to_owned(),
+            NexusCompletion::Succeeded(payloads("result"))
+        )]
+    );
+}
+
+// A delivery that fails retryably backs off and is tried again.
+#[tokio::test]
+async fn a_callback_that_fails_retryably_is_tried_again() {
+    let completions = Completions::answering(vec![CompletionDeliveryOutcome::RetryableError {
+        detail: "busy".into(),
+    }]);
+    let fast = open_nexus(
+        Arc::new(MemoryLog::new()),
+        NexusDeps {
+            completions: completions.clone(),
+            completion_config: NexusCompletionRuntimeConfig {
+                retry_initial_interval: Duration::milliseconds(10),
+                ..NexusCompletionRuntimeConfig::default()
+            },
+            ..NexusDeps::default()
+        },
+    )
+    .await;
+    close_with_callback(&fast).await;
+    eventually!(
+        "the retried callback to be delivered",
+        callbacks(&fast).await[0].state == CallbackState::Succeeded
+    );
+    assert_eq!(callbacks(&fast).await[0].attempt, 2);
+    assert_eq!(completions.delivered().len(), 2);
+}
+
+// A delivery the process stopped in the middle of is made again by the next
+// open, from the log alone.
+#[tokio::test]
+async fn a_restart_delivers_a_callback_left_owed() {
+    let log = Arc::new(MemoryLog::new());
+    let hung = Arc::new(Completions {
+        hang: true,
+        ..Completions::default()
+    });
+    let fast = open_nexus(
+        log.clone(),
+        NexusDeps {
+            completions: hung.clone(),
+            ..NexusDeps::default()
+        },
+    )
+    .await;
+    close_with_callback(&fast).await;
+    tokio::time::timeout(StdDuration::from_secs(5), hung.called.notified())
+        .await
+        .expect("no delivery was attempted");
+    drop(fast);
+
+    let completions = Completions::answering(Vec::new());
+    let fast = open_nexus(
+        log,
+        NexusDeps {
+            completions: completions.clone(),
+            ..NexusDeps::default()
+        },
+    )
+    .await;
+    eventually!(
+        "the callback to be delivered after the restart",
+        callbacks(&fast).await[0].state == CallbackState::Succeeded
+    );
+    assert_eq!(completions.delivered().len(), 1);
+}
+
+// A USE_EXISTING start attaches its request id and callbacks to the running
+// run and records the options update (startworkflow/api.go,
+// handleUseExistingWorkflowOnConflictOptions @ v1.31.0).
+#[tokio::test]
+async fn a_use_existing_start_attaches_to_the_running_run() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    let now = OffsetDateTime::now_utc();
+    fast.start(start_request(now)).await.unwrap();
+    let (namespace_id, workflow_id, ..) = ids();
+    let run_id = RunId(tokeira_types::Uuid::from_u128(9));
+    let again = StartRequest {
+        run_key: RunKey::derive(namespace_id, &workflow_id, run_id),
+        run_id,
+        request: request("start-again", now),
+        conflict_policy: WorkflowIdConflictPolicy::UseExisting,
+        on_conflict_options: Some(OnConflictOptions {
+            attach_request_id: true,
+            attach_completion_callbacks: true,
+            attach_links: false,
+        }),
+        completion_callbacks: vec![callback("http://caller.test/attached")],
+        ..start_request(now)
+    };
+    let used = fast.start(again.clone()).await.unwrap();
+    assert!(
+        matches!(used, StartWorkflowResult::UsedExisting { .. }),
+        "{used:?}"
+    );
+    assert_eq!(
+        kinds(&fast).await.last().unwrap(),
+        "WorkflowExecutionOptionsUpdated"
+    );
+    assert_eq!(callbacks(&fast).await.len(), 1);
+
+    // A repeat of the attaching start is answered the same and writes nothing.
+    let before = kinds(&fast).await;
+    let repeated = fast.start(again).await.unwrap();
+    assert!(
+        matches!(repeated, StartWorkflowResult::UsedExisting { .. }),
+        "{repeated:?}"
+    );
+    assert_eq!(kinds(&fast).await, before);
+    assert_eq!(callbacks(&fast).await.len(), 1);
 }

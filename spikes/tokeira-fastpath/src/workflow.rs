@@ -959,6 +959,7 @@ impl WorkflowRun {
                             task_queue: state.current_workflow_task_queue().0.clone(),
                             run_key: state.run_key,
                             last_event_id: state.last_event_id,
+                            speculative_timeout: speculative_timeout(transition),
                         },
                     )?;
                     if let Some(task) = &state.pending_workflow_task
@@ -1112,7 +1113,10 @@ impl WorkflowRun {
                         post_close.push(CrossRunEffect::DeliverCallbacks);
                     }
                 }
-                // Metrics the existing runtime counts; the fast path keeps none.
+                // Metrics, counted once the transition commits: an outcome by
+                // the request that applied it (`FastPath::apply_unless`), a
+                // timeout by the dispatch of the task it schedules
+                // ([`WorkflowTaskDispatch::speculative_timeout`]).
                 DispatchOp::RecordSpeculativeOutcome { .. }
                 | DispatchOp::RecordSpeculativeTimeout { .. } => {}
             }
@@ -1455,6 +1459,16 @@ pub struct WorkflowTaskDispatch {
     /// request, and this dispatch is the one effect every such transition that
     /// changes what a worker sees produces.
     pub last_event_id: i64,
+    /// Set when the transition that scheduled this task applied a speculative
+    /// task's timeout: `Some(true)` for start-to-close, `Some(false)` for
+    /// schedule-to-start. The dispatch's executor counts the timeout's metrics
+    /// once the transition has committed, as the existing runtime's publisher
+    /// counts `DispatchOp::RecordSpeculativeTimeout`. Either timeout schedules
+    /// the next task (`executeWorkflowTaskTimeoutTask`,
+    /// `timer_queue_active_task_executor.go:422-459` @ v1.31.0), so this
+    /// dispatch is there to carry it; the timer itself is a pure task, whose
+    /// commit nothing outside the engine observes.
+    pub speculative_timeout: Option<bool>,
 }
 postcard_task!(
     WorkflowTaskDispatch,
@@ -1462,6 +1476,15 @@ postcard_task!(
     "fastpath.workflow_task_dispatch",
     |_| None
 );
+
+/// Which speculative timeout, if any, `transition` applied
+/// ([`WorkflowTaskDispatch::speculative_timeout`]).
+fn speculative_timeout(transition: &Transition) -> Option<bool> {
+    transition.dispatch_ops.iter().find_map(|op| match op {
+        DispatchOp::RecordSpeculativeTimeout { start_to_close, .. } => Some(*start_to_close),
+        _ => None,
+    })
+}
 
 /// Hand a scheduled activity attempt to matching.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

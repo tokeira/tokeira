@@ -140,7 +140,9 @@ carried out are dropped, as v1.31.0 drops a closed source's transfer tasks
 **A successor starts after its close.** v1.31.0 creates a chain's next run (a
 continue-as-new's, a retry's or a cron run's) in the close's own transaction.
 Here it starts right after the close commits, before the worker that closed the
-run is answered. In between, a
+run is answered, and is dated at that start; the gap is an open deviation (*A
+chain's next run*). A retry's or cron run's delay is still worked out from the
+close's time, as v1.31.0 works it out. In between, a
 lookup of the workflow by id starts the successor first and answers with it,
 and every start looks the id up first, so no client sees the closed run as
 current and no start takes the id.
@@ -565,7 +567,7 @@ rather than fixed on this branch.
 | Claim | Result | Evidence |
 |---|---|---|
 | 1. Durable | Held | Over the in-memory log, a kill at every fault point for generated workloads, then replay, reaches the uninterrupted state (`tests/durable.rs`). Through the server on DSQL, a kill at each of the four fault points under 2,000 stage 1 workflows, then replay by a second process: every workflow finished correctly. |
-| 2. Conformant | Not held | The functional corpus's in-scope suites ran on both paths. Each fast-path failure that is not a refusal of an out-of-scope feature is one of the open deviations. Beside the corpus: the SDK worker completes every stage 1 operation; the one-activity and stage 1 histories match v1.31.0's event for event; the Temporal CLI reads them back; the SDK's queries-and-updates check passes on both paths with matching histories; out-of-scope calls are refused (`Unimplemented`, `Unsupported`), and a refused transition commits nothing. Twelve deviations remain open, listed under *Conformance with v1.31.0*. |
+| 2. Conformant | Not held | The functional corpus's in-scope suites ran on both paths. Each fast-path failure that is not a refusal of an out-of-scope feature is one of the open deviations. Beside the corpus: the SDK worker completes every stage 1 operation; the one-activity and stage 1 histories match v1.31.0's event for event; the Temporal CLI reads them back; the SDK's queries-and-updates check passes on both paths with matching histories; out-of-scope calls are refused (`Unimplemented`, `Unsupported`), and a refused transition commits nothing. Eight deviations remain open, listed under *Conformance with v1.31.0*. |
 | 3. One write per batch | Held | At every rate, appends, statements and round trips were the same number: one `INSERT` per batch. No read on the hot path: no resolution read in any run, the only read being replay's at start. The cluster's transactions tracked the appends. Idle: an hour with a worker connected made no store operation. |
 | 4. Faster per step | Held | The fast path's durable step averaged 10.8 to 12.5 ms at every rate up to 500, waiting for the append in flight included. The existing backend's successful commit averaged 21.3 to 31.4 ms. A workflow's durable writes: 7 records in 7 or fewer appends, against 12 commits and 2 conflicts. Same machine, same cluster. |
 | 5. A known ceiling | Held | The fast path: about 600 workflows a second on a c7g.medium (1 Graviton vCPU, 2 GiB), limited by CPU; the log was not the limit. Past it, nothing refuses work, and latency grows without bound. The existing backend: about 75 a second, limited by its DSQL connection pool. |
@@ -796,8 +798,11 @@ routers in place of the runtime and repository it would otherwise get:
 Both impls have one body per trait method, with the trait's signature verbatim;
 when a trait changes, the compiler names the method to add. `FastPathRuntime`
 implements the stage 1 methods, queries, updates, activity heartbeats (by
-token and by id), activity cancellation, the sticky reset, terminate and
-cancel, Nexus outcomes and cancel attempts, and answers the rest
+token and by id), activity cancellation, completion by id of an activity no
+worker has started (a started event with the caller's identity, then the
+completion, `respondactivitytaskcompleted/api.go:89-105` @ v1.31.0), the
+sticky reset, terminate and cancel, Nexus outcomes and cancel attempts, and
+answers the rest
 `Unimplemented`: signal-with-start, reset, and the operator calls on activities (options, pause, unpause, reset) and on a run
 (delete, options, pause, unpause). `ResetStickyTaskQueue` writes nothing: the
 fast path strips sticky affinity, so a run never holds a sticky queue, and
@@ -846,8 +851,28 @@ v1.31.0's own reset persists nothing; it answers success on a running run and
   the component sees it. The backend answers that refusal as the kernel would:
   `RunClosed`, v1.31.0's `ErrWorkflowCompleted`, since every command the fast
   path sends checks that the run is open first. A repeated signal request still
-  succeeds, as v1.31.0 checks it first. A queued task for a closed run is
-  dropped at the poll.
+  succeeds, as v1.31.0 checks it first. A workflow task completion is the
+  exception: v1.31.0 checks the run and the task token together and answers a
+  closed run NotFound "Workflow task not found." (`respondworkflowtaskcompleted/api.go:197-206`
+  @ v1.31.0), and so does the fast path; the existing runtime answers
+  `ErrWorkflowCompleted` there. A queued task for a closed run is dropped at the
+  poll.
+- **Task tokens.** A token that does not name the current task (another task,
+  attempt or started event, or an activity attempt not started) answers v1.31.0's
+  NotFound: "Workflow task not found." for a workflow task, its activity-task
+  error for an activity; a closed run answers first, as v1.31.0 checks the run
+  first for every call but a workflow task completion.
+- **History size.** `describe` reports the encoded size of the history a run
+  holds, the number its workflow tasks record for continue-as-new advice, as
+  the existing runtime reports its store's encoded size; v1.31.0 counts the
+  bytes it persisted (`describeworkflow/api.go:126` @ v1.31.0). The numbers
+  differ by encoding on both paths.
+- **Speculative-task metrics.** The kernel asks for v1.31.0's speculative
+  commit, rollback and timeout counters, which the corpus reads. A request's
+  commit counts its commit or rollback once it is durable; a timeout, which
+  the engine's sweeper applies, rides on the dispatch of the task it schedules
+  and is counted when that dispatch runs. Both are labelled with the namespace
+  name, as the existing runtime's publisher labels them.
 - **A run its timeout closes.** A run or execution timeout closes the run
   without scheduling a workflow task, so no dispatch wakes anyone. The engine's
   sweeper runs a fast-path run's due timers through the backend (`RunTimers`),
@@ -855,7 +880,11 @@ v1.31.0's own reset persists nothing; it answers success on a running run and
   executor does once the timeout commits: history long-polls wake, an accepted
   update fails with "Workflow Update failed because the Workflow completed
   before the Update completed", and one admitted or sent is aborted
-  (`timer_queue_active_task_executor.go`, `abort_reason.go` @ v1.31.0).
+  (`timer_queue_active_task_executor.go`, `abort_reason.go` @ v1.31.0). The
+  abort reads the close event: a timeout that names a successor (a retry or the
+  next cron run) aborts an admitted or sent update as continuing, the retryable
+  `ErrWorkflowClosing`, so a retry of the update reaches the new run (:791-794
+  there); one that ends the chain aborts it as closed.
 - **Terminate and cancel.** Both go through the kernel's own commands. A
   terminate fails a started workflow task, flushes buffered events and closes
   the run; the commit wakes history long-polls and aborts held updates, as
@@ -903,6 +932,11 @@ production server uses.
 **Not visible to clients:** a speculative task's admission, start and completion
 are each a log record, where v1.31.0 writes nothing until an acceptance; history
 is the same. Task tokens carry shard epoch zero; the log's fence replaces shards.
+An activity token naming an event the run has not written yet, which only a
+forged token can, answers NotFound; v1.31.0 takes it as a sign its cached state
+is stale, reloads and retries, then fails the call with its stale-state error
+(`respondactivitytaskcompleted/api.go:77-82` @ v1.31.0). The fast path holds no
+cache to go stale, and neither does the existing runtime.
 
 #### Open deviations
 
@@ -910,16 +944,12 @@ Each of these is a defect to close.
 
 | Behaviour | v1.31.0 | Fast path |
 |---|---|---|
-| Sticky queues | a cached worker's next task goes to its sticky queue with the new events only | every workflow task goes to the normal queue with full history; the history names the normal queue |
+| Sticky queues | a cached worker's next task goes to its sticky queue with the new events only; a speculative task no sticky worker takes times out schedule-to-start and moves to the normal queue | every workflow task goes to the normal queue with full history; the history names the normal queue; a speculative task never waits on a sticky queue, so never times out there |
 | Sticky polls | wait on the sticky queue | served from the poll's normal queue, so a sticky poll is not parked on a queue nothing feeds (*Sticky polls*) |
 | Eager workflow start | on by default (`system.enableEagerWorkflowStart`): the first task returns in the start response | stripped; the worker polls for it |
-| Inline workflow task | a completion that asks for it gets the next task in its response | stripped; the worker polls for it |
+| Inline workflow task | a completion that asks for it gets the next task in its response | stripped; the worker polls for it. Four update-suite tests read that task; a fifth (`TestSpeculativeWorkflowTask_Heartbeat`) dereferences it and stops the suite's process, so the suite's other tests only run with that one skipped |
 | Visibility | list and count see every run | fast-path runs are missing |
-| `describe` history size | the history's size in bytes | 0 |
-| Task-token checks | v1.31.0's rules for stale and mismatched tokens | not compared yet |
-| Completed-by-id on an unstarted activity | starts and completes it (`respondactivitytaskcompleted/api.go:89-105`) | not found (the runtime trait's default) |
-| A speculative task's timeouts | the corpus's schedule-to-start and start-to-close timeout histories | differ (not yet diagnosed) |
-| A chain's next run (continue-as-new, retry, cron) | created in the close's own transaction, so its first task is due at the close's time plus the delay | started after the close commits, with the delay counted from that start: a few milliseconds late, or, after a crash between the two, late by the time the fast path was down |
+| A chain's next run (continue-as-new, retry, cron) | created in the close's own transaction and dated at the close's time; its task ids still rise along the chain, drawn from the shard's sequence | started after the close commits and dated at that start, so its started event, its first task and its run timeout are a few milliseconds late, or, after a crash between the two, late by the time the fast path was down. The edge derives a task id from the event's time plus its event id, so a successor dated at the close would carry task ids below the close's (`TestWorkflowContinueAsNewTaskID`); closing this needs an edge task id that rises along a chain. The existing runtime dates its successors after the close too |
 | A schedule's runs in a fast-path namespace | start in that namespace as any run does | start on the existing runtime; moving them to the fast path needs a change to `tokeira-runtime` |
 | A worker endpoint's unanswered Nexus start or cancel | each request times out after `component.nexusoperations.request.timeout` (10 s) and is retried with backoff (`components/nexusoperations/executors.go:222-260, 514-531`) | the task waits for a worker until the operation's own deadline, without an attempt failure; the existing runtime does the same. An external endpoint's request gets v1.31.0's timeout from the shared HTTP client |
 
@@ -1046,18 +1076,22 @@ poll the first workflow task, and a sticky poll that takes its task from the
 normal queue. For queries, a direct query and one held behind a workflow task.
 For updates, an update accepted and completed on a speculative task, a rejected
 one that leaves no trace in history, one the worker ignores (rejected as
-unprocessed), a repeated update id, update-with-start, and an update whose
-request a restart lost, forgotten at open. For refusals, a closing run refusing
+unprocessed), a repeated update id, update-with-start, an update whose
+request a restart lost, forgotten at open, and speculative tasks counting
+their commits, rollbacks and timeouts under the existing runtime's metric
+names. For refusals, a closing run refusing
 updates and new signals, a repeated signal request writing one event, an invalid
 command failing the task and aborting its updates, a task failed as too large
-terminating the run, operator calls refused as `Unimplemented`, and a sticky
-reset answering a running run and a closed one. A
+terminating the run, operator calls refused as `Unimplemented`, a sticky
+reset answering a running run and a closed one, and a task completion on a
+closed run finding no task. A run's history size read by describe. A
 run timeout waking a history long-poll, failing an accepted update and aborting
 a sent one. A terminate failing a started speculative task before the
 terminated event, waking a history long-poll, aborting a sent update and
 leaving its activity unable to heartbeat; a cancel request written once,
 repeats writing nothing before and after the worker's cancel command closes
-the run. For activities, by-id tokens resolved in v1.31.0's order, a
+the run. For activities, by-id tokens resolved in v1.31.0's order, an
+activity no worker started completed by id, a
 heartbeat on a stale token not found, a closed run refusing a heartbeat and a
 new signal as closed while a repeated signal request still succeeds, and a
 cancel refused until the workflow asks for it, then told to the worker by its
@@ -1070,7 +1104,8 @@ child, an abandoned child outliving its parent, a `TerminateIfRunning` child
 refused, and a restart that redoes no post-close work that was done. For retry
 policies and cron schedules, a failed run retried until its policy ends the
 chain with its callbacks held to the end, a cron run continuing on its schedule
-after its callbacks fire, a run timeout retried, an execution timeout ending the
+after its callbacks fire, a run timeout retried with its held update aborted as
+continuing, an execution timeout ending the
 chain, a retried child reporting only how its chain ends, and a cron child
 waiting for its schedule; unit tests in `failure.rs` class a failure for the
 retry decision. For Nexus, an unknown endpoint failing the

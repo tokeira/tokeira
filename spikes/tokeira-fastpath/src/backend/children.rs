@@ -27,10 +27,11 @@
 //! (`WorkflowData::post_close`) and the other run shows whether they are done.
 //!
 //! **Scope.** Children are started in the parent's namespace only (see
-//! `refuse_foreign_targets`), with no retry policy, no cron schedule and no
-//! `TerminateIfRunning` reuse policy: each of those is refused before the
-//! initiation commits, as the same options are refused on a start. Worker
-//! versioning is out of the spike's scope, so a child inherits no versioning.
+//! `refuse_foreign_targets`), and not with the `TerminateIfRunning` reuse
+//! policy, which is refused before the initiation commits, as it is on a
+//! start. A child with a retry policy or a cron schedule runs its chain as any
+//! run does; its parent is told when the chain ends. Worker versioning is out
+//! of the spike's scope, so a child inherits no versioning.
 
 use anyhow::{Result, anyhow, bail};
 use time::OffsetDateTime;

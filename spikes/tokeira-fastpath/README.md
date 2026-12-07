@@ -99,8 +99,9 @@ kernel rejects is counted (`staleness_disagreements`) and dropped.
 ## Work on other runs
 
 Signalling or cancelling another workflow, starting a child, a child's result
-and a parent's close policy, and a continue-as-new's successor: each is work one
-run's transition calls for on another run. v1.31.0 carries each out as a
+and a parent's close policy, and the next run of a chain (a continue-as-new's
+successor, or the run a retry or cron close names): each is work one run's
+transition calls for on another run. v1.31.0 carries each out as a
 transfer task of the source run, after the commit, and records the outcome on the
 source with a second transition (`transfer_queue_active_task_executor.go` @
 v1.31.0). The fast path does the same with a side-effect task,
@@ -136,9 +137,10 @@ what a crash cut off. Signals, cancels and child starts a closed run had not
 carried out are dropped, as v1.31.0 drops a closed source's transfer tasks
 (:501-503, 644-647, 816-834 there).
 
-**A successor starts after its close.** v1.31.0 creates a continue-as-new
-successor in the close's own transaction. Here it starts right after the close
-commits, before the worker that closed the run is answered. In between, a
+**A successor starts after its close.** v1.31.0 creates a chain's next run (a
+continue-as-new's, a retry's or a cron run's) in the close's own transaction.
+Here it starts right after the close commits, before the worker that closed the
+run is answered. In between, a
 lookup of the workflow by id starts the successor first and answers with it,
 and every start looks the id up first, so no client sees the closed run as
 current and no start takes the id.
@@ -146,14 +148,71 @@ current and no start takes the id.
 **Scope.** The other run must be in a fast-path namespace; a command aimed at
 another namespace is refused before its completion commits (v1.31.0 refuses
 commands across namespaces by default anyway,
-`system.enableCrossNamespaceCommands`). Options a start is refused for are
-refused on a child and a continue-as-new too: a workflow retry policy, a cron
-schedule, and `TerminateIfRunning`. Worker versioning is out of the spike's
-scope, so a child inherits none.
+`system.enableCrossNamespaceCommands`). A child that would terminate a running
+workflow to take its id (`TerminateIfRunning`) is refused, as a start that
+would is. Worker versioning is out of the spike's scope, so a child inherits
+none.
 
 **Ground truth followed over the existing runtime.** A child's started event
 carries no identity, as v1.31.0's child start sends none (`startWorkflow`,
-:1606-1685 there); the existing runtime's names its orchestrator.
+:1606-1685 there); the existing runtime's names its orchestrator. A chain's
+next run names itself as its original run, as v1.31.0's started event does
+(`workflow/mutable_state_impl.go:2730-2737` @ v1.31.0); the existing runtime's
+names the chain's first run, which v1.31.0 keeps for a reset run (`IsResetRun`,
+:1022-1025 there).
+
+## Retry policies and cron schedules
+
+A run with a workflow retry policy or a cron schedule is a chain of runs. A
+close that continues the chain names the next run, which starts as any
+successor does (*Work on other runs*). The decisions follow v1.31.0:
+
+- **At a workflow task completion.** A failure tries the retry policy first,
+  then the cron schedule; a completion tries the cron schedule only
+  (`workflow_task_completed_handler.go:713-817` @ v1.31.0). The retry decision
+  is the runtime's `evaluate_activity_retry`, its port of the `getBackoffInterval`
+  that v1.31.0 uses for activities and workflows alike (`retry.go:32-113` there).
+  It reads the failure's kind, type, non-retryable flag and next retry delay;
+  the maximum attempts; and the chain's execution timeout, counted from the
+  first run's start.
+- **At a run timeout.** If the chain's execution timeout has passed, the chain
+  ends with `TIMEOUT`. Otherwise the run retries as for a start-to-close timeout,
+  or failing that continues on its cron schedule
+  (`timer_queue_active_task_executor.go:660-797` there). An execution timeout
+  always ends the chain with `TIMEOUT` (:826 there).
+- **The next run** (`SetupNewWorkflowForRetryOrCron`, `retry.go:155-345` there).
+  A retry is attempt n + 1. It carries the failure and the completion callbacks
+  its close left unfired. A cron run is attempt 1, with the closed run's result,
+  or after a failure or timeout the result the closed run started with. It
+  carries no callbacks, since the close fired them. Neither carries user
+  metadata. The first task waits the retry or cron delay, raised to the minimum
+  interval between runs of a chain.
+- **A cron start**, from a client or a child, waits for the schedule's first
+  time, and a cron child records `CRON_SCHEDULE` as its initiator
+  (`common/util.go:530-574` there).
+- **A retrying or cron child's parent** hears only how the chain ends, from the
+  run that ends it (`transfer_queue_active_task_executor.go:388` there).
+
+The close records the decision: the retry state and the next run's id. The next
+run's delay is worked out again when that run starts, from the closed run's
+state and the close event's time. These are the inputs the decision read, so
+nothing more is stored.
+
+**Ground truth followed over the existing runtime.** Where the existing
+runtime's retry and cron differ from v1.31.0, the fast path follows v1.31.0.
+Each difference is a defect of the existing runtime, reported rather than fixed
+here:
+
+- its workflow retry ignores a failure's next retry delay and works the delay
+  out its own way;
+- at a run timeout, a run whose policy does not retry it records `TIMEOUT`
+  whatever the reason, and a `TemporalTimeout:StartToClose` exclusion is not
+  applied;
+- at an execution timeout, a run with no retry policy records
+  `RETRY_POLICY_NOT_SET` where v1.31.0 records `TIMEOUT`;
+- its cron run carries the completion callbacks and user metadata, and its
+  retry run the user metadata;
+- its cron child records no initiator.
 
 ## Nexus operations and completion callbacks
 
@@ -506,7 +565,7 @@ rather than fixed on this branch.
 | Claim | Result | Evidence |
 |---|---|---|
 | 1. Durable | Held | Over the in-memory log, a kill at every fault point for generated workloads, then replay, reaches the uninterrupted state (`tests/durable.rs`). Through the server on DSQL, a kill at each of the four fault points under 2,000 stage 1 workflows, then replay by a second process: every workflow finished correctly. |
-| 2. Conformant | Not held | The functional corpus's in-scope suites ran on both paths. Each fast-path failure that is not a refusal of an out-of-scope feature is one of the open deviations. Beside the corpus: the SDK worker completes every stage 1 operation; the one-activity and stage 1 histories match v1.31.0's event for event; the Temporal CLI reads them back; the SDK's queries-and-updates check passes on both paths with matching histories; out-of-scope calls are refused (`Unimplemented`, `Unsupported`), and a refused transition commits nothing. Ten deviations remain open, listed under *Conformance with v1.31.0*. |
+| 2. Conformant | Not held | The functional corpus's in-scope suites ran on both paths. Each fast-path failure that is not a refusal of an out-of-scope feature is one of the open deviations. Beside the corpus: the SDK worker completes every stage 1 operation; the one-activity and stage 1 histories match v1.31.0's event for event; the Temporal CLI reads them back; the SDK's queries-and-updates check passes on both paths with matching histories; out-of-scope calls are refused (`Unimplemented`, `Unsupported`), and a refused transition commits nothing. Twelve deviations remain open, listed under *Conformance with v1.31.0*. |
 | 3. One write per batch | Held | At every rate, appends, statements and round trips were the same number: one `INSERT` per batch. No read on the hot path: no resolution read in any run, the only read being replay's at start. The cluster's transactions tracked the appends. Idle: an hour with a worker connected made no store operation. |
 | 4. Faster per step | Held | The fast path's durable step averaged 10.8 to 12.5 ms at every rate up to 500, waiting for the append in flight included. The existing backend's successful commit averaged 21.3 to 31.4 ms. A workflow's durable writes: 7 records in 7 or fewer appends, against 12 commits and 2 conflicts. Same machine, same cluster. |
 | 5. A known ceiling | Held | The fast path: about 600 workflows a second on a c7g.medium (1 Graviton vCPU, 2 GiB), limited by CPU; the log was not the limit. Past it, nothing refuses work, and latency grows without bound. The existing backend: about 75 a second, limited by its DSQL connection pool. |
@@ -633,8 +692,9 @@ rather than fixed on this branch.
 
 An estimate, not a measurement. When it was written none of these features was
 built; signalling or cancelling another workflow, child workflows,
-continue-as-new, Nexus operations and completion callbacks have since been
-built (*Work on other runs*, *Nexus operations and completion callbacks*), not
+continue-as-new, retry policies, cron schedules, Nexus operations and
+completion callbacks have since been built (*Work on other runs*, *Retry
+policies and cron schedules*, *Nexus operations and completion callbacks*), not
 measured. It
 rests on stage 1's figures and on how v1.31.0 implements each feature. A workflow that
 uses none of them pays nothing extra; the cost lands on the workflows that do.
@@ -822,8 +882,7 @@ it accepts is meant to get v1.31.0's answer; what it does not run, it refuses
 with `Unimplemented` before anything commits, so a client knows to use a
 namespace on the existing path.
 
-**Refused, as out of scope:** a workflow retry policy (on a start, a child or a
-continue-as-new), a cron schedule (on a start or a child), `TerminateExisting`
+**Refused, as out of scope:** `TerminateExisting`
 on a running workflow and a child's `TerminateIfRunning`, a command aimed at a
 namespace not on the fast path, signal-with-start, reset, and the operator
 calls on activities
@@ -860,6 +919,8 @@ Each of these is a defect to close.
 | Task-token checks | v1.31.0's rules for stale and mismatched tokens | not compared yet |
 | Completed-by-id on an unstarted activity | starts and completes it (`respondactivitytaskcompleted/api.go:89-105`) | not found (the runtime trait's default) |
 | A speculative task's timeouts | the corpus's schedule-to-start and start-to-close timeout histories | differ (not yet diagnosed) |
+| A chain's next run (continue-as-new, retry, cron) | created in the close's own transaction, so its first task is due at the close's time plus the delay | started after the close commits, with the delay counted from that start: a few milliseconds late, or, after a crash between the two, late by the time the fast path was down |
+| A schedule's runs in a fast-path namespace | start in that namespace as any run does | start on the existing runtime; moving them to the fast path needs a change to `tokeira-runtime` |
 | A worker endpoint's unanswered Nexus start or cancel | each request times out after `component.nexusoperations.request.timeout` (10 s) and is retried with backoff (`components/nexusoperations/executors.go:222-260, 514-531`) | the task waits for a worker until the operation's own deadline, without an attempt failure; the existing runtime does the same. An external endpoint's request gets v1.31.0's timeout from the shared HTTP client |
 
 ### Running it
@@ -989,8 +1050,8 @@ unprocessed), a repeated update id, update-with-start, and an update whose
 request a restart lost, forgotten at open. For refusals, a closing run refusing
 updates and new signals, a repeated signal request writing one event, an invalid
 command failing the task and aborting its updates, a task failed as too large
-terminating the run, successor runs and operator calls refused as
-`Unimplemented`, and a sticky reset answering a running run and a closed one. A
+terminating the run, operator calls refused as `Unimplemented`, and a sticky
+reset answering a running run and a closed one. A
 run timeout waking a history long-poll, failing an accepted update and aborting
 a sent one. A terminate failing a started speculative task before the
 terminated event, waking a history long-poll, aborting a sent update and
@@ -1002,14 +1063,20 @@ new signal as closed while a repeated signal request still succeeds, and a
 cancel refused until the workflow asks for it, then told to the worker by its
 heartbeat and written as `ActivityTaskCanceled`. For work on other runs, a
 signal and a cancel request reaching another workflow, a missing target failing
-on the sender, a successor started by continue-as-new, a child started, run
-and reported to its parent, a child whose workflow id is running failing to
-start, a closing parent terminating its child, an abandoned child outliving its
-parent, refused child options, and a restart that redoes no post-close work
-that was done. For Nexus, an unknown endpoint failing the
+on the sender, a successor started by continue-as-new and one handed a retry
+policy, a child started, run and reported to its parent, a child whose
+workflow id is running failing to start, a closing parent terminating its
+child, an abandoned child outliving its parent, a `TerminateIfRunning` child
+refused, and a restart that redoes no post-close work that was done. For retry
+policies and cron schedules, a failed run retried until its policy ends the
+chain with its callbacks held to the end, a cron run continuing on its schedule
+after its callbacks fire, a run timeout retried, an execution timeout ending the
+chain, a retried child reporting only how its chain ends, and a cron child
+waiting for its schedule; unit tests in `failure.rs` class a failure for the
+retry decision. For Nexus, an unknown endpoint failing the
 operation, a worker operation started and completed once, a cancel reaching the
 worker and recorded, and an unanswered operation timing out; a unit test maps
 an external endpoint's answers. For completion callbacks, a closed run's
 callback delivered, a retryable failure tried again, a delivery a restart cut
-off made by the next open, and a `USE_EXISTING` start attaching to the running
-run.
+off made by the next open, a `USE_EXISTING` start attaching to the running
+run, and a start dropping the links its Nexus callbacks already carry.

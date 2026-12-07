@@ -8,11 +8,11 @@
 //! change the runtime. Both must answer the same; a change to one belongs in
 //! the other.
 
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
     ChildOutcomeIdentity, ChildOutcomeMetadata, ChildResolution, ChildResolvedRequest,
-    ChildStartSeed, Command, HistoryEvent, HistoryEventKind, Priority, StartRequest,
-    WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowState,
+    ChildStartSeed, Command, ContinueAsNewInitiator, HistoryEvent, HistoryEventKind, Priority,
+    StartRequest, WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowState,
 };
 use tokeira_types::{NamespaceId, RequestContext, RunKey, WorkflowId, WorkflowType};
 
@@ -70,13 +70,17 @@ pub fn initiated(event: &HistoryEvent) -> Option<Initiated> {
 /// workflow task waits for the parent to record the start (the kernel's child
 /// gate), as v1.31.0 creates it only after `recordChildExecutionStarted`
 /// (`transfer_queue_active_task_executor.go:767-1000` @ v1.31.0). A child with
-/// a cron schedule, a retry policy or the `TerminateIfRunning` reuse policy is
-/// refused before its initiation commits, so none is handled here.
+/// the `TerminateIfRunning` reuse policy is refused before its initiation
+/// commits, so none is handled here.
 ///
 /// v1.31.0 sends the start with no identity (`startWorkflow`,
 /// `transfer_queue_active_task_executor.go:1606-1685` @ v1.31.0), so the
-/// child's started event carries an empty one. The existing runtime's builder
-/// names its orchestrator there instead; this one follows v1.31.0.
+/// child's started event carries an empty one. It builds the start with
+/// `CreateHistoryStartWorkflowRequest` (`common/util.go:530-574` @ v1.31.0),
+/// which, for a cron child, delays the first workflow task to the schedule's
+/// first time (zero if it has none) and records `CRON_SCHEDULE` as the
+/// initiator. The existing runtime's builder names its orchestrator as the
+/// identity and records no initiator; this one follows v1.31.0.
 pub fn start_request(
     source: &WorkflowState,
     event: &HistoryEvent,
@@ -147,6 +151,9 @@ pub fn start_request(
         ),
         _ => return None,
     };
+    let cron = cron_schedule
+        .as_deref()
+        .filter(|schedule| !schedule.is_empty());
     Some(StartRequest {
         advice_policy: tokeira_runtime::continue_as_new_advice_policy(),
         run_key: RunKey::derive(namespace_id, child_workflow_id, seed.child_run_id),
@@ -158,7 +165,9 @@ pub fn start_request(
         deployment: None,
         build_id: None,
         versioning_override: None,
-        workflow_start_delay: None,
+        workflow_start_delay: cron.map(|schedule| {
+            tokeira_runtime::cron_initial_backoff(schedule, now).unwrap_or(Duration::ZERO)
+        }),
         completion_callbacks: Vec::new(),
         user_metadata: None,
         links: Vec::new(),
@@ -174,7 +183,7 @@ pub fn start_request(
         retry_policy: retry_policy.clone(),
         conflict_policy: WorkflowIdConflictPolicy::Fail,
         reuse_policy,
-        initiator: None,
+        initiator: cron.map(|_| ContinueAsNewInitiator::CronSchedule),
         attempt: 1,
         continued_execution_run_id: None,
         first_execution_run_id: None,

@@ -20,11 +20,12 @@ use tokeira_fastpath::{
 };
 use tokeira_kernel::{
     CallbackSpec, CallbackState, CancelRequest, CompletionCallback, ContinueAsNewAdvicePolicy,
-    Link, NexusCancellationAttemptOutcome, NexusCompletionOutcome, NexusResolution,
-    OnConflictOptions, ParentClosePolicy, PendingNexusOperation, Reject, SignalRequest,
-    StartRequest, TerminateRequest, UpdateProtocolBody, WorkflowCommand, WorkflowIdConflictPolicy,
-    WorkflowIdReusePolicy, WorkflowTaskCompletedRequest, WorkflowTaskCompletionLimits,
-    WorkflowTaskFailedCause, WorkflowTaskType,
+    ContinueAsNewInitiator, HistoryEventKind, Link, NexusCancellationAttemptOutcome,
+    NexusCompletionOutcome, NexusResolution, OnConflictOptions, ParentClosePolicy,
+    PendingNexusOperation, Reject, RetryState, SignalRequest, StartRequest, TerminateRequest,
+    UpdateProtocolBody, WorkflowCommand, WorkflowIdConflictPolicy, WorkflowIdReusePolicy,
+    WorkflowTaskCompletedRequest, WorkflowTaskCompletionLimits, WorkflowTaskFailedCause,
+    WorkflowTaskType, WorkflowTimeoutType,
 };
 use tokeira_runtime::{
     ActivityHeartbeatOutcome, ActivityTaskNotFound, ActivityTokenResolutionError,
@@ -953,35 +954,32 @@ fn continue_as_new(run: u128, retry_policy: Option<RetryPolicy>) -> WorkflowComm
     }
 }
 
-// What the fast path does not run it refuses as Unimplemented, before anything
-// commits, rather than answering differently from v1.31.0: a workflow retry
-// policy, at start or on a continue-as-new, and a cron schedule.
+// A continue-as-new may give its successor a retry policy; the successor runs
+// under it, as a run started with one does
+// (handleCommandContinueAsNewWorkflow @ v1.31.0).
 #[tokio::test]
-async fn retrying_and_cron_runs_are_refused_as_unimplemented() {
+async fn a_continue_as_new_hands_its_successor_a_retry_policy() {
     let fast = open_with(BufferedQueryRegistry::default()).await;
-    let mut retrying = start_request(OffsetDateTime::now_utc());
-    retrying.retry_policy = Some(retry_policy());
-    let error = fast.start(retrying).await.unwrap_err();
-    assert!(is_unimplemented(&error), "{error:?}");
-    let mut cron = start_request(OffsetDateTime::now_utc());
-    cron.client_cron_schedule = Some("* * * * *".into());
-    let error = fast.start(cron).await.unwrap_err();
-    assert!(is_unimplemented(&error), "{error:?}");
-    assert!(fast.load_run(ids().3).await.unwrap().is_none());
-
     fast.start(start_request(OffsetDateTime::now_utc()))
         .await
         .unwrap();
-    assert!(matches!(
-        poll(&fast).await,
-        Some(WorkflowActivation::WorkflowTask(_))
-    ));
-    let before = kinds(&fast).await;
-    let error = try_complete(&fast, vec![continue_as_new(3, Some(retry_policy()))])
-        .await
-        .unwrap_err();
-    assert!(is_unimplemented(&error), "{error:?}");
-    assert_eq!(kinds(&fast).await, before);
+    assert_eq!(polled_runs(&fast, 1).await, [ids().3]);
+    complete(&fast, vec![continue_as_new(3, Some(retry_policy()))]).await;
+    let (namespace_id, workflow_id, ..) = ids();
+    let successor = RunKey::derive(
+        namespace_id,
+        &workflow_id,
+        RunId(tokeira_types::Uuid::from_u128(3)),
+    );
+    assert_eq!(next_task_run(&fast).await, successor);
+    assert_eq!(
+        fast.load_run(successor)
+            .await
+            .unwrap()
+            .unwrap()
+            .retry_policy,
+        Some(retry_policy())
+    );
 }
 
 // The successor starts with the close, as v1.31.0 starts it in the close's own
@@ -1956,48 +1954,24 @@ async fn an_abandoned_child_outlives_its_parent() {
     assert_eq!(state.status, ExecutionStatus::Completed);
 }
 
-// A child command with an option a start is refused for (a workflow retry
-// policy, a cron schedule, terminating a running workflow) is refused as
-// Unimplemented, and nothing commits.
+// A child command that would terminate a running workflow to take its id
+// (`TerminateIfRunning`) is refused as Unimplemented, as a start that would is,
+// and nothing commits.
 #[tokio::test]
-async fn a_child_with_an_option_a_start_refuses_is_refused() {
+async fn a_child_that_would_terminate_a_running_workflow_is_refused() {
     let fast = open_with(BufferedQueryRegistry::default()).await;
     fast.start(start_request(OffsetDateTime::now_utc()))
         .await
         .unwrap();
     assert_eq!(polled_runs(&fast, 1).await, [ids().3]);
     let before = kinds(&fast).await;
-    let with = |change: fn(&mut WorkflowCommand)| {
-        let mut command = start_child("fastpath-child", ParentClosePolicy::Terminate);
-        change(&mut command);
-        command
-    };
-    let refused = [
-        with(|command| {
-            if let WorkflowCommand::StartChildWorkflow {
-                retry_policy: policy,
-                ..
-            } = command
-            {
-                *policy = Some(retry_policy());
-            }
-        }),
-        with(|command| {
-            if let WorkflowCommand::StartChildWorkflow { cron_schedule, .. } = command {
-                *cron_schedule = Some("* * * * *".into());
-            }
-        }),
-        with(|command| {
-            if let WorkflowCommand::StartChildWorkflow { reuse_policy, .. } = command {
-                *reuse_policy = WorkflowIdReusePolicy::TerminateIfRunning;
-            }
-        }),
-    ];
-    for command in refused {
-        let error = try_complete(&fast, vec![command]).await.unwrap_err();
-        assert!(is_unimplemented(&error), "{error:?}");
-        assert_eq!(kinds(&fast).await, before);
+    let mut command = start_child("fastpath-child", ParentClosePolicy::Terminate);
+    if let WorkflowCommand::StartChildWorkflow { reuse_policy, .. } = &mut command {
+        *reuse_policy = WorkflowIdReusePolicy::TerminateIfRunning;
     }
+    let error = try_complete(&fast, vec![command]).await.unwrap_err();
+    assert!(is_unimplemented(&error), "{error:?}");
+    assert_eq!(kinds(&fast).await, before);
 }
 
 // A restart finishes what a close left owed, reading each closed run's list,
@@ -2535,4 +2509,445 @@ async fn a_use_existing_start_attaches_to_the_running_run() {
     );
     assert_eq!(kinds(&fast).await, before);
     assert_eq!(callbacks(&fast).await.len(), 1);
+}
+
+/// The run whose workflow task the next poll to find one starts, polling on
+/// past long polls that end empty while a run's first task waits out its
+/// delay.
+async fn next_task_run(fast: &Arc<FastPath>) -> RunKey {
+    for _ in 0..5 {
+        match poll(fast).await {
+            Some(WorkflowActivation::WorkflowTask(task)) => return task.run_key,
+            None => {}
+            other => panic!("expected a workflow task, got {other:?}"),
+        }
+    }
+    panic!("no workflow task arrived");
+}
+
+async fn first_event(fast: &Arc<FastPath>, run_key: RunKey) -> HistoryEventKind {
+    fast.history(run_key, 0, usize::MAX).await.unwrap()[0]
+        .0
+        .kind
+        .clone()
+}
+
+async fn last_event(fast: &Arc<FastPath>, run_key: RunKey) -> HistoryEventKind {
+    fast.history(run_key, 0, usize::MAX)
+        .await
+        .unwrap()
+        .last()
+        .unwrap()
+        .0
+        .kind
+        .clone()
+}
+
+/// A failure that does not decode as a `Failure`, which a retry policy
+/// retries as v1.31.0 retries a failure of no known kind.
+fn boom() -> Payload {
+    Payload::new(b"boom".to_vec())
+}
+
+fn fail_workflow() -> WorkflowCommand {
+    WorkflowCommand::FailWorkflow { failure: boom() }
+}
+
+/// A retry policy allowing two attempts, one second apart.
+fn two_attempts() -> RetryPolicy {
+    RetryPolicy {
+        maximum_attempts: 2,
+        ..retry_policy()
+    }
+}
+
+async fn open_delivering(completions: Arc<Completions>) -> Arc<FastPath> {
+    open_nexus(
+        Arc::new(MemoryLog::new()),
+        NexusDeps {
+            completions,
+            ..NexusDeps::default()
+        },
+    )
+    .await
+}
+
+// A failure the run's retry policy retries closes the run as failed with
+// IN_PROGRESS and names the next attempt. That attempt starts after the retry
+// delay as attempt n + 1, with the failure and the completion callbacks the
+// close left unfired; the close that ends the chain fires them
+// (workflow_task_completed_handler.go:782-817; SetupNewWorkflowForRetryOrCron,
+// retry.go:155-345 @ v1.31.0).
+#[tokio::test]
+async fn a_failed_run_retries_until_its_policy_ends_the_chain() {
+    let completions = Completions::answering(Vec::new());
+    let fast = open_delivering(completions.clone()).await;
+    let mut start = start_request(OffsetDateTime::now_utc());
+    start.retry_policy = Some(two_attempts());
+    start.completion_callbacks = vec![callback("http://caller.test/callback")];
+    fast.start(start).await.unwrap();
+    assert_eq!(polled_runs(&fast, 1).await, [ids().3]);
+    complete(&fast, vec![fail_workflow()]).await;
+
+    assert_eq!(status(&fast).await, ExecutionStatus::Failed);
+    let next = match last_event(&fast, ids().3).await {
+        HistoryEventKind::WorkflowExecutionFailed {
+            retry_state,
+            attempt,
+            new_execution_run_id: Some(next),
+            ..
+        } => {
+            assert_eq!((retry_state, attempt), (RetryState::InProgress, 1));
+            next
+        }
+        other => panic!("expected a retrying failure, got {other:?}"),
+    };
+    let (namespace_id, workflow_id, run_id, _) = ids();
+    let successor = RunKey::derive(namespace_id, &workflow_id, next);
+    assert_eq!(
+        fast.resolve(namespace_id, &workflow_id, None)
+            .await
+            .unwrap(),
+        Some(successor)
+    );
+    assert_eq!(next_task_run(&fast).await, successor);
+    match first_event(&fast, successor).await {
+        HistoryEventKind::WorkflowExecutionStartedV2 {
+            initiator,
+            attempt,
+            continued_execution_run_id,
+            continued_failure,
+            last_completion_result,
+            workflow_start_delay,
+            completion_callbacks,
+            original_execution_run_id,
+            ..
+        } => {
+            assert_eq!(initiator, Some(ContinueAsNewInitiator::Retry));
+            assert_eq!(attempt, 2);
+            assert_eq!(continued_execution_run_id, Some(run_id));
+            // Its own run, not the first: only a reset run names another.
+            assert_eq!(original_execution_run_id, Some(next));
+            assert_eq!(continued_failure, Some(boom()));
+            assert_eq!(last_completion_result, None);
+            assert_eq!(workflow_start_delay, Some(Duration::seconds(1)));
+            assert_eq!(completion_callbacks.len(), 1);
+        }
+        other => panic!("expected a started event, got {other:?}"),
+    }
+    // The retrying close fired nothing; had it owed a delivery, the delivery
+    // would have run during the retry delay.
+    assert!(completions.delivered().is_empty());
+
+    try_complete_run(&fast, successor, vec![fail_workflow()])
+        .await
+        .unwrap();
+    match last_event(&fast, successor).await {
+        HistoryEventKind::WorkflowExecutionFailed {
+            retry_state,
+            attempt,
+            new_execution_run_id,
+            ..
+        } => assert_eq!(
+            (retry_state, attempt, new_execution_run_id),
+            (RetryState::MaximumAttemptsReached, 2, None)
+        ),
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    eventually!(
+        "the chain's callback to be delivered",
+        completions.delivered().len() == 1
+    );
+}
+
+// A client cron start waits for the schedule's first time. Each run's close
+// names the next, which starts at the schedule's next time as attempt 1 with
+// the closed run's result and no completion callbacks, since the close fired
+// them (common/util.go:530-574; workflow_task_completed_handler.go:723-738;
+// retry.go:233-239 @ v1.31.0).
+#[tokio::test]
+async fn a_cron_run_continues_on_its_schedule() {
+    let completions = Completions::answering(Vec::new());
+    let fast = open_delivering(completions.clone()).await;
+    let mut start = start_request(OffsetDateTime::now_utc());
+    // The edge sets both, as `translate/to_internal.rs` does for a client
+    // cron start.
+    start.client_cron_schedule = Some("@every 1s".into());
+    start.cron_schedule = Some("@every 1s".into());
+    start.completion_callbacks = vec![callback("http://caller.test/callback")];
+
+    let mut delayed = start.clone();
+    delayed.workflow_start_delay = Some(Duration::seconds(5));
+    fast.start(delayed).await.unwrap_err();
+    assert!(fast.load_run(ids().3).await.unwrap().is_none());
+
+    fast.start(start).await.unwrap();
+    match first_event(&fast, ids().3).await {
+        HistoryEventKind::WorkflowExecutionStartedV2 {
+            workflow_start_delay: Some(delay),
+            cron_schedule,
+            ..
+        } => {
+            assert!(
+                delay > Duration::ZERO && delay <= Duration::seconds(1),
+                "{delay}"
+            );
+            assert_eq!(cron_schedule.as_deref(), Some("@every 1s"));
+        }
+        other => panic!("expected a delayed started event, got {other:?}"),
+    }
+    assert_eq!(next_task_run(&fast).await, ids().3);
+    complete(&fast, vec![complete_workflow()]).await;
+
+    assert_eq!(status(&fast).await, ExecutionStatus::Completed);
+    let next = match last_event(&fast, ids().3).await {
+        HistoryEventKind::WorkflowExecutionCompleted {
+            new_execution_run_id: Some(next),
+            ..
+        } => next,
+        other => panic!("expected a completion naming the next run, got {other:?}"),
+    };
+    eventually!(
+        "the first run's callback to be delivered",
+        completions.delivered().len() == 1
+    );
+    let (namespace_id, workflow_id, run_id, _) = ids();
+    let successor = RunKey::derive(namespace_id, &workflow_id, next);
+    assert_eq!(next_task_run(&fast).await, successor);
+    match first_event(&fast, successor).await {
+        HistoryEventKind::WorkflowExecutionStartedV2 {
+            initiator,
+            attempt,
+            continued_execution_run_id,
+            last_completion_result,
+            cron_schedule,
+            completion_callbacks,
+            ..
+        } => {
+            assert_eq!(initiator, Some(ContinueAsNewInitiator::CronSchedule));
+            assert_eq!(attempt, 1);
+            assert_eq!(continued_execution_run_id, Some(run_id));
+            assert_eq!(last_completion_result, Some(payloads("result")));
+            assert_eq!(cron_schedule.as_deref(), Some("@every 1s"));
+            assert!(completion_callbacks.is_empty());
+        }
+        other => panic!("expected a started event, got {other:?}"),
+    }
+}
+
+// A run timeout the run's retry policy retries names the next attempt, which
+// starts with a StartToClose timeout as its continued failure
+// (timer_queue_active_task_executor.go:660-797 @ v1.31.0).
+#[tokio::test]
+async fn a_run_timeout_retries_the_run() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    let mut start = start_request(OffsetDateTime::now_utc());
+    start.retry_policy = Some(two_attempts());
+    start.workflow_run_timeout = Some(Duration::seconds(1));
+    fast.start(start).await.unwrap();
+    assert_eq!(polled_runs(&fast, 1).await, [ids().3]);
+    complete_empty(&fast).await;
+
+    let successor = next_task_run(&fast).await;
+    assert_ne!(successor, ids().3);
+    assert_eq!(status(&fast).await, ExecutionStatus::TimedOut);
+    let (namespace_id, workflow_id, ..) = ids();
+    match last_event(&fast, ids().3).await {
+        HistoryEventKind::WorkflowExecutionTimedOut {
+            timeout_type,
+            retry_state,
+            new_execution_run_id: Some(next),
+        } => {
+            assert_eq!(timeout_type, WorkflowTimeoutType::RunTimeout);
+            assert_eq!(retry_state, RetryState::InProgress);
+            assert_eq!(RunKey::derive(namespace_id, &workflow_id, next), successor);
+        }
+        other => panic!("expected a retrying timeout, got {other:?}"),
+    }
+    match first_event(&fast, successor).await {
+        HistoryEventKind::WorkflowExecutionStartedV2 {
+            initiator,
+            attempt,
+            continued_failure: Some(failure),
+            ..
+        } => {
+            assert_eq!(initiator, Some(ContinueAsNewInitiator::Retry));
+            assert_eq!(attempt, 2);
+            assert_eq!(
+                failure.metadata.get("encoding").map(String::as_str),
+                Some("temporal/failure+proto")
+            );
+        }
+        other => panic!("expected a started event with a failure, got {other:?}"),
+    }
+}
+
+// An execution timeout ends the whole chain with TIMEOUT, whatever the retry
+// policy (timer_queue_active_task_executor.go:826 @ v1.31.0).
+#[tokio::test]
+async fn an_execution_timeout_ends_the_chain() {
+    let (fast, waits) = open_watched().await;
+    let mut start = start_request(OffsetDateTime::now_utc());
+    start.retry_policy = Some(two_attempts());
+    start.workflow_execution_timeout = Some(Duration::seconds(1));
+    fast.start(start).await.unwrap();
+    assert_eq!(polled_runs(&fast, 1).await, [ids().3]);
+    complete_empty(&fast).await;
+
+    let seen = fast.load_run(ids().3).await.unwrap().unwrap().last_event_id;
+    let mut history = waits.receiver(ids().3, seen).await;
+    tokio::time::timeout(StdDuration::from_secs(10), history.changed())
+        .await
+        .expect("the execution timeout did not fire")
+        .unwrap();
+    assert_eq!(status(&fast).await, ExecutionStatus::TimedOut);
+    match last_event(&fast, ids().3).await {
+        HistoryEventKind::WorkflowExecutionTimedOut {
+            retry_state,
+            new_execution_run_id,
+            ..
+        } => assert_eq!(
+            (retry_state, new_execution_run_id),
+            (RetryState::Timeout, None)
+        ),
+        other => panic!("expected a timeout, got {other:?}"),
+    }
+    let (namespace_id, workflow_id, ..) = ids();
+    assert_eq!(
+        fast.resolve(namespace_id, &workflow_id, None)
+            .await
+            .unwrap(),
+        Some(ids().3)
+    );
+}
+
+// A child its retry policy retries runs its chain, and its parent hears only
+// how the chain ends, from the run that ends it: v1.31.0 replies to the parent
+// only for a close that names no next run
+// (transfer_queue_active_task_executor.go:388 @ v1.31.0).
+#[tokio::test]
+async fn a_retried_child_reports_only_how_its_chain_ends() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert_eq!(polled_runs(&fast, 1).await, [ids().3]);
+    let mut command = start_child("fastpath-child", ParentClosePolicy::Terminate);
+    if let WorkflowCommand::StartChildWorkflow { retry_policy, .. } = &mut command {
+        *retry_policy = Some(two_attempts());
+    }
+    complete(&fast, vec![command]).await;
+    let runs = polled_runs(&fast, 2).await;
+    let child = *runs.iter().find(|run| **run != ids().3).unwrap();
+    complete_empty(&fast).await;
+    let parent_before = kinds(&fast).await;
+    let initiated = match first_event(&fast, child).await {
+        HistoryEventKind::WorkflowExecutionStartedV2 {
+            parent_initiated_event_id,
+            ..
+        } => parent_initiated_event_id,
+        other => panic!("expected a started event, got {other:?}"),
+    };
+
+    try_complete_run(&fast, child, vec![fail_workflow()])
+        .await
+        .unwrap();
+    let next = match last_event(&fast, child).await {
+        HistoryEventKind::WorkflowExecutionFailed {
+            retry_state: RetryState::InProgress,
+            new_execution_run_id: Some(next),
+            ..
+        } => next,
+        other => panic!("expected a retrying failure, got {other:?}"),
+    };
+    let retried = RunKey::derive(ids().0, &WorkflowId("fastpath-child".into()), next);
+    assert_eq!(next_task_run(&fast).await, retried);
+    assert_eq!(kinds(&fast).await, parent_before);
+    match first_event(&fast, retried).await {
+        HistoryEventKind::WorkflowExecutionStartedV2 {
+            attempt,
+            parent_workflow_id,
+            parent_initiated_event_id,
+            ..
+        } => {
+            assert_eq!(attempt, 2);
+            assert_eq!(parent_workflow_id, Some(ids().1));
+            assert_eq!(parent_initiated_event_id, initiated);
+        }
+        other => panic!("expected a started event, got {other:?}"),
+    }
+
+    try_complete_run(&fast, retried, vec![complete_workflow()])
+        .await
+        .unwrap();
+    assert_eq!(polled_runs(&fast, 1).await, [ids().3]);
+    let parent_kinds = kinds(&fast).await;
+    assert_eq!(
+        parent_kinds[parent_kinds.len() - 3..],
+        [
+            "ChildWorkflowExecutionCompleted",
+            "WorkflowTaskScheduled",
+            "WorkflowTaskStarted"
+        ]
+    );
+}
+
+// A start's link that one of its Nexus callbacks already carries is dropped
+// before the start is recorded, so neither its started event nor any later
+// run's carries it (dedupLinksFromCallbacks, workflow_handler.go:675 @
+// v1.31.0).
+#[tokio::test]
+async fn a_start_drops_the_links_its_callbacks_carry() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    let shared = Link::BatchJob {
+        job_id: "shared".into(),
+    };
+    let own = Link::BatchJob {
+        job_id: "own".into(),
+    };
+    let mut start = start_request(OffsetDateTime::now_utc());
+    let mut with_link = callback("http://caller.test/callback");
+    with_link.links = vec![shared.clone()];
+    start.completion_callbacks = vec![with_link];
+    start.links = vec![shared, own.clone()];
+    fast.start(start).await.unwrap();
+    match first_event(&fast, ids().3).await {
+        HistoryEventKind::WorkflowExecutionStartedV2 { links, .. } => assert_eq!(links, [own]),
+        other => panic!("expected a started event, got {other:?}"),
+    }
+}
+
+// A cron child waits for its schedule's first time and records CRON_SCHEDULE
+// as its initiator, as v1.31.0's CreateHistoryStartWorkflowRequest starts it
+// (common/util.go:530-574 @ v1.31.0).
+#[tokio::test]
+async fn a_cron_child_waits_for_its_schedule() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert_eq!(polled_runs(&fast, 1).await, [ids().3]);
+    let mut command = start_child("fastpath-child", ParentClosePolicy::Terminate);
+    if let WorkflowCommand::StartChildWorkflow { cron_schedule, .. } = &mut command {
+        *cron_schedule = Some("@every 1s".into());
+    }
+    complete(&fast, vec![command]).await;
+    let runs = polled_runs(&fast, 2).await;
+    let child = *runs.iter().find(|run| **run != ids().3).unwrap();
+    match first_event(&fast, child).await {
+        HistoryEventKind::WorkflowExecutionStartedV2 {
+            initiator,
+            workflow_start_delay: Some(delay),
+            cron_schedule,
+            ..
+        } => {
+            assert_eq!(initiator, Some(ContinueAsNewInitiator::CronSchedule));
+            assert!(
+                delay > Duration::ZERO && delay <= Duration::seconds(1),
+                "{delay}"
+            );
+            assert_eq!(cron_schedule.as_deref(), Some("@every 1s"));
+        }
+        other => panic!("expected a delayed started event, got {other:?}"),
+    }
 }

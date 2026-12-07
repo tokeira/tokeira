@@ -2222,6 +2222,13 @@ where
         let dispatch_ops = transition.dispatch_ops.clone();
         let history_events = transition.history_events.clone();
         let activity_starts = newly_started_activity_ids(&transition.activity_ops);
+        // Use the final attempted transition, not a pre-lane read or emitted
+        // history: OCC may observe a real start, and fabricated events may buffer.
+        let fabricated_activity_start = matches!(command, Command::ActivityCompletedById(_))
+            && transition.activity_ops.iter().any(|op| {
+                matches!(op,
+                ActivityOp::Upsert(activity) if activity.started_event_id.is_some())
+            });
         let heartbeat_timed_out = transition.workflow_task_heartbeat_timed_out;
 
         let commit_result = if let Some(submission) = outbound {
@@ -2298,6 +2305,11 @@ where
         };
         match commit_result {
             CommitResult::Applied { new_state } => {
+                if fabricated_activity_start {
+                    runtime_metrics::record_activity_task_started(
+                        tokeira_observability::OutcomeLabel::Success,
+                    );
+                }
                 if let Some(due) = timer_due {
                     shard_owner
                         .read()
@@ -2460,6 +2472,7 @@ fn command_type_name(command: &Command) -> &'static str {
         Command::WorkflowTaskFailed(_) => "WorkflowTaskFailed",
         Command::WorkflowTaskTimedOut(_) => "WorkflowTaskTimedOut",
         Command::ActivityResolved(_) => "ActivityResolved",
+        Command::ActivityCompletedById(_) => "ActivityResolved",
         Command::ChildStartConfirmed(_) => "ChildStartConfirmed",
         Command::ParentChildStartRecorded(_) => "ParentChildStartRecorded",
         Command::ChildResolved(_) | Command::ChildResolvedV2 { .. } => "ChildResolved",

@@ -926,19 +926,19 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         Err(ActivityTokenResolutionError::RunNotFound { run_key })
     }
 
-    /// Fabricate the started event for a not-yet-started activity so
-    /// completed-by-id can force-complete it
-    /// (`respondactivitytaskcompleted/api.go:89-105 @ v1.31.0`).
-    async fn force_start_activity_for_completion(
+    /// Commit a by-ID completion together with its fabricated start, if needed
+    /// (`service/history/api/respondactivitytaskcompleted/api.go:90-128 @ v1.31.0`).
+    async fn complete_unstarted_activity_by_id(
         &self,
         run_key: RunKey,
         activity_id: &str,
-        identity: tokeira_types::WorkerIdentity,
+        result: Payloads,
+        identity: Option<tokeira_types::WorkerIdentity>,
         request: RequestContext,
-    ) -> Result<ActivityTaskToken> {
-        let _ = (run_key, activity_id, identity, request);
+    ) -> Result<WorkflowMutationOutcome> {
+        let _ = (run_key, activity_id, result, identity, request);
         Err(tokeira_runtime::ActivityTaskNotFound {
-            reason: "force start unsupported by this runtime",
+            reason: "by-id completion unsupported by this runtime",
         }
         .into())
     }
@@ -7713,26 +7713,29 @@ impl WorkflowService {
                         req.run_id.as_deref(),
                     )
                     .await?;
-                let token = match self
+                let outcome = match self
                     .runtime
                     .resolve_activity_token(run_key, &req.activity_id)
                     .await
                 {
-                    Ok(token) => token,
-                    // Completed-by-id FORCE-completes a not-yet-started
-                    // activity: v1.31.0 fabricates the started event with the
-                    // completing caller's identity and proceeds
-                    // (`respondactivitytaskcompleted/api.go:89-105 @ v1.31.0`).
-                    // Only this verb does — failed/canceled/heartbeat by-id
-                    // reject unstarted activities (nil `isCompletedByID`,
-                    // activity_util.go:58-67).
+                    Ok(token) => self
+                        .runtime
+                        .complete_activity_task(
+                            token,
+                            req.result,
+                            worker_identity_from_request(req.identity),
+                            request,
+                        )
+                        .await
+                        .map_err(EdgeError::from)?,
                     Err(ActivityTokenResolutionError::ActivityNotStarted { .. }) => self
                         .runtime
-                        .force_start_activity_for_completion(
+                        .complete_unstarted_activity_by_id(
                             run_key,
                             &req.activity_id,
-                            tokeira_types::WorkerIdentity(req.identity.clone()),
-                            request.clone(),
+                            req.result,
+                            worker_identity_from_request(req.identity),
+                            request,
                         )
                         .await
                         .map_err(EdgeError::from)?,
@@ -7745,16 +7748,6 @@ impl WorkflowService {
                         ));
                     }
                 };
-                let outcome = self
-                    .runtime
-                    .complete_activity_task(
-                        token,
-                        req.result,
-                        worker_identity_from_request(req.identity),
-                        request,
-                    )
-                    .await
-                    .map_err(EdgeError::from)?;
                 self.notify_history_run_key(run_key, outcome.last_event_id)
                     .await;
                 Ok(RespondActivityTaskCompletedByIdResponse)
@@ -8942,11 +8935,13 @@ impl WorkflowService {
                 activity_id: activity_id.to_string(),
             },
             ActivityTokenResolutionError::ActivityNotStarted { .. } => {
-                EdgeError::ActivityNotStarted {
-                    namespace: namespace.to_string(),
-                    workflow_id: workflow_id.to_string(),
-                    activity_id: activity_id.to_string(),
-                }
+                // Failure and cancellation use the same missing-start check as
+                // heartbeat, before any write (service/history/api/activity_util.go:58-67
+                // and service/history/consts/const.go:44-45 @ v1.31.0).
+                EdgeError::NotFound(
+                    "invalid activityID or activity already timed out or invoking workflow is completed"
+                        .to_string(),
+                )
             }
             ActivityTokenResolutionError::Runtime(message) => EdgeError::Internal(message),
         }
@@ -9433,7 +9428,6 @@ fn grpc_error_code(error: &EdgeError) -> &'static str {
         | EdgeError::WorkflowNotFound { .. }
         | EdgeError::ActivityNotFound { .. }
         | EdgeError::BatchOperationNotFound { .. } => "not_found",
-        EdgeError::ActivityNotStarted { .. } => "failed_precondition",
         EdgeError::WorkflowAlreadyStarted { .. }
         | EdgeError::WorkflowStartRejected { .. }
         | EdgeError::BatchOperationAlreadyExists { .. }

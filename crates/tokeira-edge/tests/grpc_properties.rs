@@ -588,7 +588,6 @@ fn expected_code(err: &EdgeError) -> Code {
         | EdgeError::WorkflowNotFound { .. }
         | EdgeError::ActivityNotFound { .. }
         | EdgeError::BatchOperationNotFound { .. } => Code::NotFound,
-        EdgeError::ActivityNotStarted { .. } => Code::FailedPrecondition,
         EdgeError::WorkflowAlreadyStarted { .. }
         | EdgeError::WorkflowStartRejected { .. }
         | EdgeError::BatchOperationAlreadyExists { .. } => Code::AlreadyExists,

@@ -93,7 +93,7 @@ silently broaden the v1.31.0 claim.
 |---|---|
 | Activity already completed/failed/canceled before ById resolve | `ActivityNotFound` or terminal-specific `FAILED_PRECONDITION`, matching token-path semantics |
 | Duplicate terminal token response | Preserve existing token-path idempotency/error behavior |
-| ById heartbeat for scheduled-but-not-started activity | Success with `cancel_requested = false`; compare against Temporal behavior in conformance tests |
+| ById heartbeat for scheduled-but-not-started activity | `NOT_FOUND` with `ErrActivityTaskNotFound`'s message, without a write (Requirement 2.4) |
 | Cancel details accepted | Details must be emitted in `ActivityTaskCanceled` history event |
 
 ## Requirements
@@ -109,7 +109,7 @@ silently broaden the v1.31.0 claim.
 3. IF the `activity_id` does not correspond to a pending activity in the resolved run, THEN THE Edge SHALL return a gRPC `NOT_FOUND` status indicating the activity was not found.
 4. WHEN the `run_id` field is empty, THE Edge SHALL resolve to the current (latest) run for the given `(namespace, workflow_id)`.
 5. IF the `run_id` field is non-empty but does not parse as a valid `RunId`, THEN THE Edge SHALL return a gRPC `INVALID_ARGUMENT` status.
-6. IF the `activity_id` corresponds to a scheduled but not-yet-started activity and the RPC attempts to complete, fail, or cancel that activity, THEN THE Edge SHALL return a gRPC `FAILED_PRECONDITION` status indicating the activity has not started.
+6. IF the `activity_id` corresponds to a scheduled but not-yet-started activity and the RPC attempts to fail or cancel that activity, THEN THE Edge SHALL return gRPC `NOT_FOUND` with `invalid activityID or activity already timed out or invoking workflow is completed`, without a write (`service/history/api/respondactivitytaskfailed/api.go:83-85`, `service/history/api/respondactivitytaskcanceled/api.go:81-83`, `service/history/consts/const.go:44-45 @ v1.31.0`). WHEN the RPC completes that activity by ID, THE Runtime SHALL compute a start carrying the caller's identity, the completion, and a workflow task when none is pending and the workflow is not paused, and commit them in one transition (`service/history/api/respondactivitytaskcompleted/api.go:90-128`, `service/history/api/update_workflow_util.go:79-118 @ v1.31.0`).
 7. IF the resolved run is closed, THEN THE Edge SHALL return v1.31.0's `ErrWorkflowCompleted`, a gRPC `NOT_FOUND` status with the message `workflow execution already completed`, for every ById activity RPC, whether or not the activity exists or has started; this check precedes criteria 3 and 6 and Requirement 2.4. v1.31.0's history handlers check `IsWorkflowExecutionRunning` before they resolve the activity id (`service/history/api/recordactivitytaskheartbeat/api.go:51-53`, `service/history/api/respondactivitytaskcompleted/api.go:60-61`, `service/history/api/respondactivitytaskfailed/api.go:61-62`, `service/history/api/respondactivitytaskcanceled/api.go:59-60`; `ErrWorkflowCompleted` at `service/history/consts/const.go:51 @ v1.31.0`).
 
 ### Requirement 2: Record Activity Task Heartbeat By ID
@@ -131,7 +131,7 @@ silently broaden the v1.31.0 claim.
 
 #### Acceptance Criteria
 
-1. WHEN a `RespondActivityTaskCompletedById` request is received with valid identifiers and a result payload, THE Edge SHALL delegate to the same runtime activity completion path used by the token-based `RespondActivityTaskCompleted`.
+1. WHEN a `RespondActivityTaskCompletedById` request is received with valid identifiers for a started activity and a result payload, THE Edge SHALL delegate to the same runtime activity completion path used by the token-based `RespondActivityTaskCompleted`.
 2. WHEN the activity completion is committed, THE Edge SHALL return a successful empty response.
 3. WHEN the activity completion is committed, THE Edge SHALL notify the history lane so that the workflow task is scheduled promptly.
 

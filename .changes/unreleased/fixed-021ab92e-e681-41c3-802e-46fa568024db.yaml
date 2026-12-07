@@ -1,0 +1,5 @@
+kind: fixed
+body: Failing or cancelling an unstarted activity by ID now returns NotFound, and completing one by ID applies its start and completion together, as in v1.31.0.
+time: 2026-12-07T00:00:00+00:00
+custom:
+    Slice: 021ab92e-e681-41c3-802e-46fa568024db

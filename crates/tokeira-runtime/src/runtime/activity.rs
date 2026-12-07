@@ -704,6 +704,85 @@ where
         Ok(result)
     }
 
+    /// Complete by ID after resolving a scheduled, unstarted activity.
+    ///
+    /// The lane recomputes the fabricated start and completion together after
+    /// every sequence conflict. A real worker start that wins the race therefore
+    /// supplies the start event, while a refused commit leaves both steps absent.
+    /// Repeating the same request identity returns `Duplicate` without another effect.
+    pub async fn complete_unstarted_activity_by_id(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+        result: Payloads,
+        worker_identity: Option<WorkerIdentity>,
+        request: RequestContext,
+    ) -> Result<CommitResult> {
+        self.ready().await?;
+        let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
+            return Err(ActivityTaskNotFound {
+                reason: "run not found for by-id completion",
+            }
+            .into());
+        };
+        let execution = ExecutionRef {
+            namespace_id: state.namespace_id,
+            workflow_id: state.workflow_id.clone(),
+            run_id: Some(state.run_id),
+        };
+        let request_id = request.request_id.clone();
+        if self
+            .repo
+            .lookup_request_dedupe(&execution, &request_id)
+            .await?
+            .is_some()
+        {
+            return Ok(CommitResult::Duplicate);
+        }
+        let submitted = self
+            .submit_for_owned_home(
+                run_key,
+                self.execution_home(&state),
+                Command::ActivityCompletedById(tokeira_kernel::ActivityCompletedByIdRequest {
+                    activity_id: activity_id.to_string(),
+                    result,
+                    worker_identity,
+                    request,
+                    now: self.clock.now(),
+                }),
+            )
+            .await;
+        let committed = match submitted {
+            Ok(committed) => committed,
+            Err(error) => {
+                // Concurrent repeats can both miss the first lookup, then reach
+                // the lane after the winning completion removed the activity.
+                // Only its durable receipt permits treating that rejection (or
+                // an unknown commit outcome) as the same successful request.
+                if matches!(
+                    self.repo
+                        .lookup_request_dedupe(&execution, &request_id)
+                        .await,
+                    Ok(Some(_))
+                ) {
+                    CommitResult::Duplicate
+                } else {
+                    return Err(error);
+                }
+            }
+        };
+        match &committed {
+            CommitResult::Applied { .. } | CommitResult::Duplicate => {
+                runtime_metrics::record_activity_task_completed(OutcomeLabel::Success);
+                self.activity_tracking.remove(run_key, activity_id);
+            }
+            CommitResult::Conflict { .. } | CommitResult::CurrentExecutionConflict { .. } => {
+                runtime_metrics::record_activity_task_completed(OutcomeLabel::Failure);
+            }
+        }
+        Ok(committed)
+    }
+
     /// Record an activity failure. If the retry policy
     /// allows, the activity is re-dispatched at the next
     /// attempt; otherwise it is resolved as failed.
@@ -1148,6 +1227,9 @@ where
     /// returned instead. The started event fabricated here is identical in
     /// shape to `Self::start_activity_task`'s; a stale broker offer for
     /// this activity dies at claim time against `started_event_id`.
+    // Legacy projection fixtures need a separately persisted start image;
+    // production completion must never expose that intermediate state.
+    #[cfg(test)]
     pub async fn force_start_activity_for_completion(
         &self,
         run_key: RunKey,
@@ -1168,6 +1250,7 @@ where
         .await
     }
 
+    #[cfg(test)]
     async fn force_start_activity_for_completion_inner(
         &self,
         run_key: RunKey,

@@ -567,16 +567,19 @@ where
             .await
     }
 
-    async fn force_start_activity_for_completion(
+    async fn complete_unstarted_activity_by_id(
         &self,
         run_key: RunKey,
         activity_id: &str,
-        identity: tokeira_types::WorkerIdentity,
+        result: Payloads,
+        identity: Option<tokeira_types::WorkerIdentity>,
         request: RequestContext,
-    ) -> Result<ActivityTaskToken> {
-        self.runtime
-            .force_start_activity_for_completion(run_key, activity_id, identity, request)
-            .await
+    ) -> Result<WorkflowMutationOutcome> {
+        let commit = self
+            .runtime
+            .complete_unstarted_activity_by_id(run_key, activity_id, result, identity, request)
+            .await?;
+        commit_result_to_outcome(commit)
     }
 
     async fn update_activity_options(

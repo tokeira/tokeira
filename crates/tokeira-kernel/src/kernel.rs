@@ -330,6 +330,7 @@ impl BasicKernel {
             Command::WorkflowTaskTimedOut(req) => self.apply_workflow_task_timed_out(loaded, req),
             Command::ResetSticky(req) => self.apply_reset_sticky(loaded, req),
             Command::ActivityResolved(req) => self.apply_activity_resolved(loaded, req),
+            Command::ActivityCompletedById(req) => self.apply_activity_completed_by_id(loaded, req),
             Command::ChildStartConfirmed(req) => self.apply_child_start_confirmed(loaded, req),
             Command::ExternalSignalResolvedV2 { request, metadata } => {
                 self.apply_external_signal_resolved(loaded, request, Some(metadata))
@@ -2444,12 +2445,11 @@ impl BasicKernel {
         builder.finish()
     }
 
-    /// Record that an activity started — the transition the runtime commits
-    /// itself, on the activity poll path and for a by-id completion of an
-    /// activity no worker started.
+    /// Record an activity start, either for a worker poll or as the first
+    /// computation in a by-ID completion.
     ///
-    /// The runtime keeps its own commit for these (optimistic concurrency plus
-    /// the shard epoch, outside the run's lane), but the kernel computes the
+    /// The runtime commits worker starts outside the run's lane; by-ID completion
+    /// joins this transition with its result before committing. The kernel computes the
     /// transition: the started event goes through the append rule — buffered
     /// while a workflow task is started, appended after a scheduled speculative
     /// task converts — and the transition check covers it as it covers every
@@ -2467,6 +2467,58 @@ impl BasicKernel {
 
         let transition = builder.finish_without_buffered_limits();
         check_transition(&prior, &transition)?;
+        Ok(transition)
+    }
+
+    fn apply_activity_completed_by_id(
+        &self,
+        loaded: LoadedRun,
+        req: crate::command::ActivityCompletedByIdRequest,
+    ) -> Result<Transition, Reject> {
+        let state = expect_open(loaded)?;
+        let activity = state
+            .activities
+            .get(&req.activity_id)
+            .ok_or_else(|| Reject::UnknownActivity(req.activity_id.clone()))?;
+        let fabricated = activity.started_event_id.is_none();
+        let resolution = ActivityResolvedRequest {
+            activity_id: req.activity_id.clone(),
+            resolution: ActivityResolution::Completed { result: req.result },
+            worker_identity: req.worker_identity.clone(),
+            request: req.request.clone(),
+            now: req.now,
+        };
+        let mut transition = if fabricated {
+            // A stale lane image may lose to a real worker start. OCC reruns this
+            // choice on the new image, preserving that worker's start instead of
+            // fabricating a second one (service/history/api/respondactivitytaskcompleted/api.go:90-128
+            // @ v1.31.0). Neither intermediate state escapes the kernel.
+            let mut start = self.apply_activity_started(
+                LoadedRun::Existing(state),
+                ActivityStartRequest {
+                    request_id: None,
+                    activity_id: req.activity_id,
+                    identity: req
+                        .worker_identity
+                        .unwrap_or_else(|| WorkerIdentity(String::new())),
+                    principal: req.request.principal.clone(),
+                    mode: ActivityStartMode::CompletedById,
+                    now: req.now,
+                },
+            )?;
+            let completion = self.apply_activity_resolved(
+                LoadedRun::Existing(start.next_state.clone()),
+                resolution,
+            )?;
+            reset::append_transition(&mut start, completion);
+            start.next_state.transition_seq = start.expected_seq.next();
+            start
+        } else {
+            self.apply_activity_resolved(LoadedRun::Existing(state), resolution)?
+        };
+        transition.request_dedupe_ops.push(RequestDedupeOp {
+            request_id: req.request.request_id,
+        });
         Ok(transition)
     }
 

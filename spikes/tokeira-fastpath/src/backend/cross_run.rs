@@ -251,6 +251,21 @@ impl FastPath {
         let Some((state, close, started)) = owed else {
             return Ok(());
         };
+        // Dated at this start, not at the close. v1.31.0 creates the successor
+        // in the close's own transaction, at the close's time: a continue-as-new
+        // at its event's time (`mutable_state_impl.go:5719-5727`), a retry or
+        // cron run at the closing handler's `Now()`
+        // (`workflow_task_completed_handler.go:1340-1348`,
+        // `timer_queue_active_task_executor.go:732-740` @ v1.31.0). Its task ids
+        // still rise along the chain, because v1.31.0 draws them from the
+        // shard's sequence. The edge derives a task id from the event's time
+        // plus its event id (`history_serializer.rs` `event_task_id`), so a
+        // successor dated at the close would carry task ids below the close
+        // event's, which `TestWorkflowContinueAsNewTaskID` refuses. Dating it
+        // here keeps them rising, as the existing runtime's clock read does; the
+        // cost is a start, first task and run timeout late by the gap between
+        // the close and this commit. That is an open deviation (README), closed
+        // only by an edge task id that rises along a chain.
         let now = OffsetDateTime::now_utc();
         let start = if matches!(
             close.kind,

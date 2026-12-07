@@ -12,31 +12,34 @@ use std::{
 use async_trait::async_trait;
 
 use time::{Duration, OffsetDateTime};
-use tokeira_edge::{HistoryWaitRegistry, workflow_service::WorkflowRuntimeApi};
+use tokeira_edge::{EdgeError, HistoryWaitRegistry, workflow_service::WorkflowRuntimeApi};
 use tokeira_fastpath::{
     FaultPlan, MemoryLog,
     backend::{FastPath, FastPathConfig, NexusDeps},
-    route::FastPathRuntime,
+    route::{FastPathRuntime, RoutedRunRepository},
 };
 use tokeira_kernel::{
     CallbackSpec, CallbackState, CancelRequest, CompletionCallback, ContinueAsNewAdvicePolicy,
-    ContinueAsNewInitiator, HistoryEventKind, Link, NexusCancellationAttemptOutcome,
+    ContinueAsNewInitiator, HistoryEventKind, Link, LoadedRun, NexusCancellationAttemptOutcome,
     NexusCompletionOutcome, NexusResolution, OnConflictOptions, ParentClosePolicy,
     PendingNexusOperation, Reject, RetryState, SignalRequest, StartRequest, TerminateRequest,
     UpdateProtocolBody, WorkflowCommand, WorkflowIdConflictPolicy, WorkflowIdReusePolicy,
-    WorkflowTaskCompletedRequest, WorkflowTaskCompletionLimits, WorkflowTaskFailedCause,
-    WorkflowTaskType, WorkflowTimeoutType,
+    WorkflowState, WorkflowTaskCompletedRequest, WorkflowTaskCompletionLimits,
+    WorkflowTaskFailedCause, WorkflowTaskType, WorkflowTimeoutType,
 };
 use tokeira_runtime::{
     ActivityHeartbeatOutcome, ActivityTaskNotFound, ActivityTokenResolutionError,
     BufferedQueryRegistry, CompletionDeliveryOutcome, InMemoryNexusEndpointStore,
     InvalidWorkflowCommand, KernelRejected, NexusCompletion, NexusCompletionClient,
     NexusCompletionRuntimeConfig, NexusEndpointRegistry, NexusEndpointSpec,
-    NexusEndpointSpecTarget, NexusEndpointStore, NexusTaskBroker, NexusTaskRequest, QueryResult,
-    StartWorkflowResult, UpdateAbortedByClosingWorkflow, UpdateLifecycleSnapshot,
-    UpdateLifecycleStage, UpdateOutcome, UpdateWaitPolicy, WorkflowActivation, WorkflowClosing,
-    WorkflowNotReady,
+    NexusEndpointSpecTarget, NexusEndpointStore, NexusNamespaceResolver, NexusTaskBroker,
+    NexusTaskRequest, QueryResult, SPECULATIVE_START_TO_CLOSE_TIMEOUT_TOTAL,
+    SPECULATIVE_TIMER_TASK_REQUESTS_TOTAL, SPECULATIVE_WFT_COMMITS_TOTAL,
+    SPECULATIVE_WFT_ROLLBACKS_TOTAL, StartWorkflowResult, UpdateAbortedByClosingWorkflow,
+    UpdateLifecycleSnapshot, UpdateLifecycleStage, UpdateOutcome, UpdateWaitPolicy,
+    WorkflowActivation, WorkflowClosing, WorkflowNotReady,
 };
+use tokeira_storage::{InMemoryStore, RunRepository};
 use tokeira_types::{
     ActivityTaskToken, ExecutionRef, ExecutionStatus, Memo, NamespaceId, Payload, Payloads,
     QueueKey, RequestContext, RequestId, RetryPolicy, RunId, RunKey, SearchAttributes, ShardEpoch,
@@ -303,42 +306,50 @@ async fn try_complete_run(
     commands: Vec<WorkflowCommand>,
 ) -> anyhow::Result<()> {
     let state = fast.load_run(run_key).await.unwrap().unwrap();
-    let pending = state.pending_workflow_task.unwrap();
-    let now = OffsetDateTime::now_utc();
     tokio::time::timeout(
         StdDuration::from_secs(5),
-        fast.complete_workflow_task(WorkflowTaskCompletedRequest {
-            token: WorkflowTaskToken {
-                run_key: state.run_key,
-                logical_seq: pending.logical_seq,
-                started_event_id: pending.started_event_id.unwrap(),
-                attempt: pending.attempt,
-                shard_epoch: ShardEpoch::ZERO,
-            },
-            client_discards_speculative_with_events: false,
-            identity: WorkerIdentity("worker".into()),
-            sdk_metadata: None,
-            metering_metadata: None,
-            worker_version: None,
-            versioning_behavior: Default::default(),
-            deployment_version: None,
-            worker_deployment_name: None,
-            sticky: None,
-            commands,
-            command_sizes: Vec::new(),
-            eager_activities: Default::default(),
-            inline_workflow_task: None,
-            heartbeat: Default::default(),
-            force_new_workflow_task: false,
-            limits: WorkflowTaskCompletionLimits::default(),
-            delivered_update_ids: Default::default(),
-            request: request("complete", now),
-            now,
-        }),
+        fast.complete_workflow_task(completion(&state, commands)),
     )
     .await
     .expect("completion timed out")
     .map(|_| ())
+}
+
+/// A completion of `state`'s started workflow task with `commands`.
+fn completion(
+    state: &WorkflowState,
+    commands: Vec<WorkflowCommand>,
+) -> WorkflowTaskCompletedRequest {
+    let pending = state.pending_workflow_task.as_ref().unwrap();
+    let now = OffsetDateTime::now_utc();
+    WorkflowTaskCompletedRequest {
+        token: WorkflowTaskToken {
+            run_key: state.run_key,
+            logical_seq: pending.logical_seq,
+            started_event_id: pending.started_event_id.unwrap(),
+            attempt: pending.attempt,
+            shard_epoch: ShardEpoch::ZERO,
+        },
+        client_discards_speculative_with_events: false,
+        identity: WorkerIdentity("worker".into()),
+        sdk_metadata: None,
+        metering_metadata: None,
+        worker_version: None,
+        versioning_behavior: Default::default(),
+        deployment_version: None,
+        worker_deployment_name: None,
+        sticky: None,
+        commands,
+        command_sizes: Vec::new(),
+        eager_activities: Default::default(),
+        inline_workflow_task: None,
+        heartbeat: Default::default(),
+        force_new_workflow_task: false,
+        limits: WorkflowTaskCompletionLimits::default(),
+        delivered_update_ids: Default::default(),
+        request: request("complete", now),
+        now,
+    }
 }
 
 /// Answer the query task `activation` holds with `answer`.
@@ -550,6 +561,153 @@ async fn an_update_is_accepted_and_completed_on_a_speculative_task() {
         ),
         "{snapshot:?}"
     );
+}
+
+/// Counts every counter increment by metric name. Installed process-wide by
+/// the one test that reads it; nextest runs each test in its own process.
+#[derive(Clone, Default)]
+struct CountingRecorder(Arc<Mutex<BTreeMap<String, u64>>>);
+
+impl CountingRecorder {
+    fn count(&self, name: &str) -> u64 {
+        self.0.lock().unwrap().get(name).copied().unwrap_or(0)
+    }
+}
+
+struct NamedCounter {
+    name: String,
+    counts: Arc<Mutex<BTreeMap<String, u64>>>,
+}
+
+impl metrics::CounterFn for NamedCounter {
+    fn increment(&self, value: u64) {
+        *self
+            .counts
+            .lock()
+            .unwrap()
+            .entry(self.name.clone())
+            .or_default() += value;
+    }
+
+    fn absolute(&self, value: u64) {
+        self.counts.lock().unwrap().insert(self.name.clone(), value);
+    }
+}
+
+impl metrics::Recorder for CountingRecorder {
+    fn describe_counter(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn describe_gauge(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn describe_histogram(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+        metrics::Counter::from_arc(Arc::new(NamedCounter {
+            name: key.name().to_owned(),
+            counts: self.0.clone(),
+        }))
+    }
+
+    fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+        metrics::Gauge::noop()
+    }
+
+    fn register_histogram(
+        &self,
+        _: &metrics::Key,
+        _: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
+        metrics::Histogram::noop()
+    }
+}
+
+/// Names the test namespace, for the metrics' namespace label.
+struct TestNamespace;
+
+#[async_trait]
+impl NexusNamespaceResolver for TestNamespace {
+    async fn name_for_id(&self, namespace_id: NamespaceId) -> anyhow::Result<Option<String>> {
+        Ok((namespace_id == ids().0).then(|| "fastpath-namespace".to_owned()))
+    }
+}
+
+// A speculative task counts v1.31.0's metrics once what it did commits: a kept
+// task a commit, a rolled-back one a rollback, a start-to-close timeout a timer
+// task and a start-to-close timeout (`tests/update_workflow_test.go`, the
+// existing runtime's `publisher.rs`).
+#[tokio::test]
+async fn speculative_tasks_count_their_metrics() {
+    let recorder = CountingRecorder::default();
+    metrics::set_global_recorder(recorder.clone()).unwrap();
+    let mut config = FastPathConfig::new(vec![ids().0]);
+    config.namespace_names = Some(Arc::new(TestNamespace));
+    config.sweep_interval = StdDuration::from_millis(50);
+    let (fast, _) = FastPath::open(
+        Arc::new(MemoryLog::new()),
+        Arc::new(FaultPlan::none()),
+        config,
+        HistoryWaitRegistry::default(),
+    )
+    .await
+    .unwrap();
+    let mut start = start_request(OffsetDateTime::now_utc());
+    start.workflow_task_timeout = Duration::seconds(1);
+    fast.start(start).await.unwrap();
+    assert!(matches!(
+        poll(&fast).await,
+        Some(WorkflowActivation::WorkflowTask(_))
+    ));
+    complete_empty(&fast).await;
+
+    // Rejected first: once an accepted update's events follow the last
+    // completed task, a rejection-only task can no longer roll back
+    // (`skipWorkflowTaskCompletedEvent`, `workflow_task_state_machine.go:676-748`
+    // @ v1.31.0).
+    let update = send_update(&fast, "u1");
+    assert_eq!(deliver(&fast).await, vec!["u1".to_owned()]);
+    complete(&fast, vec![reject("u1")]).await;
+    update.await.unwrap().unwrap();
+    let update = send_update(&fast, "u2");
+    assert_eq!(deliver(&fast).await, vec!["u2".to_owned()]);
+    let state = fast.load_run(ids().3).await.unwrap().unwrap();
+    complete(
+        &fast,
+        vec![accept("u2", state.last_event_id), respond("u2", "done")],
+    )
+    .await;
+    update.await.unwrap().unwrap();
+    assert_eq!(recorder.count(SPECULATIVE_WFT_COMMITS_TOTAL), 1);
+    assert_eq!(recorder.count(SPECULATIVE_WFT_ROLLBACKS_TOTAL), 1);
+    assert_eq!(recorder.count(SPECULATIVE_TIMER_TASK_REQUESTS_TOTAL), 0);
+
+    // The worker holds the third update's task past its timeout; the next
+    // attempt's dispatch counts the timeout before the poll can take it.
+    let _update = send_update(&fast, "u3");
+    assert_eq!(deliver(&fast).await, vec!["u3".to_owned()]);
+    assert!(matches!(
+        poll(&fast).await,
+        Some(WorkflowActivation::WorkflowTask(_))
+    ));
+    assert_eq!(recorder.count(SPECULATIVE_TIMER_TASK_REQUESTS_TOTAL), 1);
+    assert_eq!(recorder.count(SPECULATIVE_START_TO_CLOSE_TIMEOUT_TOTAL), 1);
 }
 
 #[tokio::test]
@@ -1223,6 +1381,101 @@ async fn heartbeats_and_by_id_tokens_follow_v1_31_0() {
     assert_eq!(kinds(&fast).await, before);
 }
 
+// Describe reads a run's history size from the store; a fast-path run's is the
+// encoded history it holds, the number its workflow tasks record for
+// continue-as-new advice (describeworkflow/api.go:126 @ v1.31.0).
+#[tokio::test]
+async fn a_fast_path_run_reports_its_history_size() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    let repo = RoutedRunRepository::new(Arc::new(InMemoryStore::default()), fast.clone());
+    let run_key = ids().3;
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    let size = |repo: &RoutedRunRepository| {
+        let repo = repo.clone();
+        async move {
+            let (loaded, stats) = repo.load_run_with_stats(run_key).await.unwrap();
+            assert!(matches!(loaded, LoadedRun::Existing(_)));
+            stats.history_size_bytes
+        }
+    };
+    let started = size(&repo).await;
+    assert!(started > 0);
+    assert!(matches!(
+        poll(&fast).await,
+        Some(WorkflowActivation::WorkflowTask(_))
+    ));
+    complete_empty(&fast).await;
+    assert!(size(&repo).await > started);
+}
+
+// Completed-by-id on an activity no worker started writes a started event with
+// the caller's identity, then the completion; an attempt already started keeps
+// its own start (respondactivitytaskcompleted/api.go:89-105 @ v1.31.0).
+#[tokio::test]
+async fn completed_by_id_starts_an_unstarted_activity() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    let runtime = FastPathRuntime::new(fast.clone());
+    let run_key = ids().3;
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        poll(&fast).await,
+        Some(WorkflowActivation::WorkflowTask(_))
+    ));
+    complete(&fast, vec![schedule_activity()]).await;
+    let now = OffsetDateTime::now_utc();
+
+    let token = runtime
+        .force_start_activity_for_completion(
+            run_key,
+            "a1",
+            WorkerIdentity("by-id".into()),
+            request("force-1", now),
+        )
+        .await
+        .unwrap();
+    let before = kinds(&fast).await;
+    let again = runtime
+        .force_start_activity_for_completion(
+            run_key,
+            "a1",
+            WorkerIdentity("other".into()),
+            request("force-2", now),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again, token);
+    assert_eq!(kinds(&fast).await, before);
+
+    runtime
+        .complete_activity_task(
+            token,
+            payloads("done"),
+            Some(WorkerIdentity("by-id".into())),
+            request("complete-1", now),
+        )
+        .await
+        .unwrap();
+    let kinds = kinds(&fast).await;
+    assert_eq!(
+        kinds[kinds.len() - 3..],
+        [
+            "ActivityTaskStarted",
+            "ActivityTaskCompleted",
+            "WorkflowTaskScheduled"
+        ]
+    );
+    let history = fast.history(run_key, 0, usize::MAX).await.unwrap();
+    let identity = history.iter().find_map(|(event, _)| match &event.kind {
+        HistoryEventKind::ActivityTaskStarted { identity, .. } => Some(identity.clone()),
+        _ => None,
+    });
+    assert_eq!(identity, Some(WorkerIdentity("by-id".into())));
+}
+
 // A run its run timeout closes tells the callers waiting on it, as v1.31.0's
 // timer executor does once the timeout commits: history long-polls wake, an
 // accepted update fails as the workflow completed, and one sent but not
@@ -1540,6 +1793,35 @@ async fn a_terminate_closes_the_run_and_ends_what_it_held() {
         is_run_closed(&error, ExecutionStatus::Terminated),
         "{error:?}"
     );
+}
+
+// A completion for a closed run's task answers as a stale token does: v1.31.0
+// checks the run and the token together (`respondworkflowtaskcompleted/api.go:197-206`
+// @ v1.31.0).
+#[tokio::test]
+async fn completing_a_closed_runs_task_finds_no_task() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    let runtime = FastPathRuntime::new(fast.clone());
+    let run_key = ids().3;
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        poll(&fast).await,
+        Some(WorkflowActivation::WorkflowTask(_))
+    ));
+    let started = fast.load_run(run_key).await.unwrap().unwrap();
+    runtime
+        .terminate_workflow(run_key, terminate_request("terminate"))
+        .await
+        .unwrap();
+    let error = fast
+        .complete_workflow_task(completion(&started, Vec::new()))
+        .await
+        .unwrap_err();
+    let status = tonic::Status::from(EdgeError::from(error));
+    assert_eq!(status.code(), tonic::Code::NotFound);
+    assert_eq!(status.message(), "Workflow task not found.");
 }
 
 // A cancel request writes `WorkflowExecutionCancelRequested` and schedules a
@@ -2635,6 +2917,22 @@ async fn a_failed_run_retries_until_its_policy_ends_the_chain() {
         }
         other => panic!("expected a started event, got {other:?}"),
     }
+    // Dated after the close, so the edge's time-derived task ids keep rising
+    // along the chain.
+    let closed_at = fast
+        .history(ids().3, 0, usize::MAX)
+        .await
+        .unwrap()
+        .last()
+        .unwrap()
+        .0
+        .happened_at;
+    assert!(
+        fast.history(successor, 0, 1).await.unwrap()[0]
+            .0
+            .happened_at
+            > closed_at
+    );
     // The retrying close fired nothing; had it owed a delivery, the delivery
     // would have run during the retry delay.
     assert!(completions.delivered().is_empty());
@@ -2736,7 +3034,8 @@ async fn a_cron_run_continues_on_its_schedule() {
 }
 
 // A run timeout the run's retry policy retries names the next attempt, which
-// starts with a StartToClose timeout as its continued failure
+// starts with a StartToClose timeout as its continued failure, and aborts an
+// update no worker took as continuing, so it is resent to the next attempt
 // (timer_queue_active_task_executor.go:660-797 @ v1.31.0).
 #[tokio::test]
 async fn a_run_timeout_retries_the_run() {
@@ -2748,6 +3047,8 @@ async fn a_run_timeout_retries_the_run() {
     assert_eq!(polled_runs(&fast, 1).await, [ids().3]);
     complete_empty(&fast).await;
 
+    let error = send_update(&fast, "u1").await.unwrap().unwrap_err();
+    assert!(error.is::<WorkflowClosing>(), "{error:?}");
     let successor = next_task_run(&fast).await;
     assert_ne!(successor, ids().3);
     assert_eq!(status(&fast).await, ExecutionStatus::TimedOut);

@@ -42,8 +42,8 @@ use tokeira_chasm::{
 use tokeira_edge::HistoryWaitRegistry;
 use tokeira_kernel::{
     ActivityResolution, ActivityResolvedRequest, ActivityStartMode, ActivityStartRequest,
-    CallbackSpec, CancelRequest, Command, ContinueAsNewAdvicePolicy, CronContinuation, FieldChange,
-    HistoryEvent, HistoryEventKind, Reject, RetryContinuation, SignalRequest,
+    CallbackSpec, CancelRequest, Command, ContinueAsNewAdvicePolicy, CronContinuation, DispatchOp,
+    FieldChange, HistoryEvent, HistoryEventKind, Reject, RetryContinuation, SignalRequest,
     StartAndUpdateRequest, StartRequest, StartWorkflowTaskRequest,
     TerminateOnWorkflowTaskFailedRequest, TerminateRequest, UpdateEventOutcome,
     UpdateExecutionOptionsRequest, UpdateProtocolBody, UpdateRequest, VersioningOverrideChange,
@@ -141,7 +141,9 @@ pub struct FastPathConfig {
     /// sent to another workflow: it names the target namespace, and an
     /// unregistered one fails the request (`NAMESPACE_NOT_FOUND`). A serving
     /// process passes the edge's namespace registry; without one, every
-    /// namespace counts as registered and the name is left out.
+    /// namespace counts as registered and the name is left out. The
+    /// speculative-task metrics are labelled with these names too, and are not
+    /// counted without them.
     pub namespace_names: Option<Arc<dyn NexusNamespaceResolver>>,
     /// What runs' Nexus operations call through. The default knows no
     /// endpoints, so every operation fails as one whose endpoint does not
@@ -364,11 +366,70 @@ fn at(nanos: i64) -> OffsetDateTime {
         .unwrap_or(OffsetDateTime::UNIX_EPOCH)
 }
 
+/// Counts the speculative-workflow-task metrics a committed transition asked
+/// for (`DispatchOp::RecordSpeculativeOutcome`, `RecordSpeculativeTimeout`),
+/// labelled with the namespace's name, as the existing runtime's publisher does
+/// (`tokeira-runtime`, `publisher.rs`). The functional corpus reads them as
+/// v1.31.0's `speculative_workflow_task_commits`/`_rollbacks` and its
+/// speculative timer-task counters (`tests/update_workflow_test.go`). A
+/// namespace whose name cannot be resolved is not counted, as there.
+#[derive(Clone)]
+struct SpeculativeMetrics {
+    names: Option<Arc<dyn NexusNamespaceResolver>>,
+}
+
+impl SpeculativeMetrics {
+    async fn name(&self, namespace_id: NamespaceId) -> Option<String> {
+        self.names
+            .as_ref()?
+            .name_for_id(namespace_id)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Count what `ops`, a committed transition's, ask for.
+    async fn record(&self, ops: &[DispatchOp]) {
+        for op in ops {
+            match op {
+                DispatchOp::RecordSpeculativeOutcome {
+                    namespace_id,
+                    committed,
+                } => {
+                    if let Some(name) = self.name(*namespace_id).await {
+                        tokeira_runtime::record_speculative_workflow_task_outcome(
+                            &name, *committed,
+                        );
+                    }
+                }
+                DispatchOp::RecordSpeculativeTimeout {
+                    namespace_id,
+                    start_to_close,
+                } => self.timeout(*namespace_id, *start_to_close).await,
+                _ => {}
+            }
+        }
+    }
+
+    async fn timeout(&self, namespace_id: NamespaceId, start_to_close: bool) {
+        if let Some(name) = self.name(namespace_id).await {
+            tokeira_runtime::record_speculative_timer_fired(&name, start_to_close);
+        }
+    }
+}
+
 /// Hands a committed workflow-task dispatch to matching, and wakes history
 /// long-polls on the run (see [`WorkflowTaskDispatch::last_event_id`]).
+///
+/// It also counts the speculative timeout a dispatch carries
+/// ([`WorkflowTaskDispatch::speculative_timeout`]). The engine delivers a
+/// dispatch still pending at a restart again, so a timeout whose next task no
+/// worker had started by then is counted twice; the existing runtime's
+/// publisher, which counts after the commit in memory, can miss one instead.
 struct WorkflowTaskExecutor {
     matching: Arc<Matching>,
     waits: HistoryWaitRegistry,
+    metrics: SpeculativeMetrics,
 }
 
 #[async_trait]
@@ -379,6 +440,11 @@ impl SideEffectExecutor for WorkflowTaskExecutor {
 
     async fn execute(&self, key: &ExecutionKey, task: &ScheduledTask) -> Result<()> {
         let dispatch = WorkflowTaskDispatch::decode(&task.payload)?;
+        if let Some(start_to_close) = dispatch.speculative_timeout {
+            self.metrics
+                .timeout(namespace_of(key)?, start_to_close)
+                .await;
+        }
         self.waits
             .notify(dispatch.run_key, dispatch.last_event_id)
             .await;
@@ -453,17 +519,28 @@ impl TimeoutEvaluator for RunTimers {
         // Read after the commit. A close is final, so a run seen closed here stays
         // closed, and telling its callers again on a later stale wake is harmless:
         // the registry holds nothing more for it and a long-poll re-reads history.
-        let state = self
+        //
+        // The close event goes to the registry because a timeout that retries or
+        // continues on a cron schedule names a successor in it, and v1.31.0 then
+        // aborts held updates as continuing, a retryable error its internal
+        // retries resend to the new run (`timer_queue_active_task_executor.go:
+        // 791-794`); a timeout that ends the chain aborts them as completed
+        // (:719 there @ v1.31.0).
+        let closed = self
             .typed
             .read(&reference(key), |c: &WorkflowRun, _| {
-                if c.is_closed()? { c.state() } else { Ok(None) }
+                if !c.is_closed()? {
+                    return Ok(None);
+                }
+                let close = c.history()?.pop().map(|(event, _)| event);
+                Ok(c.state()?.map(|state| (state, close)))
             })
             .await
             .map_err(|e| anyhow!("read {key:?} after its timers: {e:?}"))?;
-        let Some(state) = state else {
+        let Some((state, close)) = closed else {
             return Ok(next);
         };
-        self.updates.observe(state.run_key, &[], true);
+        self.updates.observe(state.run_key, close.as_slice(), true);
         self.waits.notify(state.run_key, state.last_event_id).await;
         Ok(next)
     }
@@ -498,6 +575,9 @@ pub struct FastPath {
     updates: Arc<UpdateRegistry>,
     /// See [`FastPathConfig::namespace_names`].
     namespace_names: Option<Arc<dyn NexusNamespaceResolver>>,
+    /// Counts the speculative-task metrics a request's committed transition
+    /// asks for.
+    metrics: SpeculativeMetrics,
     /// See [`FastPathConfig::nexus`].
     nexus: NexusDeps,
     cancel: CancellationToken,
@@ -536,9 +616,13 @@ impl FastPath {
             .map_err(|e| anyhow!("register the fast-path library: {e:?}"))?;
         let matching = Arc::new(Matching::default());
         let mux = Arc::new(DispatchMultiplexer::default());
+        let metrics = SpeculativeMetrics {
+            names: config.namespace_names.clone(),
+        };
         mux.register(Arc::new(WorkflowTaskExecutor {
             matching: matching.clone(),
             waits: waits.clone(),
+            metrics: metrics.clone(),
         }))
         .map_err(|e| anyhow!("register the workflow-task executor: {e:?}"))?;
         mux.register(Arc::new(ActivityExecutor {
@@ -622,6 +706,7 @@ impl FastPath {
             queries: config.buffered_queries,
             updates,
             namespace_names: config.namespace_names,
+            metrics,
             nexus: config.nexus,
             cancel,
             starting: AtomicUsize::new(0),
@@ -806,6 +891,7 @@ impl FastPath {
             None => {}
         }
         let transition = outcome?;
+        self.metrics.record(&transition.dispatch_ops).await;
         let state = transition.next_state;
         self.updates.observe(
             state.run_key,
@@ -1285,6 +1371,20 @@ impl FastPath {
         let command = self.completion_command(&key, req).await?;
         let state = match self.apply(&key, command).await {
             Ok(state) => state,
+            // A closed run has no workflow task to complete. v1.31.0 checks the
+            // run and the token together and answers both NotFound "Workflow
+            // task not found." (`respondworkflowtaskcompleted/api.go:197-206`
+            // @ v1.31.0); a failed task on a closed run is `ErrWorkflowCompleted`
+            // (`respondworkflowtaskfailed/api.go:53-55`), which `RunClosed`
+            // already is. The existing runtime answers `RunClosed` here too,
+            // which the edge renders "workflow execution already completed".
+            Err(error)
+                if error
+                    .downcast_ref::<KernelRejected>()
+                    .is_some_and(|rejected| matches!(rejected.0, Reject::RunClosed(_))) =>
+            {
+                return Err(KernelRejected(Reject::NoPendingWorkflowTask).into());
+            }
             Err(error) => {
                 let Some(failure) = server_failed_completion(&error) else {
                     return Err(error);
@@ -2488,16 +2588,112 @@ impl FastPath {
         })
     }
 
+    /// Start `activity_id`'s attempt that no worker has started, for a
+    /// completed-by-id, and return the token the completion then uses.
+    ///
+    /// v1.31.0 writes a started event carrying the completing caller's
+    /// identity, then the completion (`respondactivitytaskcompleted/api.go:89-105`
+    /// @ v1.31.0); only that verb does, so the edge calls this from it alone.
+    /// The kernel's `CompletedById` start writes the event whatever the retry
+    /// policy, and its stamp bump makes the attempt's queued dispatch stale.
+    /// A worker that starts the attempt first wins: its token is returned, as
+    /// the existing runtime does (`runtime/activity.rs`).
+    pub async fn force_start_activity_for_completion(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+        identity: WorkerIdentity,
+        request: RequestContext,
+    ) -> Result<ActivityTaskToken> {
+        let key = self.key_of(run_key)?;
+        let started = self
+            .transition(
+                &key,
+                |c, ctx| {
+                    let now = at(ctx.now_unix_nanos());
+                    c.start_activity(
+                        ActivityStartRequest {
+                            request_id: None,
+                            activity_id: activity_id.to_owned(),
+                            identity: identity.clone(),
+                            principal: request.principal.clone(),
+                            mode: ActivityStartMode::CompletedById,
+                            now,
+                        },
+                        ctx,
+                    )
+                    .map(|t| t.next_state)
+                },
+                |c| {
+                    let started = c.state().ok().flatten().and_then(|s| {
+                        s.activities
+                            .get(activity_id)
+                            .map(|a| a.started_event_id.is_some())
+                    });
+                    match started {
+                        Some(false) => Ok(()),
+                        Some(true) => Err("activity already started"),
+                        None => Err("activity not found for by-id force start"),
+                    }
+                },
+            )
+            .await;
+        match started {
+            Ok(state) => {
+                let activity = state
+                    .activities
+                    .get(activity_id)
+                    .ok_or_else(|| anyhow!("activity {activity_id} is missing after its start"))?;
+                Ok(ActivityTaskToken {
+                    run_key,
+                    activity_id: activity_id.to_owned(),
+                    schedule_event_id: activity.schedule_event_id,
+                    attempt: activity.attempt,
+                    shard_epoch: EPOCH,
+                })
+            }
+            Err(error) if error.is::<ActivityTaskNotFound>() => {
+                match self.resolve_activity_token(run_key, activity_id).await {
+                    Ok(token) => Ok(token),
+                    Err(_) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// A fast-path run's state; `None` when `run_key` is not one.
     ///
     /// A closed run's completion callbacks are shown as their delivery has
     /// left them ([`crate::callback`]): the run itself keeps them as its close
     /// scheduled them.
     pub async fn load_run(&self, run_key: RunKey) -> Result<Option<WorkflowState>> {
+        Ok(self
+            .load_run_with_history_size(run_key)
+            .await?
+            .map(|(state, _)| state))
+    }
+
+    /// [`FastPath::load_run`], with the encoded size of the history the run
+    /// holds, read with the state.
+    ///
+    /// It is the number the run's workflow tasks record as their history size
+    /// for continue-as-new advice, so `DescribeWorkflowExecution` reports the
+    /// same one, as the existing runtime's store does (`RunHistoryStats`).
+    /// v1.31.0 reads both from one counter of the history persisted
+    /// (`ExecutionStats.HistorySize`, `describeworkflow/api.go:126` @ v1.31.0);
+    /// the bytes differ by encoding, as they do on the existing runtime.
+    pub async fn load_run_with_history_size(
+        &self,
+        run_key: RunKey,
+    ) -> Result<Option<(WorkflowState, i64)>> {
         let Ok(key) = self.key_of(run_key) else {
             return Ok(None);
         };
-        let Some(mut state) = self.read(&key, |c| c.state()).await? else {
+        let (state, history_bytes) = self
+            .read(&key, |c| Ok((c.state()?, c.history_bytes()?)))
+            .await?;
+        let Some(mut state) = state else {
             return Ok(None);
         };
         if callbacks::delivers_callbacks(&state)
@@ -2505,7 +2701,10 @@ impl FastPath {
         {
             state.completion_callbacks = callbacks;
         }
-        Ok(Some(state))
+        Ok(Some((
+            state,
+            i64::try_from(history_bytes).unwrap_or(i64::MAX),
+        )))
     }
 
     /// Whether `run_key` is trying to close ([`WorkflowRun::closing`]).

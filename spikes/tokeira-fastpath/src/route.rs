@@ -358,6 +358,21 @@ impl WorkflowRuntimeApi for FastPathRuntime {
             .await
     }
 
+    async fn force_start_activity_for_completion(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+        identity: tokeira_types::WorkerIdentity,
+        request: RequestContext,
+    ) -> Result<ActivityTaskToken> {
+        let activity_id = activity_id.to_owned();
+        self.detached(move |fast| async move {
+            fast.force_start_activity_for_completion(run_key, &activity_id, identity, request)
+                .await
+        })
+        .await
+    }
+
     async fn cancel_activity_task(
         &self,
         token: ActivityTaskToken,
@@ -1873,7 +1888,13 @@ impl RunRepository for RoutedRunRepository {
 
     async fn load_run_with_stats(&self, run_key: RunKey) -> Result<(LoadedRun, RunHistoryStats)> {
         if self.fast.owns_run(run_key) {
-            return Ok((self.load_run(run_key).await?, RunHistoryStats::default()));
+            return Ok(match self.fast.load_run_with_history_size(run_key).await? {
+                Some((state, history_size_bytes)) => (
+                    LoadedRun::Existing(state),
+                    RunHistoryStats { history_size_bytes },
+                ),
+                None => (LoadedRun::Absent, RunHistoryStats::default()),
+            });
         }
         self.inner.load_run_with_stats(run_key).await
     }

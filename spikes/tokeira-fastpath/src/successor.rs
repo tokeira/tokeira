@@ -6,7 +6,8 @@
 //! timed out) with `new_execution_run_id` set, and the successor is a fresh
 //! run: v1.31.0 starts it in the close's own transaction
 //! (`SetupNewWorkflowForRetryOrCron`, `service/history/workflow/retry.go:155-345`
-//! @ v1.31.0); the fast path starts it right after the close commits.
+//! @ v1.31.0); the fast path starts it right after the close commits, dated
+//! at that start (the reason is at the start, in `backend/cross_run.rs`).
 //!
 //! The decisions follow v1.31.0, not the existing runtime, where the two differ;
 //! each difference is named where it is made. The continue-as-new start is the

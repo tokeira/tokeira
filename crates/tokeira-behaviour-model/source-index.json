@@ -66,6 +66,8 @@
       "line_count": 7310,
       "digest": "9e171741b02a844af661eb480af7d5411344533a2ee9178bdcd52e09f5d350c2",
       "ranges": {
+        "1691-1707": "26d4a47a8e909e9fc5896c6627ff0d7c1b32ed5766334067e5183ebef122725d",
+        "1717-1754": "886af0e434986cc6152d9d392aecbdd1e7dea9bb61d33d1d50664216dfe4de15",
         "6184-6197": "66b75838b930bccb28189b678df3b7eb115c81fa5632754fdc995bea7aee9b61"
       }
     },
@@ -92,6 +94,13 @@
       "ranges": {
         "81-88": "3df9924990eda52dbf78d16b80344a7843217c08fc2cb3db782352f4ae6fafa3",
         "90-107": "3a182a41d4e07ba6a9412677b5344caafc1dfb8b1b18d9ea1ab8a6445babcae7"
+      }
+    },
+    "service/history/api/respondactivitytaskcompleted/api.go": {
+      "line_count": 148,
+      "digest": "9d333f3ea4323108213968fcfbb88e4d15d74cd2ff5d7816cf8602a5c2fe1915",
+      "ranges": {
+        "49-128": "65b61eacb021c1e6d772fbcd13fc912fbf2b74ee9049c1907e9096b900681473"
       }
     },
     "service/history/api/respondactivitytaskfailed/api.go": {

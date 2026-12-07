@@ -404,6 +404,28 @@ pub struct DedupeReceipt {
     pub applied: AppliedRun,
 }
 
+/// Pending activity identity and start state at the returned run version.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityImage {
+    /// Schedule identity distinguishes reuse of the same public activity ID.
+    pub scheduled: i64,
+    /// Includes the buffered-start sentinel while a workflow task is running.
+    pub started: Option<i64>,
+}
+
+/// Activity and workflow-task projections of a returned state, without a history read.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityRunImage {
+    /// Pending activities ordered by public ID, independent of host iteration.
+    pub pending: std::collections::BTreeMap<String, ActivityImage>,
+    /// Assigned plus buffered events; buffering must not hide a partial effect.
+    pub events: i64,
+    /// Pending workflow task's schedule identity, if one exists.
+    pub workflow_task: Option<i64>,
+}
+
 /// Public fields from the exact returned image, used to bind transaction roles.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunImage {
@@ -421,6 +443,10 @@ pub struct RunImage {
     pub reset_run_id: Option<tokeira_types::RunId>,
     /// Accepted signals, including signal-with-start's initial signal.
     pub signal_count: u64,
+    /// Absent in older traces; a contract needing this evidence must fail closed.
+    #[cfg(feature = "test-support")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<ActivityRunImage>,
 }
 
 /// Completion recorded before control returns to the caller.

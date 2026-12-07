@@ -747,6 +747,51 @@
       }
     },
     {
+      "rule": "atomicity.activity-completion-by-id",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-runtime/src/runtime/activity.rs",
+          "item": "complete_activity_task_inner"
+        },
+        {
+          "path": "crates/tokeira-runtime/src/runtime/activity.rs",
+          "item": "force_start_activity_for_completion_inner"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/activity_contracts.rs",
+          "name": "cluster::tests::activity_contracts::model_activity_completion_by_id_describe"
+        },
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/activity_contracts.rs",
+          "name": "cluster::tests::activity_contracts::model_activity_completion_by_id_failure"
+        },
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/activity_contracts.rs",
+          "name": "cluster::tests::activity_contracts::model_activity_completion_by_id_refused"
+        }
+      ],
+      "rpcs": [
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCompletedById"
+      ],
+      "verdict": "differs, ignored with reason",
+      "reason": "differs from v1.31.0: completion by ID splits the fabricated start from completion; a describe observes the gap, failure by ID acts in it, or refused completion leaves only the start. Gap: paused workflows and buffered completions are not compared.",
+      "fix_commit": null,
+      "run": {
+        "rule_digest": "0d157361b1bdd69b078243bbdfafb71dcdd218e282d9f7f51e7dc4ffc1b84401",
+        "junit_digest": "366c19df64e5e433842c3103acea5df202348399ab73b626acbdfd7572edd195",
+        "tests": {
+          "tokeira-behaviour-harness::cluster::tests::activity_contracts::model_activity_completion_by_id_describe": "failed",
+          "tokeira-behaviour-harness::cluster::tests::activity_contracts::model_activity_completion_by_id_failure": "failed",
+          "tokeira-behaviour-harness::cluster::tests::activity_contracts::model_activity_completion_by_id_refused": "failed"
+        }
+      }
+    },
+    {
       "rule": "atomicity.reset",
       "counterparts": [
         {

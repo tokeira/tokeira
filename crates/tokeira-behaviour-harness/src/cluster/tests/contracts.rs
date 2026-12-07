@@ -123,7 +123,12 @@ fn replacement_case(signalled: bool, legacy: bool, competition: u8) -> ReplayCas
     ReplayCase::new(scenario, 321)
 }
 
-async fn compare_replacement(signalled: bool, competition: u8, choices: &[u32]) {
+async fn compare_replacement(
+    signalled: bool,
+    competition: u8,
+    choices: &[u32],
+) -> Vec<exploration::Run> {
+    let mut runs = Vec::new();
     let mut differences = Vec::new();
     for legacy in [false, true] {
         let mut case = replacement_case(signalled, legacy, competition);
@@ -158,39 +163,174 @@ async fn compare_replacement(signalled: bool, competition: u8, choices: &[u32]) 
         } else {
             assert!(run.result.is_ok(), "{:?}", run.result);
         }
+        runs.push(run);
     }
     assert!(differences.is_empty(), "{}", differences.join("\n"));
+    runs
 }
 
 #[tokio::test(start_paused = true)]
-#[ignore = "differs from v1.31.0: replacement is split; a describe sees the gap, a competing start claims the workflow ID, or refused creation leaves termination applied. Gap: eager delivery and additional workflow-ID races are not compared."]
 async fn model_start_replacement_describe() {
-    compare_replacement(false, 0, &[0, 0, 0, 0, 0, 0, 1, 1, 0, 0]).await;
+    for (choices, before) in [
+        (&[0, 0, 0, 1, 1][..], true),
+        (&[0, 0, 0, 1, 0, 1][..], false),
+    ] {
+        for run in compare_replacement(false, 0, choices).await {
+            assert!(adjacent_replacement_read(&run, before));
+        }
+    }
 }
 #[tokio::test(start_paused = true)]
-#[ignore = "differs from v1.31.0: replacement is split; a describe sees the gap, a competing start claims the workflow ID, or refused creation leaves termination applied. Gap: eager delivery and additional workflow-ID races are not compared."]
 async fn model_start_replacement_contender() {
-    compare_replacement(false, 1, &[0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0]).await;
+    for (choices, before) in [
+        (&[0, 0, 0, 1, 1][..], true),
+        (&[0, 0, 0, 1, 0, 1, 0][..], false),
+    ] {
+        for run in compare_replacement(false, 1, choices).await {
+            assert!(adjacent_replacement_read(&run, before));
+        }
+    }
 }
 #[tokio::test(start_paused = true)]
-#[ignore = "differs from v1.31.0: replacement is split; a describe sees the gap, a competing start claims the workflow ID, or refused creation leaves termination applied. Gap: eager delivery and additional workflow-ID races are not compared."]
 async fn model_start_replacement_refused() {
     compare_replacement(false, 2, &[]).await;
 }
 #[tokio::test(start_paused = true)]
-#[ignore = "differs from v1.31.0: signalled replacement is split; a describe sees the gap, a competing start claims the workflow ID, or refused creation leaves termination applied. Gap: additional signal payload and workflow-ID races are not compared."]
 async fn model_signal_with_start_replacement_describe() {
-    compare_replacement(true, 0, &[0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0]).await;
+    for (choices, before) in [
+        (&[0, 0, 0, 1, 1][..], true),
+        (&[0, 0, 0, 1, 0, 1][..], false),
+    ] {
+        for run in compare_replacement(true, 0, choices).await {
+            assert!(adjacent_replacement_read(&run, before));
+        }
+    }
 }
 #[tokio::test(start_paused = true)]
-#[ignore = "differs from v1.31.0: signalled replacement is split; a describe sees the gap, a competing start claims the workflow ID, or refused creation leaves termination applied. Gap: additional signal payload and workflow-ID races are not compared."]
 async fn model_signal_with_start_replacement_contender() {
-    compare_replacement(true, 1, &[0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0]).await;
+    for (choices, before) in [
+        (&[0, 0, 0, 1, 1][..], true),
+        (&[0, 0, 0, 1, 0, 1, 0, 0][..], false),
+    ] {
+        for run in compare_replacement(true, 1, choices).await {
+            assert!(adjacent_replacement_read(&run, before));
+        }
+    }
 }
 #[tokio::test(start_paused = true)]
-#[ignore = "differs from v1.31.0: signalled replacement is split; a describe sees the gap, a competing start claims the workflow ID, or refused creation leaves termination applied. Gap: additional signal payload and workflow-ID races are not compared."]
 async fn model_signal_with_start_replacement_refused() {
     compare_replacement(true, 2, &[]).await;
+}
+
+// Adjacency is checked against actual completed store operations, so a change
+// to scheduling points cannot silently turn a retained vector into a serial case.
+fn adjacent_replacement_read(run: &exploration::Run, before: bool) -> bool {
+    let checked = run.witness.as_ref().unwrap();
+    let owner = &checked.contracts[0].owner;
+    let commit = checked
+        .commits
+        .iter()
+        .find(|c| &c.owner == owner && c.receipt.applied_runs.len() == 2)
+        .unwrap();
+    let completions: Vec<_> = run
+        .trace
+        .iter()
+        .enumerate()
+        .filter_map(|(at, event)| match event {
+            Event::Complete { call, .. } => Some((at, call)),
+            _ => None,
+        })
+        .collect();
+    let index = completions
+        .iter()
+        .position(|(at, _)| *at == commit.at)
+        .unwrap();
+    let neighbor = if before {
+        index.checked_sub(1)
+    } else {
+        Some(index + 1)
+    };
+    neighbor
+        .and_then(|n| completions.get(n))
+        .is_some_and(|(_, call)| {
+            matches!(call.method.as_str(), "load_run" | "load_run_with_stats")
+                && call.origin != commit.call.origin
+        })
+}
+
+// The bound walks every retained leaf even after finding both adjacent reads.
+#[allow(clippy::print_stderr)]
+async fn find_replacement_schedules(signalled: bool, competition: u8) {
+    let began = std::time::Instant::now();
+    let mut case = replacement_case(signalled, false, competition);
+    let mut leaves = 0;
+    let mut adjacent = [None, None];
+    for _ in 0..1000 {
+        let run = exploration::replay(&case).await.unwrap();
+        assert!(
+            run.witness.is_ok(),
+            "choices {:?}: {:?}",
+            run.case.choices,
+            run.witness
+        );
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        leaves += 1;
+        for (slot, before) in adjacent.iter_mut().zip([true, false]) {
+            if slot.is_none() && adjacent_replacement_read(&run, before) {
+                *slot = Some(run.case.choices.clone());
+            }
+        }
+        let widths: Vec<_> = run
+            .trace
+            .iter()
+            .filter_map(|e| match e {
+                Event::Decision { runnable, .. } if runnable.len() > 1 => Some(runnable.len()),
+                _ => None,
+            })
+            .collect();
+        let mut next = run.case.choices;
+        let Some(branch) = next
+            .iter()
+            .zip(&widths)
+            .rposition(|(&choice, &width)| choice as usize + 1 < width)
+        else {
+            break;
+        };
+        next.truncate(branch + 1);
+        next[branch] += 1;
+        case.choices = next;
+    }
+    eprintln!(
+        "signalled={signalled}; competition={competition}; leaves={leaves}; elapsed={:?}; before={:?}; after={:?}",
+        began.elapsed(),
+        adjacent[0],
+        adjacent[1]
+    );
+    assert!(adjacent.iter().all(Option::is_some));
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "local bounded checks of start replacement and describe schedules"]
+async fn find_start_replacement_describe_schedules() {
+    find_replacement_schedules(false, 0).await;
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "local bounded checks of start replacement and contender schedules"]
+async fn find_start_replacement_contender_schedules() {
+    find_replacement_schedules(false, 1).await;
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "local bounded checks of signal-with-start replacement and describe schedules"]
+async fn find_signal_with_start_replacement_describe_schedules() {
+    find_replacement_schedules(true, 0).await;
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "local bounded checks of signal-with-start replacement and contender schedules"]
+async fn find_signal_with_start_replacement_contender_schedules() {
+    find_replacement_schedules(true, 1).await;
 }
 
 #[tokio::test(start_paused = true)]

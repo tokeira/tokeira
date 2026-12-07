@@ -3370,7 +3370,7 @@
         },
         {
           "file": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
-          "function": "terminate_existing_for_conflict",
+          "function": "replace_running_run",
           "decisions": [
             "atomicity.start-replacement",
             "atomicity.signal-with-start-replacement"
@@ -3381,6 +3381,15 @@
           "file": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
           "function": "signal_with_start_workflow",
           "decisions": [
+            "atomicity.signal-with-start-replacement"
+          ],
+          "reason": "Comparisons execute in the harness package; a mutation run of this function's package does not execute them."
+        },
+        {
+          "file": "crates/tokeira-runtime/src/lane.rs",
+          "function": "handle_message_with_replacement",
+          "decisions": [
+            "atomicity.start-replacement",
             "atomicity.signal-with-start-replacement"
           ],
           "reason": "Comparisons execute in the harness package; a mutation run of this function's package does not execute them."

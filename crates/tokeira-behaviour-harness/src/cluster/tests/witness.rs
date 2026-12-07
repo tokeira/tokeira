@@ -236,6 +236,51 @@ async fn atomic_pair_loses_neither_declared_participant() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn guarded_pair_acknowledgement_requires_run_receipts() {
+    let continuation = command::Command {
+        command_type: CommandType::ContinueAsNewWorkflowExecution as i32,
+        attributes: Some(
+            command::command::Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(
+                command::ContinueAsNewWorkflowExecutionCommandAttributes::default(),
+            ),
+        ),
+        ..Default::default()
+    };
+    let run = recorded(vec![
+        start("run"),
+        poll("workflow", TaskKind::Workflow),
+        settled("workflow"),
+        respond("workflow", vec![continuation]),
+    ])
+    .await;
+    let mut trace = run.trace;
+    for event in &mut trace {
+        if let Event::Enter(call) | Event::Complete { call, .. } = event
+            && call.method == "commit_transition_pair"
+        {
+            call.method = "commit_outbound_transition_pair".into();
+        }
+    }
+    check(&trace).unwrap();
+    let receipt = trace
+        .iter_mut()
+        .find_map(|event| match event {
+            Event::Complete { call, completion }
+                if call.method == "commit_outbound_transition_pair" =>
+            {
+                Some(completion)
+            }
+            _ => None,
+        })
+        .expect("the guarded pair must acknowledge both runs");
+    assert_eq!(receipt.outcome, StoreOutcome::Applied);
+    assert_eq!(receipt.declared_runs.len(), 2);
+    assert_eq!(receipt.applied_runs.len(), 2);
+    receipt.applied_runs.clear();
+    reject_as(&trace, WitnessRule::AcknowledgedEffect);
+}
+
+#[tokio::test(start_paused = true)]
 async fn missing_origins_receipts_and_held_dispositions_are_witness_errors() {
     let run = recorded(vec![start("run")]).await;
     let commits = applications(&run.trace);

@@ -39,9 +39,12 @@ need not be current. All public changes share one admissible point; errors admit
 none or an unknown all-or-none outcome. These rules are source-only because a
 recording cannot observe the parts of one transaction.
 The implementation comparisons now cover atomic unstarted completion by ID and
-refusal of incompatible policy pairs. Start and signal-with-start replacement
-comparisons still record split-commit differences. Other known differences remain
-equal-deadline timer-ID and activity-ID ordering, and selecting the first branch
+refusal of incompatible policy pairs, plus atomic start and signal-with-start
+replacement with adjacent reads, contenders and pre-apply refusals. A replacement
+pair refused solely for transaction size falls back to separate termination and
+creation commits, allowing a gap before the successor is current; these comparisons
+do not exercise that exception. Child-start replacement uses a source-guarded pair with the same size exception
+and is covered by runtime and storage tests; it has no harness comparison. Other known differences remain equal-deadline timer-ID and activity-ID ordering, and selecting the first branch
 when several select branches are ready together in scheduled stacks.
 
 `rules.json` records the ordered branches, their input domains and observable

@@ -828,15 +828,29 @@
       "rule": "atomicity.signal-with-start-replacement",
       "counterparts": [
         {
-          "path": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
-          "item": "signal_with_start_workflow"
+          "path": "crates/tokeira-runtime/src/lane.rs",
+          "item": "handle_message_with_replacement"
         },
         {
           "path": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
-          "item": "terminate_existing_for_conflict"
+          "item": "replace_running_run"
+        },
+        {
+          "path": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+          "item": "signal_with_start_workflow"
         }
       ],
       "tests": [
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
+          "name": "cluster::tests::contracts::model_signal_with_start_legacy_reuse_with_explicit_conflict"
+        },
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
+          "name": "cluster::tests::contracts::model_signal_with_start_reject_duplicate_with_terminate_existing"
+        },
         {
           "crate_name": "tokeira-behaviour-harness",
           "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
@@ -856,16 +870,18 @@
       "rpcs": [
         "/temporal.api.workflowservice.v1.WorkflowService/SignalWithStartWorkflowExecution"
       ],
-      "verdict": "differs, ignored with reason",
-      "reason": "differs from v1.31.0: signalled replacement is split; a describe sees the gap, a competing start claims the workflow ID, or refused creation leaves termination applied. Gap: additional signal payload and workflow-ID races are not compared.",
-      "fix_commit": null,
+      "verdict": "differed and fixed",
+      "reason": "Signalled replacement formerly committed termination separately from creation. Comparisons now admit one complete effect with adjacent describe and contender operations, and no effect on pre-apply refusal; both incompatible policy pairs are refused before persistence. Gap: a pair refused solely for transaction size falls back to separate termination and creation commits, which can expose the closed incumbent before its successor is current. Additional signal payload and workflow-ID races, and live DSQL are not compared.",
+      "fix_commit": "8810dcf7",
       "run": {
         "rule_digest": "fdada3848f73c2feda15f251163c999c956cb3dc15e4b7bbb3419b3e4113564c",
-        "junit_digest": "000584fff1de708c1e637e5c0fd7afd164e346db57cbddaa1fe1ae93a1acfb52",
+        "junit_digest": "5f8c22674524be6ca6e2494b1a4cf2ecac6cec18b31e492aa6a120b529f8bd83",
         "tests": {
-          "tokeira-behaviour-harness::cluster::tests::contracts::model_signal_with_start_replacement_contender": "failed",
-          "tokeira-behaviour-harness::cluster::tests::contracts::model_signal_with_start_replacement_describe": "failed",
-          "tokeira-behaviour-harness::cluster::tests::contracts::model_signal_with_start_replacement_refused": "failed"
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_signal_with_start_legacy_reuse_with_explicit_conflict": "passed",
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_signal_with_start_reject_duplicate_with_terminate_existing": "passed",
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_signal_with_start_replacement_contender": "passed",
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_signal_with_start_replacement_describe": "passed",
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_signal_with_start_replacement_refused": "passed"
         }
       }
     },
@@ -873,15 +889,24 @@
       "rule": "atomicity.start-replacement",
       "counterparts": [
         {
-          "path": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
-          "item": "start_workflow_with_policy_at_callback_limit"
+          "path": "crates/tokeira-runtime/src/lane.rs",
+          "item": "handle_message_with_replacement"
         },
         {
           "path": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
-          "item": "terminate_existing_for_conflict"
+          "item": "replace_running_run"
+        },
+        {
+          "path": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+          "item": "start_workflow_with_policy_at_callback_limit"
         }
       ],
       "tests": [
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
+          "name": "cluster::tests::contracts::model_reject_duplicate_with_terminate_existing"
+        },
         {
           "crate_name": "tokeira-behaviour-harness",
           "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
@@ -896,21 +921,28 @@
           "crate_name": "tokeira-behaviour-harness",
           "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
           "name": "cluster::tests::contracts::model_start_replacement_refused"
+        },
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/property9.rs",
+          "name": "cluster::tests::property9::model_legacy_reuse_with_explicit_conflict"
         }
       ],
       "rpcs": [
         "/temporal.api.workflowservice.v1.WorkflowService/StartWorkflowExecution"
       ],
-      "verdict": "differs, ignored with reason",
-      "reason": "differs from v1.31.0: replacement is split; a describe sees the gap, a competing start claims the workflow ID, or refused creation leaves termination applied. Gap: eager delivery and additional workflow-ID races are not compared.",
-      "fix_commit": null,
+      "verdict": "differed and fixed",
+      "reason": "Replacement formerly committed termination separately from creation. Comparisons now admit one complete effect with adjacent describe and contender operations, and no effect on pre-apply refusal; both incompatible policy pairs are refused before persistence. Gap: a pair refused solely for transaction size falls back to separate termination and creation commits, which can expose the closed incumbent before its successor is current. Eager delivery, update-with-start, additional workflow-ID races and live DSQL are not compared.",
+      "fix_commit": "8810dcf7",
       "run": {
         "rule_digest": "656d990e96fd01e9b54464bba1d9d79de8283eb6f1227d45fc67ce99c2e24b0a",
-        "junit_digest": "000584fff1de708c1e637e5c0fd7afd164e346db57cbddaa1fe1ae93a1acfb52",
+        "junit_digest": "5f8c22674524be6ca6e2494b1a4cf2ecac6cec18b31e492aa6a120b529f8bd83",
         "tests": {
-          "tokeira-behaviour-harness::cluster::tests::contracts::model_start_replacement_contender": "failed",
-          "tokeira-behaviour-harness::cluster::tests::contracts::model_start_replacement_describe": "failed",
-          "tokeira-behaviour-harness::cluster::tests::contracts::model_start_replacement_refused": "failed"
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_reject_duplicate_with_terminate_existing": "passed",
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_start_replacement_contender": "passed",
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_start_replacement_describe": "passed",
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_start_replacement_refused": "passed",
+          "tokeira-behaviour-harness::cluster::tests::property9::model_legacy_reuse_with_explicit_conflict": "passed"
         }
       }
     }

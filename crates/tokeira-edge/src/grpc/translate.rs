@@ -1124,6 +1124,27 @@ pub fn activity_id_policy_to_chasm(
     })
 }
 
+fn validate_workflow_id_policies(reuse: i32, conflict: i32) -> Result<(), ProtoConversionError> {
+    // The frontend validates raw values before history migrates legacy reuse;
+    // otherwise migration silently discards an explicitly supplied conflict policy
+    // (service/frontend/workflow_handler.go:6184-6197, errors.go:70-71 @ v1.31.0).
+    if reuse == enums::WorkflowIdReusePolicy::TerminateIfRunning as i32
+        && conflict != enums::WorkflowIdConflictPolicy::Unspecified as i32
+    {
+        return Err(ProtoConversionError::InvalidArgument(
+            "Invalid WorkflowIDReusePolicy: WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING cannot be used together with a WorkflowIDConflictPolicy".to_string(),
+        ));
+    }
+    if reuse == enums::WorkflowIdReusePolicy::RejectDuplicate as i32
+        && conflict == enums::WorkflowIdConflictPolicy::TerminateExisting as i32
+    {
+        return Err(ProtoConversionError::InvalidArgument(
+            "Invalid WorkflowIDReusePolicy: WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE cannot be used together with WorkflowIdConflictPolicy WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn migrate_reuse_policy(
     reuse: &mut tokeira_kernel::WorkflowIdReusePolicy,
     conflict: &mut tokeira_kernel::WorkflowIdConflictPolicy,
@@ -1439,6 +1460,14 @@ pub fn start_request_to_edge(
         ))?;
     reject_internal_per_ns_task_queue(&task_queue.name)?;
 
+    let cron_schedule = non_empty(req.cron_schedule);
+    validate_client_cron_schedule(cron_schedule.as_deref())?;
+    // Start validates cron and task queue before policy compatibility
+    // (service/frontend/workflow_handler.go:622-650 @ v1.31.0).
+    validate_workflow_id_policies(
+        req.workflow_id_reuse_policy,
+        req.workflow_id_conflict_policy,
+    )?;
     let mut conflict_policy = extract_conflict_policy(req.workflow_id_conflict_policy);
     let mut reuse_policy = extract_reuse_policy(req.workflow_id_reuse_policy);
     migrate_reuse_policy(
@@ -1447,8 +1476,6 @@ pub fn start_request_to_edge(
         req.workflow_id_reuse_policy,
     );
 
-    let cron_schedule = non_empty(req.cron_schedule);
-    validate_client_cron_schedule(cron_schedule.as_deref())?;
     let completion_callback_limit = validate_completion_callbacks(&req.completion_callbacks)?;
     validate_links(&collect_admission_links(
         &req.links,
@@ -5024,8 +5051,14 @@ pub fn signal_with_start_request_to_edge(
             "SignalWithStartWorkflowExecutionRequest.task_queue",
         ))?;
     reject_internal_per_ns_task_queue(&task_queue.name)?;
-    validate_links(&req.links)?;
 
+    // Signal-with-start checks compatibility before rejecting FAIL or checking
+    // cron (service/frontend/workflow_handler.go:2324-2338 @ v1.31.0).
+    validate_workflow_id_policies(
+        req.workflow_id_reuse_policy,
+        req.workflow_id_conflict_policy,
+    )?;
+    validate_links(&req.links)?;
     if matches!(
         enums::WorkflowIdConflictPolicy::try_from(req.workflow_id_conflict_policy).ok(),
         Some(enums::WorkflowIdConflictPolicy::Fail)
@@ -10745,6 +10778,102 @@ mod tests {
             namespace: "default".to_string(),
             operations,
             ..Default::default()
+        }
+    }
+
+    fn incompatible_workflow_policies() -> Vec<(i32, i32, &'static str)> {
+        let legacy = "Invalid WorkflowIDReusePolicy: WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING cannot be used together with a WorkflowIDConflictPolicy";
+        let reject = "Invalid WorkflowIDReusePolicy: WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE cannot be used together with WorkflowIdConflictPolicy WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING";
+        vec![
+            (3, 3, reject),
+            (4, 1, legacy),
+            (4, 2, legacy),
+            (4, 3, legacy),
+            (4, 99, legacy),
+        ]
+    }
+
+    #[test]
+    fn start_rejects_incompatible_workflow_policies() {
+        for (reuse, conflict, message) in incompatible_workflow_policies() {
+            let mut request = multi_op_start("wf");
+            request.workflow_id_reuse_policy = reuse;
+            request.workflow_id_conflict_policy = conflict;
+            let error = start_request_to_edge(request).expect_err("incompatible raw policies");
+            assert_eq!(error.to_string(), message);
+        }
+    }
+
+    #[test]
+    fn signal_with_start_rejects_incompatible_workflow_policies() {
+        for (reuse, conflict, message) in incompatible_workflow_policies() {
+            let error = signal_with_start_request_to_edge(
+                workflowservice::SignalWithStartWorkflowExecutionRequest {
+                    task_queue: multi_op_start("wf").task_queue,
+                    workflow_id_reuse_policy: reuse,
+                    workflow_id_conflict_policy: conflict,
+                    ..Default::default()
+                },
+            )
+            .expect_err("incompatible raw policies");
+            assert_eq!(error.to_string(), message);
+        }
+    }
+
+    #[test]
+    fn multi_operation_rejects_incompatible_workflow_policies_with_start_detail() {
+        for (reuse, conflict, message) in incompatible_workflow_policies() {
+            let mut start = multi_op_start("wf");
+            start.workflow_id_reuse_policy = reuse;
+            start.workflow_id_conflict_policy = conflict;
+            let error = multi_operation_request_to_edge(multi_op_request(
+                Some(start),
+                Some(multi_op_update("wf")),
+            ))
+            .expect_err("incompatible raw policies");
+            let status = multi_operation_request_error_to_status(error);
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(status.message(), "Update-with-Start could not be executed.");
+            let rpc_status = RpcStatus::decode(status.details()).unwrap();
+            let failure = errordetails_proto::MultiOperationExecutionFailure::decode(
+                rpc_status.details[0].value.as_slice(),
+            )
+            .unwrap();
+            assert_eq!(failure.statuses[0].code, Code::InvalidArgument as i32);
+            assert_eq!(failure.statuses[0].message, message);
+            assert_eq!(failure.statuses[1].code, Code::Aborted as i32);
+            assert_eq!(failure.statuses[1].message, "Operation was aborted.");
+        }
+    }
+
+    #[test]
+    fn unspecified_conflict_preserves_legacy_reuse_migration() {
+        let mut start = multi_op_start("wf");
+        start.workflow_id_reuse_policy = enums::WorkflowIdReusePolicy::TerminateIfRunning as i32;
+        let plain = start_request_to_edge(start.clone()).unwrap();
+        let multi = multi_operation_request_to_edge(multi_op_request(
+            Some(start.clone()),
+            Some(multi_op_update("wf")),
+        ))
+        .unwrap();
+        let signal = signal_with_start_request_to_edge(
+            workflowservice::SignalWithStartWorkflowExecutionRequest {
+                task_queue: start.task_queue,
+                workflow_id_reuse_policy: start.workflow_id_reuse_policy,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (reuse, conflict) in [
+            (plain.reuse_policy, plain.conflict_policy),
+            (multi.start.reuse_policy, multi.start.conflict_policy),
+            (signal.reuse_policy, signal.conflict_policy),
+        ] {
+            assert_eq!(reuse, tokeira_kernel::WorkflowIdReusePolicy::AllowDuplicate);
+            assert_eq!(
+                conflict,
+                tokeira_kernel::WorkflowIdConflictPolicy::TerminateExisting
+            );
         }
     }
 

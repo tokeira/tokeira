@@ -151,13 +151,6 @@ pub enum EdgeError {
         activity_id: String,
     },
 
-    #[error("activity has not started: {namespace}/{workflow_id}/{activity_id}")]
-    ActivityNotStarted {
-        namespace: String,
-        workflow_id: String,
-        activity_id: String,
-    },
-
     #[error("workflow already started: {namespace}/{workflow_id} ({run_id})")]
     WorkflowAlreadyStarted {
         namespace: String,
@@ -253,7 +246,6 @@ impl EdgeError {
             | EdgeError::WorkflowNotFound { .. }
             | EdgeError::ActivityNotFound { .. }
             | EdgeError::BatchOperationNotFound { .. } => StatusCode::NOT_FOUND,
-            EdgeError::ActivityNotStarted { .. } => StatusCode::PRECONDITION_FAILED,
             EdgeError::WorkflowAlreadyStarted { .. }
             | EdgeError::WorkflowStartRejected { .. }
             | EdgeError::BatchOperationAlreadyExists { .. } => StatusCode::CONFLICT,
@@ -304,7 +296,6 @@ impl EdgeError {
             EdgeError::NamespaceAlreadyExists(_) => "namespace_already_exists",
             EdgeError::WorkflowNotFound { .. } => "workflow_not_found",
             EdgeError::ActivityNotFound { .. } => "activity_not_found",
-            EdgeError::ActivityNotStarted { .. } => "activity_not_started",
             EdgeError::WorkflowAlreadyStarted { .. } => "workflow_already_started",
             EdgeError::WorkflowStartRejected { .. } => "workflow_already_started",
             EdgeError::ActivityExecutionAlreadyStarted { .. } => {

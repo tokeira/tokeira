@@ -167,7 +167,9 @@ impl BasicKernel {
     }
 }
 
-fn append_transition(target: &mut Transition, next: Transition) {
+// Compound commands keep the first sequence fence while preserving every effect
+// in event order; callers collapse the final sequence to that single commit.
+pub(super) fn append_transition(target: &mut Transition, next: Transition) {
     target.next_state = next.next_state;
     target.history_events.extend(next.history_events);
     target.event_principals.extend(next.event_principals);

@@ -95,6 +95,8 @@ mod activity_backlog_tests;
 #[cfg(test)]
 mod activity_cancel_retry_tests;
 #[cfg(test)]
+mod activity_completion_by_id_tests;
+#[cfg(test)]
 mod activity_deadline_tests;
 #[cfg(test)]
 mod activity_queue_home_delivery_exploration_tests;

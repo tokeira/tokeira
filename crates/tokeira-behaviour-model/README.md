@@ -38,6 +38,11 @@ the current, base, created and activity-containing runs. The activity-containing
 need not be current. All public changes share one admissible point; errors admit
 none or an unknown all-or-none outcome. These rules are source-only because a
 recording cannot observe the parts of one transaction.
+The implementation comparisons now cover atomic unstarted completion by ID and
+refusal of incompatible policy pairs. Start and signal-with-start replacement
+comparisons still record split-commit differences. Other known differences remain
+equal-deadline timer-ID and activity-ID ordering, and selecting the first branch
+when several select branches are ready together in scheduled stacks.
 
 `rules.json` records the ordered branches, their input domains and observable
 outputs, and evidence for every branch. Ordinary rules await corpus calibration;

@@ -3403,15 +3403,15 @@
         },
         {
           "file": "crates/tokeira-runtime/src/runtime/activity.rs",
-          "function": "complete_activity_task_inner",
+          "function": "complete_unstarted_activity_by_id",
           "decisions": [
             "atomicity.activity-completion-by-id"
           ],
           "reason": "Comparisons execute in the harness package; a mutation run of this function's package does not execute them."
         },
         {
-          "file": "crates/tokeira-runtime/src/runtime/activity.rs",
-          "function": "force_start_activity_for_completion_inner",
+          "file": "crates/tokeira-runtime/src/lane.rs",
+          "function": "handle_message_with_successor",
           "decisions": [
             "atomicity.activity-completion-by-id"
           ],

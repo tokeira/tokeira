@@ -81,13 +81,6 @@ impl From<EdgeError> for Status {
                 workflow_id,
                 activity_id,
             } => Status::not_found(format!("{namespace}/{workflow_id}/{activity_id}")),
-            EdgeError::ActivityNotStarted {
-                namespace,
-                workflow_id,
-                activity_id,
-            } => Status::failed_precondition(format!(
-                "{namespace}/{workflow_id}/{activity_id} has not started"
-            )),
             EdgeError::WorkflowAlreadyStarted {
                 namespace,
                 workflow_id,
@@ -542,14 +535,6 @@ mod tests {
                     activity_id: "act".to_string(),
                 },
                 Code::NotFound,
-            ),
-            (
-                EdgeError::ActivityNotStarted {
-                    namespace: "default".to_string(),
-                    workflow_id: "wf".to_string(),
-                    activity_id: "act".to_string(),
-                },
-                Code::FailedPrecondition,
             ),
             (
                 EdgeError::WorkflowAlreadyStarted {

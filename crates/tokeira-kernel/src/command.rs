@@ -97,6 +97,8 @@ pub enum Command {
     ResetSticky(ResetStickyRequest),
     /// An activity reached a terminal state.
     ActivityResolved(ActivityResolvedRequest),
+    /// A by-ID completion can also start an activity that no worker started.
+    ActivityCompletedById(ActivityCompletedByIdRequest),
     /// A child workflow start was confirmed or failed.
     ChildStartConfirmed(ChildStartConfirmedRequest),
     /// A child workflow reached a terminal state.
@@ -1865,6 +1867,21 @@ pub struct ActivityResolvedRequest {
     /// Authenticated request context for worker-authored event attribution.
     pub request: RequestContext,
     /// Wall-clock time the command was accepted.
+    pub now: OffsetDateTime,
+}
+
+/// By-ID completion, whose fabricated start and terminal result share one commit.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActivityCompletedByIdRequest {
+    /// Pending activity selected by its workflow-local identifier.
+    pub activity_id: String,
+    /// Successful result returned to the workflow.
+    pub result: tokeira_types::Payloads,
+    /// Caller identity, also used for a fabricated start.
+    pub worker_identity: Option<WorkerIdentity>,
+    /// Authenticated request and deduplication identity.
+    pub request: RequestContext,
+    /// Clock supplied by the runtime for both events.
     pub now: OffsetDateTime,
 }
 

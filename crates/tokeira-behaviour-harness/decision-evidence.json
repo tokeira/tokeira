@@ -167,7 +167,7 @@
         "/temporal.api.workflowservice.v1.WorkflowService/UpdateActivityOptions"
       ],
       "verdict": "differed and fixed",
-      "reason": "Submillisecond retry intervals lost nanosecond precision. Gaps: generated coefficients are restricted to 1–3; negative/NaN coefficients and every overflow boundary are not directly compared.",
+      "reason": "Submillisecond retry intervals lost nanosecond precision. Gaps: generated coefficients are restricted to 1\u20133; negative/NaN coefficients and every overflow boundary are not directly compared.",
       "fix_commit": "b68c7a86",
       "run": {
         "rule_digest": "b4871dac963ba8a5c2ecf5976c19384259a5ccdee17dd465d2e3dba27fa177c4",
@@ -750,12 +750,12 @@
       "rule": "atomicity.activity-completion-by-id",
       "counterparts": [
         {
-          "path": "crates/tokeira-runtime/src/runtime/activity.rs",
-          "item": "complete_activity_task_inner"
+          "path": "crates/tokeira-runtime/src/lane.rs",
+          "item": "handle_message_with_successor"
         },
         {
           "path": "crates/tokeira-runtime/src/runtime/activity.rs",
-          "item": "force_start_activity_for_completion_inner"
+          "item": "complete_unstarted_activity_by_id"
         }
       ],
       "tests": [
@@ -778,16 +778,16 @@
       "rpcs": [
         "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCompletedById"
       ],
-      "verdict": "differs, ignored with reason",
-      "reason": "differs from v1.31.0: completion by ID splits the fabricated start from completion; a describe observes the gap, failure by ID acts in it, or refused completion leaves only the start. Gap: paused workflows and buffered completions are not compared.",
-      "fix_commit": null,
+      "verdict": "differed and fixed",
+      "reason": "Completion by ID formerly committed a fabricated start separately from completion. Comparisons now admit one complete effect under overlapping describe and failure calls, and no effect on pre-apply refusal. Gap: paused workflows and buffered completions are covered by runtime tests, not these comparisons; live DSQL is not compared.",
+      "fix_commit": "1781bae2",
       "run": {
         "rule_digest": "0d157361b1bdd69b078243bbdfafb71dcdd218e282d9f7f51e7dc4ffc1b84401",
-        "junit_digest": "366c19df64e5e433842c3103acea5df202348399ab73b626acbdfd7572edd195",
+        "junit_digest": "d4320510933248576e4e234f1eaf5b08ea6a1b7a48cc53ba6814393e47528d03",
         "tests": {
-          "tokeira-behaviour-harness::cluster::tests::activity_contracts::model_activity_completion_by_id_describe": "failed",
-          "tokeira-behaviour-harness::cluster::tests::activity_contracts::model_activity_completion_by_id_failure": "failed",
-          "tokeira-behaviour-harness::cluster::tests::activity_contracts::model_activity_completion_by_id_refused": "failed"
+          "tokeira-behaviour-harness::cluster::tests::activity_contracts::model_activity_completion_by_id_describe": "passed",
+          "tokeira-behaviour-harness::cluster::tests::activity_contracts::model_activity_completion_by_id_failure": "passed",
+          "tokeira-behaviour-harness::cluster::tests::activity_contracts::model_activity_completion_by_id_refused": "passed"
         }
       }
     },

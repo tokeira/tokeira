@@ -109,7 +109,9 @@ including every stored run's history after successful or incomplete execution.
 Separate generated properties permute broker alias sets, sticky-query maps,
 worker-shutdown wake maps and discovery registries. Equal-deadline
 user timers retain the store's `(fire_at, run_key, timer_id)` order, including its
-known difference from Temporal's started-event order.
+known difference from Temporal's started-event order. Equal-deadline activity
+timeouts retain activity-ID order, and scheduled stacks select the first branch
+when multiple select branches are ready together.
 
 `ReplayCase::schedule_bounds` optionally records `max_choices` (non-singleton
 store decisions per execution) and `max_runs` (executions in an exploration).
@@ -204,11 +206,12 @@ nor a store operation.
 
 The deterministic contract tests mutate accepted reset traces and compare scheduled
 replacement/reset and completion-by-ID histories. Completion-by-ID comparisons
-cover a describe, a competing failure and a refused second write; a started-activity
+cover a describe, a competing failure and a refused atomic write; a started-activity
 control passes in ordinary CI. Failure and cancellation by ID refuse unstarted
-activities without writes, but separate ignored comparisons preserve their status
-difference. Replacement and completion differences retain failing comparisons
-with explicit schedules and `differs from v1.31.0:` ignore reasons.
+activities with NotFound and no write. Completion comparisons pass with one commit;
+replacement differences retain failing comparisons with explicit schedules and
+`differs from v1.31.0:` ignore reasons. Raw incompatible policy pairs are refused
+before persistence on start, update-with-start and signal-with-start.
 
 Property 9 runs 100 fixed generated cases with one to three overlaps of two to four
 actions on one or two workflow IDs. It combines client calls, workflow/activity
@@ -220,12 +223,13 @@ effect, and later current reads must resolve it. Ten trace mutations assert thei
 typed rejection and aggregate nonzero coverage. Full replay data accompanies a
 failure; the fixed campaign does not mix shrink attempts into coverage counts.
 
-Terminate-existing, legacy reuse on possibly running executions, unstarted by-ID
-completion, and gated activity polls remain outside that generator. Legacy reuse
-still occurs on absent workflow IDs. The ignored contract comparisons name the
-first three exclusions; pause rules and deployment transitions can make a gated
-poll write several runs without a public contract. A separate ignored comparison
-records replacement under the incompatible legacy/explicit-conflict policy pair.
+Terminate-existing, legacy reuse on possibly running executions and gated activity
+polls remain outside that generator. Legacy reuse still occurs on absent workflow
+IDs. The ignored replacement comparisons name the first two exclusions; pause rules
+and deployment transitions can make a gated poll write several runs without a public
+contract. By-ID completion can overlap its activity poll or run without one, with
+nonzero committed-fabrication coverage checked across the generated cases. Separate
+comparisons verify both incompatible policy pairs before persistence.
 Notification-discovery bounds, stale-decision revalidation and row-removal
 authority remain Property 12 work.
 

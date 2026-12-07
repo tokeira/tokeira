@@ -28,7 +28,11 @@
 //! - `rate`: open loop. For each of `--rates`, start workflows at that rate for
 //!   `--warmup-secs` and then `--step-secs`. Report the workflows started inside
 //!   the measured window as one JSON line, and scrape the engine's metrics at
-//!   both ends of the window when `--metrics-url` is given.
+//!   both ends of the window when `--metrics-url` is given. With
+//!   `--visibility-check`, count the namespace's completed runs before the step
+//!   and again once its workflows have finished, every 5 s until every run the
+//!   step completed is counted or `--visibility-wait-secs` pass, and report how
+//!   long that took.
 //! - `held`: start `--workflows` held runs, then let the worker settle.
 //! - `idle`: run only the worker for `--idle-secs`.
 
@@ -51,7 +55,10 @@ use temporalio_client::{
 };
 use temporalio_common::{
     RetryPolicy,
-    protos::temporal::api::{enums::v1::EventType, workflowservice::v1::RegisterNamespaceRequest},
+    protos::temporal::api::{
+        enums::v1::EventType,
+        workflowservice::v1::{CountWorkflowExecutionsRequest, RegisterNamespaceRequest},
+    },
 };
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
@@ -165,6 +172,13 @@ struct Args {
     /// fast path registers its own namespaces; the existing backend needs this.
     #[arg(long)]
     register_namespace: bool,
+    /// Check each rate step's runs reach visibility (rate mode). The counts run
+    /// before the step and after its drain, never inside the measured window.
+    #[arg(long)]
+    visibility_check: bool,
+    /// How long the check waits for every completed run to be counted.
+    #[arg(long, default_value_t = 120)]
+    visibility_wait_secs: u64,
 }
 
 #[workflow]
@@ -645,7 +659,44 @@ async fn scrape_to(args: &Args, name: &str) {
 
 /// One open-loop step: start at `rate` for the warm-up and the window, then wait
 /// for the window's workflows. Only workflows started inside the window count.
+/// The namespace's completed runs, as `CountWorkflowExecutions` counts them.
+async fn count_completed(client: &Client, args: &Args) -> Result<i64> {
+    let request = CountWorkflowExecutionsRequest {
+        namespace: args.namespace.clone(),
+        query: "ExecutionStatus = 'Completed'".to_owned(),
+    };
+    let response = client
+        .connection()
+        .workflow_service()
+        .count_workflow_executions(tonic::Request::new(request))
+        .await
+        .context("count completed workflows")?;
+    Ok(response.into_inner().count)
+}
+
+/// Count until `expected` completed runs are visible or the wait runs out.
+/// Answers the last count and the seconds it took to reach `expected`, if it did.
+async fn await_visible(client: &Client, args: &Args, expected: i64) -> Result<(i64, Option<f64>)> {
+    let began = Instant::now();
+    let give_up = began + Duration::from_secs(args.visibility_wait_secs);
+    loop {
+        let count = count_completed(client, args).await?;
+        if count >= expected {
+            return Ok((count, Some(began.elapsed().as_secs_f64())));
+        }
+        if Instant::now() >= give_up {
+            return Ok((count, None));
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
 async fn rate_step(client: &Client, args: &Arc<Args>, prefix: &str, rate: f64) -> Result<String> {
+    let visible_before = if args.visibility_check {
+        Some(count_completed(client, args).await?)
+    } else {
+        None
+    };
     let period = Duration::from_secs_f64(1.0 / rate);
     let warmup = Duration::from_secs(args.warmup_secs);
     let window = Duration::from_secs(args.step_secs);
@@ -702,11 +753,16 @@ async fn rate_step(client: &Client, args: &Arc<Args>, prefix: &str, rate: f64) -
     let offered = tasks.len();
     let drain = tokio::time::Instant::now() + Duration::from_secs(args.drain_secs);
     let (mut ok, mut errors, mut incomplete) = (0_u64, 0_u64, 0_u64);
+    // Every run the step completed, warm-up included: what visibility should count.
+    let mut completed: i64 = 0;
     let mut latencies = Vec::new();
     let mut first_error = None;
     for task in tasks {
         match tokio::time::timeout_at(drain, task).await {
             Ok(Ok((counted, latency, outcome))) => {
+                if outcome.is_ok() {
+                    completed += 1;
+                }
                 if !counted {
                     continue;
                 }
@@ -730,12 +786,24 @@ async fn rate_step(client: &Client, args: &Arc<Args>, prefix: &str, rate: f64) -
     }
     latencies.sort();
     let measured = window.as_secs_f64();
+    let visibility = match visible_before {
+        Some(before) => {
+            let expected = before + completed;
+            let (count, after) = await_visible(client, args, expected).await?;
+            format!(
+                ",\"visible_before\":{before},\"visible_expected\":{expected},\
+                 \"visible_count\":{count},\"visible_after_secs\":{after}",
+                after = after.map_or_else(|| "null".to_owned(), |secs| format!("{secs:.1}")),
+            )
+        }
+        None => String::new(),
+    };
     Ok(format!(
         "{{\"label\":\"{label}\",\"namespace\":\"{ns}\",\"rate\":{rate},\"offered_total\":{offered},\
          \"window_open_unix\":{window_open_unix:.3},\"window_close_unix\":{window_close_unix:.3},\
          \"ok\":{ok},\"errors\":{errors},\"incomplete\":{incomplete},\"overloaded\":{overloaded},\
          \"achieved_per_sec\":{achieved:.2},\"p50_ms\":{p50:.2},\"p99_ms\":{p99:.2},\"max_ms\":{max:.2},\
-         \"first_error\":{first_error:?}}}",
+         \"first_error\":{first_error:?}{visibility}}}",
         label = args.label,
         ns = args.namespace,
         achieved = ok as f64 / measured,

@@ -20,22 +20,72 @@
 // boxing is a deliberate decision, not a style fix (`large_enum_variant`).
 #![allow(clippy::too_many_arguments, clippy::large_enum_variant)]
 
+pub mod activity_dispatch;
+#[cfg(test)]
+mod activity_dispatch_tests;
 pub mod api;
 #[cfg(test)]
+mod atomic_successors_test_support;
+#[cfg(test)]
 mod bug_condition_exploration_tests;
+#[cfg(test)]
+mod bulk_write_tests;
 pub mod chasm;
 pub mod codec;
+#[cfg(test)]
+mod contract_tests;
+mod dispatch_key;
 #[cfg(feature = "dsql")]
 pub mod dsql;
+mod growth;
+#[cfg(test)]
+mod history_event_tests;
+#[cfg(test)]
+mod large_value_tests;
+#[cfg(test)]
+mod lease_fence_tests;
 pub mod memory;
 pub mod metrics;
+pub mod namespace;
+pub mod outbound;
+pub mod outbound_upgrade;
+pub mod placement_upgrade;
+#[cfg(test)]
+mod placement_upgrade_tests;
 #[cfg(test)]
 mod preservation_property_tests;
+#[cfg(test)]
+mod projection_accumulator_oracle;
+pub mod read_probe;
+pub mod recovery_index;
 pub mod schema_contract;
-pub mod worker_compute;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_hooks;
 
+mod hint;
+#[cfg(test)]
+mod update_refusals_tests;
+pub mod value_parts;
+pub mod worker_compute;
+pub mod workflow_dispatch;
+#[cfg(test)]
+mod workflow_dispatch_tests;
+pub mod write_budget;
+
+pub use activity_dispatch::*;
 pub use api::*;
 pub use chasm::*;
 pub use memory::*;
 pub use metrics::*;
+pub use namespace::*;
+pub use outbound::*;
+pub use placement_upgrade::*;
+pub use recovery_index::*;
 pub use worker_compute::*;
+pub use workflow_dispatch::*;
+
+mod legacy_workflow_backlog;
+pub use legacy_workflow_backlog::{LEGACY_WORKFLOW_KEYS, WorkflowBacklogDisposal};
+
+#[cfg(test)]
+mod child_replacement_test_support;

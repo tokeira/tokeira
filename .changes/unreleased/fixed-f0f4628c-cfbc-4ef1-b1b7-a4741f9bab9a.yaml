@@ -1,0 +1,5 @@
+kind: fixed
+body: Internal errors from workflow starts now carry v1.31.0's masked message, and their details stay in the server log.
+time: 2026-12-07T00:00:00+00:00
+custom:
+    Slice: f0f4628c-cfbc-4ef1-b1b7-a4741f9bab9a

@@ -17,7 +17,7 @@ publish = true
 anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true
-tokeira-auth = { path = "../tokeira-auth", version = "0.3.1" }
+tokeira-auth = { path = "../tokeira-auth", version = "0.9.0" }
 bytes = "1"
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-sdk-dynamodb = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
@@ -45,23 +45,32 @@ tracing-opentelemetry.workspace = true
 tracing-subscriber.workspace = true
 toml.workspace = true
 tokio-util = { version = "0.7", features = ["rt"] }
-tokeira-edge = { path = "../tokeira-edge", version = "0.3.1" }
-tokeira-build-info = { path = "../tokeira-build-info", version = "0.3.1" }
-tokeira-chasm = { path = "../tokeira-chasm", version = "0.3.1" }
-tokeira-chasm-activity = { path = "../tokeira-chasm-activity", version = "0.3.1" }
-tokeira-kernel = { path = "../tokeira-kernel", version = "0.3.1" }
-tokeira-managed-dsql = { path = "../tokeira-managed-dsql", version = "0.3.1" }
-tokeira-observability = { path = "../tokeira-observability", version = "0.3.1" }
-tokeira-proto = { path = "../tokeira-proto", version = "0.3.1" }
-tokeira-projection = { path = "../tokeira-projection", version = "0.3.1", features = ["dsql"] }
-tokeira-runtime = { path = "../tokeira-runtime", version = "0.3.1" }
-tokeira-config = { path = "../tokeira-config", version = "0.3.1" }
-tokeira-storage = { path = "../tokeira-storage", version = "0.3.1", features = ["dsql"] }
-tokeira-types = { path = "../tokeira-types", version = "0.3.1" }
+tokeira-edge = { path = "../tokeira-edge", version = "0.9.0" }
+tokeira-build-info = { path = "../tokeira-build-info", version = "0.9.0" }
+tokeira-chasm = { path = "../tokeira-chasm", version = "0.9.0" }
+tokeira-chasm-activity = { path = "../tokeira-chasm-activity", version = "0.9.0" }
+tokeira-clock = { path = "../tokeira-clock", version = "0.9.0" }
+# The derive an extension library reaches through `tokeira_engine::chasm`; only
+# the opt-in embedder surface needs it, so the default build carries no proc-macro edge.
+tokeira-chasm-derive = { path = "../tokeira-chasm-derive", version = "0.9.0", optional = true }
+tokeira-kernel = { path = "../tokeira-kernel", version = "0.9.0" }
+tokeira-managed-dsql = { path = "../tokeira-managed-dsql", version = "0.9.0" }
+tokeira-observability = { path = "../tokeira-observability", version = "0.9.0" }
+tokeira-proto = { path = "../tokeira-proto", version = "0.9.0" }
+tokeira-projection = { path = "../tokeira-projection", version = "0.9.0", features = ["dsql"] }
+tokeira-runtime = { path = "../tokeira-runtime", version = "0.9.0" }
+tokeira-config = { path = "../tokeira-config", version = "0.9.0" }
+tokeira-storage = { path = "../tokeira-storage", version = "0.9.0", features = ["dsql"] }
+tokeira-types = { path = "../tokeira-types", version = "0.9.0" }
 http = "1"
-temporalio-client = { version = "1.0.0", default-features = false, optional = true }
+# Keep SDK code generation self-contained for embedders without a system protoc.
+temporalio-client = { version = "1.0.0", default-features = false, features = ["vendored-protox"], optional = true }
 
 [features]
+# Keeps deterministic fixture construction out of the serving binary.
+test-support = ["tokeira-runtime/test-support", "tokeira-edge/test-support"]
+# Unstable embedder surface; no semver compatibility promise.
+chasm-extensions = ["dep:tokeira-chasm-derive"]
 default = ["temporalio-client"]
 temporalio-client = ["dep:temporalio-client"]
 # Opt-in SQL integration boundary shared with storage and projection. The live
@@ -72,14 +81,27 @@ dsql-integration = [
 ]
 
 [dev-dependencies]
+tempfile.workspace = true
 http-body = "1"
 hyper = { workspace = true, features = ["client"] }
 metrics-util.workspace = true
 prost = "0.14"
 prost-types = "0.14"
 proptest.workspace = true
+# The embedder compile check declares its own tasks, and `Task` requires serde.
+serde.workspace = true
+# The connection tests read accepted sockets' keepalive options back.
+socket2 = { version = "0.6.3", features = ["all"] }
+# The live attribute-copy check seeds and reads an operator-supplied cluster.
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "time", "uuid"] }
+# The manual-stack tests drive the runtime's passes and the edge's owned tasks,
+# so the test build turns their fixture support on. Path-only on purpose, like
+# the other crates' feature-enabling dev-dependencies.
+tokeira-edge = { path = "../tokeira-edge", features = ["test-support"] }
+tokeira-runtime = { path = "../tokeira-runtime", features = ["test-support"] }
 tonic-prost = "0.14"
 url.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

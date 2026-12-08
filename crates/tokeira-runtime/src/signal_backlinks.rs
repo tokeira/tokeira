@@ -2,21 +2,40 @@
 //!
 //! The conformance override controls recording, never response links. Buffered
 //! signals retain the admission decision until their real event ids are assigned.
-//! Reset reconstructs the copied prefix before recording its reapplied tail.
+//! A reset run records every signal in its own events, copied and reapplied.
 
 use anyhow::Result;
 use tokeira_kernel::{
-    Command, HistoryEventKind, LoadedRun, RequestIdInfo, Transition, WorkflowTaskFailedCause,
+    Command, HistoryEventKind, LoadedRun, RequestIdInfo, Transition, WorkflowState,
+    WorkflowTaskFailedCause,
 };
 use tokeira_storage::RunRepository;
 
-fn enabled() -> bool {
+/// Whether new signal backlinks are recorded: only the Temporal functional
+/// harness's build can turn this on.
+pub(crate) fn enabled() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = FORCED.get() {
+        return forced;
+    }
     #[cfg(feature = "conformance")]
     return crate::conformance::reads()
         .get_bool("history.enableCHASMSignalBacklinks")
         .unwrap_or(false);
     #[cfg(not(feature = "conformance"))]
     false
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Fix [`enabled`] for the calling thread, so a test on a current-thread
+/// runtime can drive a production path in either mode.
+#[cfg(test)]
+pub(crate) fn force(enabled: Option<bool>) {
+    FORCED.set(enabled);
 }
 
 fn signal_request_id(kind: &HistoryEventKind) -> Option<&str> {
@@ -30,6 +49,15 @@ fn signal_request_id(kind: &HistoryEventKind) -> Option<&str> {
     }
 }
 
+/// Whether `id` already has a signal backlink. A signal applied with a request
+/// id that has one changes nothing: the first event keeps the entry
+/// (`AddIncomingSignalEvent`, chasm/lib/workflow/workflow.go:270-288 @ v1.32.0).
+fn has_backlink(state: &WorkflowState, id: &str) -> bool {
+    state.request_id_infos.get(id).is_some_and(|info| {
+        info.event_type == tokeira_proto::enums::EventType::WorkflowExecutionSignaled as i32
+    })
+}
+
 fn signal_info(event_id: i64, buffered: bool) -> RequestIdInfo {
     RequestIdInfo {
         event_id,
@@ -39,13 +67,44 @@ fn signal_info(event_id: i64, buffered: bool) -> RequestIdInfo {
 }
 
 /// Augment the next state before the lane commits; never write a volatile side map.
+///
+/// `previous` is the image the command applied to, given whenever
+/// [`enabled`] is true. Without it nothing new is recorded, and a flushed
+/// signal still resolves the backlink recorded when it was buffered.
 pub(crate) async fn record<R: RunRepository + ?Sized>(
     repo: &R,
-    previous: &LoadedRun,
+    previous: Option<&LoadedRun>,
     command: &Command,
     transition: &mut Transition,
 ) -> Result<()> {
-    record_with_mode(repo, previous, command, transition, enabled()).await
+    match previous {
+        Some(previous) => record_with_mode(repo, previous, command, transition, true).await,
+        None => {
+            record_transition(&LoadedRun::Absent, transition, false);
+            Ok(())
+        }
+    }
+}
+
+/// Record the signals of a run created by the commit that carries all its
+/// events: it has no earlier image and no buffer. A successor started at its
+/// predecessor's close is one; a reset run is the other, whose transition
+/// holds the copied prefix and the reapplied signals with the run's own event
+/// ids. v1.32.0 records each as it applies the event while rebuilding
+/// (service/history/workflow/mutable_state_impl.go:6156-6190 @ v1.32.0).
+pub(crate) fn record_new_run(transition: &mut Transition) {
+    record_transition(&LoadedRun::Absent, transition, enabled());
+}
+
+/// Record the signals of a transition applied to `previous` outside the lane,
+/// before it joins a fenced commit. A reset closes the current run this way:
+/// the close flushes the run's buffer, and each flushed signal's backlink
+/// takes its real event id, as v1.32.0's flush does when a reset terminates
+/// the current run (service/history/ndc/workflow_resetter.go:698-712;
+/// service/history/workflow/mutable_state_impl.go:1136-1141, 8604-8644
+/// @ v1.32.0).
+pub(crate) fn record_applied(previous: &LoadedRun, transition: &mut Transition) {
+    record_transition(previous, transition, enabled());
 }
 
 /// Apply an already-resolved recording policy to the fenced snapshot.
@@ -74,7 +133,9 @@ pub(crate) async fn record_with_mode<R: RunRepository + ?Sized>(
                 .iter()
                 .take_while(|event| event.event_id <= state.last_event_id)
             {
-                if let Some(id) = signal_request_id(&event.kind) {
+                if let Some(id) = signal_request_id(&event.kind)
+                    && !has_backlink(&transition.next_state, id)
+                {
                     transition
                         .next_state
                         .request_id_infos
@@ -101,18 +162,19 @@ fn record_transition(previous: &LoadedRun, transition: &mut Transition, enabled:
     };
     for event in &transition.history_events {
         if let Some(id) = signal_request_id(&event.kind) {
-            let tracked = transition
-                .next_state
-                .request_id_infos
-                .get(id)
-                .is_some_and(|info| {
-                    info.event_type
-                        == tokeira_proto::enums::EventType::WorkflowExecutionSignaled as i32
-                });
-            // A flush resolves an already-recorded backlink even if the override
-            // is now off; turning it on cannot retroactively record an old buffer
-            // (service/history/workflow/mutable_state_impl.go:6174-6186 @ v1.32.0).
-            if tracked || (enabled && !was_buffered(id)) {
+            let tracked = has_backlink(&transition.next_state, id);
+            let record = if was_buffered(id) {
+                // A flush gives an already-recorded backlink its flushed event
+                // id, even if the override is now off; turning it on cannot
+                // retroactively record an old buffer. The flush is the only
+                // step that replaces an entry
+                // (service/history/workflow/mutable_state_impl.go:6174-6186,
+                // 8604-8644 @ v1.32.0).
+                tracked
+            } else {
+                enabled && !tracked
+            };
+            if record {
                 transition
                     .next_state
                     .request_id_infos
@@ -124,6 +186,7 @@ fn record_transition(previous: &LoadedRun, transition: &mut Transition, enabled:
         for event in &transition.next_state.buffered_events {
             if let Some(id) = signal_request_id(&event.kind)
                 && !was_buffered(id)
+                && !has_backlink(&transition.next_state, id)
             {
                 transition
                     .next_state

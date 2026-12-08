@@ -6,6 +6,8 @@
 //! explicit and keep unsupported schedule-action fields from leaking into the
 //! runtime with surprising defaults.
 
+use tokeira_kernel::deadline_after;
+
 use prost_types::{Duration as ProtoDuration, Timestamp};
 use time::{Duration, OffsetDateTime};
 use tokeira_proto::{
@@ -30,8 +32,6 @@ use tokeira_types::{
 };
 use tonic::Status;
 
-use crate::translate::to_internal::namespace_id_for;
-
 /// v1.31.0 limits each repeated spec field in the ListSchedules memo view to
 /// ten entries (`service/worker/scheduler/workflow.go:1151-1161 @ v1.31.0`).
 const SCHEDULE_LIST_SPEC_FIELD_LIMIT: usize = 10;
@@ -43,6 +43,8 @@ const PER_NS_WORKER_TASK_QUEUE: &str = "temporal-sys-per-ns-tq";
 
 pub fn create_schedule_request_to_edge(
     request: workflowservice::CreateScheduleRequest,
+    namespace_id: NamespaceId,
+    now: OffsetDateTime,
 ) -> Result<
     (
         NamespaceId,
@@ -55,8 +57,7 @@ pub fn create_schedule_request_to_edge(
     if request.schedule_id.is_empty() {
         return Err(Status::invalid_argument("schedule_id must not be empty"));
     }
-    let now = OffsetDateTime::now_utc();
-    let namespace_id = namespace_id_for(&request.namespace);
+
     let schedule = request
         .schedule
         .ok_or_else(|| Status::invalid_argument("schedule is required"))?;
@@ -97,6 +98,8 @@ pub fn create_schedule_request_to_edge(
 
 pub fn update_schedule_request_to_edge(
     request: workflowservice::UpdateScheduleRequest,
+    namespace_id: NamespaceId,
+    now: OffsetDateTime,
 ) -> Result<
     (
         NamespaceId,
@@ -109,8 +112,7 @@ pub fn update_schedule_request_to_edge(
     if request.schedule_id.is_empty() {
         return Err(Status::invalid_argument("schedule_id must not be empty"));
     }
-    let now = OffsetDateTime::now_utc();
-    let namespace_id = namespace_id_for(&request.namespace);
+
     let schedule = request
         .schedule
         .ok_or_else(|| Status::invalid_argument("schedule is required"))?;
@@ -139,6 +141,7 @@ pub fn update_schedule_request_to_edge(
 
 pub fn patch_schedule_request_to_edge(
     request: workflowservice::PatchScheduleRequest,
+    namespace_id: NamespaceId,
 ) -> Result<(NamespaceId, domain::ScheduleId, domain::SchedulePatch), Status> {
     if request.schedule_id.is_empty() {
         return Err(Status::invalid_argument("schedule_id must not be empty"));
@@ -147,11 +150,7 @@ pub fn patch_schedule_request_to_edge(
         .patch
         .ok_or_else(|| Status::invalid_argument("patch is required"))
         .and_then(schedule_patch_to_domain)?;
-    Ok((
-        namespace_id_for(&request.namespace),
-        domain::ScheduleId(request.schedule_id),
-        patch,
-    ))
+    Ok((namespace_id, domain::ScheduleId(request.schedule_id), patch))
 }
 
 pub fn describe_schedule_response_to_proto(
@@ -368,6 +367,13 @@ pub fn schedule_action_to_domain(
             "schedule action must start workflow",
         ));
     };
+    crate::grpc::translate::validate_start_durations(
+        start.workflow_execution_timeout.as_ref(),
+        start.workflow_run_timeout.as_ref(),
+        start.workflow_task_timeout.as_ref(),
+        None,
+    )
+    .map_err(|error| Status::invalid_argument(error.to_string()))?;
     if start.versioning_override.is_some() {
         return Err(Status::invalid_argument(
             "schedule action versioning_override is not supported",
@@ -396,11 +402,15 @@ pub fn schedule_action_to_domain(
                 .map(payloads_to_domain)
                 .unwrap_or_default(),
             header: start.header.as_ref().map(headers_to_domain),
-            workflow_execution_timeout: proto_duration_to_time(
+            workflow_execution_timeout: crate::grpc::translate::proto_duration_to_time(
                 start.workflow_execution_timeout.as_ref(),
             ),
-            workflow_run_timeout: proto_duration_to_time(start.workflow_run_timeout.as_ref()),
-            workflow_task_timeout: proto_duration_to_time(start.workflow_task_timeout.as_ref()),
+            workflow_run_timeout: crate::grpc::translate::proto_duration_to_time(
+                start.workflow_run_timeout.as_ref(),
+            ),
+            workflow_task_timeout: crate::grpc::translate::proto_duration_to_time(
+                start.workflow_task_timeout.as_ref(),
+            ),
             retry_policy: start.retry_policy.as_ref().map(retry_policy_to_domain),
             memo: start.memo.as_ref().map(memo_to_domain).unwrap_or_default(),
             search_attributes: match start.search_attributes.as_ref() {
@@ -806,29 +816,35 @@ fn parse_named_int(value: &str) -> Result<i32, Status> {
 }
 
 fn proto_duration_to_time(value: Option<&ProtoDuration>) -> Option<Duration> {
-    value.map(|duration| {
-        Duration::seconds(duration.seconds) + Duration::nanoseconds(i64::from(duration.nanos))
-    })
+    crate::grpc::translate::proto_duration_value(value)
 }
 
 fn proto_timestamp_to_time(value: Option<&Timestamp>) -> Option<OffsetDateTime> {
     value.and_then(|timestamp| {
         OffsetDateTime::from_unix_timestamp(timestamp.seconds)
             .ok()
-            .map(|time| time + Duration::nanoseconds(i64::from(timestamp.nanos)))
+            .map(|time| deadline_after(time, Duration::nanoseconds(i64::from(timestamp.nanos))))
     })
 }
 
 fn retry_policy_to_domain(value: &common::RetryPolicy) -> RetryPolicy {
     RetryPolicy {
-        initial_interval: proto_duration_to_time(value.initial_interval.as_ref())
-            .unwrap_or(Duration::ZERO),
-        backoff_coefficient: if value.backoff_coefficient > 0.0 {
+        initial_interval: crate::grpc::translate::proto_duration_value(
+            value.initial_interval.as_ref(),
+        )
+        .unwrap_or(Duration::ZERO),
+        // Schedule create/update does not default the action. Retain zero so
+        // firing can apply workflow defaults without changing the stored action
+        // (service/frontend/workflow_handler.go:3812-3861,4528-4532;
+        // service/worker/scheduler/activities.go:67-74 @ v1.31.0).
+        backoff_coefficient: if value.backoff_coefficient >= 0.0 {
             value.backoff_coefficient
         } else {
             1.0
         },
-        maximum_interval: proto_duration_to_time(value.maximum_interval.as_ref()),
+        maximum_interval: crate::grpc::translate::proto_duration_value(
+            value.maximum_interval.as_ref(),
+        ),
         maximum_attempts: value.maximum_attempts.max(0) as u32,
         non_retryable_error_types: value.non_retryable_error_types.clone(),
     }
@@ -888,12 +904,16 @@ mod tests {
 
     #[test]
     fn empty_schedule_id_rejected() {
-        let err = create_schedule_request_to_edge(workflowservice::CreateScheduleRequest {
-            namespace: "default".to_string(),
-            schedule_id: String::new(),
-            schedule: Some(minimal_schedule()),
-            ..Default::default()
-        })
+        let err = create_schedule_request_to_edge(
+            workflowservice::CreateScheduleRequest {
+                namespace: "default".to_string(),
+                schedule_id: String::new(),
+                schedule: Some(minimal_schedule()),
+                ..Default::default()
+            },
+            tokeira_types::DEFAULT_NAMESPACE_ID,
+            time::OffsetDateTime::now_utc(),
+        )
         .expect_err("empty schedule id should be invalid");
 
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
@@ -902,15 +922,19 @@ mod tests {
 
     #[test]
     fn missing_spec_rejected() {
-        let err = create_schedule_request_to_edge(workflowservice::CreateScheduleRequest {
-            namespace: "default".to_string(),
-            schedule_id: "s1".to_string(),
-            schedule: Some(proto_schedule::Schedule {
-                action: Some(minimal_action()),
+        let err = create_schedule_request_to_edge(
+            workflowservice::CreateScheduleRequest {
+                namespace: "default".to_string(),
+                schedule_id: "s1".to_string(),
+                schedule: Some(proto_schedule::Schedule {
+                    action: Some(minimal_action()),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        })
+            },
+            tokeira_types::DEFAULT_NAMESPACE_ID,
+            time::OffsetDateTime::now_utc(),
+        )
         .expect_err("missing spec should be invalid");
 
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
@@ -945,14 +969,17 @@ mod tests {
 
     #[test]
     fn list_info_drops_timezone_data() {
-        let (_, _, entry, _) =
-            create_schedule_request_to_edge(workflowservice::CreateScheduleRequest {
+        let (_, _, entry, _) = create_schedule_request_to_edge(
+            workflowservice::CreateScheduleRequest {
                 namespace: "default".to_string(),
                 schedule_id: "s1".to_string(),
                 schedule: Some(minimal_schedule()),
                 ..Default::default()
-            })
-            .expect("valid schedule");
+            },
+            tokeira_types::DEFAULT_NAMESPACE_ID,
+            time::OffsetDateTime::now_utc(),
+        )
+        .expect("valid schedule");
 
         let response = list_schedules_response_to_proto(vec![entry], None);
         let list_spec = response.schedules[0]

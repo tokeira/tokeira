@@ -10,6 +10,60 @@
 //! pre-envelope blob can match them: a bare `WorkflowState` starts with the run key's
 //! 16-byte length prefix and a bare batch starts with its event count.
 //!
+//! # The state extension
+//!
+//! A hot-state blob may carry data that is not part of `WorkflowState`'s positional
+//! layout in a *state extension* written after the state (activity-heartbeat-time,
+//! Requirement 1):
+//!
+//! ```text
+//! varint WORKFLOW_STATE_ENVELOPE_VERSION    the envelope
+//! WorkflowState (postcard)                  extension fields are #[serde(skip)]
+//! [ varint WORKFLOW_STATE_EXTENSION_MAGIC   absent when no section has data
+//!   Vec<ExtensionSection { tag, payload }> ] each tag once, in ascending order
+//! ```
+//!
+//! A release that knows a blob's envelope version decodes the state with
+//! `postcard::from_bytes` or `take_from_bytes`, which leave the bytes after it, so a
+//! release still reads a blob whose extension carries sections it doesn't know; it
+//! drops their data when it rewrites the run. Tokeira 0.2.0 to 0.5.1 read the
+//! extension that way. This module's reader is strict about the extension's framing
+//! and fails with [`StateExtensionError`] on any defect, but it ignores sections whose
+//! tag it does not know. The rules that keep both directions safe:
+//!
+//! - A section carries only data whose absence leaves a reader's behaviour as it was
+//!   before that data existed. Anything else needs a new envelope version.
+//! - A released tag's payload layout never changes; a different layout takes a new
+//!   tag.
+//! - A change to `WorkflowState`'s positional layout takes a new envelope version
+//!   (activity-heartbeat-time, Requirement 1.11; continue-as-new-advice,
+//!   Requirement 10).
+//!
+//! # The envelope versions
+//!
+//! This release writes TKW4, protecting required activity-start receipts from
+//! older writers that would silently drop them. It also reads TKW3, TKWS and TKW2;
+//! positional state and history layouts stay frozen. TKW3 and TKW4 both interpret
+//! an absent outbound section as empty prepared metadata. TKWS/TKW2 still mean
+//! unknown outbound preparation and require the checked cutover before writing.
+//! A legacy started activity without a receipt remains valid, but cannot replay an
+//! unknown start request. Section 7 has its own frozen representation, independent
+//! of the runtime's queue and receipt types.
+//!
+//! Section [`ACTIVITY_HEARTBEAT_SECTION`] holds each activity's last heartbeat time, and
+//! section [`SIGNAL_COUNT_SECTION`] the run's signal count (signal-update-limits,
+//! criterion 2.8). A reader without the count treats the run as having recorded no
+//! signals, which is how every release before the count behaves.
+//! Section [`USED_WORKER_DEPLOYMENT_VERSIONS_SECTION`] is a frozen postcard
+//! `Vec<String>`: presence (including an empty vector) records accumulator readiness.
+//! Section [`HISTORY_ADMITTED_UPDATES_SECTION`] holds the admitted updates a
+//! WorkflowExecutionUpdateAdmitted event records. A reader without it treats the run
+//! as holding none, which is how every release before the set behaves.
+//! Section [`COMPLETED_UPDATES_SECTION`] holds the ids of the run's completed updates.
+//! A reader without it can't tell a completed update from an unknown one, which is
+//! how every release before the set behaves; this release's stores recover the ids
+//! from history when they load an open run whose state lacks them (`update-refusals`).
+//!
 //! [`history_batch_encoded_len`] is the one definition of a batch's persisted size.
 //! The DSQL repository and the in-memory store both account the per-run History Size
 //! with it, so the number a workflow task is told, the number `DescribeWorkflowExecution`
@@ -19,16 +73,105 @@
 //! This module is deliberately outside the `dsql` feature: the in-memory store needs
 //! the same envelopes and size function.
 
+use std::collections::BTreeSet;
+
 use anyhow::Result;
-use serde::{Serialize, de::DeserializeOwned};
-use tokeira_kernel::{HistoryEvent, WorkflowState};
-use tokeira_types::RunKey;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use time::OffsetDateTime;
+use tokeira_kernel::{HistoryEvent, TimerState, WorkflowState, state::Priority};
+use tokeira_types::{EventPrincipal, RunKey};
 
-/// Magic prefix of an enveloped `workflow_hot.state_data` blob (`"TKWS"`).
-pub const WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5753;
+use crate::{BacklogPayload, ProjectionContext};
 
-/// Magic prefix of an enveloped `history_batch.events_data` blob (`"TKHB"`).
-pub const HISTORY_BATCH_ENVELOPE_VERSION: u32 = 0x544B_4842;
+mod activity_receipts;
+#[cfg(test)]
+mod activity_start_tests;
+#[cfg(test)]
+mod outbound_tests;
+
+pub(crate) use activity_receipts::validate_activity_receipts;
+
+/// Magic prefix of an enveloped `workflow_hot.state_data` blob that this release
+/// writes (`"TKW4"`). Older writers must not drop required activity-start receipts.
+pub const WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5734;
+
+/// Outbound-aware envelope (`"TKW3"`), with no activity-start receipts.
+pub const PRE_ACTIVITY_RECEIPT_WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5733;
+
+/// Original envelope (`"TKWS"`), retained for explicit legacy reads.
+pub const PREVIOUS_WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5753;
+
+/// Pre-outbound envelope (`"TKW2"`), decoded as legacy until checked preparation.
+pub const PRE_OUTBOUND_WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5732;
+
+/// Magic prefix of an enveloped `history_batch.events_data` blob (`"TKH2"`).
+pub const HISTORY_BATCH_ENVELOPE_VERSION: u32 = 0x544B_4832;
+
+/// History before required child reuse-policy persistence (`"TKHB"`).
+pub const PREVIOUS_HISTORY_BATCH_ENVELOPE_VERSION: u32 = 0x544B_4842;
+
+/// Magic that opens the state extension after a hot-state blob's state (`"TKWX"`).
+pub const WORKFLOW_STATE_EXTENSION_MAGIC: u32 = 0x544B_5758;
+
+/// State-extension tag of the section holding each activity's last heartbeat time.
+pub const ACTIVITY_HEARTBEAT_SECTION: u32 = 1;
+
+/// State-extension tag of the section holding the run's signal count, a postcard
+/// `u64`. This layout is frozen. Written only when the count isn't zero, so a state
+/// that has recorded no signal encodes as it did before the count existed.
+pub const SIGNAL_COUNT_SECTION: u32 = 2;
+
+/// Frozen postcard `Vec<String>` payload for the run's projection accumulator.
+/// Presence distinguishes ready empty from legacy state needing load-time seeding.
+pub const USED_WORKER_DEPLOYMENT_VERSIONS_SECTION: u32 = 3;
+
+/// State-extension tag of the section holding the run's history-admitted updates,
+/// a postcard `Vec<String>` of update ids in ascending order. This layout is frozen.
+/// Written only when the run holds such an update, so any other state encodes as it
+/// did before the set existed.
+pub const HISTORY_ADMITTED_UPDATES_SECTION: u32 = 4;
+
+/// State-extension tag of the section holding the ids of the run's completed
+/// updates, a postcard `Vec<String>` in ascending order. This layout is frozen.
+/// Written only when the run has completed an update, so any other state encodes as
+/// it did before the set existed.
+pub const COMPLETED_UPDATES_SECTION: u32 = 5;
+
+/// Required outbound-state layout, protected by the new state envelope.
+pub const OUTBOUND_STATE_SECTION: u32 = 6;
+
+/// Required activity-start receipts, protected by the TKW4 state envelope.
+pub const ACTIVITY_START_RECEIPTS_SECTION: u32 = 7;
+
+/// Optional pending-task heartbeat origin. Frozen postcard payload:
+/// `(logical sequence: u64, original schedule time: OffsetDateTime)`.
+/// Older readers drop it; absence retains the pre-limit behavior.
+pub const WORKFLOW_TASK_ORIGINAL_SCHEDULE_SECTION: u32 = 8;
+
+/// Whether `state` lacks the ids of updates it has completed: an open run with
+/// completions but an empty set. Each completion this release applies adds its id,
+/// so only a state that an earlier release wrote, or rewrote and dropped the
+/// section, gets here. The stores then recover the ids from the run's history, in
+/// the read that loads the state, before the run takes a command. A closed run
+/// needs none: no update message reaches it (`update-refusals` criterion 2.8).
+pub(crate) fn completed_updates_missing(state: &WorkflowState) -> bool {
+    state.is_open() && state.completed_update_count > 0 && state.completed_updates.is_empty()
+}
+
+/// One tagged section of an extension. The payload layout is fixed per tag.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExtensionSection {
+    pub(crate) tag: u32,
+    pub(crate) payload: Vec<u8>,
+}
+
+/// One entry of the [`ACTIVITY_HEARTBEAT_SECTION`] payload, a `Vec` in activity-id
+/// order. This layout is frozen.
+#[derive(Serialize, Deserialize)]
+struct ActivityHeartbeat {
+    activity_id: String,
+    last_heartbeat_at: OffsetDateTime,
+}
 
 /// Encode a persisted value with postcard.
 ///
@@ -47,14 +190,111 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     postcard::from_bytes(bytes).map_err(Into::into)
 }
 
-/// A hot-state or history blob whose leading version is not the one this build writes.
+/// Marker that opens a backlog row's payload envelope (`"TKBQ"`).
+const BACKLOG_ENVELOPE_VERSION: u32 = 0x544B_4251;
+
+#[derive(Serialize, Deserialize)]
+struct BacklogEnvelope {
+    version: u32,
+    payload: BacklogPayload,
+    priority: Option<Priority>,
+}
+
+/// Serialize the batch-aligned history-principal sidecar.
+pub fn encode_history_principals(principals: &[Option<EventPrincipal>]) -> Result<Vec<u8>> {
+    encode(&principals)
+}
+
+/// Deserialize the batch-aligned history-principal sidecar.
+pub fn decode_history_principals(bytes: &[u8]) -> Result<Vec<Option<EventPrincipal>>> {
+    decode(bytes)
+}
+
+/// Serialize timer metadata that is not already indexed in `timer_bucket`.
+pub fn encode_timer_state(state: &TimerState) -> Result<Vec<u8>> {
+    encode(state)
+}
+
+/// Deserialize one timer side-table row.
+pub fn decode_timer_state(bytes: &[u8]) -> Result<TimerState> {
+    decode(bytes)
+}
+
+/// Serialize backlog payload and public delivery metadata for the generic backlog table.
+pub fn encode_backlog_payload(
+    payload: &BacklogPayload,
+    priority: Option<&Priority>,
+) -> Result<Vec<u8>> {
+    encode(&BacklogEnvelope {
+        version: BACKLOG_ENVELOPE_VERSION,
+        payload: payload.clone(),
+        priority: priority.cloned(),
+    })
+}
+
+/// Deserialize backlog payload and delivery metadata after a queue drain.
 ///
-/// The message is operator-facing: the only known producer of such a blob is a
-/// Tokeira release older than the envelopes, whose state this release cannot read.
+/// Before the schema baseline, rows contained a bare [`BacklogPayload`]. The
+/// explicit envelope marker prevents an old enum discriminant from being
+/// mistaken for the new shape, while the fallback keeps a real old byte fixture
+/// readable with default Priority.
+pub fn decode_backlog_payload(bytes: &[u8]) -> Result<(BacklogPayload, Option<Priority>)> {
+    if let Ok(envelope) = decode::<BacklogEnvelope>(bytes)
+        && envelope.version == BACKLOG_ENVELOPE_VERSION
+    {
+        return Ok((envelope.payload, envelope.priority));
+    }
+    decode(bytes).map(|payload| (payload, None))
+}
+
+/// The backlog payload as releases before `activity-inputs-from-history` laid it
+/// out, with the activity's input where the retired field now is.
+#[cfg(test)]
+#[derive(Serialize)]
+pub(crate) enum PreviousBacklogPayload {
+    Workflow {
+        logical_seq: tokeira_types::LogicalTaskSeq,
+    },
+    Activity {
+        activity_id: String,
+        input: tokeira_types::Payloads,
+        schedule_event_id: i64,
+        attempt: u32,
+        dispatch_revision: i64,
+        stamp: u64,
+    },
+}
+
+/// What a release before `activity-inputs-from-history` wrote for a backlog entry:
+/// the same envelope and version as this release writes.
+#[cfg(test)]
+pub(crate) fn encode_backlog_payload_as_previous_release(
+    payload: PreviousBacklogPayload,
+    priority: Option<&Priority>,
+) -> Result<Vec<u8>> {
+    encode(&(BACKLOG_ENVELOPE_VERSION, payload, priority))
+}
+
+/// Serialize projection delivery context for replayable projection records.
+pub fn encode_projection_context(ctx: &ProjectionContext) -> Result<Vec<u8>> {
+    encode(ctx)
+}
+
+/// Deserialize projection delivery context.
+pub fn decode_projection_context(bytes: &[u8]) -> Result<ProjectionContext> {
+    decode(bytes)
+}
+
+/// A hot-state or history blob whose leading version this build doesn't read.
+///
+/// The message is operator-facing. Such a blob comes from a newer release than
+/// this one, such as a state read by a node after a downgrade, or from a release
+/// older than the envelopes, whose state this release cannot read.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "{kind} blob for run {} has unsupported format version {observed:#x}; hot state \
-     written before Tokeira 0.1.3 cannot be read, recreate the cluster",
+    "{kind} blob for run {} has unsupported format version {observed:#x}; if a newer \
+     Tokeira release wrote it, run that release, and if it was written before Tokeira \
+     0.1.3, its hot state cannot be read: recreate the cluster",
     run_key.0
 )]
 pub struct BlobFormatError {
@@ -68,22 +308,376 @@ pub struct BlobFormatError {
     pub observed: u32,
 }
 
-/// Serialize the current materialized workflow state for `workflow_hot`.
-pub fn encode_workflow_state(state: &WorkflowState) -> Result<Vec<u8>> {
-    encode_enveloped(WORKFLOW_STATE_ENVELOPE_VERSION, state)
+/// A hot-state blob whose bytes after the state are not a well-formed state
+/// extension.
+///
+/// Only Tokeira writes the extension, so this means a corrupt blob; the run's state
+/// is not returned.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{kind} blob for run {} has a malformed extension: {defect}", run_key.0)]
+pub struct StateExtensionError {
+    /// Which persisted blob was read.
+    pub kind: &'static str,
+    /// The run whose blob was rejected.
+    pub run_key: RunKey,
+    /// What is wrong with the extension.
+    pub defect: &'static str,
 }
+
+/// The persisted blob kind of `workflow_hot.state_data`, as errors name it.
+const WORKFLOW_STATE_KIND: &str = "workflow_hot.state_data";
+
+/// Serialize the current materialized workflow state for `workflow_hot`: the
+/// envelope, the state, then its state extension when one has data.
+///
+/// Empty metadata adds no extension bytes; the current envelope still prevents
+/// an older writer from accepting the new required contract.
+pub fn encode_workflow_state(state: &WorkflowState) -> Result<Vec<u8>> {
+    validate_outbound_state(state)?;
+    validate_activity_receipts(state).map_err(|defect| StateExtensionError {
+        kind: WORKFLOW_STATE_KIND,
+        run_key: state.run_key,
+        defect,
+    })?;
+    let mut bytes = encode_enveloped(WORKFLOW_STATE_ENVELOPE_VERSION, state)?;
+    bytes.extend(encode_state_extension(state)?);
+    Ok(bytes)
+}
+
+/// What a release before `activity-inputs-from-history` wrote for `state`, whose
+/// activities hold no input or header: the same bytes under the previous envelope
+/// version.
+#[cfg(test)]
+pub(crate) fn encode_workflow_state_as_previous_release(state: &WorkflowState) -> Result<Vec<u8>> {
+    let mut legacy = state.clone();
+    legacy.outbound = None;
+    legacy.activity_start_receipts.clear();
+    let mut bytes = encode_enveloped(PREVIOUS_WORKFLOW_STATE_ENVELOPE_VERSION, &legacy)?;
+    bytes.extend(encode_state_extension(&legacy)?);
+    Ok(bytes)
+}
+
+/// The size [`encode_workflow_state`] writes for `state`, measured without
+/// encoding the state.
+pub fn workflow_state_encoded_len(state: &WorkflowState) -> Result<usize> {
+    validate_outbound_state(state)?;
+    validate_activity_receipts(state).map_err(|defect| StateExtensionError {
+        kind: WORKFLOW_STATE_KIND,
+        run_key: state.run_key,
+        defect,
+    })?;
+    let enveloped =
+        postcard::experimental::serialized_size(&(WORKFLOW_STATE_ENVELOPE_VERSION, state))?;
+    Ok(enveloped + encode_state_extension(state)?.len())
+}
+
+/// The measured state of `run-growth-limits` (criterion 2.9): the state's
+/// encoded size less each activity's retired input and header fields, which
+/// encode as one byte each. The input and header live only in history, as in
+/// v1.31.0, so neither counts (`activity-inputs-from-history` criterion 2.8).
+pub fn measured_state_len(encoded_state_len: usize, state: &WorkflowState) -> Result<usize> {
+    Ok(encoded_state_len.saturating_sub(
+        state
+            .activities
+            .len()
+            .saturating_mul(RETIRED_ACTIVITY_FIELDS_LEN),
+    ))
+}
+
+/// Bytes an activity's retired input and header fields take in an encoded state: an
+/// empty payload list and an absent header, one byte each.
+const RETIRED_ACTIVITY_FIELDS_LEN: usize = 2;
 
 /// Deserialize the authoritative hot-state snapshot for one run.
 ///
-/// Returns [`BlobFormatError`] for a blob without the envelope; it never returns a
-/// value decoded from pre-envelope bytes.
+/// Returns [`BlobFormatError`] for a blob without the envelope and
+/// [`StateExtensionError`] for a malformed extension; it never returns a value
+/// decoded from such bytes.
 pub fn decode_workflow_state(run_key: RunKey, bytes: &[u8]) -> Result<WorkflowState> {
-    decode_enveloped(
-        "workflow_hot.state_data",
-        WORKFLOW_STATE_ENVELOPE_VERSION,
+    // Both versions share the layout; the previous one's retired fields may hold
+    // inputs and headers, which decoding drops.
+    let payload = envelope_payload(
+        WORKFLOW_STATE_KIND,
+        &[
+            WORKFLOW_STATE_ENVELOPE_VERSION,
+            PRE_ACTIVITY_RECEIPT_WORKFLOW_STATE_ENVELOPE_VERSION,
+            PREVIOUS_WORKFLOW_STATE_ENVELOPE_VERSION,
+            PRE_OUTBOUND_WORKFLOW_STATE_ENVELOPE_VERSION,
+        ],
         run_key,
         bytes,
-    )
+    )?;
+    let (mut state, extension) = postcard::take_from_bytes::<WorkflowState>(payload)?;
+    if !extension.is_empty() {
+        apply_state_extension(&mut state, extension).map_err(|defect| StateExtensionError {
+            kind: WORKFLOW_STATE_KIND,
+            run_key,
+            defect,
+        })?;
+    }
+    let (version, _) = postcard::take_from_bytes::<u32>(bytes)?;
+    if matches!(
+        version,
+        WORKFLOW_STATE_ENVELOPE_VERSION | PRE_ACTIVITY_RECEIPT_WORKFLOW_STATE_ENVELOPE_VERSION
+    ) {
+        // The new envelope itself distinguishes an empty prepared state from
+        // missing legacy metadata. Nonempty selections always require section 6.
+        state.outbound.get_or_insert_with(Default::default);
+        validate_outbound_state(&state)?;
+    }
+    if version != WORKFLOW_STATE_ENVELOPE_VERSION && !state.activity_start_receipts.is_empty() {
+        return Err(StateExtensionError {
+            kind: WORKFLOW_STATE_KIND,
+            run_key,
+            defect: "activity-start receipts require the TKW4 envelope",
+        }
+        .into());
+    }
+    Ok(state)
+}
+
+fn validate_outbound_state(state: &WorkflowState) -> Result<()> {
+    let defect = match &state.outbound {
+        None => Some("missing required outbound state section"),
+        Some(outbound) if outbound.version != tokeira_kernel::OUTBOUND_STATE_VERSION => {
+            Some("unsupported required outbound state version")
+        }
+        Some(_) => None,
+    };
+    if let Some(defect) = defect {
+        return Err(StateExtensionError {
+            kind: WORKFLOW_STATE_KIND,
+            run_key: state.run_key,
+            defect,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// The state extension for `state`, or no bytes when no section has data.
+pub(crate) fn encode_state_extension(state: &WorkflowState) -> postcard::Result<Vec<u8>> {
+    // `activities` is a `BTreeMap`, so entries come out in activity-id order.
+    let heartbeats = state
+        .activities
+        .iter()
+        .filter_map(|(activity_id, activity)| {
+            activity
+                .last_heartbeat_at
+                .map(|last_heartbeat_at| ActivityHeartbeat {
+                    activity_id: activity_id.clone(),
+                    last_heartbeat_at,
+                })
+        })
+        .collect::<Vec<_>>();
+    // Sections go in ascending tag order, each at most once.
+    let mut sections = Vec::new();
+    if !heartbeats.is_empty() {
+        sections.push(ExtensionSection {
+            tag: ACTIVITY_HEARTBEAT_SECTION,
+            payload: postcard::to_allocvec(&heartbeats)?,
+        });
+    }
+    if state.signal_count != 0 {
+        sections.push(ExtensionSection {
+            tag: SIGNAL_COUNT_SECTION,
+            payload: postcard::to_allocvec(&state.signal_count)?,
+        });
+    }
+    if let Some(versions) = &state.used_worker_deployment_versions {
+        sections.push(ExtensionSection {
+            tag: USED_WORKER_DEPLOYMENT_VERSIONS_SECTION,
+            payload: postcard::to_allocvec(versions)?,
+        });
+    }
+    if !state.history_admitted_updates.is_empty() {
+        // A `BTreeSet` iterates in ascending order, the payload's frozen order.
+        let update_ids = state.history_admitted_updates.iter().collect::<Vec<_>>();
+        sections.push(ExtensionSection {
+            tag: HISTORY_ADMITTED_UPDATES_SECTION,
+            payload: postcard::to_allocvec(&update_ids)?,
+        });
+    }
+    if !state.completed_updates.is_empty() {
+        let update_ids = state.completed_updates.iter().collect::<Vec<_>>();
+        sections.push(ExtensionSection {
+            tag: COMPLETED_UPDATES_SECTION,
+            payload: postcard::to_allocvec(&update_ids)?,
+        });
+    }
+    if let Some(outbound) = &state.outbound
+        && !outbound.is_empty()
+    {
+        sections.push(ExtensionSection {
+            tag: OUTBOUND_STATE_SECTION,
+            payload: postcard::to_allocvec(outbound)?,
+        });
+    }
+    if !state.activity_start_receipts.is_empty() {
+        sections.push(ExtensionSection {
+            tag: ACTIVITY_START_RECEIPTS_SECTION,
+            payload: activity_receipts::encode(state)?,
+        });
+    }
+    if let Some(pending) = &state.pending_workflow_task
+        && let Some(original) = pending.original_scheduled_at
+    {
+        sections.push(ExtensionSection {
+            tag: WORKFLOW_TASK_ORIGINAL_SCHEDULE_SECTION,
+            payload: postcard::to_allocvec(&(pending.logical_seq.0, original))?,
+        });
+    }
+    encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &sections)
+}
+
+/// Apply a state extension to the state decoded from the same blob or run.
+///
+/// Returns the defect when the extension is malformed; the caller must then
+/// discard `state`.
+pub(crate) fn apply_state_extension(
+    state: &mut WorkflowState,
+    bytes: &[u8],
+) -> std::result::Result<(), &'static str> {
+    for section in decode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, bytes)? {
+        if section.tag == USED_WORKER_DEPLOYMENT_VERSIONS_SECTION {
+            state.used_worker_deployment_versions = Some(
+                decode_exact::<Vec<String>>(&section.payload)
+                    .ok_or("undecodable used-deployment-versions section")?,
+            );
+            continue;
+        }
+        match section.tag {
+            ACTIVITY_HEARTBEAT_SECTION => apply_heartbeat_section(state, &section.payload)?,
+            SIGNAL_COUNT_SECTION => {
+                state.signal_count = decode_exact::<u64>(&section.payload)
+                    .ok_or("undecodable signal count section")?;
+            }
+            HISTORY_ADMITTED_UPDATES_SECTION => {
+                apply_history_admitted_updates_section(state, &section.payload)?;
+            }
+            COMPLETED_UPDATES_SECTION => {
+                let update_ids = decode_exact::<Vec<String>>(&section.payload)
+                    .ok_or("undecodable completed updates section")?;
+                if !update_ids.windows(2).all(|pair| pair[0] < pair[1]) {
+                    return Err("completed updates out of order or listed twice");
+                }
+                state.completed_updates = update_ids.into_iter().collect();
+            }
+            OUTBOUND_STATE_SECTION => {
+                let outbound = decode_exact::<tokeira_kernel::OutboundState>(&section.payload)
+                    .ok_or("undecodable required outbound state section")?;
+                if outbound.version != tokeira_kernel::OUTBOUND_STATE_VERSION {
+                    return Err("unsupported required outbound state version");
+                }
+                state.outbound = Some(outbound);
+            }
+            ACTIVITY_START_RECEIPTS_SECTION => {
+                activity_receipts::apply(state, &section.payload)?;
+            }
+            WORKFLOW_TASK_ORIGINAL_SCHEDULE_SECTION => {
+                let (sequence, original) = decode_exact::<(u64, OffsetDateTime)>(&section.payload)
+                    .ok_or("undecodable workflow task original schedule section")?;
+                let pending = state
+                    .pending_workflow_task
+                    .as_mut()
+                    .ok_or("workflow task original schedule section has no pending task")?;
+                if pending.logical_seq.0 != sequence {
+                    return Err(
+                        "workflow task original schedule section has a different task sequence",
+                    );
+                }
+                pending.original_scheduled_at = Some(original);
+            }
+            // A later release's section: its data is safe to drop by rule.
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Apply the [`HISTORY_ADMITTED_UPDATES_SECTION`] payload to the state it belongs to.
+fn apply_history_admitted_updates_section(
+    state: &mut WorkflowState,
+    payload: &[u8],
+) -> std::result::Result<(), &'static str> {
+    let update_ids = decode_exact::<Vec<String>>(payload)
+        .ok_or("undecodable history-admitted updates section")?;
+    if !update_ids.windows(2).all(|pair| pair[0] < pair[1]) {
+        return Err("history-admitted updates out of order or listed twice");
+    }
+    // An id the state doesn't hold as admitted is skipped; the writer never
+    // lists one, since every transition keeps the set within the admitted ids.
+    state.history_admitted_updates = update_ids
+        .into_iter()
+        .filter(|update_id| state.admitted_updates.contains(update_id))
+        .collect();
+    Ok(())
+}
+
+/// Apply the [`ACTIVITY_HEARTBEAT_SECTION`] payload to the state it belongs to.
+fn apply_heartbeat_section(
+    state: &mut WorkflowState,
+    payload: &[u8],
+) -> std::result::Result<(), &'static str> {
+    let heartbeats =
+        decode_exact::<Vec<ActivityHeartbeat>>(payload).ok_or("undecodable heartbeat section")?;
+    let mut listed = BTreeSet::new();
+    if !heartbeats
+        .iter()
+        .all(|heartbeat| listed.insert(heartbeat.activity_id.as_str()))
+    {
+        return Err("activity listed twice in the heartbeat section");
+    }
+    for heartbeat in heartbeats {
+        // An activity the state does not hold is skipped; the writer never
+        // lists one, and dropping it is safe.
+        if let Some(activity) = state.activities.get_mut(&heartbeat.activity_id) {
+            activity.last_heartbeat_at = Some(heartbeat.last_heartbeat_at);
+        }
+    }
+    Ok(())
+}
+
+/// `magic` followed by `sections`, or no bytes when there are no sections.
+pub(crate) fn encode_extension(
+    magic: u32,
+    sections: &[ExtensionSection],
+) -> postcard::Result<Vec<u8>> {
+    if sections.is_empty() {
+        return Ok(Vec::new());
+    }
+    postcard::to_allocvec(&(magic, sections))
+}
+
+/// Split extension bytes into their sections, checking the framing: the magic,
+/// a decodable section sequence that consumes every byte, and no repeated tag.
+pub(crate) fn decode_extension(
+    magic: u32,
+    bytes: &[u8],
+) -> std::result::Result<Vec<ExtensionSection>, &'static str> {
+    let (found, rest) =
+        postcard::take_from_bytes::<u32>(bytes).map_err(|_| "truncated extension magic")?;
+    if found != magic {
+        return Err("unknown extension magic");
+    }
+    let (sections, rest) = postcard::take_from_bytes::<Vec<ExtensionSection>>(rest)
+        .map_err(|_| "undecodable extension sections")?;
+    if !rest.is_empty() {
+        return Err("bytes after the extension sections");
+    }
+    let mut tags = BTreeSet::new();
+    if !sections.iter().all(|section| tags.insert(section.tag)) {
+        return Err("repeated extension section tag");
+    }
+    Ok(sections)
+}
+
+/// Decode a value that must consume `bytes` exactly.
+pub(crate) fn decode_exact<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    match postcard::take_from_bytes::<T>(bytes) {
+        Ok((value, [])) => Some(value),
+        _ => None,
+    }
 }
 
 /// Serialize one committed history batch.
@@ -98,12 +692,82 @@ pub fn encode_history_events(events: &[HistoryEvent]) -> Result<Vec<u8>> {
 ///
 /// Returns [`BlobFormatError`] for a blob without the envelope.
 pub fn decode_history_events(run_key: RunKey, bytes: &[u8]) -> Result<Vec<HistoryEvent>> {
-    decode_enveloped(
+    decode(envelope_payload(
         "history_batch.events_data",
-        HISTORY_BATCH_ENVELOPE_VERSION,
+        &[
+            HISTORY_BATCH_ENVELOPE_VERSION,
+            PREVIOUS_HISTORY_BATCH_ENVELOPE_VERSION,
+        ],
         run_key,
         bytes,
-    )
+    )?)
+}
+
+/// Cut a reset's copied history into batches: consecutive ranges of `events`
+/// whose encoded events, and encoded principals, each stay within `max_bytes`,
+/// unless a range holds a single event (`bounded-bulk-writes`).
+///
+/// Both stores cut with this function, so they write the same batches and seed
+/// the same History Size. Sizes are exact without encoding each candidate batch:
+/// postcard writes a sequence as its length followed by its items, so a batch's
+/// size is its envelope and length prefix plus the sizes of its events.
+pub fn reset_history_batches(
+    events: &[HistoryEvent],
+    principals: &[Option<EventPrincipal>],
+    max_bytes: usize,
+) -> Result<Vec<std::ops::Range<usize>>> {
+    anyhow::ensure!(
+        events.len() == principals.len(),
+        "history/principal sidecar length mismatch: {} events, {} principals",
+        events.len(),
+        principals.len()
+    );
+    let envelope = varint_len(u64::from(HISTORY_BATCH_ENVELOPE_VERSION));
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut event_bytes = 0usize;
+    let mut principal_bytes = 0usize;
+    for (index, (event, principal)) in events.iter().zip(principals).enumerate() {
+        let event_len = encode(event)?.len();
+        let principal_len = encode(principal)?.len();
+        let count = varint_len((index - start + 1) as u64);
+        let over = envelope + count + event_bytes + event_len > max_bytes
+            || count + principal_bytes + principal_len > max_bytes;
+        if over && index > start {
+            batches.push(start..index);
+            start = index;
+            event_bytes = 0;
+            principal_bytes = 0;
+        }
+        event_bytes += event_len;
+        principal_bytes += principal_len;
+    }
+    if start < events.len() {
+        batches.push(start..events.len());
+    }
+    Ok(batches)
+}
+
+/// Fail unless a reset's copied history runs from event 1 without a gap.
+///
+/// A purge of the base removes its history in pages, first events first, so a
+/// read that overlaps one could otherwise copy a prefix with its start missing
+/// (`bounded-bulk-writes`).
+pub fn ensure_contiguous_prefix(base_run_key: RunKey, events: &[HistoryEvent]) -> Result<()> {
+    for (index, event) in events.iter().enumerate() {
+        let expected = i64::try_from(index).unwrap_or(i64::MAX).saturating_add(1);
+        anyhow::ensure!(
+            event.event_id == expected,
+            "history of {base_run_key:?} is not contiguous: event {} where {expected} was expected",
+            event.event_id
+        );
+    }
+    Ok(())
+}
+
+/// Bytes postcard's varint takes for `value`: seven bits a byte, at least one.
+fn varint_len(value: u64) -> usize {
+    (u64::BITS - value.leading_zeros()).max(1).div_ceil(7) as usize
 }
 
 /// Encoded size of one history batch as the stores persist it, envelope included.
@@ -119,21 +783,22 @@ pub fn history_batch_encoded_len(events: &[HistoryEvent]) -> Result<i64> {
 
 fn encode_enveloped<T: Serialize>(version: u32, payload: &T) -> Result<Vec<u8>> {
     // A `(version, payload)` pair encodes as the version varint followed by the
-    // payload bytes, which is exactly what `decode_enveloped` peels apart.
+    // payload bytes, which is exactly what `envelope_payload` peels apart.
     encode(&(version, payload))
 }
 
-fn decode_enveloped<T: DeserializeOwned>(
+/// The bytes after a blob's envelope version, once the version is one of `accepted`.
+fn envelope_payload<'a>(
     kind: &'static str,
-    version: u32,
+    accepted: &[u32],
     run_key: RunKey,
-    bytes: &[u8],
-) -> Result<T> {
+    bytes: &'a [u8],
+) -> Result<&'a [u8]> {
     // The version is checked before the payload is touched, so a pre-envelope blob
     // is rejected on its first varint and never partially decoded.
     let observed = postcard::take_from_bytes::<u32>(bytes).ok();
     match observed {
-        Some((found, rest)) if found == version => decode(rest),
+        Some((found, rest)) if accepted.contains(&found) => Ok(rest),
         Some((found, _)) => Err(BlobFormatError {
             kind,
             run_key,
@@ -151,9 +816,19 @@ fn decode_enveloped<T: DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use proptest::prelude::*;
-    use time::OffsetDateTime;
-    use tokeira_kernel::HistoryEventKind;
+    use time::{Duration, OffsetDateTime};
+    use tokeira_kernel::{
+        ActivityPauseInfo, ActivityState, HistoryEventKind, PendingWorkflowTask, Priority,
+        TimerState, WorkflowTaskType,
+    };
+    use tokeira_types::{
+        BuildId, DeploymentId, ExecutionStatus, Headers, LogicalTaskSeq, Memo, NamespaceId,
+        Payload, Payloads, RetryPolicy, RunId, SearchAttributes, TaskQueueName, TransitionSeq,
+        WorkerIdentity, WorkflowId, WorkflowType,
+    };
     use uuid::Uuid;
 
     use super::*;
@@ -229,6 +904,1228 @@ mod tests {
                 .downcast::<BlobFormatError>()
                 .expect("format error");
             prop_assert_eq!(error.observed, other_version);
+        }
+    }
+
+    // ---- State extension (activity-heartbeat-time) ----
+
+    fn at(offset_nanos: i64) -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp_nanos(
+            1_700_000_000_000_000_000 + i128::from(offset_nanos),
+        )
+        .expect("in range")
+    }
+
+    fn payload(data: &str) -> Payload {
+        Payload {
+            data: data.as_bytes().to_vec(),
+            metadata: BTreeMap::from([("encoding".to_owned(), "json/plain".to_owned())]),
+            external_payloads: Vec::new(),
+        }
+    }
+
+    /// An activity with every optional field set, so the layout fixture covers
+    /// each of them.
+    fn activity(activity_id: &str) -> ActivityState {
+        ActivityState {
+            activity_id: activity_id.to_owned(),
+            activity_type: "activity-type".to_owned(),
+            schedule_event_id: 5,
+            task_queue: TaskQueueName("activity-queue".to_owned()),
+            deployment: Some(DeploymentId("deployment".to_owned())),
+            build_id: Some(BuildId("build".to_owned())),
+            retired_input: Default::default(),
+            retired_header: Default::default(),
+            attempt: 3,
+            retry_policy: Some(RetryPolicy {
+                initial_interval: Duration::seconds(1),
+                backoff_coefficient: 2.0,
+                maximum_interval: Some(Duration::seconds(60)),
+                maximum_attempts: 5,
+                non_retryable_error_types: vec!["Fatal".to_owned()],
+            }),
+            schedule_to_close_timeout: Some(Duration::seconds(300)),
+            schedule_to_start_timeout: Some(Duration::seconds(30)),
+            start_to_close_timeout: Some(Duration::seconds(120)),
+            heartbeat_timeout: Some(Duration::seconds(10)),
+            scheduled_at: at(0),
+            current_attempt_scheduled_at: Some(at(2_000_000_000)),
+            started_at: Some(at(3_000_000_000)),
+            started_event_id: Some(7),
+            last_failure: Some(payload("failure")),
+            started_identity: Some(WorkerIdentity("worker-a".to_owned())),
+            retry_last_worker_identity: Some(WorkerIdentity("worker-b".to_owned())),
+            heartbeat_details: Some(Payloads(vec![payload("progress")])),
+            cancel_requested: true,
+            pause_info: Some(ActivityPauseInfo {
+                pause_time: at(4_000_000_000),
+                identity: "operator".to_owned(),
+                reason: "maintenance".to_owned(),
+                rule_id: Some("rule".to_owned()),
+            }),
+            stamp: 9,
+            activity_reset: true,
+            reset_heartbeats: true,
+            priority: Some(Priority {
+                priority_key: 2,
+                fairness_key: "tenant".to_owned(),
+                fairness_weight: 1.5,
+            }),
+            last_attempt_complete_time: Some(at(1_000_000_000)),
+            last_heartbeat_at: None,
+        }
+    }
+
+    /// A deterministic run holding one fully populated activity, a timer and a
+    /// started workflow task.
+    pub(super) fn layout_state() -> WorkflowState {
+        WorkflowState {
+            activity_start_receipts: std::collections::BTreeMap::new(),
+            used_worker_deployment_versions: None,
+            completed_update_count: 1,
+            signal_count: 0,
+            outbound: Some(Default::default()),
+            run_key: run_key(),
+            namespace_id: NamespaceId(Uuid::from_u128(11)),
+            workflow_id: WorkflowId("workflow".into()),
+            run_id: RunId(Uuid::from_u128(12)),
+            workflow_type: WorkflowType("wf".into()),
+            task_queue: TaskQueueName("queue".into()),
+            deployment: None,
+            build_id: None,
+            status: ExecutionStatus::Running,
+            transition_seq: TransitionSeq(4),
+            last_event_id: 7,
+            external_payload_count: 0,
+            external_payload_size_bytes: 0,
+            next_workflow_task_seq: LogicalTaskSeq(2),
+            pending_workflow_task: Some(PendingWorkflowTask {
+                original_scheduled_at: None,
+                advice: Default::default(),
+                task_type: WorkflowTaskType::Normal,
+                schedule_to_start_deadline: None,
+                logical_seq: LogicalTaskSeq(1),
+                scheduled_event_id: 2,
+                scheduled_at: at(0),
+                started_event_id: Some(3),
+                started_at: Some(at(500_000_000)),
+                attempt: 1,
+                target_worker_deployment_version_changed: false,
+                target_version_changed_enabled: false,
+                target_deployment_version: None,
+            }),
+            previous_started_event_id: 3,
+            workflow_task_attempt: 1,
+            workflow_task_attempts_since_last_success: 0,
+            last_workflow_task_problem: None,
+            sticky: None,
+            pause_info: None,
+            cancel_requested: false,
+            wft_stamp: 1,
+            memo: Memo::default(),
+            search_attributes: SearchAttributes::default(),
+            workflow_execution_timeout: Some(Duration::hours(1)),
+            workflow_run_timeout: Some(Duration::minutes(30)),
+            workflow_task_timeout: Duration::seconds(10),
+            retry_policy: None,
+            attempt: 1,
+            first_execution_run_id: None,
+            original_execution_run_id: None,
+            reset_run_id: None,
+            parent_run_key: None,
+            parent_workflow_id: None,
+            parent_run_id: None,
+            parent_namespace_id: None,
+            parent_namespace_name: None,
+            parent_initiated_event_id: 0,
+            root_workflow_id: None,
+            root_run_id: None,
+            last_completion_result: None,
+            activities: BTreeMap::from([("activity-a".to_owned(), activity("activity-a"))]),
+            timers: BTreeMap::from([(
+                "timer-a".to_owned(),
+                TimerState {
+                    timer_id: "timer-a".to_owned(),
+                    started_event_id: 6,
+                    fire_at: at(60_000_000_000),
+                },
+            )]),
+            children: Default::default(),
+            pending_external_signals: Default::default(),
+            pending_external_cancels: Default::default(),
+            pending_updates: Default::default(),
+            admitted_updates: Default::default(),
+            history_admitted_updates: Default::default(),
+            completed_updates: Default::default(),
+            pending_nexus_operations: Default::default(),
+            versioning_info: None,
+            worker_deployment_name: None,
+            completion_callbacks: Vec::new(),
+            user_metadata: None,
+            links: Vec::new(),
+            workflow_start_delay: None,
+            priority: None,
+            started_at: at(0),
+            first_run_started_at: None,
+            closed_at: None,
+            close_result: None,
+            close_failure: None,
+            request_id_infos: BTreeMap::new(),
+            buffered_events: Vec::new(),
+            auto_reset_points: Vec::new(),
+        }
+    }
+
+    /// The envelope, then the state: a blob without an extension.
+    fn positional_encoding(state: &WorkflowState) -> Vec<u8> {
+        encode(&(WORKFLOW_STATE_ENVELOPE_VERSION, state)).expect("encodes")
+    }
+
+    /// Inspect only the frozen positional payload, bypassing every extension.
+    /// This is not an old reader: real old readers reject the current envelope.
+    fn positional_decode(bytes: &[u8]) -> WorkflowState {
+        let (version, rest) = postcard::take_from_bytes::<u32>(bytes).expect("version");
+        assert_eq!(version, WORKFLOW_STATE_ENVELOPE_VERSION);
+        postcard::from_bytes(rest).expect("state")
+    }
+
+    /// The hot-state decoder of the releases before `activity-inputs-from-history`,
+    /// which reads its own envelope version only.
+    fn previous_release_decode(bytes: &[u8]) -> Result<WorkflowState> {
+        let payload = envelope_payload(
+            WORKFLOW_STATE_KIND,
+            &[PREVIOUS_WORKFLOW_STATE_ENVELOPE_VERSION],
+            run_key(),
+            bytes,
+        )?;
+        Ok(postcard::take_from_bytes::<WorkflowState>(payload)?.0)
+    }
+
+    /// What a release before `activity-inputs-from-history` wrote for `activity`
+    /// scheduled with `input` and `header`: the same layout, with those in the
+    /// retired fields' positions.
+    fn previous_activity_bytes(
+        activity: &ActivityState,
+        input: &Payloads,
+        header: &Option<Headers>,
+    ) -> Vec<u8> {
+        let current = encode(activity).expect("encodes");
+        // The fields before the retired ones, in layout order.
+        let before = encode(&(
+            &activity.activity_id,
+            &activity.activity_type,
+            activity.schedule_event_id,
+            &activity.task_queue,
+            &activity.deployment,
+            &activity.build_id,
+        ))
+        .expect("encodes")
+        .len();
+        assert_eq!(
+            current[before..before + 2],
+            [0, 0],
+            "retired fields write one byte each"
+        );
+        [
+            &current[..before],
+            &encode(input).expect("encodes"),
+            &encode(header).expect("encodes"),
+            &current[before + 2..],
+        ]
+        .concat()
+    }
+
+    /// What a release before `activity-inputs-from-history` wrote for `state` had
+    /// its activities been scheduled with `scheduled`'s inputs and headers: the
+    /// previous envelope version, the state with those in each activity's retired
+    /// fields, then the extension.
+    fn previous_release_encoding(
+        state: &WorkflowState,
+        scheduled: &BTreeMap<String, (Payloads, Option<Headers>)>,
+    ) -> Vec<u8> {
+        let full = encode(&(PREVIOUS_WORKFLOW_STATE_ENVELOPE_VERSION, state)).expect("encodes");
+        let mut bytes = if state.activities.is_empty() {
+            full
+        } else {
+            let mut without = state.clone();
+            without.activities.clear();
+            let base =
+                encode(&(PREVIOUS_WORKFLOW_STATE_ENVELOPE_VERSION, &without)).expect("encodes");
+            // The two encodings differ only in the activities map, which starts where
+            // they first differ: an empty map is one zero byte, and a non-empty one
+            // starts with its length.
+            let at = base
+                .iter()
+                .zip(&full)
+                .take_while(|(left, right)| left == right)
+                .count();
+            let map_end = at + full.len() + 1 - base.len();
+            let mut map = encode(&state.activities.len()).expect("encodes");
+            for (activity_id, activity) in &state.activities {
+                let (input, header) = &scheduled[activity_id];
+                map.extend(encode(activity_id).expect("encodes"));
+                map.extend(previous_activity_bytes(activity, input, header));
+            }
+            [&full[..at], &map, &full[map_end..]].concat()
+        };
+        bytes.extend(encode_state_extension(state).expect("encodes"));
+        bytes
+    }
+
+    /// An input and header for each activity of `state`, from generated values.
+    fn scheduled_inputs(
+        state: &WorkflowState,
+        generated: &[(Vec<u8>, Option<String>)],
+    ) -> BTreeMap<String, (Payloads, Option<Headers>)> {
+        state
+            .activities
+            .keys()
+            .zip(generated)
+            .map(|(activity_id, (input, header))| {
+                (
+                    activity_id.clone(),
+                    (
+                        Payloads(vec![Payload::new(input.clone())]),
+                        header.as_ref().map(|value| {
+                            Headers(BTreeMap::from([("trace".to_owned(), payload(value))]))
+                        }),
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    fn without_times(mut state: WorkflowState) -> WorkflowState {
+        for activity in state.activities.values_mut() {
+            activity.last_heartbeat_at = None;
+        }
+        state
+    }
+
+    fn heartbeat_section(entries: &[(&str, OffsetDateTime)]) -> ExtensionSection {
+        let entries = entries
+            .iter()
+            .map(|(activity_id, last_heartbeat_at)| ActivityHeartbeat {
+                activity_id: (*activity_id).to_owned(),
+                last_heartbeat_at: *last_heartbeat_at,
+            })
+            .collect::<Vec<_>>();
+        ExtensionSection {
+            tag: ACTIVITY_HEARTBEAT_SECTION,
+            payload: postcard::to_allocvec(&entries).expect("encodes"),
+        }
+    }
+
+    fn with_extension(state: &WorkflowState, extension: &[u8]) -> Vec<u8> {
+        let mut bytes = positional_encoding(state);
+        bytes.extend_from_slice(extension);
+        bytes
+    }
+
+    /// States whose activities carry any combination of heartbeat times, with
+    /// nanosecond precision.
+    fn arb_state() -> impl Strategy<Value = WorkflowState> {
+        proptest::collection::btree_map(
+            "[a-z]{1,8}",
+            proptest::option::of(-86_400_000_000_000i64..86_400_000_000_000),
+            0..5,
+        )
+        .prop_map(|activities| {
+            let mut state = layout_state();
+            state.activities = activities
+                .into_iter()
+                .map(|(activity_id, time)| {
+                    let mut entry = activity(&activity_id);
+                    entry.last_heartbeat_at = time.map(at);
+                    (activity_id, entry)
+                })
+                .collect();
+            state
+        })
+    }
+
+    /// One way to make the bytes after a state not a well-formed extension.
+    #[derive(Clone, Debug)]
+    enum Malformed {
+        WrongMagic(u32),
+        Truncated(prop::sample::Index),
+        Trailing(Vec<u8>),
+        RepeatedTag,
+        TruncatedHeartbeats(prop::sample::Index),
+        OverlongHeartbeats(u8),
+        ActivityListedTwice,
+    }
+
+    fn arb_malformed() -> impl Strategy<Value = Malformed> {
+        prop_oneof![
+            any::<u32>()
+                .prop_filter("not the magic", |magic| *magic
+                    != WORKFLOW_STATE_EXTENSION_MAGIC)
+                .prop_map(Malformed::WrongMagic),
+            any::<prop::sample::Index>().prop_map(Malformed::Truncated),
+            prop::collection::vec(any::<u8>(), 1..8).prop_map(Malformed::Trailing),
+            Just(Malformed::RepeatedTag),
+            any::<prop::sample::Index>().prop_map(Malformed::TruncatedHeartbeats),
+            any::<u8>().prop_map(Malformed::OverlongHeartbeats),
+            Just(Malformed::ActivityListedTwice),
+        ]
+    }
+
+    fn malformed_extension(malformed: &Malformed) -> Vec<u8> {
+        let valid = heartbeat_section(&[("activity-a", at(5))]);
+        let framed = |magic: u32, sections: &[ExtensionSection]| {
+            postcard::to_allocvec(&(magic, sections)).expect("encodes")
+        };
+        match malformed {
+            Malformed::WrongMagic(magic) => framed(*magic, std::slice::from_ref(&valid)),
+            Malformed::Truncated(cut) => {
+                let full = framed(WORKFLOW_STATE_EXTENSION_MAGIC, std::slice::from_ref(&valid));
+                // A non-empty proper prefix: empty bytes mean "no extension".
+                full[..1 + cut.index(full.len() - 1)].to_vec()
+            }
+            Malformed::Trailing(extra) => {
+                let mut bytes =
+                    framed(WORKFLOW_STATE_EXTENSION_MAGIC, std::slice::from_ref(&valid));
+                bytes.extend_from_slice(extra);
+                bytes
+            }
+            Malformed::RepeatedTag => framed(
+                WORKFLOW_STATE_EXTENSION_MAGIC,
+                &[valid.clone(), valid.clone()],
+            ),
+            Malformed::TruncatedHeartbeats(cut) => {
+                let mut section = valid.clone();
+                section.payload.truncate(cut.index(section.payload.len()));
+                framed(WORKFLOW_STATE_EXTENSION_MAGIC, &[section])
+            }
+            Malformed::OverlongHeartbeats(extra) => {
+                let mut section = valid.clone();
+                section.payload.push(*extra);
+                framed(WORKFLOW_STATE_EXTENSION_MAGIC, &[section])
+            }
+            Malformed::ActivityListedTwice => framed(
+                WORKFLOW_STATE_EXTENSION_MAGIC,
+                &[heartbeat_section(&[
+                    ("activity-a", at(5)),
+                    ("activity-a", at(6)),
+                ])],
+            ),
+        }
+    }
+
+    // The State_Layout as this release writes it for `layout_state()`. A change to
+    // `WorkflowState`'s positional layout changes these bytes, and must take a new
+    // envelope version (activity-heartbeat-time, Requirement 1.11).
+    const FROZEN_LAYOUT_HEX: &str = concat!(
+        "b2aeada20510000000000000000000000000000000071000000000000000000000000000",
+        "00000b08776f726b666c6f77100000000000000000000000000000000c02776605717565",
+        "75650000000000040e00000102010104ce1fbe02160d1400000000010601ce1fbe02160d",
+        "1480cab5ee010000000100000000000000000601000000000001000001a0380001901c00",
+        "14000001000000000000000000000000010a61637469766974792d610a61637469766974",
+        "792d610d61637469766974792d747970650a0e61637469766974792d7175657565010a64",
+        "65706c6f796d656e7401056275696c640000030102000000000000000040017800050105",
+        "466174616c01d80400013c0001f00100011400ce1fbe02160d140000000001ce1fbe0216",
+        "0d160000000001ce1fbe02160d1700000000010e01076661696c7572650108656e636f64",
+        "696e670a6a736f6e2f706c61696e000108776f726b65722d610108776f726b65722d6201",
+        "010870726f67726573730108656e636f64696e670a6a736f6e2f706c61696e000101ce1f",
+        "be02160d1800000000086f70657261746f720b6d61696e74656e616e6365010472756c65",
+        "09010101040674656e616e740000c03f01ce1fbe02160d1500000000010774696d65722d",
+        "610774696d65722d610cce1fbe02160e14000000000000000000000000000000ce1fbe02",
+        "160d140000000000000000000000",
+    );
+
+    // The State_Layout as Tokeira 0.2.0–0.5.1 and every release before
+    // `activity-inputs-from-history` write it for `layout_state()`, whose activity
+    // was scheduled with the input `"input"` and a `trace` header. Those releases
+    // wrote these bytes; they differ from `FROZEN_LAYOUT_HEX` only in the envelope
+    // version and in the input and header, where this release writes one empty
+    // byte each.
+    const PREVIOUS_LAYOUT_HEX: &str = concat!(
+        "d3aeada20510000000000000000000000000000000071000000000000000000000000000",
+        "00000b08776f726b666c6f77100000000000000000000000000000000c02776605717565",
+        "75650000000000040e00000102010104ce1fbe02160d1400000000010601ce1fbe02160d",
+        "1480cab5ee010000000100000000000000000601000000000001000001a0380001901c00",
+        "14000001000000000000000000000000010a61637469766974792d610a61637469766974",
+        "792d610d61637469766974792d747970650a0e61637469766974792d7175657565010a64",
+        "65706c6f796d656e7401056275696c640105696e7075740108656e636f64696e670a6a73",
+        "6f6e2f706c61696e000101057472616365066865616465720108656e636f64696e670a6a",
+        "736f6e2f706c61696e00030102000000000000000040017800050105466174616c01d804",
+        "00013c0001f00100011400ce1fbe02160d140000000001ce1fbe02160d160000000001ce",
+        "1fbe02160d1700000000010e01076661696c7572650108656e636f64696e670a6a736f6e",
+        "2f706c61696e000108776f726b65722d610108776f726b65722d6201010870726f677265",
+        "73730108656e636f64696e670a6a736f6e2f706c61696e000101ce1fbe02160d18000000",
+        "00086f70657261746f720b6d61696e74656e616e6365010472756c650901010104067465",
+        "6e616e740000c03f01ce1fbe02160d1500000000010774696d65722d610774696d65722d",
+        "610cce1fbe02160e14000000000000000000000000000000ce1fbe02160d140000000000",
+        "000000000000",
+    );
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn unhex(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    // Optional section 8 for layout_state(): logical sequence 1, origin at(0).
+    // Together with FROZEN_LAYOUT_HEX these are immutable legacy/new fixtures.
+    const FROZEN_WFT_HEARTBEAT_EXTENSION_HEX: &str = "d8aeada20501080c01ce1fbe02160d1400000000";
+
+    #[test]
+    fn workflow_task_heartbeat_frozen_bytes_and_roundtrip() {
+        let legacy = unhex(FROZEN_LAYOUT_HEX);
+        let old = decode_workflow_state(run_key(), &legacy).unwrap();
+        assert_eq!(
+            old.pending_workflow_task
+                .as_ref()
+                .unwrap()
+                .original_scheduled_at,
+            None
+        );
+        let mut bytes = legacy.clone();
+        bytes.extend(unhex(FROZEN_WFT_HEARTBEAT_EXTENSION_HEX));
+        let mut expected = old.clone();
+        expected
+            .pending_workflow_task
+            .as_mut()
+            .unwrap()
+            .original_scheduled_at = Some(at(0));
+        assert_eq!(decode_workflow_state(run_key(), &bytes).unwrap(), expected);
+        assert_eq!(
+            hex(&encode_state_extension(&expected).unwrap()),
+            FROZEN_WFT_HEARTBEAT_EXTENSION_HEX
+        );
+        // Legacy outbound metadata is prepared before any current-envelope write.
+        expected.outbound = Some(Default::default());
+        assert_eq!(
+            decode_workflow_state(run_key(), &encode_workflow_state(&expected).unwrap()).unwrap(),
+            expected
+        );
+        // An older positional reader ignores the extension and keeps its legacy policy.
+        let (_, older): (u32, WorkflowState) = decode(&bytes).unwrap();
+        assert_eq!(
+            older.pending_workflow_task.unwrap().original_scheduled_at,
+            None
+        );
+    }
+
+    #[test]
+    fn workflow_task_heartbeat_section_rejects_corruption_and_wrong_incarnation() {
+        for payload in [vec![], vec![0xff], encode(&(2u64, at(0))).unwrap(), {
+            let mut bytes = encode(&(1u64, at(0))).unwrap();
+            bytes.push(0);
+            bytes
+        }] {
+            let bytes = encode_extension(
+                WORKFLOW_STATE_EXTENSION_MAGIC,
+                &[ExtensionSection {
+                    tag: WORKFLOW_TASK_ORIGINAL_SCHEDULE_SECTION,
+                    payload,
+                }],
+            )
+            .unwrap();
+            assert!(apply_state_extension(&mut layout_state(), &bytes).is_err());
+        }
+        let mut no_task = layout_state();
+        no_task.pending_workflow_task = None;
+        assert!(
+            apply_state_extension(&mut no_task, &unhex(FROZEN_WFT_HEARTBEAT_EXTENSION_HEX))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn workflow_state_layout_is_frozen() {
+        let state = layout_state();
+        let encoded = encode_workflow_state(&state).expect("encodes");
+        assert_eq!(
+            hex(&encode(&(PRE_OUTBOUND_WORKFLOW_STATE_ENVELOPE_VERSION, &state)).unwrap()),
+            FROZEN_LAYOUT_HEX
+        );
+        assert_eq!(encoded, positional_encoding(&state));
+        assert_eq!(
+            decode_workflow_state(run_key(), &encoded).expect("decodes"),
+            state
+        );
+    }
+
+    /// The input and header `layout_state()`'s activity was scheduled with in
+    /// `PREVIOUS_LAYOUT_HEX`.
+    fn layout_inputs() -> BTreeMap<String, (Payloads, Option<Headers>)> {
+        BTreeMap::from([(
+            "activity-a".to_owned(),
+            (
+                Payloads(vec![payload("input")]),
+                Some(Headers(BTreeMap::from([(
+                    "trace".to_owned(),
+                    payload("header"),
+                )]))),
+            ),
+        )])
+    }
+
+    #[test]
+    fn a_state_the_previous_release_wrote_decodes_without_its_inputs() {
+        let previous = unhex(PREVIOUS_LAYOUT_HEX);
+        // The helper the properties build previous-release states with writes
+        // exactly what that release wrote.
+        assert_eq!(
+            previous_release_encoding(&layout_state(), &layout_inputs()),
+            previous
+        );
+        let decoded = decode_workflow_state(run_key(), &previous).expect("decodes");
+        let mut expected = layout_state();
+        expected.outbound = None;
+        assert_eq!(decoded, expected);
+        // Reading a legacy row is allowed for checked cutover, but an ordinary
+        // write cannot silently turn unknown child identities into an empty set.
+        assert!(encode_workflow_state(&decoded).is_err());
+    }
+
+    #[test]
+    fn the_previous_release_refuses_this_releases_state() {
+        let encoded = encode_workflow_state(&layout_state()).expect("encodes");
+        let error = previous_release_decode(&encoded)
+            .expect_err("the previous release reads its own version only")
+            .downcast::<BlobFormatError>()
+            .expect("a format error, not a decoded state");
+        assert_eq!(error.observed, WORKFLOW_STATE_ENVELOPE_VERSION);
+        assert!(error.to_string().contains("newer Tokeira release"));
+        assert!(previous_release_decode(&unhex(PREVIOUS_LAYOUT_HEX)).is_ok());
+    }
+
+    proptest! {
+        // Feature: activity-inputs-from-history, Property 5: This release reads the
+        // previous release's data, and the previous release refuses this release's
+        // state
+        #[test]
+        fn property_previous_release_states_read_and_new_states_are_refused(
+            state in arb_state(),
+            generated in prop::collection::vec(
+                (
+                    prop::collection::vec(any::<u8>(), 0..64),
+                    prop::option::of("[a-z]{1,8}"),
+                ),
+                5,
+            ),
+        ) {
+            let scheduled = scheduled_inputs(&state, &generated);
+            let previous = previous_release_encoding(&state, &scheduled);
+            let decoded = decode_workflow_state(run_key(), &previous).expect("decodes");
+            let mut expected = state.clone();
+            expected.outbound = None;
+            prop_assert_eq!(&decoded, &expected);
+            prop_assert!(encode_workflow_state(&decoded).is_err());
+            let mut prepared = decoded;
+            prepared.outbound = Some(Default::default());
+            let written = encode_workflow_state(&prepared).expect("encodes");
+            prop_assert_eq!(&written, &encode_workflow_state(&state).expect("encodes"));
+            let refused = previous_release_decode(&written)
+                .expect_err("the previous release refuses it")
+                .downcast::<BlobFormatError>()
+                .expect("a format error");
+            prop_assert_eq!(refused.observed, WORKFLOW_STATE_ENVELOPE_VERSION);
+        }
+
+        // Feature: activity-inputs-from-history, Property 5: This release reads the
+        // previous release's data, and the previous release refuses this release's
+        // state
+        #[test]
+        fn property_previous_release_backlog_entries_read(
+            activity_id in "[a-z]{1,8}",
+            input in prop::collection::vec(any::<u8>(), 0..256),
+            schedule_event_id in 1i64..1_000,
+            attempt in 1u32..10,
+            dispatch_revision in 0i64..10,
+            stamp in 0u64..10,
+            logical_seq in any::<u64>(),
+        ) {
+            let entry = |input: Payloads| {
+                encode_backlog_payload_as_previous_release(
+                    PreviousBacklogPayload::Activity {
+                        activity_id: activity_id.clone(),
+                        input,
+                        schedule_event_id,
+                        attempt,
+                        dispatch_revision,
+                        stamp,
+                    },
+                    None,
+                )
+                .expect("encodes")
+            };
+            let expected = BacklogPayload::Activity {
+                activity_id: activity_id.clone(),
+                retired_input: Default::default(),
+                schedule_event_id,
+                attempt,
+                dispatch_revision,
+                stamp,
+            };
+            let previous = entry(Payloads(vec![Payload::new(input)]));
+            prop_assert_eq!(
+                decode_backlog_payload(&previous).expect("decodes"),
+                (expected.clone(), None)
+            );
+            // A new entry is what the previous release wrote for an empty input, so
+            // both releases read it under the same envelope version.
+            prop_assert_eq!(
+                encode_backlog_payload(&expected, None).expect("encodes"),
+                entry(Payloads::default())
+            );
+            let workflow = encode_backlog_payload_as_previous_release(
+                PreviousBacklogPayload::Workflow {
+                    logical_seq: LogicalTaskSeq(logical_seq),
+                },
+                None,
+            )
+            .expect("encodes");
+            prop_assert_eq!(
+                decode_backlog_payload(&workflow).expect("decodes"),
+                (
+                    BacklogPayload::Workflow {
+                        logical_seq: LogicalTaskSeq(logical_seq),
+                    },
+                    None
+                )
+            );
+        }
+
+        // Feature: activity-inputs-from-history: the measure (criterion 2.8)
+        #[test]
+        fn property_the_measure_counts_no_input_or_header(
+            state in arb_state(),
+            generated in prop::collection::vec(
+                (
+                    prop::collection::vec(any::<u8>(), 0..64),
+                    prop::option::of("[a-z]{1,8}"),
+                ),
+                5,
+            ),
+        ) {
+            let encoded = encode_workflow_state(&state).expect("encodes").len();
+            let measured = measured_state_len(encoded, &state).expect("measures");
+            prop_assert_eq!(measured, encoded - 2 * state.activities.len());
+            // The previous measure left out each input but counted each header, so
+            // a run's measure falls by exactly its activities' encoded headers.
+            let scheduled = scheduled_inputs(&state, &generated);
+            let previous = previous_release_encoding(&state, &scheduled);
+            let inputs: usize = scheduled
+                .values()
+                .map(|(input, _)| encode(input).expect("encodes").len())
+                .sum();
+            let headers: usize = scheduled
+                .values()
+                .map(|(_, header)| encode(header).expect("encodes").len())
+                .sum();
+            prop_assert_eq!(previous.len() - inputs - measured, headers);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(100))]
+
+        // Feature: projection-accumulator, Property 5: extension compatibility
+        // Readiness and verbatim values round-trip independently of positional bytes.
+        #[test]
+        fn projection_accumulator_extension_compatibility(
+            versions in prop::option::of(prop::collection::vec("[ab]{0,6}", 0..16)),
+            heartbeat in any::<bool>(),
+            unknown in prop::collection::vec(any::<u8>(), 0..16),
+        ) {
+            let mut state = layout_state();
+            let positional = positional_encoding(&state);
+            prop_assert_eq!(hex(&encode(&(PRE_OUTBOUND_WORKFLOW_STATE_ENVELOPE_VERSION, &state)).unwrap()), FROZEN_LAYOUT_HEX);
+            state.used_worker_deployment_versions = versions.clone();
+            if heartbeat {
+                state.activities.get_mut("activity-a").unwrap().last_heartbeat_at = Some(at(7));
+            }
+            let bytes = encode_workflow_state(&state).unwrap();
+            prop_assert!(bytes.starts_with(&positional));
+            prop_assert_eq!(decode_workflow_state(run_key(), &bytes).unwrap(), state.clone());
+            prop_assert_eq!(positional_decode(&bytes).used_worker_deployment_versions, None);
+            let extension = encode_state_extension(&state).unwrap();
+            let mut sections = if extension.is_empty() { Vec::new() } else {
+                decode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &extension).unwrap()
+            };
+            prop_assert!(sections.windows(2).all(|pair| pair[0].tag < pair[1].tag));
+            if let Some(values) = versions {
+                let payload = &sections.iter().find(|section| section.tag == USED_WORKER_DEPLOYMENT_VERSIONS_SECTION).unwrap().payload;
+                prop_assert_eq!(payload, &postcard::to_allocvec(&values).unwrap());
+            }
+            sections.push(ExtensionSection { tag: 99, payload: unknown });
+            let extended = with_extension(&state, &encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &sections).unwrap());
+            prop_assert_eq!(decode_workflow_state(run_key(), &extended).unwrap(), state.clone());
+
+            let valid = ExtensionSection {
+                tag: USED_WORKER_DEPLOYMENT_VERSIONS_SECTION,
+                payload: postcard::to_allocvec(&state.used_worker_deployment_versions.clone().unwrap_or_default()).unwrap(),
+            };
+            let mut trailing = valid.clone();
+            trailing.payload.push(0);
+            let mut truncated = valid.clone();
+            truncated.payload.pop();
+            for bad_sections in [vec![trailing], vec![truncated], vec![valid.clone(), valid.clone()]] {
+                let bad = with_extension(&state, &encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &bad_sections).unwrap());
+                prop_assert!(decode_workflow_state(run_key(), &bad).unwrap_err().downcast::<StateExtensionError>().is_ok());
+            }
+            let framed = encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, std::slice::from_ref(&valid)).unwrap();
+            let bad_magic = encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC + 1, &[valid]).unwrap();
+            for bad_frame in [bad_magic, framed[..framed.len()-1].to_vec()] {
+                prop_assert!(decode_workflow_state(run_key(), &with_extension(&state, &bad_frame)).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn heartbeat_time_travels_in_the_extension_only() {
+        let mut state = layout_state();
+        let plain = encode_workflow_state(&state).expect("encodes");
+        state
+            .activities
+            .get_mut("activity-a")
+            .expect("activity")
+            .last_heartbeat_at = Some(at(7));
+        let extended = encode_workflow_state(&state).expect("encodes");
+        // The state's bytes are unchanged; the time follows them.
+        assert_eq!(&extended[..plain.len()], plain.as_slice());
+        let extension = encode_extension(
+            WORKFLOW_STATE_EXTENSION_MAGIC,
+            &[heartbeat_section(&[("activity-a", at(7))])],
+        )
+        .expect("encodes");
+        assert_eq!(&extended[plain.len()..], extension.as_slice());
+    }
+
+    #[test]
+    fn signal_count_follows_the_heartbeat_section() {
+        let mut state = layout_state();
+        let plain = encode_workflow_state(&state).expect("encodes");
+        state
+            .activities
+            .get_mut("activity-a")
+            .expect("activity")
+            .last_heartbeat_at = Some(at(7));
+        state.signal_count = 10_000;
+        let extended = encode_workflow_state(&state).expect("encodes");
+        // The state's bytes are unchanged; the sections follow in ascending tag
+        // order, the count as a postcard u64.
+        assert_eq!(&extended[..plain.len()], plain.as_slice());
+        let extension = encode_extension(
+            WORKFLOW_STATE_EXTENSION_MAGIC,
+            &[
+                heartbeat_section(&[("activity-a", at(7))]),
+                ExtensionSection {
+                    tag: SIGNAL_COUNT_SECTION,
+                    payload: postcard::to_allocvec(&10_000u64).expect("encodes"),
+                },
+            ],
+        )
+        .expect("encodes");
+        assert_eq!(&extended[plain.len()..], extension.as_slice());
+    }
+
+    #[test]
+    fn a_state_stored_without_the_count_counts_from_zero() {
+        let mut state = layout_state();
+        state.signal_count = 9_999;
+        let stored = positional_encoding(&state);
+        assert_eq!(
+            decode_workflow_state(run_key(), &stored)
+                .expect("decodes")
+                .signal_count,
+            0
+        );
+    }
+
+    #[test]
+    fn an_undecodable_signal_count_section_is_refused() {
+        for payload in [Vec::new(), vec![0xff; 11], vec![1, 2]] {
+            let extension = encode_extension(
+                WORKFLOW_STATE_EXTENSION_MAGIC,
+                &[ExtensionSection {
+                    tag: SIGNAL_COUNT_SECTION,
+                    payload,
+                }],
+            )
+            .expect("encodes");
+            let error =
+                decode_workflow_state(run_key(), &with_extension(&layout_state(), &extension))
+                    .expect_err("a malformed count is refused")
+                    .downcast::<StateExtensionError>()
+                    .expect("an extension error");
+            assert_eq!(error.defect, "undecodable signal count section");
+        }
+    }
+
+    fn update_ids(ids: &[&str]) -> Vec<u8> {
+        postcard::to_allocvec(&ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>())
+            .expect("encodes")
+    }
+
+    #[test]
+    fn history_admitted_updates_follow_the_signal_count() {
+        let mut state = layout_state();
+        state.signal_count = 3;
+        state.admitted_updates = ["update-b", "update-a", "held"].map(String::from).into();
+        state.history_admitted_updates = ["update-b", "update-a"].map(String::from).into();
+        let encoded = encode_workflow_state(&state).expect("encodes");
+        // The state's own bytes are unchanged; the ids follow the count in
+        // ascending order, as a postcard Vec<String>.
+        let positional = positional_encoding(&state);
+        assert_eq!(&encoded[..positional.len()], positional.as_slice());
+        let extension = encode_extension(
+            WORKFLOW_STATE_EXTENSION_MAGIC,
+            &[
+                ExtensionSection {
+                    tag: SIGNAL_COUNT_SECTION,
+                    payload: postcard::to_allocvec(&3u64).expect("encodes"),
+                },
+                ExtensionSection {
+                    tag: HISTORY_ADMITTED_UPDATES_SECTION,
+                    payload: update_ids(&["update-a", "update-b"]),
+                },
+            ],
+        )
+        .expect("encodes");
+        assert_eq!(&encoded[positional.len()..], extension.as_slice());
+        assert_eq!(
+            decode_workflow_state(run_key(), &encoded).expect("decodes"),
+            state
+        );
+    }
+
+    #[test]
+    fn a_state_stored_without_history_admitted_updates_holds_none() {
+        let mut state = layout_state();
+        state.admitted_updates = ["reapplied"].map(String::from).into();
+        state.history_admitted_updates = ["reapplied"].map(String::from).into();
+        let decoded =
+            decode_workflow_state(run_key(), &positional_encoding(&state)).expect("decodes");
+        assert!(decoded.history_admitted_updates.is_empty());
+        assert_eq!(decoded.admitted_updates, state.admitted_updates);
+    }
+
+    #[test]
+    fn a_history_admitted_update_the_state_does_not_hold_is_skipped() {
+        let mut state = layout_state();
+        state.admitted_updates = ["held"].map(String::from).into();
+        let extension = encode_extension(
+            WORKFLOW_STATE_EXTENSION_MAGIC,
+            &[ExtensionSection {
+                tag: HISTORY_ADMITTED_UPDATES_SECTION,
+                payload: update_ids(&["ghost", "held"]),
+            }],
+        )
+        .expect("encodes");
+        let decoded =
+            decode_workflow_state(run_key(), &with_extension(&state, &extension)).expect("decodes");
+        assert_eq!(
+            decoded.history_admitted_updates,
+            ["held"].map(String::from).into()
+        );
+    }
+
+    #[test]
+    fn malformed_history_admitted_updates_are_refused() {
+        for (payload, defect) in [
+            (
+                vec![0xff; 3],
+                "undecodable history-admitted updates section",
+            ),
+            (
+                update_ids(&["update-b", "update-a"]),
+                "history-admitted updates out of order or listed twice",
+            ),
+            (
+                update_ids(&["update-a", "update-a"]),
+                "history-admitted updates out of order or listed twice",
+            ),
+        ] {
+            let extension = encode_extension(
+                WORKFLOW_STATE_EXTENSION_MAGIC,
+                &[ExtensionSection {
+                    tag: HISTORY_ADMITTED_UPDATES_SECTION,
+                    payload,
+                }],
+            )
+            .expect("encodes");
+            let error =
+                decode_workflow_state(run_key(), &with_extension(&layout_state(), &extension))
+                    .expect_err("a malformed section is refused")
+                    .downcast::<StateExtensionError>()
+                    .expect("an extension error");
+            assert_eq!(error.defect, defect);
+        }
+    }
+
+    #[test]
+    fn completed_updates_follow_the_history_admitted_updates() {
+        let mut state = layout_state();
+        state.admitted_updates = ["reapplied"].map(String::from).into();
+        state.history_admitted_updates = ["reapplied"].map(String::from).into();
+        state.completed_updates = ["update-b", "update-a"].map(String::from).into();
+        let encoded = encode_workflow_state(&state).expect("encodes");
+        // The state's own bytes are unchanged; the ids follow in ascending order,
+        // as a postcard Vec<String>.
+        let positional = positional_encoding(&state);
+        assert_eq!(&encoded[..positional.len()], positional.as_slice());
+        let extension = encode_extension(
+            WORKFLOW_STATE_EXTENSION_MAGIC,
+            &[
+                ExtensionSection {
+                    tag: HISTORY_ADMITTED_UPDATES_SECTION,
+                    payload: update_ids(&["reapplied"]),
+                },
+                ExtensionSection {
+                    tag: COMPLETED_UPDATES_SECTION,
+                    payload: update_ids(&["update-a", "update-b"]),
+                },
+            ],
+        )
+        .expect("encodes");
+        assert_eq!(&encoded[positional.len()..], extension.as_slice());
+        assert_eq!(
+            decode_workflow_state(run_key(), &encoded).expect("decodes"),
+            state
+        );
+    }
+
+    #[test]
+    fn a_state_with_no_completed_update_writes_no_section() {
+        let state = layout_state();
+        assert!(state.completed_updates.is_empty());
+        assert_eq!(
+            encode_workflow_state(&state).expect("encodes"),
+            positional_encoding(&state)
+        );
+    }
+
+    #[test]
+    fn malformed_completed_updates_are_refused() {
+        for (payload, defect) in [
+            (vec![0xff; 3], "undecodable completed updates section"),
+            (
+                update_ids(&["update-b", "update-a"]),
+                "completed updates out of order or listed twice",
+            ),
+            (
+                update_ids(&["update-a", "update-a"]),
+                "completed updates out of order or listed twice",
+            ),
+        ] {
+            let extension = encode_extension(
+                WORKFLOW_STATE_EXTENSION_MAGIC,
+                &[ExtensionSection {
+                    tag: COMPLETED_UPDATES_SECTION,
+                    payload,
+                }],
+            )
+            .expect("encodes");
+            let error =
+                decode_workflow_state(run_key(), &with_extension(&layout_state(), &extension))
+                    .expect_err("a malformed section is refused")
+                    .downcast::<StateExtensionError>()
+                    .expect("an extension error");
+            assert_eq!(error.defect, defect);
+        }
+    }
+
+    /// Only an open run with completions and no ids lacks them: one whose state
+    /// an earlier release wrote.
+    #[test]
+    fn completed_updates_are_missing_only_from_an_open_run_with_completions() {
+        for (status, count, ids, missing) in [
+            (ExecutionStatus::Running, 2, false, true),
+            (ExecutionStatus::Paused, 1, false, true),
+            (ExecutionStatus::Running, 0, false, false),
+            (ExecutionStatus::Running, 2, true, false),
+            (ExecutionStatus::Completed, 2, false, false),
+        ] {
+            let mut state = layout_state();
+            state.status = status;
+            state.completed_update_count = count;
+            if ids {
+                state.completed_updates = ["update-a"].map(String::from).into();
+            }
+            assert_eq!(
+                completed_updates_missing(&state),
+                missing,
+                "{status:?}, {count} completed, ids {ids}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_extension_error_names_the_blob_and_run() {
+        let error =
+            decode_workflow_state(run_key(), &with_extension(&layout_state(), &[0xff, 0x01]))
+                .expect_err("garbage after the state is refused")
+                .downcast::<StateExtensionError>()
+                .expect("an extension error");
+        assert_eq!(error.kind, "workflow_hot.state_data");
+        assert_eq!(error.run_key, run_key());
+        let message = error.to_string();
+        assert!(message.contains("workflow_hot.state_data"));
+        assert!(message.contains(&run_key().0.to_string()));
+    }
+
+    proptest! {
+        // Feature: activity-heartbeat-time, Property 1: Hot-state blobs round-trip
+        // with their times
+        #[test]
+        fn property_hot_state_blobs_round_trip_with_their_times(state in arb_state()) {
+            let encoded = encode_workflow_state(&state).expect("encodes");
+            prop_assert_eq!(decode_workflow_state(run_key(), &encoded).expect("decodes"), state);
+        }
+
+        // Feature: activity-heartbeat-time, Property 2: Without times, the bytes are
+        // unchanged
+        #[test]
+        fn property_without_times_the_bytes_are_unchanged(state in arb_state()) {
+            let state = without_times(state);
+            let encoded = encode_workflow_state(&state).expect("encodes");
+            prop_assert_eq!(&encoded, &positional_encoding(&state));
+            prop_assert_eq!(decode_workflow_state(run_key(), &encoded).expect("decodes"), state);
+        }
+
+        // Feature: activity-heartbeat-time, Property 3: The positional layout is
+        // unchanged; only a reader accepting the current envelope may use it.
+        #[test]
+        fn property_positional_payload_is_unchanged(state in arb_state()) {
+            let encoded = encode_workflow_state(&state).expect("encodes");
+            let mut positional = without_times(state);
+            positional.outbound = None;
+            prop_assert_eq!(positional_decode(&encoded), positional);
+        }
+
+        // Feature: signal-update-limits, Property 3: The stored count round-trips
+        #[test]
+        fn property_signal_counts_round_trip(state in arb_state(), count in any::<u64>()) {
+            let mut state = state;
+            state.signal_count = count;
+            let encoded = encode_workflow_state(&state).expect("encodes");
+            prop_assert_eq!(decode_workflow_state(run_key(), &encoded).expect("decodes"), state.clone());
+            // A reader without the count sees the state as having recorded none.
+            let mut without_count = without_times(state);
+            without_count.signal_count = 0;
+            without_count.outbound = None;
+            prop_assert_eq!(positional_decode(&encoded), without_count);
+        }
+
+        // Feature: admitted-updates-after-restart, Property 5: History admission is stored
+        #[test]
+        fn property_history_admission_is_stored(
+            state in arb_state(),
+            held in proptest::collection::btree_set("[a-z]{1,6}", 0..4),
+            history in proptest::collection::btree_set("[A-Z]{1,6}", 0..4),
+        ) {
+            let mut state = state;
+            state.admitted_updates = held.iter().chain(&history).cloned().collect();
+            state.history_admitted_updates = history.clone();
+            let encoded = encode_workflow_state(&state).expect("encodes");
+            prop_assert_eq!(
+                decode_workflow_state(run_key(), &encoded).expect("decodes"),
+                state.clone()
+            );
+            // The section is written exactly when the run holds such an update,
+            // so any other state encodes as before the set existed.
+            let extension = &encoded[positional_encoding(&state).len()..];
+            let written = !extension.is_empty()
+                && decode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, extension)
+                    .expect("frames")
+                    .iter()
+                    .any(|section| section.tag == HISTORY_ADMITTED_UPDATES_SECTION);
+            prop_assert_eq!(written, !history.is_empty());
+            // A reader without the section sees the run holding none.
+            let mut without = without_times(state);
+            without.history_admitted_updates.clear();
+            without.outbound = None;
+            prop_assert_eq!(positional_decode(&encoded), without);
+        }
+
+        // Feature: update-refusals, Property 5: A run from before this change recovers its ids
+        // (the codec's part: the section is stored when, and only when, it has ids)
+        #[test]
+        fn property_completed_updates_are_stored(
+            state in arb_state(),
+            completed in proptest::collection::btree_set("[a-z]{1,6}", 0..4),
+        ) {
+            let mut state = state;
+            state.completed_updates = completed.clone();
+            let encoded = encode_workflow_state(&state).expect("encodes");
+            prop_assert_eq!(
+                decode_workflow_state(run_key(), &encoded).expect("decodes"),
+                state.clone()
+            );
+            let extension = &encoded[positional_encoding(&state).len()..];
+            let written = !extension.is_empty()
+                && decode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, extension)
+                    .expect("frames")
+                    .iter()
+                    .any(|section| section.tag == COMPLETED_UPDATES_SECTION);
+            prop_assert_eq!(written, !completed.is_empty());
+            // A reader without the section sees the run holding none.
+            let mut without = state.clone();
+            without.completed_updates.clear();
+            without.outbound = None;
+            prop_assert_eq!(positional_decode(&encoded), without_times(without));
+        }
+
+        // Feature: activity-heartbeat-time, Property 4: Malformed extensions are
+        // rejected
+        #[test]
+        fn property_malformed_extensions_are_rejected(
+            state in arb_state(),
+            malformed in arb_malformed(),
+        ) {
+            let bytes = with_extension(&state, &malformed_extension(&malformed));
+            let error = decode_workflow_state(run_key(), &bytes)
+                .expect_err("a malformed extension is refused")
+                .downcast::<StateExtensionError>()
+                .expect("an extension error, not a decoded state");
+            prop_assert_eq!(error.kind, "workflow_hot.state_data");
+            prop_assert_eq!(error.run_key, run_key());
+        }
+
+        // Feature: activity-heartbeat-time, Property 5: Unknown sections and unknown
+        // activities are ignored
+        #[test]
+        fn property_unknown_sections_and_activities_are_ignored(
+            state in arb_state(),
+            // Tags 1 to 8 are known; anything above is a later optional section.
+            unknown in proptest::collection::btree_map(
+                9u32..64,
+                proptest::collection::vec(any::<u8>(), 0..16),
+                0..3,
+            ),
+            ghosts in proptest::collection::btree_set("[A-Z]{1,8}", 0..3),
+        ) {
+            // Ghost ids are upper-case, so the state (lower-case ids) holds none.
+            let mut entries = state
+                .activities
+                .iter()
+                .filter_map(|(activity_id, activity)| {
+                    activity.last_heartbeat_at.map(|at| (activity_id.as_str(), at))
+                })
+                .collect::<Vec<_>>();
+            entries.extend(ghosts.iter().map(|ghost| (ghost.as_str(), at(1))));
+            let mut sections = Vec::new();
+            if !entries.is_empty() {
+                sections.push(heartbeat_section(&entries));
+            }
+            sections.extend(unknown.into_iter().map(|(tag, payload)| ExtensionSection {
+                tag,
+                payload,
+            }));
+            let extension = encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &sections)
+                .expect("encodes");
+            let bytes = with_extension(&without_times(state.clone()), &extension);
+            prop_assert_eq!(decode_workflow_state(run_key(), &bytes).expect("decodes"), state);
         }
     }
 }

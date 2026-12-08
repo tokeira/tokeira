@@ -23,12 +23,11 @@ use tokeira_edge::{
         operator_service::OperatorServiceGrpc, runtime_adapter::RuntimeAdapter,
         workflow_service::WorkflowServiceGrpc,
     },
-    translate::to_internal::namespace_id_for,
     workflow_service::ExecutionResolver,
 };
 use tokeira_kernel::LoadedRun;
 use tokeira_projection::{
-    InMemoryVisibilityStore, ProjectionWorker, VisibilityQueryService, VisibilitySink,
+    InMemoryVisibilityStore, PAGE_SIZE, Projector, VisibilityQueryService, VisibilitySink,
 };
 use tokeira_proto::{
     common::{Memo, Payloads, SearchAttributes},
@@ -43,10 +42,10 @@ use tokeira_proto::{
     },
 };
 use tokeira_runtime::{
-    BacklogConfig, LaneConfig, TimerScannerConfig, TokeiraRuntime, WorkflowTimeoutScannerConfig,
+    LaneConfig, TimerScannerConfig, TokeiraRuntime, WorkflowTimeoutScannerConfig,
 };
 use tokeira_storage::{InMemoryStore, RunRepository};
-use tokeira_types::{ExecutionRef, ProjectionCursor, WorkflowId};
+use tokeira_types::{ExecutionRef, WorkflowId};
 
 #[tokio::test]
 async fn grpc_roundtrip_start_describe_and_reflection() -> Result<()> {
@@ -840,35 +839,32 @@ async fn spawn_test_server() -> Result<(
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     ));
     let buffered_queries = runtime.buffered_queries();
 
     let namespaces = Arc::new(InMemoryNamespaceCache::new());
-    namespaces
-        .insert(ResolvedNamespace::active("default"))
-        .await?;
+    namespaces.insert(ResolvedNamespace::default()).await?;
 
     let interceptors = Arc::new(EdgeInterceptors::permissive(namespaces.clone()));
     let operator_api = Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001"));
     let visibility_store = InMemoryVisibilityStore::default();
     for partition_id in 0..16 {
-        let projection_worker = ProjectionWorker {
+        let projector = Projector {
             log: store.clone(),
             sink: VisibilitySink::new(visibility_store.clone()),
-            batch_size: 256,
+            partition_id,
+            fanout: 1,
+            page_size: PAGE_SIZE,
         };
-        tokio::spawn(async move {
-            let cancel = CancellationToken::new();
-            let _ = projection_worker
-                .run_from_cursor(cancel, ProjectionCursor::beginning(partition_id, 1))
-                .await;
-        });
+        tokio::spawn(async move { projector.run(CancellationToken::new()).await });
     }
     let workflow_broker = runtime.broker();
     let workflow_service = WorkflowService::new_with_buffered_queries(
         Arc::new(RuntimeAdapter::new(runtime)),
-        Arc::new(StoreExecutionResolver::new(Arc::new(store.clone()))),
+        Arc::new(StoreExecutionResolver::new(
+            Arc::new(store.clone()),
+            namespaces.clone(),
+        )),
         Arc::new(VisibilityQueryService::new(visibility_store)),
         Arc::new(store.clone()),
         operator_api.clone(),
@@ -910,11 +906,12 @@ async fn spawn_test_server() -> Result<(
 
 struct StoreExecutionResolver<R> {
     repo: Arc<R>,
+    namespaces: Arc<dyn NamespaceCache>,
 }
 
 impl<R> StoreExecutionResolver<R> {
-    fn new(repo: Arc<R>) -> Self {
-        Self { repo }
+    fn new(repo: Arc<R>, namespaces: Arc<dyn NamespaceCache>) -> Self {
+        Self { repo, namespaces }
     }
 }
 
@@ -930,7 +927,12 @@ where
     ) -> Result<Option<tokeira_types::RunKey>> {
         self.repo
             .resolve_execution(&ExecutionRef {
-                namespace_id: namespace_id_for(namespace),
+                namespace_id: self
+                    .namespaces
+                    .get(namespace)
+                    .await?
+                    .expect("registered namespace")
+                    .namespace_id,
                 workflow_id: WorkflowId(workflow_id.to_string()),
                 run_id: None,
             })
@@ -946,7 +948,12 @@ where
         let Some(run_key) = self
             .repo
             .resolve_execution(&ExecutionRef {
-                namespace_id: namespace_id_for(namespace),
+                namespace_id: self
+                    .namespaces
+                    .get(namespace)
+                    .await?
+                    .expect("registered namespace")
+                    .namespace_id,
                 workflow_id: WorkflowId(workflow_id.to_string()),
                 run_id,
             })
@@ -955,7 +962,7 @@ where
             return Ok(None);
         };
 
-        let history = self.repo.read_history(run_key, 0, usize::MAX).await?;
+        let history = self.repo.read_history_to_end(run_key, 0).await?;
         let history_size_bytes =
             tokeira_edge::translate::history_serializer::serialized_history_size_bytes(&history);
         match self.repo.load_run(run_key).await? {
@@ -1037,6 +1044,7 @@ where
                                         }
                                     }),
                                 },
+                                last_heartbeat_at: None,
                             },
                         )
                         .collect(),
@@ -1056,6 +1064,7 @@ where
                         .collect(),
                     pending_workflow_task: state.pending_workflow_task.as_ref().map(|task| {
                         tokeira_edge::translate::PendingWorkflowTaskDescription {
+                            original_scheduled_at: task.original_scheduled_at,
                             is_started: task.started_event_id.is_some(),
                             scheduled_at: task.scheduled_at,
                             started_at: task.started_at,

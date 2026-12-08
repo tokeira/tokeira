@@ -1,0 +1,570 @@
+//! Properties of resolved execution lineage and update-with-start retries.
+
+use std::{cell::Cell, future::ready};
+
+use proptest::prelude::*;
+use tokeira_kernel::{
+    BasicKernel, Kernel, ReplayContext, StartWorkflowTaskRequest, WorkflowCommand, WorkflowState,
+    WorkflowTaskCompletedRequest, WorkflowTaskFailedCause, WorkflowTaskFailedRequest,
+};
+use tokeira_storage::InMemoryStore;
+use tokeira_types::{RequestId, ShardEpoch, WorkflowTaskToken};
+
+use super::{
+    tests::{deletion_runtime, deletion_start_request},
+    *,
+};
+
+fn signal_start(start: &StartRequest) -> SignalWithStartRequest {
+    let mut value = serde_json::to_value(start).unwrap();
+    value["signal_name"] = "signal".into();
+    value["signal_input"] = serde_json::to_value(Payloads::default()).unwrap();
+    serde_json::from_value(value).unwrap()
+}
+
+async fn commit_command(
+    repo: &InMemoryStore,
+    loaded: LoadedRun,
+    command: Command,
+    backlinks: bool,
+) -> WorkflowState {
+    let mut transition = BasicKernel.apply(loaded.clone(), command.clone()).unwrap();
+    crate::signal_backlinks::record_with_mode(repo, &loaded, &command, &mut transition, backlinks)
+        .await
+        .unwrap();
+    let result = repo
+        .commit_transition(
+            transition.next_state.run_key,
+            transition,
+            tokeira_storage::WriteFence::Unfenced,
+        )
+        .await
+        .unwrap();
+    let CommitResult::Applied { new_state } = result else {
+        panic!("fenced commit: {result:?}")
+    };
+    new_state
+}
+
+async fn start_task(repo: &InMemoryStore, state: WorkflowState, backlinks: bool) -> WorkflowState {
+    let pending = state.pending_workflow_task.as_ref().unwrap();
+    let request = StartWorkflowTaskRequest {
+        logical_seq: pending.logical_seq,
+        worker_identity: WorkerIdentity("worker".into()),
+        request_id: format!("start-task-{}", pending.logical_seq.0),
+        history_size_bytes: 0,
+        advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+        deployment_transition: None,
+        deployment_transition_revision_number: None,
+        polled_task_queue: state.task_queue.clone(),
+        now: state.started_at,
+        target_version_changed_enabled: false,
+        target_deployment_version: None,
+    };
+    commit_command(
+        repo,
+        LoadedRun::Existing(state),
+        Command::WorkflowTaskStarted(request),
+        backlinks,
+    )
+    .await
+}
+
+async fn complete_commands(
+    repo: &InMemoryStore,
+    mut state: WorkflowState,
+    commands: Vec<WorkflowCommand>,
+    backlinks: bool,
+) -> WorkflowState {
+    let pending = state.pending_workflow_task.as_ref().unwrap();
+    if pending.started_event_id.is_none() {
+        state = start_task(repo, state, backlinks).await;
+    }
+    let pending = state.pending_workflow_task.as_ref().unwrap();
+    let request = WorkflowTaskCompletedRequest {
+        token: WorkflowTaskToken {
+            run_key: state.run_key,
+            logical_seq: pending.logical_seq,
+            started_event_id: pending.started_event_id.unwrap(),
+            attempt: pending.attempt,
+            shard_epoch: ShardEpoch::ZERO,
+        },
+        client_discards_speculative_with_events: false,
+        identity: WorkerIdentity("worker".into()),
+        sdk_metadata: None,
+        metering_metadata: None,
+        worker_version: None,
+        versioning_behavior: Default::default(),
+        deployment_version: None,
+        worker_deployment_name: None,
+        sticky: None,
+        commands,
+        command_sizes: Vec::new(),
+        force_new_workflow_task: true,
+        heartbeat: Default::default(),
+        eager_activities: Default::default(),
+        inline_workflow_task: None,
+        limits: Default::default(),
+        delivered_update_ids: Vec::new(),
+        request: RequestContext::unattributed(state.started_at),
+        now: state.started_at,
+    };
+    commit_command(
+        repo,
+        LoadedRun::Existing(state),
+        Command::WorkflowTaskCompleted(request),
+        backlinks,
+    )
+    .await
+}
+
+fn signal(id: &str, now: OffsetDateTime) -> Command {
+    Command::Signal(SignalRequest {
+        signal_name: "signal".into(),
+        input: Payloads::default(),
+        header: None,
+        links: Vec::new(),
+        request: RequestContext {
+            request_id: RequestId(id.into()),
+            ..RequestContext::unattributed(now)
+        },
+        now,
+    })
+}
+
+async fn reset_run_signal_backlinks(enabled: bool) {
+    let repo = Arc::new(InMemoryStore::default());
+    let runtime = deletion_runtime(repo.clone());
+    let mut start = deletion_start_request();
+    start.run_key = RunKey::derive(start.namespace_id, &start.workflow_id, start.run_id);
+    let now = start.now;
+    // The base run records nothing, so every entry asserted below comes from
+    // the reset run's own events.
+    let mut state = commit_command(&repo, LoadedRun::Absent, Command::Start(start), false).await;
+    state = commit_command(&repo, LoadedRun::Existing(state), signal("R1", now), false).await;
+    state = complete_commands(&repo, state, Vec::new(), false).await;
+    state = commit_command(&repo, LoadedRun::Existing(state), signal("R2", now), false).await;
+    let base = repo.read_history(state.run_key, 0, 100).await.unwrap();
+    let event_id = |wanted: fn(&HistoryEventKind) -> bool| {
+        base.iter()
+            .find(|event| wanted(&event.kind))
+            .map(|event| event.event_id)
+            .unwrap()
+    };
+    let fork = event_id(|kind| matches!(kind, HistoryEventKind::WorkflowTaskCompleted { .. }));
+    let signaled = |id: &'static str| {
+        base.iter()
+            .find(|event| {
+                matches!(&event.kind, HistoryEventKind::WorkflowExecutionSignaled { request_id, .. } if request_id == id)
+            })
+            .map(|event| event.event_id)
+            .unwrap()
+    };
+    assert!(signaled("R1") < fork && fork < signaled("R2"));
+
+    let new_run_id = RunId::new();
+    crate::signal_backlinks::force(Some(enabled));
+    runtime
+        .reset_workflow(
+            ExecutionRef {
+                namespace_id: state.namespace_id,
+                workflow_id: state.workflow_id.clone(),
+                run_id: Some(state.run_id),
+            },
+            tokeira_kernel::ResetRequest {
+                fork_event_id: fork,
+                new_run_id,
+                reapply_exclude_signal: false,
+                reapply_exclude_update: false,
+                post_reset_versioning_overrides: Vec::new(),
+                expected_current_run_key: None,
+                reason: "reset".into(),
+                request: RequestContext::unattributed(now),
+                now,
+            },
+        )
+        .await
+        .unwrap();
+    crate::signal_backlinks::force(None);
+
+    let key = RunKey::derive(state.namespace_id, &state.workflow_id, new_run_id);
+    let LoadedRun::Existing(reset) = repo.load_run(key).await.unwrap() else {
+        panic!("the reset run exists")
+    };
+    let signals: Vec<_> = repo
+        .read_history(key, 0, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            HistoryEventKind::WorkflowExecutionSignaled { request_id, .. } => {
+                Some((request_id, event.event_id))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        signals
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        ["R1", "R2"]
+    );
+    let recorded: Vec<_> = reset
+        .request_id_infos
+        .iter()
+        .filter(|(_, info)| {
+            info.event_type == tokeira_proto::enums::EventType::WorkflowExecutionSignaled as i32
+        })
+        .map(|(id, info)| {
+            assert!(!info.buffered);
+            (id.clone(), info.event_id)
+        })
+        .collect();
+    assert_eq!(recorded, if enabled { signals } else { Vec::new() });
+}
+
+fn signaled_infos(state: &WorkflowState) -> Vec<(String, i64, bool)> {
+    state
+        .request_id_infos
+        .iter()
+        .filter(|(_, info)| {
+            info.event_type == tokeira_proto::enums::EventType::WorkflowExecutionSignaled as i32
+        })
+        .map(|(id, info)| (id.clone(), info.event_id, info.buffered))
+        .collect()
+}
+
+async fn signaled_events(repo: &InMemoryStore, key: RunKey) -> Vec<(String, i64, bool)> {
+    repo.read_history(key, 0, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            HistoryEventKind::WorkflowExecutionSignaled { request_id, .. } => {
+                Some((request_id, event.event_id, false))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+async fn reset_resolves_buffered_backlinks(enabled: bool) {
+    let repo = Arc::new(InMemoryStore::default());
+    let runtime = deletion_runtime(repo.clone());
+    let mut start = deletion_start_request();
+    start.run_key = RunKey::derive(start.namespace_id, &start.workflow_id, start.run_id);
+    let now = start.now;
+    let mut state = commit_command(&repo, LoadedRun::Absent, Command::Start(start), enabled).await;
+    // Completing the first task schedules the second, which a worker starts.
+    state = complete_commands(&repo, state, Vec::new(), enabled).await;
+    state = start_task(&repo, state, enabled).await;
+    state = commit_command(&repo, LoadedRun::Existing(state), signal("X", now), enabled).await;
+    let buffered = if enabled {
+        vec![("X".to_owned(), 0, true)]
+    } else {
+        Vec::new()
+    };
+    assert_eq!(signaled_infos(&state), buffered);
+    let fork = repo
+        .read_history(state.run_key, 0, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskCompleted { .. }))
+        .unwrap()
+        .event_id;
+
+    let new_run_id = RunId::new();
+    crate::signal_backlinks::force(Some(enabled));
+    runtime
+        .reset_workflow(
+            ExecutionRef {
+                namespace_id: state.namespace_id,
+                workflow_id: state.workflow_id.clone(),
+                run_id: Some(state.run_id),
+            },
+            tokeira_kernel::ResetRequest {
+                fork_event_id: fork,
+                new_run_id,
+                reapply_exclude_signal: false,
+                reapply_exclude_update: false,
+                post_reset_versioning_overrides: Vec::new(),
+                expected_current_run_key: None,
+                reason: "reset".into(),
+                request: RequestContext::unattributed(now),
+                now,
+            },
+        )
+        .await
+        .unwrap();
+    crate::signal_backlinks::force(None);
+
+    let new_key = RunKey::derive(state.namespace_id, &state.workflow_id, new_run_id);
+    for key in [state.run_key, new_key] {
+        let LoadedRun::Existing(run) = repo.load_run(key).await.unwrap() else {
+            panic!("the run exists")
+        };
+        let events = signaled_events(&repo, key).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "X");
+        assert_eq!(
+            signaled_infos(&run),
+            if enabled { events } else { Vec::new() }
+        );
+    }
+}
+
+// Feature: v132-lifecycle-fidelity, Property 9: a reset resolves the closed run's buffered signals
+// (service/history/workflow/mutable_state_impl.go:1136-1141, 8604-8644 @ v1.32.0).
+#[tokio::test]
+async fn reset_resolves_the_current_runs_buffered_backlinks() {
+    reset_resolves_buffered_backlinks(true).await;
+}
+
+#[tokio::test]
+async fn reset_leaves_no_backlinks_with_backlinks_off() {
+    reset_resolves_buffered_backlinks(false).await;
+}
+
+// Feature: v132-lifecycle-fidelity, Property 9: a reset run records the signals in its own events
+// (service/history/workflow/mutable_state_impl.go:6156-6190 @ v1.32.0).
+#[tokio::test]
+async fn reset_run_records_copied_and_reapplied_signals() {
+    reset_run_signal_backlinks(true).await;
+}
+
+#[tokio::test]
+async fn reset_run_records_no_signals_with_backlinks_off() {
+    reset_run_signal_backlinks(false).await;
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    // Feature: v132-lifecycle-fidelity, Property 9: signal request-id infos follow the override
+    // Buffered entries become real event references and are rebuilt from replayed
+    // reset history (service/history/workflow/mutable_state_impl.go:6156-6186 @ v1.32.0).
+    #[test]
+    fn signal_backlinks_survive_buffer_flush_and_reset_replay(enabled in any::<bool>(), count in 1usize..7) {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let repo = InMemoryStore::default();
+            let mut start = deletion_start_request();
+            start.reserved_poller_identity = Some(WorkerIdentity("worker".into()));
+            let mut state = commit_command(&repo, LoadedRun::Absent, Command::Start(start.clone()), enabled).await;
+            for index in 0..count {
+                let id = format!("signal-{index}");
+                let signal = SignalRequest { signal_name: "signal".into(), input: Payloads::default(), header: None, links: Vec::new(),
+                    request: RequestContext { request_id: RequestId(id.clone()), ..RequestContext::unattributed(start.now) }, now: start.now };
+                state = commit_command(&repo, LoadedRun::Existing(state), Command::Signal(signal), enabled).await;
+                assert_eq!(state.request_id_infos.contains_key(&id), enabled);
+                if enabled {
+                    let entry = &state.request_id_infos[&id];
+                    assert!(entry.buffered);
+                    assert_eq!(entry.event_type, tokeira_proto::enums::EventType::WorkflowExecutionSignaled as i32);
+                }
+            }
+            state = complete_commands(&repo, state, Vec::new(), enabled).await;
+            let history = repo.read_history(start.run_key, 0, 100).await.unwrap();
+            for event in &history {
+                if let HistoryEventKind::WorkflowExecutionSignaled { request_id, .. } = &event.kind {
+                    assert_eq!(state.request_id_infos.contains_key(request_id), enabled);
+                    if enabled {
+                        assert_eq!(state.request_id_infos[request_id].event_id, event.event_id);
+                        assert!(!state.request_id_infos[request_id].buffered);
+                    }
+                }
+            }
+            let mut replayed = BasicKernel.replay_history_prefix(ReplayContext {
+                run_key: state.run_key, namespace_id: state.namespace_id, workflow_id: state.workflow_id.clone(), run_id: state.run_id,
+                deployment: None, build_id: None, parent_run_key: None, parent_workflow_id: None, first_run_started_at: None,
+            }, &history).unwrap();
+            replayed.transition_seq = state.transition_seq;
+            let pending = replayed.pending_workflow_task.as_ref().unwrap();
+            let reset = WorkflowTaskFailedRequest {
+                logical_seq: pending.logical_seq, started_event_id: pending.started_event_id.unwrap_or(0),
+                failure_cause: WorkflowTaskFailedCause::ResetWorkflow, failure_details: None,
+                worker_identity: WorkerIdentity("history-service".into()), request: RequestContext::unattributed(start.now), now: start.now,
+                reset_reapply: Vec::new(), terminate_reason: None, history_size_bytes: 0, advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+            };
+            let rebuilt = commit_command(&repo, LoadedRun::Existing(replayed), Command::WorkflowTaskFailed(reset), enabled).await;
+            for index in 0..count {
+                let id = format!("signal-{index}");
+                assert_eq!(rebuilt.request_id_infos.get(&id), state.request_id_infos.get(&id));
+            }
+        });
+    }
+
+    // Feature: v132-lifecycle-fidelity, Property 9: the first signal event keeps a request id's backlink
+    // A signal applied with a recorded request id changes nothing; only a
+    // flush replaces an entry, with the flushed event id
+    // (chasm/lib/workflow/workflow.go:270-304;
+    // service/history/workflow/mutable_state_impl.go:8604-8644 @ v1.32.0).
+    #[test]
+    fn repeated_signal_request_ids_keep_the_first_event(steps in proptest::collection::vec((0u8..3, 0u8..3), 1..24)) {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let repo = InMemoryStore::default();
+            let start = deletion_start_request();
+            let now = start.now;
+            let base = commit_command(&repo, LoadedRun::Absent, Command::Start(start), false).await;
+            let command = signal("template", now);
+            let template = BasicKernel.apply(LoadedRun::Existing(base.clone()), command.clone()).unwrap();
+            let started = start_task(&repo, base.clone(), false).await;
+            let buffering = BasicKernel.apply(LoadedRun::Existing(started), command.clone()).unwrap();
+            let applied = template.history_events.iter()
+                .find(|event| matches!(event.kind, HistoryEventKind::WorkflowExecutionSignaled { .. })).unwrap().clone();
+            let held = buffering.next_state.buffered_events.iter()
+                .find(|event| matches!(event.kind, HistoryEventKind::WorkflowExecutionSignaled { .. })).unwrap().clone();
+            let named = |kind: &mut HistoryEventKind, id: u8| {
+                if let HistoryEventKind::WorkflowExecutionSignaled { request_id, .. } = kind { *request_id = format!("id-{id}"); }
+            };
+
+            let mut state = base;
+            let mut next_event_id = 100;
+            let mut model = std::collections::BTreeMap::<String, (i64, bool)>::new();
+            for (id, step) in steps {
+                let mut transition = template.clone();
+                transition.history_events.clear();
+                transition.next_state = state.clone();
+                let key = format!("id-{id}");
+                match step {
+                    // A signal applied with nothing buffered.
+                    0 if state.buffered_events.is_empty() => {
+                        let mut event = applied.clone();
+                        event.event_id = next_event_id;
+                        named(&mut event.kind, id);
+                        transition.history_events.push(event);
+                        model.entry(key).or_insert((next_event_id, false));
+                        next_event_id += 1;
+                    }
+                    // A flush of every buffered signal, in order.
+                    2 => {
+                        for buffered in transition.next_state.buffered_events.drain(..) {
+                            let mut event = applied.clone();
+                            event.event_id = next_event_id;
+                            event.kind = buffered.kind;
+                            if let HistoryEventKind::WorkflowExecutionSignaled { request_id, .. } = &event.kind
+                                && let Some(entry) = model.get_mut(request_id) {
+                                *entry = (next_event_id, false);
+                            }
+                            transition.history_events.push(event);
+                            next_event_id += 1;
+                        }
+                    }
+                    // A signal held while a task is started.
+                    _ => {
+                        let mut event = held.clone();
+                        named(&mut event.kind, id);
+                        transition.next_state.buffered_events.push(event);
+                        model.entry(key).or_insert((0, true));
+                    }
+                }
+                crate::signal_backlinks::record_with_mode(&repo, &LoadedRun::Existing(state), &command, &mut transition, true).await.unwrap();
+                state = transition.next_state;
+                let recorded: std::collections::BTreeMap<_, _> = signaled_infos(&state).into_iter()
+                    .map(|(id, event_id, buffered)| (id, (event_id, buffered))).collect();
+                assert_eq!(recorded, model);
+            }
+        });
+    }
+
+    // Feature: v132-lifecycle-fidelity, Property 1: chain head propagates to every start-path outcome
+    // The oracle is event 1 of an independently resolved run, including inherited
+    // and reset-shaped starts (service/history/api/startworkflow/api.go:333-359, 736-762 @ v1.32.0).
+    #[test]
+    fn resolved_lineage_reaches_all_start_outcomes(chain in any::<u128>(), kind in 0u8..5, start_id in "[a-z]{1,20}") {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let repo = Arc::new(InMemoryStore::default());
+            let runtime = deletion_runtime(repo.clone());
+            let mut start = deletion_start_request();
+            start.request.request_id = RequestId(start_id.clone());
+            start.now = OffsetDateTime::now_utc();
+            if kind != 0 {
+                start.first_execution_run_id = Some(RunId(uuid::Uuid::from_u128(chain)));
+                start.continued_execution_run_id = Some(RunId::new());
+                start.initiator = match kind {
+                    1 => Some(tokeira_kernel::ContinueAsNewInitiator::Retry),
+                    2 => Some(tokeira_kernel::ContinueAsNewInitiator::CronSchedule),
+                    3 => Some(tokeira_kernel::ContinueAsNewInitiator::Workflow),
+                    _ => None,
+                };
+                if kind == 4 { start.original_execution_run_id = Some(RunId::new()); }
+            }
+            let created = runtime.start_workflow_with_policy(start.clone()).await.unwrap();
+            let history = repo.read_history(start.run_key, 0, 1).await.unwrap();
+            let expected = match history[0].kind {
+                HistoryEventKind::WorkflowExecutionStartedV2 { first_execution_run_id, .. } => first_execution_run_id.unwrap_or(start.run_id),
+                _ => panic!("event 1 must be a start"),
+            };
+            assert!(matches!(created, StartWorkflowResult::Started { first_execution_run_id, .. } if first_execution_run_id == expected));
+            let dedup = runtime.start_workflow_with_policy(start.clone()).await.unwrap();
+            assert!(matches!(dedup, StartWorkflowResult::Deduped { first_execution_run_id, .. } if first_execution_run_id == expected));
+            let mut another = start.clone();
+            another.run_key = RunKey::new();
+            another.run_id = RunId::new();
+            another.first_execution_run_id = None;
+            another.request.request_id = RequestId(format!("another-{start_id}"));
+            let rejected = runtime.start_workflow_with_policy(another.clone()).await.unwrap();
+            assert!(matches!(rejected, StartWorkflowResult::Rejected { run_id, first_execution_run_id, start_request_id, .. }
+                if run_id == start.run_id && first_execution_run_id == expected && start_request_id == start_id));
+            another.conflict_policy = WorkflowIdConflictPolicy::UseExisting;
+            let used = runtime.start_workflow_with_policy(another.clone()).await.unwrap();
+            assert!(matches!(used, StartWorkflowResult::UsedExisting { first_execution_run_id, .. } if first_execution_run_id == expected));
+            let signaled = runtime.signal_with_start_workflow(signal_start(&another)).await.unwrap();
+            assert!(matches!(signaled, SignalWithStartResult::Signaled { first_execution_run_id, .. } if first_execution_run_id == expected));
+            let multi = runtime.execute_multi_operation(another.clone(), "update".into(), "handler".into(), Payloads::default(),
+                RequestContext::unattributed(start.now), Duration::seconds(1), UpdateWaitPolicy::Admitted, 0).await.unwrap();
+            assert_eq!(multi.run_id, start.run_id);
+            assert_eq!(multi.first_execution_run_id, expected);
+            assert!(!multi.started);
+            assert_eq!(multi.execution_status, ExecutionStatus::Running);
+        });
+    }
+
+    // Feature: v132-lifecycle-fidelity, Property 4: update-with-start re-executes once on a closing abort
+    // Only an update-only closing abort is retried, once; started and unrelated
+    // failures remain single attempts (service/history/api/multioperation/api.go:126-180 @ v1.32.0).
+    #[test]
+    fn update_with_start_retry_is_bounded(first in 0u8..4, second in 0u8..4) {
+        let calls = Cell::new(0);
+        let result = tokio::runtime::Runtime::new().unwrap().block_on(retry_closing_update(|| {
+            let outcome = if calls.get() == 0 { first } else { second };
+            calls.set(calls.get() + 1);
+            ready(match outcome {
+                0 => Ok(42),
+                1 | 2 => Err(MultiOperationError::UpdateFailed {
+                    started: outcome == 2, source: crate::UpdateAbortedByClosingWorkflow.into(),
+                }.into()),
+                _ => Err(anyhow!("unrelated error")),
+            })
+        }));
+        prop_assert_eq!(calls.get(), if first == 1 { 2 } else { 1 });
+        if first == 1 && second == 1 {
+            let error = result.unwrap_err();
+            let Some(MultiOperationError::UpdateFailed { started, source }) = error.downcast_ref() else { panic!("typed failure") };
+            prop_assert!(!started);
+            prop_assert!(source.is::<crate::UpdateWithStartRetryExhausted>());
+        } else {
+            prop_assert_eq!(result.is_ok(), if first == 1 { second == 0 } else { first == 0 });
+        }
+    }
+
+    // Feature: v132-lifecycle-fidelity, Property 7: signal links are unconditional and idempotent
+    // Retrying a signal-with-start on the created run must not add another event
+    // (service/history/api/signalwithstartworkflow/api.go:96-104; service/history/api/signalworkflow/api.go:93-122 @ v1.32.0).
+    #[test]
+    fn signal_with_start_retry_preserves_history(id in "[a-z]{1,32}") {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let repo = Arc::new(InMemoryStore::default());
+            let runtime = deletion_runtime(repo.clone());
+            let mut request = signal_start(&deletion_start_request());
+            request.request.request_id = RequestId(id);
+            request.conflict_policy = WorkflowIdConflictPolicy::UseExisting;
+            runtime.signal_with_start_workflow(request.clone()).await.unwrap();
+            let before = repo.read_history(request.run_key, 0, 100).await.unwrap();
+            runtime.signal_with_start_workflow(request.clone()).await.unwrap();
+            let after = repo.read_history(request.run_key, 0, 100).await.unwrap();
+            assert_eq!(before, after);
+        });
+    }
+}

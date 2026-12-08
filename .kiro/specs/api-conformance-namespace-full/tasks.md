@@ -10,9 +10,14 @@
   - [ ] 1.3 Complete supported namespace-configuration persistence and round-trip
     - Preserve partial-update masks and reject global/multi-cluster configuration.
     - _Requirements: 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7_
-  - [ ] 1.4 Implement the deprecated lifecycle state and shared start-admission guard
+  - [x] 1.4 Implement the deprecated lifecycle state and shared start-admission guard
     - Keep reads available and make repeated deprecation idempotent.
-    - _Requirements: 2.1, 2.2, 2.3, 2.4_
+    - _Requirements: 2.1, 2.2, 2.3, 2.4, 2.5_
+  - [x] 1.5 Store the namespace's state apart from a deletion in progress
+    - Version 2 of the stored document; version 1 still reads; no migration.
+    - _Requirements: 1.11, 3.19, 3.21, 3.22_
+  - [x] 1.6 Check state updates and the state each call accepts, with the v1.31.0 errors
+    - _Requirements: 1.8, 1.9, 1.10, 1.12, 5.1, 5.2, 5.3, 5.4, 5.5, 6.1_
 
 - [ ] 2. Add authoritative namespace-run enumeration
   - [x] 2.1 Extend `RunRepository` with `list_runs_for_namespace`
@@ -39,6 +44,9 @@
     - _Requirements: 3.1, 3.2, 3.4, 3.5, 3.6, 3.7, 3.8_
   - [x] 4.3 Make Describe-by-ID tombstone-aware and normal List deleted-filtered
     - _Requirements: 3.9, 3.15, 3.17_
+  - [x] 4.4 Refuse a namespace a Nexus endpoint targets, follow the v1.31.0 rename loop,
+    and restart the reclaim on a repeated delete
+    - _Requirements: 3.6, 3.7, 3.18, 3.19, 3.20_
 
 - [x] 5. Implement task-token namespace enforcement
   - [x] 5.1 Compare the request namespace with the authoritative token/run namespace
@@ -104,10 +112,10 @@
 ```json
 {
   "waves": [
-    { "id": 0, "tasks": ["1.1", "1.2", "1.3", "1.4", "2.1"] },
+    { "id": 0, "tasks": ["1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "2.1"] },
     { "id": 1, "tasks": ["2.2", "5.1", "7.6", "7.7"] },
     { "id": 2, "tasks": ["3.1"] },
-    { "id": 3, "tasks": ["3.2", "4.1", "4.2", "4.3"] },
+    { "id": 3, "tasks": ["3.2", "4.1", "4.2", "4.3", "4.4"] },
     { "id": 4, "tasks": ["6", "7.1", "7.2", "7.3", "7.4", "7.5"] },
     { "id": 5, "tasks": ["8.1", "8.2", "8.3"] },
     { "id": 6, "tasks": ["8.4", "9"] }

@@ -15,6 +15,12 @@
 // The bootstrap facade wires many subsystems and accepts them as parameters.
 #![allow(clippy::too_many_arguments)]
 
+#[cfg(test)]
+use tokeira_edge::InMemoryNamespaceCache;
+use tokeira_storage::NamespaceRepository;
+
+use tokeira_kernel::deadline_after;
+
 use std::{
     collections::HashMap,
     convert::Infallible,
@@ -26,7 +32,7 @@ use std::{
         Arc, RwLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration as StdDuration, Instant},
+    time::{Duration as StdDuration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, anyhow};
@@ -46,44 +52,71 @@ use tokio::{
     sync::{broadcast, mpsc, oneshot},
     task::JoinHandle,
 };
-use tokio_stream::wrappers::TcpListenerStream;
+use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 use tonic_web::GrpcWebLayer;
 use tower_http::cors::CorsLayer;
 use tracing::{error, info};
 
+#[cfg(feature = "chasm-extensions")]
+pub mod chasm;
+mod chasm_extensions;
+use chasm_extensions::{
+    ChasmExtensions, check_rebuilt_outboxes, check_registered_archetypes,
+    declared_search_attributes, embedded_stack_error, registry_start_error,
+    seed_declared_search_attributes, seed_start_error,
+};
+#[cfg(feature = "chasm-extensions")]
+pub use chasm_extensions::{EngineBuilder, NodeBuilder};
+
+mod connection;
 pub mod correlation_format;
+#[cfg(all(test, feature = "dsql-integration"))]
+mod distributed_schema_live_tests;
 #[cfg(test)]
 mod embedded_dsql_tests;
 #[doc(hidden)]
 pub mod harness;
 mod http_api_transport;
 mod listener;
+#[cfg(test)]
+mod namespace_tests;
 mod nexus_http_transport;
+mod node_claim;
+mod node_transport;
 pub mod observability;
+mod peer;
+#[cfg(all(test, feature = "dsql-integration"))]
+mod single_node_claim_live_tests;
+mod storage_maintenance;
 
 pub use listener::{EngineListenError, EngineListener, EngineListenerShutdownError};
+pub use node_transport::NodeTransport;
 
 use http_api_transport::HttpApiLayer;
 use nexus_http_transport::NexusHttpLayer;
+use node_transport::ServedConnection;
 use tokeira_auth::{
     Authorizer, ClaimMapper, DefaultAuthorizer, GrantRule, GrantRules, JwksKeyProvider,
     JwtAuthenticator, JwtIssuerProfile, MultiSourceClaimMapper, StsAuthenticator, WorkerScope,
     WorkerScopeRule, WorkerScopeRules,
 };
 use tokeira_chasm::Library as _;
-use tokeira_config::{Cli, ConfigStorageKind};
+use tokeira_clock::{Clock, system_clock};
+use tokeira_config::{Cli, CliCommand, ConfigStorageKind, PeerCredentialCommand};
 pub use tokeira_config::{
     DsqlMigrationPolicy, EmbeddedEngineConfig, EmbeddedStorageConfig, SnapshotPolicyConfig,
     TokeiraConfig,
 };
+pub use tokeira_storage::dsql::{SchemaIncompatibility, SchemaIncompatibilityCategory};
+
 use tokeira_edge::{
     Authenticator, CacheBackedRouter, CallbackResponse, EdgeInterceptors, EdgeRoutingConfig,
     HistoryNotifyingRepository, HistoryWaitRegistry, HttpApiCatalog, HttpApiPolicy,
-    InMemoryNamespaceCache, InMemoryOperatorApi, InProcessGrpcService, LocalOnlyRouter,
-    LongPollConfig, LongPollGate, NamespaceCache, OperatorService, PendingQueryStore,
-    PollerRegistry, ResolvedNamespace, RoutingCache, ScopedWorkerSessionRegistry,
+    InMemoryOperatorApi, InProcessGrpcService, LocalOnlyRouter, LongPollConfig, LongPollGate,
+    NamespaceCache, OperatorService, PendingQueryStore, PollerRegistry,
+    RepositoryBackedNamespaceCache, ResolvedNamespace, RoutingCache, ScopedWorkerSessionRegistry,
     WorkerComputeNamespaceCatalogAdapter, WorkflowExecutionDescription, WorkflowService,
     conformance::{WireCoverageLayer, WireCoverageRecorder},
     grpc::{
@@ -94,7 +127,6 @@ use tokeira_edge::{
     nexus_http::MAX_NEXUS_PAYLOAD_BYTES,
     operator_service::{ClusterInfo, OperatorApi, SearchAttributeDefinition},
     run_routing_subscription,
-    translate::to_internal::namespace_id_for,
     workflow_service::{ExecutionResolver, WorkflowRuntimeApi},
 };
 pub use tokeira_edge::{InProcessGrpcRequest, InProcessGrpcResponse};
@@ -105,14 +137,19 @@ struct AuthorizationStack {
     principal_attribution: bool,
 }
 
-async fn build_authorization_stack(config: &TokeiraConfig) -> Result<AuthorizationStack> {
+async fn build_authorization_stack(
+    config: &TokeiraConfig,
+    hooks: bool,
+) -> Result<AuthorizationStack> {
     let Some(authorization) = config
         .policy
         .authorization
         .as_ref()
         .filter(|authorization| authorization.has_identity_source())
     else {
-        let grpc = harness::installed()
+        let grpc = hooks
+            .then(harness::installed)
+            .flatten()
             .and_then(|hooks| hooks.fallback_grpc_authenticator.clone())
             .unwrap_or_else(|| Arc::new(tokeira_edge::AllowAllAuthenticator));
         let stack = AuthorizationStack {
@@ -232,16 +269,17 @@ async fn build_authorization_stack(config: &TokeiraConfig) -> Result<Authorizati
 use tokeira_kernel::{Link, LoadedRun};
 use tokeira_managed_dsql::{
     AwsDsqlControlPlane, CanonicalClusterIdentity, ClusterAction, CreateOrRecoverRequest,
-    DsqlControlPlane, LifecycleEnvironment, LocalClusterDescriptorStore, ManagedDsqlLifecycle,
-    Readiness, ResolvedCluster, StartupDeadline, SystemLifecycleEnvironment,
+    DsqlControlPlane, LifecycleEnvironment, LocalClusterDescriptorStore, ManagedDsqlError,
+    ManagedDsqlLifecycle, Readiness, ResolvedCluster, StartupDeadline, SystemLifecycleEnvironment,
 };
 use tokeira_observability::{
     ClusterStatusLabel, DbClassLabel, EmbeddedOperationLabel, EmbeddedStorageModeLabel,
     ErrorClassLabel, OwnershipOutcomeLabel, SchemaOutcomeLabel, record_embedded_lifecycle,
+    redaction::redact_message,
 };
 use tokeira_projection::{
-    DsqlVisibilityStore, InMemoryVisibilityStore, ProjectionSink, ProjectionWorker, SearchAttrType,
-    VisibilityQueryService, VisibilitySink, VisibilityStore,
+    DsqlVisibilityStore, InMemoryVisibilityStore, ProjectionSink, ProjectorHome,
+    ProjectorSupervisor, SearchAttrType, VisibilityQueryService, VisibilitySink, VisibilityStore,
 };
 use tokeira_runtime::{
     ChannelDemandObservationSink, ChannelWorkerComputeReconcileSink,
@@ -252,7 +290,7 @@ use tokeira_runtime::{
     NexusEndpointRegistry, NexusEndpointSpec, NexusEndpointSpecTarget, NexusEndpointStore,
     NexusNamespaceResolver, NexusWorkerComputeProvider, OBSERVATION_CHANNEL_CAPACITY,
     RECONCILE_CHANNEL_CAPACITY, RepositoryBackedTaskQueueConfigStore, RuntimeConfig,
-    RuntimeShutdownHandle, ScheduleEngineConfig, ScheduleStore, SystemWorkerComputeClock,
+    RuntimeShutdownHandle, ScheduleEngineConfig, ScheduleStore, SweepResult,
     TEMPORAL_CALLBACK_TOKEN_HEADER, TokeiraRuntime, WorkerComputeControllerService,
     WorkerComputeOutbox, WorkerComputeReconciler, WorkflowTaskReportedProblem,
     nexus_payload_to_body, reported_problem_from_state, run_schedule_engine,
@@ -263,18 +301,18 @@ use tokeira_storage::{
     LeaseRepository, ProjectionLog, RunRepository, TaskQueueConfigRepository,
     WorkerComputeRepository, WorkerDeploymentRepository, WorkerTaskProvenanceStore,
     dsql::{
-        ConnectionControlLeaseRepository, ControlLeaseAcquireOutcome, ControlLeaseAcquireRequest,
-        ControlLeaseClusterIdentity, ControlLeaseError, ControlLeaseGuard, DsqlAuthConfig,
+        ConnectionBudget, ConnectionControlLeaseRepository, ControlLeaseAcquireOutcome,
+        ControlLeaseAcquireRequest, ControlLeaseClusterIdentity, ControlLeaseError, DsqlAuthConfig,
         DsqlConnectionDirector, DsqlCoordinationConfig, DsqlPoolConfig, DsqlStore,
-        EmbeddedDsqlPoolConfig, MigrationRunner, OWNER_ADMISSION_MARGIN, OWNER_LEASE_DURATION,
-        OWNER_RENEW_INTERVAL, OwnershipAdmissionGate, OwnershipAdmissionState,
-        SCHEMA_MIGRATION_ADMISSION_MARGIN, SCHEMA_MIGRATION_LEASE_DURATION, SchemaDecision,
-        SchemaMigrationPolicy, WarmupDeadline,
+        EXPIRED_TAKEOVER_QUIESCENCE, EmbeddedDsqlPoolConfig, MigrationRunner,
+        OWNER_ADMISSION_MARGIN, OWNER_LEASE_DURATION, OwnershipAdmissionGate,
+        SCHEMA_MIGRATION_ADMISSION_MARGIN, SCHEMA_MIGRATION_LEASE_DURATION,
+        SchemaCompatibilityError, SchemaDecision, SchemaMigrationPolicy, WarmupDeadline,
     },
 };
 use tokeira_types::{
-    ExecutionRef, IncarnationId, NamespaceId, NodeEndpoint, PlacementConfig, ProjectionCursor,
-    SearchAttrValue, ShardEpoch, ShardId, WorkflowId,
+    ExecutionRef, IncarnationId, NamespaceId, NodeEndpoint, PlacementConfig, SearchAttrValue,
+    ShardEpoch, ShardId, WorkflowId,
 };
 
 /// Nexus-endpoint bootstrap target used by the dev startup path. Kept in the
@@ -292,18 +330,30 @@ pub enum BootstrapNexusEndpointTarget {
     },
 }
 
-#[derive(Debug)]
 struct VisibilityRegistryOperatorApi<V> {
     inner: InMemoryOperatorApi,
     visibility_store: V,
+    declared_search_attributes: Vec<(String, SearchAttrType)>,
+    namespaces: Arc<dyn NamespaceCache>,
 }
 
 impl<V> VisibilityRegistryOperatorApi<V> {
-    fn new(inner: InMemoryOperatorApi, visibility_store: V) -> Self {
+    fn new(
+        inner: InMemoryOperatorApi,
+        visibility_store: V,
+        namespaces: Arc<dyn NamespaceCache>,
+    ) -> Self {
         Self {
             inner,
             visibility_store,
+            declared_search_attributes: Vec::new(),
+            namespaces,
         }
+    }
+
+    fn with_declared_search_attributes(mut self, declared: Vec<(String, SearchAttrType)>) -> Self {
+        self.declared_search_attributes = declared;
+        self
     }
 }
 
@@ -334,7 +384,15 @@ where
         // successful AddSearchAttributes response cannot expose an attribute
         // that the visibility compiler still rejects.
         self.visibility_store
-            .register_attr(namespace_id_for(namespace), attr.name.clone(), attr_type)
+            .register_attr(
+                self.namespaces
+                    .get(namespace)
+                    .await?
+                    .with_context(|| format!("namespace {namespace} not found"))?
+                    .namespace_id,
+                attr.name.clone(),
+                attr_type,
+            )
             .await?;
         self.inner.upsert_search_attribute(namespace, attr).await
     }
@@ -350,37 +408,36 @@ where
     /// created namespace resolve predefined fields exactly as the bootstrapped
     /// `default` namespace does. Routed to the store, not `self.inner`, so the
     /// predefined set stays out of the user-visible catalog.
-    async fn seed_predefined_search_attributes(&self, namespace: &str) -> Result<()> {
-        tokeira_projection::seed_predefined_search_attributes(
+    async fn seed_predefined_search_attributes(&self, namespace_id: NamespaceId) -> Result<()> {
+        tokeira_projection::seed_predefined_search_attributes(&self.visibility_store, namespace_id)
+            .await?;
+        // Resolve before register: the projection's idempotent registration does
+        // not reject an existing key of another type. New namespaces get the same
+        // declarations as namespaces present at startup.
+        seed_declared_search_attributes(
             &self.visibility_store,
-            namespace_id_for(namespace),
+            namespace_id,
+            &self.declared_search_attributes,
         )
-        .await
+        .await?;
+        Ok(())
     }
 }
 
-/// [`NexusNamespaceResolver`] backed by the edge namespace cache.
-///
-/// The runtime publisher tags the External-endpoint outbound Nexus metric with the
-/// originator's namespace *name*, but holds only its [`NamespaceId`]. tokeira namespace ids
-/// are a non-invertible function of the name, so resolution scans the (small) registered set
-/// and matches `namespace_id_for(name)` — the inverse the runtime needs. Returns `None` when
-/// no registered namespace hashes to the id, leaving the metric unrecorded rather than
-/// mistagged.
+/// Resolves names through the namespace registry's immutable-ID index, including
+/// renamed deletion records (`service/frontend/workflow_handler.go:1222 @ v1.31.0`).
 struct CacheNexusNamespaceResolver {
     namespaces: Arc<dyn NamespaceCache>,
 }
 
 #[async_trait]
 impl NexusNamespaceResolver for CacheNexusNamespaceResolver {
-    async fn name_for_id(&self, namespace_id: NamespaceId) -> Option<String> {
-        self.namespaces
-            .list_all()
-            .await
-            .ok()?
-            .into_iter()
-            .map(|namespace| namespace.name)
-            .find(|name| namespace_id_for(name) == namespace_id)
+    async fn name_for_id(&self, namespace_id: NamespaceId) -> Result<Option<String>> {
+        Ok(self
+            .namespaces
+            .get_by_id(&namespace_id.0.to_string())
+            .await?
+            .map(|namespace| namespace.name))
     }
 }
 
@@ -417,6 +474,14 @@ pub struct BootstrapNexusEndpointConfig {
 /// perform asynchronous file I/O.
 #[derive(Debug)]
 pub struct Engine {
+    // Shared bootstrap state exists in every deployment; typed access is opt-in.
+    #[cfg_attr(not(feature = "chasm-extensions"), allow(dead_code))]
+    component_visibility_store: chasm_extensions::VisibilityQueryStore,
+    // Owned in every deployment; typed access is an opt-in public surface.
+    #[cfg_attr(not(feature = "chasm-extensions"), allow(dead_code))]
+    chasm_engine: Arc<tokeira_runtime::chasm::ChasmEngine>,
+    #[cfg_attr(not(feature = "chasm-extensions"), allow(dead_code))]
+    registry: Arc<tokeira_chasm::Registry>,
     endpoint: TemporalEndpoint,
     background_cancel: CancellationToken,
     log_broadcast: broadcast::Sender<LogEvent>,
@@ -551,11 +616,76 @@ impl std::fmt::Display for EmbeddedStartupPhase {
 }
 
 /// Redacted failure from explicit embedded startup.
+///
+/// Lease contention, schema policy, and quiescence failures carry actionable
+/// diagnostics without a source chain. Other phase failures log their outermost
+/// cause once at error level after redaction. Hosts must allow for future variants.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum EmbeddedEngineStartError {
+    /// A library or executor conflicts with the immutable registry.
+    Registry(tokeira_chasm::ChasmError),
+    /// Persisted executions require a library absent from this deployment.
+    UnregisteredArchetype {
+        /// Persisted root component type.
+        archetype_id: u32,
+        /// Stored executions requiring it.
+        executions: u64,
+    },
+    /// A declared search attribute conflicts with the namespace's registered type.
+    SearchAttributeType {
+        /// Namespace whose registry conflicts.
+        namespace: NamespaceId,
+        /// Declared attribute name.
+        key: String,
+        /// Type required by the library.
+        declared: SearchAttrType,
+        /// Type already registered in projection storage.
+        existing: SearchAttrType,
+    },
+    /// Startup rebuild isolated executions this deployment cannot serve.
+    UnserviceableOutbox {
+        /// Archetype of the first failing execution in scan order.
+        archetype_id: u32,
+        /// Missing data, handler or undecodable payload encountered first.
+        cause: tokeira_runtime::chasm::RebuildFailure,
+        /// Number of executions isolated during the pass.
+        executions: usize,
+    },
     /// Configuration failed before any external resource was touched.
     InvalidConfiguration(tokeira_config::EmbeddedConfigError),
-    /// One startup phase failed; the nested cause is deliberately discarded.
+    /// Another live engine holds the exclusive embedded-owner claim.
+    OwnerLeaseHeld {
+        /// Non-secret incarnation of the current owner.
+        owner_id: String,
+        /// Database-time expiry; retry after release or expiry.
+        expires_at: SystemTime,
+    },
+    /// Another process holds the schema-migration claim.
+    SchemaMigrationLeaseHeld {
+        /// Non-secret incarnation of the migration holder.
+        owner_id: String,
+        /// Database-time expiry; retry after release or expiry.
+        expires_at: SystemTime,
+    },
+    /// Validate-only policy found a schema behind this release's target and left it unchanged.
+    SchemaMigrationRequired {
+        /// Observed version; zero means uninitialized.
+        current_version: u32,
+        /// Release-pinned migration target.
+        target_version: u32,
+    },
+    /// The stored schema is unsafe for this release; inspect the compatibility evidence.
+    SchemaIncompatible(SchemaIncompatibility),
+    /// An expired owner was taken over, but the quiescence that follows would
+    /// end after the startup deadline. The claim is left to expire rather than
+    /// released, so a retry takes it over again and waits a full quiescence.
+    OwnerQuiescenceExceedsDeadline {
+        /// Quiescence left when startup gave up.
+        remaining: StdDuration,
+    },
+    /// A phase failed; its outermost cause is logged once at error level, redacted.
+    /// The error itself retains no cause or source chain.
     Phase {
         /// Phase that did not complete.
         phase: EmbeddedStartupPhase,
@@ -570,9 +700,96 @@ pub enum EmbeddedEngineStartError {
 impl std::fmt::Display for EmbeddedEngineStartError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Registry(error) => write!(
+                formatter,
+                "CHASM registration failed: {error}; correct the conflicting library or executor before restarting"
+            ),
+            Self::UnregisteredArchetype {
+                archetype_id,
+                executions,
+            } => write!(
+                formatter,
+                "CHASM archetype {archetype_id} is not registered but has {executions} stored executions; load its library before restarting"
+            ),
+            Self::SearchAttributeType {
+                namespace,
+                key,
+                declared,
+                existing,
+            } => write!(
+                formatter,
+                "namespace {} search attribute `{key}` declares {declared:?} but storage has {existing:?}; restore the matching declaration or correct the registered type before restarting",
+                namespace.0
+            ),
+            Self::UnserviceableOutbox {
+                archetype_id,
+                cause,
+                executions,
+            } => write!(
+                formatter,
+                "CHASM rebuild cannot serve {executions} executions; first failure in archetype {archetype_id}: {cause}; restore the matching library or repair its persisted data before restarting"
+            ),
             Self::InvalidConfiguration(error) => {
                 write!(formatter, "invalid embedded engine configuration: {error}")
             }
+            Self::OwnerLeaseHeld {
+                owner_id,
+                expires_at,
+            } => write!(
+                formatter,
+                "embedded owner lease is held by {owner_id} until {}; retry after the owner releases it or it expires",
+                startup_expiry(*expires_at)?
+            ),
+            Self::SchemaMigrationLeaseHeld {
+                owner_id,
+                expires_at,
+            } => write!(
+                formatter,
+                "schema migration lease is held by {owner_id} until {}; retry after the holder releases it or it expires",
+                startup_expiry(*expires_at)?
+            ),
+            Self::SchemaMigrationRequired {
+                current_version,
+                target_version,
+            } => write!(
+                formatter,
+                "schema migration required from V{current_version} to V{target_version}; validate-only policy left the schema unchanged; migrate with automatic policy before retrying"
+            ),
+            Self::SchemaIncompatible(incompatibility) => {
+                // Ledger strings can contain arbitrary stored data. Name the
+                // category without echoing migration names, checksums or digests.
+                let category = match incompatibility.category {
+                    SchemaIncompatibilityCategory::LedgerOrdering { .. } => "LedgerOrdering",
+                    SchemaIncompatibilityCategory::UnknownMigration { .. } => "UnknownMigration",
+                    SchemaIncompatibilityCategory::MigrationNameMismatch { .. } => {
+                        "MigrationNameMismatch"
+                    }
+                    SchemaIncompatibilityCategory::ChecksumMismatch { .. } => "ChecksumMismatch",
+                    SchemaIncompatibilityCategory::DigestMismatch { .. } => "DigestMismatch",
+                    SchemaIncompatibilityCategory::MetadataVersionMismatch { .. } => {
+                        "MetadataVersionMismatch"
+                    }
+                    SchemaIncompatibilityCategory::BelowMinimum => "BelowMinimum",
+                    SchemaIncompatibilityCategory::FutureSchema => "FutureSchema",
+                };
+                let observed = incompatibility.observed_version.map_or_else(
+                    || "uninitialized".to_owned(),
+                    |version| format!("V{version}"),
+                );
+                write!(
+                    formatter,
+                    "schema incompatible: observed {observed}, allowed V{}..=V{}, target V{}, category {category}; use a compatible release or repair the schema before retrying",
+                    incompatibility.minimum_supported_version,
+                    incompatibility.maximum_readable_version,
+                    incompatibility.target_version,
+                )
+            }
+            Self::OwnerQuiescenceExceedsDeadline { remaining } => write!(
+                formatter,
+                "expired owner quiescence exceeds the startup deadline with {:.3} seconds remaining; the claim is left to expire and a retry waits the full {}-second quiescence again, so retry with a startup budget that covers it after the earlier phases",
+                remaining.as_secs_f64(),
+                EXPIRED_TAKEOVER_QUIESCENCE.whole_seconds()
+            ),
             Self::Phase { phase } => {
                 write!(formatter, "embedded engine startup failed during {phase}")
             }
@@ -587,6 +804,12 @@ impl std::fmt::Display for EmbeddedEngineStartError {
 }
 
 impl std::error::Error for EmbeddedEngineStartError {}
+
+fn startup_expiry(expires_at: SystemTime) -> Result<String, std::fmt::Error> {
+    time::OffsetDateTime::from(expires_at)
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| std::fmt::Error)
+}
 
 impl From<tokeira_config::EmbeddedConfigError> for EmbeddedEngineStartError {
     fn from(error: tokeira_config::EmbeddedConfigError) -> Self {
@@ -613,7 +836,23 @@ pub enum EmbeddedShutdownFailure {
     ListenerDrain,
 }
 
-/// Aggregated explicit-shutdown failure.
+impl EmbeddedShutdownFailure {
+    /// How [`EmbeddedEngineShutdownError`]'s message names this stage.
+    fn stage(self) -> &'static str {
+        match self {
+            Self::RpcDrain => "in-process RPC drain",
+            Self::RuntimeTasks => "background task join",
+            Self::ShardRelease => "shard lease release",
+            Self::OwnershipRelease => "embedded-owner claim release",
+            Self::Storage => "DSQL connection close",
+            Self::Snapshot => "final snapshot",
+            Self::ListenerDrain => "listener stop",
+        }
+    }
+}
+
+/// Aggregated explicit-shutdown failure. Its message names each failed stage,
+/// in order.
 #[derive(Debug)]
 pub struct EmbeddedEngineShutdownError {
     failures: Vec<EmbeddedShutdownFailure>,
@@ -625,7 +864,12 @@ impl std::fmt::Display for EmbeddedEngineShutdownError {
             formatter,
             "embedded engine shutdown completed with {} cleanup failure(s)",
             self.failures.len()
-        )
+        )?;
+        for (index, failure) in self.failures.iter().enumerate() {
+            let separator = if index == 0 { ": " } else { ", " };
+            write!(formatter, "{separator}{}", failure.stage())?;
+        }
+        Ok(())
     }
 }
 
@@ -641,19 +885,17 @@ impl EmbeddedEngineShutdownError {
 type CleanupFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 type CleanupAction = Box<dyn FnOnce(Instant) -> CleanupFuture + Send>;
 
-#[derive(Clone)]
+#[derive(Debug)]
 struct EmbeddedOwnership {
-    repository: ConnectionControlLeaseRepository,
-    guard: Arc<tokio::sync::Mutex<Option<ControlLeaseGuard>>>,
+    claim: node_claim::NodeClaim,
     gate: OwnershipAdmissionGate,
 }
 
-impl std::fmt::Debug for EmbeddedOwnership {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("EmbeddedOwnership")
-            .field("gate", &self.gate)
-            .finish_non_exhaustive()
+impl Drop for EmbeddedOwnership {
+    fn drop(&mut self) {
+        // This handle outlives the stack's task groups during orderly shutdown,
+        // but dropping the engine must never turn a crash into a clean release.
+        self.claim.abandon();
     }
 }
 
@@ -747,6 +989,63 @@ pub struct TemporalEndpoint {
 }
 
 impl Engine {
+    /// Discover projected executions for a registered root in one namespace.
+    ///
+    /// The embedder must authorize namespace access before obtaining this handle;
+    /// it bypasses the Temporal transport and its interceptors. Results are
+    /// eventually consistent. Use [`Self::chasm`] for authoritative state/commands.
+    #[cfg(feature = "chasm-extensions")]
+    pub fn chasm_visibility<C>(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+    ) -> Result<tokeira_projection::ComponentVisibility, tokeira_chasm::ChasmError>
+    where
+        C: tokeira_chasm::EngineComponent
+            + tokeira_chasm::RootComponent
+            + tokeira_chasm::SearchAttributeProvider
+            + tokeira_chasm::VisibilityContributor,
+    {
+        let archetype_id = self.registry.archetype_id(C::FQN).ok_or_else(|| {
+            tokeira_chasm::ChasmError::Internal(format!("archetype `{}` is not registered", C::FQN))
+        })?;
+        Ok(tokeira_projection::ComponentVisibility::new(
+            self.component_visibility_store.0.clone(),
+            namespace_id,
+            tokeira_types::ArchetypeId(archetype_id),
+        ))
+    }
+    /// Configure unstable CHASM libraries, executors and time before startup.
+    #[cfg(feature = "chasm-extensions")]
+    pub fn builder(config: EmbeddedEngineConfig) -> EngineBuilder {
+        EngineBuilder {
+            config,
+            extensions: ChasmExtensions::default(),
+        }
+    }
+
+    /// Return a typed handle only for a registered component. The built-in
+    /// activity archetype is always reachable, including with no extension libraries.
+    #[cfg(feature = "chasm-extensions")]
+    pub fn chasm<C>(
+        &self,
+    ) -> Result<tokeira_runtime::chasm::TypedEngine<C>, tokeira_chasm::ChasmError>
+    where
+        C: tokeira_chasm::EngineComponent
+            + tokeira_chasm::RootComponent
+            + tokeira_chasm::SearchAttributeProvider
+            + tokeira_chasm::VisibilityContributor,
+    {
+        if self.registry.archetype_id(C::FQN).is_none() {
+            return Err(tokeira_chasm::ChasmError::Internal(format!(
+                "archetype `{}` is not registered",
+                C::FQN
+            )));
+        }
+        Ok(tokeira_runtime::chasm::TypedEngine::new(
+            self.chasm_engine.clone(),
+        ))
+    }
+
     /// Start a zero-listener engine with the default in-memory configuration.
     pub async fn start() -> Result<Self> {
         Self::start_with_config(TokeiraConfig::default()).await
@@ -763,10 +1062,17 @@ impl Engine {
     /// placement are daemon concerns, while this facade guarantees process-local
     /// ownership and no bound sockets.
     pub async fn start_with_config(config: TokeiraConfig) -> Result<Self> {
+        Self::start_in_memory_with_extensions(config, ChasmExtensions::default()).await
+    }
+
+    async fn start_in_memory_with_extensions(
+        config: TokeiraConfig,
+        extensions: ChasmExtensions,
+    ) -> Result<Self> {
         let config = embedded_config(config)?;
         let snapshot_config = config.policy.snapshot.clone();
         let (store, restored) = restore_snapshot_store(&config).await?;
-        let stack = build_embedded(Arc::new(config), store.clone(), restored).await?;
+        let stack = build_embedded(Arc::new(config), store.clone(), restored, extensions).await?;
         let snapshot_policy = snapshot_config.map(|config| {
             EngineSnapshotPolicy::start(store, config, stack.background_cancel.clone())
         });
@@ -780,6 +1086,9 @@ impl Engine {
             ownership: None,
         };
         let engine = Self {
+            component_visibility_store: stack.component_visibility_store,
+            chasm_engine: stack.chasm_engine,
+            registry: stack.registry,
             endpoint: TemporalEndpoint {
                 service: stack.service,
                 shutdown: stack.background_cancel.clone(),
@@ -801,25 +1110,37 @@ impl Engine {
     /// The legacy [`Self::start`] and [`Self::start_with_config`] methods remain
     /// in-memory only. This is the sole engine boundary that may create or
     /// recover managed Aurora DSQL infrastructure.
+    ///
+    /// Failures distinguish held owner/migration leases, required migrations,
+    /// incompatible schemas, quiescence beyond the budget, and exhausted startup
+    /// deadlines. Other failures return [`EmbeddedEngineStartError::Phase`] and
+    /// log the outermost cause once at error level after redaction. No failed
+    /// start returns a service handle; hosts must handle future error variants.
     pub async fn start_with_embedded_config(
         config: EmbeddedEngineConfig,
+    ) -> Result<Self, EmbeddedEngineStartError> {
+        Self::start_with_extensions(config, ChasmExtensions::default()).await
+    }
+
+    async fn start_with_extensions(
+        config: EmbeddedEngineConfig,
+        extensions: ChasmExtensions,
     ) -> Result<Self, EmbeddedEngineStartError> {
         if !matches!(config.storage, EmbeddedStorageConfig::InMemory)
             && config.server.policy.snapshot.is_some()
         {
-            return Err(EmbeddedEngineStartError::Phase {
-                phase: EmbeddedStartupPhase::Configuration,
-            });
+            return Err(startup_phase_failure(
+                EmbeddedStartupPhase::Configuration,
+                "snapshot policy cannot be combined with durable embedded storage",
+            ));
         }
         config.validate()?;
         if matches!(config.storage, EmbeddedStorageConfig::InMemory) {
-            return Self::start_with_config(config.server).await.map_err(|_| {
-                EmbeddedEngineStartError::Phase {
-                    phase: EmbeddedStartupPhase::RuntimeRestore,
-                }
-            });
+            return Self::start_in_memory_with_extensions(config.server, extensions)
+                .await
+                .map_err(embedded_stack_error);
         }
-        start_embedded_dsql(config).await
+        start_embedded_dsql(config, extensions).await
     }
 
     /// Return the complete redacted report for the startup that produced this engine.
@@ -919,7 +1240,7 @@ impl EmbeddedShutdownCoordinator {
         if let Some(ownership) = &self.ownership {
             ownership.gate.begin_closing();
         }
-        if let (Some(ownership), Some(director)) = (&self.ownership, &self.director) {
+        if let Some(mut ownership) = self.ownership.take() {
             let now = Instant::now();
             let ownership_drained = now < deadline
                 && tokio::time::timeout(
@@ -933,7 +1254,7 @@ impl EmbeddedShutdownCoordinator {
                 let release_result = if now < deadline {
                     tokio::time::timeout(
                         deadline.saturating_duration_since(now),
-                        release_embedded_ownership(ownership, director),
+                        release_embedded_ownership(&mut ownership),
                     )
                     .await
                     .map_err(|_| anyhow!("embedded ownership release deadline elapsed"))
@@ -961,6 +1282,7 @@ impl EmbeddedShutdownCoordinator {
 
 async fn start_embedded_dsql(
     config: EmbeddedEngineConfig,
+    extensions: ChasmExtensions,
 ) -> Result<Engine, EmbeddedEngineStartError> {
     let deadline = Instant::now() + StdDuration::from_millis(config.startup_timeout_ms);
     let storage_mode = match &config.storage {
@@ -1040,7 +1362,7 @@ async fn start_embedded_dsql(
         }
     };
 
-    let (ownership, ownership_report) = match startup_phase(
+    let (mut ownership, ownership_report) = match startup_phase(
         deadline,
         EmbeddedStartupPhase::Ownership,
         acquire_embedded_ownership(director.clone(), &cluster, deadline),
@@ -1053,47 +1375,73 @@ async fn start_embedded_dsql(
             return Err(error);
         }
     };
-    if director
-        .install_ownership_gate(ownership.gate.clone())
-        .is_err()
-    {
-        rollback_embedded_dsql(&ownership, &director, deadline).await;
-        return Err(EmbeddedEngineStartError::Phase {
-            phase: EmbeddedStartupPhase::Ownership,
-        });
+    if let Err(error) = director.install_ownership_gate(ownership.gate.clone()) {
+        rollback_embedded_dsql(&mut ownership, &director, deadline).await;
+        return Err(startup_phase_failure(
+            EmbeddedStartupPhase::Ownership,
+            error,
+        ));
     }
 
-    let stack = match startup_phase(
+    if let Err(error) = startup_phase(
         deadline,
-        EmbeddedStartupPhase::RuntimeRestore,
-        build_dsql_stack(
-            StackTransport::Embedded,
-            Arc::new(server),
-            dsql_store,
-            connection_endpoint.clone(),
-        ),
+        EmbeddedStartupPhase::Ownership,
+        ownership.claim.wait_until_serving(),
     )
     .await
     {
-        Ok(ConstructedStack::Embedded(stack)) => stack,
-        Ok(ConstructedStack::Network(_)) => {
-            rollback_embedded_dsql(&ownership, &director, deadline).await;
-            return Err(EmbeddedEngineStartError::Phase {
-                phase: EmbeddedStartupPhase::RuntimeRestore,
-            });
-        }
-        Err(error) => {
-            rollback_embedded_dsql(&ownership, &director, deadline).await;
-            return Err(error);
-        }
-    };
+        rollback_embedded_dsql(&mut ownership, &director, deadline).await;
+        return Err(error);
+    }
 
-    spawn_ownership_renewal(
-        &stack.engine_tasks,
-        director.clone(),
-        ownership.clone(),
-        stack.service.clone(),
-    );
+    let stack =
+        match startup_infallible_phase(deadline, EmbeddedStartupPhase::RuntimeRestore, async {
+            tokio::select! {
+                biased;
+                _ = ownership.claim.lost() => Err(startup_phase_failure(
+                    EmbeddedStartupPhase::Ownership,
+                    "embedded ownership was lost during runtime restoration",
+                )),
+                result = build_dsql_stack(
+                    StackTransport::Embedded,
+                    Arc::new(server),
+                    dsql_store,
+                    connection_endpoint.clone(),
+                    extensions,
+                    None,
+                ) => result.map_err(embedded_stack_error),
+            }
+        })
+        .await
+        .and_then(|result| result)
+        {
+            Ok(ConstructedStack::Embedded(stack)) => stack,
+            Ok(ConstructedStack::Network(_)) => {
+                rollback_embedded_dsql(&mut ownership, &director, deadline).await;
+                return Err(startup_phase_failure(
+                    EmbeddedStartupPhase::RuntimeRestore,
+                    "runtime construction returned a network stack for an embedded engine",
+                ));
+            }
+            Err(error) => {
+                rollback_embedded_dsql(&mut ownership, &director, deadline).await;
+                return Err(error);
+            }
+        };
+
+    // Registration checks the published phase too, so loss between recovery
+    // and this wiring cannot leave an endpoint serving without its claim.
+    ownership
+        .claim
+        .drain_on_loss(stack.background_cancel.clone());
+    let service = stack.service.clone();
+    let runtime_tasks = stack.runtime_tasks.clone();
+    let cancel = stack.background_cancel.clone();
+    let _admission = stack.engine_tasks.spawn(async move {
+        cancel.cancelled().await;
+        service.begin_shutdown();
+        runtime_tasks.begin_shutdown();
+    });
     stack.engine_tasks.close_registration();
     let report = EngineStartupReport {
         storage_mode,
@@ -1110,6 +1458,9 @@ async fn start_embedded_dsql(
         ownership: Some(ownership),
     };
     let engine = Engine {
+        component_visibility_store: stack.component_visibility_store,
+        chasm_engine: stack.chasm_engine,
+        registry: stack.registry,
         endpoint: TemporalEndpoint {
             service: stack.service,
             shutdown: stack.background_cancel.clone(),
@@ -1122,6 +1473,12 @@ async fn start_embedded_dsql(
         shutdown_coordinator: Some(coordinator),
         listeners: listener::ListenerRegistry::default(),
     };
+    if engine.background_cancel.is_cancelled() {
+        return Err(startup_phase_failure(
+            EmbeddedStartupPhase::Ownership,
+            "embedded ownership was lost before startup completed",
+        ));
+    }
     record_embedded_startup(&engine.startup_report);
     Ok(engine)
 }
@@ -1186,8 +1543,8 @@ where
                 &existing.cluster_id,
                 &existing.cluster_arn,
             )
-            .map_err(|_| EmbeddedEngineStartError::Phase {
-                phase: EmbeddedStartupPhase::ClusterResolution,
+            .map_err(|error| {
+                startup_phase_failure(EmbeddedStartupPhase::ClusterResolution, error)
             })?;
             startup_phase(
                 deadline,
@@ -1230,9 +1587,7 @@ where
     server.infrastructure.dsql.region = Some(cluster.identity.region.clone());
     server
         .validate()
-        .map_err(|_| EmbeddedEngineStartError::Phase {
-            phase: EmbeddedStartupPhase::Configuration,
-        })?;
+        .map_err(|error| startup_phase_failure(EmbeddedStartupPhase::Configuration, error))?;
 
     let limits = match &config.storage {
         EmbeddedStorageConfig::ManagedDsql(managed) => &managed.limits,
@@ -1448,6 +1803,33 @@ fn schema_migration_policy(policy: DsqlMigrationPolicy) -> SchemaMigrationPolicy
     }
 }
 
+fn embedded_schema_outcome(decision: &SchemaDecision) -> Result<SchemaStartupOutcome> {
+    Ok(match decision {
+        SchemaDecision::Compatible {
+            legacy_backfill: false,
+            ..
+        } => SchemaStartupOutcome::Compatible,
+        SchemaDecision::Compatible {
+            legacy_backfill: true,
+            ..
+        } => SchemaStartupOutcome::MetadataBackfilled,
+        SchemaDecision::Initialize { .. } => SchemaStartupOutcome::Initialized,
+        SchemaDecision::Migrate { .. } => SchemaStartupOutcome::Migrated,
+        SchemaDecision::MigrationRequired { current, target } => {
+            return Err(EmbeddedEngineStartError::SchemaMigrationRequired {
+                current_version: *current,
+                target_version: *target,
+            }
+            .into());
+        }
+        SchemaDecision::Reject(incompatibility) => {
+            return Err(
+                EmbeddedEngineStartError::SchemaIncompatible(incompatibility.clone()).into(),
+            );
+        }
+    })
+}
+
 async fn apply_embedded_schema(
     director: Arc<DsqlConnectionDirector>,
     cluster: &ResolvedCluster,
@@ -1461,24 +1843,7 @@ async fn apply_embedded_schema(
     let decision = runner
         .assess_connection(permit.connection()?, &contract, policy)
         .await?;
-    let outcome = match &decision {
-        SchemaDecision::Compatible {
-            legacy_backfill: false,
-            ..
-        } => SchemaStartupOutcome::Compatible,
-        SchemaDecision::Compatible {
-            legacy_backfill: true,
-            ..
-        } => SchemaStartupOutcome::MetadataBackfilled,
-        SchemaDecision::Initialize { .. } => SchemaStartupOutcome::Initialized,
-        SchemaDecision::Migrate { .. } => SchemaStartupOutcome::Migrated,
-        SchemaDecision::MigrationRequired { current, target } => {
-            return Err(anyhow!(
-                "schema migration required from V{current} to V{target}"
-            ));
-        }
-        SchemaDecision::Reject(_) => return Err(anyhow!("schema compatibility rejected")),
-    };
+    let outcome = embedded_schema_outcome(&decision)?;
     if !matches!(outcome, SchemaStartupOutcome::Compatible) {
         runner
             .bootstrap_migration_coordination(permit.connection()?, &decision)
@@ -1496,7 +1861,8 @@ async fn apply_embedded_schema(
                     acquire_deadline: deadline,
                 },
             )
-            .await?;
+            .await
+            .map_err(schema_migration_acquire_error)?;
         let migration_gate = OwnershipAdmissionGate::for_guard(&migration_guard);
         let apply_result = runner
             .apply_decision(
@@ -1554,84 +1920,77 @@ async fn acquire_embedded_ownership(
                 acquire_deadline: deadline,
             },
         )
-        .await?;
-    let gate = OwnershipAdmissionGate::for_guard(&guard);
-    if let Some(quiescence_deadline) = guard.quiescence_deadline() {
-        let now = Instant::now();
-        if now >= deadline || quiescence_deadline > deadline {
-            return Err(anyhow!("expired owner quiescence exceeds startup deadline"));
-        }
-        tokio::time::sleep_until(tokio::time::Instant::from_std(quiescence_deadline)).await;
-        gate.finish_quiescence(&guard, Instant::now())?;
-    }
+        .await
+        .map_err(owner_acquire_error)?;
+    // Return the acquisition checkout before the independent claim task can
+    // need the bounded Control budget, including while its gate is closed.
+    drop(permit);
+    let quiescence_deadline = guard.quiescence_deadline();
     let report = OwnershipStartupReport {
         outcome: guard.outcome(),
         fence_token: guard.fence_token(),
     };
-    Ok((
-        EmbeddedOwnership {
-            repository,
-            guard: Arc::new(tokio::sync::Mutex::new(Some(guard))),
-            gate,
-        },
-        report,
-    ))
+    let acquired = node_claim::AcquiredClaim::for_guard(repository, guard);
+    let gate = acquired.gate();
+    let mut ownership = EmbeddedOwnership {
+        claim: acquired.start(director),
+        gate,
+    };
+    if let Some(quiescence_deadline) = quiescence_deadline
+        && let Err(error) = check_owner_quiescence(quiescence_deadline, deadline)
+    {
+        // Hold abandons a stop during quiescence: releasing would let the next
+        // owner skip the wait for the previous holder's transactions.
+        let _ = ownership.claim.stop_and_wait().await;
+        return Err(error.into());
+    }
+    Ok((ownership, report))
 }
 
-fn spawn_ownership_renewal(
-    tasks: &RuntimeShutdownHandle,
-    director: Arc<DsqlConnectionDirector>,
-    ownership: EmbeddedOwnership,
-    service: InProcessGrpcService,
-) {
-    let cancel = tasks.cancellation_token();
-    let _renewal = tasks.spawn(async move {
-        let interval_duration =
-            StdDuration::try_from(OWNER_RENEW_INTERVAL).expect("positive owner renewal interval");
-        let mut interval = tokio::time::interval(interval_duration);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval.tick().await;
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                _ = interval.tick() => {
-                    let mut guard_slot = ownership.guard.lock().await;
-                    let Some(guard) = guard_slot.as_mut() else {
-                        break;
-                    };
-                    let result = match director.acquire(DbClass::Control).await {
-                        Ok(mut permit) => match permit.connection() {
-                            Ok(connection) => ownership.repository.renew(
-                                    connection,
-                                    guard,
-                                    OWNER_LEASE_DURATION,
-                                    OWNER_ADMISSION_MARGIN,
-                                    &ownership.gate,
-                                )
-                                .await
-                                .map_err(anyhow::Error::from),
-                            Err(error) => Err(error),
-                        },
-                        Err(error) => Err(error),
-                    };
-                    if let Err(error) = result {
-                        if matches!(
-                            error.downcast_ref::<ControlLeaseError>(),
-                            Some(ControlLeaseError::Fenced)
-                        ) {
-                            ownership.gate.fence();
-                        } else {
-                            guard.enforce_admission_deadline(Instant::now(), &ownership.gate);
-                        }
-                    }
-                    if ownership.gate.state() != OwnershipAdmissionState::Open {
-                        service.begin_shutdown();
-                        break;
-                    }
-                }
-            }
+fn schema_migration_acquire_error(error: ControlLeaseError) -> anyhow::Error {
+    match error {
+        ControlLeaseError::Busy {
+            owner_id,
+            expires_at,
+        } => EmbeddedEngineStartError::SchemaMigrationLeaseHeld {
+            owner_id,
+            expires_at: expires_at.into(),
         }
-    });
+        .into(),
+        error => error.into(),
+    }
+}
+
+fn owner_acquire_error(error: ControlLeaseError) -> anyhow::Error {
+    match error {
+        ControlLeaseError::Busy {
+            owner_id,
+            expires_at,
+        } => EmbeddedEngineStartError::OwnerLeaseHeld {
+            owner_id,
+            expires_at: expires_at.into(),
+        }
+        .into(),
+        error => error.into(),
+    }
+}
+
+fn check_owner_quiescence(
+    quiescence_deadline: Instant,
+    deadline: Instant,
+) -> Result<(), EmbeddedEngineStartError> {
+    let now = Instant::now();
+    if now >= deadline {
+        Err(EmbeddedEngineStartError::DeadlineExceeded {
+            phase: EmbeddedStartupPhase::Ownership,
+        })
+    } else if quiescence_deadline > deadline {
+        Err(EmbeddedEngineStartError::OwnerQuiescenceExceedsDeadline {
+            remaining: quiescence_deadline.saturating_duration_since(now),
+        })
+    } else {
+        Ok(())
+    }
 }
 
 fn control_lease_identity(cluster: &ResolvedCluster) -> ControlLeaseClusterIdentity {
@@ -1642,7 +2001,7 @@ fn control_lease_identity(cluster: &ResolvedCluster) -> ControlLeaseClusterIdent
 }
 
 async fn rollback_embedded_dsql(
-    ownership: &EmbeddedOwnership,
+    ownership: &mut EmbeddedOwnership,
     director: &Arc<DsqlConnectionDirector>,
     deadline: Instant,
 ) {
@@ -1651,28 +2010,19 @@ async fn rollback_embedded_dsql(
     if now < deadline {
         let _ = tokio::time::timeout(
             deadline.saturating_duration_since(now),
-            release_embedded_ownership(ownership, director),
+            release_embedded_ownership(ownership),
         )
         .await;
     }
+    ownership.claim.abandon();
     let _ = director.shutdown_with_deadline(deadline).await;
 }
 
-async fn release_embedded_ownership(
-    ownership: &EmbeddedOwnership,
-    director: &Arc<DsqlConnectionDirector>,
-) -> Result<()> {
-    // Ordinary owner admission is closed here. This shutdown-only director
-    // seam still consumes the Control budget and one bounded physical slot.
-    let mut permit = director.acquire_shutdown_control().await?;
-    let mut guard = ownership.guard.lock().await;
-    if let Some(guard) = guard.take() {
-        ownership
-            .repository
-            .release(permit.connection()?, &guard, &ownership.gate)
-            .await?;
+async fn release_embedded_ownership(ownership: &mut EmbeddedOwnership) -> Result<()> {
+    match ownership.claim.stop_and_wait().await? {
+        node_claim::Phase::Released => Ok(()),
+        phase => Err(anyhow!("embedded ownership was not released: {phase:?}")),
     }
-    Ok(())
 }
 
 async fn startup_phase<T, E, F>(
@@ -1682,6 +2032,7 @@ async fn startup_phase<T, E, F>(
 ) -> Result<T, EmbeddedEngineStartError>
 where
     F: Future<Output = Result<T, E>>,
+    E: Into<anyhow::Error>,
 {
     let now = Instant::now();
     if now >= deadline {
@@ -1689,9 +2040,42 @@ where
     }
     match tokio::time::timeout(deadline.saturating_duration_since(now), future).await {
         Ok(Ok(value)) => Ok(value),
-        Ok(Err(_)) => Err(EmbeddedEngineStartError::Phase { phase }),
+        Ok(Err(error)) => Err(embedded_startup_error(phase, error.into())),
         Err(_) => Err(EmbeddedEngineStartError::DeadlineExceeded { phase }),
     }
+}
+
+fn embedded_startup_error(
+    phase: EmbeddedStartupPhase,
+    error: anyhow::Error,
+) -> EmbeddedEngineStartError {
+    // Only deliberately public errors cross the host boundary. A Phase error
+    // has already been logged at its construction site and must not log twice.
+    let error = match error.downcast::<EmbeddedEngineStartError>() {
+        Ok(error) => return error,
+        Err(error) => error,
+    };
+    if matches!(
+        error.downcast_ref::<ControlLeaseError>(),
+        Some(ControlLeaseError::DeadlineElapsed)
+    ) || matches!(
+        error.downcast_ref::<ManagedDsqlError>(),
+        Some(ManagedDsqlError::DeadlineExceeded)
+    ) {
+        return EmbeddedEngineStartError::DeadlineExceeded { phase };
+    }
+    startup_phase_failure(phase, error)
+}
+
+fn startup_phase_failure(
+    phase: EmbeddedStartupPhase,
+    cause: impl std::fmt::Display,
+) -> EmbeddedEngineStartError {
+    // Alternate Display and Debug can expose nested SQL/AWS errors. Only the
+    // outer message is eligible for logging, and it is redacted as a whole.
+    let message = cause.to_string();
+    error!(phase = %phase, cause = %redact_message(&message), "embedded engine startup failed");
+    EmbeddedEngineStartError::Phase { phase }
 }
 
 async fn startup_infallible_phase<T, F>(
@@ -1967,6 +2351,14 @@ impl std::fmt::Debug for InProcessNexusCompletionClient {
 }
 
 impl InProcessNexusCompletionClient {
+    #[cfg(any(test, feature = "test-support"))]
+    fn for_manual_stack() -> Self {
+        Self {
+            runtime: RwLock::new(None),
+            http: HttpNexusCompletionClient::for_manual_stack(),
+        }
+    }
+
     fn new() -> Self {
         Self {
             runtime: RwLock::new(None),
@@ -2062,7 +2454,7 @@ pub struct TokeiradHandle {
     /// Cancellation token for background workers spawned by the facade.
     ///
     /// Kept alongside the server task so that dropping the handle cancels the
-    /// membership client, routing subscription, projection workers, and
+    /// membership client, routing subscription, projectors, and
     /// schedule engine in lockstep with the gRPC server shutdown.
     background_cancel: CancellationToken,
     log_broadcast: broadcast::Sender<LogEvent>,
@@ -2104,7 +2496,17 @@ impl TokeiradHandle {
     /// policy are constructed exactly as they are by the binary.
     pub async fn start_in_memory_with_config(
         addr: SocketAddr,
+        config: TokeiraConfig,
+    ) -> Result<Self> {
+        Self::start_in_memory_with_extensions(addr, config, ChasmExtensions::default()).await
+    }
+
+    /// The facade above with extension libraries, so the stack a `NodeBuilder`
+    /// serves can be tested in-process.
+    pub(crate) async fn start_in_memory_with_extensions(
+        addr: SocketAddr,
         mut config: TokeiraConfig,
+        extensions: ChasmExtensions,
     ) -> Result<Self> {
         config.infrastructure.storage = ConfigStorageKind::InMemory;
         // Bind the inbound Nexus completion listener on an ephemeral loopback port so
@@ -2119,7 +2521,8 @@ impl TokeiradHandle {
         let (
             (server_task, bound_addr, shutdown_tx, background_cancel, log_broadcast, _recorder),
             snapshot_policy,
-        ) = build_and_serve(addr, effective_config).await?;
+            _node_claim,
+        ) = build_and_serve(addr, effective_config, extensions).await?;
         Ok(Self {
             bound_addr,
             shutdown_tx: Some(shutdown_tx),
@@ -2138,6 +2541,102 @@ impl TokeiradHandle {
     pub async fn start_in_memory_with_toml(addr: SocketAddr, config: &str) -> Result<Self> {
         let config = toml::from_str(config).context("parse in-memory server config")?;
         Self::start_in_memory_with_config(addr, config).await
+    }
+
+    /// Start an in-memory node on a store and a network the caller supplies.
+    ///
+    /// The node is built as [`Self::start_in_memory_with_config`] builds one,
+    /// including peer bootstrap and controller membership when the
+    /// configuration names a controller, with three differences:
+    ///
+    /// - `store` is the authoritative store. Several nodes and a placement
+    ///   controller may share one, as a cluster shares its DSQL database.
+    /// - Every connection goes through `transport` (see [`NodeTransport`]), and
+    ///   Nexus completion callbacks close in process, so the node opens no
+    ///   socket of its own.
+    /// - The node advertises `infrastructure.placement.node_host` and
+    ///   `node_port`, which must name it on the caller's network. Nothing is
+    ///   bound, so [`Self::bound_addr`] reports the unspecified address with
+    ///   that port.
+    ///
+    /// Snapshots are refused, because the caller owns the store.
+    ///
+    /// The node reads the time from `clock`: its runtime, edge and its handle
+    /// on `store` all stamp and judge deadlines on it. A simulation passes a
+    /// clock that follows its own time; every node sharing `store` should get
+    /// the same one.
+    ///
+    /// The node registers with its controller and owns leases as `node_id`.
+    /// Every other start mints a fresh [`IncarnationId`]. A simulation draws
+    /// one from its seed, because the controller orders nodes by id and so
+    /// places bundles by it, and gives a restarted node a new one, as a
+    /// restarted process gets.
+    pub async fn start_in_memory_with_transport(
+        store: InMemoryStore,
+        transport: NodeTransport,
+        mut config: TokeiraConfig,
+        clock: Arc<dyn Clock>,
+        node_id: IncarnationId,
+    ) -> Result<Self> {
+        config.infrastructure.storage = ConfigStorageKind::InMemory;
+        config
+            .validate()
+            .context("invalid in-memory server config")?;
+        let placement = &config.infrastructure.placement;
+        if config.policy.snapshot.is_some() {
+            return Err(anyhow!(
+                "policy.snapshot is configured, but a node on a supplied store does not own \
+                 its store: remove policy.snapshot"
+            ));
+        }
+        if placement.node_port.is_none() {
+            return Err(anyhow!(
+                "infrastructure.placement.node_port is unset: a node on a supplied network \
+                 binds no port, so set the port other hosts reach it on"
+            ));
+        }
+        if placement.controller_endpoint.is_some() != transport.controller.is_some() {
+            return Err(anyhow!(
+                "infrastructure.placement.controller_endpoint and NodeTransport::controller \
+                 must be set together: the node reaches its controller only through the \
+                 supplied connection"
+            ));
+        }
+        let peer = match placement.controller_endpoint {
+            Some(_) => Some(peer::bootstrap(config.infrastructure.peer.as_ref())?),
+            None => None,
+        };
+        let stack = build_in_memory_stack(
+            StackTransport::Provided { transport, node_id },
+            Arc::new(config),
+            store,
+            false,
+            ChasmExtensions::default(),
+            peer,
+            clock,
+        )
+        .await?;
+        let ConstructedStack::Network((
+            server_task,
+            bound_addr,
+            shutdown_tx,
+            background_cancel,
+            log_broadcast,
+            _recorder,
+        )) = stack
+        else {
+            return Err(anyhow!(
+                "network service construction returned an embedded stack"
+            ));
+        };
+        Ok(Self {
+            bound_addr,
+            shutdown_tx: Some(shutdown_tx),
+            server_task: Some(server_task),
+            background_cancel,
+            log_broadcast,
+            snapshot_policy: None,
+        })
     }
 
     /// The socket address the server is bound to after startup.
@@ -2203,11 +2702,10 @@ fn dsql_pool_config_with_client(
     config: &TokeiraConfig,
     ddb_client: aws_sdk_dynamodb::Client,
 ) -> (DsqlPoolConfig, aws_sdk_dynamodb::Client) {
-    let (rate_limiter_table, conn_lease_table) = dsql_coordination_table_names(config);
+    warn_retired_conn_lease_table(config);
     let pool_config = DsqlPoolConfig {
         coordination: DsqlCoordinationConfig {
-            rate_limiter_table,
-            conn_lease_table,
+            rate_limiter_table: dsql_rate_limiter_table_name(config),
         },
         shard_count: config.infrastructure.placement.shard_count,
         projection_partition_count: config.infrastructure.placement.partition_count,
@@ -2233,17 +2731,34 @@ async fn dsql_pool_config(
     ))
 }
 
-fn dsql_coordination_table_names(config: &TokeiraConfig) -> (String, String) {
-    let dsql = &config.infrastructure.dsql;
-    let rate_limiter = dsql
+fn dsql_rate_limiter_table_name(config: &TokeiraConfig) -> String {
+    config
+        .infrastructure
+        .dsql
         .rate_limiter_table
         .clone()
-        .unwrap_or_else(|| format!("{}-dsql-rate-limiter", config.infrastructure.cluster_name));
-    let conn_lease = dsql
-        .conn_lease_table
-        .clone()
-        .unwrap_or_else(|| format!("{}-dsql-conn-lease", config.infrastructure.cluster_name));
-    (rate_limiter, conn_lease)
+        .unwrap_or_else(|| format!("{}-dsql-rate-limiter", config.infrastructure.cluster_name))
+}
+
+/// Warn that `infrastructure.dsql.conn_lease_table` is set and ignored;
+/// returns whether it warned. Called once, as the DSQL pool is configured.
+///
+/// The key named the DynamoDB table of the per-block connection slot lease.
+/// DSQL nodes no longer lease slots: each stays within its connection target,
+/// and the placement controller divides the cluster's connections among the
+/// nodes it budgets. The key is still accepted so existing configurations
+/// load.
+fn warn_retired_conn_lease_table(config: &TokeiraConfig) -> bool {
+    let Some(table) = config.infrastructure.dsql.conn_lease_table.as_deref() else {
+        return false;
+    };
+    tracing::warn!(
+        table,
+        "infrastructure.dsql.conn_lease_table is set but no longer used: DSQL nodes no longer \
+         lease connection slots from DynamoDB. The value is ignored; remove it from the \
+         configuration"
+    );
+    true
 }
 
 /// Entrypoint the CLI delegates to.
@@ -2253,10 +2768,41 @@ fn dsql_coordination_table_names(config: &TokeiraConfig) -> (String, String) {
 /// or SIGTERM, then drains gracefully: in-flight requests finish, background
 /// work is cancelled, and (for in-memory storage with a snapshot policy) the
 /// final consistent cut is persisted before exit.
-// `--version` / `--dump-config` are CLI outputs to stdout by contract; daemon
-// logging elsewhere speaks `tracing` only.
-#[allow(clippy::print_stdout)]
 pub async fn run_from_cli(cli: Cli) -> Result<()> {
+    run_from_cli_with_extensions(cli, ChasmExtensions::default()).await
+}
+
+/// One bootstrap for every node: `tokeirad` serves no extension libraries, and a
+/// binary an application builds around `NodeBuilder` serves its own through it.
+pub(crate) async fn run_from_cli_with_extensions(
+    cli: Cli,
+    extensions: ChasmExtensions,
+) -> Result<()> {
+    serve_from_cli(cli, extensions, None).await
+}
+
+/// The bootstrap behind [`run_from_cli_with_extensions`]. When `listening` is
+/// given, it receives the gRPC listener's bound address once the stack serves,
+/// so a caller that configured port 0 learns the port the listener took. The
+/// command line passes none.
+// CLI output is intentional for --version, --dump-config and generated path config.
+#[allow(clippy::print_stdout)]
+async fn serve_from_cli(
+    cli: Cli,
+    extensions: ChasmExtensions,
+    listening: Option<oneshot::Sender<SocketAddr>>,
+) -> Result<()> {
+    if let Some(command) = cli.command {
+        return match command {
+            CliCommand::PeerCredential {
+                command: PeerCredentialCommand::Generate { out },
+            } => {
+                println!("{}", peer::generate(&out)?);
+                Ok(())
+            }
+            CliCommand::Storage { command } => storage_maintenance::run(command).await,
+        };
+    }
     if cli.version {
         println!("{}", render_build_info(cli.verbose, cli.json));
         return Ok(());
@@ -2306,9 +2852,14 @@ pub async fn run_from_cli(cli: Cli) -> Result<()> {
             wire_recorder,
         ),
         snapshot_policy,
-    ) = build_and_serve(addr, effective_config).await?;
+        node_claim,
+    ) = build_and_serve(addr, effective_config, extensions).await?;
     readiness.mark_started();
     info!("tokeirad gRPC server listening on {bound_addr}");
+    if let Some(listening) = listening {
+        // A caller that has stopped waiting doesn't stop the daemon.
+        let _ = listening.send(bound_addr);
+    }
 
     // Daemon-only signal handling. The embedded facade (`Engine`) deliberately
     // installs no handlers and no process observability: an embedded host owns
@@ -2361,6 +2912,14 @@ pub async fn run_from_cli(cli: Cli) -> Result<()> {
         }
     };
     background_cancel.cancel();
+    // A node without a controller releases its single-node claim once its
+    // background work is cancelled and its admitted DSQL work has drained, so
+    // the next node starts at once. When the claim was lost, the claim's task
+    // started this drain, and the node exits with that error.
+    let claim_result = match node_claim {
+        Some(claim) => claim.shut_down().await,
+        None => Ok(()),
+    };
     // The final consistent cut runs after the drain regardless of how the
     // server exited, so an error exit still leaves the freshest snapshot. A
     // snapshot failure must not mask the server's own exit status; it is
@@ -2390,6 +2949,7 @@ pub async fn run_from_cli(cli: Cli) -> Result<()> {
     }
 
     serve_result?;
+    claim_result?;
     snapshot_result?;
     Ok(())
 }
@@ -2505,11 +3065,23 @@ type ServerStack = (
     Option<Arc<WireCoverageRecorder>>,
 );
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 enum StackTransport {
     Network(SocketAddr),
     Embedded,
+    /// Listener-backed in every respect except the connections, which the
+    /// caller's network supplies ([`NodeTransport`]), and the incarnation id,
+    /// which the caller chooses. Advertises the configured `node_port`.
+    Provided {
+        transport: NodeTransport,
+        node_id: IncarnationId,
+    },
 }
+
+/// The connections a listener-backed node accepts, from its TCP listener or
+/// from a supplied network.
+type ServedIncoming =
+    Pin<Box<dyn tokio_stream::Stream<Item = std::io::Result<ServedConnection>> + Send>>;
 
 #[derive(Debug)]
 enum ConstructedStack {
@@ -2518,6 +3090,11 @@ enum ConstructedStack {
 }
 
 struct EmbeddedStack {
+    #[cfg(any(test, feature = "test-support"))]
+    manual: Option<Box<manual::ManualStack>>,
+    component_visibility_store: chasm_extensions::VisibilityQueryStore,
+    chasm_engine: Arc<tokeira_runtime::chasm::ChasmEngine>,
+    registry: Arc<tokeira_chasm::Registry>,
     service: InProcessGrpcService,
     background_cancel: CancellationToken,
     log_broadcast: broadcast::Sender<LogEvent>,
@@ -2579,25 +3156,156 @@ impl std::fmt::Debug for EmbeddedStack {
     }
 }
 
-/// Build the full server stack and start serving on the given address.
-///
-/// Storage selection is driven only by `infrastructure.storage`: endpoint
-/// presence alone is not treated as intent. This keeps failed DSQL writeback
-/// and explicit in-memory deployments from being conflated.
-///
-/// Factored out so both the CLI entrypoint and the in-memory facade share one
-/// bootstrap path. Deliberately long and sequential: each block mirrors the
-/// startup dependency order.
 /// Default maximum identifier length for standalone-activity ids, mirroring
 /// Temporal's `MaxIDLengthLimit` default of `1000` (`common/dynamicconfig` @
 /// v1.31.0). Used to validate standalone-activity ids at the edge.
 const DEFAULT_MAX_ID_LENGTH: usize = 1000;
 
+/// Refuse a migration policy a listener-backed distributed node doesn't
+/// honour, before it connects to anything.
+///
+/// A distributed node never migrates the schema it shares with every other
+/// node: migrating stays the operator's explicit `tkr schema setup` (root
+/// `AGENTS.md` §4). So an absent or `validate_only` policy selects the startup
+/// check, and `automatic` is refused rather than quietly read as
+/// `validate_only`.
+fn refuse_distributed_migration_policy(config: &TokeiraConfig) -> Result<()> {
+    match config.infrastructure.dsql.migration_policy {
+        None | Some(DsqlMigrationPolicy::ValidateOnly) => Ok(()),
+        Some(DsqlMigrationPolicy::Automatic) => Err(anyhow!(
+            "infrastructure.dsql.migration_policy = \"automatic\" is not supported by \
+             listener-backed distributed DSQL: a distributed tokeirad never migrates the \
+             schema it shares with other nodes. Apply migrations with `tkr schema setup`, \
+             then set the policy to \"validate_only\" or remove it"
+        )),
+    }
+}
+
+/// Check a listener-backed distributed node's DSQL schema against its
+/// release's schema contract, without changing it, and refuse unless the
+/// release can run on it.
+///
+/// The assessment is the embedded engine's (`apply_embedded_schema`) under the
+/// validate-only policy. It uses the runner over the compiled-in migrations,
+/// from which the release's contract is computed; the store's own runner reads
+/// a migrations directory. Its one connection comes from the store's
+/// coordinated reservoir, so the check keeps to DSQL's connection limits like
+/// every other read.
+async fn check_distributed_schema(dsql_store: &DsqlStore) -> Result<()> {
+    let contract = MigrationRunner::compatibility_contract();
+    let decision = {
+        let mut permit = dsql_store
+            .connection_director()
+            .acquire(DbClass::Control)
+            .await?;
+        MigrationRunner::embedded()
+            .assess_connection(
+                permit.connection()?,
+                &contract,
+                SchemaMigrationPolicy::ValidateOnly,
+            )
+            .await
+            .context("failed to read the DSQL schema's migration ledger")?
+    };
+    let current = distributed_schema_admission(decision)?;
+    info!(
+        schema_version = current,
+        target_version = contract.target_version,
+        maximum_readable_version = contract.maximum_readable_version,
+        "DSQL schema check passed"
+    );
+    Ok(())
+}
+
+/// Admit a listener-backed distributed node only to a schema that a
+/// validate-only assessment found compatible, returning its version.
+/// Otherwise return the refusal the node exits with: what it found and what
+/// to do about it.
+fn distributed_schema_admission(decision: SchemaDecision) -> Result<u32> {
+    match decision {
+        SchemaDecision::Compatible { current, .. } => Ok(current),
+        SchemaDecision::MigrationRequired { current: 0, target } => Err(anyhow!(
+            "tokeirad refuses to start: the DSQL database has no Tokeira schema. Apply this \
+             release's migrations, through V{target}, with `tkr schema setup`, then start \
+             tokeirad"
+        )),
+        SchemaDecision::MigrationRequired { current, target } => Err(anyhow!(
+            "tokeirad refuses to start: the DSQL schema is at V{current}, behind this \
+             release's target V{target}. Apply the missing migrations with `tkr schema \
+             setup`, then start tokeirad"
+        )),
+        SchemaDecision::Reject(incompatibility) => {
+            let advice = match incompatibility.category {
+                SchemaIncompatibilityCategory::FutureSchema => {
+                    "a later release migrated it; run that release or a later one"
+                }
+                SchemaIncompatibilityCategory::BelowMinimum => {
+                    "it is older than this release migrates from; upgrade it through an \
+                     earlier release first"
+                }
+                _ => {
+                    "its migration ledger doesn't match this release's migrations; find out \
+                     what changed it before any node runs on it"
+                }
+            };
+            Err(
+                anyhow::Error::new(SchemaCompatibilityError::Incompatible(incompatibility))
+                    .context(format!(
+                        "tokeirad refuses to start: this release can't run on the DSQL \
+                         schema, because {advice}"
+                    )),
+            )
+        }
+        // An assessment under the validate-only policy never initializes or
+        // migrates; only the automatic policy decides either.
+        decision @ (SchemaDecision::Initialize { .. } | SchemaDecision::Migrate { .. }) => {
+            Err(anyhow!(
+                "tokeirad refuses to start: a validate-only schema assessment decided \
+                 {decision:?}"
+            ))
+        }
+    }
+}
+
+/// Build the full server stack and start serving on the given address.
+///
+/// Storage selection is driven only by `infrastructure.storage`: endpoint
+/// presence alone is not treated as intent. This keeps failed DSQL writeback
+/// and explicit in-memory deployments from being conflated. A DSQL node checks
+/// its schema before it builds anything ([`check_distributed_schema`]), and a
+/// DSQL node without a controller then takes its cluster's single-node claim
+/// ([`take_node_claim`]), which it returns for the caller to release.
+///
+/// Factored out so both the CLI entrypoint and the in-memory facade share one
+/// bootstrap path. Deliberately long and sequential: each block mirrors the
+/// startup dependency order. Both stacks take `extensions`, so a node refuses a
+/// store holding a component its libraries don't register, as an embedded engine
+/// does.
 async fn build_and_serve(
     addr: SocketAddr,
     effective_config: Arc<TokeiraConfig>,
-) -> Result<(ServerStack, Option<EngineSnapshotPolicy>)> {
+    extensions: ChasmExtensions,
+) -> Result<(
+    ServerStack,
+    Option<EngineSnapshotPolicy>,
+    Option<node_claim::NodeClaim>,
+)> {
+    // This is the existing single-node ownership decision, shared with peer
+    // bootstrap. Membership size never grants the no-peer exemption.
+    let no_controller = effective_config
+        .infrastructure
+        .placement
+        .controller_endpoint
+        .is_none();
+    let peer = if no_controller {
+        None
+    } else {
+        Some(peer::bootstrap(
+            effective_config.infrastructure.peer.as_ref(),
+        )?)
+    };
     let mut snapshot_inputs = None;
+    let mut node_claim = None;
     let stack = match effective_config.infrastructure.storage {
         ConfigStorageKind::InMemory => {
             // The listener-backed in-memory server shares the embedded
@@ -2615,6 +3323,9 @@ async fn build_and_serve(
                 effective_config,
                 store,
                 restored,
+                extensions,
+                peer,
+                system_clock(),
             )
             .await
         }
@@ -2627,33 +3338,113 @@ async fn build_and_serve(
                      infrastructure.storage to \"memory\""
                 ));
             }
+            refuse_distributed_migration_policy(&effective_config)?;
             let auth = dsql_auth_config(&effective_config)?;
             let endpoint = auth.endpoint.clone();
             let (pool_config, ddb_client) = dsql_pool_config(&effective_config, &auth).await?;
             let dsql_store = DsqlStore::connect(auth, pool_config, ddb_client)
                 .await
                 .context("failed to connect DSQL storage backend")?;
+            // The check runs before anything is built, so a refusal leaves no
+            // listener, runtime or shard lease behind. Shutting the store down
+            // closes its connections and releases the DynamoDB connection-slot
+            // blocks its reservoir took, which dropping it would leave owned.
+            if let Err(refusal) = check_distributed_schema(&dsql_store).await {
+                if let Err(error) = dsql_store.shutdown().await {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "failed to shut DSQL storage down after refusing its schema"
+                    );
+                }
+                return Err(refusal);
+            }
+            // A node without a controller assigns itself every home and writes
+            // unfenced, so it serves only while it holds the cluster's
+            // single-node claim. Refusing the claim leaves nothing started, as
+            // refusing the schema does.
+            if no_controller {
+                match take_node_claim(&dsql_store).await {
+                    Ok(claim) => node_claim = Some(claim),
+                    Err(refusal) => {
+                        if let Err(error) = dsql_store.shutdown().await {
+                            tracing::warn!(
+                                error = %format!("{error:#}"),
+                                "failed to shut DSQL storage down after refusing to start"
+                            );
+                        }
+                        return Err(refusal);
+                    }
+                }
+            }
             build_dsql_stack(
                 StackTransport::Network(addr),
                 effective_config,
                 dsql_store,
                 endpoint,
+                extensions,
+                peer,
             )
             .await
         }
-    }?;
-    match stack {
-        ConstructedStack::Network(stack) => {
-            // The policy shares the stack's cancellation token so the periodic
-            // task dies with the server's other background work; the final
-            // consistent cut stays with the caller's shutdown sequence.
-            let snapshot_policy = snapshot_inputs
-                .map(|(store, config)| EngineSnapshotPolicy::start(store, config, stack.3.clone()));
-            Ok((stack, snapshot_policy))
+    };
+    let stack = match stack {
+        Ok(ConstructedStack::Network(stack)) => stack,
+        Ok(ConstructedStack::Embedded(_)) => {
+            release_node_claim_after_failed_start(node_claim).await;
+            return Err(anyhow!(
+                "network service construction returned an embedded stack"
+            ));
         }
-        ConstructedStack::Embedded(_) => Err(anyhow!(
-            "network service construction returned an embedded stack"
-        )),
+        Err(error) => {
+            release_node_claim_after_failed_start(node_claim).await;
+            return Err(error);
+        }
+    };
+    // A lost claim cancels the stack's background work, which also stops the
+    // server: the node drains, and its caller exits with the claim's error.
+    if let Some(claim) = &node_claim {
+        claim.drain_on_loss(stack.3.clone());
+    }
+    // The policy shares the stack's cancellation token so the periodic task
+    // dies with the server's other background work; the final consistent cut
+    // stays with the caller's shutdown sequence.
+    let snapshot_policy = snapshot_inputs
+        .map(|(store, config)| EngineSnapshotPolicy::start(store, config, stack.3.clone()));
+    Ok((stack, snapshot_policy, node_claim))
+}
+
+/// Take the DSQL cluster's single-node claim for a node without a controller,
+/// after its schema check and before it builds anything (`single-node-claim`
+/// 2.1–2.5): acquire it, start renewing it, install its admission gate on the
+/// store's director, and wait out the quiescence after an expired holder. A
+/// claim another node holds is tried again for 80 s, then refused.
+async fn take_node_claim(dsql_store: &DsqlStore) -> Result<node_claim::NodeClaim> {
+    let director = dsql_store.connection_director_arc();
+    let acquired = node_claim::acquire(&director).await?;
+    let gate = acquired.gate();
+    let mut claim = acquired.start(director.clone());
+    if let Err(error) = director.install_ownership_gate(gate) {
+        release_node_claim_after_failed_start(Some(claim)).await;
+        return Err(error.context("failed to install the single-node claim's admission gate"));
+    }
+    if let Err(error) = claim.wait_until_serving().await {
+        release_node_claim_after_failed_start(Some(claim)).await;
+        return Err(error);
+    }
+    Ok(claim)
+}
+
+/// Stop a node's claim after a failed start: it is released as on a clean
+/// shutdown, unless an expired takeover's quiescence is still running, when it
+/// is left to expire (`single-node-claim` 2.8).
+async fn release_node_claim_after_failed_start(claim: Option<node_claim::NodeClaim>) {
+    if let Some(claim) = claim
+        && let Err(error) = claim.shut_down().await
+    {
+        tracing::warn!(
+            error = %format!("{error:#}"),
+            "the single-node claim was lost while the node failed to start"
+        );
     }
 }
 
@@ -2662,6 +3453,8 @@ async fn build_dsql_stack(
     effective_config: Arc<TokeiraConfig>,
     dsql_store: DsqlStore,
     endpoint: String,
+    extensions: ChasmExtensions,
+    peer: Option<tokeira_edge::grpc::workflow_offer::PeerOfferEndpoint>,
 ) -> Result<ConstructedStack> {
     let (director, run_repository, projection_log, worker_deployment_repository, _migration_runner) =
         dsql_store.into_parts();
@@ -2674,6 +3467,9 @@ async fn build_dsql_stack(
     let chasm_node_repo = Arc::new(tokeira_storage::dsql::DsqlChasmNodeRepository::new(
         director.clone(),
     ));
+    let namespace_repository: Arc<dyn NamespaceRepository> = Arc::new(
+        tokeira_storage::dsql::DsqlNamespaceRepository::new(director.clone()),
+    );
     let task_queue_config_repository: Arc<dyn TaskQueueConfigRepository> = Arc::new(
         tokeira_storage::dsql::DsqlTaskQueueConfigRepository::new(director.clone()),
     );
@@ -2686,6 +3482,15 @@ async fn build_dsql_stack(
         tokeira_storage::dsql::DsqlWorkerTaskProvenanceStore::new(director.clone()),
     );
     let visibility_store = DsqlVisibilityStore::new(director);
+    // Before anything here can apply an image (the projectors, the CHASM visibility
+    // adapter, the visibility repair scanner), copy an earlier release's attribute
+    // index into its versioned layout. The listener-backed and embedded engines both
+    // build their stack here; a finished copy returns at once, and an interrupted one
+    // resumes from its stored position (`bounded-visibility-apply`).
+    visibility_store
+        .copy_legacy_attributes()
+        .await
+        .context("failed to copy the visibility attribute index")?;
     let worker_deployment_repository: Arc<dyn WorkerDeploymentRepository> =
         Arc::new(worker_deployment_repository);
     build_service_stack_with_storage(
@@ -2695,6 +3500,7 @@ async fn build_dsql_stack(
         worker_deployment_repository,
         worker_compute_repository,
         task_queue_config_repository,
+        namespace_repository,
         worker_task_provenance,
         projection_log,
         visibility_store.clone(),
@@ -2706,6 +3512,11 @@ async fn build_dsql_stack(
         chasm_node_repo,
         false,
         budget_applier,
+        extensions,
+        peer,
+        // DSQL stores judge their deadlines on the host's clock.
+        system_clock(),
+        tokeira_runtime::construction::RuntimeConstruction::default(),
     )
     .await
 }
@@ -2714,12 +3525,16 @@ async fn build_embedded(
     effective_config: Arc<TokeiraConfig>,
     store: InMemoryStore,
     recover_self_assigned_shard: bool,
+    extensions: ChasmExtensions,
 ) -> Result<EmbeddedStack> {
     match build_in_memory_stack(
         StackTransport::Embedded,
         effective_config,
         store,
         recover_self_assigned_shard,
+        extensions,
+        None,
+        system_clock(),
     )
     .await?
     {
@@ -2735,32 +3550,139 @@ async fn build_in_memory_stack(
     effective_config: Arc<TokeiraConfig>,
     store: InMemoryStore,
     recover_self_assigned_shard: bool,
+    extensions: ChasmExtensions,
+    peer: Option<tokeira_edge::grpc::workflow_offer::PeerOfferEndpoint>,
+    clock: Arc<dyn Clock>,
 ) -> Result<ConstructedStack> {
+    build_in_memory_stack_with_construction(
+        transport,
+        effective_config,
+        store,
+        recover_self_assigned_shard,
+        extensions,
+        peer,
+        clock,
+        tokeira_runtime::construction::RuntimeConstruction::default(),
+    )
+    .await
+}
+
+async fn build_in_memory_stack_with_construction(
+    transport: StackTransport,
+    effective_config: Arc<TokeiraConfig>,
+    store: InMemoryStore,
+    recover_self_assigned_shard: bool,
+    extensions: ChasmExtensions,
+    peer: Option<tokeira_edge::grpc::workflow_offer::PeerOfferEndpoint>,
+    clock: Arc<dyn Clock>,
+    construction: tokeira_runtime::construction::RuntimeConstruction,
+) -> Result<ConstructedStack> {
+    // Every handle on the store below is cloned from this one, so the store
+    // judges its deadlines on the node's clock.
+    let store = store
+        .with_clock(clock.clone())
+        .with_identity_source(construction.identities().clone());
     let visibility_store = InMemoryVisibilityStore::default();
+    let chasm_node_repo: Arc<dyn tokeira_storage::ChasmNodeRepository> =
+        Arc::new(tokeira_storage::InMemoryChasmNodeStore::new());
+    #[cfg(test)]
+    let (chasm_node_repo, visibility_store) = extensions
+        .test_storage
+        .clone()
+        .unwrap_or((chasm_node_repo, visibility_store));
+    let namespace_repository: Arc<dyn NamespaceRepository> = Arc::new(store.clone());
     let worker_deployment_repository: Arc<dyn WorkerDeploymentRepository> = Arc::new(store.clone());
     let worker_task_provenance: Arc<dyn WorkerTaskProvenanceStore> = Arc::new(store.clone());
     let worker_compute_repository = effective_config.policy.worker_compute.enabled.then(|| {
-        Arc::new(InMemoryWorkerComputeRepository::default()) as Arc<dyn WorkerComputeRepository>
+        Arc::new(InMemoryWorkerComputeRepository::default().with_clock(clock.clone()))
+            as Arc<dyn WorkerComputeRepository>
     });
-    build_service_stack_with_storage(
-        transport,
-        effective_config,
+    // Monomorphize only the instrumented branch with the adapter. In particular,
+    // no-hook fixtures retain the production repository type and forwarding cost.
+    macro_rules! build {
+        ($run_repository:expr, $deployments:expr, $compute:expr, $queues:expr,
+         $provenance:expr, $log:expr, $chasm:expr, $visibility:expr, $sink:expr) => {
+            build_service_stack_with_storage(
+                transport,
+                effective_config,
+                $run_repository,
+                $deployments,
+                $compute,
+                $queues,
+                namespace_repository,
+                $provenance,
+                $log,
+                $visibility,
+                $sink,
+                None,
+                $chasm,
+                recover_self_assigned_shard,
+                // The in-memory store has no connection reservoir to budget.
+                Arc::new(NoopConnectionBudgetApplier),
+                extensions,
+                peer,
+                clock,
+                construction,
+            )
+        };
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(hook) = construction.store_hook().cloned() {
+        let repository =
+            tokeira_storage::test_hooks::repository::HookedRepository::new(store, hook.clone());
+        let chasm = Arc::new(
+            tokeira_storage::test_hooks::repository::HookedRepository::new(
+                chasm_node_repo,
+                hook.clone(),
+            ),
+        );
+        let compute = worker_compute_repository.map(|repository| {
+            Arc::new(
+                tokeira_storage::test_hooks::repository::HookedRepository::new(
+                    repository,
+                    hook.clone(),
+                ),
+            ) as Arc<dyn WorkerComputeRepository>
+        });
+        // Keep the additional monomorphization off the caller's stack; only
+        // an instrumented fixture pays for boxing this construction future.
+        return Box::pin(build!(
+            Arc::new(repository.clone()),
+            Arc::new(repository.clone()),
+            compute,
+            Arc::new(repository.clone()),
+            Arc::new(repository.clone()),
+            repository,
+            chasm,
+            tokeira_projection::test_hooks::HookedVisibility::new(
+                visibility_store.clone(),
+                hook.clone()
+            ),
+            {
+                let visibility_store = visibility_store.clone();
+                move || {
+                    tokeira_projection::test_hooks::HookedVisibility::new(
+                        VisibilitySink::new(visibility_store.clone()),
+                        hook.clone(),
+                    )
+                }
+            }
+        ))
+        .await;
+    }
+    build!(
         Arc::new(store.clone()),
         worker_deployment_repository,
         worker_compute_repository,
         Arc::new(store.clone()),
         worker_task_provenance,
         store,
+        chasm_node_repo,
         visibility_store.clone(),
         {
             let visibility_store = visibility_store.clone();
             move || VisibilitySink::new(visibility_store.clone())
-        },
-        None,
-        Arc::new(tokeira_storage::InMemoryChasmNodeStore::new()),
-        recover_self_assigned_shard,
-        // The in-memory store has no connection reservoir to budget.
-        Arc::new(NoopConnectionBudgetApplier),
+        }
     )
     .await
 }
@@ -2768,6 +3690,9 @@ async fn build_in_memory_stack(
 /// How often the visibility repair scanner sweeps committed executions to repair any
 /// projection lost by the best-effort post-commit write (Req 10.11).
 const VISIBILITY_REPAIR_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Recovery cadence for disposable CHASM timers and dispatch state.
+const CHASM_REBUILD_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Authorization evidence is derived from task deadlines, so cleanup needs no
 /// operator TTL. One bounded batch per tick prevents expired rows from
@@ -2780,6 +3705,7 @@ fn spawn_worker_task_provenance_cleanup(
     tasks: &RuntimeShutdownHandle,
     store: Arc<dyn WorkerTaskProvenanceStore>,
     cancel: CancellationToken,
+    clock: Arc<dyn Clock>,
 ) -> JoinHandle<()> {
     tasks.spawn(async move {
         let mut interval = tokio::time::interval(WORKER_TASK_PROVENANCE_CLEANUP_INTERVAL);
@@ -2789,10 +3715,7 @@ fn spawn_worker_task_provenance_cleanup(
                 _ = cancel.cancelled() => break,
                 _ = interval.tick() => {
                     if let Err(error) = store
-                        .delete_expired(
-                            time::OffsetDateTime::now_utc(),
-                            WORKER_TASK_PROVENANCE_CLEANUP_BATCH,
-                        )
+                        .delete_expired(clock.now(), WORKER_TASK_PROVENANCE_CLEANUP_BATCH)
                         .await
                     {
                         tracing::warn!(
@@ -2816,30 +3739,42 @@ fn worker_task_provenance_cleanup_error_kind(
     }
 }
 
-/// Spawn the background visibility repair scanner: it reconstructs each committed
+/// Build the shared visibility repair scanner: it reconstructs each committed
 /// execution's snapshot from authoritative node state and re-applies it iff-newer, so
 /// a committed transition can never permanently lack a projection (Req 10.11). The
-/// snapshot rebuild decodes the per-archetype node bytes (only the activity archetype
-/// today); other archetypes are skipped. Runs immediately, then on an interval, until
-/// `cancel` fires.
-fn spawn_visibility_repair(
-    tasks: &RuntimeShutdownHandle,
+/// snapshot rebuild uses the registered root adapters for every archetype.
+fn build_visibility_repair(
     nodes: Arc<dyn tokeira_storage::ChasmNodeRepository>,
     sink: Arc<dyn tokeira_projection::ProjectionSink>,
-    activity_archetype: Option<u32>,
+    registry: Arc<tokeira_chasm::Registry>,
     partition_count: u32,
-    cancel: CancellationToken,
-) {
+) -> tokeira_runtime::chasm::VisibilityRepairScanner {
     let rebuild: tokeira_runtime::chasm::SnapshotRebuilder =
         Arc::new(move |archetype_id, bytes| {
-            if Some(archetype_id) == activity_archetype {
-                tokeira_chasm_activity::rebuild_visibility_snapshot(bytes)
-            } else {
-                None
+            match registry.visibility_snapshot(archetype_id, bytes) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    tracing::warn!(
+                        ?error,
+                        archetype_id,
+                        "CHASM visibility rebuild decode failed"
+                    );
+                    None
+                }
             }
         });
-    let scanner =
-        tokeira_runtime::chasm::VisibilityRepairScanner::new(nodes, sink, rebuild, partition_count);
+    tokeira_runtime::chasm::VisibilityRepairScanner::new(nodes, sink, rebuild, partition_count)
+}
+
+/// Run `scanner`'s repair pass immediately, then on an interval, until `cancel`
+/// fires. Cancellation also drops a pass under way: a pass visits every
+/// execution and can outlast the whole shutdown deadline, and each apply is
+/// version-keyed, so the next pass repairs whatever this one did not reach.
+fn spawn_visibility_repair_scanner(
+    tasks: &RuntimeShutdownHandle,
+    scanner: tokeira_runtime::chasm::VisibilityRepairScanner,
+    cancel: CancellationToken,
+) {
     let _repair = tasks.spawn(async move {
         let mut interval = tokio::time::interval(VISIBILITY_REPAIR_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2847,13 +3782,62 @@ fn spawn_visibility_repair(
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = interval.tick() => {
-                    if let Err(error) = scanner.repair_once().await {
-                        tracing::warn!(?error, "visibility repair pass failed");
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        () = repair_visibility_once(&scanner) => {}
                     }
                 }
             }
         }
     });
+}
+
+/// One repair pass. The background loop and a pass run by hand share it, so both
+/// handle a failed pass the same way.
+async fn repair_visibility_once(scanner: &tokeira_runtime::chasm::VisibilityRepairScanner) {
+    if let Err(error) = scanner.repair_once().await {
+        tracing::warn!(?error, "visibility repair pass failed");
+    }
+}
+
+/// Repeat the startup recovery pass so losing an in-memory delivery hint costs
+/// at most one scan interval. Shutdown cancels any in-flight derived scan.
+fn spawn_outbox_rebuild(
+    tasks: &RuntimeShutdownHandle,
+    scanner: tokeira_runtime::chasm::OutboxRebuildScanner,
+    cancel: CancellationToken,
+) {
+    let _rebuild = tasks.spawn(async move {
+        let mut interval = tokio::time::interval(CHASM_REBUILD_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Startup already ran the first pass before opening admission.
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = interval.tick() => {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        () = rebuild_outboxes_once(&scanner) => {}
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// One periodic rebuild pass. The background loop and a pass run by hand share it,
+/// so both report isolated executions and a failed pass the same way.
+async fn rebuild_outboxes_once(scanner: &tokeira_runtime::chasm::OutboxRebuildScanner) {
+    match scanner.rebuild_once().await {
+        Ok(stats) if stats.unserviceable > 0 => tracing::error!(
+            unserviceable = stats.unserviceable,
+            first = ?stats.first_unserviceable,
+            "CHASM rebuild isolated executions; healthy executions were rebuilt"
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(?error, "CHASM outbox rebuild pass failed"),
+    }
 }
 
 /// The interval the CHASM timer sweeper ticks at. Activity timeouts (schedule-to-
@@ -2868,25 +3852,15 @@ const CHASM_TIMER_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::fro
 /// deadline. Runtime-only (clock + loop); all timeout/retry semantics are pure
 /// (`tokeira-chasm-activity`) behind the evaluator, so the kernel-purity and
 /// history-authority invariants hold. Runs until `cancel` fires. Gated on standalone
-/// activities being enabled, since only they arm activity timers today.
+/// activities or extension libraries being enabled; generic registered handlers
+/// drive extension timers while the activity evaluator keeps its existing path.
 fn spawn_chasm_timer_sweeper(
     tasks: &RuntimeShutdownHandle,
-    engine: Arc<tokeira_runtime::chasm::ChasmEngine>,
-    evaluator: Arc<dyn tokeira_runtime::chasm::TimeoutEvaluator>,
+    sweeper: tokeira_runtime::chasm::ChasmTimerSweeper,
     cancel: CancellationToken,
 ) {
-    let sweeper = tokeira_runtime::chasm::ChasmTimerSweeper::new(engine, evaluator);
     let _sweeper = tasks.spawn(async move {
-        let mut interval = tokio::time::interval(CHASM_TIMER_SWEEP_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                _ = interval.tick() => {
-                    sweeper.sweep_once().await;
-                }
-            }
-        }
+        sweeper.run(CHASM_TIMER_SWEEP_INTERVAL, cancel).await;
     });
 }
 
@@ -2897,6 +3871,7 @@ async fn build_service_stack_with_storage<R, L, S, V, F>(
     worker_deployment_repository: Arc<dyn WorkerDeploymentRepository>,
     worker_compute_repository: Option<Arc<dyn WorkerComputeRepository>>,
     task_queue_config_repository: Arc<dyn TaskQueueConfigRepository>,
+    namespace_repository: Arc<dyn NamespaceRepository>,
     worker_task_provenance: Arc<dyn WorkerTaskProvenanceStore>,
     projection_log: L,
     visibility_query_store: V,
@@ -2905,6 +3880,10 @@ async fn build_service_stack_with_storage<R, L, S, V, F>(
     chasm_node_repo: Arc<dyn tokeira_storage::ChasmNodeRepository>,
     recover_self_assigned_shard: bool,
     budget_applier: Arc<dyn ConnectionBudgetApplier>,
+    extensions: ChasmExtensions,
+    peer: Option<tokeira_edge::grpc::workflow_offer::PeerOfferEndpoint>,
+    clock: Arc<dyn Clock>,
+    construction: tokeira_runtime::construction::RuntimeConstruction,
 ) -> Result<ConstructedStack>
 where
     R: LeaseRepository + RunRepository + 'static,
@@ -2913,49 +3892,173 @@ where
     V: VisibilityStore + Clone + 'static,
     F: Fn() -> S + Clone + Send + Sync + 'static,
 {
+    #[cfg(any(test, feature = "test-support"))]
+    let store_hook = construction.store_hook().cloned();
+    #[cfg(feature = "test-support")]
+    let hint_gate = construction.hint_gate().cloned();
+    let background = construction.background_enabled();
+    let identities = construction.identities().clone();
+    // Construction spawns scanners and may seed an Active home. No runtime
+    // may exist until every physical legacy row has reached its execution home.
+    tokeira_storage::prepare_execution_placement(run_repository.as_ref()).await?;
+    // Freeze declarations before constructing the operator wrapper, so later
+    // namespaces receive the same set as startup. Stateful CHASM admission stays
+    // in its existing block below, shared by both storage paths.
+    let has_extensions = !extensions.libraries.is_empty();
+    let mut registry_builder = tokeira_chasm::Registry::builder();
+    tokeira_chasm_activity::ActivityLibrary::register(&mut registry_builder)
+        .map_err(registry_start_error)?;
+    registry_builder.seal_built_ins();
+    for library in extensions.libraries {
+        library(&mut registry_builder).map_err(registry_start_error)?;
+    }
+    let registry = Arc::new(registry_builder.build());
+    let declared = declared_search_attributes(&registry);
     // Build the authoritative store first, then wrap it with the
     // history-notifying repository used by edge long-poll.
-    let node_id = IncarnationId::new();
+    // A node on a supplied network is given its id, so a simulation can draw
+    // it from its seed; every other node mints a fresh one.
+    let node_id = match &transport {
+        StackTransport::Provided { node_id, .. } => *node_id,
+        StackTransport::Network(_) | StackTransport::Embedded => {
+            IncarnationId(identities.next_uuid())
+        }
+    };
     let advertised_addr = match transport {
         StackTransport::Network(addr) => addr,
         StackTransport::Embedded => SocketAddr::from(([127, 0, 0, 1], 0)),
+        StackTransport::Provided { .. } => SocketAddr::from((
+            [0, 0, 0, 0],
+            effective_config
+                .infrastructure
+                .placement
+                .node_port
+                .unwrap_or(0),
+        )),
+    };
+    // A supplied network carries peer and controller calls too. Without one
+    // these stay `None`, and every client dials over TCP as it always has.
+    let (peer_connector, controller_connection) = match &transport {
+        StackTransport::Provided {
+            transport: provided,
+            ..
+        } => (Some(provided.peers.clone()), provided.controller.clone()),
+        StackTransport::Network(_) | StackTransport::Embedded => (None, None),
     };
     let node_endpoint = configured_node_endpoint(&effective_config, advertised_addr);
     let history_waits = HistoryWaitRegistry::default();
+    #[cfg(feature = "test-support")]
+    let history_waits = history_waits.with_hint_gate(hint_gate.clone());
     let repo = Arc::new(HistoryNotifyingRepository::new(
         run_repository,
         history_waits.clone(),
     ));
-    let default_namespace = ResolvedNamespace::active("default");
-    let default_namespace_id = namespace_id_for("default");
+    let default_namespace = ResolvedNamespace::default();
 
-    // Bootstrap edge-facing namespace/operator state.
-    let namespaces = Arc::new(InMemoryNamespaceCache::new());
-    namespaces.insert(default_namespace).await?;
+    #[cfg(any(test, feature = "test-support"))]
+    let namespace_repository: Arc<dyn NamespaceRepository> = match store_hook.as_ref() {
+        Some(hook) => Arc::new(tokeira_edge::store_hooks::HookedControlPlane::new(
+            namespace_repository,
+            hook.clone(),
+        )),
+        None => namespace_repository,
+    };
+    let namespaces = Arc::new(
+        RepositoryBackedNamespaceCache::new(namespace_repository).with_clock(clock.clone()),
+    );
+    // Keep the compatibility ID for an upgraded store unless a retained
+    // tombstone already owns it. Reusing the name must never alias the runs
+    // being reclaimed; ordinary registration also allocates a fresh UUID
+    // (`service/frontend/namespace_handler.go:185 @ v1.31.0`).
+    if namespaces.load("default").await?.is_none() {
+        let default_namespace = if namespaces
+            .load_by_id(&default_namespace.namespace_id.0.to_string())
+            .await?
+            .is_some()
+        {
+            ResolvedNamespace::active("default")
+        } else {
+            default_namespace
+        };
+        namespaces.ensure_namespace(default_namespace).await?;
+    }
+    // The registry must include tombstones before serving. A failed enumeration
+    // aborts startup (`common/namespace/nsregistry/registry.go:223-227,542-553 @ v1.31.0`).
+    namespaces
+        .hydrate()
+        .await
+        .context("failed to hydrate namespaces")?;
+    let default_namespace_id = namespaces
+        .get("default")
+        .await?
+        .context("default namespace missing after hydration")?
+        .namespace_id;
     // The Nexus endpoint store is the single source of truth shared by runtime
     // dispatch resolution and the OperatorService endpoint-admin CRUD. Seeded empty;
     // endpoints are created at runtime via `CreateNexusEndpoint`.
-    let nexus_store = build_nexus_endpoint_store(
+    let nexus_store = build_nexus_endpoint_store_with_identities(
         namespaces.as_ref(),
         HashMap::<String, BootstrapNexusEndpointConfig>::new(),
+        identities.clone(),
     )
     .await?;
+    #[cfg(any(test, feature = "test-support"))]
+    let nexus_store: Arc<dyn tokeira_runtime::NexusEndpointStore> = match store_hook.as_ref() {
+        Some(hook) => Arc::new(
+            tokeira_runtime::nexus_store_hooks::HookedNexusEndpoints::new(
+                nexus_store,
+                hook.clone(),
+            ),
+        ),
+        None => nexus_store,
+    };
     let nexus_registry = NexusEndpointRegistry::new(nexus_store.clone());
-    let nexus_http_client: Arc<dyn tokeira_runtime::NexusHttpClient> =
-        Arc::new(HttpNexusClient::new());
+    let new_http = HttpNexusClient::new;
+    #[cfg(any(test, feature = "test-support"))]
+    let new_http: fn() -> HttpNexusClient = if background {
+        new_http
+    } else {
+        HttpNexusClient::for_manual_stack
+    };
+    let nexus_http_client: Arc<dyn tokeira_runtime::NexusHttpClient> = Arc::new(new_http());
 
     // The runtime owns execution orchestration, scanners, brokers, and all
     // run-local in-memory coordination such as buffered consistent queries.
     let schedule_store = Arc::new(ScheduleStore::default());
-    let task_queue_config_store = Arc::new(RepositoryBackedTaskQueueConfigStore::new(
-        task_queue_config_repository,
-    ));
+    let task_queue_config_store =
+        RepositoryBackedTaskQueueConfigStore::new(task_queue_config_repository);
+    #[cfg(feature = "test-support")]
+    let task_queue_config_store = task_queue_config_store.with_hint_gate(hint_gate.clone());
+    let task_queue_config_store = Arc::new(task_queue_config_store);
     // A server never fabricates an unset/default policy when durable state was
     // merely unavailable: hydrate must succeed before polls can be accepted.
     task_queue_config_store
         .hydrate()
         .await
         .context("failed to hydrate task-queue policy")?;
+    // Agreement is a startup prerequisite, before runtime construction or
+    // membership can acquire a home. A later incompatible snapshot terminates
+    // serving instead of silently changing the durable placement function.
+    let initial_routing_cache = if let Some(endpoint) = &effective_config
+        .infrastructure
+        .placement
+        .controller_endpoint
+    {
+        let cache = Arc::new(RoutingCache::new(placement_config(&effective_config)));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tokeira_edge::subscribe_routing_once(
+                cache.clone(),
+                endpoint.clone(),
+                controller_connection.clone(),
+            ),
+        )
+        .await
+        .context("timed out waiting for controller placement snapshot")??;
+        Some(cache)
+    } else {
+        None
+    };
     let mut runtime_config = RuntimeConfig::default();
     runtime_config.lane.controller_managed_placement = effective_config
         .infrastructure
@@ -2971,6 +4074,20 @@ where
             .is_none();
 
     let nexus_completion_cfg = effective_config.policy.nexus_completion.clone();
+    let new_http_completion = HttpNexusCompletionClient::new;
+    let new_in_process_completion = InProcessNexusCompletionClient::new;
+    #[cfg(any(test, feature = "test-support"))]
+    let new_http_completion: fn() -> HttpNexusCompletionClient = if background {
+        new_http_completion
+    } else {
+        HttpNexusCompletionClient::for_manual_stack
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    let new_in_process_completion: fn() -> InProcessNexusCompletionClient = if background {
+        new_in_process_completion
+    } else {
+        InProcessNexusCompletionClient::for_manual_stack
+    };
     let (
         nexus_callback_listener,
         in_process_nexus_client,
@@ -3008,14 +4125,17 @@ where
             (
                 Some(listener),
                 None,
-                Arc::new(HttpNexusCompletionClient::new()),
+                Arc::new(new_http_completion()),
                 callback_url,
             )
         }
-        StackTransport::Embedded => {
+        // A supplied network has no loopback socket to post system callbacks
+        // to, so it closes the loop in process as embedded mode does. The
+        // listener-backed path posts to its own node too, so routing is alike.
+        StackTransport::Embedded | StackTransport::Provided { .. } => {
             // A weak runtime attachment closes the system-callback loop without a
             // socket and without creating a runtime→client→runtime ownership cycle.
-            let client = Arc::new(InProcessNexusCompletionClient::new());
+            let client = Arc::new(new_in_process_completion());
             (
                 None,
                 Some(client.clone()),
@@ -3040,14 +4160,16 @@ where
         scanner: CompletionCallbackScannerConfig::default(),
     };
 
+    let chasm_nexus_client = nexus_completion_deps.client.clone();
+    let chasm_nexus_config = nexus_completion_deps.config.clone();
+
     let worker_compute_deployment_repository = worker_deployment_repository.clone();
-    let runtime = TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
+    let runtime = TokeiraRuntime::new_with_construction(
         repo.clone(),
         runtime_config.lane_count,
         runtime_config.lane,
         runtime_config.timer_scanner,
         runtime_config.workflow_timeout_scanner,
-        runtime_config.backlog,
         runtime_config.activity_timeout_scanner,
         runtime_config.nexus_timeout_scanner,
         nexus_registry.clone(),
@@ -3059,15 +4181,28 @@ where
         node_id.to_string(),
         node_endpoint.as_authority(),
         seed_default_shard,
-        // Tag the External-endpoint outbound Nexus metric with the originator's
-        // namespace name, resolved through the shared edge namespace cache.
+        // Namespace names for the publisher, resolved through the shared edge
+        // namespace cache: the External-endpoint outbound Nexus metric's tag, and
+        // the target namespace in external signal and cancel resolving events.
         Some(Arc::new(CacheNexusNamespaceResolver {
             namespaces: namespaces.clone(),
         }) as Arc<dyn NexusNamespaceResolver>),
+        clock.clone(),
+        construction,
     )
     // The edge always exposes Worker Deployment v2 RPCs. Wiring the
     // repository here keeps their registry durable for both in-memory and
     // DSQL backends instead of falling back to a detached test registry.
+    .with_queue_placement(
+        effective_config.infrastructure.placement.partition_count,
+        effective_config.infrastructure.placement.bundle_count,
+    )
+    .with_activity_eager_execution(
+        effective_config
+            .policy
+            .compatibility
+            .enable_activity_eager_execution,
+    )
     .with_worker_deployment_repository(worker_deployment_repository)
     .with_task_queue_config_store(task_queue_config_store.clone())
     .with_delivery_mode_provider(Arc::new(
@@ -3077,9 +4212,16 @@ where
             },
         ),
     ));
+    runtime.ready().await?;
     let runtime = Arc::new(runtime);
+    // Every sender and verifier judges token freshness on this runtime's clock.
+    let peer = peer.map(|peer| Arc::new(peer.with_clock(runtime.clock().clone())));
     let runtime_tasks = runtime.shutdown_handle();
-    let engine_tasks = RuntimeShutdownHandle::new();
+    let engine_tasks = if background {
+        RuntimeShutdownHandle::new()
+    } else {
+        runtime_tasks.clone()
+    };
     let mut startup_guard = StackStartupGuard::new(runtime_tasks.clone(), engine_tasks.clone());
     let background_cancel = engine_tasks.cancellation_token();
 
@@ -3144,23 +4286,30 @@ where
             }
         })
     });
-    let task_queue_config_refresh = task_queue_config_store
-        .clone()
-        .spawn_refresh(background_cancel.clone());
-    let _task_queue_config_refresh = engine_tasks.track_join(task_queue_config_refresh);
-    let _worker_task_provenance_cleanup = spawn_worker_task_provenance_cleanup(
-        &engine_tasks,
-        worker_task_provenance.clone(),
-        background_cancel.clone(),
-    );
-
-    let _worker_compute_service = if effective_config.policy.worker_compute.enabled {
+    if background {
+        let namespace_refresh = namespaces.clone().spawn_refresh(background_cancel.clone());
+        let _namespace_refresh = engine_tasks.track_join(namespace_refresh);
+        let task_queue_config_refresh = task_queue_config_store
+            .clone()
+            .spawn_refresh(background_cancel.clone());
+        let _task_queue_config_refresh = engine_tasks.track_join(task_queue_config_refresh);
+        let _worker_task_provenance_cleanup = spawn_worker_task_provenance_cleanup(
+            &engine_tasks,
+            worker_task_provenance.clone(),
+            background_cancel.clone(),
+            clock.clone(),
+        );
+    }
+    let _worker_compute_service = if background && effective_config.policy.worker_compute.enabled {
         let controller_repository = worker_compute_repository
             .clone()
             .context("worker-compute enabled without a controller repository")?;
         let (observation_sender, observation_receiver) =
             mpsc::channel(OBSERVATION_CHANNEL_CAPACITY);
-        let observation_sink = Arc::new(ChannelDemandObservationSink::new(observation_sender));
+        let observation_sink = ChannelDemandObservationSink::new(observation_sender);
+        #[cfg(feature = "test-support")]
+        let observation_sink = observation_sink.with_hint_gate(hint_gate.clone());
+        let observation_sink = Arc::new(observation_sink);
         runtime
             .broker()
             .set_demand_observation_sink(observation_sink.clone());
@@ -3172,14 +4321,14 @@ where
             .set_demand_observation_sink(observation_sink);
 
         let (reconcile_sender, reconcile_receiver) = mpsc::channel(RECONCILE_CHANNEL_CAPACITY);
+        let reconcile_sink = ChannelWorkerComputeReconcileSink::new(reconcile_sender);
+        #[cfg(feature = "test-support")]
+        let reconcile_sink = reconcile_sink.with_hint_gate(hint_gate.clone());
         runtime
             .deployment_registry()
             .expect("Worker Deployment repository was installed above")
-            .set_worker_compute_reconcile_sink(Arc::new(ChannelWorkerComputeReconcileSink::new(
-                reconcile_sender,
-            )));
+            .set_worker_compute_reconcile_sink(Arc::new(reconcile_sink));
 
-        let clock = Arc::new(SystemWorkerComputeClock);
         let catalog = Arc::new(WorkerComputeNamespaceCatalogAdapter::new(
             namespaces.clone(),
         ));
@@ -3209,7 +4358,7 @@ where
             reconciler,
             sampler,
             outbox,
-            clock,
+            clock.clone(),
             active_shards,
             observation_receiver,
             reconcile_receiver,
@@ -3238,26 +4387,37 @@ where
                     controller_endpoint,
                 ),
                 budget_applier,
+                controller_connection.clone(),
                 background_cancel.clone(),
             )
         });
     if let Some(membership_client) = membership_client {
         let _membership_client = engine_tasks.track_join(membership_client);
     }
-    let schedule_engine = run_schedule_engine(
-        schedule_store.clone(),
-        runtime.clone(),
-        ScheduleEngineConfig::default(),
-        background_cancel.clone(),
-    );
-    let _schedule_engine = engine_tasks.track_join(schedule_engine);
-
-    let authorization = build_authorization_stack(&effective_config).await?;
-    let interceptors = Arc::new(EdgeInterceptors::configured(
+    if background {
+        let schedule_engine = run_schedule_engine(
+            schedule_store.clone(),
+            runtime.clone(),
+            ScheduleEngineConfig::default(),
+            background_cancel.clone(),
+        );
+        let _schedule_engine = engine_tasks.track_join(schedule_engine);
+    }
+    let authorization = build_authorization_stack(&effective_config, background).await?;
+    let interceptors = EdgeInterceptors::configured(
         namespaces.clone(),
         authorization.grpc,
         authorization.principal_attribution,
-    ));
+    )
+    .with_clock(clock.clone())
+    .with_identity_source(identities.clone());
+    #[cfg(any(test, feature = "test-support"))]
+    let interceptors = if background {
+        interceptors
+    } else {
+        interceptors.with_task_owner(engine_tasks.clone())
+    };
+    let interceptors = Arc::new(interceptors);
     let router: Arc<dyn tokeira_edge::EdgeRouter> = if let Some(controller_endpoint) =
         effective_config
             .infrastructure
@@ -3265,9 +4425,10 @@ where
             .controller_endpoint
             .clone()
     {
-        let routing_cache = Arc::new(RoutingCache::new(placement_config(&effective_config)));
+        let routing_cache = initial_routing_cache
+            .expect("controller snapshot validated before runtime construction");
         let routing_config = EdgeRoutingConfig {
-            controller_endpoint,
+            controller_endpoint: controller_endpoint.clone(),
             max_retries: effective_config
                 .infrastructure
                 .placement
@@ -3275,14 +4436,68 @@ where
         };
         let subscription_cache = routing_cache.clone();
         let subscription_cancel = background_cancel.clone();
+        let routing_shutdown = runtime.shutdown_handle();
+        let routing_cancel = background_cancel.clone();
+        let subscription_connection = controller_connection.clone();
         let _routing_subscription = engine_tasks.spawn(async move {
-            if let Err(error) =
-                run_routing_subscription(subscription_cache, routing_config, subscription_cancel)
-                    .await
+            if let Err(error) = run_routing_subscription(
+                subscription_cache,
+                routing_config,
+                subscription_connection,
+                subscription_cancel,
+            )
+            .await
             {
-                tracing::warn!(?error, "routing subscription exited");
+                tracing::error!(
+                    ?error,
+                    "routing placement became incompatible; stopping node"
+                );
+                routing_shutdown.begin_shutdown();
+                routing_cancel.cancel();
             }
         });
+        let mut workflow_starter =
+            tokeira_edge::grpc::workflow_dispatch::RemoteWorkflowTaskStarter::new(
+                routing_cache.clone(),
+            );
+        if let Some(connector) = &peer_connector {
+            workflow_starter = workflow_starter.with_peer_connector(connector.clone());
+        }
+        runtime.set_workflow_task_starter(Arc::new(workflow_starter));
+        if let Some(peer) = &peer {
+            let mut activity_starter =
+                tokeira_edge::grpc::activity_dispatch::RemoteActivityTaskStarter::new(
+                    routing_cache.clone(),
+                    peer.clone(),
+                );
+            let mut outbound_delivery =
+                tokeira_edge::grpc::outbound_delivery::RemoteOutboundDelivery::new(
+                    routing_cache.clone(),
+                    peer.clone(),
+                );
+            let mut offer_sink =
+                tokeira_edge::grpc::workflow_offer::delivery::PeerWorkflowOfferSink::new(
+                    routing_cache.clone(),
+                    controller_endpoint.clone(),
+                    peer.clone(),
+                );
+            let mut activity_offer_sink =
+                tokeira_edge::grpc::activity_dispatch::offer::PeerActivityOfferSink::new(
+                    routing_cache.clone(),
+                    controller_endpoint.clone(),
+                    peer.clone(),
+                );
+            if let Some(connector) = &peer_connector {
+                offer_sink = offer_sink.with_peer_connector(connector.clone());
+                activity_offer_sink = activity_offer_sink.with_peer_connector(connector.clone());
+                activity_starter = activity_starter.with_peer_connector(connector.clone());
+                outbound_delivery = outbound_delivery.with_peer_connector(connector.clone());
+            }
+            runtime.set_workflow_offer_sink(Arc::new(offer_sink));
+            runtime.set_activity_offer_sink(Arc::new(activity_offer_sink));
+            runtime.set_activity_task_starter(Arc::new(activity_starter));
+            runtime.set_outbound_delivery_transport(Arc::new(outbound_delivery));
+        }
         Arc::new(CacheBackedRouter::new(routing_cache, node_id))
     } else {
         Arc::new(LocalOnlyRouter)
@@ -3301,7 +4516,10 @@ where
         // `WorkflowRuntimeApi`; only the transport around the callback differs.
         spawn_nexus_callback_server(listener, callback_runtime, background_cancel.clone());
     }
-    let resolver = Arc::new(StoreExecutionResolver::new(repo.clone()));
+    let resolver = Arc::new(StoreExecutionResolver::new(
+        repo.clone(),
+        namespaces.clone(),
+    ));
     tokeira_projection::seed_predefined_search_attributes(
         &visibility_query_store,
         default_namespace_id,
@@ -3309,39 +4527,72 @@ where
     .await
     .context("failed to seed Temporal predefined search attributes")?;
     let operator_visibility_store = visibility_query_store.clone();
-    let visibility = Arc::new(VisibilityQueryService::new(visibility_query_store));
+    let visibility = Arc::new(VisibilityQueryService::new(visibility_query_store.clone()));
     let long_polls = LongPollGate::new(LongPollConfig::default());
-    let operator_api = Arc::new(VisibilityRegistryOperatorApi::new(
-        InMemoryOperatorApi::new("tokeira-local", tokeira_build_info::SERVER_VERSION),
-        operator_visibility_store,
-    ));
+    let operator_api = Arc::new(
+        VisibilityRegistryOperatorApi::new(
+            InMemoryOperatorApi::new("tokeira-local", tokeira_build_info::SERVER_VERSION),
+            operator_visibility_store,
+            namespaces.clone(),
+        )
+        .with_declared_search_attributes(declared.clone()),
+    );
+    #[cfg(any(test, feature = "test-support"))]
+    let operator_api: Arc<dyn OperatorApi> = match store_hook.as_ref() {
+        Some(hook) => Arc::new(tokeira_edge::store_hooks::HookedControlPlane::new(
+            operator_api,
+            hook.clone(),
+        )),
+        None => operator_api,
+    };
 
-    for partition_id in 0..effective_config.infrastructure.placement.partition_count {
-        let projection_worker = ProjectionWorker {
-            log: projection_log.clone(),
-            sink: projection_sink(),
-            batch_size: 256,
-        };
-        let projection_cancel = background_cancel.clone();
-        let _projection_worker = engine_tasks.spawn(async move {
-            if let Err(error) = projection_worker
-                .run_from_cursor(
-                    projection_cancel,
-                    ProjectionCursor::beginning(partition_id, 1),
-                )
-                .await
-            {
-                tracing::warn!(?error, partition_id, "projection worker exited");
+    // One projector per partition in the deployment: this node runs a partition's
+    // projector while it holds the partition's home bundle, as it serves the
+    // partition's task queues (`projection-passes` criterion 2.5).
+    let projectors = ProjectorSupervisor {
+        log: projection_log.clone(),
+        sink: projection_sink.clone(),
+        partitions: effective_config.infrastructure.placement.partition_count,
+        fanout: 1,
+        page_size: tokeira_projection::PAGE_SIZE,
+        homes: {
+            let runtime = runtime.clone();
+            move |partition| {
+                runtime.partition_home(partition).map(|home| ProjectorHome {
+                    generation: home.generation,
+                    cancel: home.cancel,
+                })
             }
-        });
+        },
+    };
+    let mut projectors = Some(projectors);
+    if background {
+        let _projectors = engine_tasks.spawn(
+            projectors
+                .take()
+                .expect("projector constructed once")
+                .run(background_cancel.clone()),
+        );
     }
+    #[cfg(any(test, feature = "test-support"))]
+    let mut manual_passes = if background {
+        None
+    } else {
+        Some(manual::ManualPasses::new(
+            runtime.manual_passes(),
+            projectors.take().expect("manual projector retained"),
+            task_queue_config_store.clone(),
+            background_cancel.clone(),
+        ))
+    };
 
-    let nexus_http_waiters = tokeira_edge::nexus_http::NexusHttpWaiterRegistry::default();
+    let nexus_http_waiters = tokeira_edge::nexus_http::NexusHttpWaiterRegistry::default()
+        .with_identity_source(identities.clone());
     let workflow_service =
         WorkflowService::new_with_stores_and_buffered_queries_and_history_wait_registry(
             runtime_adapter.clone(),
             resolver,
-            visibility,
+            visibility.clone(),
             repo.clone(),
             operator_api.clone(),
             namespaces.clone(),
@@ -3386,23 +4637,53 @@ where
         )),
         nexus_endpoint_limits,
     ));
+    let dispatch_grpc = tokeira_edge::grpc::workflow_dispatch::WorkflowTaskDispatchGrpc::new(
+        runtime.clone(),
+        interceptors.clone(),
+        workflow_service.clone(),
+    )
+    .with_peer(peer.clone());
+    let activity_dispatch_grpc =
+        tokeira_edge::grpc::activity_dispatch::ActivityTaskDispatchGrpc::new(
+            runtime.clone(),
+            interceptors.clone(),
+            peer.clone(),
+        );
+    let outbound_grpc =
+        tokeira_edge::grpc::outbound_delivery::OutboundDeliveryGrpc::new(runtime.clone(), peer);
     let operator_service = OperatorService::new(operator_api, interceptors)
         .with_nexus_endpoints(nexus_endpoint_admin)
         .with_namespace_deletion(namespaces.clone(), Arc::new(workflow_service.clone()));
+    if background {
+        let operator = operator_service.clone();
+        let cancel = background_cancel.clone();
+        let _namespace_deletions = engine_tasks.spawn(async move {
+            if let Err(error) = operator.resume_namespace_deletions(cancel).await {
+                tracing::error!(%error, "namespace deletion recovery failed");
+            }
+        });
+    }
+
     let production_nexus_authorizer = authorization.nexus;
     let nexus_http_authorizer: Arc<dyn tokeira_edge::nexus_http::NexusHttpAuthorizer> =
-        match harness::installed().and_then(|hooks| hooks.wrap_nexus_http_authorizer.as_ref()) {
+        match background
+            .then(harness::installed)
+            .flatten()
+            .and_then(|hooks| hooks.wrap_nexus_http_authorizer.as_ref())
+        {
             Some(wrap) => wrap(production_nexus_authorizer),
             None => production_nexus_authorizer,
         };
-    let nexus_http_layer =
-        NexusHttpLayer::new(Arc::new(tokeira_edge::nexus_http::NexusHttpHandler::new(
+    let nexus_http_layer = NexusHttpLayer::new(Arc::new(
+        tokeira_edge::nexus_http::NexusHttpHandler::new(
             namespaces.clone(),
             nexus_store,
             nexus_task_broker,
             nexus_http_waiters,
             nexus_http_authorizer,
-        )));
+        )
+        .with_clock(clock.clone()),
+    ));
     let http_api_layer = HttpApiLayer::new(
         HttpApiCatalog::pinned().context("failed to build Temporal HTTP API route catalog")?,
         HttpApiPolicy::new(
@@ -3422,19 +4703,30 @@ where
     // worker poll drains. The enable gate is operator config — off by default, so an
     // unconfigured server matches the `v1.31.0` baseline (RPCs answer
     // `UNIMPLEMENTED`); enabling it is a declared deviation (`AGENTS §8`).
-    let workflow_grpc = {
-        let mut registry_builder = tokeira_chasm::Registry::builder();
-        tokeira_chasm_activity::ActivityLibrary::register(&mut registry_builder)
-            .context("failed to register the activity CHASM library")?;
-        let registry = Arc::new(registry_builder.build());
+    let (workflow_grpc, chasm_engine) = {
         // Capture what the visibility repair scanner needs before the engine consumes
-        // the node repo + registry: the activity archetype id (to dispatch the snapshot
-        // rebuild) and a clone of the authoritative node store (Req 10.11).
+        // the node repo + registry: the activity id selects the legacy evaluator;
+        // registered root adapters rebuild visibility for every archetype.
         let repair_archetype = registry.archetype_id(
             <tokeira_chasm_activity::ActivityExecution as tokeira_chasm::Component>::FQN,
         );
+        // Finish pointer migration before the CHASM engine can admit a start. The
+        // driver skips completed backfills and preserves any newer scoped pointer.
+        tokeira_storage::run_current_execution_backfill(
+            chasm_node_repo.as_ref(),
+            repair_archetype.context("activity CHASM archetype is not registered")?,
+            500,
+        )
+        .await
+        .context("failed to backfill CHASM current executions")?;
+        check_registered_archetypes(&chasm_node_repo.distinct_archetypes().await?, &registry)
+            .map_err(registry_start_error)?;
         let repair_nodes = chasm_node_repo.clone();
-        let dispatch_queue = Arc::new(tokeira_edge::chasm_activity::ActivityDispatchQueue::new());
+        let dispatch_queue = tokeira_edge::chasm_activity::ActivityDispatchQueue::new();
+        #[cfg(feature = "test-support")]
+        let dispatch_queue = dispatch_queue.with_hint_gate(hint_gate.clone());
+        let dispatch_queue = Arc::new(dispatch_queue);
+        let multiplexer = Arc::new(tokeira_runtime::chasm::DispatchMultiplexer::default());
         // Standalone activities flow into the shared visibility index via the
         // engine→projection adapter, post-commit and off the correctness path
         // (spec task 24.2). It reuses the same projection apply path as the workflow
@@ -3444,59 +4736,151 @@ where
                 Arc::new(projection_sink()),
                 effective_config.infrastructure.placement.partition_count,
             ));
-        let chasm_engine = Arc::new(tokeira_runtime::chasm::ChasmEngine::new(
-            chasm_node_repo,
-            registry,
-            dispatch_queue.clone(),
+        let mut chasm_engine = tokeira_runtime::chasm::ChasmEngine::new(
+            chasm_node_repo.clone(),
+            registry.clone(),
+            multiplexer.clone(),
             chasm_visibility_sink,
-        ));
+        );
+        // An embedder's CHASM clock wins; otherwise CHASM reads the node's clock
+        // in the Unix nanoseconds its timers are stamped with.
+        let chasm_clock = extensions.clock.unwrap_or_else(|| {
+            let clock = clock.clone();
+            Arc::new(move || i64::try_from(clock.now().unix_timestamp_nanos()).unwrap_or(i64::MAX))
+        });
+        chasm_engine = chasm_engine.with_clock(chasm_clock);
+        #[cfg(feature = "test-support")]
+        let chasm_engine = chasm_engine.with_hint_gate(hint_gate.clone());
+        let chasm_engine = Arc::new(chasm_engine);
         let activity_config = tokeira_chasm_activity::ActivityConfig {
             enable_standalone: effective_config
                 .policy
                 .compatibility
                 .enable_standalone_activities,
+            enable_callbacks: effective_config
+                .policy
+                .compatibility
+                .enable_standalone_activity_callbacks,
             ..tokeira_chasm_activity::ActivityConfig::default()
         };
         let standalone_enabled = activity_config.enable_standalone;
         // Keep an engine handle for the timer sweeper before the bridge takes it.
         let sweeper_engine = chasm_engine.clone();
+        let dispatch_executor = Arc::new(
+            tokeira_edge::chasm_executors::ActivityDispatchExecutor::new(
+                Arc::downgrade(&chasm_engine),
+                dispatch_queue,
+            ),
+        );
         let activity_bridge = Arc::new(
             tokeira_edge::chasm_activity::ActivityBridge::new(
-                chasm_engine,
-                activity_config,
+                chasm_engine.clone(),
+                activity_config.clone(),
                 DEFAULT_MAX_ID_LENGTH,
             )
-            .with_dispatch_queue(dispatch_queue),
+            .with_dispatch_executor(dispatch_executor.clone()),
         );
-        // Spawn the visibility repair scanner (Req 10.11): a committed transition can
-        // never permanently lack a projection — the scanner rebuilds each execution's
-        // snapshot from authoritative node state and re-applies it iff-newer. This is
-        // the AGENTS-3 sweeper shape (derived effect reconstructed from authoritative
-        // state), the durability backstop for the best-effort post-commit write (24.2).
-        spawn_visibility_repair(
-            &engine_tasks,
+        // Weak engine handles break the ownership cycle. Register every role before
+        // rebuild/serve; extension executors join the same multiplexer below.
+        multiplexer
+            .register(dispatch_executor)
+            .map_err(registry_start_error)?;
+        multiplexer
+            .register(Arc::new(
+                tokeira_edge::chasm_executors::StartActivityExecutor::new(
+                    Arc::downgrade(&chasm_engine),
+                    activity_config,
+                    DEFAULT_MAX_ID_LENGTH,
+                )
+                .with_visibility(visibility.clone())
+                .with_identity_source(identities.clone()),
+            ))
+            .map_err(registry_start_error)?;
+        multiplexer
+            .register(Arc::new(
+                tokeira_edge::chasm_executors::DeliverCallbackExecutor::new(
+                    Arc::downgrade(&chasm_engine),
+                    chasm_nexus_client,
+                    chasm_nexus_config,
+                    namespaces.clone(),
+                ),
+            ))
+            .map_err(registry_start_error)?;
+        for executor in extensions.executors {
+            multiplexer
+                .register(executor)
+                .map_err(registry_start_error)?;
+        }
+        // Resolve before registering: projection registration alone silently
+        // preserves an existing id even if its type differs from the declaration.
+        for namespace in namespaces.list_all().await? {
+            seed_declared_search_attributes(
+                &visibility_query_store,
+                namespace.namespace_id,
+                &declared,
+            )
+            .await
+            .map_err(seed_start_error)?;
+        }
+        let rebuild = tokeira_runtime::chasm::OutboxRebuildScanner::new(
+            chasm_node_repo,
+            chasm_engine.clone(),
+            multiplexer.clone(),
+        );
+        let rebuild_stats = rebuild
+            .rebuild_once()
+            .await
+            .context("failed to rebuild CHASM outboxes before serving")?;
+        check_rebuilt_outboxes(rebuild_stats)?;
+        // The visibility repair scanner is the durability backstop for the best-effort
+        // post-commit projection write (24.2): the AGENTS-3 sweeper shape, a derived
+        // effect reconstructed from authoritative state.
+        let repair = build_visibility_repair(
             repair_nodes,
             Arc::new(projection_sink()),
-            repair_archetype,
+            registry.clone(),
             effective_config.infrastructure.placement.partition_count,
-            background_cancel.clone(),
         );
-        // Spawn the CHASM timer sweeper (`chasm-activity-timeouts-and-retry`): nothing
-        // else fires armed activity timeouts. A conformance harness must keep it ready
-        // even when the boot-time default is off, because the corpus enables
-        // `activity.enableStandalone` live after server startup. Production retains
-        // the configured gate and pays no idle sweep cost.
+        // The CHASM timer sweeper (`chasm-activity-timeouts-and-retry`): nothing else
+        // fires armed activity timeouts. A conformance host must keep it ready even when
+        // the boot-time default is off, because the corpus enables
+        // `activity.enableStandalone` live after server startup. Production retains the
+        // configured gate; registered extension libraries also need generic timers. Only
+        // that host may force the gate: manual fixtures select configuration per stack
+        // and never read global hooks.
         let sweeper_forced =
-            harness::installed().is_some_and(|hooks| hooks.force_chasm_timer_sweeper);
-        if standalone_enabled || sweeper_forced {
-            spawn_chasm_timer_sweeper(
-                &engine_tasks,
-                sweeper_engine,
-                activity_bridge.clone(),
-                background_cancel.clone(),
-            );
+            background && harness::installed().is_some_and(|hooks| hooks.force_chasm_timer_sweeper);
+        let sweeper = if standalone_enabled || sweeper_forced || has_extensions {
+            Some(
+                tokeira_runtime::chasm::ChasmTimerSweeper::new(sweeper_engine).with_evaluator(
+                    repair_archetype.context("activity CHASM archetype is not registered")?,
+                    activity_bridge.clone(),
+                ),
+            )
+        } else {
+            None
+        };
+        if background {
+            spawn_outbox_rebuild(&engine_tasks, rebuild, background_cancel.clone());
+            spawn_visibility_repair_scanner(&engine_tasks, repair, background_cancel.clone());
+            if let Some(sweeper) = sweeper {
+                spawn_chasm_timer_sweeper(&engine_tasks, sweeper, background_cancel.clone());
+            }
+        } else {
+            #[cfg(any(test, feature = "test-support"))]
+            manual_passes
+                .as_mut()
+                .expect("manual passes retained")
+                .attach_chasm(rebuild, repair, sweeper);
         }
-        WorkflowServiceGrpc::new(workflow_service.clone()).with_chasm_activity(activity_bridge)
+        (
+            WorkflowServiceGrpc::new(workflow_service.clone()).with_chasm_activity(activity_bridge),
+            chasm_engine,
+        )
+    };
+    let workflow_grpc = match &peer_connector {
+        Some(connector) => workflow_grpc.with_peer_connector(connector.clone()),
+        None => workflow_grpc,
     };
     // Minimal AdminService (DescribeMutableState) shares the WorkflowService's
     // run repository — the reset conformance suite reads a run's ResetRunId/status.
@@ -3539,10 +4923,27 @@ where
     }
 
     let log_broadcast = broadcast::Sender::<LogEvent>::new(LOG_BROADCAST_CAPACITY);
-    let addr = match transport {
+    let network_connections = matches!(transport, StackTransport::Network(_));
+    let (incoming, bound_addr): (ServedIncoming, SocketAddr) = match transport {
         StackTransport::Embedded => {
             startup_guard.disarm();
+            #[cfg(any(test, feature = "test-support"))]
+            let manual = manual_passes.map(|passes| {
+                Box::new(manual::ManualStack {
+                    workflow: workflow_grpc.clone(),
+                    operator: operator_grpc.clone(),
+                    passes,
+                    tasks: manual::TaskOwner::new(runtime_tasks.clone()),
+                })
+            });
             return Ok(ConstructedStack::Embedded(EmbeddedStack {
+                #[cfg(any(test, feature = "test-support"))]
+                manual,
+                component_visibility_store: chasm_extensions::VisibilityQueryStore(Arc::new(
+                    visibility_query_store,
+                )),
+                chasm_engine,
+                registry,
                 service: InProcessGrpcService::new(workflow_grpc, operator_grpc, admin_grpc),
                 background_cancel,
                 log_broadcast,
@@ -3552,7 +4953,25 @@ where
                 shard_cleanup,
             }));
         }
-        StackTransport::Network(addr) => addr,
+        StackTransport::Network(addr) => {
+            let listener = TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("failed to bind tokeirad gRPC listener on {addr}"))?;
+            let bound_addr = listener
+                .local_addr()
+                .context("failed to resolve bound local address for tokeirad gRPC listener")?;
+            let accepted = connection::tcp_incoming(listener)
+                .map(|accepted| accepted.map(ServedConnection::Tcp));
+            (Box::pin(accepted), bound_addr)
+        }
+        StackTransport::Provided {
+            transport: provided,
+            ..
+        } => {
+            let accepted =
+                ReceiverStream::new(provided.incoming).map(|pipe| Ok(ServedConnection::Pipe(pipe)));
+            (Box::pin(accepted), advertised_addr)
+        }
     };
 
     // Both reflection protocols are served: `v1alpha` is what the previous
@@ -3566,13 +4985,6 @@ where
         .register_encoded_file_descriptor_set(tokeira_proto::public::FILE_DESCRIPTOR_SET)
         .build_v1alpha()
         .context("failed to build gRPC reflection service")?;
-
-    let listener = TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("failed to bind tokeirad gRPC listener on {addr}"))?;
-    let bound_addr = listener
-        .local_addr()
-        .context("failed to resolve bound local address for tokeirad gRPC listener")?;
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
 
@@ -3594,9 +5006,21 @@ where
     });
     let server_recorder = wire_coverage_recorder.clone();
 
+    let server_cancel = background_cancel.clone();
     let server_task = tokio::spawn(async move {
         let shutdown_signal = async move {
-            let _ = shutdown_rx.await;
+            tokio::select! {
+                _ = shutdown_rx => {},
+                _ = server_cancel.cancelled() => {},
+            }
+        };
+
+        let server = if network_connections {
+            connection::apply_client_limits(Server::builder(), connection::FRONTEND_HTTP2_LIMITS)
+        } else {
+            // Provided pipes carry no TCP options, no silent peer loss for pings to
+            // detect and no load balancer for the age limit to spread clients across.
+            Server::builder()
         };
 
         // The conformance layer changes the server's tower-stack type, so the flagged and
@@ -3604,7 +5028,7 @@ where
         // builder. They are otherwise identical; only the extra `.layer()` differs.
         match server_recorder {
             Some(recorder) => {
-                Server::builder()
+                server
                     .accept_http1(true)
                     .layer(nexus_http_layer.clone())
                     .layer(http_api_layer.clone())
@@ -3614,13 +5038,16 @@ where
                     .add_service(workflow_grpc.into_service())
                     .add_service(operator_grpc.into_service())
                     .add_service(admin_grpc.into_service())
+                    .add_service(dispatch_grpc.into_service())
+                    .add_service(activity_dispatch_grpc.into_service())
+                    .add_service(outbound_grpc.into_service())
                     .add_service(reflection_v1)
                     .add_service(reflection_v1alpha)
-                    .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown_signal)
+                    .serve_with_incoming_shutdown(incoming, shutdown_signal)
                     .await
             }
             None => {
-                Server::builder()
+                server
                     .accept_http1(true)
                     .layer(nexus_http_layer)
                     .layer(http_api_layer)
@@ -3629,9 +5056,12 @@ where
                     .add_service(workflow_grpc.into_service())
                     .add_service(operator_grpc.into_service())
                     .add_service(admin_grpc.into_service())
+                    .add_service(dispatch_grpc.into_service())
+                    .add_service(activity_dispatch_grpc.into_service())
+                    .add_service(outbound_grpc.into_service())
                     .add_service(reflection_v1)
                     .add_service(reflection_v1alpha)
-                    .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown_signal)
+                    .serve_with_incoming_shutdown(incoming, shutdown_signal)
                     .await
             }
         }
@@ -3686,15 +5116,17 @@ fn spawn_nexus_callback_server(
     cancel: CancellationToken,
 ) {
     tokio::spawn(async move {
+        let mut incoming = connection::tcp_incoming(listener);
         loop {
             let stream = tokio::select! {
                 _ = cancel.cancelled() => break,
-                accept = listener.accept() => match accept {
-                    Ok((stream, _peer)) => stream,
-                    Err(error) => {
+                accept = incoming.next() => match accept {
+                    Some(Ok(stream)) => stream,
+                    Some(Err(error)) => {
                         tracing::warn!(?error, "nexus callback listener accept failed");
                         continue;
                     }
+                    None => break,
                 },
             };
             let io = TokioIo::new(stream);
@@ -3899,11 +5331,25 @@ fn wire_coverage_out_path() -> PathBuf {
 /// seeded endpoint is visible to admin reads. Worker targets resolve the namespace
 /// name to its id up front (failing if the namespace is unknown), storing both so
 /// reads echo the name and dispatch routes on the id.
+#[cfg(test)]
 async fn build_nexus_endpoint_store(
     namespaces: &dyn NamespaceCache,
     configs: HashMap<String, BootstrapNexusEndpointConfig>,
 ) -> Result<Arc<InMemoryNexusEndpointStore>> {
-    let store = Arc::new(InMemoryNexusEndpointStore::new());
+    build_nexus_endpoint_store_with_identities(
+        namespaces,
+        configs,
+        Arc::new(tokeira_types::RandomIdentities),
+    )
+    .await
+}
+
+async fn build_nexus_endpoint_store_with_identities(
+    namespaces: &dyn NamespaceCache,
+    configs: HashMap<String, BootstrapNexusEndpointConfig>,
+    identities: Arc<dyn tokeira_types::IdentitySource>,
+) -> Result<Arc<InMemoryNexusEndpointStore>> {
+    let store = Arc::new(InMemoryNexusEndpointStore::new().with_identity_source(identities));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as i64)
@@ -3924,7 +5370,7 @@ async fn build_nexus_endpoint_store(
                 })?;
                 NexusEndpointSpecTarget::Worker {
                     namespace_name: namespace.name.clone(),
-                    namespace_id: namespace_id_for(&namespace.name).0.to_string(),
+                    namespace_id: namespace.namespace_id.0.to_string(),
                     task_queue,
                 }
             }
@@ -3967,6 +5413,7 @@ where
     }
 
     let mut acquired = Vec::new();
+    let mut recovered = SweepResult::default();
     let owner = node_id.to_string();
     for shard_index in 0..shard_count {
         let shard_id = ShardId(shard_index);
@@ -3975,12 +5422,43 @@ where
             .await
         {
             Ok(LeaseOutcome::Acquired { epoch } | LeaseOutcome::Renewed { epoch }) => {
-                runtime.record_self_assigned_shard(shard_id, epoch);
-                acquired.push(SelfAssignedShardLease {
-                    shard_id,
-                    owner: owner.clone(),
-                    epoch,
-                });
+                // Being the only owner removes the need for a lease renewer,
+                // not for recovery: the previous process's offered workflow
+                // tasks and timeout tracking ended with it, so the shard is
+                // swept before it admits anything (runtime-sweeper-recovery
+                // Requirement 11.6).
+                match runtime.recover_self_assigned_shard(shard_id, epoch).await {
+                    Ok(swept) => {
+                        recovered.workflow_tasks_republished += swept.workflow_tasks_republished;
+                        recovered.activity_tasks_republished += swept.activity_tasks_republished;
+                        recovered.due_timers_injected += swept.due_timers_injected;
+                        recovered.activity_tracking_entries_reconstructed +=
+                            swept.activity_tracking_entries_reconstructed;
+                        acquired.push(SelfAssignedShardLease {
+                            shard_id,
+                            owner: owner.clone(),
+                            epoch,
+                        });
+                    }
+                    Err(error) => {
+                        // The runtime has dropped the shard; release its lease.
+                        let _ = lease_repository
+                            .relinquish_bundle(shard_id, owner.clone(), epoch)
+                            .await;
+                        if require_all {
+                            rollback_self_assigned_shards(runtime, lease_repository, &acquired)
+                                .await;
+                            return Err(error).context(format!(
+                                "failed to recover embedded DSQL shard {shard_index}"
+                            ));
+                        }
+                        tracing::warn!(
+                            shard_index,
+                            ?error,
+                            "failed to recover self-assigned shard; leaving it unowned"
+                        );
+                    }
+                }
             }
             Ok(LeaseOutcome::Rejected {
                 current_owner,
@@ -4013,7 +5491,12 @@ where
     }
     info!(
         acquired = acquired.len(),
-        shard_count, "self-assigned DSQL shards (no controller)"
+        shard_count,
+        workflow_tasks_republished = recovered.workflow_tasks_republished,
+        activity_tasks_republished = recovered.activity_tasks_republished,
+        due_timers_injected = recovered.due_timers_injected,
+        activity_tracking_entries_reconstructed = recovered.activity_tracking_entries_reconstructed,
+        "self-assigned and recovered DSQL shards (no controller)"
     );
     Ok(acquired)
 }
@@ -4129,8 +5612,9 @@ fn membership_config(
 #[derive(Debug)]
 struct NoopConnectionBudgetApplier;
 
+#[async_trait]
 impl ConnectionBudgetApplier for NoopConnectionBudgetApplier {
-    fn apply_budget(
+    async fn apply_budget(
         &self,
         _rate_per_second: f64,
         _capacity: u64,
@@ -4147,34 +5631,31 @@ impl ConnectionBudgetApplier for NoopConnectionBudgetApplier {
 /// Applies controller connection budgets to the DSQL connection director the
 /// whole stack shares, and reports its warm headroom in heartbeats.
 ///
-/// Only the reservoir cap is applied. The directive's `rate_per_second` and
-/// `capacity` describe this node's share of the cluster creation rate, but on
-/// the distributed path the creation-rate limiter is the DynamoDB token bucket
-/// every node shares, which already enforces the cluster rate as one row: a
-/// node writing its per-node share into that row would replace the cluster
-/// rate with a fraction of it. A process-local governor in front of the shared
-/// bucket is the mechanism the share would drive, and does not exist yet.
+/// The whole directive is applied: `capacity` and `max_reservoir_size` cap the
+/// reservoir's target and the class budgets follow it, and `rate_per_second`
+/// becomes the rate the node's fallback limiter admits at while the shared
+/// DynamoDB rate limiter is unreachable. The share is never written into the
+/// shared limiter itself, which holds the whole cluster's rate.
 #[derive(Debug)]
 struct DsqlConnectionBudgetApplier {
     director: Arc<DsqlConnectionDirector>,
 }
 
+#[async_trait]
 impl ConnectionBudgetApplier for DsqlConnectionBudgetApplier {
-    fn apply_budget(
+    async fn apply_budget(
         &self,
         rate_per_second: f64,
         capacity: u64,
         max_reservoir_size: u32,
     ) -> Result<()> {
-        let retired = self.director.apply_connection_budget(max_reservoir_size)?;
-        tracing::debug!(
-            rate_per_second,
-            capacity,
-            max_reservoir_size,
-            reservoir_target = self.director.reservoir_target(),
-            retired,
-            "applied controller connection budget to the DSQL reservoir"
-        );
+        self.director
+            .apply_connection_budget(ConnectionBudget {
+                rate_per_second,
+                capacity,
+                max_reservoir_size,
+            })
+            .await?;
         Ok(())
     }
 
@@ -4183,18 +5664,17 @@ impl ConnectionBudgetApplier for DsqlConnectionBudgetApplier {
     }
 }
 
-/// Resolves executions and builds describe responses straight from the run
-/// repository. The namespace is taken from each request (via `namespace_id_for`),
-/// not bound at construction — a single server serves every namespace, so freezing
-/// it to one (e.g. `default`) would make query/describe miss every other namespace's
-/// runs while history (which derives the namespace per request) still found them.
+/// Resolves each request name through the registry before looking up its runs
+/// (`service/frontend/workflow_handler.go:546,915 @ v1.31.0`). Names are mutable;
+/// repository keys always use the immutable ID from that record.
 struct StoreExecutionResolver<R> {
     repo: Arc<R>,
+    namespaces: Arc<dyn NamespaceCache>,
 }
 
 impl<R> StoreExecutionResolver<R> {
-    fn new(repo: Arc<R>) -> Self {
-        Self { repo }
+    fn new(repo: Arc<R>, namespaces: Arc<dyn NamespaceCache>) -> Self {
+        Self { repo, namespaces }
     }
 }
 
@@ -4238,7 +5718,10 @@ where
         namespace: &str,
         workflow_id: &str,
     ) -> Result<Option<tokeira_types::RunKey>> {
-        let namespace_id = namespace_id_for(namespace);
+        let Some(namespace) = self.namespaces.get(namespace).await? else {
+            return Ok(None);
+        };
+        let namespace_id = namespace.namespace_id;
         let result = self
             .repo
             .resolve_execution(&ExecutionRef {
@@ -4261,7 +5744,10 @@ where
         workflow_id: &str,
         run_id: Option<tokeira_types::RunId>,
     ) -> Result<Option<WorkflowExecutionDescription>> {
-        let namespace_id = namespace_id_for(namespace);
+        let Some(namespace) = self.namespaces.get(namespace).await? else {
+            return Ok(None);
+        };
+        let namespace_id = namespace.namespace_id;
         let run_key = match self
             .repo
             .resolve_execution(&ExecutionRef {
@@ -4321,7 +5807,7 @@ where
                     );
                 }
                 Ok(Some(WorkflowExecutionDescription {
-                    namespace: namespace.to_string(),
+                    namespace: namespace.name.clone(),
                     workflow_id: state.workflow_id.0,
                     run_key: state.run_key,
                     run_id: state.run_id,
@@ -4334,8 +5820,10 @@ where
                     // (mutable_state_impl.go:2859) — NOT the chain's first-run start. tokeira
                     // carries that backoff (client start delay / workflow-retry backoff) as
                     // `workflow_start_delay`; TestWorkflowRetry asserts start + backoff per attempt.
-                    execution_time: state.started_at
-                        + state.workflow_start_delay.unwrap_or_default(),
+                    execution_time: deadline_after(
+                        state.started_at,
+                        state.workflow_start_delay.unwrap_or_default(),
+                    ),
                     execution_config: tokeira_edge::translate::ExecutionConfigDescription {
                         task_queue: state.task_queue.0.clone(),
                         workflow_execution_timeout: state.workflow_execution_timeout,
@@ -4383,6 +5871,7 @@ where
                                 started_at: activity.started_at,
                                 last_failure: activity.last_failure.clone(),
                                 heartbeat_details: activity.heartbeat_details.clone(),
+                                last_heartbeat_at: activity.last_heartbeat_at,
                                 last_worker_identity: {
                                     // `LastWorkerIdentity = StartedIdentity`, falling
                                     // back to `RetryLastWorkerIdentity` when empty and
@@ -4446,6 +5935,7 @@ where
                         .collect(),
                     pending_workflow_task: state.pending_workflow_task.as_ref().map(|task| {
                         tokeira_edge::translate::PendingWorkflowTaskDescription {
+                            original_scheduled_at: task.original_scheduled_at,
                             is_started: task.started_event_id.is_some(),
                             scheduled_at: task.scheduled_at,
                             started_at: task.started_at,
@@ -4463,11 +5953,14 @@ where
                         }
                     }),
                     execution_expiration_time: state.workflow_execution_timeout.map(|timeout| {
-                        state.first_run_started_at.unwrap_or(state.started_at) + timeout
+                        deadline_after(
+                            state.first_run_started_at.unwrap_or(state.started_at),
+                            timeout,
+                        )
                     }),
                     run_expiration_time: state
                         .workflow_run_timeout
-                        .map(|timeout| state.started_at + timeout),
+                        .map(|timeout| deadline_after(state.started_at, timeout)),
                     cancel_requested: state.cancel_requested,
                     original_start_time: state.first_run_started_at.unwrap_or(state.started_at),
                     versioning_info: versioning_info
@@ -4510,10 +6003,45 @@ mod tests {
         trace::{SdkTracerProvider, SpanData, SpanExporter},
     };
     use proptest::prelude::*;
+    use prost::Message as _;
+    use tokeira_proto::workflowservice::StartWorkflowExecutionRequest;
     use tracing_subscriber::layer::SubscriberExt as _;
     // Endpoint target/config types are referenced only by the Nexus endpoint store
     // tests below; importing them here (not at crate scope) keeps the lib build clean.
     use tokeira_runtime::{EndpointTarget, NexusEndpointConfig};
+
+    // `bounded-visibility-apply`: the listener-backed and embedded engines both build
+    // their DSQL stack in `build_dsql_stack`, which copies the attribute index before it
+    // builds anything that can apply an image (the projectors, the CHASM visibility
+    // adapter and the visibility repair scanner all come from
+    // `build_service_stack_with_storage`).
+    #[test]
+    fn the_dsql_stack_copies_the_attribute_index_before_anything_applies_an_image() {
+        let source = include_str!("lib.rs");
+        assert_eq!(
+            source.matches("build_dsql_stack(\n").count(),
+            3,
+            "the definition, build_and_serve's DSQL branch and the embedded engine"
+        );
+        let start = source
+            .find("async fn build_dsql_stack(")
+            .expect("build_dsql_stack is defined");
+        let body = &source[start..];
+        let end = body[1..]
+            .find("\nasync fn ")
+            .map_or(body.len(), |end| end + 1);
+        let body = &body[..end];
+        let copy = body
+            .find(".copy_legacy_attributes()")
+            .expect("build_dsql_stack copies the attribute index");
+        let services = body
+            .find("build_service_stack_with_storage(")
+            .expect("build_dsql_stack builds the services");
+        assert!(
+            copy < services,
+            "the copy runs before the services are built"
+        );
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum StartupModelPhase {
@@ -4521,6 +6049,7 @@ mod tests {
         Pool,
         Schema,
         Ownership,
+        Quiescence,
         Runtime,
     }
 
@@ -4528,20 +6057,27 @@ mod tests {
     enum StartupModelEvent {
         Attempt(StartupModelPhase),
         Complete(StartupModelPhase),
+        StartRenewal,
         ReleaseOwnership,
+        AbandonOwnership,
+        StopRenewal,
         ClosePool,
         ReturnHandle,
     }
 
-    const STARTUP_MODEL_PHASES: [StartupModelPhase; 5] = [
+    const STARTUP_MODEL_PHASES: [StartupModelPhase; 6] = [
         StartupModelPhase::Cluster,
         StartupModelPhase::Pool,
         StartupModelPhase::Schema,
         StartupModelPhase::Ownership,
+        StartupModelPhase::Quiescence,
         StartupModelPhase::Runtime,
     ];
 
-    fn startup_model(failure_boundary: Option<usize>) -> Vec<StartupModelEvent> {
+    fn startup_model(
+        failure_boundary: Option<usize>,
+        expired_takeover: bool,
+    ) -> Vec<StartupModelEvent> {
         let mut events = Vec::new();
         let mut pool_open = false;
         let mut ownership_held = false;
@@ -4549,7 +6085,14 @@ mod tests {
             events.push(StartupModelEvent::Attempt(phase));
             if failure_boundary == Some(index) {
                 if ownership_held {
-                    events.push(StartupModelEvent::ReleaseOwnership);
+                    events.push(
+                        if expired_takeover && phase == StartupModelPhase::Quiescence {
+                            StartupModelEvent::AbandonOwnership
+                        } else {
+                            StartupModelEvent::ReleaseOwnership
+                        },
+                    );
+                    events.push(StartupModelEvent::StopRenewal);
                 }
                 if pool_open {
                     events.push(StartupModelEvent::ClosePool);
@@ -4559,6 +6102,9 @@ mod tests {
             events.push(StartupModelEvent::Complete(phase));
             pool_open |= phase == StartupModelPhase::Pool;
             ownership_held |= phase == StartupModelPhase::Ownership;
+            if phase == StartupModelPhase::Ownership {
+                events.push(StartupModelEvent::StartRenewal);
+            }
         }
         events.push(StartupModelEvent::ReturnHandle);
         events
@@ -4738,8 +6284,9 @@ mod tests {
         #[test]
         fn startup_is_prefix_safe_and_failure_atomic(
             failure_boundary in prop::option::of(0usize..STARTUP_MODEL_PHASES.len()),
+            expired_takeover in any::<bool>(),
         ) {
-            let events = startup_model(failure_boundary);
+            let events = startup_model(failure_boundary, expired_takeover);
             let attempted = events.iter().filter_map(|event| match event {
                 StartupModelEvent::Attempt(phase) => Some(*phase),
                 _ => None,
@@ -4751,17 +6298,32 @@ mod tests {
 
             prop_assert_eq!(attempted.as_slice(), &STARTUP_MODEL_PHASES[..attempted.len()]);
             prop_assert_eq!(completed.as_slice(), &STARTUP_MODEL_PHASES[..completed.len()]);
+            let acquired = events.iter().position(|event| *event ==
+                StartupModelEvent::Complete(StartupModelPhase::Ownership));
+            let renewing = events.iter().position(|event| *event == StartupModelEvent::StartRenewal);
+            prop_assert_eq!(renewing, acquired.map(|index| index + 1));
+            if events.contains(&StartupModelEvent::Attempt(StartupModelPhase::Runtime)) {
+                prop_assert!(renewing.is_some());
+                prop_assert!(renewing < events.iter().position(|event| *event ==
+                    StartupModelEvent::Complete(StartupModelPhase::Quiescence)));
+            }
             if let Some(boundary) = failure_boundary {
                 prop_assert!(!events.contains(&StartupModelEvent::ReturnHandle));
                 let rollback = events.iter().filter(|event| matches!(
                     event,
-                    StartupModelEvent::ReleaseOwnership | StartupModelEvent::ClosePool
+                    StartupModelEvent::ReleaseOwnership | StartupModelEvent::AbandonOwnership
+                        | StartupModelEvent::StopRenewal | StartupModelEvent::ClosePool
                 )).copied().collect::<Vec<_>>();
                 let expected = match boundary {
                     0 | 1 => Vec::new(),
                     2 | 3 => vec![StartupModelEvent::ClosePool],
                     _ => vec![
-                        StartupModelEvent::ReleaseOwnership,
+                        if boundary == 4 && expired_takeover {
+                            StartupModelEvent::AbandonOwnership
+                        } else {
+                            StartupModelEvent::ReleaseOwnership
+                        },
+                        StartupModelEvent::StopRenewal,
                         StartupModelEvent::ClosePool,
                     ],
                 };
@@ -4869,7 +6431,7 @@ mod tests {
     #[test]
     fn every_startup_failure_boundary_rolls_back_without_returning_a_handle() {
         for boundary in 0..STARTUP_MODEL_PHASES.len() {
-            let events = startup_model(Some(boundary));
+            let events = startup_model(Some(boundary), false);
             assert!(!events.contains(&StartupModelEvent::ReturnHandle));
         }
     }
@@ -4911,6 +6473,104 @@ mod tests {
             .expect("explicit in-memory startup succeeds");
         assert_eq!(engine.startup_report(), &EngineStartupReport::in_memory());
         engine.shutdown().await.expect("tracked shutdown succeeds");
+    }
+
+    /// A projection sink whose apply never finishes, standing in for a repair
+    /// pass that is still writing when shutdown begins.
+    struct StalledProjectionSink {
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl tokeira_projection::ProjectionSink for StalledProjectionSink {
+        async fn apply(
+            &self,
+            _record: &tokeira_storage::ProjectionRecord,
+            _partition_id: u32,
+        ) -> Result<tokeira_projection::ApplyOutcome> {
+            self.entered.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_a_visibility_repair_pass_under_way() {
+        use tokeira_storage::ChasmNodeRepository as _;
+
+        let nodes = Arc::new(tokeira_storage::InMemoryChasmNodeStore::new());
+        let key = tokeira_chasm::ExecutionKey::new(
+            uuid::Uuid::from_u128(1).to_string(),
+            "repair-pass".to_owned(),
+            uuid::Uuid::from_u128(2).to_string(),
+        );
+        nodes
+            .persist_dirty(
+                &key,
+                vec![tokeira_storage::NodeWrite {
+                    encoded_path: Vec::new(),
+                    node: tokeira_chasm::ChasmNode {
+                        metadata: tokeira_chasm::NodeMetadata::new(
+                            1,
+                            Some(tokeira_chasm::LifecycleState::Running),
+                            tokeira_chasm::VersionedTransition::new(0, 1),
+                        ),
+                        data: Some(b"Running".to_vec()),
+                    },
+                    expected: tokeira_storage::ExpectedVersion::Absent,
+                }],
+            )
+            .await
+            .expect("seed one execution root");
+        let rebuild: tokeira_runtime::chasm::SnapshotRebuilder = Arc::new(|_, _| {
+            Some(tokeira_chasm::VisibilitySnapshot {
+                status_keyword: "Running".to_owned(),
+                lifecycle_state: tokeira_chasm::LifecycleState::Running,
+                execution_type: Some("Test".to_owned()),
+                task_queue: None,
+                start_time_unix_nanos: Some(1),
+                close_time_unix_nanos: None,
+                search_attributes: Default::default(),
+                memo: Default::default(),
+            })
+        });
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let sink = Arc::new(StalledProjectionSink {
+            entered: entered.clone(),
+        });
+        let scanner = tokeira_runtime::chasm::VisibilityRepairScanner::new(nodes, sink, rebuild, 1);
+        // As in the stack, the repair loop listens to its task group's own token.
+        let tasks = RuntimeShutdownHandle::new();
+        spawn_visibility_repair_scanner(&tasks, scanner, tasks.cancellation_token());
+
+        tokio::time::timeout(StdDuration::from_secs(5), entered.notified())
+            .await
+            .expect("the first pass reaches its first apply");
+        tasks.begin_shutdown();
+        tasks
+            .wait(Instant::now() + StdDuration::from_secs(5))
+            .await
+            .expect("shutdown joins the repair task while its pass is stalled");
+    }
+
+    #[test]
+    fn shutdown_error_names_each_failed_stage_in_order() {
+        let error = EmbeddedEngineShutdownError {
+            failures: vec![
+                EmbeddedShutdownFailure::ListenerDrain,
+                EmbeddedShutdownFailure::RpcDrain,
+                EmbeddedShutdownFailure::RuntimeTasks,
+                EmbeddedShutdownFailure::ShardRelease,
+                EmbeddedShutdownFailure::OwnershipRelease,
+                EmbeddedShutdownFailure::Storage,
+                EmbeddedShutdownFailure::Snapshot,
+            ],
+        };
+        assert_eq!(
+            error.to_string(),
+            "embedded engine shutdown completed with 7 cleanup failure(s): listener stop, \
+             in-process RPC drain, background task join, shard lease release, \
+             embedded-owner claim release, DSQL connection close, final snapshot"
+        );
     }
 
     #[test]
@@ -4957,6 +6617,45 @@ mod tests {
             Engine::start_with_embedded_config(config).await,
             Err(EmbeddedEngineStartError::InvalidConfiguration(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn unequal_home_counts_fail_before_descriptor_or_listener_work() {
+        let descriptor_path = std::env::temp_dir().join(format!(
+            "tokeira-home-count-preflight-{}.json",
+            IncarnationId::new()
+        ));
+        let mut config = EmbeddedEngineConfig::default();
+        config.server.infrastructure.placement.shard_count = 8;
+        config.server.infrastructure.placement.bundle_count = 4;
+        config.storage =
+            EmbeddedStorageConfig::ManagedDsql(tokeira_config::ManagedEmbeddedDsqlConfig {
+                intent: tokeira_config::ManagedClusterIntent::CreateOrRecover,
+                descriptor_path: descriptor_path.clone(),
+                region: "test-region".to_owned(),
+                migration_policy: None,
+                limits: tokeira_config::EmbeddedDsqlLimits::default(),
+                tags: std::collections::BTreeMap::new(),
+            });
+        let error = Engine::start_with_embedded_config(config.clone())
+            .await
+            .expect_err("unequal counts must fail before any AWS work");
+        assert!(matches!(
+            error,
+            EmbeddedEngineStartError::InvalidConfiguration(_)
+        ));
+        assert!(
+            error
+                .to_string()
+                .contains("shard_count (8) must equal bundle_count (4)")
+        );
+        assert!(!descriptor_path.exists());
+
+        let address = "127.0.0.1:0".parse().expect("test address");
+        let error = TokeiradHandle::start_in_memory_with_config(address, config.server)
+            .await
+            .expect_err("unequal counts must fail before binding a listener");
+        assert!(format!("{error:#}").contains("shard_count (8) must equal bundle_count (4)"));
     }
 
     #[tokio::test]
@@ -5018,6 +6717,7 @@ mod tests {
         let error = build_and_serve(
             "127.0.0.1:0".parse().expect("loopback addr"),
             Arc::new(config),
+            ChasmExtensions::default(),
         )
         .await
         .expect_err("snapshot policy over DSQL must be rejected before any I/O");
@@ -5025,6 +6725,230 @@ mod tests {
         assert!(
             message.contains("in-memory store's persistence mechanism"),
             "the rejection must name the mechanism: {message}"
+        );
+    }
+
+    // Feature: distributed-schema-startup-check, Property 3: The policy
+    // setting selects the check
+    #[tokio::test]
+    async fn property_the_policy_setting_selects_the_check() {
+        for policy in [
+            None,
+            Some(DsqlMigrationPolicy::ValidateOnly),
+            Some(DsqlMigrationPolicy::Automatic),
+        ] {
+            let mut config = TokeiraConfig::default();
+            config.infrastructure.storage = ConfigStorageKind::Dsql;
+            config.infrastructure.dsql.migration_policy = policy;
+            let error = build_and_serve(
+                "127.0.0.1:0".parse().expect("loopback addr"),
+                Arc::new(config),
+                ChasmExtensions::default(),
+            )
+            .await
+            .expect_err("no endpoint is configured");
+            let message = format!("{error:#}");
+            // A start the policy lets through goes on to configure its DSQL
+            // connection, which needs the endpoint this configuration lacks.
+            let refused_by_policy = message.contains("migration_policy");
+            assert_eq!(
+                refused_by_policy,
+                policy == Some(DsqlMigrationPolicy::Automatic),
+                "{policy:?}: {message}"
+            );
+            assert!(
+                refused_by_policy || message.contains("infrastructure.dsql.endpoint must be set"),
+                "{policy:?}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_schema_refusal_says_what_was_found_and_what_to_do() {
+        let refusal = |decision| {
+            format!(
+                "{:#}",
+                distributed_schema_admission(decision).expect_err("the node refuses")
+            )
+        };
+        let reject = |category| {
+            SchemaDecision::Reject(tokeira_storage::dsql::SchemaIncompatibility {
+                observed_version: Some(83),
+                minimum_supported_version: 1,
+                target_version: 82,
+                maximum_readable_version: 82,
+                category,
+            })
+        };
+        assert_eq!(
+            distributed_schema_admission(SchemaDecision::Compatible {
+                current: 82,
+                legacy_backfill: false,
+            })
+            .expect("a compatible schema starts"),
+            82
+        );
+        let message = refusal(SchemaDecision::MigrationRequired {
+            current: 0,
+            target: 82,
+        });
+        assert!(
+            message.contains("no Tokeira schema")
+                && message.contains("V82")
+                && message.contains("tkr schema setup"),
+            "{message}"
+        );
+        let message = refusal(SchemaDecision::MigrationRequired {
+            current: 81,
+            target: 82,
+        });
+        assert!(
+            message.contains("V81")
+                && message.contains("V82")
+                && message.contains("tkr schema setup"),
+            "{message}"
+        );
+        let message = refusal(reject(SchemaIncompatibilityCategory::FutureSchema));
+        assert!(
+            message.contains("a later release migrated it") && message.contains("FutureSchema"),
+            "{message}"
+        );
+        let message = refusal(reject(SchemaIncompatibilityCategory::BelowMinimum));
+        assert!(
+            message.contains("older than this release migrates from"),
+            "{message}"
+        );
+        let message = refusal(reject(SchemaIncompatibilityCategory::ChecksumMismatch {
+            version: 7,
+            expected: "expected".to_owned(),
+            observed: "observed".to_owned(),
+        }));
+        assert!(
+            message.contains("migration ledger doesn't match")
+                && message.contains("ChecksumMismatch"),
+            "{message}"
+        );
+        for decision in [
+            SchemaDecision::Initialize { target: 82 },
+            SchemaDecision::Migrate { from: 81, to: 82 },
+        ] {
+            let message = refusal(decision);
+            assert!(
+                message.contains("validate-only schema assessment decided"),
+                "{message}"
+            );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        // Feature: distributed-schema-startup-check, Property 1: A node starts
+        // only on a schema its release can run on
+        #[test]
+        fn property_a_node_starts_only_on_a_schema_its_release_runs_on(
+            known in 2_u32..30,
+            maximum_back in 0_u32..3,
+            target_back in 0_u32..3,
+            minimum_seed in 1_u32..30,
+            current in 0_u32..34,
+            tampered in proptest::option::of(0_u32..30),
+        ) {
+            use tokeira_storage::{
+                dsql::{
+                    AppliedMigration, SchemaCompatibilityContract, SchemaObservation,
+                    assess_schema_compatibility,
+                },
+                schema_contract::{MigrationIdentity, migration_set_digest, sha256_hex},
+            };
+
+            let maximum = known.saturating_sub(maximum_back).max(1);
+            let target = maximum.saturating_sub(target_back).max(1);
+            let minimum = minimum_seed.clamp(1, target);
+            let recognized: Vec<MigrationIdentity> = (1..=known)
+                .map(|version| MigrationIdentity {
+                    version,
+                    name: format!("migration_{version}"),
+                    checksum: sha256_hex(format!("sql-{version}").as_bytes()),
+                })
+                .collect();
+            let contract = SchemaCompatibilityContract {
+                tokeira_release: "this".to_owned(),
+                minimum_supported_version: minimum,
+                target_version: target,
+                maximum_readable_version: maximum,
+                migration_set_digest: migration_set_digest(&recognized, maximum)
+                    .expect("the readable prefix exists"),
+            };
+            // The ledger holds versions 1 to `current`; those past `known` are
+            // a later release's, and `tampered` alters one of the release's.
+            let tampered = tampered.filter(|version| *version >= 1 && *version <= current.min(known));
+            let applied_migrations = (1..=current)
+                .map(|version| match recognized.get(version as usize - 1) {
+                    Some(identity) => AppliedMigration {
+                        version,
+                        name: identity.name.clone(),
+                        checksum: if tampered == Some(version) {
+                            sha256_hex(b"changed")
+                        } else {
+                            identity.checksum.clone()
+                        },
+                    },
+                    None => AppliedMigration {
+                        version,
+                        name: "later_release".to_owned(),
+                        checksum: sha256_hex(format!("later-{version}").as_bytes()),
+                    },
+                })
+                .collect();
+            let decision = assess_schema_compatibility(
+                &contract,
+                &recognized,
+                &SchemaObservation { applied_migrations, compatibility: None },
+                SchemaMigrationPolicy::ValidateOnly,
+            );
+
+            let runs = tampered.is_none() && target <= current && current <= maximum;
+            match distributed_schema_admission(decision) {
+                Ok(version) => {
+                    prop_assert!(runs, "admitted V{current}");
+                    prop_assert_eq!(version, current);
+                }
+                Err(error) => {
+                    prop_assert!(!runs, "refused V{current}");
+                    let message = format!("{error:#}");
+                    if tampered.is_none() && current < target && (current == 0 || current >= minimum) {
+                        prop_assert!(
+                            message.contains(&format!("V{target}")) && message.contains("tkr schema setup"),
+                            "{message}"
+                        );
+                    } else {
+                        prop_assert!(message.contains("schema is incompatible"), "{message}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A distributed node never migrates the schema it shares, so `automatic`
+    /// is refused before any I/O; nothing here names an endpoint, so a startup
+    /// that went on to connect would fail on that instead.
+    #[tokio::test]
+    async fn automatic_migration_policy_over_distributed_dsql_is_refused() {
+        let mut config = TokeiraConfig::default();
+        config.infrastructure.storage = ConfigStorageKind::Dsql;
+        config.infrastructure.dsql.migration_policy = Some(DsqlMigrationPolicy::Automatic);
+        let error = build_and_serve(
+            "127.0.0.1:0".parse().expect("loopback addr"),
+            Arc::new(config),
+            ChasmExtensions::default(),
+        )
+        .await
+        .expect_err("automatic must be refused before any I/O");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("\"automatic\"") && message.contains("tkr schema setup"),
+            "the refusal must name the policy and the way to migrate: {message}"
         );
     }
 
@@ -5046,15 +6970,12 @@ mod tests {
         std::fs::create_dir_all(&scratch).expect("create scratch dir");
         let snapshot_location = scratch.join("tokeirad.snapshot");
 
-        // Reserve a loopback port for the daemon config. The tiny window
-        // between drop and rebind is acceptable in a single-purpose test
-        // process.
-        let reserved = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve port");
-        let addr = reserved.local_addr().expect("reserved addr");
-        drop(reserved);
-
         let mut config = TokeiraConfig::default();
-        config.infrastructure.network.grpc_addr = addr.to_string();
+        // The daemon binds a port of its own choosing and reports it. A port
+        // reserved here and released for the daemon could be taken in between
+        // by a test running in another process, and the canary would then
+        // reach that test's server.
+        config.infrastructure.network.grpc_addr = "127.0.0.1:0".to_string();
         // Loopback-ephemeral Nexus completion listener, exactly as the
         // in-memory facade configures it, so parallel tests never collide.
         config.policy.nexus_completion.http_addr = "127.0.0.1:0".to_string();
@@ -5069,39 +6990,37 @@ mod tests {
         std::fs::write(&config_path, config.to_toml().expect("render config"))
             .expect("write config");
 
-        let mut daemon = tokio::spawn(run_from_cli(Cli {
-            config: Some(config_path.display().to_string()),
-            dump_config: false,
-            version: false,
-            verbose: false,
-            json: false,
-        }));
+        let (listening_tx, listening_rx) = oneshot::channel();
+        let mut daemon = tokio::spawn(serve_from_cli(
+            Cli {
+                command: None,
+                config: Some(config_path.display().to_string()),
+                dump_config: false,
+                version: false,
+                verbose: false,
+                json: false,
+            },
+            ChasmExtensions::default(),
+            Some(listening_tx),
+        ));
 
-        // Connect-poll until the daemon serves. The retry interval is a
-        // polling cadence against an external TCP bind (the one boundary a
-        // channel cannot observe), bounded by the deadline; a daemon that
-        // exits early fails the wait immediately with its own error.
-        let target = format!("http://{addr}");
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-        let mut client = loop {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "daemon must start serving"
-            );
+        // Wait for the daemon to report the address it serves on, bounded by
+        // the deadline; a daemon that exits early fails the wait with its own
+        // error.
+        let addr = tokio::time::timeout(std::time::Duration::from_secs(20), async {
             tokio::select! {
-                result = &mut daemon => {
-                    panic!("daemon exited before serving: {result:?}");
-                }
-                connected = WorkflowServiceClient::connect(target.clone()) => {
-                    match connected {
-                        Ok(client) => break client,
-                        Err(_) => {
-                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        }
-                    }
-                }
+                result = &mut daemon => panic!("daemon exited before serving: {result:?}"),
+                listening = listening_rx => match listening {
+                    Ok(addr) => addr,
+                    Err(_) => panic!("daemon exited before serving: {:?}", (&mut daemon).await),
+                },
             }
-        };
+        })
+        .await
+        .expect("daemon must start serving");
+        let mut client = WorkflowServiceClient::connect(format!("http://{addr}"))
+            .await
+            .expect("connect to the daemon");
         client
             .start_workflow_execution(StartWorkflowExecutionRequest {
                 namespace: "default".to_owned(),
@@ -5169,6 +7088,67 @@ mod tests {
         );
         restored.shutdown().await.expect("clean restart shutdown");
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// The runtime the engine builds stops admitting writes at the deadline of
+    /// the lease its storage grants. The engine builds the runtime on a wrapper
+    /// around the storage, not on the storage itself, so this holds only if
+    /// every layer between them passes the lease duration on.
+    #[tokio::test(start_paused = true)]
+    async fn the_engines_runtime_stops_admitting_at_the_storages_lease_deadline() {
+        const LEASE: std::time::Duration = std::time::Duration::from_secs(10);
+        let store = InMemoryStore::default().with_lease_duration(time::Duration::seconds(10));
+        let config =
+            embedded_config(TokeiraConfig::default()).expect("embedded defaults are valid");
+        // Recovering a self-assigned home acquires its lease through the
+        // runtime's own acquisition, the path a controller directive takes, so
+        // the runtime sets its deadline from whatever repository it was given.
+        let stack = build_embedded(
+            Arc::new(config),
+            store.clone(),
+            true,
+            ChasmExtensions::default(),
+        )
+        .await
+        .expect("the embedded stack builds");
+        let start = |workflow_id: &str| InProcessGrpcRequest {
+            service: "temporal.api.workflowservice.v1.WorkflowService".to_owned(),
+            rpc: "StartWorkflowExecution".to_owned(),
+            headers: Default::default(),
+            proto: StartWorkflowExecutionRequest {
+                namespace: "default".to_owned(),
+                workflow_id: workflow_id.to_owned(),
+                workflow_type: Some(tokeira_proto::common::WorkflowType {
+                    name: "lease-deadline-workflow".to_owned(),
+                }),
+                task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
+                    name: "lease-deadline-queue".to_owned(),
+                    ..Default::default()
+                }),
+                request_id: workflow_id.to_owned(),
+                ..Default::default()
+            }
+            .encode_to_vec()
+            .into(),
+        };
+
+        stack
+            .service
+            .call(start("before-the-deadline"))
+            .await
+            .expect("the owner admits a write inside its lease");
+        // A stalled renewal never answers, so nothing extends the lease from
+        // here: only the local deadline can stop the owner.
+        store.stall_lease_renewals();
+        tokio::time::advance(LEASE).await;
+        let refused = stack.service.call(start("after-the-deadline")).await;
+        stack.background_cancel.cancel();
+        let status = refused.expect_err("the owner admitted a write after its lease deadline");
+        assert_eq!(status.code(), tonic::Code::Aborted, "{status:?}");
+        assert!(
+            status.message().contains("not shard owner"),
+            "the refusal names the lapsed ownership: {status:?}"
+        );
     }
 
     #[test]
@@ -5310,11 +7290,188 @@ mod tests {
         );
     }
 
+    fn self_assigning_runtime(
+        store: Arc<InMemoryStore>,
+        shard_count: u32,
+    ) -> Arc<TokeiraRuntime<InMemoryStore>> {
+        Arc::new(TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
+            store,
+            2,
+            tokeira_runtime::LaneConfig::default(),
+            tokeira_runtime::TimerScannerConfig::default(),
+            tokeira_runtime::WorkflowTimeoutScannerConfig::default(),
+            tokeira_runtime::ActivityTimeoutScannerConfig::default(),
+            tokeira_runtime::NexusTimeoutScannerConfig::default(),
+            NexusEndpointRegistry::default(),
+            Arc::new(tokeira_runtime::NoopNexusHttpClient),
+            NexusCompletionDeps::default(),
+            shard_count,
+            IncarnationId::new().to_string(),
+            "127.0.0.1:7233".to_owned(),
+            false,
+            None,
+            system_clock(),
+        ))
+    }
+
+    fn boot_start_request(
+        namespace_id: tokeira_types::NamespaceId,
+        index: usize,
+    ) -> tokeira_kernel::StartRequest {
+        let run_id = tokeira_types::RunId::new();
+        let workflow_id = tokeira_types::WorkflowId(format!("boot-{index}"));
+        let now = time::OffsetDateTime::now_utc();
+        tokeira_kernel::StartRequest {
+            advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+            initiator: None,
+            run_key: tokeira_types::RunKey::derive(namespace_id, &workflow_id, run_id),
+            namespace_id,
+            workflow_id,
+            run_id,
+            workflow_type: tokeira_types::WorkflowType("boot".to_owned()),
+            task_queue: tokeira_types::TaskQueueName("boot-queue".to_owned()),
+            input: tokeira_types::Payloads::default(),
+            header: None,
+            memo: tokeira_types::Memo::default(),
+            search_attributes: tokeira_types::SearchAttributes::default(),
+            workflow_execution_timeout: None,
+            workflow_run_timeout: None,
+            workflow_task_timeout: time::Duration::seconds(10),
+            retry_policy: None,
+            conflict_policy: tokeira_kernel::WorkflowIdConflictPolicy::Fail,
+            reuse_policy: tokeira_kernel::WorkflowIdReusePolicy::AllowDuplicate,
+            deployment: None,
+            build_id: None,
+            versioning_override: None,
+            workflow_start_delay: None,
+            completion_callbacks: Vec::new(),
+            user_metadata: None,
+            links: Vec::new(),
+            on_conflict_options: None,
+            priority: None,
+            attempt: 1,
+            continued_execution_run_id: None,
+            first_execution_run_id: None,
+            parent_run_key: None,
+            parent_workflow_id: None,
+            parent_run_id: None,
+            parent_namespace_id: None,
+            parent_namespace_name: None,
+            parent_initiated_event_id: 0,
+            root_workflow_id: None,
+            root_run_id: None,
+            original_execution_run_id: Some(run_id),
+            continued_failure: None,
+            last_completion_result: None,
+            first_run_started_at: None,
+            request: tokeira_types::RequestContext {
+                request_id: tokeira_types::RequestId(format!("boot-start-{index}")),
+                caller_identity: None,
+                principal: None,
+                received_at: now,
+            },
+            now,
+            client_cron_schedule: None,
+            cron_schedule: None,
+            eager_execution_accepted: false,
+            reserved_poller_identity: None,
+            inherited_versioning_info: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn self_assigned_dsql_boot_recovers_every_shard_before_admission() -> Result<()> {
+        // A single node without a controller takes every shard's lease at
+        // boot. It must also sweep each shard: the previous process's offered
+        // workflow tasks ended with it (runtime-sweeper-recovery
+        // Requirement 11.6).
+        let shard_count = 2;
+        let store = Arc::new(InMemoryStore::with_shard_count(shard_count));
+        let endpoint = NodeEndpoint {
+            host: "127.0.0.1".to_owned(),
+            port: 7233,
+        };
+        let namespace_id = tokeira_types::NamespaceId::new();
+
+        let previous = self_assigning_runtime(Arc::clone(&store), shard_count);
+        self_assign_dsql_shards(
+            previous.as_ref(),
+            store.as_ref(),
+            shard_count,
+            &IncarnationId::new(),
+            &endpoint,
+            true,
+        )
+        .await?;
+        let mut started = Vec::new();
+        let mut shards = std::collections::BTreeSet::new();
+        // The namespace ID is random, so eight runs alone land on one shard in
+        // about 1 test of 128. Seed until they span both shards.
+        for index in 0.. {
+            if started.len() >= 8 && shards.len() == 2 {
+                break;
+            }
+            assert!(index < 64, "64 seeded runs all landed on one shard");
+            let request = boot_start_request(namespace_id, index);
+            shards.insert(tokeira_types::execution_home_bundle(
+                namespace_id.0.as_bytes(),
+                request.workflow_id.0.as_bytes(),
+                shard_count,
+            ));
+            started.push(request.run_key);
+            let result = previous.start_workflow(request).await?;
+            assert!(matches!(
+                result,
+                tokeira_storage::CommitResult::Applied { .. }
+            ));
+        }
+        assert_eq!(shards.len(), 2, "the seeded runs span both shards");
+
+        let restarted = self_assigning_runtime(Arc::clone(&store), shard_count);
+        let leases = self_assign_dsql_shards(
+            restarted.as_ref(),
+            store.as_ref(),
+            shard_count,
+            &IncarnationId::new(),
+            &endpoint,
+            true,
+        )
+        .await?;
+        assert_eq!(leases.len(), 2);
+        let mut active = restarted.active_shards();
+        active.sort();
+        assert_eq!(active, vec![ShardId(0), ShardId(1)]);
+
+        let queue = tokeira_types::QueueKey {
+            namespace_id,
+            task_queue: tokeira_types::TaskQueueName("boot-queue".to_owned()),
+            task_kind: tokeira_types::TaskKind::Workflow,
+            deployment: None,
+            build_id: None,
+        };
+        let mut offered = Vec::new();
+        while offered.len() < started.len() {
+            let task = restarted
+                .poll_workflow_task(
+                    queue.clone(),
+                    tokeira_types::WorkerIdentity("worker".to_owned()),
+                    tokio::time::Duration::from_secs(1),
+                )
+                .await?
+                .expect("every pending first workflow task is offered again");
+            offered.push(task.run_key);
+        }
+        offered.sort();
+        started.sort();
+        assert_eq!(offered, started);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn build_nexus_endpoint_store_resolves_worker_namespace_names() {
         let cache = InMemoryNamespaceCache::new();
         let namespace = ResolvedNamespace::active("payments");
-        let namespace_id = namespace_id_for("payments");
+        let namespace_id = namespace.namespace_id;
         cache.insert(namespace).await.expect("namespace insert");
 
         let store = build_nexus_endpoint_store(
@@ -5418,6 +7575,22 @@ mod tests {
     }
 
     #[test]
+    fn a_configured_conn_lease_table_loads_is_ignored_and_warned_about() {
+        let mut config = TokeiraConfig::default();
+        config.infrastructure.cluster_name = "fleet".to_owned();
+        assert!(!warn_retired_conn_lease_table(&config));
+
+        config.infrastructure.dsql.conn_lease_table = Some("fleet-dsql-conn-lease".to_owned());
+        assert!(warn_retired_conn_lease_table(&config));
+        let (pool_config, _ddb_client) =
+            dsql_pool_config_with_client(&config, tokeira_storage::dsql::offline_ddb_client());
+        assert_eq!(
+            pool_config.coordination.rate_limiter_table,
+            "fleet-dsql-rate-limiter"
+        );
+    }
+
+    #[test]
     fn wire_coverage_out_path_prefers_env_override_then_falls_back_to_default() {
         // Exercised in one test because all cases mutate the same process-global env var;
         // splitting them risks cross-test interference under the parallel test runner.
@@ -5469,3 +7642,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod manual;

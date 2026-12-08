@@ -31,12 +31,11 @@ use std::{
 use anyhow::{Context as _, Result};
 use http::{Request, Response};
 use tokio::{net::TcpListener, task::JoinHandle};
-use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::{Status, body::Body, transport::Server};
 use tower::{Layer, Service};
 
-use crate::{EmbeddedShutdownFailure, Engine};
+use crate::{EmbeddedShutdownFailure, Engine, connection};
 
 /// Bound on how long an explicit [`EngineListener::shutdown`] waits for the
 /// server task after resetting its in-flight calls. Matches the engine's own
@@ -308,13 +307,13 @@ impl Engine {
         // Spawn on the engine-host runtime, never the caller's: handler
         // futures must share the executor lifetime of the in-process path.
         let task = service.handler_runtime().spawn(async move {
-            Server::builder()
+            connection::apply_client_limits(Server::builder(), connection::FRONTEND_HTTP2_LIMITS)
                 .layer(ResetOnStopLayer { stop: reset })
                 .add_routes(routes)
                 .add_service(reflection_v1)
                 .add_service(reflection_v1alpha)
                 .serve_with_incoming_shutdown(
-                    TcpListenerStream::new(listener),
+                    connection::tcp_incoming(listener),
                     signal.cancelled_owned(),
                 )
                 .await

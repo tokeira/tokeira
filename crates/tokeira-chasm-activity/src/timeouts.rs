@@ -21,11 +21,95 @@
 //! - **heartbeat**: `max(last_heartbeat, started) + heartbeat`, valid only while
 //!   `STARTED`/`CANCEL_REQUESTED`; a heartbeat pushes the anchor out
 //!   (`activity_tasks.go` heartbeat `Validate`).
+//!
+//! Unrepresentable deadlines saturate at the latest date. Admission caps new
+//! client durations, but recovered history can still contain earlier uncapped
+//! values; those must never panic or wrap into a different deadline.
+
+use prost::Message as _;
+use tokeira_proto::{
+    enums::CallbackState,
+    failure::{Failure, TimeoutFailureInfo, failure::FailureInfo},
+};
 
 use crate::{
+    retry::{RetryOutcome, retry_decision},
     state::{ActivityState, ActivityStatus},
-    statemachine::TimeoutType,
+    statemachine::{ActivityEvent, TimeoutType},
 };
+
+/// Match the latest-date overflow policy used for workflow deadlines.
+pub(crate) fn deadline_after_nanos(anchor: i64, duration: i64) -> i64 {
+    anchor.checked_add(duration).unwrap_or(i64::MAX)
+}
+
+/// Earliest callback backoff deadline. The activity evaluator combines this with
+/// its activity timeout hint; terminal activity status does not suppress delivery work.
+pub fn next_callback_retry_deadline(state: &ActivityState) -> Option<i64> {
+    state
+        .callbacks
+        .iter()
+        .filter(|callback| callback.state() == CallbackState::BackingOff)
+        .map(|callback| callback.next_attempt_time_nanos)
+        .min()
+}
+
+/// Due callback ids in persisted attach order. The evaluator applies retry events
+/// in this order and close validation drops the superseded timers.
+pub fn due_callback_retries(state: &ActivityState, now: i64) -> Vec<String> {
+    state
+        .callbacks
+        .iter()
+        .filter(|callback| {
+            callback.state() == CallbackState::BackingOff && callback.next_attempt_time_nanos <= now
+        })
+        .map(|callback| callback.id.clone())
+        .collect()
+}
+
+/// Construct the existing evaluator's timeout transition without performing I/O.
+/// Schedule-to-start/close are terminal; start-to-close/heartbeat first use the
+/// retry budget (`chasm/lib/activity/activity_tasks.go @ v1.31.0`). The evaluator
+/// and registered handlers share this decision so they persist identical bytes.
+pub fn timeout_event(state: &ActivityState, timeout_type: TimeoutType, now: i64) -> ActivityEvent {
+    let timed_out = || ActivityEvent::TimedOut {
+        stamp: state.stamp,
+        timeout_type,
+        failure_payload: build_timeout_failure(timeout_type),
+    };
+    match timeout_type {
+        TimeoutType::ScheduleToStart | TimeoutType::ScheduleToClose => timed_out(),
+        TimeoutType::StartToClose | TimeoutType::Heartbeat => match retry_decision(state, now, 0) {
+            RetryOutcome::Reschedule(interval) => ActivityEvent::Rescheduled {
+                failure: format!("activity {} timeout", timeout_type.as_str()),
+                identity: state.last_worker_identity.clone(),
+                last_heartbeat_details: Vec::new(),
+                interval_nanos: interval,
+            },
+            RetryOutcome::Terminal => timed_out(),
+        },
+    }
+}
+
+/// Encode the timeout failure exactly as the original evaluator did, keeping
+/// describe/poll failure payloads stable while moving event construction here.
+fn build_timeout_failure(timeout_type: TimeoutType) -> Vec<u8> {
+    let timeout_type_proto = match timeout_type {
+        TimeoutType::ScheduleToStart => tokeira_proto::enums::TimeoutType::ScheduleToStart,
+        TimeoutType::ScheduleToClose => tokeira_proto::enums::TimeoutType::ScheduleToClose,
+        TimeoutType::StartToClose => tokeira_proto::enums::TimeoutType::StartToClose,
+        TimeoutType::Heartbeat => tokeira_proto::enums::TimeoutType::Heartbeat,
+    };
+    Failure {
+        message: format!("activity {} timeout", timeout_type.as_str()),
+        failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
+            timeout_type: timeout_type_proto as i32,
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
 
 /// One candidate timeout: its kind and the Unix-nanosecond deadline it fires at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +132,10 @@ fn candidates(state: &ActivityState) -> Vec<Candidate> {
     if state.schedule_to_close_nanos > 0 {
         out.push(Candidate {
             timeout_type: TimeoutType::ScheduleToClose,
-            deadline: state.scheduled_time_nanos + state.schedule_to_close_nanos,
+            deadline: crate::timeouts::deadline_after_nanos(
+                state.scheduled_time_nanos,
+                state.schedule_to_close_nanos,
+            ),
         });
     }
 
@@ -56,7 +143,10 @@ fn candidates(state: &ActivityState) -> Vec<Candidate> {
         if state.schedule_to_start_nanos > 0 {
             out.push(Candidate {
                 timeout_type: TimeoutType::ScheduleToStart,
-                deadline: state.attempt_scheduled_time_nanos + state.schedule_to_start_nanos,
+                deadline: crate::timeouts::deadline_after_nanos(
+                    state.attempt_scheduled_time_nanos,
+                    state.schedule_to_start_nanos,
+                ),
             });
         }
     } else if matches!(
@@ -66,7 +156,10 @@ fn candidates(state: &ActivityState) -> Vec<Candidate> {
         if state.start_to_close_nanos > 0 {
             out.push(Candidate {
                 timeout_type: TimeoutType::StartToClose,
-                deadline: state.started_time_nanos + state.start_to_close_nanos,
+                deadline: crate::timeouts::deadline_after_nanos(
+                    state.started_time_nanos,
+                    state.start_to_close_nanos,
+                ),
             });
         }
         if state.heartbeat_nanos > 0 {
@@ -75,7 +168,7 @@ fn candidates(state: &ActivityState) -> Vec<Candidate> {
                 .max(state.started_time_nanos);
             out.push(Candidate {
                 timeout_type: TimeoutType::Heartbeat,
-                deadline: anchor + state.heartbeat_nanos,
+                deadline: crate::timeouts::deadline_after_nanos(anchor, state.heartbeat_nanos),
             });
         }
     }
@@ -129,6 +222,42 @@ mod tests {
         };
         s.set_status(ActivityStatus::Scheduled);
         s
+    }
+
+    proptest::proptest! {
+        // Every stored nanosecond deadline saturates instead of wrapping or panicking.
+        #[test]
+        fn stored_activity_deadlines_are_total(
+            anchor in proptest::prelude::any::<i64>(),
+            duration in proptest::prelude::any::<i64>(),
+        ) {
+            for status in [ActivityStatus::Scheduled, ActivityStatus::Started] {
+                let mut state = ActivityState {
+                    scheduled_time_nanos: anchor,
+                    attempt_scheduled_time_nanos: anchor,
+                    started_time_nanos: anchor,
+                    last_heartbeat_time_nanos: anchor,
+                    schedule_to_close_nanos: duration,
+                    schedule_to_start_nanos: duration,
+                    start_to_close_nanos: duration,
+                    heartbeat_nanos: duration,
+                    ..Default::default()
+                };
+                state.set_status(status);
+                let _ = due_timeout(&state, anchor);
+                let _ = next_timeout_deadline(&state);
+                let _ = retry_decision(&state, anchor, duration);
+                if duration > 0 {
+                    proptest::prop_assert_eq!(
+                        next_timeout_deadline(&state),
+                        Some(
+                            i64::try_from(i128::from(anchor) + i128::from(duration))
+                                .unwrap_or(i64::MAX)
+                        ),
+                    );
+                }
+            }
+        }
     }
 
     #[test]

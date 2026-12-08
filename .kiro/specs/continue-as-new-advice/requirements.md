@@ -83,8 +83,10 @@ second transport for the transport-independence evidence.
 | State format | Kernel state and history batches are unversioned positional postcard; a trailing field addition makes older blobs undecodable (verified by a scratch round trip: old→new fails with `DeserializeUnexpectedEnd`). | Hot state and history batches carry Blob Envelopes; pre-envelope blobs fail loudly with a named error; startup refuses to migrate a cluster whose hot table holds pre-envelope rows. |
 
 Out of scope: enforcing `limit.historySize.error`, `limit.historyCount.error`, or
-`history.maxTotalUpdates` as hard limits; forcing continuation; changing SDK behaviour;
-warning-level thresholds; envelopes for activity, timer, and other side-table blobs.
+`history.maxTotalUpdates` as hard limits ([run-growth-limits](../run-growth-limits/bugfix.md)
+enforces the first two, and [signal-update-limits](../signal-update-limits/bugfix.md)
+the third); forcing continuation; changing SDK behaviour; warning-level thresholds;
+envelopes for activity, timer, and other side-table blobs.
 
 ## Evidence From Current Code
 
@@ -208,7 +210,8 @@ function as the DSQL codec.
 including continue-as-new, retry, and cron successors.
 
 1.6 WHEN a reset successor is materialized, THE storage layer SHALL set its History Size
-to the encoded size of the copied history prefix.
+to the sum of the encoded sizes of the batches that hold its copied history prefix
+([bounded-bulk-writes](../bounded-bulk-writes/design.md)).
 
 1.7 WHEN a run is deleted, THE storage layer SHALL remove its History Size with the run.
 
@@ -440,6 +443,12 @@ the recreate requirement.
 implementation begins, per the root change classification for state-compatibility
 breaks.
 
+10.8 WHERE a change adds to a hot-state blob data that a reader may safely ignore,
+without changing `WorkflowState`'s positional layout, THE storage codec SHALL carry that
+data in the state extension after the state
+([activity-heartbeat-time](../activity-heartbeat-time/requirements.md) Requirement 1)
+rather than in a new envelope version.
+
 ## Iteration and Feedback Notes
 
 - Temporal's own comment on the size statistic: it "doesn't have to be 100% accurate"
@@ -452,6 +461,7 @@ breaks.
   events whose next started event is 4096 already meets it, exactly as `nextEventID` does
   in v1.31.0.
 - The hard limits `limit.historySize.error` and `limit.historyCount.error` stay
-  `NotEnforced`; enforcing them is a separate decision.
+  `NotEnforced` here; [run-growth-limits](../run-growth-limits/bugfix.md) enforces them
+  against this spec's History Size.
 - The scratch postcard round trip that verified the layout break is not committed; the
   design records the result.

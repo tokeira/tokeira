@@ -26,15 +26,16 @@ use tokeira_auth::{
     Access, AuthPrincipal, Authorizer, AuthzDecision, CallClassification, CallTarget, ClaimMapper,
     Claims, Scope, WorkerCallTarget, WorkerOperation, WorkerScopeDenyReason, WorkerTarget,
 };
+use tokeira_clock::{Clock, system_clock};
 use tokeira_types::{EventPrincipal, NamespaceId, WorkerTaskClass};
 
 use crate::{
-    errors::{EdgeError, EdgeResult},
+    errors::{EdgeError, EdgeResult, NAMESPACE_STATES_DEFAULT, NAMESPACE_STATES_REGISTERED},
     metrics::{
         record_authorization_denied, record_authorization_duration, record_authorization_error,
         record_scoped_worker_authorization_denied,
     },
-    namespace_cache::{NamespaceCache, ResolvedNamespace},
+    namespace_cache::{NamespaceCache, NamespaceState, ResolvedNamespace},
     request_id::{RequestId, RequestIdGenerator, UuidRequestIdGenerator, extract_or_generate},
 };
 
@@ -90,6 +91,7 @@ pub enum Action {
     ListNamespaces,
     RegisterNamespace,
     UpdateNamespace,
+    DeprecateNamespace,
     GetWorkflowExecutionHistoryReverse,
     DescribeTaskQueue,
     ListTaskQueuePartitions,
@@ -175,6 +177,7 @@ impl Action {
         Self::ListNamespaces,
         Self::RegisterNamespace,
         Self::UpdateNamespace,
+        Self::DeprecateNamespace,
         Self::GetWorkflowExecutionHistoryReverse,
         Self::DescribeTaskQueue,
         Self::ListTaskQueuePartitions,
@@ -260,6 +263,7 @@ impl Action {
             Action::ListNamespaces => "list_namespaces",
             Action::RegisterNamespace => "register_namespace",
             Action::UpdateNamespace => "update_namespace",
+            Action::DeprecateNamespace => "deprecate_namespace",
             Action::GetWorkflowExecutionHistoryReverse => "get_workflow_execution_history_reverse",
             Action::DescribeTaskQueue => "describe_task_queue",
             Action::ListTaskQueuePartitions => "list_task_queue_partitions",
@@ -362,6 +366,7 @@ impl Action {
             Action::ListNamespaces => "ListNamespaces",
             Action::RegisterNamespace => "RegisterNamespace",
             Action::UpdateNamespace => "UpdateNamespace",
+            Action::DeprecateNamespace => "DeprecateNamespace",
             Action::GetWorkflowExecutionHistoryReverse => "GetWorkflowExecutionHistoryReverse",
             Action::DescribeTaskQueue => "DescribeTaskQueue",
             Action::ListTaskQueuePartitions => "ListTaskQueuePartitions",
@@ -571,6 +576,9 @@ impl Action {
                 "UpdateNamespace" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/UpdateNamespace"
                 }
+                "DeprecateNamespace" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/DeprecateNamespace"
+                }
                 "GetWorkflowExecutionHistoryReverse" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/GetWorkflowExecutionHistoryReverse"
                 }
@@ -634,6 +642,21 @@ impl Action {
         }
     }
 
+    /// The namespace states that accept this call. A call that starts new work
+    /// needs a registered namespace; every other call that reaches the state
+    /// check also accepts a deprecated one, `UpdateNamespace` included
+    /// (`common/rpc/interceptor/namespace_validator.go:41-56, 359-379 @ v1.31.0`).
+    /// The Nexus HTTP dispatch checks the state itself, after it authorizes.
+    #[must_use]
+    pub const fn allowed_namespace_states(self) -> &'static [NamespaceState] {
+        match self {
+            Self::StartWorkflowExecution | Self::SignalWithStartWorkflowExecution => {
+                NAMESPACE_STATES_REGISTERED
+            }
+            _ => NAMESPACE_STATES_DEFAULT,
+        }
+    }
+
     /// Authorization metadata verified against `common/api/metadata.go @ v1.31.0`.
     pub const fn classification(self) -> CallClassification {
         let (scope, access) = match self {
@@ -673,6 +696,7 @@ impl Action {
             | Action::PollActivityExecution => (Scope::Namespace, Access::ReadOnly),
             Action::RegisterNamespace
             | Action::UpdateNamespace
+            | Action::DeprecateNamespace
             | Action::AddSearchAttributes
             | Action::RemoveSearchAttributes
             | Action::DeleteNamespace => (Scope::Namespace, Access::Admin),
@@ -782,6 +806,7 @@ impl Action {
             | Self::ListNamespaces
             | Self::RegisterNamespace
             | Self::UpdateNamespace
+            | Self::DeprecateNamespace
             | Self::GetWorkflowExecutionHistoryReverse
             | Self::ListTaskQueuePartitions
             | Self::DeleteWorkflowExecution
@@ -819,9 +844,39 @@ impl Action {
     }
 }
 
+/// Refuse a namespace whose state is not one of `allowed`, with the state and
+/// the allowed states (`common/rpc/interceptor/namespace_validator.go:359-379
+/// @ v1.31.0`).
+pub(crate) fn check_namespace_state(
+    namespace: &ResolvedNamespace,
+    allowed: &'static [NamespaceState],
+) -> EdgeResult<()> {
+    if allowed.contains(&namespace.state) {
+        return Ok(());
+    }
+    Err(EdgeError::NamespaceInvalidState {
+        namespace: namespace.name.clone(),
+        state: namespace.state,
+        allowed,
+    })
+}
+
 /// Edge authentication and authorization pipeline.
 #[async_trait]
 pub trait Authenticator: Send + Sync + 'static {
+    /// Application metadata needed to re-authenticate a forwarded worker call.
+    /// Custom authenticators must explicitly include their additional headers;
+    /// transport and compression metadata never belongs in this allowlist.
+    fn forwarding_headers(&self, headers: &HeaderMap) -> HeaderMap {
+        let mut forwarded = HeaderMap::new();
+        for name in ["authorization", "authorization-extras"] {
+            for value in headers.get_all(name) {
+                forwarded.append(name, value.clone());
+            }
+        }
+        forwarded
+    }
+
     /// Authenticate raw request metadata into role claims.
     async fn authenticate(&self, headers: &HeaderMap) -> EdgeResult<Option<Claims>>;
 
@@ -1045,6 +1100,17 @@ pub struct EdgeContext {
 }
 
 impl EdgeContext {
+    /// Immutable identity from namespace-scoped admission; translation must not
+    /// derive identity from a name (`service/frontend/workflow_handler.go:546,
+    /// 715,915 @ v1.31.0`). Missing admission returns an internal error so that a
+    /// handler wiring defect fails only this request, even with abort-on-panic.
+    pub fn namespace_id(&self) -> EdgeResult<NamespaceId> {
+        self.namespace
+            .as_ref()
+            .map(|namespace| namespace.namespace_id)
+            .ok_or_else(|| EdgeError::Internal("request had no admitted namespace".to_owned()))
+    }
+
     /// Return the authenticated identity in the transport-neutral form carried
     /// by authoritative requests.
     ///
@@ -1094,10 +1160,17 @@ pub(crate) fn cross_namespace_commands_enabled() -> bool {
 
 #[derive(Clone)]
 pub struct EdgeInterceptors {
+    #[cfg(feature = "test-support")]
+    task_owner: Option<tokeira_runtime::RuntimeShutdownHandle>,
+    identities: Arc<dyn tokeira_types::IdentitySource>,
     request_ids: Arc<dyn RequestIdGenerator>,
     authenticator: Arc<dyn Authenticator>,
     namespaces: Arc<dyn NamespaceCache>,
     principal_attribution: bool,
+    /// The edge's clock: it stamps `received_at`, and every edge service that
+    /// holds these interceptors reads the time from it. It must be the
+    /// runtime's clock, so a deadline the edge stamps is judged on the same time.
+    clock: Arc<dyn Clock>,
 }
 
 impl std::fmt::Debug for EdgeInterceptors {
@@ -1107,25 +1180,59 @@ impl std::fmt::Debug for EdgeInterceptors {
 }
 
 impl EdgeInterceptors {
+    /// Keep deferred request work inside the fixture's cancellation/join boundary.
+    /// Production construction leaves its existing detached lifetime unchanged.
+    #[cfg(feature = "test-support")]
+    pub fn with_task_owner(mut self, owner: tokeira_runtime::RuntimeShutdownHandle) -> Self {
+        self.task_owner = Some(owner);
+        self
+    }
+
+    /// Keep deferred handler work in the fixture boundary, when one is installed.
+    pub(crate) fn spawn_request<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        #[cfg(feature = "test-support")]
+        if let Some(owner) = &self.task_owner {
+            return owner.spawn(future);
+        }
+        tokio::spawn(future)
+    }
+
+    /// Select only metadata required by the configured authenticator.
+    pub(crate) fn forwarding_headers(&self, headers: &HeaderMap) -> HeaderMap {
+        self.authenticator.forwarding_headers(headers)
+    }
+
     pub fn new(
         request_ids: Arc<dyn RequestIdGenerator>,
         authenticator: Arc<dyn Authenticator>,
         namespaces: Arc<dyn NamespaceCache>,
     ) -> Self {
         Self {
+            identities: Arc::new(tokeira_types::RandomIdentities),
+            #[cfg(feature = "test-support")]
+            task_owner: None,
             request_ids,
             authenticator,
             namespaces,
             principal_attribution: false,
+            clock: system_clock(),
         }
     }
 
     pub fn permissive(namespaces: Arc<dyn NamespaceCache>) -> Self {
         Self {
+            identities: Arc::new(tokeira_types::RandomIdentities),
+            #[cfg(feature = "test-support")]
+            task_owner: None,
             request_ids: Arc::new(UuidRequestIdGenerator),
             authenticator: Arc::new(AllowAllAuthenticator),
             namespaces,
             principal_attribution: false,
+            clock: system_clock(),
         }
     }
 
@@ -1136,11 +1243,44 @@ impl EdgeInterceptors {
         principal_attribution: bool,
     ) -> Self {
         Self {
+            identities: Arc::new(tokeira_types::RandomIdentities),
+            #[cfg(feature = "test-support")]
+            task_owner: None,
             request_ids: Arc::new(UuidRequestIdGenerator),
             authenticator,
             namespaces,
             principal_attribution,
+            clock: system_clock(),
         }
+    }
+
+    /// Read the time from `clock` instead of the system clock. Pass the
+    /// runtime's clock.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Share one explicit source with the runtime, including ingress request IDs.
+    pub fn with_identity_source(
+        mut self,
+        identities: Arc<dyn tokeira_types::IdentitySource>,
+    ) -> Self {
+        self.request_ids = Arc::new(crate::request_id::SourceRequestIdGenerator(
+            identities.clone(),
+        ));
+        self.identities = identities;
+        self
+    }
+
+    /// Source used for server-generated identities within this stack.
+    pub fn identities(&self) -> &Arc<dyn tokeira_types::IdentitySource> {
+        &self.identities
+    }
+
+    /// The edge's clock.
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
     }
 
     /// Perform the standard edge pipeline:
@@ -1158,7 +1298,30 @@ impl EdgeInterceptors {
         action: Action,
         is_long_poll: bool,
     ) -> EdgeResult<EdgeContext> {
-        self.begin_with_worker_target(headers, namespace_name, action, is_long_poll, None)
+        self.begin_with_worker_target(
+            headers,
+            namespace_name,
+            action,
+            is_long_poll,
+            None,
+            action.allowed_namespace_states(),
+        )
+        .await
+    }
+
+    /// [`Self::begin`] for a call that is authorized as `action` but whose own
+    /// API accepts `allowed` namespace states. `ExecuteMultiOperation` is
+    /// authorized as its start leg, yet v1.31.0 names only the two start calls
+    /// as registered-only, so the composition accepts a deprecated namespace
+    /// (`common/rpc/interceptor/namespace_validator.go:41-56 @ v1.31.0`).
+    pub async fn begin_accepting_states(
+        &self,
+        headers: &HeaderMap,
+        namespace_name: Option<&str>,
+        action: Action,
+        allowed: &'static [NamespaceState],
+    ) -> EdgeResult<EdgeContext> {
+        self.begin_with_worker_target(headers, namespace_name, action, false, None, allowed)
             .await
     }
 
@@ -1187,6 +1350,7 @@ impl EdgeInterceptors {
                 operation,
                 target: WorkerTarget::Preflight,
             }),
+            action.allowed_namespace_states(),
         )
         .await
     }
@@ -1198,6 +1362,7 @@ impl EdgeInterceptors {
         action: Action,
         is_long_poll: bool,
         worker: Option<WorkerCallTarget<'_>>,
+        allowed_states: &'static [NamespaceState],
     ) -> EdgeResult<EdgeContext> {
         let request_id = extract_or_generate(headers, self.request_ids.as_ref());
         let started = Instant::now();
@@ -1243,24 +1408,22 @@ impl EdgeInterceptors {
         .filter(|_| principal_propagation_enabled(self.principal_attribution));
         record_authorization_duration(action.api_name(), "allowed", started.elapsed());
 
-        // Namespace lifecycle metadata RPCs authorize the requested/resolved
-        // name but perform their own lookup because creation has no record yet
-        // and Describe/Update must remain able to observe deleted tombstones.
+        // Register and Describe authorize the requested name but stay outside
+        // the state check: creation has no record yet, and Describe reads
+        // persistence itself so that it can observe a deleted namespace.
+        // DeleteNamespace accepts every state and resolves by name or ID itself
+        // (`common/rpc/interceptor/namespace_validator.go:41-46, 252-283 @ v1.31.0`).
         let namespace = match namespace_name.filter(|_| {
             !matches!(
                 action,
-                Action::RegisterNamespace | Action::DescribeNamespace | Action::UpdateNamespace
+                Action::RegisterNamespace | Action::DescribeNamespace | Action::DeleteNamespace
             )
         }) {
             Some(name) => {
                 let Some(ns) = self.namespaces.get(name).await.map_err(EdgeError::from)? else {
                     return Err(EdgeError::NamespaceNotFound(name.to_string()));
                 };
-
-                if ns.deleted {
-                    return Err(EdgeError::NamespaceDeleted(name.to_string()));
-                }
-
+                check_namespace_state(&ns, allowed_states)?;
                 Some(ns)
             }
             None => None,
@@ -1271,7 +1434,7 @@ impl EdgeInterceptors {
             claims,
             auth_principal,
             namespace,
-            received_at: OffsetDateTime::now_utc(),
+            received_at: self.clock.now(),
             is_long_poll,
         })
     }
@@ -1434,7 +1597,7 @@ impl EdgeInterceptors {
         }
         let namespace = self
             .namespaces
-            .get_by_id(namespace_id)
+            .load_by_id(namespace_id)
             .await
             .map_err(EdgeError::from)?
             .ok_or_else(|| EdgeError::NamespaceNotFound(namespace_id.to_owned()))?;
@@ -1460,7 +1623,7 @@ impl EdgeInterceptors {
                 // context carries no active-namespace resolution, exactly as
                 // on the by-name path.
                 namespace: None,
-                received_at: OffsetDateTime::now_utc(),
+                received_at: self.clock.now(),
                 is_long_poll: false,
             },
             namespace,
@@ -1649,12 +1812,7 @@ pub(crate) fn validate_task_token_namespace(
     let namespace = context.namespace.as_ref().ok_or_else(|| {
         EdgeError::Internal("namespace-scoped admission returned no namespace".to_owned())
     })?;
-    let request_namespace_id = namespace.namespace_id.clone().unwrap_or_else(|| {
-        crate::translate::to_internal::namespace_id_for(&namespace.name)
-            .0
-            .to_string()
-    });
-    if request_namespace_id != token_namespace_id.0.to_string() {
+    if namespace.namespace_id != token_namespace_id {
         return Err(EdgeError::BadRequest(
             "Operation requested with a token from a different namespace.".to_owned(),
         ));
@@ -2056,7 +2214,7 @@ mod tests {
         let namespaces = Arc::new(crate::namespace_cache::InMemoryNamespaceCache::new());
         namespaces
             .insert(ResolvedNamespace {
-                namespace_id: Some(namespace_id.0.to_string()),
+                namespace_id,
                 ..ResolvedNamespace::active("payments")
             })
             .await
@@ -2116,7 +2274,7 @@ mod tests {
         let namespaces = Arc::new(crate::namespace_cache::InMemoryNamespaceCache::new());
         namespaces
             .insert(ResolvedNamespace {
-                namespace_id: Some(namespace_id.0.to_string()),
+                namespace_id,
                 ..ResolvedNamespace::active("payments")
             })
             .await
@@ -2155,7 +2313,7 @@ mod tests {
         let namespaces = Arc::new(crate::namespace_cache::InMemoryNamespaceCache::new());
         namespaces
             .insert(ResolvedNamespace {
-                namespace_id: Some(request_namespace_id.0.to_string()),
+                namespace_id: request_namespace_id,
                 ..ResolvedNamespace::active("payments")
             })
             .await
@@ -2273,6 +2431,147 @@ mod tests {
                 .await
                 .expect("v1.31 health API is allowed before role checks");
         }
+    }
+
+    /// The namespace state check follows v1.31.0's per-call table for every call
+    /// admitted with a namespace name
+    /// (`common/rpc/interceptor/namespace_validator.go:41-56, 252-283, 359-379
+    /// @ v1.31.0`).
+    #[tokio::test]
+    async fn begin_checks_the_namespace_state_each_call_accepts() {
+        let namespaces = Arc::new(crate::namespace_cache::InMemoryNamespaceCache::new());
+        let states = [
+            ("registered", NamespaceState::Registered),
+            ("deprecated", NamespaceState::Deprecated),
+            ("deleted", NamespaceState::Deleted),
+        ];
+        for (name, state) in states {
+            namespaces
+                .insert(ResolvedNamespace {
+                    state,
+                    ..ResolvedNamespace::active(name)
+                })
+                .await
+                .expect("seed namespace");
+        }
+        let edge = EdgeInterceptors::permissive(namespaces);
+
+        for action in Action::ALL.iter().copied() {
+            let allowed: &[NamespaceState] = match action {
+                Action::RegisterNamespace | Action::DescribeNamespace | Action::DeleteNamespace => {
+                    &[
+                        NamespaceState::Registered,
+                        NamespaceState::Deprecated,
+                        NamespaceState::Deleted,
+                    ]
+                }
+                Action::StartWorkflowExecution | Action::SignalWithStartWorkflowExecution => {
+                    &[NamespaceState::Registered]
+                }
+                _ => &[NamespaceState::Registered, NamespaceState::Deprecated],
+            };
+            for (name, state) in states {
+                let outcome = edge
+                    .begin(&HeaderMap::new(), Some(name), action, false)
+                    .await;
+                if allowed.contains(&state) {
+                    assert!(outcome.is_ok(), "{action:?} accepts a {state:?} namespace");
+                    continue;
+                }
+                let error = outcome.expect_err("the state refuses the call");
+                let EdgeError::NamespaceInvalidState {
+                    namespace,
+                    state: reported,
+                    allowed: reported_allowed,
+                } = &error
+                else {
+                    panic!("{action:?} on a {state:?} namespace: {error:?}");
+                };
+                assert_eq!(namespace, name);
+                assert_eq!(*reported, state);
+                assert_eq!(*reported_allowed, allowed, "{action:?}");
+            }
+        }
+
+        // The messages name the state and the allowed states, joined with " or ".
+        let start = edge
+            .begin(
+                &HeaderMap::new(),
+                Some("deprecated"),
+                Action::StartWorkflowExecution,
+                false,
+            )
+            .await
+            .expect_err("a deprecated namespace starts nothing");
+        assert_eq!(
+            start.to_string(),
+            "Namespace has invalid state: Deprecated. Must be Registered."
+        );
+        let update = edge
+            .begin(
+                &HeaderMap::new(),
+                Some("deleted"),
+                Action::UpdateNamespace,
+                false,
+            )
+            .await
+            .expect_err("a deleted namespace takes no update");
+        assert_eq!(
+            update.to_string(),
+            "Namespace has invalid state: Deleted. Must be Registered or Deprecated."
+        );
+
+        // A call authorized as a start may carry its own API's states.
+        edge.begin_accepting_states(
+            &HeaderMap::new(),
+            Some("deprecated"),
+            Action::StartWorkflowExecution,
+            NAMESPACE_STATES_DEFAULT,
+        )
+        .await
+        .expect("the composition accepts a deprecated namespace");
+    }
+
+    /// A task token's namespace is resolved by ID and then checked like the
+    /// request's (`common/rpc/interceptor/namespace_validator.go:226-250 @ v1.31.0`).
+    #[tokio::test]
+    async fn task_token_backfill_checks_the_namespace_state() {
+        let namespaces = Arc::new(crate::namespace_cache::InMemoryNamespaceCache::new());
+        let deprecated = ResolvedNamespace {
+            state: NamespaceState::Deprecated,
+            ..ResolvedNamespace::active("deprecated")
+        };
+        let deleted = ResolvedNamespace {
+            state: NamespaceState::Deleted,
+            ..ResolvedNamespace::active("deleted")
+        };
+        for namespace in [deprecated.clone(), deleted.clone()] {
+            namespaces.insert(namespace).await.expect("seed namespace");
+        }
+        let edge = EdgeInterceptors::permissive(namespaces);
+
+        let (_, name) = edge
+            .begin_with_task_token_backfill(
+                &HeaderMap::new(),
+                Some(deprecated.namespace_id),
+                Action::RespondActivityTaskCompleted,
+            )
+            .await
+            .expect("a deprecated namespace still takes task responses");
+        assert_eq!(name, "deprecated");
+
+        let error = edge
+            .begin_with_task_token_backfill(
+                &HeaderMap::new(),
+                Some(deleted.namespace_id),
+                Action::RespondActivityTaskCompleted,
+            )
+            .await
+            .expect_err("a deleted namespace refuses task responses");
+        assert_eq!(
+            error.to_string(),
+            "Namespace has invalid state: Deleted. Must be Registered or Deprecated."
+        );
     }
 
     #[tokio::test]

@@ -79,6 +79,14 @@ macro_rules! field {
 /// they are authored through `UpdateTaskQueueConfig`, not startup TOML.
 pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
     field!(
+        "infrastructure.peer.path",
+        Infrastructure,
+        "<unset>",
+        false,
+        None,
+        "Absolute path to the private peer credential file, including its verifier profile. Required for controller-managed runtimes; generate with tokeirad peer-credential generate and install the same file on every node while all nodes are stopped."
+    ),
+    field!(
         "infrastructure.cluster_name",
         Infrastructure,
         "\"tokeira-local\"",
@@ -156,7 +164,7 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "<unset>",
         false,
         None,
-        "Provisioned DynamoDB table for distributed connection-slot leases."
+        "No longer used; still accepted so existing configurations load, ignored with a warning at startup."
     ),
     field!(
         "infrastructure.dsql.migration_policy",
@@ -164,7 +172,7 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "<unset>",
         false,
         None,
-        "Explicit automatic or validate-only schema policy required at DSQL startup."
+        "Distributed DSQL startup schema policy: unset or validate_only checks the schema; automatic is refused."
     ),
     field!(
         "infrastructure.placement.controller_endpoint",
@@ -220,7 +228,7 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "1",
         false,
         None,
-        "Logical shard count; the DSQL profile promotes the legacy default to 32."
+        "Logical shard count; must equal bundle_count. The DSQL profile promotes both legacy defaults to 32 together; preserve the existing durable placement count when configuring explicit values."
     ),
     field!(
         "infrastructure.placement.bundle_count",
@@ -228,7 +236,7 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "1",
         false,
         None,
-        "Placement bundle count."
+        "Placement bundle count; must equal shard_count. Unequal counts fail startup; automatic repartitioning is not supported."
     ),
     field!(
         "infrastructure.placement.partition_count",
@@ -447,12 +455,28 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "Maximum admitted signal payload size."
     ),
     field!(
+        "policy.compatibility.enable_activity_eager_execution",
+        ConfiguredParity,
+        "true",
+        false,
+        Some("workflow-task-lifecycle"),
+        "Enable eager activity execution for every namespace; on by default."
+    ),
+    field!(
         "policy.compatibility.enable_standalone_activities",
         ConfiguredParity,
         "false",
         false,
         Some("activity-executions"),
         "Enable the v1.31.0 preview standalone-activity surface."
+    ),
+    field!(
+        "policy.compatibility.enable_standalone_activity_callbacks",
+        ConfiguredParity,
+        "false",
+        false,
+        Some("activity-executions"),
+        "Enable standalone-activity callbacks; requires standalone activities."
     ),
     field!(
         "policy.task_queues.enable_fairness",
@@ -844,6 +868,7 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
 const COMPLETE_ANNOTATED_CONFIG_FIXTURE: &str = r#"
 # Infrastructure fields define process topology rather than Temporal behavior.
 [infrastructure]
+peer = { path = "/protected/peer.json" }
 cluster_name = "catalog-test"
 region = "us-east-1"
 storage = "in-memory"
@@ -909,7 +934,9 @@ max_workflow_timeout_seconds = 315360000
 max_signal_payload_bytes = 4194304
 
 [policy.compatibility]
+enable_activity_eager_execution = true
 enable_standalone_activities = false
+enable_standalone_activity_callbacks = false
 
 [policy.task_queues]
 # Priority remains enabled when this field is absent; User Fairness does not.

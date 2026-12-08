@@ -1,5 +1,18 @@
 # Design Document: Durable Backlog Integration
 
+## Workflow dispatch alignment
+
+For workflow tasks, [workflow-dispatch](../workflow-dispatch/requirements.md)
+Requirements 1–6 and 9 supersede this specification's Tier C persistence,
+grace demotion, regular draining, and ready-only deduplication contract. The target
+commits dispatch intent with run state, discovers it through queue-home head
+passes, and keeps ready/in-flight offers volatile. Activity backlog storage,
+grace/drain handling, and shared activity loops retain their existing contracts.
+
+This is a planned replacement, not an implementation claim. The
+[workflow-dispatch task plan](../workflow-dispatch/tasks.md) tracks its code and
+verification; existing completion marks below retain their historical meaning.
+
 ## Overview
 
 This design adds Tier C (durable backlog) to the three-tier delivery model described in [040-delivery-broker](../../../docs/architecture/040-delivery-broker.md). Today, `InMemoryBroker` and `InMemoryActivityBroker` implement only Tier A (sync match) and Tier B (live-ready). Tasks that are not matched by a poller sit in memory indefinitely — a liability if the process restarts or a shard is relinquished.
@@ -11,7 +24,7 @@ This feature introduces:
 3. **Drain loop** — a periodic background task that retrieves persisted tasks via `drain_backlog` and re-publishes them to the broker for matching with waiting pollers.
 4. **Deduplication coordination** across tiers to prevent double dispatch.
 
-The authoritative pending-task state remains with the run (`pending_wft`, `activity_state`). If the broker dies before durable backlog is written, the sweeper (Feature 11) reconstructs delivery candidates from authoritative state. Live-ready and backlog are optimizations, not correctness dependencies.
+The authoritative pending-task state remains with the run (`pending_wft` and the activities in its state). If the broker dies before durable backlog is written, the sweeper (Feature 11) reconstructs delivery candidates from authoritative state. Live-ready and backlog are optimizations, not correctness dependencies.
 
 ## Architecture
 
@@ -71,7 +84,7 @@ TokeiraRuntime
 
 Both brokers use `tokio::sync::Mutex`. The grace scanner and drain loop share the broker lock with pollers and publishers. Critical sections must be kept short:
 
-- **Grace scanner**: lock → scan + collect expired → remove from ready + dedup → unlock → call `persist_to_backlog` (outside lock).
+- **Grace scanner**: lock → scan + collect expired → remove from ready + dedup → unlock → call `persist_to_backlog` (outside lock). The repository writes the call's entries in pages, each a transaction of its own ([bounded-bulk-writes](../bounded-bulk-writes/design.md)).
 - **Drain loop**: call `drain_backlog` (no lock) → lock → re-publish each task → unlock.
 - **Pollers/publishers**: unchanged, already short critical sections.
 
@@ -363,7 +376,7 @@ When the drain loop receives a `BacklogEntry`, it reconstructs the dispatchable 
 
 ### Property 5: Persist failure retains tasks in live-ready
 
-*For any* set of expired tasks in the live-ready tier, if `persist_to_backlog` returns an error, all expired tasks SHALL remain in the live-ready tier with their dedup keys intact, and SHALL be eligible for persistence on the next scan cycle.
+*For any* set of expired tasks in the live-ready tier, if `persist_to_backlog` returns an error, the expired tasks it did not persist SHALL be back in the live-ready tier with their dedup keys intact, and SHALL be eligible for persistence on the next scan cycle. The tasks it persisted SHALL be in durable backlog and in no broker.
 
 **Validates: Requirements 3.7**
 
@@ -391,13 +404,25 @@ When the drain loop receives a `BacklogEntry`, it reconstructs the dispatchable 
 
 **Validates: Requirements 6.3, 7.3**
 
+### Property 10: Backlog persistence is idempotent
+
+*For any* sequence of `persist_to_backlog` calls, every call succeeds, and the stored backlog holds one entry per backlog identity: the first one persisted. An entry whose identity is already stored leaves the stored entry unchanged, and the rest of its batch is still persisted.
+
+**Validates: Requirement 3.8**
+
 ## Error Handling
 
 ### `persist_to_backlog` Failure
 
-- **Behavior**: Grace scanner retains expired tasks in the live-ready tier. Dedup keys are NOT removed. Tasks are retried on the next scan cycle.
-- **Safety**: Tasks remain deliverable from live-ready. No data loss.
+- **Behavior**: The call stops at the first transaction that fails and reports how many entries the transactions before it stored. The grace scanner re-publishes the tasks after those, and only those, to the live-ready tier, with their dedup keys, and retries them on the next scan cycle.
+- **Safety**: Every task is deliverable from live-ready or durable backlog, and none from both. No data loss.
 - **Logging**: `tracing::warn!` with the error, queue, and count of affected tasks.
+
+### Duplicate Backlog Identity
+
+- **Cause**: A task can be demoted while a copy is already stored. The Sweeper or the activity reconciliation pass republishes a task that Durable_Backlog holds, and the Grace_Scanner demotes the republished copy when it expires.
+- **Behavior**: DSQL inserts with `ON CONFLICT (key) DO NOTHING`, where `key` is derived from the backlog identity (`dispatch_backlog_key`). The in-memory store skips an entry whose identity it already holds. The stored entry is kept (Property 10).
+- **Safety**: The duplicate is the same logical task, so nothing is lost. Without this, the plain insert fails the whole batch on DSQL, the Grace_Scanner retains it (Requirement 3.7), and every later persist of that batch fails the same way.
 
 ### `drain_backlog` Failure
 
@@ -439,9 +464,10 @@ Tests will use:
 
 - Default `BacklogConfig` values are in expected ranges (Requirements 2.2, 2.3, 3.6).
 - Zero grace window edge case (Requirement 2.4).
-- Batching: multiple expired tasks produce a single `persist_to_backlog` call (Requirement 3.5).
+- Batching: multiple expired tasks produce a single `persist_to_backlog` call (Requirement 3.5), which the repository writes in pages within the budgets of [bounded-bulk-writes](../bounded-bulk-writes/design.md).
 - No-waiters skip: drain loop makes zero `drain_backlog` calls when no pollers are registered (Requirement 10.4).
 - `BacklogEntry` construction: correct `BacklogPayload` variant for workflow vs activity tasks (Requirement 9.3).
+- DSQL `persist_to_backlog` statement shape: the insert carries `ON CONFLICT (key) DO NOTHING` (Requirement 3.8).
 
 ### Integration Tests
 

@@ -13,7 +13,13 @@
 //! `service/history/workflow/util.go`); the inline comments cite the specific
 //! source for each non-obvious decision.
 
+use tokeira_kernel::deadline_after;
+
 use super::*;
+use crate::successor::{
+    SuccessorCause, SuccessorPlan, SuccessorStartedEvent, SuccessorTiming,
+    load_started_event_inputs,
+};
 use prost::Message as _;
 use tokeira_kernel::{
     ContinueAsNewVersioningBehavior, RetryContinuation, RetryState, VersioningBehavior,
@@ -21,14 +27,12 @@ use tokeira_kernel::{
     WorkflowVersioningInfo,
 };
 use tokeira_observability::OutcomeLabel;
-use tokeira_proto::failure::{Failure, failure::FailureInfo};
+use tokeira_proto::failure::{Failure, TimeoutFailureInfo, failure::FailureInfo};
 use tokeira_storage::{
     DeploymentKey, DeploymentName, StoredRoutingConfig, WorkerDeploymentVersionKey,
 };
 use tokeira_types::{WorkerTaskClass, WorkerTaskOrigin, WorkflowId};
 use tracing::Instrument as _;
-
-use crate::timeout::WorkflowTimeoutEntry;
 
 /// Workflow-task routing target computed from durable run state plus registry config.
 ///
@@ -48,6 +52,7 @@ pub(crate) struct ResolvedWorkflowTaskTarget {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PolledWorkflowTaskTarget {
+    home: ShardId,
     resolved: ResolvedWorkflowTaskTarget,
     deployment_transition: Option<WorkerDeploymentVersionRef>,
     /// Current/Ramping target offered for SDK notification, distinct from a
@@ -56,6 +61,76 @@ struct PolledWorkflowTaskTarget {
     /// Persisted History Size read with the run in the same round trip, the
     /// operand the kernel records on the started event.
     history_size_bytes: i64,
+}
+
+/// One owner-local state/statistics read used by remote-start policy and sizing.
+/// It cannot be deserialized or constructed by a caller. The lane never installs
+/// this image: its own state and the commit fence remain authoritative.
+#[derive(Debug)]
+pub struct PreparedWorkflowStart {
+    state: WorkflowState,
+    history_size_bytes: i64,
+}
+
+impl PreparedWorkflowStart {
+    /// Authoritative image for namespace, normal/sticky policy and envelope binding.
+    pub fn state(&self) -> &WorkflowState {
+        &self.state
+    }
+}
+
+/// Routing is read before submission, as on the ordinary start path. Keeping
+/// values rather than repositories makes lane revalidation synchronous: one
+/// start must not hold up unrelated runs waiting for deployment storage.
+#[derive(Clone)]
+struct WorkflowStartRouting {
+    registry: Option<StoredRoutingConfig>,
+    stored: StoredRoutingConfig,
+}
+
+/// Re-derive prepared decisions from the lane's state on every OCC attempt.
+/// Unrelated transitions can advance the image without invalidating the start.
+#[derive(Clone)]
+pub(crate) struct WorkflowStartCheck {
+    run_id: RunId,
+    normal_queue: TaskQueueName,
+    offered: DispatchableWorkflowTask,
+    target: PolledWorkflowTaskTarget,
+    routing: WorkflowStartRouting,
+}
+
+impl WorkflowStartCheck {
+    /// Refuse stale preparation before the kernel can apply it to the lane image.
+    pub(crate) fn validate(&self, loaded: &LoadedRun) -> Result<()> {
+        let LoadedRun::Existing(state) = loaded else {
+            return Err(crate::WorkflowOfferRejected.into());
+        };
+        if state.run_id != self.run_id
+            || state.run_key != self.offered.run_key
+            || state.task_queue != self.normal_queue
+        {
+            return Err(crate::WorkflowOfferRejected.into());
+        }
+        // Signals, activity completions and update admissions do not by
+        // themselves stale an offer. The kernel fences the scheduled task's
+        // incarnation; only changed binding/routing decisions stale preparation.
+        // RecordWorkflowTaskStarted checks scheduled event/stamp and started
+        // state, not a mutable-state sequence (service/history/api/
+        // recordworkflowtaskstarted/api.go @ v1.31.0).
+        // History size stays the pre-submit operand, as on the ordinary path.
+        let current = resolve_start_target(
+            state,
+            self.target.history_size_bytes,
+            self.target.home,
+            &self.offered,
+            true,
+            &self.routing,
+        )?;
+        if current != self.target {
+            return Err(crate::WorkflowOfferRejected.into());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(feature = "conformance"))]
@@ -152,12 +227,56 @@ fn pending_command_limit(key: &str) -> Option<usize> {
     normalize_pending_command_limit(crate::conformance::reads().get_i64(key))
 }
 
+/// A size or count limit for a workflow task's commands: v1.31.0's value,
+/// which only the Temporal functional harness's build overrides
+/// (`workflow-task-command-limits` criterion 2.13; `conformance-config-override`).
+#[cfg(not(feature = "conformance"))]
+fn command_limit(_key: &str, default: usize) -> usize {
+    default
+}
+
+#[cfg(feature = "conformance")]
+fn command_limit(key: &str, default: usize) -> usize {
+    crate::conformance::reads()
+        .get_i64(key)
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or(default)
+}
+
 fn workflow_task_completion_limits() -> WorkflowTaskCompletionLimits {
+    use tokeira_kernel::limits;
     WorkflowTaskCompletionLimits {
         pending_child_workflows: pending_command_limit("limit.numPendingChildExecutions.error"),
         pending_activities: pending_command_limit("limit.numPendingActivities.error"),
         pending_signals: pending_command_limit("limit.numPendingSignals.error"),
         pending_cancel_requests: pending_command_limit("limit.numPendingCancelRequests.error"),
+        blob_size_limit: limits::effective_limit(
+            command_limit("limit.blobSize.warn", limits::BLOB_SIZE_LIMIT_WARN),
+            command_limit("limit.blobSize.error", limits::BLOB_SIZE_LIMIT_ERROR),
+        ),
+        memo_size_limit: limits::effective_limit(
+            command_limit("limit.memoSize.warn", limits::MEMO_SIZE_LIMIT_WARN),
+            command_limit("limit.memoSize.error", limits::MEMO_SIZE_LIMIT_ERROR),
+        ),
+        search_attributes_keys_limit: command_limit(
+            "frontend.searchAttributesNumberOfKeysLimit",
+            limits::SEARCH_ATTRIBUTES_NUMBER_OF_KEYS_LIMIT,
+        ),
+        search_attribute_value_size_limit: command_limit(
+            "frontend.searchAttributesSizeOfValueLimit",
+            limits::SEARCH_ATTRIBUTES_SIZE_OF_VALUE_LIMIT,
+        ),
+        search_attributes_total_size_limit: command_limit(
+            "frontend.searchAttributesTotalSizeLimit",
+            limits::SEARCH_ATTRIBUTES_TOTAL_SIZE_LIMIT,
+        ),
+        pending_nexus_operations: command_limit(
+            "component.nexusoperations.limit.operation.concurrency",
+            limits::PENDING_NEXUS_OPERATIONS_LIMIT,
+        ),
+        // Checked when the worker accepts, rejects or completes an update the
+        // run doesn't hold (`signal-update-limits` criterion 2.13).
+        total_updates: crate::update::update_limits().total,
     }
 }
 
@@ -236,16 +355,16 @@ pub(crate) fn resolve_workflow_task_target_version(
 /// deployment's routing config, splitting by ramp percentage.
 ///
 /// A nil current version means the deployment routes this traffic to
-/// unversioned workers (returns None). When a ramping version is set with a
-/// non-zero percentage, a deterministic fraction of workflow ids route to it;
-/// the rest stay on current. The split is keyed on workflow id (not random) so
-/// the same run always resolves to the same version across polls, which is
-/// required for replay determinism.
+/// unversioned workers (returns None). A configured ramp can likewise target
+/// unversioned workers. The split is keyed on workflow ID so sending, receiving,
+/// and task-start nodes agree for the same routing config.
 ///
-/// Bucketing: `deterministic_bucket` returns `[0, 9999]`, so the ramp
-/// percentage P is scaled to `P * 100` buckets — e.g. P=50 sends ids with
-/// bucket `< 5000` (half) to the ramping version. This gives 1/100-percent
-/// resolution matching the `float` percentage field.
+/// Selection follows `common/worker_versioning/worker_versioning.go @ v1.31.0`:
+/// nonpositive percentages select current, exactly 100 selects ramping, and
+/// otherwise the f64 threshold `100 * (Fingerprint32(id) / 2^32)` selects ramping
+/// when it is <= the f32 percentage widened to f64 (divide before multiplying).
+/// Fingerprint32 is go-farm v0.0.0-20240924180020-3414d57e47da's portable Hash32;
+/// [`super::ramp`] computes the threshold without storing it.
 pub(crate) fn routing_config_target(
     routing_config: &StoredRoutingConfig,
     workflow_id: &WorkflowId,
@@ -268,9 +387,7 @@ fn routing_config_target_with_revision(
     let ramping_is_configured =
         routing_config.ramping_version.is_some() || routing_config.ramping_to_unversioned;
     if ramping_is_configured
-        && routing_config.ramping_version_percentage > 0.0
-        && deterministic_bucket(&workflow_id.0)
-            < (f64::from(routing_config.ramping_version_percentage) * 100.0) as u64
+        && super::ramp::selects_ramping(&workflow_id.0, routing_config.ramping_version_percentage)
     {
         return (
             routing_config
@@ -471,7 +588,7 @@ fn state_after_wft_completion_versioning(
 /// source in that one case prevents bounce-back while task-queue routing
 /// converges (`chooseTargetQueueByFlag`,
 /// `task_queue_partition_manager.go:2061-2078 @ v1.31.0`).
-/// `USE_RAMPING_VERSION` bypasses percentage bucketing only until the first
+/// `USE_RAMPING_VERSION` bypasses percentage selection only until the first
 /// successful WFT (and therefore across its failed retries); afterward normal
 /// Current/Ramping routing resumes (`GetShouldUseRampingVersion`,
 /// `mutable_state_impl.go:9122-9141 @ v1.31.0`).
@@ -612,17 +729,6 @@ pub(crate) async fn route_activity_task_queue(
     Ok((queue, routing.revision_number))
 }
 
-/// Stable per-workflow-id bucket in `[0, 9999]` for ramp splits.
-fn deterministic_bucket(value: &str) -> u64 {
-    // FNV-1a is stable across processes, unlike DefaultHasher's seeded state.
-    let mut hash = 0xcbf29ce484222325_u64;
-    for byte in value.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash % 10_000
-}
-
 fn version_key_to_ref(version: &WorkerDeploymentVersionKey) -> WorkerDeploymentVersionRef {
     WorkerDeploymentVersionRef {
         deployment_name: version.deployment_name.0.clone(),
@@ -698,75 +804,70 @@ impl<R> TokeiraRuntime<R>
 where
     R: RunRepository + 'static,
 {
-    pub(super) async fn try_reserve_start_poller(
-        &self,
-        request: &StartRequest,
-    ) -> Option<ReservedPoller> {
-        let queue = QueueKey {
-            namespace_id: request.namespace_id,
-            task_queue: request.task_queue.clone(),
-            task_kind: TaskKind::Workflow,
-            deployment: request.deployment.clone(),
-            build_id: request.build_id.clone(),
-        };
-        self.broker.try_reserve_poller(&queue).await
-    }
-
-    pub(super) async fn deliver_reserved_start_workflow_task(
-        &self,
-        new_state: &WorkflowState,
-        reserved: ReservedPoller,
-    ) -> Result<()> {
-        let worker_identity = reserved.worker_identity().clone();
-        // A start sync-match delivers on the run's NORMAL queue: not a sticky
-        // match (the flag licenses partial-history attach, moot here anyway
-        // since a fresh run has previous_started_event_id == 0).
-        let task = self
-            .started_workflow_task_from_state(new_state, false, worker_identity)
-            .await?;
-        if !reserved.deliver(task) {
-            tracing::warn!(
-                run_key = %new_state.run_key.0,
-                "reserved workflow task poller disappeared after durable start commit; timeout scanner will recover"
-            );
-        }
-        Ok(())
-    }
-
+    /// Poll `queue` for a workflow task only, waiting up to `timeout_after`.
+    ///
+    /// A queued copy that the run's owner refuses as stale (its task already
+    /// started or superseded, its run paused, closed or gone) is discarded and
+    /// the poll waits on, as [`Self::poll_workflow_activation_within`] does.
+    /// Copies are expected: offers are disposable hints, and a discovery page
+    /// read before a start can admit its task once that start has released the
+    /// offer. Only the owner's fenced start decides. Temporal's matching likewise
+    /// drops a task that history refuses to start and keeps polling
+    /// (`PollWorkflowTaskQueue`, `service/matching/matching_engine.go @ v1.31.0`).
     pub async fn poll_workflow_task(
         &self,
         queue: QueueKey,
         worker_identity: WorkerIdentity,
         timeout_after: tokio::time::Duration,
     ) -> Result<Option<StartedWorkflowTask>> {
-        let polled = match self
-            .broker
-            .poll_workflow_task(&queue, &worker_identity, timeout_after)
-            .await?
-        {
-            Some(polled) => {
-                self.delivery_metrics.record_poll_success(&queue);
-                polled
-            }
-            None => {
-                self.delivery_metrics.record_poll_timeout(&queue);
-                return Ok(None);
-            }
-        };
+        self.ready().await?;
+        let _demand = self.register_workflow_poll(&queue);
+        let deadline = tokio::time::Instant::now() + timeout_after;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let polled = match self
+                .broker
+                .poll_workflow_task(&queue, &worker_identity, remaining)
+                .await?
+            {
+                Some(polled) => {
+                    self.delivery_metrics.record_poll_success(&queue);
+                    polled
+                }
+                None => {
+                    self.delivery_metrics.record_poll_timeout(&queue);
+                    return Ok(None);
+                }
+            };
 
-        match polled {
-            WorkflowPollResult::Queued(offered, entered_at) => {
-                let started = self
-                    .start_polled_workflow_task(offered, entered_at, worker_identity)
-                    .await?;
-                Ok(Some(started))
+            match polled {
+                WorkflowPollResult::Queued(offered, entered_at) => {
+                    match self
+                        .start_polled_workflow_task(offered, entered_at, worker_identity.clone())
+                        .await
+                    {
+                        Ok(started) => return Ok(Some(started)),
+                        // The failed start has already finished the copy's offer.
+                        Err(error)
+                            if is_stale_workflow_task_start(&error)
+                                || is_withdrawn_workflow_task_start(&error) =>
+                        {
+                            tracing::debug!(
+                                ?error,
+                                "discarded superseded workflow task from broker; re-polling"
+                            );
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                WorkflowPollResult::Started(started) => return Ok(Some(started)),
+                // The workflow-task-only API calls the WFT-only broker method, so
+                // this arm is defensive. If a future refactor routes it through
+                // the unified poll, do not consume direct query work here: callers
+                // of this method are not prepared to register a query waiter.
+                WorkflowPollResult::Query(_) => return Ok(None),
             }
-            WorkflowPollResult::Started(started) => Ok(Some(started)),
-            // The workflow-task-only API calls the WFT-only broker method, so
-            // this arm is defensive. If a future refactor routes it through
-            // the unified poll, do not consume direct query work here: callers
-            // of this method are not prepared to register a query waiter.
-            WorkflowPollResult::Query(_) => Ok(None),
         }
     }
 
@@ -785,6 +886,57 @@ where
         worker_identity: WorkerIdentity,
         timeout_after: tokio::time::Duration,
     ) -> Result<Option<WorkflowActivation>> {
+        let is_sticky = normal_queue.is_some();
+        self.poll_workflow_activation_with_kind(
+            queue,
+            normal_queue,
+            is_sticky,
+            worker_identity,
+            timeout_after,
+        )
+        .await
+    }
+
+    /// Preserve the wire queue kind even when a sticky poll omits its normal
+    /// queue name. Only normal polling registers periodic durable discovery;
+    /// sticky delivery continues through notifications and recovered deadlines.
+    pub async fn poll_workflow_activation_with_kind(
+        &self,
+        queue: QueueKey,
+        normal_queue: Option<QueueKey>,
+        is_sticky: bool,
+        worker_identity: WorkerIdentity,
+        timeout_after: tokio::time::Duration,
+    ) -> Result<Option<WorkflowActivation>> {
+        self.poll_workflow_activation_within(
+            queue,
+            normal_queue,
+            is_sticky,
+            worker_identity,
+            timeout_after,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::poll_workflow_activation_with_kind`] for a caller with a deadline.
+    ///
+    /// The wait and the start have separate budgets, as in v1.31.0: the wait ends
+    /// at `timeout_after`, and a task matched before then gets
+    /// `POLLED_TASK_START_BUDGET` to start, capped at `caller_deadline`.
+    pub async fn poll_workflow_activation_within(
+        &self,
+        queue: QueueKey,
+        normal_queue: Option<QueueKey>,
+        is_sticky: bool,
+        worker_identity: WorkerIdentity,
+        timeout_after: tokio::time::Duration,
+        caller_deadline: Option<tokio::time::Instant>,
+    ) -> Result<Option<WorkflowActivation>> {
+        // Polls create demand before the first take, even if no publication ever
+        // reached matching. Sticky polls retain their notification/timer path.
+        self.ready().await?;
+        let _demand = (!is_sticky).then(|| self.register_workflow_poll(&queue));
         let deadline = tokio::time::Instant::now() + timeout_after;
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -810,10 +962,33 @@ where
 
             match polled {
                 WorkflowPollResult::Queued(offered, entered_at) => {
-                    match self
-                        .start_polled_workflow_task(offered, entered_at, worker_identity.clone())
-                        .await
-                    {
+                    let start = self.start_polled_workflow_task(
+                        offered,
+                        entered_at,
+                        worker_identity.clone(),
+                    );
+                    // A zero-duration poll forbids waiting for new queue work;
+                    // it still starts a task already matched by the broker.
+                    // Applying an expired timer here races that start's first
+                    // lane yield and can consume a ready task without returning it.
+                    // Otherwise the start has its own budget, not what remains of the
+                    // wait (`newRecordTaskStartedContext` in
+                    // `service/matching/matching_engine.go @ v1.31.0`), so a task
+                    // matched as the wait ends still starts.
+                    let start = if timeout_after.is_zero() {
+                        start.await
+                    } else {
+                        let start_deadline = super::polled_task_start_deadline(
+                            tokio::time::Instant::now(),
+                            caller_deadline,
+                        );
+                        let Ok(result) = tokio::time::timeout_at(start_deadline, start).await
+                        else {
+                            return Ok(None);
+                        };
+                        result
+                    };
+                    match start {
                         Ok(started) => {
                             return Ok(Some(WorkflowActivation::WorkflowTask(started)));
                         }
@@ -826,10 +1001,26 @@ where
                         // This is the poll-side of Invariant I.1's "clear broker
                         // in-flight" for a superseded speculative task (spec
                         // speculative-wft R.2). A non-stale error propagates.
-                        Err(error) if is_stale_workflow_task_start(&error) => {
+                        Err(error)
+                            if is_stale_workflow_task_start(&error)
+                                || is_withdrawn_workflow_task_start(&error) =>
+                        {
                             tracing::debug!(
                                 ?error,
                                 "discarded superseded workflow task from broker; re-polling"
+                            );
+                            continue;
+                        }
+                        Err(error) if error.is::<crate::RetryableWorkflowTaskStart>() => {
+                            // An immediate poll may finish a matched start, but
+                            // it must not begin another owner attempt after its
+                            // queue-wait budget is exhausted.
+                            if tokio::time::Instant::now() >= deadline {
+                                return Ok(None);
+                            }
+                            tracing::debug!(
+                                ?error,
+                                "workflow owner unavailable; re-polling within caller deadline"
                             );
                             continue;
                         }
@@ -846,74 +1037,90 @@ where
         }
     }
 
-    pub async fn try_claim_workflow_task(
+    fn register_workflow_poll(
         &self,
-        queue: QueueKey,
-        normal_queue: Option<QueueKey>,
-        run_key: RunKey,
-        worker_identity: WorkerIdentity,
-    ) -> Result<Option<StartedWorkflowTask>> {
-        let Some(offered) = self
-            .broker
-            .try_claim_workflow_task_for_worker_with_normal(
-                &queue,
-                normal_queue.as_ref(),
-                run_key,
-                Some(&worker_identity),
-            )
-            .await
-        else {
-            return Ok(None);
-        };
-        self.delivery_metrics.record_poll_success(&queue);
-        match self
-            .start_polled_workflow_task(offered.0, offered.1, worker_identity)
-            .await
-        {
-            Ok(started) => Ok(Some(started)),
-            Err(error) => {
-                tracing::debug!(?error, "eager workflow task claim did not start");
-                Ok(None)
-            }
-        }
+        queue: &QueueKey,
+    ) -> Option<crate::discovery::PollDemandGuard> {
+        crate::discovery::QueueHomeProvider::local_home(self.discovery.1.as_ref(), queue).map(
+            |home| {
+                self.discovery
+                    .0
+                    .register_poll(queue.clone(), home, tokio::time::Instant::now())
+            },
+        )
     }
 
-    async fn resolve_polled_workflow_task_target(
+    /// Load owner-local authority once; callers must authenticate before preparing.
+    pub async fn prepare_workflow_start(&self, run_key: RunKey) -> Result<PreparedWorkflowStart> {
+        self.prepare_workflow_start_scoped(run_key, "execution-owner/preparation")
+            .await
+    }
+
+    async fn prepare_workflow_start_scoped(
         &self,
-        offered: &DispatchableWorkflowTask,
-    ) -> Result<PolledWorkflowTaskTarget> {
-        // One round trip returns the state and its History Size (Requirement 1.8);
-        // the statistic read here is the one the start transition records.
-        let (loaded, stats) = self.repo.load_run_with_stats(offered.run_key).await?;
+        run_key: RunKey,
+        purpose: &'static str,
+    ) -> Result<PreparedWorkflowStart> {
+        let (loaded, stats) =
+            tokeira_storage::read_probe::scope(purpose, self.repo.load_run_with_stats(run_key))
+                .await?;
         let LoadedRun::Existing(state) = loaded else {
-            return Ok(PolledWorkflowTaskTarget {
-                resolved: ResolvedWorkflowTaskTarget {
-                    deployment_version: None,
-                    revision_number: 0,
-                    pinned: false,
-                },
-                deployment_transition: None,
-                routing_target: None,
-                history_size_bytes: stats.history_size_bytes,
-            });
+            return Err(crate::lane::KernelRejected(tokeira_kernel::Reject::MissingRun).into());
         };
-        let routing_config = self
-            .load_worker_deployment_routing_config(&state, &offered.queue)
-            .await?;
-        let resolved = resolve_workflow_task_target_version(&routing_config, &state);
-        let routing_target = routing_config_target(&routing_config, &state.workflow_id);
-        let speculative = state.pending_workflow_task.as_ref().is_some_and(|pending| {
-            pending.logical_seq == offered.logical_seq
-                && pending.task_type == tokeira_kernel::WorkflowTaskType::Speculative
-        });
-        let deployment_transition =
-            transition_for_polled_workflow_task(&state, &resolved, &offered.queue, speculative);
-        Ok(PolledWorkflowTaskTarget {
-            resolved,
-            deployment_transition,
-            routing_target,
+        Ok(PreparedWorkflowStart {
+            state,
             history_size_bytes: stats.history_size_bytes,
         })
+    }
+
+    async fn resolve_prepared_start(
+        &self,
+        prepared: &PreparedWorkflowStart,
+        offered: &DispatchableWorkflowTask,
+        forwarded: bool,
+    ) -> Result<(PolledWorkflowTaskTarget, WorkflowStartRouting)> {
+        let state = &prepared.state;
+        let registry = self
+            .worker_deployment_registry
+            .read()
+            .expect("deployment registry lock poisoned")
+            .clone();
+        let registry = if forwarded && state.deployment.is_none() {
+            if let Some(registry) = registry {
+                let preferred = state
+                    .effective_deployment()
+                    .map(|version| version.deployment_name.as_str())
+                    .or(state.worker_deployment_name.as_deref());
+                Some(
+                    registry
+                        .workflow_task_routing_config(
+                            state.namespace_id,
+                            &state.task_queue.0,
+                            preferred,
+                        )
+                        .await?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let routing = WorkflowStartRouting {
+            registry,
+            stored: self
+                .load_worker_deployment_routing_config(state, &offered.queue)
+                .await?,
+        };
+        let target = resolve_start_target(
+            &prepared.state,
+            prepared.history_size_bytes,
+            self.execution_home(&prepared.state),
+            offered,
+            forwarded,
+            &routing,
+        )?;
+        Ok((target, routing))
     }
 
     pub(super) async fn load_worker_deployment_routing_config(
@@ -921,21 +1128,7 @@ where
         state: &WorkflowState,
         queue: &QueueKey,
     ) -> Result<StoredRoutingConfig> {
-        let Some(repository) = &self.worker_deployment_repository else {
-            return Ok(StoredRoutingConfig::default());
-        };
-        let Some(deployment_name) = routing_deployment_name(state, queue) else {
-            return Ok(StoredRoutingConfig::default());
-        };
-        let key = DeploymentKey {
-            namespace_id: state.namespace_id,
-            deployment_name,
-        };
-        Ok(repository
-            .load_deployment(&key)
-            .await?
-            .map(|record| record.routing_config)
-            .unwrap_or_default())
+        load_start_routing_config(self.worker_deployment_repository.as_deref(), state, queue).await
     }
 
     async fn prepare_continue_as_new_versioning(
@@ -952,7 +1145,7 @@ where
                     task_queue,
                     initial_versioning_behavior,
                     ..
-                } = command
+                } = command.semantic_command()
                 else {
                     return None;
                 };
@@ -1033,7 +1226,7 @@ where
         if let WorkflowCommand::ContinueAsNew {
             successor_versioning_info: slot,
             ..
-        } = &mut commands[command_index]
+        } = commands[command_index].semantic_command_mut()
         {
             *slot = successor_versioning_info;
         }
@@ -1052,6 +1245,18 @@ where
         &self,
         req: WorkflowTaskCompletedRequest,
     ) -> Result<CommitResult> {
+        Ok(self.complete_workflow_task_with_result(req).await?.commit)
+    }
+
+    /// Complete and return the successor started in that same fenced commit.
+    /// Update rejection/acceptance processing finishes before exposing the result.
+    pub async fn complete_workflow_task_with_result(
+        &self,
+        req: WorkflowTaskCompletedRequest,
+    ) -> Result<WorkflowTaskCompletionOutcome> {
+        let inline_requested = req.inline_workflow_task.is_some();
+        let inline_identity = req.identity.clone();
+        let completed_seq = req.token.logical_seq;
         if let Err(error) = self.validate_workflow_task_token(&req.token).await {
             runtime_metrics::record_workflow_task_completed(OutcomeLabel::Rejected);
             return Err(error);
@@ -1070,6 +1275,44 @@ where
         // task — K7). Read now, before the commit processes the worker's
         // accept/reject commands (spec speculative-wft Req 9).
         let mut req = req;
+        // Resolve once outside the lane; OCC retries reuse this policy operand.
+        #[cfg(feature = "conformance")]
+        {
+            req.heartbeat.timeout = crate::conformance::workflow_task_heartbeat_timeout();
+        }
+        #[cfg(not(feature = "conformance"))]
+        {
+            req.heartbeat.timeout = tokeira_kernel::WORKFLOW_TASK_HEARTBEAT_TIMEOUT;
+        }
+
+        #[cfg(feature = "conformance")]
+        let eager_enabled =
+            crate::conformance::activity_eager_execution(self.enable_activity_eager_execution);
+        #[cfg(not(feature = "conformance"))]
+        let eager_enabled = self.enable_activity_eager_execution;
+        req.eager_activities.enabled = eager_enabled;
+        // Generate randomness before submission, never in the pure kernel or
+        // an OCC retry. Command payloads build the exact committed response
+        // without a scheduled-event read (workflow_task_completed_handler.go:594-615 @ v1.31.0).
+        let eager_commands: Vec<_> = req
+            .commands
+            .iter()
+            .filter_map(|command| match command.semantic_command() {
+                WorkflowCommand::ScheduleActivity {
+                    activity_id,
+                    request_eager_execution: true,
+                    ..
+                } => {
+                    let request_id = self.identities.next_uuid();
+                    req.eager_activities
+                        .request_ids
+                        .insert(activity_id.clone(), request_id);
+                    Some((command.semantic_command().clone(), request_id))
+                }
+                _ => None,
+            })
+            .collect();
+
         // Registry membership is mutable runtime state, so resolve it before
         // invoking the pure transition. The resulting decision is committed on
         // the predecessor close event and becomes the sole successor-start
@@ -1082,6 +1325,16 @@ where
             &mut req.commands,
         )
         .await?;
+        // Preparation can fail on storage reads. Leave update waiters registered
+        // until every required successor input is ready, so a retry can resolve them.
+        let (retry_continuation, cron_continuation, successor_plan) =
+            self.prepare_completion_successor(run_key, &req).await?;
+        if let Some(inline) = &mut req.inline_workflow_task {
+            // Like a poll start, read advice before submission and reuse it on
+            // OCC retries. Scope still uses the lane's authoritative run image.
+            let (_, stats) = self.repo.load_run_with_stats(run_key).await?;
+            inline.history_size_bytes = stats.history_size_bytes;
+        }
         req.delivered_update_ids = self.update_registry.sent_update_ids(run_key);
         // Rejections write NO history event (v1.31.0's
         // RejectWorkflowExecutionUpdate is a documented no-op), so the lane's
@@ -1118,38 +1371,6 @@ where
                     (failure, waiters)
                 })
                 .collect();
-        let cron_continuation = self.cron_continuation_for_completion(run_key, &req).await?;
-        // Retry is evaluated before cron (retry.go @ v1.31.0). The cron helper
-        // already declines when a retry policy is present on a FailWorkflow, so
-        // the two are mutually exclusive here; compute retry only when cron did
-        // not claim the completion.
-        let retry_continuation = if cron_continuation.is_none() {
-            self.retry_continuation_for_completion(run_key, &req)
-                .await?
-        } else {
-            None
-        };
-        // Capture the successor id before `req` moves into the command: a Retry
-        // continuation means the committed WorkflowExecutionFailed will carry
-        // this new_execution_run_id, and we must start that successor run after
-        // the predecessor's close commits (Req 2.2).
-        let retry_successor_run_id = match &retry_continuation {
-            Some(RetryContinuation::Retry { new_run_id }) => Some(*new_run_id),
-            _ => None,
-        };
-        // A cron completion/failure closes with its real outcome carrying this
-        // successor id; the runtime starts the cron successor after the close
-        // commits (the same derived-effect posture as the retry successor).
-        let cron_successor = cron_continuation.as_ref().map(|cron| {
-            (
-                cron.new_run_id,
-                cron.cron_schedule.clone(),
-                cron.input.clone(),
-            )
-        });
-        // Anchor the cron backoff on the completion time (`req.now`), captured before
-        // `req` moves into the command below.
-        let completion_now = req.now;
         // A server-decided failure of this completion is authored on behalf of
         // the same authenticated worker call. Preserve its edge-derived
         // principal before moving the request into the first kernel attempt.
@@ -1158,6 +1379,9 @@ where
         // The pure kernel receives concrete transition input and never reads
         // the conformance registry or retains configuration.
         req.limits = workflow_task_completion_limits();
+        if let Some(inline) = &mut req.inline_workflow_task {
+            inline.advice_policy = continue_as_new_advice_policy();
+        }
         let command = match (retry_continuation, cron_continuation) {
             (Some(retry_continuation), _) => Command::WorkflowTaskCompletedWithRetry {
                 request: req,
@@ -1169,26 +1393,38 @@ where
             },
             (None, None) => Command::WorkflowTaskCompleted(req),
         };
-        let result = self.submit_for_owned_shard(run_key, command).await;
+        let result = self
+            .submit_for_owned_shard_with_successor(run_key, command, successor_plan)
+            .await;
         // v1.31.0's invalid-command contract: the completion is discarded, the
         // WORKFLOW TASK is failed with the command's cause (persisted — unless
         // a transient attempt keeps failing on a non-UnhandledCommand cause,
         // which is dropped to time out instead), and the completion call
         // errors with INVALID_ARGUMENT carrying the cause message
         // (respondworkflowtaskcompleted/api.go:455-485,739-742).
-        if let Err(error) = &result
-            && let Some(crate::lane::KernelRejected(
+        // A command over a size limit takes the same path and also terminates
+        // the workflow (`terminateWorkflow`, workflow_task_completed_handler.go:
+        // 1477-1491; api.go:489-510 @ v1.31.0; `workflow-task-command-limits`
+        // criterion 2.8).
+        let rejected_command = match result.as_ref().err().and_then(|error| error.downcast_ref()) {
+            Some(crate::lane::KernelRejected(
                 tokeira_kernel::Reject::InvalidCommandAttributes { cause, message },
-            )) = error.downcast_ref()
-        {
-            let cause = cause.clone();
+            )) => Some((cause.clone(), message.clone(), false)),
+            Some(crate::lane::KernelRejected(tokeira_kernel::Reject::CommandExceedsLimit {
+                cause,
+                message,
+            })) => Some((cause.clone(), Some(message.clone()), true)),
+            _ => None,
+        };
+        if let Some((cause, message, terminates)) = rejected_command {
             // The wire message mirrors `workflowTaskFailedCause.Message()`:
             // `"{cause}: {causeErr}"` when a cause error exists, the bare
             // cause name otherwise (workflow_task_completed_handler.go:
             // 1502-1510 @ v1.31.0). The same rendering is persisted as the
             // WFT-failed event's server failure
             // (`failure.NewServerFailure(wtFailedCause.Message(), false)`,
-            // respondworkflowtaskcompleted/api.go:1049-1059 @ v1.31.0).
+            // respondworkflowtaskcompleted/api.go:1049-1059 @ v1.31.0), and as
+            // the termination's reason.
             let wire_message = match message {
                 Some(cause_err) => format!("{}: {}", cause.as_str(), cause_err),
                 None => cause.as_str().to_string(),
@@ -1215,12 +1451,13 @@ where
                             failure_details: Some(server_failure_payload(&wire_message)),
                             worker_identity: completion_identity,
                             request: failure_request.clone(),
-                            now: OffsetDateTime::now_utc(),
+                            now: self.clock.now(),
                             reset_reapply: Vec::new(),
                             // Consulted only when a reset synthesizes a started
                             // event; a worker-reported failure never does.
                             history_size_bytes: 0,
                             advice_policy: continue_as_new_advice_policy(),
+                            terminate_reason: terminates.then(|| wire_message.clone()),
                         }),
                     )
                     .await
@@ -1230,19 +1467,6 @@ where
                     run_key = ?run_key,
                     "failed to persist WFT failure for invalid command"
                 );
-            }
-            // The workflow tried to close and bounced off buffered events:
-            // while the RETRY WFT is started, new signals are rejected with
-            // WorkflowClosing. Set only after the WFT-failed persist so a
-            // concurrent signal cannot be rejected while the OLD attempt
-            // still shows as started — v1.31.0 sets `workflowCloseAttempted`
-            // atomically with the UNHANDLED_COMMAND failure event
-            // (workflow_task_state_machine.go:924-928).
-            if is_unhandled_command {
-                self.close_attempt_tracking
-                    .lock()
-                    .expect("close-attempt tracking lock")
-                    .insert(run_key);
             }
             return Err(crate::errors::InvalidWorkflowCommand {
                 message: wire_message,
@@ -1300,12 +1524,13 @@ where
                             failure_details: Some(server_failure_payload(&persisted_message)),
                             worker_identity: completion_identity,
                             request: failure_request,
-                            now: OffsetDateTime::now_utc(),
+                            now: self.clock.now(),
                             reset_reapply: Vec::new(),
                             // Consulted only when a reset synthesizes a started
                             // event; a worker-reported failure never does.
                             history_size_bytes: 0,
                             advice_policy: continue_as_new_advice_policy(),
+                            terminate_reason: None,
                         }),
                     )
                     .await
@@ -1323,14 +1548,6 @@ where
         }
         match &result {
             Ok(CommitResult::Applied { .. } | CommitResult::Duplicate) => {
-                // A successfully completed WFT means the workflow observed the
-                // buffered events and moved on — a stale close-attempt must not
-                // keep rejecting signals (v1.31.0's volatile bit dies with the
-                // reloaded mutable state).
-                self.close_attempt_tracking
-                    .lock()
-                    .expect("close-attempt tracking lock")
-                    .remove(&run_key);
                 // The consecutive-problem count and its derived search
                 // attribute clear inside the kernel's completion transition
                 // (`workflow_task_state_machine.go:838-846 @ v1.31.0`).
@@ -1369,37 +1586,77 @@ where
                 runtime_metrics::record_workflow_task_completed(OutcomeLabel::Failure);
             }
         }
-        // Start the attempt-N+1 successor once the predecessor's Failed-with-retry
-        // close is durable. The successor start is a derived effect of the
-        // authoritative close: if it fails, the predecessor close still stands
-        // (Req 2.2.3), mirroring the continue-as-new successor posture. The
-        // successor run id is fixed by the committed new_execution_run_id, so a
-        // re-drive is idempotent on the derived run key.
-        if let (Ok(CommitResult::Applied { .. }), Some(new_run_id)) =
-            (&result, retry_successor_run_id)
-            && let Err(error) = self.start_retry_successor(run_key, new_run_id).await
+        let commit = result?;
+        let workflow_task = match &commit {
+            CommitResult::Applied { new_state }
+                if inline_requested
+                    && new_state
+                        .pending_workflow_task
+                        .as_ref()
+                        .is_some_and(|pending| {
+                            pending.logical_seq != completed_seq
+                                && pending.started_event_id.is_some()
+                        }) =>
+            {
+                let mut started = self
+                    .started_workflow_task_from_state(new_state, true, inline_identity)
+                    .await?;
+                if let Some(version) = new_state.effective_deployment() {
+                    started.origin.deployment =
+                        tokeira_types::DeploymentId(version.deployment_name.clone());
+                    started.origin.build_id = tokeira_types::BuildId(version.build_id.clone());
+                }
+                Some(started)
+            }
+            _ => None,
+        };
+        let mut activity_tasks = Vec::new();
+        if let CommitResult::Applied { new_state } = &commit
+            && !eager_commands.is_empty()
         {
-            tracing::error!(
-                ?error,
-                predecessor_run_key = ?run_key,
-                "failed to start workflow retry successor",
-            );
+            let epoch = self.current_shard_epoch(new_state).await?;
+            for (command, request_id) in eager_commands {
+                if let WorkflowCommand::ScheduleActivity {
+                    activity_id,
+                    input,
+                    header,
+                    ..
+                } = command
+                    && let Some(receipt) = new_state.activity_start_receipts.get(&activity_id)
+                    && receipt.request_id == request_id
+                    && let Some(activity) = new_state.activities.get(&activity_id)
+                {
+                    let mut task =
+                        super::activity::activity_dispatch_task(run_key, new_state, activity);
+                    task.queue = receipt.selected_queue.clone();
+                    task.dispatch_revision = receipt.dispatch_revision;
+                    let scheduled = super::activity::ActivitySchedule {
+                        input,
+                        header,
+                        scheduled_time: activity.scheduled_at,
+                        // v1.31.0 normalizes command attributes before its eager
+                        // response reads them (command_attr_validator.go:112-131;
+                        // workflow_task_completed_handler.go:605-608 @ v1.31.0).
+                        schedule_to_close_timeout: activity.schedule_to_close_timeout,
+                        start_to_close_timeout: activity.start_to_close_timeout,
+                        heartbeat_timeout: activity.heartbeat_timeout,
+                    };
+                    let mut response = super::activity::activity_start_response(
+                        new_state, activity, &task, &scheduled, epoch, false,
+                    );
+                    // Eager dispatch sends the activity's own priority; ordinary
+                    // starts inherit workflow fields (workflow_task_completed_handler.go:614;
+                    // recordactivitytaskstarted/api.go:147 @ v1.31.0).
+                    response.priority = activity.priority.clone();
+                    activity_tasks.push(response);
+                }
+            }
         }
-        // Start the cron successor once the predecessor's real-outcome close is
-        // durable — same derived-effect posture as retry.
-        if let (Ok(CommitResult::Applied { .. }), Some((new_run_id, cron_schedule, input))) =
-            (&result, cron_successor)
-            && let Err(error) = self
-                .start_cron_successor(run_key, new_run_id, cron_schedule, input, completion_now)
-                .await
-        {
-            tracing::error!(
-                ?error,
-                predecessor_run_key = ?run_key,
-                "failed to start workflow cron successor",
-            );
-        }
-        result
+        Ok(WorkflowTaskCompletionOutcome {
+            commit,
+            workflow_task,
+            activity_tasks,
+        })
     }
 
     /// `RespondWorkflowTaskFailed`: route on the reported cause.
@@ -1448,6 +1705,7 @@ where
                 // worker-reported failure never does.
                 history_size_bytes: 0,
                 advice_policy: continue_as_new_advice_policy(),
+                terminate_reason: None,
             })
         };
         // The consecutive-problem accumulator advances inside the kernel's
@@ -1459,61 +1717,112 @@ where
         self.submit_for_owned_shard(run_key, command).await
     }
 
-    async fn cron_continuation_for_completion(
+    /// Select once before submission; original history and the clock survive lane OCC retries.
+    async fn prepare_completion_successor(
         &self,
         run_key: RunKey,
         req: &WorkflowTaskCompletedRequest,
-    ) -> Result<Option<CronContinuation>> {
-        let closes_for_cron = req.commands.iter().any(|command| {
-            matches!(command, WorkflowCommand::CompleteWorkflow { .. })
-                || matches!(command, WorkflowCommand::FailWorkflow { .. })
-        });
-        if !closes_for_cron {
-            return Ok(None);
+    ) -> Result<(
+        Option<RetryContinuation>,
+        Option<CronContinuation>,
+        Option<SuccessorPlan>,
+    )> {
+        let close = req
+            .commands
+            .iter()
+            .map(WorkflowCommand::semantic_command)
+            .find(|command| {
+                matches!(
+                    command,
+                    WorkflowCommand::CompleteWorkflow { .. }
+                        | WorkflowCommand::FailWorkflow { .. }
+                        | WorkflowCommand::ContinueAsNew { .. }
+                        | WorkflowCommand::CancelWorkflow { .. }
+                )
+            });
+        if !matches!(
+            close,
+            Some(
+                WorkflowCommand::CompleteWorkflow { .. }
+                    | WorkflowCommand::FailWorkflow { .. }
+                    | WorkflowCommand::ContinueAsNew { .. }
+            )
+        ) {
+            return Ok((None, None, None));
         }
-
         let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
-            return Ok(None);
+            return Ok((None, None, None));
         };
-        if state.retry_policy.is_some()
-            && req
-                .commands
-                .iter()
-                .any(|command| matches!(command, WorkflowCommand::FailWorkflow { .. }))
-        {
-            return Ok(None);
+        let started = Box::new(load_started_event_inputs(&*self.repo, run_key).await?);
+        if matches!(close, Some(WorkflowCommand::ContinueAsNew { .. })) {
+            return Ok((
+                None,
+                None,
+                Some(SuccessorPlan::ContinueAsNew {
+                    links: started.links,
+                }),
+            ));
         }
-
-        let start_event = self.repo.read_history(run_key, 0, 1).await?;
-        let (input, cron_schedule) = match start_event.first().map(|event| &event.kind) {
-            Some(HistoryEventKind::WorkflowExecutionStarted {
-                input,
-                cron_schedule: Some(cron_schedule),
-                ..
-            })
-            | Some(HistoryEventKind::WorkflowExecutionStartedV2 {
-                input,
-                cron_schedule: Some(cron_schedule),
-                ..
-            }) => (input, cron_schedule),
-            _ => return Ok(None),
+        // Retry precedes cron even when a policy exists. A declined retry is
+        // still the failed event's RetryState (workflow_task_completed_handler.go:
+        // 779-809 @ v1.31.0), not proof that the chain ends.
+        let retry = if matches!(close, Some(WorkflowCommand::FailWorkflow { .. })) {
+            self.retry_continuation_for_completion(&state, req)
+        } else {
+            None
         };
-        if cron_schedule.is_empty() {
-            return Ok(None);
+        if matches!(retry, Some(RetryContinuation::Retry { .. })) {
+            let policy = state
+                .retry_policy
+                .as_ref()
+                .expect("selected retry requires a policy");
+            let timing = SuccessorTiming {
+                now: req.now,
+                backoff: retry_backoff(policy, state.attempt),
+            };
+            return Ok((
+                retry,
+                None,
+                Some(SuccessorPlan::Retry {
+                    started,
+                    timing,
+                    cause: SuccessorCause::WorkflowTask,
+                }),
+            ));
         }
-
-        // Temporal's cron close path creates the successor immediately but
-        // records a first-WFT backoff on that successor
-        // (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1383`,
-        // `service/history/workflow/mutable_state_impl.go:2601 @ v1.31.0`).
-        // Runtime owns the wall-clock cron calculation; kernel owns the
-        // durable event that makes the successor replayable.
-        Ok(Some(CronContinuation {
-            new_run_id: RunId::new(),
-            first_workflow_task_backoff: cron_initial_backoff(cron_schedule, req.now)?,
-            input: input.clone(),
-            cron_schedule: cron_schedule.clone(),
-        }))
+        if let Some(schedule) = started.cron_schedule.as_deref().filter(|s| !s.is_empty()) {
+            let scheduled_time = deadline_after(
+                state.started_at,
+                state.workflow_start_delay.unwrap_or(Duration::ZERO),
+            );
+            let backoff =
+                crate::schedule::cron_backoff_for_next_schedule(schedule, scheduled_time, req.now)?;
+            let failure_retry_state = match retry {
+                Some(RetryContinuation::Terminal { retry_state }) => retry_state,
+                _ => RetryState::RetryPolicyNotSet,
+            };
+            let cron = CronContinuation {
+                failure_retry_state,
+                new_run_id: RunId(self.identities.next_uuid()),
+                first_workflow_task_backoff: backoff,
+                input: started.input.clone(),
+                cron_schedule: schedule.to_owned(),
+            };
+            let timing = SuccessorTiming {
+                now: req.now,
+                backoff,
+            };
+            return Ok((
+                None,
+                Some(cron),
+                Some(SuccessorPlan::Cron {
+                    started,
+                    timing,
+                    cause: SuccessorCause::WorkflowTask,
+                }),
+            ));
+        }
+        Ok((retry, None, None))
     }
 
     /// Evaluate the workflow retry decision for a WFT completion that fails the
@@ -1525,208 +1834,58 @@ where
     /// Mirrors `service/history/workflow/retry.go:32-116` +
     /// `mutable_state_impl.go:1630 @ v1.31.0`: a run with a retry policy retries on
     /// failure unless the failure is non-retryable, the maximum attempts are
-    /// reached, or the successor's first attempt would begin at/after the
+    /// reached, or the successor's first attempt would begin strictly after the
     /// workflow-execution deadline. The evaluation (failure decoding, wall clock,
     /// backoff) is a runtime concern; the kernel only records the outcome (Req 2.1).
-    async fn retry_continuation_for_completion(
+    fn retry_continuation_for_completion(
         &self,
-        run_key: RunKey,
+        state: &WorkflowState,
         req: &WorkflowTaskCompletedRequest,
-    ) -> Result<Option<RetryContinuation>> {
-        let Some(failure) = req.commands.iter().find_map(|command| match command {
+    ) -> Option<RetryContinuation> {
+        let failure = req.commands.iter().find_map(|command| match command {
             WorkflowCommand::FailWorkflow { failure } => Some(failure.clone()),
             _ => None,
-        }) else {
-            return Ok(None);
-        };
-        let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
-            return Ok(None);
-        };
-        let Some(policy) = state.retry_policy.clone() else {
-            return Ok(None);
-        };
+        })?;
+        let policy = state.retry_policy.as_ref()?;
 
         if !workflow_failure_is_retryable(&failure, &policy.non_retryable_error_types) {
-            return Ok(Some(RetryContinuation::Terminal {
+            return Some(RetryContinuation::Terminal {
                 retry_state: RetryState::NonRetryableFailure,
-            }));
+            });
         }
         // `maximum_attempts == 0` means unlimited (v1.31.0 NoInterval semantics).
         if policy.maximum_attempts > 0 && state.attempt >= policy.maximum_attempts {
-            return Ok(Some(RetryContinuation::Terminal {
+            return Some(RetryContinuation::Terminal {
                 retry_state: RetryState::MaximumAttemptsReached,
-            }));
+            });
         }
-        // Execution-expiration cap: if the next attempt could not begin before the
-        // workflow-execution deadline, the chain ends as Timeout (retry.go). The
-        // deadline is anchored on the first run's start so it spans the whole chain.
-        let backoff = retry_backoff(&policy, state.attempt);
+        // The expiration is anchored on the first run's start, so it spans the
+        // whole chain. Equality permits retry (service/history/workflow/retry.go:109
+        // @ v1.31.0); checked addition keeps an overflowing next start after even
+        // the latest representable expiration instead of saturating into equality.
+        let backoff = retry_backoff(policy, state.attempt);
         if let Some(execution_timeout) = state.workflow_execution_timeout {
             let anchor = state.first_run_started_at.unwrap_or(state.started_at);
-            if req.now + backoff >= anchor + execution_timeout {
-                return Ok(Some(RetryContinuation::Terminal {
+            if req
+                .now
+                .checked_add(backoff)
+                .is_none_or(|next| next > deadline_after(anchor, execution_timeout))
+            {
+                return Some(RetryContinuation::Terminal {
                     retry_state: RetryState::Timeout,
-                }));
+                });
             }
         }
-        Ok(Some(RetryContinuation::Retry {
-            new_run_id: RunId::new(),
-        }))
-    }
-
-    /// Start the attempt-N+1 successor after a Failed-with-retry close commits.
-    ///
-    /// Mirrors the continue-as-new / cron successor start in `lane.rs`: the
-    /// successor inherits the run's type/queue/input/policy/timeouts, chains its
-    /// lineage (`continued_execution_run_id`, first-run identity), carries the
-    /// predecessor's failure as `continued_failure`, and delays its first workflow
-    /// task by the recomputed backoff. The original input re-runs on retry, read
-    /// from the run's `WorkflowExecutionStarted` event (the same source cron uses).
-    /// The successor start is submitted through the normal run-routing path so it
-    /// lands on the owning lane; `Duplicate` is treated as success because a
-    /// re-driven close mints the same derived run key (Req 2.2, 5.1.3).
-    async fn start_retry_successor(
-        &self,
-        predecessor_run_key: RunKey,
-        new_run_id: RunId,
-    ) -> Result<()> {
-        let LoadedRun::Existing(state) = self.repo.load_run(predecessor_run_key).await? else {
-            return Err(anyhow!("predecessor run not found for retry successor"));
-        };
-        let Some(policy) = state.retry_policy.clone() else {
-            return Err(anyhow!("retry successor requested without a retry policy"));
-        };
-        let start_event = self.repo.read_history(predecessor_run_key, 0, 1).await?;
-        let (input, started_versioning_info) = match start_event.first().map(|event| &event.kind) {
-            Some(HistoryEventKind::WorkflowExecutionStarted {
-                input,
-                versioning_info,
-                ..
-            })
-            | Some(HistoryEventKind::WorkflowExecutionStartedV2 {
-                input,
-                versioning_info,
-                ..
-            }) => (input.clone(), versioning_info.as_ref()),
-            _ => (Payloads::default(), None),
-        };
-        let start_request = build_retry_successor_start(
-            &state,
-            started_versioning_info,
-            &policy,
-            input,
-            new_run_id,
-        );
-        let successor_run_key = start_request.run_key;
-        let shard_id = self.shard_id_for(successor_run_key).await;
-        match self
-            .submit(successor_run_key, Command::Start(start_request))
-            .await?
-        {
-            CommitResult::Applied { new_state } => {
-                if new_state.workflow_execution_timeout.is_some()
-                    || new_state.workflow_run_timeout.is_some()
-                {
-                    self.workflow_timeout_tracking.insert(WorkflowTimeoutEntry {
-                        run_key: new_state.run_key,
-                        shard_id,
-                        workflow_execution_timeout: new_state.workflow_execution_timeout,
-                        workflow_run_timeout: new_state.workflow_run_timeout,
-                        started_at: new_state.started_at,
-                        workflow_start_delay: new_state.workflow_start_delay,
-                        first_run_started_at: new_state.first_run_started_at,
-                        has_retry_policy: new_state.retry_policy.is_some(),
-                    });
-                }
-                Ok(())
-            }
-            CommitResult::Duplicate => Ok(()),
-            CommitResult::Conflict { reason } => {
-                Err(anyhow!("retry successor start conflicted: {reason}"))
-            }
-            CommitResult::CurrentExecutionConflict {
-                existing_run_key, ..
-            } => Err(anyhow!(
-                "retry successor current-execution conflict: {existing_run_key:?}"
-            )),
-        }
-    }
-
-    /// Start the cron successor after a cron run's real-outcome close commits
-    /// (complete / fail). The successor carries the predecessor's failure (if it
-    /// failed) as `continued_failure` and the last SUCCESSFUL completion result:
-    /// a completion sets `close_result`, so it becomes the successor's
-    /// `last_completion_result`; a failure leaves `close_result` empty, so the
-    /// previously-carried result flows through instead. Derived-effect posture:
-    /// the close stands even if the successor start fails; `cron-successor:*` is
-    /// a deterministic request id so a re-drive dedupes.
-    async fn start_cron_successor(
-        &self,
-        predecessor_run_key: RunKey,
-        new_run_id: RunId,
-        cron_schedule: String,
-        input: Payloads,
-        now: OffsetDateTime,
-    ) -> Result<()> {
-        let LoadedRun::Existing(state) = self.repo.load_run(predecessor_run_key).await? else {
-            return Err(anyhow!("predecessor run not found for cron successor"));
-        };
-        let continued_failure = state.close_failure.clone();
-        let last_completion_result = state
-            .close_result
-            .clone()
-            .or_else(|| state.last_completion_result.clone());
-        let start_request = build_cron_successor_start(
-            &state,
-            cron_schedule,
-            input,
-            new_run_id,
-            now,
-            OffsetDateTime::now_utc(),
-            continued_failure,
-            last_completion_result,
-        )
-        .map_err(|error| anyhow!("invalid cron schedule on continuation: {error:?}"))?;
-        let successor_run_key = start_request.run_key;
-        let shard_id = self.shard_id_for(successor_run_key).await;
-        match self
-            .submit(successor_run_key, Command::Start(start_request))
-            .await?
-        {
-            CommitResult::Applied { new_state } => {
-                if new_state.workflow_execution_timeout.is_some()
-                    || new_state.workflow_run_timeout.is_some()
-                {
-                    self.workflow_timeout_tracking.insert(WorkflowTimeoutEntry {
-                        run_key: new_state.run_key,
-                        shard_id,
-                        workflow_execution_timeout: new_state.workflow_execution_timeout,
-                        workflow_run_timeout: new_state.workflow_run_timeout,
-                        started_at: new_state.started_at,
-                        workflow_start_delay: new_state.workflow_start_delay,
-                        first_run_started_at: new_state.first_run_started_at,
-                        has_retry_policy: new_state.retry_policy.is_some(),
-                    });
-                }
-                Ok(())
-            }
-            CommitResult::Duplicate => Ok(()),
-            CommitResult::Conflict { reason } => {
-                Err(anyhow!("cron successor start conflicted: {reason}"))
-            }
-            CommitResult::CurrentExecutionConflict {
-                existing_run_key, ..
-            } => Err(anyhow!(
-                "cron successor current-execution conflict: {existing_run_key:?}"
-            )),
-        }
+        Some(RetryContinuation::Retry {
+            new_run_id: RunId(self.identities.next_uuid()),
+        })
     }
 
     /// Atomically transition a polled workflow task into the Started state.
-    async fn start_polled_workflow_task(
+    pub(super) async fn start_polled_workflow_task(
         &self,
         offered: DispatchableWorkflowTask,
-        entered_at: tokio::time::Instant,
+        stamp: crate::broker::WorkflowOfferStamp,
         worker_identity: WorkerIdentity,
     ) -> Result<StartedWorkflowTask> {
         let span = tracing::info_span!(
@@ -1738,10 +1897,42 @@ where
             tokeira.workflow_task_sequence = offered.logical_seq.0,
             tokeira.attempt = tracing::field::Empty,
         );
-        let result = self
-            .start_polled_workflow_task_inner(offered, entered_at, worker_identity)
+        let offer_key = (offered.run_key, offered.logical_seq);
+        let entered_at = stamp.entered_at;
+        let result = if stamp
+            .cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.is_cancelled())
+        {
+            // Retirement is not an authoritative stale result: preserve the poll's
+            // retry budget, including zero-wait polls, before handing off the start.
+            Err(crate::RetryableWorkflowTaskStart(
+                "queue-home offer retired before its start was handed over".into(),
+            )
+            .into())
+        } else {
+            // Once invoked, the start belongs to the poll's context, not the queue
+            // acquisition. Racing retirement here can discard a committed start
+            // and strand the task until its timeout (service/matching/matching_engine.go
+            // @ v1.31.0, recordWorkflowTaskStarted).
+            self.route_polled_workflow_task(
+                offered,
+                stamp.execution_home,
+                entered_at,
+                worker_identity,
+            )
             .instrument(span.clone())
-            .await;
+            .await
+        };
+        // Ambiguous failures and cancelled futures keep only the bounded lease.
+        // A late outcome cannot remove a replacement admitted after that lease.
+        if result.is_ok()
+            || result.as_ref().is_err_and(|error| {
+                is_stale_workflow_task_start(error) || is_withdrawn_workflow_task_start(error)
+            })
+        {
+            self.broker.finish_offer(offer_key, entered_at).await;
+        }
         if let Ok(started) = &result {
             span.record("tokeira.workflow_id", started.workflow_id.0.as_str());
             span.record("tokeira.run_id", started.run_id.0.to_string());
@@ -1750,13 +1941,121 @@ where
         result
     }
 
+    async fn route_polled_workflow_task(
+        &self,
+        offered: DispatchableWorkflowTask,
+        execution_home: Option<ShardId>,
+        entered_at: tokio::time::Instant,
+        worker: WorkerIdentity,
+    ) -> Result<StartedWorkflowTask> {
+        // Normal offers carry a volatile home from committed publication or the
+        // dispatch row. Legacy/speculative callers retain their existing resolver.
+        if let Some(home) = execution_home {
+            let local = self
+                .shard_owner
+                .read()
+                .expect("shard owner lock poisoned")
+                .is_active(home);
+            if !local {
+                let starter = self
+                    .task_starter
+                    .read()
+                    .expect("workflow starter lock poisoned")
+                    .clone();
+                if let Some(starter) = starter {
+                    return starter.start(home, offered, worker).await;
+                }
+            }
+        }
+        let prepared = self
+            .prepare_workflow_start_scoped(
+                offered.run_key,
+                if execution_home.is_some() {
+                    "execution-owner/preparation"
+                } else {
+                    "queue-home/resolve"
+                },
+            )
+            .await?;
+        let (target, _) = self
+            .resolve_prepared_start(&prepared, &offered, false)
+            .await?;
+        if execution_home.is_some_and(|home| home != target.home) {
+            return Err(crate::WorkflowOfferRejected.into());
+        }
+        let local = self
+            .shard_owner
+            .read()
+            .expect("shard owner lock poisoned")
+            .is_active(target.home);
+        if !local {
+            let starter = self
+                .task_starter
+                .read()
+                .expect("workflow starter lock poisoned")
+                .clone();
+            if let Some(starter) = starter {
+                return starter.start(target.home, offered, worker).await;
+            }
+        }
+        self.start_polled_workflow_task_inner(offered, entered_at, worker, target, None)
+            .await
+    }
+
+    /// Start an offer received from another queue home. The receiver authorizes
+    /// the poll first; this method validates run identity and admits only a local
+    /// serving home. It never forwards, even when its placement route is stale.
+    pub async fn start_forwarded_workflow_task(
+        &self,
+        offered: DispatchableWorkflowTask,
+        worker: WorkerIdentity,
+    ) -> Result<StartedWorkflowTask> {
+        let prepared = self.prepare_workflow_start(offered.run_key).await?;
+        self.start_prepared_workflow_task(prepared, offered, worker)
+            .await
+    }
+
+    /// Consume the owner-local image after edge authorization and envelope checks.
+    /// The serving gate checks the state-derived home; the lane revalidates queue
+    /// and version decisions using routing inputs captured before submission.
+    pub async fn start_prepared_workflow_task(
+        &self,
+        prepared: PreparedWorkflowStart,
+        offered: DispatchableWorkflowTask,
+        worker: WorkerIdentity,
+    ) -> Result<StartedWorkflowTask> {
+        self.ready().await?;
+        if prepared.state.run_key != offered.run_key {
+            return Err(crate::WorkflowOfferRejected.into());
+        }
+        let (target, routing) = self
+            .resolve_prepared_start(&prepared, &offered, true)
+            .await?;
+        let check = WorkflowStartCheck {
+            run_id: prepared.state.run_id,
+            normal_queue: prepared.state.task_queue,
+            offered: offered.clone(),
+            target: target.clone(),
+            routing,
+        };
+        self.start_polled_workflow_task_inner(
+            offered,
+            tokio::time::Instant::now(),
+            worker,
+            target,
+            Some(check),
+        )
+        .await
+    }
+
     async fn start_polled_workflow_task_inner(
         &self,
         offered: DispatchableWorkflowTask,
         entered_at: tokio::time::Instant,
         worker_identity: WorkerIdentity,
+        target: PolledWorkflowTaskTarget,
+        check: Option<WorkflowStartCheck>,
     ) -> Result<StartedWorkflowTask> {
-        let target = self.resolve_polled_workflow_task_target(&offered).await?;
         tracing::debug!(
             run_key = %offered.run_key.0,
             task_queue = %offered.queue.task_queue.0,
@@ -1782,11 +2081,11 @@ where
             pinned = target.resolved.pinned,
             "resolved worker deployment target for polled workflow task"
         );
-        let now = OffsetDateTime::now_utc();
+        let now = self.clock.now();
         let request = StartWorkflowTaskRequest {
             logical_seq: offered.logical_seq,
             worker_identity: worker_identity.clone(),
-            request_id: uuid::Uuid::new_v4().to_string(),
+            request_id: self.identities.next_uuid().to_string(),
             history_size_bytes: target.history_size_bytes,
             advice_policy: continue_as_new_advice_policy(),
             deployment_transition: target.deployment_transition.clone(),
@@ -1800,7 +2099,11 @@ where
             now,
         };
         let result = match self
-            .submit(offered.run_key, Command::WorkflowTaskStarted(request))
+            .submit_workflow_task_start(
+                offered.run_key,
+                Command::WorkflowTaskStarted(request),
+                check,
+            )
             .await
         {
             Ok(result) => result,
@@ -1852,23 +2155,8 @@ where
             logical_seq: pending.logical_seq,
             started_event_id,
             attempt: pending.attempt,
-            shard_epoch: self.current_shard_epoch(new_state.run_key).await?,
+            shard_epoch: self.current_shard_epoch(&new_state).await?,
         };
-        let shard_id = self.shard_id_for(new_state.run_key).await;
-        // A SPECULATIVE task's start-to-close is enforced by the precise
-        // in-memory timer the lane armed on this same WorkflowTaskStarted commit
-        // (spec speculative-wft R.2), so it is kept out of the coarse sweep.
-        if pending.task_type != tokeira_kernel::WorkflowTaskType::Speculative {
-            self.wft_timeout_tracking.insert(WftTimeoutEntry {
-                kind: WftTimeoutKind::StartToClose,
-                run_key: new_state.run_key,
-                shard_id,
-                logical_seq: pending.logical_seq,
-                started_event_id,
-                started_at: pending.started_at.unwrap_or(now),
-                workflow_task_timeout: new_state.workflow_task_timeout,
-            });
-        }
         self.delivery_metrics
             .record_latency(&offered.queue, entered_at.elapsed());
 
@@ -1891,12 +2179,14 @@ where
             WorkerTaskClass::Workflow,
         );
         Ok(StartedWorkflowTask {
+            scheduled_task_queue: new_state.current_workflow_task_queue().clone(),
             advice: pending.advice.clone(),
             run_key: new_state.run_key,
             run_id: new_state.run_id,
             workflow_id: new_state.workflow_id,
             task_queue: new_state.task_queue,
             previous_started_event_id: new_state.previous_started_event_id,
+            last_event_id_at_start: new_state.last_event_id,
             is_sticky_match,
             scheduled_time: pending.scheduled_at,
             started_time: pending.started_at.unwrap_or(now),
@@ -1915,66 +2205,149 @@ where
         is_sticky_match: bool,
         worker_identity: WorkerIdentity,
     ) -> Result<StartedWorkflowTask> {
-        let pending = state
-            .pending_workflow_task
-            .clone()
-            .ok_or_else(|| anyhow!("workflow task missing after direct start"))?;
-        let started_event_id = pending
-            .started_event_id
-            .ok_or_else(|| anyhow!("direct-start workflow task missing started_event_id"))?;
-        let started_at = pending
-            .started_at
-            .ok_or_else(|| anyhow!("direct-start workflow task missing started_at"))?;
-        let token = WorkflowTaskToken {
-            run_key: state.run_key,
-            logical_seq: pending.logical_seq,
-            started_event_id,
-            attempt: pending.attempt,
-            shard_epoch: self.current_shard_epoch(state.run_key).await?,
-        };
-        let shard_id = self.shard_id_for(state.run_key).await;
-        // Speculative tasks use the precise in-memory timer (armed by the lane
-        // on the start commit), not the coarse sweep (spec speculative-wft R.2).
-        if pending.task_type != tokeira_kernel::WorkflowTaskType::Speculative {
-            self.wft_timeout_tracking.insert(WftTimeoutEntry {
-                kind: WftTimeoutKind::StartToClose,
-                run_key: state.run_key,
-                shard_id,
-                logical_seq: pending.logical_seq,
-                started_event_id,
-                started_at,
-                workflow_task_timeout: state.workflow_task_timeout,
-            });
-        }
-        let queue = QueueKey {
-            namespace_id: state.namespace_id,
-            task_queue: state.task_queue.clone(),
-            task_kind: TaskKind::Workflow,
-            deployment: state.deployment.clone(),
-            build_id: state.build_id.clone(),
-        };
-        Ok(StartedWorkflowTask {
-            advice: pending.advice.clone(),
-            run_key: state.run_key,
-            run_id: state.run_id,
-            workflow_id: state.workflow_id.clone(),
-            task_queue: state.task_queue.clone(),
-            previous_started_event_id: state.previous_started_event_id,
-            is_sticky_match,
-            scheduled_time: pending.scheduled_at,
-            started_time: started_at,
-            workflow_task_timeout: state.workflow_task_timeout,
-            worker_identity: worker_identity.clone(),
-            target_worker_deployment_version_changed: pending
-                .target_worker_deployment_version_changed,
-            token,
-            origin: WorkerTaskOrigin::from_queue_key(
-                &queue,
-                state.task_queue.clone(),
-                WorkerTaskClass::Workflow,
-            ),
-        })
+        let shard_epoch = self.current_shard_epoch(state).await?;
+        started_workflow_task(state, is_sticky_match, worker_identity, shard_epoch)
     }
+}
+
+// Pure revalidation uses the same captured routing inputs on every OCC attempt.
+fn resolve_start_target(
+    state: &WorkflowState,
+    history_size_bytes: i64,
+    home: ShardId,
+    offered: &DispatchableWorkflowTask,
+    forwarded: bool,
+    routing: &WorkflowStartRouting,
+) -> Result<PolledWorkflowTaskTarget> {
+    anyhow::ensure!(
+        state.namespace_id == offered.queue.namespace_id,
+        "offered workflow namespace differs from run identity"
+    );
+    if forwarded {
+        // The internal endpoint is reachable by authenticated workers too.
+        // An asserted offer cannot authorize another run's queue or version.
+        // Queue identity is immutable within a run; the start command fences
+        // a concurrent pending-task replacement by its incarnation.
+        let sticky_match = state.sticky.as_ref().is_some_and(|sticky| {
+            sticky.sticky_queue == offered.queue.task_queue
+                && offered.sticky_preferred.as_ref() == Some(&sticky.worker_identity)
+        });
+        if offered.queue.task_kind != TaskKind::Workflow
+            || (state.task_queue != offered.queue.task_queue && !sticky_match)
+        {
+            return Err(crate::WorkflowOfferRejected.into());
+        }
+        let (deployment, build_id) = if state.deployment.is_some() {
+            (state.deployment.clone(), state.build_id.clone())
+        } else {
+            let version = routing.registry.as_ref().and_then(|config| {
+                resolve_workflow_task_target_version(config, state).deployment_version
+            });
+            (
+                version
+                    .as_ref()
+                    .map(|v| DeploymentId(v.deployment_name.clone())),
+                version.map(|v| BuildId(v.build_id)),
+            )
+        };
+        if offered.queue.deployment != deployment || offered.queue.build_id != build_id {
+            return Err(crate::WorkflowOfferRejected.into());
+        }
+    }
+    let resolved = resolve_workflow_task_target_version(&routing.stored, state);
+    let routing_target = routing_config_target(&routing.stored, &state.workflow_id);
+    let speculative = state.pending_workflow_task.as_ref().is_some_and(|pending| {
+        pending.logical_seq == offered.logical_seq
+            && pending.task_type == tokeira_kernel::WorkflowTaskType::Speculative
+    });
+    let deployment_transition =
+        transition_for_polled_workflow_task(state, &resolved, &offered.queue, speculative);
+    Ok(PolledWorkflowTaskTarget {
+        home,
+        resolved,
+        deployment_transition,
+        routing_target,
+        history_size_bytes,
+    })
+}
+
+async fn load_start_routing_config(
+    repository: Option<&dyn WorkerDeploymentRepository>,
+    state: &WorkflowState,
+    queue: &QueueKey,
+) -> Result<StoredRoutingConfig> {
+    let Some(repository) = repository else {
+        return Ok(StoredRoutingConfig::default());
+    };
+    let Some(deployment_name) = routing_deployment_name(state, queue) else {
+        return Ok(StoredRoutingConfig::default());
+    };
+    let key = DeploymentKey {
+        namespace_id: state.namespace_id,
+        deployment_name,
+    };
+    Ok(repository
+        .load_deployment(&key)
+        .await?
+        .map(|record| record.routing_config)
+        .unwrap_or_default())
+}
+
+/// The workflow task `state` holds, started for `worker_identity`, as the poll it was started for
+/// receives it. `shard_epoch` is the epoch of the run's execution home: a start's first task handed to
+/// the poll its lane reserved, and an eager start's task returned inline, both carry it in their token.
+pub(crate) fn started_workflow_task(
+    state: &WorkflowState,
+    is_sticky_match: bool,
+    worker_identity: WorkerIdentity,
+    shard_epoch: ShardEpoch,
+) -> Result<StartedWorkflowTask> {
+    let pending = state
+        .pending_workflow_task
+        .clone()
+        .ok_or_else(|| anyhow!("workflow task missing after direct start"))?;
+    let started_event_id = pending
+        .started_event_id
+        .ok_or_else(|| anyhow!("direct-start workflow task missing started_event_id"))?;
+    let started_at = pending
+        .started_at
+        .ok_or_else(|| anyhow!("direct-start workflow task missing started_at"))?;
+    let token = WorkflowTaskToken {
+        run_key: state.run_key,
+        logical_seq: pending.logical_seq,
+        started_event_id,
+        attempt: pending.attempt,
+        shard_epoch,
+    };
+    let queue = QueueKey {
+        namespace_id: state.namespace_id,
+        task_queue: state.task_queue.clone(),
+        task_kind: TaskKind::Workflow,
+        deployment: state.deployment.clone(),
+        build_id: state.build_id.clone(),
+    };
+    Ok(StartedWorkflowTask {
+        scheduled_task_queue: state.current_workflow_task_queue().clone(),
+        advice: pending.advice.clone(),
+        run_key: state.run_key,
+        run_id: state.run_id,
+        workflow_id: state.workflow_id.clone(),
+        task_queue: state.task_queue.clone(),
+        previous_started_event_id: state.previous_started_event_id,
+        last_event_id_at_start: state.last_event_id,
+        is_sticky_match,
+        scheduled_time: pending.scheduled_at,
+        started_time: started_at,
+        workflow_task_timeout: state.workflow_task_timeout,
+        worker_identity: worker_identity.clone(),
+        target_worker_deployment_version_changed: pending.target_worker_deployment_version_changed,
+        token,
+        origin: WorkerTaskOrigin::from_queue_key(
+            &queue,
+            state.task_queue.clone(),
+            WorkerTaskClass::Workflow,
+        ),
+    })
 }
 
 /// Workflow-retry failure classification, mirroring `isRetryable`
@@ -2037,7 +2410,7 @@ pub(crate) fn retry_backoff(policy: &RetryPolicy, attempt: u32) -> Duration {
         Some(max) if max.as_seconds_f64() > 0.0 => seconds.min(max.as_seconds_f64()),
         _ => seconds,
     };
-    Duration::seconds_f64(capped.max(0.0))
+    Duration::saturating_seconds_f64(capped.max(0.0))
 }
 
 /// The server failure persisted on an invalid-command `WorkflowTaskFailed`
@@ -2059,17 +2432,36 @@ fn server_failure_payload(message: &str) -> Payload {
 
 /// Whether a failed workflow-task START means the polled broker entry is stale —
 /// the run's current pending task is a different one (superseded by a timeout
-/// reschedule), already started, or gone. Such a task is discarded and the poll
-/// retries rather than surfacing the error to the worker (Invariant I.1).
+/// reschedule), already started, gone, or paused. Such a task is discarded and
+/// the poll retries rather than surfacing the error to the worker (Invariant I.1).
+/// Pause invalidates pending offers in Temporal v1.31.0 too: see
+/// `ApplyWorkflowExecutionPausedEvent` in `service/history/workflow/mutable_state_impl.go`,
+/// the stamp check in `service/history/api/recordworkflowtaskstarted/api.go`, and
+/// `ObsoleteMatchingTask` handling in `service/matching/matching_engine.go`.
 fn is_stale_workflow_task_start(error: &anyhow::Error) -> bool {
+    error.is::<crate::WorkflowOfferRejected>()
+        || error
+            .downcast_ref::<crate::lane::KernelRejected>()
+            .is_some_and(|rejected| {
+                matches!(
+                    rejected.0,
+                    tokeira_kernel::Reject::WorkflowTaskSeqMismatch { .. }
+                        | tokeira_kernel::Reject::WorkflowTaskAlreadyStarted { .. }
+                        | tokeira_kernel::Reject::NoPendingWorkflowTask
+                        | tokeira_kernel::Reject::WorkflowPaused
+                )
+            })
+}
+
+fn is_withdrawn_workflow_task_start(error: &anyhow::Error) -> bool {
+    // Read-only discovery can race closure or retention. Matching discards
+    // NotFound and keeps polling (matching_engine.go:767-778 @ v1.31.0).
     error
         .downcast_ref::<crate::lane::KernelRejected>()
         .is_some_and(|rejected| {
             matches!(
                 rejected.0,
-                tokeira_kernel::Reject::WorkflowTaskSeqMismatch { .. }
-                    | tokeira_kernel::Reject::WorkflowTaskAlreadyStarted { .. }
-                    | tokeira_kernel::Reject::NoPendingWorkflowTask
+                tokeira_kernel::Reject::MissingRun | tokeira_kernel::Reject::RunClosed(_)
             )
         })
 }
@@ -2080,15 +2472,17 @@ fn is_stale_workflow_task_start(error: &anyhow::Error) -> bool {
 /// chain, timer_queue_active_task_executor.go:713-796 @ v1.31.0). The
 /// successor inherits type/queue/input/policy/timeouts, chains its lineage
 /// (`continued_execution_run_id`, first-run identity), and delays its first
-/// workflow task by the recomputed backoff.
+/// workflow task by the selected backoff, raised to the shared minimum interval.
+/// Immutable metadata and the delay-evaluation clock were captured before lane submission.
 pub(crate) fn build_retry_successor_start(
     state: &tokeira_kernel::WorkflowState,
-    started_versioning_info: Option<&WorkflowVersioningInfo>,
+    started: &SuccessorStartedEvent,
     policy: &tokeira_types::RetryPolicy,
-    input: Payloads,
     new_run_id: RunId,
+    timing: SuccessorTiming,
+    continued_failure: Option<Payload>,
+    last_completion_result: Option<Payloads>,
 ) -> StartRequest {
-    let backoff = retry_backoff(policy, state.attempt);
     let successor_run_key = RunKey::derive(state.namespace_id, &state.workflow_id, new_run_id);
     // Chain origin propagates so execution-level timeouts and lineage queries
     // span the whole retry chain, not just this hop.
@@ -2100,7 +2494,8 @@ pub(crate) fn build_retry_successor_start(
     } else {
         (None, None)
     };
-    let inherited_versioning_info = retry_successor_versioning_info(state, started_versioning_info);
+    let inherited_versioning_info =
+        retry_successor_versioning_info(state, started.versioning_info.as_ref());
     StartRequest {
         run_key: successor_run_key,
         advice_policy: continue_as_new_advice_policy(),
@@ -2112,16 +2507,16 @@ pub(crate) fn build_retry_successor_start(
         deployment: state.deployment.clone(),
         build_id: state.build_id.clone(),
         versioning_override: state.versioning_override().cloned(),
-        workflow_start_delay: Some(backoff),
+        workflow_start_delay: timing.minimum_backoff(state),
         completion_callbacks: state.completion_callbacks.clone(),
         user_metadata: state.user_metadata.clone(),
-        links: Vec::new(),
+        links: started.links.clone(),
         on_conflict_options: None,
         priority: state.priority.clone(),
-        input,
-        header: None,
-        memo: state.memo.clone(),
-        search_attributes: state.search_attributes.clone(),
+        input: started.input.clone(),
+        header: started.header.clone(),
+        memo: started.memo.clone(),
+        search_attributes: started.search_attributes.clone(),
         workflow_execution_timeout: state.workflow_execution_timeout,
         workflow_run_timeout: state.workflow_run_timeout,
         workflow_task_timeout: state.workflow_task_timeout,
@@ -2146,8 +2541,8 @@ pub(crate) fn build_retry_successor_start(
         root_workflow_id,
         root_run_id,
         original_execution_run_id: Some(state.original_execution_run_id.unwrap_or(state.run_id)),
-        continued_failure: state.close_failure.clone(),
-        last_completion_result: state.close_result.clone(),
+        continued_failure,
+        last_completion_result,
         first_run_started_at,
         request: RequestContext {
             // Deterministic request id keyed on (predecessor, successor) so a
@@ -2159,11 +2554,11 @@ pub(crate) fn build_retry_successor_start(
             )),
             caller_identity: None,
             principal: None,
-            received_at: OffsetDateTime::now_utc(),
+            received_at: timing.now,
         },
-        now: OffsetDateTime::now_utc(),
+        now: timing.now,
         client_cron_schedule: None,
-        cron_schedule: None,
+        cron_schedule: started.cron_schedule.clone(),
         eager_execution_accepted: false,
         reserved_poller_identity: None,
         inherited_versioning_info,
@@ -2222,9 +2617,12 @@ fn retry_successor_versioning_info(
 /// workflow run timeout surfaces to the workflow-failure layer as
 /// `TIMEOUT_TYPE_START_TO_CLOSE` (retry.go / mutable_state_impl.go @ v1.31.0).
 pub(crate) fn workflow_run_timeout_failure() -> tokeira_types::Payload {
-    use tokeira_proto::failure::{Failure, TimeoutFailureInfo, failure::FailureInfo};
     tokeira_proto::conversions::common::failure_to_payload(&Failure {
         message: "workflow timeout".to_string(),
+        // Retry and cron successors receive NewTimeoutFailure's server origin
+        // (service/history/timer_queue_active_task_executor.go:680,743-753;
+        // common/failure/failure.go:36-46 @ v1.31.0).
+        source: "Server".into(),
         failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
             timeout_type: tokeira_proto::enums::TimeoutType::StartToClose as i32,
             ..Default::default()
@@ -2242,24 +2640,15 @@ pub(crate) fn workflow_run_timeout_failure() -> tokeira_types::Payload {
 /// inherits the chain deadline + parent linkage, and it carries the caller-
 /// supplied `continued_failure` (the run's failure / timeout, so `GetLastError`
 /// reports it) and `last_completion_result` (the last SUCCESSFUL result).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_cron_successor_start(
     state: &tokeira_kernel::WorkflowState,
-    cron_schedule: String,
-    input: Payloads,
+    cron_schedule: &str,
+    started: &SuccessorStartedEvent,
     new_run_id: RunId,
-    now: OffsetDateTime,
-    execution_started_at: OffsetDateTime,
+    timing: SuccessorTiming,
     continued_failure: Option<tokeira_types::Payload>,
     last_completion_result: Option<Payloads>,
-) -> Result<StartRequest, crate::schedule::ScheduleError> {
-    // v1.31.0 anchors the next cron fire on the CLOSING run's scheduled (execution)
-    // time and rounds up to the next whole second, so a run that outlived one or more
-    // intervals still lands on the schedule's phase rather than `now + interval`
-    // (`common/backoff/cron.go` `GetBackoffForNextSchedule`).
-    let scheduled_time = state.started_at + state.workflow_start_delay.unwrap_or(Duration::ZERO);
-    let backoff =
-        crate::schedule::cron_backoff_for_next_schedule(&cron_schedule, scheduled_time, now)?;
+) -> StartRequest {
     let successor_run_key = RunKey::derive(state.namespace_id, &state.workflow_id, new_run_id);
     let first_execution_run_id = Some(state.first_execution_run_id.unwrap_or(state.run_id));
     let first_run_started_at = Some(state.first_run_started_at.unwrap_or(state.started_at));
@@ -2268,7 +2657,7 @@ pub(crate) fn build_cron_successor_start(
     } else {
         (None, None)
     };
-    Ok(StartRequest {
+    StartRequest {
         run_key: successor_run_key,
         advice_policy: continue_as_new_advice_policy(),
         namespace_id: state.namespace_id,
@@ -2279,16 +2668,16 @@ pub(crate) fn build_cron_successor_start(
         deployment: state.deployment.clone(),
         build_id: state.build_id.clone(),
         versioning_override: state.versioning_override().cloned(),
-        workflow_start_delay: Some(backoff),
+        workflow_start_delay: timing.minimum_backoff(state),
         completion_callbacks: state.completion_callbacks.clone(),
         user_metadata: state.user_metadata.clone(),
-        links: Vec::new(),
+        links: started.links.clone(),
         on_conflict_options: None,
         priority: state.priority.clone(),
-        input,
-        header: None,
-        memo: state.memo.clone(),
-        search_attributes: state.search_attributes.clone(),
+        input: started.input.clone(),
+        header: started.header.clone(),
+        memo: started.memo.clone(),
+        search_attributes: started.search_attributes.clone(),
         workflow_execution_timeout: state.workflow_execution_timeout,
         workflow_run_timeout: state.workflow_run_timeout,
         workflow_task_timeout: state.workflow_task_timeout,
@@ -2318,19 +2707,15 @@ pub(crate) fn build_cron_successor_start(
             )),
             caller_identity: None,
             principal: None,
-            received_at: execution_started_at,
+            received_at: timing.now,
         },
-        // The successor's `WorkflowExecutionStarted` time — and thus its start-delay
-        // timer anchor — is the caller-provided execution start (wall-clock for a
-        // completion successor; the precise timeout deadline for a timeout successor,
-        // so the next fire lands on the schedule's phase free of scan jitter).
-        now: execution_started_at,
+        now: timing.now,
         client_cron_schedule: None,
-        cron_schedule: Some(cron_schedule),
+        cron_schedule: Some(cron_schedule.to_owned()),
         eager_execution_accepted: false,
         reserved_poller_identity: None,
         inherited_versioning_info: None,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -2662,10 +3047,12 @@ pub(crate) mod tests {
 
             let successor = build_retry_successor_start(
                 &state,
-                None,
+                &SuccessorStartedEvent::default(),
                 &policy,
-                Payloads::default(),
                 RunId::new(),
+                SuccessorTiming { now: state.started_at, backoff: Duration::seconds(1) },
+                None,
+                None,
             );
             prop_assert_eq!(&successor.completion_callbacks, &state.completion_callbacks);
             prop_assert!(successor
@@ -2723,6 +3110,39 @@ pub(crate) mod tests {
             Just(ContinueAsNewVersioningBehavior::UseRampingVersion),
             (3i32..32).prop_map(ContinueAsNewVersioningBehavior::Unknown),
         ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(100))]
+
+        // Feature: projection-accumulator, Property 3: new run boundaries
+        // Actual successor routing helpers inherit routing only, never another run's accumulation.
+        #[test]
+        fn projection_accumulator_successor_routing_starts_ready_empty(
+            values in prop::collection::vec("[ab]{0,12}", 0..32),
+            case in arb_continue_as_new_source_case(),
+            initial in arb_continue_as_new_initial_behavior(),
+        ) {
+            let mut parent = open_state("accumulator-parent".into(), continue_as_new_source_info(case, 3, None, None));
+            parent.used_worker_deployment_versions = Some(values.clone());
+            let policy = RetryPolicy { initial_interval: Duration::seconds(1), backoff_coefficient: 1.0, maximum_interval: None, maximum_attempts: 3, non_retryable_error_types: Vec::new() };
+            let started = SuccessorStartedEvent { versioning_info: parent.versioning_info.clone(), ..Default::default() };
+            let timing = SuccessorTiming { now: now(), backoff: Duration::seconds(1) };
+            let retry = build_retry_successor_start(&parent, &started, &policy, RunId::new(), timing, None, None);
+            let cron = build_cron_successor_start(&parent, "* * * * *", &started, RunId::new(), timing, None, None);
+            let mut continued = retry.clone();
+            continued.inherited_versioning_info = resolve_continue_as_new_versioning(&parent, &parent.task_queue, initial, true, true);
+            let mut child = retry.clone();
+            child.parent_run_key = Some(parent.run_key);
+            child.parent_workflow_id = Some(parent.workflow_id.clone());
+            child.parent_run_id = Some(parent.run_id);
+            child.inherited_versioning_info = resolve_child_versioning(&parent, &parent.task_queue, true, true, true);
+            for start in [retry, cron, continued, child] {
+                let transition = BasicKernel.apply(LoadedRun::Absent, Command::Start(start)).unwrap();
+                prop_assert_eq!(transition.next_state.used_worker_deployment_versions, Some(Vec::new()));
+            }
+            prop_assert_eq!(parent.used_worker_deployment_versions, Some(values));
+        }
     }
 
     fn arb_versioning_behavior() -> impl Strategy<Value = VersioningBehavior> {
@@ -3079,7 +3499,11 @@ pub(crate) mod tests {
         info: Option<WorkflowVersioningInfo>,
     ) -> WorkflowState {
         WorkflowState {
+            activity_start_receipts: std::collections::BTreeMap::new(),
+            used_worker_deployment_versions: Some(Vec::new()),
             completed_update_count: 0,
+            signal_count: 0,
+            outbound: Some(Default::default()),
             run_key: RunKey::new(),
             namespace_id: NamespaceId::new(),
             workflow_id: WorkflowId(workflow_id),
@@ -3131,6 +3555,8 @@ pub(crate) mod tests {
             pending_external_cancels: BTreeMap::new(),
             pending_updates: BTreeMap::new(),
             admitted_updates: HashSet::new(),
+            history_admitted_updates: Default::default(),
+            completed_updates: Default::default(),
             pending_nexus_operations: BTreeMap::new(),
             completion_callbacks: Vec::new(),
             user_metadata: None,
@@ -3363,7 +3789,10 @@ pub(crate) mod tests {
     #[test]
     fn partial_ramp_from_unversioned_can_select_the_ramping_version() {
         let routing = routing_config(None, Some(version_key("deployment", "ramping")), 25.0);
-        let state = open_state("workflow-0".into(), None);
+        // go-farm v0.0.0-20240924180020-3414d57e47da fingerprints "a" as
+        // 0x3c973d4d, whose threshold is <25 under calcRampThreshold
+        // (`common/worker_versioning/worker_versioning.go @ v1.31.0`).
+        let state = open_state("a".into(), None);
 
         // A nil Current target is the unversioned side of a ramp, not a reason
         // to bypass the ramp. v1.31.0 explicitly covers partial ramping from
@@ -3650,10 +4079,12 @@ pub(crate) mod tests {
             };
             let mut start = build_retry_successor_start(
                 &predecessor,
-                None,
+                &SuccessorStartedEvent::default(),
                 &policy,
-                Payloads::default(),
                 RunId::new(),
+                SuccessorTiming { now: predecessor.started_at, backoff: Duration::seconds(1) },
+                None,
+                None,
             );
             start.task_queue = successor_task_queue;
             start.versioning_override = None;
@@ -3701,3 +4132,7 @@ pub(crate) mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "workflow_start_prepared_tests.rs"]
+mod prepared_tests;

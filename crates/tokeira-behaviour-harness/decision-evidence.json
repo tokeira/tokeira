@@ -1,0 +1,950 @@
+{
+  "version": 1,
+  "decisions": [
+    {
+      "rule": "activity.cancel-command",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-kernel/src/kernel.rs",
+          "item": "apply_workflow_command: RequestCancelActivity"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_cancel_command_generated"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_cancel_command_table"
+        }
+      ],
+      "rpcs": [
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondWorkflowTaskCompleted"
+      ],
+      "verdict": "agrees",
+      "reason": "Tables compare missing, duplicate, buffered-finish, started and retry-backoff cancellation with ordered request/canceled events. No branch gap in the catalog decision table.",
+      "fix_commit": null,
+      "run": {
+        "rule_digest": "fc057f462e3b30db2a654640baebccac9c2ed57ab2ac76b30b8022ba8e506968",
+        "junit_digest": "0a73267b2b5062b3b29d0adaf9d704c0b00fa3b014b5a63bfca17dcf959e838a",
+        "tests": {
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_cancel_command_generated": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_cancel_command_table": "passed"
+        }
+      }
+    },
+    {
+      "rule": "activity.cancel-response",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-runtime/src/runtime/activity.rs",
+          "item": "cancel_activity_task_inner"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_cancel_response_requires_request"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_heartbeat_and_cancel_response"
+        }
+      ],
+      "rpcs": [
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCanceled",
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCanceledById"
+      ],
+      "verdict": "differed and fixed",
+      "reason": "A worker cancellation response was accepted without a durable cancellation request. Gap: accepted-response event content and subsequent workflow-task scheduling are not directly compared.",
+      "fix_commit": "b68c7a86",
+      "run": {
+        "rule_digest": "0fea3147020f7c99305a5a36895aaefe7d36d13cc3f2b60ac6a46af0e7136a8f",
+        "junit_digest": "0a73267b2b5062b3b29d0adaf9d704c0b00fa3b014b5a63bfca17dcf959e838a",
+        "tests": {
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_cancel_response_requires_request": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_heartbeat_and_cancel_response": "passed"
+        }
+      }
+    },
+    {
+      "rule": "activity.completion-time",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-runtime/src/activity_timeout.rs",
+          "item": "scan_activity_timeouts_at"
+        },
+        {
+          "path": "crates/tokeira-runtime/src/runtime/activity.rs",
+          "item": "fail_activity_task_inner"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_cancel_retry_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::first_heartbeat_timeout_preserves_absent_completion_and_starts_retry"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_cancel_retry_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::first_start_to_close_timeout_preserves_absent_completion_and_starts_retry"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_cancel_retry_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::heartbeat_timeout_preserves_worker_failure_completion_and_starts_retry"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_completion_generated"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_completion_provenance_table"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_cancel_retry_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::start_to_close_timeout_preserves_worker_failure_completion_and_starts_retry"
+        }
+      ],
+      "rpcs": [
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskFailed",
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskFailedById"
+      ],
+      "verdict": "agrees",
+      "reason": "Worker failure records completion; heartbeat and start-to-close timeout retries preserve absent or prior completion. Gap: terminal worker failure without retry is not compared for completion-time provenance.",
+      "fix_commit": null,
+      "run": {
+        "rule_digest": "2686ea56628f35d6b8b48518713a638d1e0c6b1686a22bfd0d6197ac5dbfb21f",
+        "junit_digest": "0a73267b2b5062b3b29d0adaf9d704c0b00fa3b014b5a63bfca17dcf959e838a",
+        "tests": {
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::first_heartbeat_timeout_preserves_absent_completion_and_starts_retry": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::first_start_to_close_timeout_preserves_absent_completion_and_starts_retry": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::heartbeat_timeout_preserves_worker_failure_completion_and_starts_retry": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_completion_generated": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_completion_provenance_table": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::start_to_close_timeout_preserves_worker_failure_completion_and_starts_retry": "passed"
+        }
+      }
+    },
+    {
+      "rule": "activity.exponential-interval",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-runtime/src/retry.rs",
+          "item": "compute_retry_backoff"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_retry_branch_table"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_retry_interval_generated"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_retry_submillisecond"
+        }
+      ],
+      "rpcs": [
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskFailed",
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskFailedById",
+        "/temporal.api.workflowservice.v1.WorkflowService/UpdateActivityOptions"
+      ],
+      "verdict": "differed and fixed",
+      "reason": "Submillisecond retry intervals lost nanosecond precision. Gaps: generated coefficients are restricted to 1\u20133; negative/NaN coefficients and every overflow boundary are not directly compared.",
+      "fix_commit": "b68c7a86",
+      "run": {
+        "rule_digest": "b4871dac963ba8a5c2ecf5976c19384259a5ccdee17dd465d2e3dba27fa177c4",
+        "junit_digest": "0a73267b2b5062b3b29d0adaf9d704c0b00fa3b014b5a63bfca17dcf959e838a",
+        "tests": {
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_retry_branch_table": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_retry_interval_generated": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_retry_submillisecond": "passed"
+        }
+      }
+    },
+    {
+      "rule": "activity.heartbeat-cancel",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-runtime/src/runtime/activity.rs",
+          "item": "record_activity_heartbeat_inner"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_heartbeat_and_cancel_response"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_heartbeat_generated"
+        }
+      ],
+      "rpcs": [
+        "/temporal.api.workflowservice.v1.WorkflowService/RecordActivityTaskHeartbeat",
+        "/temporal.api.workflowservice.v1.WorkflowService/RecordActivityTaskHeartbeatById"
+      ],
+      "verdict": "agrees",
+      "reason": "Heartbeat cancellation flags match both durable request states. Gap: pause/reset flags mentioned by the source branch are not compared; the model output is cancellation only.",
+      "fix_commit": null,
+      "run": {
+        "rule_digest": "9be07fbb228f050e65a279e9bafa7dee38a5eea8a95886438c5d918ffb5ff0e5",
+        "junit_digest": "0a73267b2b5062b3b29d0adaf9d704c0b00fa3b014b5a63bfca17dcf959e838a",
+        "tests": {
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_heartbeat_and_cancel_response": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_heartbeat_generated": "passed"
+        }
+      }
+    },
+    {
+      "rule": "activity.options-reschedule",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+          "item": "update_activity_options"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_options_generated"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_options_interval_fits_signed_nanoseconds"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_options_preserve_nanoseconds"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_options_reschedule_table"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_options_zero_interval_uses_maximum"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_options_zero_maximum_is_uncapped"
+        }
+      ],
+      "rpcs": [
+        "/temporal.api.workflowservice.v1.WorkflowService/UpdateActivityOptions"
+      ],
+      "verdict": "differed and fixed",
+      "reason": "Zero interval/cap semantics, nanosecond preservation and signed-duration bounds differed when rescheduling. Gaps: negative intervals and the full overflow domain are not directly compared.",
+      "fix_commit": "b68c7a86",
+      "run": {
+        "rule_digest": "51eed2011e2471cf8703cfc2b112d95fd0f719bdab5e8084e9aecaf5f7478fab",
+        "junit_digest": "0a73267b2b5062b3b29d0adaf9d704c0b00fa3b014b5a63bfca17dcf959e838a",
+        "tests": {
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_options_generated": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_options_interval_fits_signed_nanoseconds": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_options_preserve_nanoseconds": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_options_reschedule_table": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_options_zero_interval_uses_maximum": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_options_zero_maximum_is_uncapped": "passed"
+        }
+      }
+    },
+    {
+      "rule": "activity.policy-defaults",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-edge/src/grpc/translate.rs",
+          "item": "activity_retry_policy_with_defaults"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-edge",
+          "file": "crates/tokeira-edge/src/grpc/activity_model_tests.rs",
+          "name": "grpc::translate::activity_model_tests::model_activity_policy_defaults_table"
+        },
+        {
+          "crate_name": "tokeira-edge",
+          "file": "crates/tokeira-edge/src/grpc/activity_model_tests.rs",
+          "name": "grpc::translate::activity_model_tests::model_policy_defaults_generated"
+        }
+      ],
+      "rpcs": [
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondWorkflowTaskCompleted"
+      ],
+      "verdict": "differed and fixed",
+      "reason": "The derived maximum was capped at 100 years even when one attempt skips Validate, and saturated where Go wraps. Duration conversion also lost seconds-product overflow when opposite-sign nanos brought the exact sum back into range. Tables and generated inputs now compare defaulting before validation across the protobuf duration domain and signed nanosecond boundaries. Gaps: nonempty excluded-error lists are not compared by this defaulting rule; one-attempt raw duration representation is normalized in the domain and cannot round-trip mismatched signs or values beyond signed nanoseconds; namespace-specific defaults and corpus calibration remain untested.",
+      "fix_commit": "421b0834",
+      "run": {
+        "rule_digest": "61e0f28ee9e32a021ad96858179edff049d82326c46947daf4dedfa2194800c8",
+        "junit_digest": "0a73267b2b5062b3b29d0adaf9d704c0b00fa3b014b5a63bfca17dcf959e838a",
+        "tests": {
+          "tokeira-edge::grpc::translate::activity_model_tests::model_activity_policy_defaults_table": "passed",
+          "tokeira-edge::grpc::translate::activity_model_tests::model_policy_defaults_generated": "passed"
+        }
+      }
+    },
+    {
+      "rule": "activity.policy-validation",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-edge/src/grpc/translate.rs",
+          "item": "validate_activity_retry_policy"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-edge",
+          "file": "crates/tokeira-edge/src/grpc/activity_model_tests.rs",
+          "name": "grpc::translate::activity_model_tests::model_activity_policy_validation_table"
+        },
+        {
+          "crate_name": "tokeira-edge",
+          "file": "crates/tokeira-edge/src/grpc/activity_model_tests.rs",
+          "name": "grpc::translate::activity_model_tests::model_policy_validation_generated"
+        }
+      ],
+      "rpcs": [
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondWorkflowTaskCompleted"
+      ],
+      "verdict": "differed and fixed",
+      "reason": "Tokeira validated supplied durations before defaulting and lacked coefficient, maximum-versus-initial, negative-attempt and timeout-type checks. Tables and generated inputs now compare ordered errors, caps and accepted normalized policies, including the one-attempt bypass and NaN. Gaps: one-attempt wire durations are normalized and saturated to signed nanoseconds, namespace-specific defaults and non-policy validation ordering are not compared, and corpus calibration remains absent. Two command-path examples are separate from these decision comparisons.",
+      "fix_commit": "421b0834",
+      "run": {
+        "rule_digest": "d8bfd26e462c0b085f27597b7280d886f84e0b5552af59dcc1fa64276de7a102",
+        "junit_digest": "0a73267b2b5062b3b29d0adaf9d704c0b00fa3b014b5a63bfca17dcf959e838a",
+        "tests": {
+          "tokeira-edge::grpc::translate::activity_model_tests::model_activity_policy_validation_table": "passed",
+          "tokeira-edge::grpc::translate::activity_model_tests::model_policy_validation_generated": "passed"
+        }
+      }
+    },
+    {
+      "rule": "activity.retry-delay",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-runtime/src/retry.rs",
+          "item": "evaluate_activity_retry"
+        },
+        {
+          "path": "crates/tokeira-runtime/src/runtime/activity.rs",
+          "item": "fail_activity_task_inner"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_requested_delay_generated"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_requested_delay_overrides_policy_cap"
+        }
+      ],
+      "rpcs": [
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskFailed",
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskFailedById"
+      ],
+      "verdict": "differed and fixed",
+      "reason": "Requested worker delay was capped by policy instead of overriding the cap. Gaps: present-zero delay and non-application delay extraction are not directly compared.",
+      "fix_commit": "b68c7a86",
+      "run": {
+        "rule_digest": "8b7cf46b010954748cf87be15408c4ded46970c7ac47b3891271c0b46ad4f607",
+        "junit_digest": "0a73267b2b5062b3b29d0adaf9d704c0b00fa3b014b5a63bfca17dcf959e838a",
+        "tests": {
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_requested_delay_generated": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_requested_delay_overrides_policy_cap": "passed"
+        }
+      }
+    },
+    {
+      "rule": "activity.retry-expiration-equality",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-runtime/src/retry.rs",
+          "item": "evaluate_activity_retry"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_retry_branch_table"
+        }
+      ],
+      "rpcs": [
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskFailed",
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskFailedById"
+      ],
+      "verdict": "agrees",
+      "reason": "The branch table compares a next start exactly at expiration and permits the retry. No branch gap in this one-row boundary rule.",
+      "fix_commit": null,
+      "run": {
+        "rule_digest": "071043cf0b05f5d2d3e86b04467e9433dba7c793a9c40f44c9fa61d1d900f466",
+        "junit_digest": "0a73267b2b5062b3b29d0adaf9d704c0b00fa3b014b5a63bfca17dcf959e838a",
+        "tests": {
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_retry_branch_table": "passed"
+        }
+      }
+    },
+    {
+      "rule": "activity.retry-precedence",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-runtime/src/runtime/activity.rs",
+          "item": "activity_retry_decision"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_cancel_retry_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::cancel_requested_retry_order_matches_temporal"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_paused_spent_budget_and_timer_suppression"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_timeout_result_table"
+        }
+      ],
+      "rpcs": [
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskFailed",
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskFailedById"
+      ],
+      "verdict": "agrees",
+      "reason": "Worker failure comparisons cover policy, cancellation, non-retryability, pause and exhausted budgets. Gap: ScheduleToStart/Close versus cancellation or pause is not directly compared in this set.",
+      "fix_commit": null,
+      "run": {
+        "rule_digest": "875b24931a9712976fb50dfee817be028eed10ad71e259bcc724318107f87036",
+        "junit_digest": "0a73267b2b5062b3b29d0adaf9d704c0b00fa3b014b5a63bfca17dcf959e838a",
+        "tests": {
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::cancel_requested_retry_order_matches_temporal": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_paused_spent_budget_and_timer_suppression": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_timeout_result_table": "passed"
+        }
+      }
+    },
+    {
+      "rule": "activity.retry-window",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-runtime/src/retry.rs",
+          "item": "evaluate_activity_retry"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_retry_branch_table"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_retry_generated"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_retry_negative_without_cap"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_retry_zero_interval_without_maximum"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_retry_zero_maximum"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_retry_zero_with_cap"
+        }
+      ],
+      "rpcs": [
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskFailed",
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskFailedById"
+      ],
+      "verdict": "differed and fixed",
+      "reason": "Nonpositive intervals and zero or positive maximum intervals differed in timeout/cap handling. Gaps: negative attempts are outside the unsigned implementation input; zero expiration is not pinned by an explicit example.",
+      "fix_commit": "b68c7a86",
+      "run": {
+        "rule_digest": "066a06ca10a05156f8369002ddc373e755f07b25d2468fcdcca686e2e937e2e7",
+        "junit_digest": "0a73267b2b5062b3b29d0adaf9d704c0b00fa3b014b5a63bfca17dcf959e838a",
+        "tests": {
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_retry_branch_table": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_retry_generated": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_retry_negative_without_cap": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_retry_zero_interval_without_maximum": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_retry_zero_maximum": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_retry_zero_with_cap": "passed"
+        }
+      }
+    },
+    {
+      "rule": "activity.retryability",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-edge/src/grpc/translate.rs",
+          "item": "activity_retry_classification"
+        },
+        {
+          "path": "crates/tokeira-runtime/src/retry.rs",
+          "item": "ActivityFailure::is_retryable"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-edge",
+          "file": "crates/tokeira-edge/src/grpc/activity_model_tests.rs",
+          "name": "grpc::translate::activity_model_tests::model_failure_canceled_and_terminated"
+        },
+        {
+          "crate_name": "tokeira-edge",
+          "file": "crates/tokeira-edge/src/grpc/activity_model_tests.rs",
+          "name": "grpc::translate::activity_model_tests::model_failure_classification_generated"
+        },
+        {
+          "crate_name": "tokeira-edge",
+          "file": "crates/tokeira-edge/src/grpc/activity_model_tests.rs",
+          "name": "grpc::translate::activity_model_tests::model_failure_classification_table"
+        },
+        {
+          "crate_name": "tokeira-edge",
+          "file": "crates/tokeira-edge/src/grpc/activity_model_tests.rs",
+          "name": "grpc::translate::activity_model_tests::model_failure_does_not_classify_cause"
+        },
+        {
+          "crate_name": "tokeira-edge",
+          "file": "crates/tokeira-edge/src/grpc/activity_model_tests.rs",
+          "name": "grpc::translate::activity_model_tests::model_failure_empty_type_matches_exactly"
+        },
+        {
+          "crate_name": "tokeira-edge",
+          "file": "crates/tokeira-edge/src/grpc/activity_model_tests.rs",
+          "name": "grpc::translate::activity_model_tests::model_failure_timeout_types"
+        }
+      ],
+      "rpcs": [
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskFailed",
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskFailedById"
+      ],
+      "verdict": "differed and fixed",
+      "reason": "Canceled/terminated failures, timeout exclusions, top-level classification and empty type matching differed. Gaps: nil failure and every other failure variant are not directly compared.",
+      "fix_commit": "b68c7a86",
+      "run": {
+        "rule_digest": "4ace31b630acfa50ab435d9b2e98f0e4adf69e22c1deeac5daf6d0a0b927793b",
+        "junit_digest": "0a73267b2b5062b3b29d0adaf9d704c0b00fa3b014b5a63bfca17dcf959e838a",
+        "tests": {
+          "tokeira-edge::grpc::translate::activity_model_tests::model_failure_canceled_and_terminated": "passed",
+          "tokeira-edge::grpc::translate::activity_model_tests::model_failure_classification_generated": "passed",
+          "tokeira-edge::grpc::translate::activity_model_tests::model_failure_classification_table": "passed",
+          "tokeira-edge::grpc::translate::activity_model_tests::model_failure_does_not_classify_cause": "passed",
+          "tokeira-edge::grpc::translate::activity_model_tests::model_failure_empty_type_matches_exactly": "passed",
+          "tokeira-edge::grpc::translate::activity_model_tests::model_failure_timeout_types": "passed"
+        }
+      }
+    },
+    {
+      "rule": "activity.timeout-due",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-runtime/src/activity_timeout.rs",
+          "item": "evaluate_activity_timeout_with_heartbeat"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/activity_timeout_deadline_tests.rs",
+          "name": "activity_timeout::deadline_tests::model_timeout_equal_deadline"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/activity_timeout_deadline_tests.rs",
+          "name": "activity_timeout::deadline_tests::model_timeout_same_millisecond"
+        }
+      ],
+      "rpcs": [],
+      "verdict": "differed and fixed",
+      "reason": "Exact deadline equality and same-millisecond expiry differed. Gaps: task-fire-time clock-skew floor and pre-epoch truncation are not compared by these model tests.",
+      "fix_commit": "b68c7a86",
+      "run": {
+        "rule_digest": "ea46c2100276cdd04a3d845a78cedb8b4f46e1b3b814ba6536cad3bf18266643",
+        "junit_digest": "0a73267b2b5062b3b29d0adaf9d704c0b00fa3b014b5a63bfca17dcf959e838a",
+        "tests": {
+          "tokeira-runtime::activity_timeout::deadline_tests::model_timeout_equal_deadline": "passed",
+          "tokeira-runtime::activity_timeout::deadline_tests::model_timeout_same_millisecond": "passed"
+        }
+      }
+    },
+    {
+      "rule": "activity.timeout-failure",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-runtime/src/activity_timeout.rs",
+          "item": "terminal_timeout_failure"
+        },
+        {
+          "path": "crates/tokeira-runtime/src/activity_timeout.rs",
+          "item": "timeout_failure_payload"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_timeout_failure_generated"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_timeout_failure_table"
+        }
+      ],
+      "rpcs": [],
+      "verdict": "differed and fixed",
+      "reason": "Retained and terminal activity timeout failures had an empty source; terminal failures also omitted the last recorded failure as their cause. Scanner comparisons now cover messages, Server source, types, conversion and its ScheduleToStart exception, heartbeat details, and absent/application/prior-timeout causes. Gaps: pause-induced retention, the failure an options update to a scheduled attempt keeps, stored-failure truncation and nil-failure retention semantics, Describe serialization, and corpus calibration are not compared.",
+      "fix_commit": "d495eda3",
+      "run": {
+        "rule_digest": "ba658371b586b2f62c290a2c95a38473dc70728bb5cc47afe86db75dbd8ef79a",
+        "junit_digest": "0a73267b2b5062b3b29d0adaf9d704c0b00fa3b014b5a63bfca17dcf959e838a",
+        "tests": {
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_timeout_failure_generated": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_timeout_failure_table": "passed"
+        }
+      }
+    },
+    {
+      "rule": "activity.timeout-result",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-runtime/src/activity_timeout.rs",
+          "item": "scan_activity_timeouts_at"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_schedule_to_start_close_tie_unpolled"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_timeout_result_generated"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_timeout_result_table"
+        }
+      ],
+      "rpcs": [],
+      "verdict": "differed and fixed",
+      "reason": "An unpolled ScheduleToStart/Close tie selected the wrong terminal timeout; the corrected event and single removal match the model. Gaps: older-attempt no-op and workflow-task scheduling are not directly compared. Terminal heartbeat details are compared by activity.timeout-failure.",
+      "fix_commit": "b68c7a86",
+      "run": {
+        "rule_digest": "c947c798463b81543168f4a53fff1e9f659e9bdac49190f7d3aaf1f9680abe7d",
+        "junit_digest": "0a73267b2b5062b3b29d0adaf9d704c0b00fa3b014b5a63bfca17dcf959e838a",
+        "tests": {
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_schedule_to_start_close_tie_unpolled": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_timeout_result_generated": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_timeout_result_table": "passed"
+        }
+      }
+    },
+    {
+      "rule": "activity.timeout-selection",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-runtime/src/activity_timeout.rs",
+          "item": "evaluate_activity_timeout_with_heartbeat"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/activity_timeout_deadline_tests.rs",
+          "name": "activity_timeout::deadline_tests::model_timeout_earliest_deadline"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/activity_timeout_deadline_tests.rs",
+          "name": "activity_timeout::deadline_tests::model_timeout_equal_deadlines_order"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/activity_timeout_deadline_tests.rs",
+          "name": "activity_timeout::deadline_tests::model_timeout_selection_generated"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/activity_timeout_deadline_tests.rs",
+          "name": "activity_timeout::deadline_tests::model_timeout_selection_table"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_paused_spent_budget_and_timer_suppression"
+        },
+        {
+          "crate_name": "tokeira-runtime",
+          "file": "crates/tokeira-runtime/src/runtime/activity_model_tests.rs",
+          "name": "runtime::activity_cancel_retry_tests::model_tests::model_schedule_to_start_close_tie_unpolled"
+        }
+      ],
+      "rpcs": [],
+      "verdict": "differed and fixed",
+      "reason": "Earliest-deadline selection and equal-deadline timeout ordering differed, including the admission-created unpolled tie. Gaps: cross-activity scheduled-event-ID order and distinct first/current schedule anchors are not directly compared.",
+      "fix_commit": "b68c7a86",
+      "run": {
+        "rule_digest": "99d453e5e6d91960da074eaf7da97d5d0f655b9de08df8a27e9128dbc0b2025b",
+        "junit_digest": "0a73267b2b5062b3b29d0adaf9d704c0b00fa3b014b5a63bfca17dcf959e838a",
+        "tests": {
+          "tokeira-runtime::activity_timeout::deadline_tests::model_timeout_earliest_deadline": "passed",
+          "tokeira-runtime::activity_timeout::deadline_tests::model_timeout_equal_deadlines_order": "passed",
+          "tokeira-runtime::activity_timeout::deadline_tests::model_timeout_selection_generated": "passed",
+          "tokeira-runtime::activity_timeout::deadline_tests::model_timeout_selection_table": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_paused_spent_budget_and_timer_suppression": "passed",
+          "tokeira-runtime::runtime::activity_cancel_retry_tests::model_tests::model_schedule_to_start_close_tie_unpolled": "passed"
+        }
+      }
+    },
+    {
+      "rule": "atomicity.activity-completion-by-id",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-runtime/src/lane.rs",
+          "item": "handle_message_with_successor"
+        },
+        {
+          "path": "crates/tokeira-runtime/src/runtime/activity.rs",
+          "item": "complete_unstarted_activity_by_id"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/activity_contracts.rs",
+          "name": "cluster::tests::activity_contracts::model_activity_completion_by_id_describe"
+        },
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/activity_contracts.rs",
+          "name": "cluster::tests::activity_contracts::model_activity_completion_by_id_failure"
+        },
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/activity_contracts.rs",
+          "name": "cluster::tests::activity_contracts::model_activity_completion_by_id_refused"
+        }
+      ],
+      "rpcs": [
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCompletedById"
+      ],
+      "verdict": "differed and fixed",
+      "reason": "Completion by ID formerly committed a fabricated start separately from completion. Comparisons now admit one complete effect under overlapping describe and failure calls, and no effect on pre-apply refusal. Gap: paused workflows and buffered completions are covered by runtime tests, not these comparisons; live DSQL is not compared.",
+      "fix_commit": "1781bae2",
+      "run": {
+        "rule_digest": "0d157361b1bdd69b078243bbdfafb71dcdd218e282d9f7f51e7dc4ffc1b84401",
+        "junit_digest": "d4320510933248576e4e234f1eaf5b08ea6a1b7a48cc53ba6814393e47528d03",
+        "tests": {
+          "tokeira-behaviour-harness::cluster::tests::activity_contracts::model_activity_completion_by_id_describe": "passed",
+          "tokeira-behaviour-harness::cluster::tests::activity_contracts::model_activity_completion_by_id_failure": "passed",
+          "tokeira-behaviour-harness::cluster::tests::activity_contracts::model_activity_completion_by_id_refused": "passed"
+        }
+      }
+    },
+    {
+      "rule": "atomicity.reset",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-runtime/src/runtime/reset.rs",
+          "item": "publish_reset"
+        },
+        {
+          "path": "crates/tokeira-runtime/src/runtime/reset.rs",
+          "item": "reset_workflow"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
+          "name": "cluster::tests::contracts::model_reset_overlapping_reads_writes_and_faults"
+        }
+      ],
+      "rpcs": [
+        "/temporal.api.workflowservice.v1.WorkflowService/ResetWorkflowExecution"
+      ],
+      "verdict": "agrees",
+      "reason": "Prepared publication commits the base, current and new run together under overlapping reads, writes and supported store faults. Gap: pending children, reapply payloads and post-reset operations are not compared.",
+      "fix_commit": null,
+      "run": {
+        "rule_digest": "cf939ebbb127013e740ae86bfffae9929fe3b3ba4804d25975f915b8a0c3038b",
+        "junit_digest": "000584fff1de708c1e637e5c0fd7afd164e346db57cbddaa1fe1ae93a1acfb52",
+        "tests": {
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_reset_overlapping_reads_writes_and_faults": "passed"
+        }
+      }
+    },
+    {
+      "rule": "atomicity.signal-with-start-replacement",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-runtime/src/lane.rs",
+          "item": "handle_message_with_replacement"
+        },
+        {
+          "path": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+          "item": "replace_running_run"
+        },
+        {
+          "path": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+          "item": "signal_with_start_workflow"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
+          "name": "cluster::tests::contracts::model_signal_with_start_legacy_reuse_with_explicit_conflict"
+        },
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
+          "name": "cluster::tests::contracts::model_signal_with_start_reject_duplicate_with_terminate_existing"
+        },
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
+          "name": "cluster::tests::contracts::model_signal_with_start_replacement_contender"
+        },
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
+          "name": "cluster::tests::contracts::model_signal_with_start_replacement_describe"
+        },
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
+          "name": "cluster::tests::contracts::model_signal_with_start_replacement_refused"
+        }
+      ],
+      "rpcs": [
+        "/temporal.api.workflowservice.v1.WorkflowService/SignalWithStartWorkflowExecution"
+      ],
+      "verdict": "differed and fixed",
+      "reason": "Signalled replacement formerly committed termination separately from creation. Comparisons now admit one complete effect with adjacent describe and contender operations, and no effect on pre-apply refusal; both incompatible policy pairs are refused before persistence. Gap: a pair refused solely for transaction size falls back to separate termination and creation commits, which can expose the closed incumbent before its successor is current. Additional signal payload and workflow-ID races, and live DSQL are not compared.",
+      "fix_commit": "8810dcf7",
+      "run": {
+        "rule_digest": "fdada3848f73c2feda15f251163c999c956cb3dc15e4b7bbb3419b3e4113564c",
+        "junit_digest": "5f8c22674524be6ca6e2494b1a4cf2ecac6cec18b31e492aa6a120b529f8bd83",
+        "tests": {
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_signal_with_start_legacy_reuse_with_explicit_conflict": "passed",
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_signal_with_start_reject_duplicate_with_terminate_existing": "passed",
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_signal_with_start_replacement_contender": "passed",
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_signal_with_start_replacement_describe": "passed",
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_signal_with_start_replacement_refused": "passed"
+        }
+      }
+    },
+    {
+      "rule": "atomicity.start-replacement",
+      "counterparts": [
+        {
+          "path": "crates/tokeira-runtime/src/lane.rs",
+          "item": "handle_message_with_replacement"
+        },
+        {
+          "path": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+          "item": "replace_running_run"
+        },
+        {
+          "path": "crates/tokeira-runtime/src/runtime/lifecycle.rs",
+          "item": "start_workflow_with_policy_at_callback_limit"
+        }
+      ],
+      "tests": [
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
+          "name": "cluster::tests::contracts::model_reject_duplicate_with_terminate_existing"
+        },
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
+          "name": "cluster::tests::contracts::model_start_replacement_contender"
+        },
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
+          "name": "cluster::tests::contracts::model_start_replacement_describe"
+        },
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/contracts.rs",
+          "name": "cluster::tests::contracts::model_start_replacement_refused"
+        },
+        {
+          "crate_name": "tokeira-behaviour-harness",
+          "file": "crates/tokeira-behaviour-harness/src/cluster/tests/property9.rs",
+          "name": "cluster::tests::property9::model_legacy_reuse_with_explicit_conflict"
+        }
+      ],
+      "rpcs": [
+        "/temporal.api.workflowservice.v1.WorkflowService/StartWorkflowExecution"
+      ],
+      "verdict": "differed and fixed",
+      "reason": "Replacement formerly committed termination separately from creation. Comparisons now admit one complete effect with adjacent describe and contender operations, and no effect on pre-apply refusal; both incompatible policy pairs are refused before persistence. Gap: a pair refused solely for transaction size falls back to separate termination and creation commits, which can expose the closed incumbent before its successor is current. Eager delivery, update-with-start, additional workflow-ID races and live DSQL are not compared.",
+      "fix_commit": "8810dcf7",
+      "run": {
+        "rule_digest": "656d990e96fd01e9b54464bba1d9d79de8283eb6f1227d45fc67ce99c2e24b0a",
+        "junit_digest": "5f8c22674524be6ca6e2494b1a4cf2ecac6cec18b31e492aa6a120b529f8bd83",
+        "tests": {
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_reject_duplicate_with_terminate_existing": "passed",
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_start_replacement_contender": "passed",
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_start_replacement_describe": "passed",
+          "tokeira-behaviour-harness::cluster::tests::contracts::model_start_replacement_refused": "passed",
+          "tokeira-behaviour-harness::cluster::tests::property9::model_legacy_reuse_with_explicit_conflict": "passed"
+        }
+      }
+    }
+  ]
+}

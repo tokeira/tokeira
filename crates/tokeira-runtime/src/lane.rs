@@ -1,43 +1,80 @@
-//! Serial command execution lanes.
+//! Command execution lanes.
 //!
 //! A lane is the serialization boundary for all state mutations on a run.
 //! Every command — signal, timer fire, activity resolution, WFT completion —
-//! enters through a lane's bounded channel and is processed one at a time.
-//! This eliminates the need for per-run locking: the lane *is* the lock.
+//! enters its run's queue on the run's lane, and the lane applies each run's
+//! commands one at a time in the order it accepted them: a run has at most
+//! one activation in flight, and that activation takes the run's commands
+//! from the front of its queue. That is the per-execution exclusion v1.31.0
+//! keeps with a weight-one lock on each workflow context (`ContextImpl.Lock`,
+//! `service/history/workflow/context.go @ v1.31.0`), so no other per-run
+//! locking is needed.
 //!
-//! When a run closes via continue-as-new, the lane is responsible for
-//! constructing and submitting the successor `StartRequest`. The successor
+//! Different runs on one lane are not serialised. Their activations run
+//! concurrently, each holding one of the node's activation slots, which every
+//! lane on the node shares (`node_activation_bound`). Serialising them would
+//! add no guarantee: run-key routing already spreads one shard's runs across
+//! lanes, and a commit touches only its own run's rows.
+//!
+//! Admission is bounded and never waits. A lane holds at most 1024
+//! accepted-but-unstarted commands, and a run at most half of that. Past either
+//! bound a submit is refused at once with v1.31.0's matching overload shape
+//! (`service/history/consts/const.go`, `common/cache/lru.go @ v1.31.0`).
+//! Internal submitters treat a refusal as transient and retry from their
+//! durable source.
+//!
+//! A lane never sends to its own input: nothing in the lane submits to the
+//! lane, so a full lane can always drain. A lane's dispatcher starts an
+//! activation for the first ready run whenever a slot is free, and an
+//! activation takes only its own run's commands. The lane's queues and cache
+//! share one mutex that is never held across an await; each access says why it
+//! is race-free.
+//!
+//! A close and its successor are applied separately by the pure kernel, then
+//! committed together. A recognized size refusal instead atomically reserves a
+//! durable successor for owned recovery. The successor
 //! inherits the predecessor's execution chain metadata (`first_execution_run_id`,
 //! `first_run_started_at`) so the server can enforce execution-level timeouts
 //! across the entire chain, not just the current run.
 
+use tokeira_kernel::deadline_after;
+
 use std::{
-    collections::{HashMap, VecDeque},
-    sync::{Arc, RwLock},
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{Arc, Mutex, RwLock},
 };
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use smallvec::SmallVec;
-use time::OffsetDateTime;
+use tokeira_clock::{Clock, system_clock};
 use tokeira_kernel::{
-    Command, DispatchOp, HistoryEvent, HistoryEventKind, Kernel, LoadedRun, StartRequest,
+    ActivityOp, Command, DispatchOp, HistoryEvent, HistoryEventKind, Kernel, LoadedRun,
+    StartRequest, WorkflowState,
 };
 use tokeira_observability::{
-    ChannelTraceContext, ErrorBiasedSamplingReason, RetryOutcomeLabel, mark_error_biased_sample,
+    ChannelTraceContext, ErrorBiasedSamplingReason, NotShardOwnerOperationLabel, RetryOutcomeLabel,
+    mark_error_biased_sample,
 };
-use tokeira_proto::{
-    conversions::common::failure_to_payload, public::temporal::api::failure::v1 as failure_proto,
+use tokeira_storage::{CommitResult, PairCommitResult, RunRepository, metrics as storage_metrics};
+use tokeira_types::{
+    NamespaceId, QueueKey, RunKey, ShardId, TaskKind, WorkflowId, execution_home_bundle,
 };
-use tokeira_storage::{CommitResult, RunRepository, metrics as storage_metrics};
-use tokeira_types::{ExecutionStatus, RunKey, ShardEpoch, execution_home_bundle};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
+mod run_queues;
+
+pub(crate) use run_queues::LaneRefusal;
+use run_queues::{LANE_BUDGET, RunQueues};
+
 use crate::{
-    UpdateRegistry, UpdateResolution, metrics as runtime_metrics,
-    shard::{ShardOwner, shard_for},
+    UpdateRegistry, UpdateResolution,
+    broker::ReservedPoller,
+    metrics as runtime_metrics,
+    shard::ShardOwner,
+    successor::{SuccessorPlan, build_successor_start},
 };
 
 /// Configuration knobs for a single lane executor.
@@ -80,51 +117,538 @@ impl Default for LaneConfig {
 /// Publishes dispatch operations produced by a committed
 /// transition (workflow tasks, activity tasks, etc.).
 ///
-/// Implementations are expected to be cheap and
-/// non-blocking; the lane holds no locks while calling
-/// [`publish`](DispatchPublisher::publish).
+/// The lane retains write admission through [`publish`](DispatchPublisher::publish).
+/// Implementations must keep the batch cheap and spawn any follow-up submission:
+/// awaiting a command on the same lane would deadlock.
 #[async_trait]
 pub trait DispatchPublisher: Send + Sync {
-    /// Publish a batch of [`DispatchOp`]s for `run_key`.
-    async fn publish(&self, run_key: RunKey, ops: &[DispatchOp]) -> Result<()>;
+    /// Publish a committed run's dispatch batch under its execution home.
+    ///
+    /// The caller derives `execution_home` from the committed state while holding
+    /// write admission. Every originator in `ops` belongs to this run; tracker
+    /// installation must not reload state or fall back to the run-key hash.
+    async fn publish(
+        &self,
+        run_key: RunKey,
+        execution_home: ShardId,
+        ops: &[DispatchOp],
+    ) -> Result<()>;
+
+    /// Publish the dispatch batch of a transition the caller has just
+    /// committed, routing from `committed` — the transition's applied state —
+    /// instead of reading the run back from storage.
+    ///
+    /// Only the lane that committed the transition may call this, still holding
+    /// the commit's write admission and before it takes its next command. Every
+    /// write that can change what routing reads (versioning, deployment and
+    /// workflow-task fields) is a lane-ordered kernel transition. The commits
+    /// that bypass the lane (activity heartbeat, start, retry, rule pause) touch
+    /// only activity entries. An exclusive publication (reset, successor) waits
+    /// for the admission. So while the lane waits on this publish, `committed`
+    /// is the run's routing state. The default reads storage as
+    /// [`publish`](Self::publish) does.
+    async fn publish_committed(
+        &self,
+        committed: &WorkflowState,
+        execution_home: ShardId,
+        ops: &[DispatchOp],
+    ) -> Result<()> {
+        self.publish(committed.run_key, execution_home, ops).await
+    }
 
     /// Submit a command to a specific run, used by
     /// orchestration follow-up paths such as child
     /// resolution delivery.
     async fn submit_to_run(&self, run_key: RunKey, command: Command) -> Result<CommitResult>;
+
+    /// Reserve a poll parked at `queue` for a start's first workflow task. The
+    /// reserved poll takes no other work until the lane hands it the task or
+    /// returns it. The default reserves none.
+    async fn reserve_start_poller(&self, _queue: &QueueKey) -> Option<ReservedPoller> {
+        None
+    }
+
+    /// Return a poll reserved for a start that didn't commit its first
+    /// workflow task, so the poll carries on. The default drops it, and the
+    /// poll ends empty.
+    async fn return_start_poller(&self, reserved: ReservedPoller) {
+        drop(reserved);
+    }
 }
 
-/// A lane is a single serial command processor.
+/// A handle to one lane: it admits commands into the lane's per-run queues.
 ///
 /// Insight: lanes are *execution locality* devices. They reduce lock pressure
 /// and make it obvious which piece of code serializes commands for a run, but
 /// they do not define correctness. If a run moves between lanes later, the run's
 /// durable state remains the source of truth.
+///
+/// Every submit takes a [`SubmitReservation`] first, which never waits: a lane
+/// at its bounds refuses at once with [`WorkflowBusy`](crate::WorkflowBusy) or
+/// [`LaneOverloaded`](crate::LaneOverloaded), and the caller backs off.
 #[derive(Clone, Debug)]
 pub struct LaneHandle {
+    /// Timeout submitters share this source with request-side successor allocation.
+    pub(crate) identities: Arc<dyn tokeira_types::IdentitySource>,
     lane_id: usize,
-    tx: mpsc::Sender<LaneMessage>,
+    /// Retry budget shared by command execution and outbound metadata updates.
+    pub(crate) max_occ_retries: u32,
+    shared: Arc<LaneShared>,
+    /// Wakes the dispatcher when a run becomes ready. Only handles and
+    /// reservations hold a sender, so the dispatcher learns that the lane is
+    /// closing when the last one is gone.
+    wake: mpsc::Sender<()>,
+    #[cfg(test)]
+    pub(crate) identity_requests: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Original destination acquisition plus committed source authority. A delayed
+/// outcome cannot borrow a replacement acquisition, even at the same lease epoch.
+#[derive(Clone, Debug)]
+pub(crate) struct OutboundSubmission {
+    pub(crate) attempt: crate::outbound::driver::Attempt,
+    pub(crate) source_fence: tokeira_storage::WriteFence,
+    pub(crate) authority: tokeira_storage::DeliveryGuard,
+}
+
+/// A decision made from one run image must be recomputed if that image changes.
+/// The original acquisition also fences time spent waiting in the lane queue.
+#[derive(Clone, Debug)]
+pub(crate) struct ObservedSubmission {
+    /// Lease and local acquisition captured before evaluating the decision.
+    pub(crate) attempt: crate::outbound::driver::Attempt,
+    /// Expected version of the run image used by the decision.
+    pub(crate) sequence: tokeira_types::TransitionSeq,
+    /// Prevent replacement of a deleted run key with another execution identity.
+    pub(crate) run_id: tokeira_types::RunId,
+}
+
+#[derive(Debug)]
+struct OutboundMetadataRequest {
+    transition: Box<tokeira_kernel::Transition>,
+    attempt: crate::outbound::driver::Attempt,
+    reply: oneshot::Sender<Result<CommitResult>>,
+}
+
+/// One unit of work in a run's queue. Outbound metadata commits share the
+/// run's queue so they apply in arrival order with the run's commands.
+enum LaneItem {
+    Command(LaneMessage),
+    OutboundMetadata(OutboundMetadataRequest),
+}
+
+impl std::fmt::Debug for LaneItem {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Command(message) => formatter
+                .debug_struct("Command")
+                .field("run_key", &message.run_key)
+                .field("command", &command_type_name(&message.command))
+                .finish_non_exhaustive(),
+            Self::OutboundMetadata(request) => formatter
+                .debug_tuple("OutboundMetadata")
+                .field(request)
+                .finish(),
+        }
+    }
+}
+
+/// State shared by a lane's handles, its dispatcher and its activations.
+///
+/// One mutex covers the queues and the cache, so an identity lookup's install
+/// rule (no entry, no activation in flight, nothing changed since its read) is
+/// one atomic check and no lock order exists. The lock is never held across an
+/// await.
+struct LaneShared {
+    state: Mutex<LaneState>,
+    shard_owner: Arc<RwLock<ShardOwner>>,
+}
+
+struct LaneState {
+    queues: RunQueues<LaneItem>,
+    cache: LaneCache,
+    /// Set when the dispatcher has gone, so a late submit drops its command and
+    /// its caller sees the lane closed instead of waiting forever.
+    closed: bool,
+}
+
+impl std::fmt::Debug for LaneShared {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("LaneShared").finish_non_exhaustive()
+    }
+}
+
+impl LaneShared {
+    fn new(config: &LaneConfig, shard_owner: Arc<RwLock<ShardOwner>>) -> Self {
+        Self {
+            state: Mutex::new(LaneState {
+                queues: RunQueues::new(LANE_BUDGET),
+                cache: LaneCache::new(config),
+                closed: false,
+            }),
+            shard_owner,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, LaneState> {
+        self.state.lock().expect("lane state lock poisoned")
+    }
+
+    fn owner_generation(&self) -> u64 {
+        self.shard_owner
+            .read()
+            .expect("shard owner lock poisoned")
+            .cache_generation()
+    }
+
+    fn take_next(&self, run_key: RunKey) -> Option<LaneItem> {
+        self.lock().queues.take_next(run_key)
+    }
+}
+
+/// A claim on one place in a lane's budget and in its run's share, taken
+/// before the caller builds its command so that a refusal costs nothing.
+///
+/// Spending it with a command moves the claim onto the queued command, which
+/// gives it back when the command starts. Dropping it unspent, on any early
+/// return, gives it back at once.
+#[derive(Debug)]
+pub struct SubmitReservation {
+    shared: Arc<LaneShared>,
+    wake: mpsc::Sender<()>,
+    lane_id: usize,
+    run_key: RunKey,
+    spent: bool,
+}
+
+impl SubmitReservation {
+    /// The run this reservation admits a command for.
+    pub fn run_key(&self) -> RunKey {
+        self.run_key
+    }
+
+    fn enqueue(mut self, item: LaneItem) {
+        self.spent = true;
+        let mut state = self.shared.lock();
+        if state.closed {
+            state.queues.release(self.run_key);
+            drop(state);
+            // Dropping the item drops its reply sender: the caller sees the
+            // lane closed, as a send to a closed channel would have shown.
+            drop(item);
+            return;
+        }
+        let became_ready = state.queues.enqueue(self.run_key, item);
+        drop(state);
+        if became_ready {
+            // Capacity one is enough: a pending wake already makes the
+            // dispatcher look at the ready order, which holds this run.
+            let _ = self.wake.try_send(());
+        }
+    }
+
+    /// Spend the reservation on `command` and wait for its commit result.
+    pub(crate) async fn submit(
+        self,
+        command: Command,
+        reserve_poller: bool,
+    ) -> Result<CommitResult> {
+        self.submit_checked_start(command, reserve_poller, None)
+            .await
+    }
+
+    /// Keep the incumbent's lane ownership through both runs' post-commit effects.
+    /// The second result carries the exact new image, or none for a refused pair
+    /// or the explicitly selected size fallback.
+    pub(crate) async fn submit_replacement(
+        self,
+        command: Command,
+        replacement: Command,
+        reserve_poller: bool,
+    ) -> Result<(CommitResult, Option<Box<tokeira_kernel::WorkflowState>>)> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let (replacement_tx, replacement_rx) = oneshot::channel();
+        let mut message = LaneMessage::new(self.lane_id, self.run_key, command, reply_tx);
+        message.reserve_poller = reserve_poller;
+        message.replacement = Some(Box::new(replacement));
+        message.replacement_reply = Some(replacement_tx);
+        self.enqueue(LaneItem::Command(message));
+        let result = reply_rx.await??;
+        Ok((result, replacement_rx.await?))
+    }
+
+    /// Carry owner validation with a start while preserving ordinary lane admission.
+    pub(crate) async fn submit_checked_start(
+        self,
+        command: Command,
+        reserve_poller: bool,
+        check: Option<crate::runtime::workflow_task::WorkflowStartCheck>,
+    ) -> Result<CommitResult> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let mut message = LaneMessage::new(self.lane_id, self.run_key, command, reply_tx);
+        message.reserve_poller = reserve_poller;
+        message.workflow_start = check;
+        self.enqueue(LaneItem::Command(message));
+        reply_rx.await?
+    }
+}
+
+impl Drop for SubmitReservation {
+    fn drop(&mut self) {
+        if !self.spent {
+            self.shared.lock().queues.release(self.run_key);
+        }
+    }
 }
 
 impl LaneHandle {
+    /// Claim room for one command for `run_key`, or refuse without waiting.
+    pub(crate) fn reserve(&self, run_key: RunKey) -> Result<SubmitReservation, LaneRefusal> {
+        let reserved = self.shared.lock().queues.try_reserve(run_key);
+        if let Err(refusal) = reserved {
+            runtime_metrics::record_lane_refusal(self.lane_id, refusal.metric_kind());
+            return Err(refusal);
+        }
+        Ok(SubmitReservation {
+            shared: self.shared.clone(),
+            wake: self.wake.clone(),
+            lane_id: self.lane_id,
+            run_key,
+            spent: false,
+        })
+    }
+
+    async fn send(
+        &self,
+        message: LaneMessage,
+        reply: oneshot::Receiver<Result<CommitResult>>,
+    ) -> Result<CommitResult> {
+        self.reserve(message.run_key)?
+            .enqueue(LaneItem::Command(message));
+        reply.await?
+    }
+
+    /// Enqueue a prepared message, or refuse it, without waiting.
+    #[cfg(test)]
+    fn try_enqueue(&self, message: LaneMessage) -> Result<(), LaneRefusal> {
+        self.reserve(message.run_key)?
+            .enqueue(LaneItem::Command(message));
+        Ok(())
+    }
+
+    /// Serialize a source outcome or destination effect with its captured fence.
+    pub(crate) async fn submit_outbound(
+        &self,
+        run_key: RunKey,
+        command: Command,
+        submission: OutboundSubmission,
+        replacement: Option<Box<Command>>,
+    ) -> Result<CommitResult> {
+        let (reply, received) = oneshot::channel();
+        let mut message = LaneMessage::new(self.lane_id, run_key, command, reply);
+        message.outbound = Some(submission);
+        message.replacement = replacement;
+        self.send(message, received).await
+    }
+
+    /// Apply a state-dependent decision only to its original run image.
+    pub(crate) async fn submit_observed(
+        &self,
+        run_key: RunKey,
+        command: Command,
+        observed: ObservedSubmission,
+    ) -> Result<CommitResult> {
+        let (reply, received) = oneshot::channel();
+        let mut message = LaneMessage::new(self.lane_id, run_key, command, reply);
+        message.observed = Some(observed);
+        self.send(message, received).await
+    }
+
+    /// Revalidate a scanner timeout against each state used by its fenced commit.
+    /// The observation is volatile; worker resolution commands keep their shape.
+    pub(crate) async fn submit_activity_timeout(
+        &self,
+        run_key: RunKey,
+        request: tokeira_kernel::ActivityResolvedRequest,
+        check: crate::activity_timeout::ActivityTimeoutCheck,
+    ) -> Result<CommitResult> {
+        let (reply, received) = oneshot::channel();
+        let mut message = LaneMessage::new(
+            self.lane_id,
+            run_key,
+            Command::ActivityResolved(request),
+            reply,
+        );
+        message.activity_check = Some(ActivityCheck::Timeout(check));
+        self.send(message, received).await
+    }
+
+    /// Apply a worker's activity response only to the attempt it answers. The
+    /// lane checks the attempt against each state the response would change.
+    pub(crate) async fn submit_activity_response(
+        &self,
+        run_key: RunKey,
+        request: tokeira_kernel::ActivityResolvedRequest,
+        check: crate::runtime::activity::ActivityResponseCheck,
+    ) -> Result<CommitResult> {
+        let (reply, received) = oneshot::channel();
+        let mut message = LaneMessage::new(
+            self.lane_id,
+            run_key,
+            Command::ActivityResolved(request),
+            reply,
+        );
+        message.activity_check = Some(ActivityCheck::Response(check));
+        self.send(message, received).await
+    }
+
+    /// Persist runtime observations without inventing kernel commands or history.
+    /// The caller's sequence fences all reads used to select these metadata.
+    ///
+    /// The commit joins its run's queue, so it applies in arrival order with
+    /// that run's commands and never alongside one of them.
+    pub(crate) async fn commit_outbound_metadata(
+        &self,
+        transition: Box<tokeira_kernel::Transition>,
+        attempt: crate::outbound::driver::Attempt,
+    ) -> Result<CommitResult> {
+        let (reply, received) = oneshot::channel();
+        self.reserve(transition.next_state.run_key)?
+            .enqueue(LaneItem::OutboundMetadata(OutboundMetadataRequest {
+                transition,
+                attempt,
+                reply,
+            }));
+        received.await?
+    }
+    /// Carry runtime reads alongside a close, without adding I/O or plans to the kernel.
+    pub(crate) async fn submit_with_successor(
+        &self,
+        run_key: RunKey,
+        command: Command,
+        successor_plan: Option<SuccessorPlan>,
+    ) -> Result<CommitResult> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let mut message = LaneMessage::new(self.lane_id, run_key, command, reply_tx);
+        message.successor_plan = successor_plan;
+        self.send(message, reply_rx).await
+    }
     /// Submit a command for `run_key` and wait for the
     /// commit result.
     ///
-    /// The command is serialized through the lane's
-    /// single-threaded executor, so callers never need
-    /// external locking on the run.
+    /// The lane runs the run's commands one at a time in arrival order, so
+    /// callers never need external locking on the run. A lane or run at its
+    /// bound refuses at once instead of making the caller wait.
     pub async fn submit(&self, run_key: RunKey, command: Command) -> Result<CommitResult> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(LaneMessage::new(self.lane_id, run_key, command, reply_tx))
-            .await?;
-        reply_rx.await?
+        self.submit_message(run_key, command, false).await
     }
 
-    /// Current number of queued lane messages waiting behind the bounded channel.
-    pub fn queued_depth(&self) -> usize {
-        self.tx.max_capacity().saturating_sub(self.tx.capacity())
+    /// Submit a workflow start whose lane reserves a poll parked at the start's
+    /// queue when it takes the start, commits the run's first workflow task as
+    /// started for that poll, and hands it the task after the commit, whether
+    /// or not this call still waits for the reply.
+    pub async fn submit_reserving_poller(
+        &self,
+        run_key: RunKey,
+        command: Command,
+    ) -> Result<CommitResult> {
+        self.submit_message(run_key, command, true).await
     }
+
+    async fn submit_message(
+        &self,
+        run_key: RunKey,
+        command: Command,
+        reserve_poller: bool,
+    ) -> Result<CommitResult> {
+        self.reserve(run_key)?.submit(command, reserve_poller).await
+    }
+
+    /// Resolve routing identity from the lane's cache, or by a load in the
+    /// caller's task, so a lookup never waits for an activation.
+    ///
+    /// A cold load is installed for the following command only when it cannot
+    /// be staler than what the cache would otherwise hold: the cache is at the
+    /// generation the load was read under, nothing in the cache changed while
+    /// the load ran, the run has no entry, and no activation for the run is in
+    /// flight. Otherwise the load only answers this lookup.
+    pub(crate) async fn execution_identity<R: RunRepository + ?Sized>(
+        &self,
+        run_key: RunKey,
+        repo: &R,
+    ) -> Result<(NamespaceId, WorkflowId)> {
+        #[cfg(test)]
+        self.identity_requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Images from before an ownership change are dropped before the
+        // lookup reads the cache, as an activation drops them.
+        let generation = self.shared.owner_generation();
+        let revision = {
+            let mut state = self.shared.lock();
+            state.cache.synchronize_to(generation);
+            if let Some(identity) = state.cache.get_with(run_key, loaded_execution_identity) {
+                return identity;
+            }
+            state.cache.revision
+        };
+        let loaded = tokeira_storage::read_probe::scope(
+            "execution-owner/admission-cache",
+            repo.load_run(run_key),
+        )
+        .await?;
+        let identity = loaded_execution_identity(&loaded);
+        let mut state = self.shared.lock();
+        if state.cache.generation == generation
+            && state.cache.revision == revision
+            && !state.queues.is_active(run_key)
+            && !state.cache.entries.contains_key(&run_key)
+        {
+            state.cache.insert_at(run_key, loaded, generation);
+        }
+        identity
+    }
+
+    /// Commands accepted by this lane and not yet started.
+    pub fn queued_depth(&self) -> usize {
+        self.shared.lock().queues.queued()
+    }
+
+    /// Activations in flight on this lane, one per active run.
+    pub fn active_activations(&self) -> usize {
+        self.shared.lock().queues.active()
+    }
+
+    /// Claims held on this lane, queued or still being built.
+    #[cfg(test)]
+    pub(crate) fn reserved_claims(&self) -> usize {
+        self.shared.lock().queues.reserved()
+    }
+}
+/// Only committed pairs and explicit size fallbacks can produce successor effects.
+enum SuccessorEffect {
+    Committed(Box<CommittedSuccessor>),
+}
+
+struct CommittedSuccessor {
+    state: tokeira_kernel::WorkflowState,
+    dispatch: SmallVec<[DispatchOp; 4]>,
+    history: SmallVec<[HistoryEvent; 8]>,
+}
+
+// Scope the whole command, including post-commit publication, without allocating
+// another identity. The production expansion is only the original block: it adds
+// neither a future nor fields to the lane's command-processing state machine.
+#[cfg(feature = "test-support")]
+macro_rules! lane_command_scope {
+    ($message:ident, $body:block) => {
+        tokeira_storage::test_hooks::with_origin($message.origin.clone(), Box::pin(async $body)).await
+    };
+}
+#[cfg(not(feature = "test-support"))]
+macro_rules! lane_command_scope {
+    ($message:ident, $body:block) => {
+        $body
+    };
 }
 
 struct LaneMessage {
@@ -134,6 +658,27 @@ struct LaneMessage {
     reply_tx: oneshot::Sender<Result<CommitResult>>,
     enqueued_at: std::time::Instant,
     trace_context: Option<ChannelTraceContext>,
+    #[cfg(feature = "test-support")]
+    origin: Option<tokeira_storage::test_hooks::TaskKey>,
+    /// A start asking its lane for a parked poll (`reserved-poll-handoff`).
+    reserve_poller: bool,
+    successor_plan: Option<SuccessorPlan>,
+    replacement: Option<Box<Command>>,
+    replacement_reply: Option<oneshot::Sender<Option<Box<tokeira_kernel::WorkflowState>>>>,
+    outbound: Option<OutboundSubmission>,
+    observed: Option<ObservedSubmission>,
+    activity_check: Option<ActivityCheck>,
+    workflow_start: Option<crate::runtime::workflow_task::WorkflowStartCheck>,
+}
+
+/// What an activity resolution claims about its activity. The lane checks the
+/// claim against every image it computes the resolution from.
+#[derive(Clone, Debug)]
+pub(crate) enum ActivityCheck {
+    /// A scanner's timeout observation.
+    Timeout(crate::activity_timeout::ActivityTimeoutCheck),
+    /// The attempt a worker's response answers.
+    Response(crate::runtime::activity::ActivityResponseCheck),
 }
 
 impl LaneMessage {
@@ -154,6 +699,16 @@ impl LaneMessage {
             // the origin ids are carried explicitly to relink the processing
             // span back to the caller.
             trace_context: ChannelTraceContext::capture_current(),
+            #[cfg(feature = "test-support")]
+            origin: tokeira_storage::test_hooks::current_task().map(|task| task.key().clone()),
+            reserve_poller: false,
+            successor_plan: None,
+            replacement: None,
+            replacement_reply: None,
+            outbound: None,
+            observed: None,
+            activity_check: None,
+            workflow_start: None,
         }
     }
 }
@@ -165,17 +720,33 @@ impl LaneMessage {
 /// run is hot. Entries are evicted on OCC conflict (the cached base lost the
 /// commit race) and bounded by capacity and idle age so dormant runs don't
 /// pin memory.
+///
+/// Every entry records the shard owner's cache generation it was read under,
+/// and the cache only moves forward through generations: an image from an
+/// older generation is never installed and never returned. Several runs'
+/// activations and identity lookups share one cache, so a load that started
+/// before an ownership change can finish after another task has already
+/// moved the cache on; the per-entry generation is what keeps that load's
+/// image out.
 struct LaneCache {
     max_entries: usize,
     idle_timeout: std::time::Duration,
     entries: HashMap<RunKey, CachedRun>,
     order: VecDeque<RunKey>,
+    generation: u64,
+    /// Bumped by every insert, eviction and clear. An identity lookup installs
+    /// its load only if this is unchanged since it missed, so a load that
+    /// raced an activation's commit can't replace the newer image.
+    revision: u64,
 }
 
 #[derive(Clone)]
 struct CachedRun {
     loaded: LoadedRun,
     last_accessed: std::time::Instant,
+    /// The shard owner's cache generation the image was read or committed
+    /// under.
+    generation: u64,
 }
 
 impl LaneCache {
@@ -185,21 +756,73 @@ impl LaneCache {
             idle_timeout: config.cache_idle_timeout,
             entries: HashMap::new(),
             order: VecDeque::new(),
+            generation: 0,
+            revision: 0,
         }
     }
 
-    fn get(&mut self, run_key: RunKey) -> Option<LoadedRun> {
+    /// Move the cache to `generation`, clearing it, if that is newer.
+    ///
+    /// The owner's generation only grows, so an older value is a read that
+    /// raced a newer one already applied here; going back to it would let a
+    /// stale image in again.
+    fn synchronize_to(&mut self, generation: u64) -> bool {
+        if generation <= self.generation {
+            return false;
+        }
+        self.entries.clear();
+        self.order.clear();
+        self.generation = generation;
+        self.revision += 1;
+        true
+    }
+
+    // Admission needs only identity; it must not copy the whole cached state.
+    fn get_with<T>(&mut self, run_key: RunKey, extract: impl FnOnce(&LoadedRun) -> T) -> Option<T> {
+        self.get_entry(run_key, extract).map(|(value, _)| value)
+    }
+
+    /// The entry's extracted value and the generation its image was read
+    /// under.
+    fn get_entry<T>(
+        &mut self,
+        run_key: RunKey,
+        extract: impl FnOnce(&LoadedRun) -> T,
+    ) -> Option<(T, u64)> {
         let now = std::time::Instant::now();
         let entry = self.entries.get_mut(&run_key)?;
-        if now.duration_since(entry.last_accessed) > self.idle_timeout {
+        // Inserts never install an older generation and moving forward clears
+        // every entry, so this holds; checking keeps a stale image from ever
+        // reaching a commit should either rule be weakened.
+        if now.duration_since(entry.last_accessed) > self.idle_timeout
+            || entry.generation != self.generation
+        {
             self.entries.remove(&run_key);
             return None;
         }
         entry.last_accessed = now;
-        Some(entry.loaded.clone())
+        Some((extract(&entry.loaded), entry.generation))
     }
 
     fn insert(&mut self, run_key: RunKey, loaded: LoadedRun) {
+        self.insert_at(run_key, loaded, self.generation);
+    }
+
+    /// Install `loaded`, read or committed under `generation`.
+    ///
+    /// An image from before the cache's generation is dropped, and the run's
+    /// entry with it: the run's own activation is the only other writer of
+    /// that entry, so nothing newer is lost. An image from a newer generation
+    /// moves the cache forward first.
+    fn insert_at(&mut self, run_key: RunKey, loaded: LoadedRun, generation: u64) {
+        // Another run's lane can now create this run in a pair commit. An
+        // earlier missing-run lookup must not hide that start until cache expiry.
+        if matches!(loaded, LoadedRun::Absent) || generation < self.generation {
+            self.evict(run_key);
+            return;
+        }
+        self.synchronize_to(generation);
+        self.revision += 1;
         if self.max_entries == 0 {
             return;
         }
@@ -211,12 +834,14 @@ impl LaneCache {
             CachedRun {
                 loaded,
                 last_accessed: now,
+                generation,
             },
         );
         self.evict_over_capacity();
     }
 
     fn evict(&mut self, run_key: RunKey) {
+        self.revision += 1;
         self.entries.remove(&run_key);
         self.order.retain(|key| *key != run_key);
     }
@@ -231,11 +856,121 @@ impl LaneCache {
     }
 }
 
+/// The cache operations an activation makes.
+///
+/// A lane's activations run in their own tasks while identity lookups read the
+/// same cache from callers' tasks, so a lane's activation goes through
+/// [`CacheAccess`], which locks the lane state for each operation and never
+/// across an await. Tests drive a bare [`LaneCache`].
+trait ActivationCache: Send {
+    /// Clear the cache if the shard owner's generation moved since the last
+    /// call, returning whether this call cleared it.
+    fn synchronize_generation(&mut self, owner: &Arc<RwLock<ShardOwner>>) -> bool;
+    fn get(&mut self, run_key: RunKey) -> Option<LoadedRun>;
+    fn insert(&mut self, run_key: RunKey, loaded: LoadedRun);
+    fn evict(&mut self, run_key: RunKey);
+}
+
+impl ActivationCache for LaneCache {
+    fn synchronize_generation(&mut self, owner: &Arc<RwLock<ShardOwner>>) -> bool {
+        let generation = owner
+            .read()
+            .expect("shard owner lock poisoned")
+            .cache_generation();
+        self.synchronize_to(generation)
+    }
+
+    fn get(&mut self, run_key: RunKey) -> Option<LoadedRun> {
+        self.get_with(run_key, Clone::clone)
+    }
+
+    fn insert(&mut self, run_key: RunKey, loaded: LoadedRun) {
+        LaneCache::insert(self, run_key, loaded);
+    }
+
+    fn evict(&mut self, run_key: RunKey) {
+        LaneCache::evict(self, run_key);
+    }
+}
+
+/// An activation's view of its lane's shared cache.
+///
+/// Each operation locks the lane state on its own and never across an await,
+/// so other runs' activations and identity lookups interleave freely between
+/// them. That is race-free because each entry belongs to one run, only that
+/// run's single activation writes an image for it while it is active, and
+/// generations are compared rather than inferred: the access remembers the
+/// generation of the image it is working from (the cached entry's, or the one
+/// it observed before loading) and the generation it last observed from the
+/// shard owner. Whether *this* access cleared the shared cache says nothing
+/// about its image, since any task may move the cache forward.
+struct CacheAccess<'a> {
+    shared: &'a LaneShared,
+    /// Generation of the image this activation is working from.
+    image: Option<u64>,
+    /// The shard owner's generation at this activation's latest check.
+    observed: u64,
+}
+
+impl<'a> CacheAccess<'a> {
+    fn new(shared: &'a LaneShared) -> Self {
+        Self {
+            shared,
+            image: None,
+            observed: 0,
+        }
+    }
+}
+
+impl ActivationCache for CacheAccess<'_> {
+    /// Returns whether this activation's image predates the owner's current
+    /// generation, so the check before a commit reloads it.
+    fn synchronize_generation(&mut self, owner: &Arc<RwLock<ShardOwner>>) -> bool {
+        let generation = owner
+            .read()
+            .expect("shard owner lock poisoned")
+            .cache_generation();
+        self.shared.lock().cache.synchronize_to(generation);
+        self.observed = generation;
+        self.image.is_some_and(|image| image < generation)
+    }
+
+    fn get(&mut self, run_key: RunKey) -> Option<LoadedRun> {
+        let (loaded, generation) = self.shared.lock().cache.get_entry(run_key, Clone::clone)?;
+        self.image = Some(generation);
+        Some(loaded)
+    }
+
+    /// The image is either a load issued after the latest check or a commit
+    /// that check admitted, so it belongs to the generation that check saw.
+    fn insert(&mut self, run_key: RunKey, loaded: LoadedRun) {
+        self.image = Some(self.observed);
+        self.shared
+            .lock()
+            .cache
+            .insert_at(run_key, loaded, self.observed);
+    }
+
+    fn evict(&mut self, run_key: RunKey) {
+        self.shared.lock().cache.evict(run_key);
+    }
+}
+
+fn loaded_execution_identity(loaded: &LoadedRun) -> Result<(NamespaceId, WorkflowId)> {
+    match loaded {
+        LoadedRun::Existing(state) => Ok((state.namespace_id, state.workflow_id.clone())),
+        LoadedRun::Absent => Err(anyhow::Error::new(KernelRejected(
+            tokeira_kernel::Reject::MissingRun,
+        ))),
+    }
+}
+
 /// Spawn a new lane executor as a background Tokio task.
 ///
-/// Each lane owns a bounded channel and processes commands
-/// serially. Commands for the same run are coalesced within
-/// a single activation up to
+/// The lane keeps a bounded queue per run and runs one activation per run at
+/// a time, different runs' activations concurrently up to
+/// `max(1, commit ceiling)` slots of its own. Commands for the same run are
+/// coalesced within a single activation up to
 /// [`LaneConfig::max_drain_per_activation`].
 ///
 /// Returns a [`LaneHandle`] that callers use to submit
@@ -257,6 +992,8 @@ where
     R: RunRepository + Clone + 'static,
     P: DispatchPublisher + Clone + 'static,
 {
+    // A standalone lane is a node of one lane: `max(1, ceiling)` slots.
+    let slots = node_activation_bound(1, repo.commit_concurrency_ceiling());
     spawn_lane_with_id(
         0,
         kernel,
@@ -268,10 +1005,68 @@ where
         wft_timeout_tracking,
         nexus_timeout_tracking,
         update_registry,
+        Arc::new(Mutex::new(HashSet::new())),
         config,
+        system_clock(),
+        Arc::new(Semaphore::new(slots)),
     )
 }
 
+/// The node activation bound `N`: how many activations may be in flight
+/// across all of a node's lanes, as `max(lane_count, ceiling)`.
+///
+/// `ceiling` is the repository's
+/// [`commit_concurrency_ceiling`](RunRepository::commit_concurrency_ceiling).
+/// For DSQL it is the `Commit` share that `default_allocations` (in
+/// `tokeira-storage`'s connection director) gives the reservoir's configured
+/// target, and `ClassBudgets::acquire` makes every commit hold one of those
+/// permits. A controller budget only lowers the target
+/// (`Reservoir::reconfigure_target` never raises it past the configuration),
+/// and the class budgets are recomputed from the lowered target, so no more
+/// commits than the ceiling ever run at once. An activation past that could
+/// only wait on the commit semaphore while holding a loaded image and a
+/// serving-gate read permit: more memory and a longer quiesce for acquisition
+/// repair, and no more throughput. The ceiling rather than the live target is
+/// used so `N` is fixed when the lanes are built; when a controller lowers the
+/// live budget, the commit semaphore is the tighter limit.
+///
+/// The `lane_count` floor keeps at least the one activation per lane a node
+/// had when each lane ran one activation at a time, so a small connection
+/// budget, or a repository with no commit budget at all, never lowers a
+/// node's concurrency. The bound is at least one so a lane can always run.
+pub(crate) fn node_activation_bound(lane_count: usize, ceiling: Option<usize>) -> usize {
+    lane_count.max(ceiling.unwrap_or(0)).max(1)
+}
+
+/// Everything an activation needs, built once per lane and shared by its
+/// activation tasks.
+struct LaneContext<K, R, P> {
+    lane_id: usize,
+    kernel: K,
+    repo: R,
+    publisher: P,
+    shard_owner: Arc<RwLock<ShardOwner>>,
+    activity_tracking: crate::activity_timeout::ActivityTrackingState,
+    workflow_timeout_tracking: crate::timeout::WorkflowTimeoutTrackingState,
+    wft_timeout_tracking: crate::wft_timeout::WftTimeoutTrackingState,
+    nexus_timeout_tracking: crate::nexus::NexusTimeoutTrackingState,
+    update_registry: UpdateRegistry,
+    close_attempt_tracking: Arc<Mutex<HashSet<RunKey>>>,
+    config: LaneConfig,
+    clock: Arc<dyn Clock>,
+    shared: Arc<LaneShared>,
+    shutdown: Option<crate::RuntimeShutdownHandle>,
+}
+
+/// Spawn lane `lane_id`, whose activations each hold one of `slots`.
+///
+/// The runtime gives every lane on a node the same `slots`, so a busy lane can
+/// run as many activations as idle lanes leave room for.
+///
+/// The lane never sends to its own input: nothing in the lane submits to the
+/// lane, and its dispatcher only moves run keys between the ready order and
+/// activations. So a full lane can always make progress, and commands for a
+/// run start in the order the lane accepted them.
 pub(crate) fn spawn_lane_with_id<K, R, P>(
     lane_id: usize,
     kernel: K,
@@ -283,51 +1078,278 @@ pub(crate) fn spawn_lane_with_id<K, R, P>(
     wft_timeout_tracking: crate::wft_timeout::WftTimeoutTrackingState,
     nexus_timeout_tracking: crate::nexus::NexusTimeoutTrackingState,
     update_registry: UpdateRegistry,
+    close_attempt_tracking: Arc<Mutex<HashSet<RunKey>>>,
     config: LaneConfig,
+    clock: Arc<dyn Clock>,
+    slots: Arc<Semaphore>,
 ) -> LaneHandle
 where
     K: Kernel + Send + Sync + 'static,
     R: RunRepository + Clone + 'static,
     P: DispatchPublisher + Clone + 'static,
 {
-    let (tx, mut rx) = mpsc::channel::<LaneMessage>(1024);
-    let requeue_tx = tx.clone();
-    tokio::spawn(async move {
-        // One lane-local cache shared across activations: a run's loaded state
-        // survives between commands so repeated work on the same run avoids a
-        // storage reload. The cache is never authoritative — it is evicted on
-        // conflict and bounded by capacity/idle policy.
-        let mut cache = LaneCache::new(&config);
-        while let Some(message) = rx.recv().await {
-            let buffered = run_activation_with_cache(
-                &kernel,
-                &repo,
-                &publisher,
-                &shard_owner,
-                &activity_tracking,
-                &workflow_timeout_tracking,
-                &wft_timeout_tracking,
-                &nexus_timeout_tracking,
-                &update_registry,
-                &mut rx,
-                message,
-                &config,
-                &mut cache,
-            )
-            .await;
-            // Commands for other runs that were pulled while draining the
-            // active run are requeued here so they land back in channel order
-            // and get routed to a fresh activation.
-            for message in buffered {
-                if requeue_tx.send(message).await.is_err() {
-                    break;
+    spawn_lane_owned(
+        lane_id,
+        kernel,
+        repo,
+        publisher,
+        shard_owner,
+        activity_tracking,
+        workflow_timeout_tracking,
+        wft_timeout_tracking,
+        nexus_timeout_tracking,
+        update_registry,
+        close_attempt_tracking,
+        config,
+        clock,
+        slots,
+        None,
+        Arc::new(tokeira_types::RandomIdentities),
+    )
+}
+
+/// Own dispatcher and activation destruction in fixtures while keeping the
+/// production dispatcher lifetime unchanged. All lane submissions share the
+/// stack identity source, including timeout-created successors.
+pub(crate) fn spawn_lane_owned<K, R, P>(
+    lane_id: usize,
+    kernel: K,
+    repo: R,
+    publisher: P,
+    shard_owner: Arc<RwLock<ShardOwner>>,
+    activity_tracking: crate::activity_timeout::ActivityTrackingState,
+    workflow_timeout_tracking: crate::timeout::WorkflowTimeoutTrackingState,
+    wft_timeout_tracking: crate::wft_timeout::WftTimeoutTrackingState,
+    nexus_timeout_tracking: crate::nexus::NexusTimeoutTrackingState,
+    update_registry: UpdateRegistry,
+    close_attempt_tracking: Arc<Mutex<HashSet<RunKey>>>,
+    config: LaneConfig,
+    clock: Arc<dyn Clock>,
+    slots: Arc<Semaphore>,
+    shutdown: Option<crate::RuntimeShutdownHandle>,
+    identities: Arc<dyn tokeira_types::IdentitySource>,
+) -> LaneHandle
+where
+    K: Kernel + Send + Sync + 'static,
+    R: RunRepository + Clone + 'static,
+    P: DispatchPublisher + Clone + 'static,
+{
+    // Capacity one: a wake only says "look at the ready order", so one pending
+    // wake covers any number of runs that became ready since the last look.
+    let (wake, wake_rx) = mpsc::channel::<()>(1);
+    let max_occ_retries = config.max_occ_retries;
+    let shared = Arc::new(LaneShared::new(&config, shard_owner.clone()));
+    let context = Arc::new(LaneContext {
+        lane_id,
+        kernel,
+        repo,
+        publisher,
+        shard_owner,
+        activity_tracking,
+        workflow_timeout_tracking,
+        wft_timeout_tracking,
+        nexus_timeout_tracking,
+        update_registry,
+        close_attempt_tracking,
+        config,
+        clock,
+        shared: shared.clone(),
+        shutdown: shutdown.clone(),
+    });
+    if let Some(shutdown) = shutdown {
+        let _dispatcher = shutdown.spawn(dispatch(context, slots, wake_rx));
+    } else {
+        tokio::spawn(dispatch(context, slots, wake_rx));
+    }
+    LaneHandle {
+        identities,
+        lane_id,
+        max_occ_retries,
+        shared,
+        wake,
+        #[cfg(test)]
+        identity_requests: Arc::default(),
+    }
+}
+
+/// Marks the lane closed when its dispatcher ends, however it ends, and drops
+/// whatever is still queued so those callers see the lane closed.
+struct CloseOnExit(Arc<LaneShared>);
+
+impl Drop for CloseOnExit {
+    fn drop(&mut self) {
+        let orphans = {
+            let mut state = self.0.lock();
+            state.closed = true;
+            state.queues.drain_all()
+        };
+        drop(orphans);
+    }
+}
+
+/// The lane's dispatcher: start an activation for the first ready run whenever
+/// a slot is free, and hand each run back when its activation ends.
+///
+/// It is the only code that moves a run into or out of activation, so a run
+/// never has two activations at once. It ends only when every handle and
+/// reservation is gone, no run is ready, and every activation it spawned has
+/// ended, so every accepted command gets its reply.
+async fn dispatch<K, R, P>(
+    context: Arc<LaneContext<K, R, P>>,
+    slots: Arc<Semaphore>,
+    mut wake: mpsc::Receiver<()>,
+) where
+    K: Kernel + Send + Sync + 'static,
+    R: RunRepository + Clone + 'static,
+    P: DispatchPublisher + Clone + 'static,
+{
+    let _close = CloseOnExit(context.shared.clone());
+    let mut activations = tokio::task::JoinSet::new();
+    let mut running = HashMap::new();
+    let mut open = true;
+    loop {
+        let ready = context.shared.lock().queues.has_ready();
+        if !open && !ready && activations.is_empty() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            Some(joined) = activations.join_next_with_id() => {
+                let (id, slot) = match joined {
+                    Ok((id, slot)) => (id, Some(slot)),
+                    // A panicked or aborted activation dropped its slot and the
+                    // reply of the command it held; the run's later commands
+                    // still run.
+                    Err(error) => (error.id(), None),
+                };
+                let run_key = running.remove(&id).expect("every activation task is tracked");
+                let (depth, active) = {
+                    let mut state = context.shared.lock();
+                    state.queues.finish(run_key);
+                    (state.queues.queued(), state.queues.active())
+                };
+                // The slot is held until the run is handed back, so it counts
+                // the activation for its whole life.
+                drop(slot);
+                runtime_metrics::set_lane_queue_depth(context.lane_id, depth);
+                runtime_metrics::set_lane_active_activations(context.lane_id, active);
+            }
+            slot = slots.clone().acquire_owned(), if ready => {
+                let slot = slot.expect("lane activation slots are never closed");
+                // Only this task pops the ready order, so the run seen ready
+                // above is still there; `None` is only a defensive path that
+                // gives the slot straight back.
+                let Some((run_key, depth, active)) = ({
+                    let mut state = context.shared.lock();
+                    state
+                        .queues
+                        .pop_ready()
+                        .map(|run_key| (run_key, state.queues.queued(), state.queues.active()))
+                }) else {
+                    continue;
+                };
+                let future = activate(context.clone(), run_key, slot);
+                let handle = if let Some(shutdown) = &context.shutdown {
+                    shutdown.spawn_in(&mut activations, future)
+                } else {
+                    activations.spawn(future)
+                };
+                running.insert(handle.id(), run_key);
+                runtime_metrics::set_lane_queue_depth(context.lane_id, depth);
+                runtime_metrics::set_lane_active_activations(context.lane_id, active);
+            }
+            // Not armed while a run is ready. The slot semaphore is shared by
+            // every lane on the node and serves waiters in arrival order; a
+            // wake winning this select would drop the pending acquire and send
+            // the lane to the back of that queue, so a lane whose runs keep
+            // becoming ready could lose its place to quieter lanes forever. A
+            // wake says nothing new while `ready` holds: only this task pops
+            // the ready order, so it stays non-empty until a slot comes. The
+            // wake waits in the capacity-one channel and is read, or the close
+            // seen, once nothing is ready. Some branch is always armed: the
+            // acquire when ready, this one when open, the join when closed with
+            // activations in flight, and otherwise the loop has ended.
+            woken = wake.recv(), if open && !ready => {
+                if woken.is_none() {
+                    open = false;
                 }
             }
         }
-    });
-    LaneHandle { lane_id, tx }
+    }
 }
 
+/// One activation of `run_key`, holding `slot` until the dispatcher has handed
+/// the run back.
+async fn activate<K, R, P>(
+    context: Arc<LaneContext<K, R, P>>,
+    run_key: RunKey,
+    slot: OwnedSemaphorePermit,
+) -> OwnedSemaphorePermit
+where
+    K: Kernel + Send + Sync + 'static,
+    R: RunRepository + Clone + 'static,
+    P: DispatchPublisher + Clone + 'static,
+{
+    let mut cache = CacheAccess::new(&context.shared);
+    Box::pin(run_activation_with_cache(
+        &context.kernel,
+        &context.repo,
+        &context.publisher,
+        &context.shard_owner,
+        &context.activity_tracking,
+        &context.workflow_timeout_tracking,
+        &context.wft_timeout_tracking,
+        &context.nexus_timeout_tracking,
+        &context.update_registry,
+        &context.close_attempt_tracking,
+        &context.shared,
+        run_key,
+        &context.config,
+        &mut cache,
+        context.clock.as_ref(),
+    ))
+    .await;
+    slot
+}
+
+/// Commit an outbound metadata transition; returns whether it committed.
+async fn commit_outbound_metadata<R: RunRepository, C: ActivationCache>(
+    repo: &R,
+    owner: &Arc<RwLock<ShardOwner>>,
+    cache: &mut C,
+    request: OutboundMetadataRequest,
+) -> bool {
+    let run = request.transition.next_state.run_key;
+    let result = async {
+        let transition = *request.transition;
+        anyhow::ensure!(
+            transition.history_events.is_empty()
+                && transition.event_principals.is_empty()
+                && transition.request_dedupe_ops.is_empty()
+                && transition.activity_ops.is_empty()
+                && transition.timer_ops.is_empty()
+                && transition.dispatch_ops.is_empty(),
+            "outbound metadata transition contains semantic effects"
+        );
+        request.attempt.validate(owner)?;
+        let _permit =
+            crate::serving_gate::admit(owner, request.attempt.acquisition.shard_id).await?;
+        request.attempt.validate(owner)?;
+        repo.commit_transition(run, transition, request.attempt.fence)
+            .await
+    }
+    .await;
+    // Even an ambiguous commit may have written. Reload before the next command
+    // instead of allowing a cached no-op to hide that committed observation.
+    cache.evict(run);
+    let committed = result.is_ok();
+    let _ = request.reply.send(result);
+    committed
+}
+
+/// Run one activation of the first message's run against a lane holding
+/// `first_message` and everything queued in `rx`, then return the first
+/// command still queued, if any.
 #[cfg(test)]
 async fn run_activation<K, R, P>(
     kernel: &K,
@@ -342,14 +1364,31 @@ async fn run_activation<K, R, P>(
     rx: &mut mpsc::Receiver<LaneMessage>,
     first_message: LaneMessage,
     config: &LaneConfig,
-) -> Vec<LaneMessage>
+) -> Option<LaneMessage>
 where
     K: Kernel + Send + Sync + 'static,
     R: RunRepository + Clone + 'static,
     P: DispatchPublisher + Clone + 'static,
 {
-    let mut cache = LaneCache::new(config);
-    run_activation_with_cache(
+    let shared = LaneShared::new(config, shard_owner.clone());
+    {
+        let mut state = shared.lock();
+        let mut message = Some(first_message);
+        while let Some(next) = message.take().or_else(|| rx.try_recv().ok()) {
+            state
+                .queues
+                .try_reserve(next.run_key)
+                .expect("the test lane has room");
+            state.queues.enqueue(next.run_key, LaneItem::Command(next));
+        }
+    }
+    let run_key = shared
+        .lock()
+        .queues
+        .pop_ready()
+        .expect("the first message's run is ready");
+    let mut cache = CacheAccess::new(&shared);
+    Box::pin(run_activation_with_cache(
         kernel,
         repo,
         publisher,
@@ -359,27 +1398,35 @@ where
         wft_timeout_tracking,
         nexus_timeout_tracking,
         update_registry,
-        rx,
-        first_message,
+        &Arc::new(Mutex::new(HashSet::new())),
+        &shared,
+        run_key,
         config,
         &mut cache,
-    )
-    .await
+        &tokeira_clock::SystemClock,
+    ))
+    .await;
+    let mut state = shared.lock();
+    state.queues.finish(run_key);
+    let next = state.queues.pop_ready()?;
+    match state.queues.take_next(next)? {
+        LaneItem::Command(message) => Some(message),
+        LaneItem::OutboundMetadata(_) => None,
+    }
 }
 
-/// Process one activation for `first_message.run_key`: handle the triggering
-/// command, then opportunistically drain further commands for the *same* run
-/// from the channel without yielding the lane.
+/// Process one activation for `run_key`: take commands from the front of its
+/// queue one at a time and run each to its reply.
 ///
 /// Coalescing same-run work into one activation is what makes bursty runs
 /// cheap (signal storms, rapid update/resolution traffic) — the run's state
 /// stays hot in the lane cache across the batch instead of being reloaded per
-/// command. Commands for *other* runs encountered while draining are returned
-/// in the `buffered` vec for the caller to requeue, so this lane never starts
-/// processing a second run mid-activation. The drain is bounded by
-/// [`LaneConfig::max_drain_per_activation`] to keep one hot run from starving
-/// the rest of the lane.
-async fn run_activation_with_cache<K, R, P>(
+/// command. Other runs' commands wait in their own queues and never interrupt
+/// the drain. The drain is bounded by
+/// [`LaneConfig::max_drain_per_activation`]; the dispatcher then puts a run
+/// with work left behind every run already waiting, so one hot run can't
+/// starve the rest of the lane.
+async fn run_activation_with_cache<K, R, P, C>(
     kernel: &K,
     repo: &R,
     publisher: &P,
@@ -389,1033 +1436,504 @@ async fn run_activation_with_cache<K, R, P>(
     wft_timeout_tracking: &crate::wft_timeout::WftTimeoutTrackingState,
     nexus_timeout_tracking: &crate::nexus::NexusTimeoutTrackingState,
     update_registry: &UpdateRegistry,
-    rx: &mut mpsc::Receiver<LaneMessage>,
-    first_message: LaneMessage,
+    close_attempt_tracking: &Arc<Mutex<HashSet<RunKey>>>,
+    shared: &LaneShared,
+    run_key: RunKey,
     config: &LaneConfig,
-    cache: &mut LaneCache,
-) -> Vec<LaneMessage>
-where
+    cache: &mut C,
+    clock: &dyn Clock,
+) where
     K: Kernel + Send + Sync + 'static,
     R: RunRepository + Clone + 'static,
     P: DispatchPublisher + Clone + 'static,
+    C: ActivationCache,
 {
-    let active_run_key = first_message.run_key;
-    let mut current = Some(first_message);
-    let mut buffered = Vec::new();
     let mut drained = 0usize;
     let drain_limit = config.max_drain_per_activation.max(1) as usize;
 
-    while let Some(message) = current.take() {
-        let committed_command = message.command.clone();
-        let command_type = command_type_name(&message.command);
-        runtime_metrics::record_lane_queue_wait(message.enqueued_at.elapsed());
-        let processing_start = std::time::Instant::now();
-        let shard_id = {
-            let owner = shard_owner.read().expect("shard_owner lock poisoned");
-            shard_for(message.run_key, owner.shard_count())
-        };
-        let processing_span = lane_processing_span(&message, command_type, shard_id);
-        let result = handle_message_with_cache(
-            kernel,
-            repo,
-            shard_owner,
-            message.run_key,
-            message.command,
-            config,
-            config.max_occ_retries,
-            cache,
-        )
-        .instrument(processing_span.clone())
-        .await;
-
-        let stop_draining = result.is_err();
-        let reply = match result {
-            Ok((commit_result, mut dispatch_ops, history_events)) => {
-                let mut reset_materialization_error = None;
-                if let CommitResult::Applied { new_state } = &commit_result {
-                    // Workflow-task timeout tracking, split by task type:
-                    //
-                    // A SPECULATIVE task's deadlines are enforced by PRECISE
-                    // in-memory timers (spec speculative-wft R.2) — the coarse
-                    // 1s sweep cannot meet the corpus's ~100ms firing margin.
-                    // Schedule-to-start while unstarted, start-to-close once a
-                    // worker starts it. Deadlines are absolute, so re-arming on
-                    // an unrelated commit for the same run is idempotent.
-                    //
-                    // A NON-speculative sticky task keeps the coarse sweep
-                    // (durable, long timeout, no tight race): its
-                    // schedule-to-start deadline is tracked so the scanner can
-                    // reroute it to the normal queue (sticky raise S2/S3). Any
-                    // non-speculative pending (or none) also DISARMS a stale
-                    // speculative timer left by a prior task on the run
-                    // (completion / conversion-to-normal / failure).
-                    match &new_state.pending_workflow_task {
-                        Some(pending)
-                            if pending.task_type
-                                == tokeira_kernel::WorkflowTaskType::Speculative =>
-                        {
-                            if let Some(started_at) = pending.started_at {
-                                wft_timeout_tracking.arm_speculative(
-                                    message.run_key,
-                                    shard_id,
-                                    pending.logical_seq,
-                                    pending.started_event_id.unwrap_or(0),
-                                    started_at + new_state.workflow_task_timeout,
-                                    crate::wft_timeout::WftTimeoutKind::StartToClose,
-                                );
-                            } else if let Some(deadline) = pending.schedule_to_start_deadline {
-                                wft_timeout_tracking.arm_speculative(
-                                    message.run_key,
-                                    shard_id,
-                                    pending.logical_seq,
-                                    0,
-                                    deadline,
-                                    crate::wft_timeout::WftTimeoutKind::ScheduleToStart,
-                                );
-                            }
-                        }
-                        Some(pending) if pending.started_event_id.is_none() => {
-                            wft_timeout_tracking.disarm_speculative(message.run_key);
-                            if let Some(deadline) = pending.schedule_to_start_deadline {
-                                tracing::debug!(
-                                    run_key = ?message.run_key,
-                                    logical_seq = pending.logical_seq.0,
-                                    ?deadline,
-                                    "tracking sticky wft schedule-to-start deadline"
-                                );
-                                wft_timeout_tracking.insert(crate::wft_timeout::WftTimeoutEntry {
-                                    run_key: message.run_key,
-                                    shard_id,
-                                    logical_seq: pending.logical_seq,
-                                    started_event_id: 0,
-                                    started_at: pending.scheduled_at,
-                                    workflow_task_timeout: deadline - pending.scheduled_at,
-                                    kind: crate::wft_timeout::WftTimeoutKind::ScheduleToStart,
-                                });
-                            }
-                        }
-                        _ => {
-                            wft_timeout_tracking.disarm_speculative(message.run_key);
-                        }
-                    }
-                    for event in &history_events {
-                        match &event.kind {
-                            HistoryEventKind::ActivityTaskCancelRequested {
-                                activity_id, ..
-                            } => activity_tracking
-                                .mark_cancel_requested(message.run_key, activity_id),
-                            HistoryEventKind::ActivityTaskCompleted { activity_id, .. }
-                            | HistoryEventKind::ActivityTaskFailed { activity_id, .. }
-                            | HistoryEventKind::ActivityTaskTimedOut { activity_id, .. }
-                            | HistoryEventKind::ActivityTaskCanceled { activity_id, .. } => {
-                                activity_tracking.remove(message.run_key, activity_id)
-                            }
-                            HistoryEventKind::WorkflowExecutionUpdateAccepted {
-                                update_id, ..
-                            } => {
-                                update_registry.notify_accepted(
-                                    message.run_key,
-                                    update_id,
-                                    event.event_id,
-                                );
-                            }
-                            // An attempt-1 workflow task ending without a
-                            // completion re-arms update delivery: the
-                            // replacement task must carry still-unaccepted
-                            // updates again (transient attempt>1 retries are
-                            // covered by include_sent at the poll edge).
-                            HistoryEventKind::WorkflowTaskFailed { .. }
-                            | HistoryEventKind::WorkflowTaskTimedOut { .. } => {
-                                update_registry.reset_sent_for_run(message.run_key);
-                            }
-                            HistoryEventKind::WorkflowExecutionUpdateCompleted {
-                                update_id,
-                                result,
-                                ..
-                            } => {
-                                update_registry.notify(
-                                    message.run_key,
-                                    update_id,
-                                    UpdateResolution::Completed {
-                                        result: result.clone(),
-                                    },
-                                );
-                            }
-                            HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
-                                update_id,
-                                outcome,
-                                ..
-                            } => {
-                                let resolution = match outcome {
-                                    tokeira_kernel::UpdateEventOutcome::Success(result) => {
-                                        UpdateResolution::Completed {
-                                            result: result.clone(),
-                                        }
-                                    }
-                                    // A COMPLETED update whose outcome is a
-                                    // Failure resolves waiters exactly like a
-                                    // rejection: v1.31.0's caller-visible
-                                    // Outcome carries the same Failure value
-                                    // either way — rejected and
-                                    // completed-with-failure are
-                                    // indistinguishable on the wire, only the
-                                    // persisted history differs (rejections
-                                    // persist nothing; spec speculative-wft
-                                    // K6, Req 7.2).
-                                    tokeira_kernel::UpdateEventOutcome::Failure(failure) => {
-                                        UpdateResolution::Rejected {
-                                            failure: failure.clone(),
-                                        }
-                                    }
-                                };
-                                update_registry.notify(message.run_key, update_id, resolution);
-                            }
-                            HistoryEventKind::WorkflowExecutionUpdateRejected {
-                                update_id,
-                                failure,
-                                ..
-                            } => {
-                                update_registry.notify(
-                                    message.run_key,
-                                    update_id,
-                                    UpdateResolution::Rejected {
-                                        failure: failure.clone(),
-                                    },
-                                );
-                            }
-                            _ => {}
-                        }
-                    }
-                    if new_state.closed_at.is_some() {
-                        // The run is durably closed; tear down its in-memory
-                        // timeout/update tracking so background scanners can't
-                        // fire spurious timeouts or strand update waiters
-                        // against a run that can no longer transition.
-                        workflow_timeout_tracking.remove(message.run_key);
-                        wft_timeout_tracking.remove(message.run_key);
-                        nexus_timeout_tracking.remove_all_for_run(message.run_key);
-                        update_registry.drain_for_run(
-                            message.run_key,
-                            close_continues_into_successor(&history_events),
-                        );
-                    }
-                    if new_state.closed_at.is_some()
-                        && let Some((successor_run_id, fork_event_id)) =
-                            extract_reset_metadata(&history_events)
-                    {
-                        // The reapply exclude bits ride the committed Reset
-                        // command (the marker event's persisted shape is
-                        // frozen). A reset close always originates from
-                        // Command::Reset, so missing bits (defensive arm)
-                        // mean "exclude nothing".
-                        let (
-                            exclude_signal,
-                            exclude_update,
-                            reset_request_context,
-                            post_reset_versioning_overrides,
-                        ) = match &committed_command {
-                            Command::Reset(reset_request) => (
-                                reset_request.reapply_exclude_signal,
-                                reset_request.reapply_exclude_update,
-                                reset_request.request.clone(),
-                                reset_request.post_reset_versioning_overrides.clone(),
-                            ),
-                            _ => (
-                                false,
-                                false,
-                                tokeira_types::RequestContext::unattributed(
-                                    time::OffsetDateTime::now_utc(),
-                                ),
-                                Vec::new(),
-                            ),
-                        };
-                        // A reset closes the predecessor and forks a successor
-                        // run at `fork_event_id`. The successor is materialized
-                        // here rather than through the normal start path, so
-                        // its timeout tracking has to be re-seeded explicitly
-                        // below — nothing else will register it.
-                        let successor_run_key = RunKey::derive(
-                            new_state.namespace_id,
-                            &new_state.workflow_id,
-                            successor_run_id,
-                        );
-                        // The resetter reapplies the base run's eligible post-fork
-                        // events onto the successor branch. Read them from the base
-                        // (predecessor) history now — the successor's authored
-                        // WFTFailed command below carries them so the kernel emits
-                        // them between the failure and the fresh scheduled task.
-                        // Paged: the DSQL store clamps an unbounded limit to its
-                        // default page size, which would silently truncate reapply
-                        // on a long post-fork tail. A read error FAILS the reset
-                        // (same posture as a materialization failure below) —
-                        // degrading to an empty reapply would silently drop
-                        // durably-recorded post-fork signals/updates while the
-                        // RPC reports success.
-                        let reset_reapply = {
-                            const REAPPLY_READ_PAGE: usize = 1024;
-                            let mut base_post_fork = Vec::new();
-                            let mut cursor = fork_event_id;
-                            loop {
-                                match repo
-                                    .read_history(message.run_key, cursor, REAPPLY_READ_PAGE)
-                                    .await
-                                {
-                                    Ok(page) => {
-                                        let page_len = page.len();
-                                        if let Some(last) = page.last() {
-                                            cursor = last.event_id;
-                                        }
-                                        base_post_fork.extend(page);
-                                        if page_len < REAPPLY_READ_PAGE {
-                                            break Ok(collect_reset_reapply(
-                                                &base_post_fork,
-                                                fork_event_id,
-                                                exclude_signal,
-                                                exclude_update,
-                                            ));
-                                        }
-                                    }
-                                    Err(error) => break Err(error),
-                                }
-                            }
-                        };
-                        let reset_reapply = match reset_reapply {
-                            Ok(reset_reapply) => Some(reset_reapply),
-                            Err(error) => {
-                                tracing::error!(
-                                    ?error,
-                                    base_run_key = ?message.run_key,
-                                    "failed to read base history for reset reapply"
-                                );
-                                reset_materialization_error = Some(error);
-                                None
-                            }
-                        };
-                        if reset_reapply.is_none() {
-                            // Reapply extraction failed: surface the error to the
-                            // reset RPC and do NOT materialize a successor missing
-                            // its reapplied events.
-                        } else if let Err(error) = repo
-                            .materialize_reset_successor(
-                                message.run_key,
-                                fork_event_id,
-                                successor_run_id,
-                            )
-                            .await
-                        {
-                            tracing::error!(
-                                ?error,
-                                predecessor_run_key = ?message.run_key,
-                                successor_run_key = ?successor_run_key,
-                                "failed to materialize reset successor"
-                            );
-                            reset_materialization_error = Some(error);
-                        } else if let Ok((LoadedRun::Existing(successor_state), successor_stats)) =
-                            repo.load_run_with_stats(successor_run_key).await
-                        {
-                            let shard_id = {
-                                let owner = shard_owner.read().expect("shard_owner lock poisoned");
-                                shard_for(successor_run_key, owner.shard_count())
-                            };
-                            if successor_state.workflow_execution_timeout.is_some()
-                                || successor_state.workflow_run_timeout.is_some()
-                            {
-                                workflow_timeout_tracking.insert(
-                                    crate::timeout::WorkflowTimeoutEntry {
-                                        run_key: successor_state.run_key,
-                                        shard_id,
-                                        workflow_execution_timeout: successor_state
-                                            .workflow_execution_timeout,
-                                        workflow_run_timeout: successor_state.workflow_run_timeout,
-                                        started_at: successor_state.started_at,
-                                        workflow_start_delay: successor_state.workflow_start_delay,
-                                        first_run_started_at: successor_state.first_run_started_at,
-                                        has_retry_policy: successor_state.retry_policy.is_some(),
-                                    },
-                                );
-                            }
-                            for activity in successor_state.activities.values() {
-                                activity_tracking.insert(
-                                    crate::activity_timeout::ActivityTrackingEntry {
-                                        run_key: successor_state.run_key,
-                                        shard_id,
-                                        activity_id: activity.activity_id.clone(),
-                                        original_scheduled_at: activity.scheduled_at,
-                                        last_dispatched_at: activity.scheduled_at,
-                                        started_at: activity.started_at,
-                                        last_heartbeat_at: None,
-                                        cancel_requested: false,
-                                    },
-                                );
-                            }
-                            for nexus in successor_state.pending_nexus_operations.values() {
-                                if nexus.schedule_to_close_timeout.is_some()
-                                    || nexus.schedule_to_start_timeout.is_some()
-                                    || nexus.start_to_close_timeout.is_some()
-                                {
-                                    nexus_timeout_tracking.insert(
-                                        crate::nexus::NexusTimeoutEntry {
-                                            run_key: successor_state.run_key,
-                                            shard_id,
-                                            operation_id: nexus.operation_id.clone(),
-                                            scheduled_event_id: nexus.scheduled_event_id,
-                                            scheduled_at: nexus.scheduled_at,
-                                        },
-                                    );
-                                }
-                            }
-                            // v1.31.0's resetter fails the fork-point WFT on the
-                            // successor branch with cause ResetWorkflow and
-                            // schedules a fresh task (`AddWorkflowTaskFailedEvent`
-                            // with RESET_WORKFLOW, workflow_resetter.go @ v1.31.0).
-                            // The replayed successor ends with that WFT still
-                            // STARTED (its finish event is the fork point, cut
-                            // from the copied prefix), so the ordinary WFT-failed
-                            // path authors the failure and re-dispatches a fresh
-                            // task. Submitted off-lane: the successor may hash to
-                            // the very lane running this activation.
-                            if let Some(pending) = successor_state.pending_workflow_task.as_ref() {
-                                // The fork-point WFT may be scheduled-not-started
-                                // (the copied prefix ended at its Scheduled event) —
-                                // pass 0 and let the kernel synthesize its Started
-                                // before failing it (reset_synthesize_started).
-                                let started_event_id = pending.started_event_id.unwrap_or(0);
-                                let command = tokeira_kernel::Command::WorkflowTaskFailed(
-                                    tokeira_kernel::WorkflowTaskFailedRequest {
-                                        logical_seq: pending.logical_seq,
-                                        started_event_id,
-                                        failure_cause:
-                                            tokeira_kernel::WorkflowTaskFailedCause::ResetWorkflow,
-                                        failure_details: None,
-                                        worker_identity: tokeira_types::WorkerIdentity(
-                                            "reset".into(),
-                                        ),
-                                        request: reset_request_context.clone(),
-                                        now: time::OffsetDateTime::now_utc(),
-                                        // Guarded above: this branch is reached only
-                                        // when the reapply extraction succeeded.
-                                        reset_reapply: reset_reapply.clone().unwrap_or_default(),
-                                        // A scheduled-not-started fork task gets a
-                                        // freshly derived Advice from the successor's
-                                        // own History Size, the copied prefix's size
-                                        // (continue-as-new-advice, Requirement 2.10).
-                                        history_size_bytes: successor_stats.history_size_bytes,
-                                        advice_policy:
-                                            crate::runtime::continue_as_new_advice_policy(),
-                                    },
-                                );
-                                let publisher = publisher.clone();
-                                tokio::spawn(async move {
-                                    // Post-reset options are committed on the
-                                    // successor before the reset-boundary failure
-                                    // schedules its first fresh WFT. This preserves
-                                    // v1.31.0's `performPostResetOperations` ordering
-                                    // without coupling storage materialization to
-                                    // public option semantics
-                                    // (`service/history/ndc/workflow_resetter.go @
-                                    // v1.31.0`).
-                                    for (index, versioning_override) in
-                                        post_reset_versioning_overrides.into_iter().enumerate()
-                                    {
-                                        let mut request = reset_request_context.clone();
-                                        request.request_id = tokeira_types::RequestId(format!(
-                                            "post-reset-options:{}:{index}",
-                                            request.request_id.0
-                                        ));
-                                        // v1.31.0 supplies an empty identity to
-                                        // MergeAndApply for post-reset operations.
-                                        request.caller_identity = None;
-                                        let command =
-                                            tokeira_kernel::Command::UpdateExecutionOptions(
-                                                tokeira_kernel::UpdateExecutionOptionsRequest {
-                                                    versioning_override,
-                                                    completion_callbacks:
-                                                        tokeira_kernel::FieldChange::Unchanged,
-                                                    priority:
-                                                        tokeira_kernel::FieldChange::Unchanged,
-                                                    attached_completion_callbacks: Vec::new(),
-                                                    attached_links: Vec::new(),
-                                                    attached_request_id: None,
-                                                    request,
-                                                    now: time::OffsetDateTime::now_utc(),
-                                                    completion_callback_limit: None,
-                                                },
-                                            );
-                                        if let Err(error) = publisher
-                                            .submit_to_run(successor_run_key, command)
-                                            .await
-                                        {
-                                            tracing::error!(
-                                                ?error,
-                                                successor_run_key = ?successor_run_key,
-                                                "failed to apply post-reset workflow options"
-                                            );
-                                            return;
-                                        }
-                                    }
-                                    if let Err(error) =
-                                        publisher.submit_to_run(successor_run_key, command).await
-                                    {
-                                        tracing::error!(
-                                            ?error,
-                                            successor_run_key = ?successor_run_key,
-                                            "failed to fail the reset successor's fork-point workflow task"
-                                        );
-                                    }
-                                });
-                            }
-                        }
-                    }
-                }
-                if reserved_start_has_direct_delivery(&committed_command) {
-                    // A start that reserved a waiting poller will hand the
-                    // first workflow task straight to that poller, so drop the
-                    // broker-enqueue op to avoid scheduling the same WFT twice.
-                    dispatch_ops.retain(|op| !matches!(op, DispatchOp::EnqueueWorkflowTask { .. }));
-                }
-                if !dispatch_ops.is_empty()
-                    && let Err(error) = publisher
-                        .publish(message.run_key, &dispatch_ops)
-                        .instrument(processing_span.clone())
-                        .await
-                {
-                    // Dispatch is a derived effect, not authority: a failed
-                    // publish is logged but not fatal because the sweeper
-                    // reconstructs dispatchable work from committed state.
-                    tracing::warn!(?error, run_key = ?message.run_key, "failed to publish dispatch ops");
-                }
-                if let Some(error) = reset_materialization_error {
-                    Err(error)
-                } else {
-                    if let CommitResult::Applied { new_state } = &commit_result {
-                        if let Command::NexusOperationResolved(request) = &committed_command
-                            && matches!(
-                                request.resolution,
-                                tokeira_kernel::NexusResolution::Completed { .. }
-                                    | tokeira_kernel::NexusResolution::Failed { .. }
-                                    | tokeira_kernel::NexusResolution::Canceled
-                                    | tokeira_kernel::NexusResolution::CompletionReceived { .. }
-                                    | tokeira_kernel::NexusResolution::TimedOut { .. }
-                            )
-                        {
-                            nexus_timeout_tracking.remove(message.run_key, &request.operation_id);
-                        }
-                        // A retryable attempt failure leaves the op pending and backing off:
-                        // ensure it is tracked so the nexus timeout/retry scanner re-fires the
-                        // next attempt at `next_attempt_at` (an op with no schedule-to-close was
-                        // not otherwise tracked). Terminal resolutions above already removed it.
-                        if let Command::NexusOperationResolved(request) = &committed_command
-                            && matches!(
-                                request.resolution,
-                                tokeira_kernel::NexusResolution::AttemptFailed { .. }
-                            )
-                            && let Some(op) = new_state
-                                .pending_nexus_operations
-                                .get(&request.operation_id)
-                        {
-                            nexus_timeout_tracking.insert(crate::nexus::NexusTimeoutEntry {
-                                run_key: message.run_key,
-                                shard_id,
-                                operation_id: request.operation_id.clone(),
-                                scheduled_event_id: request.scheduled_event_id,
-                                scheduled_at: op.scheduled_at,
-                            });
-                        }
-                        if new_state.closed_at.is_some() && close_authored_by(&history_events) {
-                            // A child run closing must notify its parent so the
-                            // parent can resolve the pending child future. Skip
-                            // when the close is a reset fork (handled above) —
-                            // that is a new lineage, not a child completion — and
-                            // skip when the close continues into a successor
-                            // (retry/cron/CaN, new_execution_run_id set): the
-                            // parent is notified only when the chain finally ends
-                            // with NewExecutionRunId=="" (MaximumAttemptsReached),
-                            // so a retrying child's non-final failure does not
-                            // resolve the parent's future early
-                            // (transfer_queue_active_task_executor.go:387,422 @
-                            // v1.31.0; TestRetryFailChildWorkflowExecution).
-                            if let Some(parent_run_key) = new_state.parent_run_key
-                                && extract_reset_metadata(&history_events).is_none()
-                                && !close_continues_into_successor(&history_events)
-                            {
-                                let maybe_resolution = match new_state.status {
-                                    tokeira_types::ExecutionStatus::Completed => {
-                                        Some(tokeira_kernel::ChildResolution::Completed {
-                                            result: new_state
-                                                .close_result
-                                                .clone()
-                                                .unwrap_or_default(),
-                                        })
-                                    }
-                                    tokeira_types::ExecutionStatus::Failed => {
-                                        Some(tokeira_kernel::ChildResolution::Failed {
-                                            failure: new_state
-                                                .close_failure
-                                                .clone()
-                                                .unwrap_or_else(|| {
-                                                    failure_to_payload(&failure_proto::Failure {
-                                                        message: "child workflow failed"
-                                                            .to_string(),
-                                                        ..Default::default()
-                                                    })
-                                                }),
-                                        })
-                                    }
-                                    tokeira_types::ExecutionStatus::Cancelled => {
-                                        Some(tokeira_kernel::ChildResolution::Canceled)
-                                    }
-                                    tokeira_types::ExecutionStatus::Terminated => {
-                                        Some(tokeira_kernel::ChildResolution::Terminated)
-                                    }
-                                    tokeira_types::ExecutionStatus::TimedOut => {
-                                        Some(tokeira_kernel::ChildResolution::TimedOut)
-                                    }
-                                    _ => None,
-                                };
-                                if let Some(resolution) = maybe_resolution {
-                                    let command = tokeira_kernel::Command::ChildResolved(
-                                        tokeira_kernel::ChildResolvedRequest {
-                                            child_workflow_id: new_state.workflow_id.clone(),
-                                            // The run that actually closed — the
-                                            // final continue-as-new generation,
-                                            // which the parent's resolution event
-                                            // must reference.
-                                            resolved_run_id: Some(new_state.run_id),
-                                            resolution,
-                                            now: time::OffsetDateTime::now_utc(),
-                                        },
-                                    );
-                                    let publisher = publisher.clone();
-                                    let repo = repo.clone();
-                                    let child_run_key = message.run_key;
-                                    // Deliver to the parent off this lane: the
-                                    // parent may hash to the very lane running
-                                    // this activation, and submitting inline
-                                    // would deadlock waiting on a lane that is
-                                    // busy with us. The spawned submit routes
-                                    // through the parent's own lane.
-                                    tokio::spawn(async move {
-                                        // A parent terminated/superseded by reset
-                                        // records its successor in `reset_run_id`;
-                                        // the resolution follows that lineage until
-                                        // an open run accepts it — v1.31.0 redirects
-                                        // RecordChildExecutionCompleted the same way
-                                        // (recordchildworkflowcompleted/api.go:47-54
-                                        // @ v1.31.0, maxResetRedirectCount = 100).
-                                        // The successor's replayed prefix still holds
-                                        // the pending child, so the redirected
-                                        // resolution lands as an ordinary child
-                                        // completion there.
-                                        const MAX_RESET_REDIRECTS: usize = 100;
-                                        let mut target = parent_run_key;
-                                        let mut redirects = 0;
-                                        loop {
-                                            let Err(error) = publisher
-                                                .submit_to_run(target, command.clone())
-                                                .await
-                                            else {
-                                                return;
-                                            };
-                                            let redirected = if redirects < MAX_RESET_REDIRECTS {
-                                                match repo.load_run(target).await {
-                                                    Ok(LoadedRun::Existing(parent_state))
-                                                        if !parent_state.is_open() =>
-                                                    {
-                                                        parent_state.reset_run_id.map(
-                                                            |reset_run_id| {
-                                                                RunKey::derive(
-                                                                    parent_state.namespace_id,
-                                                                    &parent_state.workflow_id,
-                                                                    reset_run_id,
-                                                                )
-                                                            },
-                                                        )
-                                                    }
-                                                    _ => None,
-                                                }
-                                            } else {
-                                                None
-                                            };
-                                            match redirected {
-                                                Some(next) if next != target => {
-                                                    redirects += 1;
-                                                    target = next;
-                                                }
-                                                _ => {
-                                                    let error_message = error.to_string();
-                                                    // A parent that already moved on
-                                                    // (kernel rejects the resolution) or
-                                                    // no longer exists is an expected
-                                                    // race, not an operational fault —
-                                                    // log it quietly.
-                                                    if error_message.contains("kernel rejected")
-                                                        || error_message.contains("not found")
-                                                    {
-                                                        tracing::debug!(?error, parent_run_key = ?target, child_run_key = ?child_run_key, "failed to deliver child resolution to parent");
-                                                    } else {
-                                                        tracing::warn!(?error, parent_run_key = ?target, child_run_key = ?child_run_key, "failed to deliver child resolution to parent");
-                                                    }
-                                                    return;
-                                                }
-                                            }
-                                        }
-                                    });
-                                }
-                            }
-                            if new_state.status == ExecutionStatus::ContinuedAsNew {
-                                let successor_event =
-                                    history_events.iter().find_map(|event| match &event.kind {
-                                        HistoryEventKind::WorkflowExecutionContinuedAsNew {
-                                            new_run_id,
-                                            workflow_type,
-                                            task_queue,
-                                            input,
-                                            memo,
-                                            search_attributes,
-                                            workflow_execution_timeout,
-                                            workflow_run_timeout,
-                                            workflow_task_timeout,
-                                            retry_policy,
-                                            backoff_start_interval,
-                                            cron_schedule,
-                                            header,
-                                            initiator,
-                                            last_completion_result,
-                                            successor_versioning_info,
-                                            ..
-                                        } => Some((
-                                            *new_run_id,
-                                            workflow_type.clone(),
-                                            task_queue.clone(),
-                                            input.clone(),
-                                            memo.clone(),
-                                            search_attributes.clone(),
-                                            *workflow_execution_timeout,
-                                            *workflow_run_timeout,
-                                            *workflow_task_timeout,
-                                            retry_policy.clone(),
-                                            *backoff_start_interval,
-                                            cron_schedule.clone(),
-                                            header.clone(),
-                                            *initiator,
-                                            last_completion_result.clone(),
-                                            successor_versioning_info.clone(),
-                                        )),
-                                        _ => None,
-                                    });
-                                if let Some((
-                                    successor_run_id,
-                                    workflow_type,
-                                    task_queue,
-                                    input,
-                                    memo,
-                                    search_attributes,
-                                    workflow_execution_timeout,
-                                    workflow_run_timeout,
-                                    workflow_task_timeout,
-                                    retry_policy,
-                                    backoff_start_interval,
-                                    cron_schedule,
-                                    header,
-                                    initiator,
-                                    successor_last_completion_result,
-                                    successor_versioning_info,
-                                )) = successor_event
-                                {
-                                    // Carry the chain's origin forward: the
-                                    // successor inherits the first run's id and
-                                    // start time so execution-level timeouts and
-                                    // lineage queries span the whole
-                                    // continue-as-new chain, not just this hop.
-                                    // `unwrap_or(self)` seeds these on the first
-                                    // run, which has no predecessor to inherit
-                                    // from.
-                                    let first_execution_run_id = Some(
-                                        new_state
-                                            .first_execution_run_id
-                                            .unwrap_or(new_state.run_id),
-                                    );
-                                    let first_run_started_at = Some(
-                                        new_state
-                                            .first_run_started_at
-                                            .unwrap_or(new_state.started_at),
-                                    );
-                                    let successor_run_key = RunKey::derive(
-                                        new_state.namespace_id,
-                                        &new_state.workflow_id,
-                                        successor_run_id,
-                                    );
-                                    // Root identity only propagates within a
-                                    // child lineage; a top-level run is its own
-                                    // root, so the successor carries no root ref.
-                                    let (root_workflow_id, root_run_id) = if new_state
-                                        .parent_run_key
-                                        .is_some()
-                                    {
-                                        (new_state.root_workflow_id.clone(), new_state.root_run_id)
-                                    } else {
-                                        (None, None)
-                                    };
-                                    let start_request = StartRequest {
-                                        run_key: successor_run_key,
-                                        advice_policy:
-                                            crate::runtime::continue_as_new_advice_policy(),
-                                        namespace_id: new_state.namespace_id,
-                                        workflow_id: new_state.workflow_id.clone(),
-                                        run_id: successor_run_id,
-                                        workflow_type,
-                                        // Empty task_queue means "reuse the predecessor's queue"
-                                        task_queue: if task_queue.0.is_empty() {
-                                            new_state.task_queue.clone()
-                                        } else {
-                                            task_queue
-                                        },
-                                        deployment: new_state.deployment.clone(),
-                                        build_id: new_state.build_id.clone(),
-                                        // Runtime already resolved whether an
-                                        // override is compatible with the
-                                        // successor queue and committed it in
-                                        // `successor_versioning_info`.
-                                        versioning_override: None,
-                                        // Requested CAN backoff remains unchanged in the close
-                                        // event; only successor dispatch is raised to the minimum
-                                        // interval (service/history/workflow/mutable_state_impl.go:2786,2868-2894 @ v1.32.0).
-                                        workflow_start_delay: if initiator
-                                            == tokeira_kernel::ContinueAsNewInitiator::Workflow
-                                        {
-                                            tokeira_kernel::continue_as_new_min_backoff(
-                                                backoff_start_interval,
-                                                new_state.closed_at.unwrap_or(new_state.started_at)
-                                                    - (new_state.started_at
-                                                        + new_state
-                                                            .workflow_start_delay
-                                                            .unwrap_or(time::Duration::ZERO)),
-                                            )
-                                        } else {
-                                            backoff_start_interval
-                                        },
-                                        // Temporal carries completion callbacks
-                                        // and priority into continue-as-new start
-                                        // requests so run-chain completion and
-                                        // scheduling intent survive the hop
-                                        // (`service/history/workflow/mutable_state_impl.go:2480,2573 @ v1.31.0`).
-                                        completion_callbacks: new_state
-                                            .completion_callbacks
-                                            .clone(),
-                                        user_metadata: new_state.user_metadata.clone(),
-                                        links: Vec::new(),
-                                        on_conflict_options: None,
-                                        priority: new_state.priority.clone(),
-                                        input,
-                                        header,
-                                        memo,
-                                        search_attributes,
-                                        workflow_execution_timeout,
-                                        workflow_run_timeout,
-                                        workflow_task_timeout,
-                                        retry_policy,
-                                        conflict_policy:
-                                            tokeira_kernel::WorkflowIdConflictPolicy::Fail,
-                                        reuse_policy:
-                                            tokeira_kernel::WorkflowIdReusePolicy::AllowDuplicate,
-                                        // The successor's Initiator is carried from
-                                        // its close event: WORKFLOW for an explicit
-                                        // continue-as-new, CRON_SCHEDULE for a cron
-                                        // restart.
-                                        initiator: Some(initiator),
-                                        attempt: 1,
-                                        continued_execution_run_id: Some(new_state.run_id),
-                                        first_execution_run_id,
-                                        // A child that retries / continues-as-new /
-                                        // cron-restarts is still a child of the same
-                                        // parent: propagate the parent linkage so the
-                                        // successor's own WorkflowExecutionStarted event
-                                        // authors ParentWorkflowNamespace/Execution and
-                                        // the parent is notified only once the whole
-                                        // chain ends (NewExecutionRunId==""). A top-level
-                                        // run carries None here and stays parentless.
-                                        parent_run_key: new_state.parent_run_key,
-                                        parent_workflow_id: new_state.parent_workflow_id.clone(),
-                                        parent_run_id: new_state.parent_run_id,
-                                        parent_namespace_id: new_state.parent_namespace_id,
-                                        parent_namespace_name: new_state
-                                            .parent_namespace_name
-                                            .clone(),
-                                        parent_initiated_event_id: new_state
-                                            .parent_initiated_event_id,
-                                        root_workflow_id,
-                                        root_run_id,
-                                        original_execution_run_id: Some(
-                                            new_state
-                                                .original_execution_run_id
-                                                .unwrap_or(new_state.run_id),
-                                        ),
-                                        continued_failure: new_state.close_failure.clone(),
-                                        // Cron carries the last SUCCESSFUL result
-                                        // forward even across a failed run; the
-                                        // authoritative value is on the CaN event
-                                        // (this run's result on complete, the
-                                        // carried-forward result on failure), not
-                                        // `close_result` (None on failure).
-                                        last_completion_result: successor_last_completion_result,
-                                        first_run_started_at,
-                                        request: tokeira_types::RequestContext {
-                                            // Deterministic request id keyed on
-                                            // (predecessor, successor) so a
-                                            // replayed continue-as-new dedupes
-                                            // to the same successor start instead
-                                            // of forking a duplicate run.
-                                            request_id: tokeira_types::RequestId(format!(
-                                                "continue-as-new:{}:{}",
-                                                new_state.run_id.0, successor_run_id.0
-                                            )),
-                                            caller_identity: None,
-                                            principal: None,
-                                            received_at: OffsetDateTime::now_utc(),
-                                        },
-                                        now: OffsetDateTime::now_utc(),
-                                        client_cron_schedule: None,
-                                        cron_schedule,
-                                        eager_execution_accepted: false,
-                                        reserved_poller_identity: None,
-                                        inherited_versioning_info: successor_versioning_info,
-                                    };
-                                    let publisher = publisher.clone();
-                                    let workflow_timeout_tracking =
-                                        workflow_timeout_tracking.clone();
-                                    let predecessor_run_key = message.run_key;
-                                    let shard_count = shard_owner
-                                        .read()
-                                        .expect("shard_owner lock poisoned")
-                                        .shard_count();
-                                    // Start the successor off-lane for the same
-                                    // reason as child delivery: it may route to
-                                    // this lane, and an inline submit would
-                                    // self-deadlock. The successor's run timeout
-                                    // tracking is registered from the spawned
-                                    // task once its start commits.
-                                    tokio::spawn(async move {
-                                        match publisher
-                                            .submit_to_run(
-                                                successor_run_key,
-                                                Command::Start(start_request),
-                                            )
-                                            .await
-                                        {
-                                            Ok(CommitResult::Applied { new_state }) => {
-                                                if new_state.workflow_execution_timeout.is_some()
-                                                    || new_state.workflow_run_timeout.is_some()
-                                                {
-                                                    workflow_timeout_tracking.insert(
-                                                        crate::timeout::WorkflowTimeoutEntry {
-                                                            run_key: new_state.run_key,
-                                                            shard_id: crate::shard::shard_for(
-                                                                new_state.run_key,
-                                                                shard_count,
-                                                            ),
-                                                            workflow_execution_timeout: new_state
-                                                                .workflow_execution_timeout,
-                                                            workflow_run_timeout: new_state
-                                                                .workflow_run_timeout,
-                                                            started_at: new_state.started_at,
-                                                            workflow_start_delay: new_state
-                                                                .workflow_start_delay,
-                                                            first_run_started_at: new_state
-                                                                .first_run_started_at,
-                                                            has_retry_policy: new_state
-                                                                .retry_policy
-                                                                .is_some(),
-                                                        },
-                                                    );
-                                                }
-                                            }
-                                            Ok(CommitResult::Duplicate) => {
-                                                tracing::error!(
-                                                    predecessor_run_key = ?predecessor_run_key,
-                                                    successor_run_key = ?successor_run_key,
-                                                    "unexpected duplicate when starting continue-as-new successor"
-                                                );
-                                            }
-                                            Ok(CommitResult::Conflict { reason }) => {
-                                                tracing::error!(
-                                                    predecessor_run_key = ?predecessor_run_key,
-                                                    successor_run_key = ?successor_run_key,
-                                                    %reason,
-                                                    "unexpected conflict when starting continue-as-new successor"
-                                                );
-                                            }
-                                            Ok(CommitResult::CurrentExecutionConflict {
-                                                existing_run_key,
-                                                ..
-                                            }) => {
-                                                tracing::error!(
-                                                    predecessor_run_key = ?predecessor_run_key,
-                                                    successor_run_key = ?successor_run_key,
-                                                    ?existing_run_key,
-                                                    "unexpected current-execution conflict when starting continue-as-new successor"
-                                                );
-                                            }
-                                            Err(error) => {
-                                                tracing::error!(
-                                                    ?error,
-                                                    predecessor_run_key = ?predecessor_run_key,
-                                                    successor_run_key = ?successor_run_key,
-                                                    "failed to start continue-as-new successor"
-                                                );
-                                            }
-                                        }
-                                    });
-                                } else {
-                                    tracing::error!(
-                                        predecessor_run_key = ?message.run_key,
-                                        "continued-as-new close missing WorkflowExecutionContinuedAsNew history event"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Ok(commit_result)
-                }
-            }
-            Err(error) => Err(error),
-        };
-        runtime_metrics::record_lane_processing_duration(command_type, processing_start.elapsed());
-        let _ = message.reply_tx.send(reply);
-        drained += 1;
-
-        // Stop the activation on error so a failing command doesn't drag the
-        // rest of the batch down, and honor the drain bound so one hot run
-        // can't monopolize the lane.
-        if stop_draining || drained >= drain_limit {
+    while drained < drain_limit {
+        let Some(item) = shared.take_next(run_key) else {
             break;
-        }
-
-        match rx.try_recv() {
-            // Same run: keep draining within this activation so its state stays
-            // hot in the cache (the coalescing win for bursty runs).
-            Ok(next) if next.run_key == active_run_key => {
-                current = Some(next);
-            }
-            // Different run: hand it back to the caller to requeue rather than
-            // processing it here. Switching runs mid-activation would break the
-            // one-run-per-activation residency the cache relies on.
-            Ok(other) => {
-                buffered.push(other);
+        };
+        drained += 1;
+        let mut message = match item {
+            LaneItem::Command(message) => message,
+            LaneItem::OutboundMetadata(request) => {
+                if commit_outbound_metadata(repo, shard_owner, cache, request).await {
+                    continue;
+                }
                 break;
             }
-            Err(mpsc::error::TryRecvError::Empty) => break,
-            Err(mpsc::error::TryRecvError::Disconnected) => break,
+        };
+        let stop_draining = lane_command_scope!(message, {
+            // A start asking for a parked poll reserves it now, as its lane takes
+            // it: until then the poll takes other work, so a start waiting behind
+            // a busy lane holds none.
+            let reserved_poller = if message.reserve_poller {
+                reserve_start_poller(
+                    publisher,
+                    message
+                        .replacement
+                        .as_deref_mut()
+                        .unwrap_or(&mut message.command),
+                )
+                .await
+            } else {
+                None
+            };
+            let committed_command = message.command.clone();
+            let command_type = command_type_name(&message.command);
+            runtime_metrics::record_lane_queue_wait(message.enqueued_at.elapsed());
+            let processing_start = std::time::Instant::now();
+            let processing_span = lane_processing_span(&message, command_type);
+            let mut write_admission = None;
+            let mut successor_effect = None;
+            let result = Box::pin(handle_message_with_replacement(
+                kernel,
+                repo,
+                shard_owner,
+                update_registry,
+                message.run_key,
+                message.command,
+                message.successor_plan.as_ref(),
+                message.replacement.as_deref(),
+                message.outbound.as_ref(),
+                message.observed.as_ref(),
+                message.activity_check.as_ref(),
+                message.workflow_start.as_ref(),
+                &mut successor_effect,
+                config.max_occ_retries,
+                cache,
+                &mut write_admission,
+                clock,
+            ))
+            .instrument(processing_span.clone())
+            .await
+            .map(LaneOutcome::into_effects);
+            // A commit refused for a limit that terminates the run: terminate the
+            // run as stored in this activation, treat the terminate as the
+            // committed command so every post-commit step runs for it, and answer
+            // the caller with the breach (`run-growth-limits` criteria 2.1-2.3,
+            // 2.5 and 2.6).
+            let breach = result
+                .as_ref()
+                .err()
+                .filter(|_| message.replacement_reply.is_none())
+                .and_then(|error| {
+                    crate::run_growth::terminating_breach(
+                        error,
+                        crate::run_growth::completes_workflow_task(&committed_command),
+                    )
+                });
+            let (result, committed_command) = match &breach {
+                Some(breach) => {
+                    let terminate =
+                        crate::run_growth::terminate_command(message.run_key, breach, clock.now());
+                    let terminated = handle_message_with_cache(
+                        kernel,
+                        repo,
+                        shard_owner,
+                        update_registry,
+                        message.run_key,
+                        terminate.clone(),
+                        config.max_occ_retries,
+                        cache,
+                        &mut write_admission,
+                        clock,
+                    )
+                    .instrument(processing_span.clone())
+                    .await;
+                    if let Err(error) = &terminated {
+                        tracing::error!(
+                            ?error,
+                            run_key = ?message.run_key,
+                            limit = ?breach.limit,
+                            "failed to terminate a run over a growth limit"
+                        );
+                    }
+                    (terminated, terminate)
+                }
+                None => (result, committed_command),
+            };
+
+            let stop_draining = result.is_err() || breach.is_some();
+            let mut replacement_state = None;
+            let reply = match result {
+                Ok((
+                    commit_result,
+                    mut dispatch_ops,
+                    history_events,
+                    activity_starts,
+                    heartbeat_timed_out,
+                )) => {
+                    if let CommitResult::Applied { new_state } = &commit_result {
+                        // Clear on every committed started-task closure, including
+                        // transient failures with no history event. Do this in the
+                        // lane before publishing a retry: an RPC/scanner callback
+                        // could otherwise race a newer close attempt. Only an
+                        // UnhandledCommand failure sets it again
+                        // (service/history/workflow/workflow_task_state_machine.go:
+                        // 923-925, 1094-1108 @ v1.31.0).
+                        let closes_started_task = match &committed_command {
+                            Command::WorkflowTaskFailed(_)
+                            | Command::TerminateOnWorkflowTaskFailed(_) => true,
+                            Command::WorkflowTaskTimedOut(request) => matches!(
+                                request.timeout_type,
+                                tokeira_kernel::WorkflowTaskTimeoutType::StartToClose
+                            ),
+                            _ => crate::run_growth::completes_workflow_task(&committed_command),
+                        };
+                        if closes_started_task || new_state.closed_at.is_some() {
+                            let mut tracking = close_attempt_tracking
+                                .lock()
+                                .expect("close-attempt tracking lock");
+                            tracking.remove(&message.run_key);
+                            if new_state.closed_at.is_none()
+                                && matches!(
+                                    &committed_command,
+                                    Command::WorkflowTaskFailed(request)
+                                        if request.failure_cause == tokeira_kernel::WorkflowTaskFailedCause::UnhandledCommand
+                                )
+                            {
+                                tracking.insert(message.run_key);
+                            }
+                        }
+                    }
+                    // Only an applied transition has post-commit effects. Derive
+                    // their home from that state, with no run-hash fallback for a
+                    // duplicate or conflict.
+                    let shard_id = match &commit_result {
+                        CommitResult::Applied { new_state } => Some(execution_home_bundle(
+                            new_state.namespace_id.0.as_bytes(),
+                            new_state.workflow_id.0.as_bytes(),
+                            shard_owner
+                                .read()
+                                .expect("shard_owner lock poisoned")
+                                .shard_count(),
+                        )),
+                        _ => None,
+                    };
+                    if let CommitResult::Applied { new_state } = &commit_result {
+                        let shard_id = shard_id.expect("applied transition has an execution home");
+                        // An option update can expose a deferred attempt to eligibility.
+                        // Its old retry anchors must be reset before that wake escapes.
+                        if let Command::UpdateActivityOptions(request) = &committed_command {
+                            for (id, at) in &request.reschedule_at {
+                                if let Some(activity) = new_state.activities.get(id)
+                                    && activity.started_at.is_none()
+                                    && activity.pause_info.is_none()
+                                {
+                                    activity_tracking.record_retry_with_timeouts(
+                                        new_state.run_key,
+                                        id,
+                                        *at,
+                                        Some(crate::activity_timeout::ActivityTimeouts::from(
+                                            activity,
+                                        )),
+                                    );
+                                }
+                            }
+                        }
+                        // Option updates, pause and reset may move a deadline without
+                        // starting an attempt. Unchanged caches do not rearm failed work.
+                        activity_tracking.refresh_timeouts(new_state);
+                        // Only this commit's starts need new deadlines. Existing
+                        // started activities keep their tracking across unrelated commits.
+                        for activity_id in activity_starts {
+                            let Some(activity) = new_state.activities.get(&activity_id) else {
+                                continue;
+                            };
+                            activity_tracking.insert(
+                                crate::activity_timeout::ActivityTrackingEntry {
+                                    timeouts: Some(
+                                        crate::activity_timeout::ActivityTimeouts::from(activity),
+                                    ),
+                                    run_key: new_state.run_key,
+                                    shard_id,
+                                    activity_id: activity.activity_id.clone(),
+                                    original_scheduled_at: activity.scheduled_at,
+                                    last_dispatched_at: activity
+                                        .current_attempt_scheduled_at
+                                        .unwrap_or(activity.scheduled_at),
+                                    started_at: activity.started_at,
+                                    last_heartbeat_at: activity.last_heartbeat_at,
+                                    cancel_requested: activity.cancel_requested,
+                                },
+                            );
+                        }
+
+                        track_committed_run(
+                            new_state,
+                            &history_events,
+                            shard_id,
+                            workflow_timeout_tracking,
+                            wft_timeout_tracking,
+                        );
+                        for event in &history_events {
+                            match &event.kind {
+                                HistoryEventKind::ActivityTaskCancelRequested {
+                                    activity_id,
+                                    ..
+                                } => activity_tracking
+                                    .mark_cancel_requested(message.run_key, activity_id),
+                                HistoryEventKind::ActivityTaskCompleted { activity_id, .. }
+                                | HistoryEventKind::ActivityTaskFailed { activity_id, .. }
+                                | HistoryEventKind::ActivityTaskTimedOut { activity_id, .. }
+                                | HistoryEventKind::ActivityTaskCanceled { activity_id, .. } => {
+                                    activity_tracking.remove(message.run_key, activity_id)
+                                }
+                                HistoryEventKind::WorkflowExecutionUpdateAccepted {
+                                    update_id,
+                                    ..
+                                } => {
+                                    update_registry.notify_accepted(
+                                        message.run_key,
+                                        update_id,
+                                        event.event_id,
+                                    );
+                                }
+                                // An attempt-1 workflow task ending without a
+                                // completion re-arms update delivery: the
+                                // replacement task must carry still-unaccepted
+                                // updates again (transient attempt>1 retries are
+                                // covered by include_sent at the poll edge).
+                                HistoryEventKind::WorkflowTaskFailed { .. }
+                                | HistoryEventKind::WorkflowTaskTimedOut { .. } => {
+                                    update_registry.reset_sent_for_run(message.run_key);
+                                }
+                                HistoryEventKind::WorkflowExecutionUpdateCompleted {
+                                    update_id,
+                                    result,
+                                    ..
+                                } => {
+                                    update_registry.notify(
+                                        message.run_key,
+                                        update_id,
+                                        UpdateResolution::Completed {
+                                            result: result.clone(),
+                                        },
+                                    );
+                                }
+                                HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
+                                    update_id,
+                                    outcome,
+                                    ..
+                                } => {
+                                    let resolution = match outcome {
+                                        tokeira_kernel::UpdateEventOutcome::Success(result) => {
+                                            UpdateResolution::Completed {
+                                                result: result.clone(),
+                                            }
+                                        }
+                                        // A COMPLETED update whose outcome is a
+                                        // Failure resolves waiters exactly like a
+                                        // rejection: v1.31.0's caller-visible
+                                        // Outcome carries the same Failure value
+                                        // either way — rejected and
+                                        // completed-with-failure are
+                                        // indistinguishable on the wire, only the
+                                        // persisted history differs (rejections
+                                        // persist nothing; spec speculative-wft
+                                        // K6, Req 7.2).
+                                        tokeira_kernel::UpdateEventOutcome::Failure(failure) => {
+                                            UpdateResolution::Rejected {
+                                                failure: failure.clone(),
+                                            }
+                                        }
+                                    };
+                                    update_registry.notify(message.run_key, update_id, resolution);
+                                }
+                                HistoryEventKind::WorkflowExecutionUpdateRejected {
+                                    update_id,
+                                    failure,
+                                    ..
+                                } => {
+                                    update_registry.notify(
+                                        message.run_key,
+                                        update_id,
+                                        UpdateResolution::Rejected {
+                                            failure: failure.clone(),
+                                        },
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        if new_state.closed_at.is_some() {
+                            // The run is durably closed; tear down its in-memory
+                            // timeout/update tracking so background scanners can't
+                            // fire spurious timeouts or strand update waiters
+                            // against a run that can no longer transition.
+                            workflow_timeout_tracking.remove(message.run_key);
+                            wft_timeout_tracking.remove(message.run_key);
+                            nexus_timeout_tracking.remove_all_for_run(message.run_key);
+                            update_registry.drain_for_run(
+                                message.run_key,
+                                close_continues_into_successor(&history_events),
+                            );
+                        }
+                    }
+                    if reserved_start_has_direct_delivery(&committed_command) {
+                        // A start that reserved a waiting poller will hand the
+                        // first workflow task straight to that poller, so drop the
+                        // broker-enqueue op to avoid scheduling the same WFT twice.
+                        dispatch_ops
+                            .retain(|op| !matches!(op, DispatchOp::EnqueueWorkflowTask { .. }));
+                    }
+                    // Route from the state this activation just committed: the lane
+                    // holds the run until the publish returns, so a reload would read
+                    // the same routing fields back at the cost of a storage read on
+                    // the run's critical path.
+                    if !dispatch_ops.is_empty()
+                        && let CommitResult::Applied { new_state } = &commit_result
+                        && let Some(shard_id) = shard_id
+                        && let Err(error) = publisher
+                            .publish_committed(new_state, shard_id, &dispatch_ops)
+                            .instrument(processing_span.clone())
+                            .await
+                    {
+                        // Dispatch is a derived effect, not authority: a failed
+                        // publish is logged but not fatal because the sweeper
+                        // reconstructs dispatchable work from committed state.
+                        tracing::warn!(?error, run_key = ?message.run_key, "failed to publish dispatch ops");
+                    }
+                    {
+                        if let CommitResult::Applied { new_state } = &commit_result {
+                            let shard_id =
+                                shard_id.expect("applied transition has an execution home");
+                            // Publication has installed schedule tracking. Only now
+                            // expose any remaining deferred obligations to the scanner.
+                            activity_tracking.refresh_eligibility(new_state, shard_id, clock.now());
+                            if let Command::NexusOperationResolved(request) = &committed_command
+                                && matches!(
+                                    request.resolution,
+                                    tokeira_kernel::NexusResolution::Completed { .. }
+                                        | tokeira_kernel::NexusResolution::Failed { .. }
+                                        | tokeira_kernel::NexusResolution::Canceled
+                                        | tokeira_kernel::NexusResolution::CompletionReceived { .. }
+                                        | tokeira_kernel::NexusResolution::TimedOut { .. }
+                                )
+                            {
+                                nexus_timeout_tracking
+                                    .remove(message.run_key, &request.operation_id);
+                            }
+                            // Retry authority lives in durable operation discovery. Keep
+                            // timeout tracking aligned with the original deadline while
+                            // backing off, and replace schedule-to-start with the committed
+                            // start-to-close anchor after an asynchronous start.
+                            if let Command::NexusOperationResolved(request) = &committed_command
+                                && matches!(
+                                    request.resolution,
+                                    tokeira_kernel::NexusResolution::AttemptFailed { .. }
+                                        | tokeira_kernel::NexusResolution::Started { .. }
+                                )
+                                && let Some(op) = new_state
+                                    .pending_nexus_operations
+                                    .get(&request.operation_id)
+                            {
+                                nexus_timeout_tracking.insert(crate::nexus::NexusTimeoutEntry {
+                                    timeouts: Some(crate::nexus::NexusTimeouts::from(op)),
+                                    run_key: message.run_key,
+                                    shard_id,
+                                    operation_id: request.operation_id.clone(),
+                                    scheduled_event_id: request.scheduled_event_id,
+                                    scheduled_at: op.scheduled_at,
+                                });
+                            }
+                        }
+                        if let Some(effect) = successor_effect.take() {
+                            match effect {
+                                SuccessorEffect::Committed(committed) => {
+                                    let CommittedSuccessor {
+                                        state,
+                                        mut dispatch,
+                                        history,
+                                    } = *committed;
+                                    if let Some(command) = message.replacement.as_deref()
+                                        && reserved_start_has_direct_delivery(command)
+                                    {
+                                        dispatch.retain(|op| {
+                                            !matches!(op, DispatchOp::EnqueueWorkflowTask { .. })
+                                        });
+                                    }
+                                    let home =
+                                        shard_id.expect("paired close has an execution home");
+                                    track_committed_run(
+                                        &state,
+                                        &history,
+                                        home,
+                                        workflow_timeout_tracking,
+                                        wft_timeout_tracking,
+                                    );
+                                    let published = if message.replacement_reply.is_some() {
+                                        publisher.publish_committed(&state, home, &dispatch).await
+                                    } else {
+                                        publisher.publish(state.run_key, home, &dispatch).await
+                                    };
+                                    if let Err(error) = published {
+                                        tracing::warn!(?error, run_key = ?state.run_key, "failed to publish successor dispatch");
+                                    }
+                                    activity_tracking.refresh_eligibility(
+                                        &state,
+                                        home,
+                                        clock.now(),
+                                    );
+                                    // Move the committed image into the reply rather than
+                                    // keeping extra inline state copies in the lane future.
+                                    if message.replacement_reply.is_some() {
+                                        replacement_state = Some(Box::new(state));
+                                    }
+                                }
+                            }
+                        }
+                        if heartbeat_timed_out
+                            && matches!(commit_result, CommitResult::Applied { .. })
+                        {
+                            // All durable and tracking effects precede this committed
+                            // outcome. In particular, no successor response is built.
+                            Err(crate::errors::WorkflowTaskHeartbeatTimedOut.into())
+                        } else {
+                            Ok(commit_result)
+                        }
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            let reply = match breach {
+                Some(breach) => Err(anyhow::Error::new(breach)),
+                None => reply,
+            };
+            if let Some(reserved) = reserved_poller {
+                let state = if message.replacement_reply.is_some() {
+                    replacement_state.as_deref()
+                } else if let Ok(CommitResult::Applied { new_state }) = &reply {
+                    Some(new_state)
+                } else {
+                    None
+                };
+                hand_over_start_poller(publisher, shard_owner, state, reserved).await;
+            }
+            runtime_metrics::record_lane_processing_duration(
+                command_type,
+                processing_start.elapsed(),
+            );
+            if let Some(sender) = message.replacement_reply {
+                let _ = sender.send(replacement_state);
+            }
+            let _ = message.reply_tx.send(reply);
+
+            stop_draining
+        });
+
+        // Stop the activation on error so a failing command doesn't drag the
+        // rest of the batch down.
+        if stop_draining {
+            break;
         }
     }
-
-    buffered
 }
 
-fn lane_processing_span(
-    message: &LaneMessage,
-    command_type: &'static str,
-    shard_id: tokeira_types::ShardId,
-) -> tracing::Span {
+fn lane_processing_span(message: &LaneMessage, command_type: &'static str) -> tracing::Span {
     let origin_trace_id = message
         .trace_context
         .as_ref()
@@ -1429,8 +1947,8 @@ fn lane_processing_span(
     let span = tracing::info_span!(
         "lane.process",
         tokeira.lane_id = message.lane_id,
-        tokeira.shard_id = shard_id.0,
-        tokeira.bundle_id = shard_id.0,
+        tokeira.shard_id = tracing::field::Empty,
+        tokeira.bundle_id = tracing::field::Empty,
         tokeira.run_key = %message.run_key.0,
         tokeira.command_type = command_type,
         tokeira.origin_trace_id = origin_trace_id.as_str(),
@@ -1468,13 +1986,54 @@ where
         kernel,
         repo,
         shard_owner,
+        &UpdateRegistry::new(),
         run_key,
         command,
-        config,
         max_retries,
         &mut cache,
+        &mut None,
+        &tokeira_clock::SystemClock,
     )
     .await
+    .map(|(result, dispatch, history, _, _)| (result, dispatch, history))
+}
+
+/// Bring the loaded state and the command up to date with the update requests
+/// this node holds, immediately before the kernel applies the command: forget
+/// the run's lost updates ([`tokeira_kernel::forget_lost_updates`]), and give an
+/// update command the held requests' sizes, the in-flight payload limit's
+/// operand.
+///
+/// This happens here because the lane applies a run's commands one at a time:
+/// no update can be admitted, accepted or completed between this look at the
+/// registry and the kernel's transition. A look taken before the command
+/// reached the lane could miss an update admitted in between.
+///
+/// A completion claims each update its worker rejected before it commits, so
+/// the forget finds that update without a request and drops it; the kernel then
+/// takes the rejection as one of an update the run doesn't hold, which the
+/// update's own admission keeps within the total limit, and the outcome is the
+/// same.
+fn reconcile_held_updates(
+    mut loaded: LoadedRun,
+    mut command: Command,
+    update_registry: &UpdateRegistry,
+    run_key: RunKey,
+) -> (LoadedRun, Command) {
+    let LoadedRun::Existing(state) = &mut loaded else {
+        return (loaded, command);
+    };
+    tokeira_kernel::forget_lost_updates(state, |update_id| {
+        update_registry.contains_registered_update(run_key, update_id)
+    });
+    if let Command::Update(request) = &mut command {
+        request.in_flight_request_bytes = update_registry.held_request_bytes(
+            run_key,
+            &state.admitted_updates,
+            &request.update_id,
+        );
+    }
+    (loaded, command)
 }
 
 /// Run one command through the kernel and commit it, retrying the
@@ -1485,25 +2044,382 @@ where
 /// won the previous commit race, never replayed blindly. Returns the dispatch
 /// ops and history events from the *committed* transition so the caller can
 /// publish derived effects only after durability is established.
-async fn handle_message_with_cache<K, R>(
+#[allow(clippy::too_many_arguments)]
+async fn handle_message_with_cache<K, R, C>(
     kernel: &K,
     repo: &R,
     shard_owner: &Arc<RwLock<ShardOwner>>,
+    update_registry: &UpdateRegistry,
     run_key: RunKey,
     command: Command,
-    config: &LaneConfig,
     max_retries: u32,
-    cache: &mut LaneCache,
+    cache: &mut C,
+    write_admission: &mut Option<crate::serving_gate::WritePermit>,
+    clock: &dyn Clock,
 ) -> Result<(
     CommitResult,
     SmallVec<[DispatchOp; 4]>,
     SmallVec<[HistoryEvent; 8]>,
+    SmallVec<[String; 4]>,
+    bool,
 )>
 where
     K: Kernel + Send + Sync + 'static,
     R: RunRepository + 'static,
+    C: ActivationCache,
 {
+    Box::pin(handle_message_with_successor(
+        kernel,
+        repo,
+        shard_owner,
+        update_registry,
+        run_key,
+        command,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &mut None,
+        max_retries,
+        cache,
+        write_admission,
+        clock,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_message_with_successor<K, R, C>(
+    kernel: &K,
+    repo: &R,
+    shard_owner: &Arc<RwLock<ShardOwner>>,
+    update_registry: &UpdateRegistry,
+    run_key: RunKey,
+    command: Command,
+    successor_plan: Option<&SuccessorPlan>,
+    outbound: Option<&OutboundSubmission>,
+    observed: Option<&ObservedSubmission>,
+    activity_check: Option<&ActivityCheck>,
+    workflow_start: Option<&crate::runtime::workflow_task::WorkflowStartCheck>,
+    successor_effect: &mut Option<SuccessorEffect>,
+    max_retries: u32,
+    cache: &mut C,
+    write_admission: &mut Option<crate::serving_gate::WritePermit>,
+    clock: &dyn Clock,
+) -> Result<(
+    CommitResult,
+    SmallVec<[DispatchOp; 4]>,
+    SmallVec<[HistoryEvent; 8]>,
+    SmallVec<[String; 4]>,
+    bool,
+)>
+where
+    K: Kernel + Send + Sync + 'static,
+    R: RunRepository + 'static,
+    C: ActivationCache,
+{
+    Box::pin(handle_message_with_replacement(
+        kernel,
+        repo,
+        shard_owner,
+        update_registry,
+        run_key,
+        command,
+        successor_plan,
+        None,
+        outbound,
+        observed,
+        activity_check,
+        workflow_start,
+        successor_effect,
+        max_retries,
+        cache,
+        write_admission,
+        clock,
+    ))
+    .await
+    .map(LaneOutcome::into_effects)
+}
+
+// Empty SmallVecs still carry their inline history storage. Constructing these
+// together keeps every refusal branch from adding another large poll-frame temporary.
+fn without_commit_effects(
+    result: CommitResult,
+) -> (
+    CommitResult,
+    SmallVec<[DispatchOp; 4]>,
+    SmallVec<[HistoryEvent; 8]>,
+    SmallVec<[String; 4]>,
+    bool,
+) {
+    (
+        result,
+        SmallVec::new(),
+        SmallVec::new(),
+        SmallVec::new(),
+        false,
+    )
+}
+
+// How a lane command ended. The polling frame of `handle_message_with_replacement`
+// stays on the stack while the store commits, and a debug build gives each of
+// its temporaries, returns and `?` conversions a slot of its own. Keeping this
+// small, with the effects boxed, keeps those slots small; the effects tuple
+// carries inline histories and is built once, after polling.
+struct LaneOutcome {
+    result: CommitResult,
+    effects: Option<Box<CommitEffects>>,
+}
+
+// The committed transition's effects, cloned before its commit takes it.
+struct CommitEffects {
+    timer_due: Option<time::OffsetDateTime>,
+    dispatch_ops: SmallVec<[DispatchOp; 4]>,
+    history_events: SmallVec<[HistoryEvent; 8]>,
+    activity_starts: SmallVec<[String; 4]>,
+    fabricated_activity_start: bool,
+    heartbeat_timed_out: bool,
+}
+
+// The successor's effects, cloned before the pair takes the successor.
+struct SuccessorEffects {
+    timer_due: Option<time::OffsetDateTime>,
+    dispatch: SmallVec<[DispatchOp; 4]>,
+    history: SmallVec<[HistoryEvent; 8]>,
+}
+
+impl LaneOutcome {
+    fn bare(result: CommitResult) -> Self {
+        Self {
+            result,
+            effects: None,
+        }
+    }
+
+    fn into_effects(
+        self,
+    ) -> (
+        CommitResult,
+        SmallVec<[DispatchOp; 4]>,
+        SmallVec<[HistoryEvent; 8]>,
+        SmallVec<[String; 4]>,
+        bool,
+    ) {
+        match self.effects {
+            None => without_commit_effects(self.result),
+            Some(effects) => {
+                let CommitEffects {
+                    dispatch_ops,
+                    history_events,
+                    activity_starts,
+                    heartbeat_timed_out,
+                    ..
+                } = *effects;
+                (
+                    self.result,
+                    dispatch_ops,
+                    history_events,
+                    activity_starts,
+                    heartbeat_timed_out,
+                )
+            }
+        }
+    }
+}
+
+type StoreCommit<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>;
+
+// The helpers below build an attempt's large values in their own frames, which
+// leave the stack before the store is polled, and return boxes.
+
+fn apply_attempt<K: Kernel>(
+    kernel: &K,
+    loaded: LoadedRun,
+    command: &Command,
+    update_registry: &UpdateRegistry,
+    run_key: RunKey,
+    transition_span: &tracing::Span,
+) -> Result<Box<tokeira_kernel::Transition>> {
+    let (loaded, attempt_command) =
+        reconcile_held_updates(loaded, command.clone(), update_registry, run_key);
+    transition_span.in_scope(|| {
+        kernel
+            .apply(loaded, attempt_command)
+            .map(Box::new)
+            .map_err(|reject| anyhow::Error::new(KernelRejected(reject)))
+    })
+}
+
+fn commit_effects(
+    transition: &tokeira_kernel::Transition,
+    command: &Command,
+) -> Box<CommitEffects> {
+    Box::new(CommitEffects {
+        timer_due: crate::scanner::earliest_timer_write(&transition.timer_ops),
+        dispatch_ops: transition.dispatch_ops.clone(),
+        history_events: transition.history_events.clone(),
+        activity_starts: newly_started_activity_ids(&transition.activity_ops),
+        // Use the final attempted transition, not a pre-lane read or emitted
+        // history: OCC may observe a real start, and fabricated events may buffer.
+        fabricated_activity_start: matches!(command, Command::ActivityCompletedById(_))
+            && transition.activity_ops.iter().any(|op| {
+                matches!(op,
+            ActivityOp::Upsert(activity) if activity.started_event_id.is_some())
+            }),
+        heartbeat_timed_out: transition.workflow_task_heartbeat_timed_out,
+    })
+}
+
+fn boxed_successor_start(
+    transition: &tokeira_kernel::Transition,
+    successor_plan: Option<&SuccessorPlan>,
+    successor_now: time::OffsetDateTime,
+) -> Result<Option<Box<StartRequest>>> {
+    Ok(build_successor_start(transition, successor_plan, successor_now)?.map(Box::new))
+}
+
+fn apply_successor<K: Kernel>(
+    kernel: &K,
+    replacement: Option<&Command>,
+    successor_start: Option<&StartRequest>,
+) -> Result<Box<tokeira_kernel::Transition>> {
+    let command = replacement.cloned().unwrap_or_else(|| {
+        Command::Start(successor_start.expect("successor start prepared").clone())
+    });
+    kernel
+        .apply(LoadedRun::Absent, command)
+        .map(Box::new)
+        .map_err(|reject| anyhow::Error::new(KernelRejected(reject)))
+}
+
+fn successor_effects(successor: &tokeira_kernel::Transition) -> Box<SuccessorEffects> {
+    Box::new(SuccessorEffects {
+        timer_due: crate::scanner::earliest_timer_write(&successor.timer_ops),
+        dispatch: successor.dispatch_ops.clone(),
+        history: successor.history_events.clone(),
+    })
+}
+
+fn committed_successor(state: WorkflowState, effects: Box<SuccessorEffects>) -> SuccessorEffect {
+    let SuccessorEffects {
+        dispatch, history, ..
+    } = *effects;
+    SuccessorEffect::Committed(Box::new(CommittedSuccessor {
+        state,
+        dispatch,
+        history,
+    }))
+}
+
+// The closing transition is cloned here and the successor moved here, so
+// neither is copied through the polling frame.
+fn pair_commit<'a, R: RunRepository + 'static>(
+    repo: &'a R,
+    run_key: RunKey,
+    closing: &tokeira_kernel::Transition,
+    successor: Box<tokeira_kernel::Transition>,
+    outbound: Option<&OutboundSubmission>,
+    fence: &tokeira_storage::WriteFence,
+) -> StoreCommit<'a, PairCommitResult> {
+    let successor = *successor;
+    let successor_run_key = successor.next_state.run_key;
+    match outbound {
+        Some(submission) => repo.commit_outbound_transition_pair(
+            run_key,
+            closing.clone(),
+            successor_run_key,
+            successor,
+            submission.authority,
+            submission.source_fence.clone(),
+            fence.clone(),
+        ),
+        None => repo.commit_transition_pair(
+            run_key,
+            closing.clone(),
+            successor_run_key,
+            successor,
+            fence.clone(),
+        ),
+    }
+}
+
+fn single_commit<'a, R: RunRepository + 'static>(
+    repo: &'a R,
+    run_key: RunKey,
+    execution_home_bundle: ShardId,
+    transition: Box<tokeira_kernel::Transition>,
+    outbound: Option<&OutboundSubmission>,
+    fence: tokeira_storage::WriteFence,
+) -> StoreCommit<'a, CommitResult> {
+    match outbound {
+        Some(submission) => repo.commit_outbound_transition(
+            run_key,
+            *transition,
+            submission.authority,
+            submission.source_fence.clone(),
+            fence,
+        ),
+        None => {
+            repo.commit_transition_for_bundle(run_key, execution_home_bundle, *transition, fence)
+        }
+    }
+}
+
+fn successor_fallback<'a, R: RunRepository + 'static>(
+    repo: &'a R,
+    run_key: RunKey,
+    transition: Box<tokeira_kernel::Transition>,
+    start: Box<StartRequest>,
+    fence: tokeira_storage::WriteFence,
+) -> StoreCommit<'a, CommitResult> {
+    repo.commit_successor_fallback(run_key, *transition, start, fence)
+}
+
+// Ownership, command guards and derived effects share this fenced write boundary.
+// Callers box this future: its state holds the attempt's transitions.
+#[allow(clippy::too_many_arguments)]
+async fn handle_message_with_replacement<K, R, C>(
+    kernel: &K,
+    repo: &R,
+    shard_owner: &Arc<RwLock<ShardOwner>>,
+    update_registry: &UpdateRegistry,
+    run_key: RunKey,
+    command: Command,
+    successor_plan: Option<&SuccessorPlan>,
+    replacement: Option<&Command>,
+    outbound: Option<&OutboundSubmission>,
+    observed: Option<&ObservedSubmission>,
+    activity_check: Option<&ActivityCheck>,
+    workflow_start: Option<&crate::runtime::workflow_task::WorkflowStartCheck>,
+    successor_effect: &mut Option<SuccessorEffect>,
+    max_retries: u32,
+    cache: &mut C,
+    write_admission: &mut Option<crate::serving_gate::WritePermit>,
+    clock: &dyn Clock,
+) -> Result<LaneOutcome>
+where
+    K: Kernel + Send + Sync + 'static,
+    R: RunRepository + 'static,
+    C: ActivationCache,
+{
+    if matches!(command, Command::Reset(_)) {
+        return Err(
+            crate::KernelRejected(tokeira_kernel::Reject::ResetConstraintViolation {
+                reason: "reset must use the atomic runtime reset coordinator".into(),
+            })
+            .into(),
+        );
+    }
+    // Start timing is frozen across OCC retries, independently of the retry/cron
+    // delay evaluation clock carried in the plan (see successor::build_successor_start).
+    let successor_now = clock.now();
     let mut attempts = 0u32;
+    let mut original_acquisition = outbound
+        .map(|submission| &submission.attempt)
+        .or_else(|| observed.map(|submission| &submission.attempt))
+        .map(|attempt| (attempt.acquisition.clone(), attempt.fence.clone()));
     loop {
         let transition_span = tracing::info_span!(
             "kernel.transition",
@@ -1514,30 +2430,187 @@ where
             tokeira.transition_number = tracing::field::Empty,
             transition_seq = tracing::field::Empty,
         );
-        let loaded = match cache.get(run_key) {
-            Some(loaded) => loaded,
-            None => {
-                let loaded = repo.load_run(run_key).await?;
+        cache.synchronize_generation(shard_owner);
+        // Whether this turn's image came from the cache, not from the store.
+        let mut cached = true;
+        let mut loaded = match cache.get(run_key) {
+            Some(loaded)
+                if !matches!(activity_check, Some(ActivityCheck::Timeout(check))
+                    if check.predates_observation(&loaded)) =>
+            {
+                loaded
+            }
+            _ => {
+                cached = false;
+                let loaded = tokeira_storage::read_probe::scope(
+                    "execution-owner/lane-cache-or-retry",
+                    repo.load_run(run_key),
+                )
+                .await?;
                 cache.insert(run_key, loaded.clone());
                 loaded
             }
         };
-        if crate::update_admission::check_admission(
-            repo,
-            &loaded,
-            &command,
-            crate::update_admission::total_updates_limit(),
-        )
-        .await?
+        // A replacement must re-resolve a displaced or closed incumbent at the
+        // facade. Reapplying terminate to it would turn a pointer race into a
+        // false kernel refusal (startworkflow/api.go:523-529 @ v1.31.0).
+        if replacement.is_some()
+            && !matches!(&loaded, LoadedRun::Existing(state) if state.status.is_open())
         {
-            return Ok((CommitResult::Duplicate, SmallVec::new(), SmallVec::new()));
+            cache.evict(run_key);
+            return Ok(LaneOutcome::bare(CommitResult::Conflict {
+                reason: "replacement incumbent changed".into(),
+            }));
         }
-        let mut transition = transition_span.in_scope(|| {
-            kernel
-                .apply(loaded.clone(), command.clone())
-                .map_err(|reject| anyhow::Error::new(KernelRejected(reject)))
-        })?;
-        crate::signal_backlinks::record(repo, &loaded, &command, &mut transition).await?;
+        let (namespace, workflow) = match (&loaded, &command) {
+            (LoadedRun::Existing(state), _) => (state.namespace_id, state.workflow_id.clone()),
+            (LoadedRun::Absent, Command::Start(start)) => {
+                (start.namespace_id, start.workflow_id.clone())
+            }
+            (LoadedRun::Absent, Command::StartAndUpdate(request)) => (
+                request.start.namespace_id,
+                request.start.workflow_id.clone(),
+            ),
+            (LoadedRun::Absent, Command::SignalWithStart(start)) => {
+                (start.namespace_id, start.workflow_id.clone())
+            }
+            _ => {
+                return Err(anyhow::Error::new(KernelRejected(
+                    tokeira_kernel::Reject::MissingRun,
+                )));
+            }
+        };
+        let execution_home_bundle = {
+            let owner = shard_owner.read().expect("shard owner lock poisoned");
+            execution_home_bundle(
+                namespace.0.as_bytes(),
+                workflow.0.as_bytes(),
+                owner.shard_count(),
+            )
+        };
+        if original_acquisition.is_none() {
+            let owner = shard_owner.read().expect("shard owner lock poisoned");
+            let Some(acquisition) = owner.acquisition(execution_home_bundle) else {
+                return Ok(LaneOutcome::bare(CommitResult::Conflict {
+                    reason: format!("not owner of execution-home shard {execution_home_bundle:?}"),
+                }));
+            };
+            let fence = owner.fence_at(execution_home_bundle, acquisition.epoch);
+            original_acquisition = Some((acquisition, fence));
+        }
+        if write_admission.is_none() {
+            *write_admission =
+                crate::serving_gate::admit(shard_owner, execution_home_bundle).await?;
+        }
+        let (acquisition, fence) = original_acquisition
+            .as_ref()
+            .expect("acquisition selected above");
+        crate::serving_gate::validate(shard_owner, acquisition)?;
+        anyhow::ensure!(
+            acquisition.shard_id == execution_home_bundle,
+            "outbound destination home mismatch"
+        );
+        if let Some(submission) = outbound {
+            submission.attempt.validate(shard_owner)?;
+        }
+        let fence = fence.clone();
+        // A reset may publish while this command waits for the home barrier.
+        // Refresh after admission, before applying the kernel: stale state can
+        // otherwise return a false no-op or rejection without any OCC check.
+        if cache.synchronize_generation(shard_owner) {
+            cached = false;
+            loaded = tokeira_storage::read_probe::scope(
+                "execution-owner/lane-cache-or-retry",
+                repo.load_run(run_key),
+            )
+            .await?;
+            cache.insert(run_key, loaded.clone());
+        }
+        if let Some(observed) = observed {
+            observed.attempt.validate(shard_owner)?;
+            if !matches!(&loaded, LoadedRun::Existing(state)
+            if state.transition_seq == observed.sequence && state.run_id == observed.run_id)
+            {
+                // A cache predating a direct activity start is also obsolete.
+                // Recompute the decision outside the lane from a fresh read.
+                cache.evict(run_key);
+                return Ok(LaneOutcome::bare(CommitResult::Conflict {
+                    reason: "observed run image changed".into(),
+                }));
+            }
+        }
+        if let Some(ActivityCheck::Timeout(check)) = activity_check
+            && let Err(error) = check.validate(&loaded)
+        {
+            // This rejected image may itself have been superseded. Evict it
+            // before the scanner reloads. Successful validation is fenced by
+            // the transition sequence; OCC conflicts reload and revalidate.
+            cache.evict(run_key);
+            return Err(error.into());
+        }
+        if let Some(ActivityCheck::Response(check)) = activity_check
+            && check.validate(&loaded).is_err()
+        {
+            // Activity starts and retries commit outside the lane, so a cached
+            // image may predate the attempt this response answers. Only the
+            // stored state refuses a response. A check that passes is fenced by
+            // the transition sequence; an OCC conflict reloads and rechecks.
+            cached = false;
+            loaded = tokeira_storage::read_probe::scope(
+                "execution-owner/lane-cache-or-retry",
+                repo.load_run(run_key),
+            )
+            .await?;
+            cache.insert(run_key, loaded.clone());
+            check.validate(&loaded)?;
+        }
+        if let Some(check) = workflow_start {
+            // Re-derive decisions synchronously from this image, including after
+            // an OCC reload. Preparation never overwrites fresher lane state.
+            if let Err(error) = check.validate(&loaded) {
+                cache.evict(run_key);
+                return Err(error);
+            }
+        }
+        let processing_span = tracing::Span::current();
+        processing_span.record("tokeira.shard_id", execution_home_bundle.0);
+        processing_span.record("tokeira.bundle_id", execution_home_bundle.0);
+        // Recording a new signal backlink needs the image the command applied
+        // to; resolving an already recorded one does not. Keep the image only
+        // while recording is on, so the usual commit takes no extra state copy.
+        let backlink_previous = crate::signal_backlinks::enabled().then(|| loaded.clone());
+        let mut transition = match apply_attempt(
+            kernel,
+            loaded,
+            &command,
+            update_registry,
+            run_key,
+            &transition_span,
+        ) {
+            Ok(transition) => transition,
+            // A refusal writes nothing, so no sequence check tells a cached
+            // image from the stored state. A response refused on a cached image
+            // is judged again on the stored state, where the attempt check
+            // comes first, as it does under v1.31.0's workflow lock
+            // (service/history/api/respondactivitytaskcanceled/api.go:81-88 @ v1.31.0).
+            Err(_) if cached && matches!(activity_check, Some(ActivityCheck::Response(_))) => {
+                cache.evict(run_key);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        // The backlinks join the transition before its fenced commit: they are
+        // part of the run's image, never a side map.
+        crate::signal_backlinks::record(
+            repo,
+            backlink_previous.as_ref(),
+            &command,
+            &mut transition,
+        )
+        .await?;
+        // The store checks the commit's growth against these limits and writes
+        // nothing of a commit over one (`run-growth-limits`).
+        transition.growth_limits = Some(crate::run_growth::run_growth_limits());
         transition_span.record("tokeira.run_id", transition.next_state.run_id.0.to_string());
         transition_span.record(
             "tokeira.workflow_type",
@@ -1547,69 +2620,148 @@ where
             "tokeira.transition_number",
             transition.next_state.transition_seq.0 as i64,
         );
-        let (execution_home_bundle, epoch) = {
-            let owner = shard_owner.read().expect("shard_owner lock poisoned");
-            let bundle_id = execution_home_bundle(
-                transition.next_state.namespace_id.0.as_bytes(),
-                transition.next_state.workflow_id.0.as_bytes(),
-                owner.shard_count(),
-            );
-            // Fast local reject if we plainly don't hold the bundle. This is an
-            // optimization, not the safety boundary: a stale owner that still
-            // believes it owns the bundle is fenced by the epoch carried into
-            // the storage commit below, which is the only authoritative check.
-            let Some(local_epoch) = owner.epoch_of(bundle_id) else {
-                return Ok((
-                    CommitResult::Conflict {
-                        reason: format!("not owner of execution-home shard {bundle_id:?}"),
-                    },
-                    SmallVec::new(),
-                    SmallVec::new(),
-                ));
-            };
-            // With no placement controller there is no durable lease to fence
-            // against, so committing at ZERO skips the lease read. Under a
-            // controller the real epoch must travel to storage so a superseded
-            // owner's writes are rejected by lease fencing.
-            let commit_epoch = if config.controller_managed_placement {
-                local_epoch
-            } else {
-                ShardEpoch::ZERO
-            };
-            (bundle_id, commit_epoch)
-        };
         transition_span.record(
             "transition_seq",
             transition.next_state.transition_seq.0 as i64,
         );
-        if transition.is_noop() {
+        if transition.is_noop() && outbound.is_none() && observed.is_none() {
             // A state-equivalent options update is linearized by this lane
             // load/apply turn but has no durable write set. Temporal returns
             // `Noop=true` without persisting mutable state in the equivalent
             // lease-protected path (`updateworkflowoptions/api.go @ v1.31.0`).
             // Ownership was checked above, so returning the authoritative
             // loaded state cannot bypass shard routing or a fencing decision.
-            return Ok((
-                CommitResult::Applied {
-                    new_state: transition.next_state,
-                },
-                SmallVec::new(),
-                SmallVec::new(),
-            ));
+            return Ok(LaneOutcome::bare(CommitResult::Applied {
+                new_state: transition.next_state,
+            }));
         }
-        let dispatch_ops = transition.dispatch_ops.clone();
-        let history_events = transition.history_events.clone();
+        let effects = commit_effects(&transition, &command);
 
-        match repo
-            .commit_transition_for_bundle(run_key, execution_home_bundle, transition, epoch)
+        let successor_start = if replacement.is_none() && outbound.is_none() {
+            boxed_successor_start(&transition, successor_plan, successor_now)?
+        } else {
+            None
+        };
+        let commit_result = if replacement.is_some() || successor_start.is_some() {
+            // Temporal rejects a completion whose new run cannot be set up:
+            // workflow_task_completed_handler.go:1029-1039, 1354-1369 @ v1.31.0.
+            // Replacements have the same all-or-none boundary (service/history/api/
+            // startworkflow/api.go:464-530 and signalwithstartworkflow/
+            // signal_with_start_workflow.go:193-214 @ v1.31.0). Apply before
+            // committing either run, so rejection cannot strand a close.
+            let mut successor = apply_successor(kernel, replacement, successor_start.as_deref())?;
+            // A signal-with-start replacement authors its signal in the new run.
+            crate::signal_backlinks::record_new_run(&mut successor);
+            successor.growth_limits = transition.growth_limits;
+            let successor_effects = successor_effects(&successor);
+            // Select the boxed store future before awaiting it. Each pair
+            // result owns two inline states; separate await branches would
+            // retain extra large result temporaries on the polling stack.
+            let pair = pair_commit(repo, run_key, &transition, successor, outbound, &fence);
+            match pair
+                .await
+                .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
+            {
+                PairCommitResult::Applied {
+                    closing_state,
+                    successor_state,
+                } => {
+                    if let Some(due) = successor_effects.timer_due {
+                        shard_owner
+                            .read()
+                            .expect("shard owner lock poisoned")
+                            .timer_wake
+                            .changed(execution_home_bundle, due);
+                    }
+                    *successor_effect =
+                        Some(committed_successor(successor_state, successor_effects));
+                    CommitResult::Applied {
+                        new_state: closing_state,
+                    }
+                }
+                PairCommitResult::Conflict { reason } => {
+                    if replacement.is_some() {
+                        // The facade must re-resolve the workflow ID; retrying
+                        // this incumbent cannot recover a moved current pointer.
+                        cache.evict(run_key);
+                        return Ok(LaneOutcome::bare(CommitResult::Conflict { reason }));
+                    }
+                    CommitResult::Conflict { reason }
+                }
+                PairCommitResult::Duplicate => CommitResult::Duplicate,
+                PairCommitResult::SizeRefused => {
+                    if replacement.is_some() {
+                        // The refused pair wrote nothing. This is the sole
+                        // replacement fallback: commit the terminate here, then
+                        // let the facade start after the old run's close effects.
+                        // For an outbound child, a size refusal wrote neither run:
+                        // the legacy terminate keeps the source guard, and
+                        // discovery creates the child on its next attempt.
+                        single_commit(
+                            repo,
+                            run_key,
+                            execution_home_bundle,
+                            transition,
+                            outbound,
+                            fence,
+                        )
+                        .await
+                        .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
+                    } else {
+                        successor_fallback(
+                            repo,
+                            run_key,
+                            transition,
+                            successor_start.expect("continuation has a start request"),
+                            fence,
+                        )
+                        .await
+                        .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
+                    }
+                }
+            }
+        } else if outbound.is_some() {
+            single_commit(
+                repo,
+                run_key,
+                execution_home_bundle,
+                transition,
+                outbound,
+                fence,
+            )
+            .await
+            .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
+        } else {
+            single_commit(
+                repo,
+                run_key,
+                execution_home_bundle,
+                transition,
+                None,
+                fence,
+            )
             .instrument(storage_commit_span(
                 execution_home_bundle,
                 "commit_transition_for_bundle",
                 attempts,
             ))
-            .await?
-        {
+            .await
+            .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
+        };
+        match commit_result {
             CommitResult::Applied { new_state } => {
+                if effects.fabricated_activity_start {
+                    runtime_metrics::record_activity_task_started(
+                        tokeira_observability::OutcomeLabel::Success,
+                    );
+                }
+                if let Some(due) = effects.timer_due {
+                    shard_owner
+                        .read()
+                        .expect("shard owner lock poisoned")
+                        .timer_wake
+                        .changed(execution_home_bundle, due);
+                }
                 cache.insert(run_key, LoadedRun::Existing(new_state.clone()));
                 if attempts > 0 {
                     storage_metrics::record_dsql_retry(
@@ -1622,17 +2774,16 @@ where
                     command_type_name(&command),
                 );
                 runtime_metrics::record_commands_processed(command_type_name(&command));
-                for event in &history_events {
+                for event in &effects.history_events {
                     runtime_metrics::record_events_emitted(history_event_type_name(event), 1);
                 }
-                return Ok((
-                    CommitResult::Applied { new_state },
-                    dispatch_ops,
-                    history_events,
-                ));
+                return Ok(LaneOutcome {
+                    result: CommitResult::Applied { new_state },
+                    effects: Some(effects),
+                });
             }
             CommitResult::Duplicate => {
-                return Ok((CommitResult::Duplicate, SmallVec::new(), SmallVec::new()));
+                return Ok(LaneOutcome::bare(CommitResult::Duplicate));
             }
             CommitResult::CurrentExecutionConflict {
                 existing_run_key,
@@ -1643,15 +2794,11 @@ where
                 // collision: retrying re-runs the same losing start forever (this
                 // is the old `lane OCC retry exhausted` bug). Propagate it up so
                 // the start path resolves it by the request's conflict policy.
-                return Ok((
-                    CommitResult::CurrentExecutionConflict {
-                        existing_run_key,
-                        existing_status,
-                        request_ids,
-                    },
-                    SmallVec::new(),
-                    SmallVec::new(),
-                ));
+                return Ok(LaneOutcome::bare(CommitResult::CurrentExecutionConflict {
+                    existing_run_key,
+                    existing_status,
+                    request_ids,
+                }));
             }
             CommitResult::Conflict { reason } => {
                 // A conflict means our loaded base state was stale relative to
@@ -1667,17 +2814,36 @@ where
                         RetryOutcomeLabel::Exhausted,
                     );
                     mark_error_biased_sample(ErrorBiasedSamplingReason::OccRetryExhausted);
-                    return Err(anyhow!(
-                        "lane OCC retry exhausted after {} conflicts for {:?}: {}",
-                        attempts + 1,
-                        run_key,
-                        reason
-                    ));
+                    tracing::warn!(?run_key, conflicts = attempts + 1, %reason,
+                    "lane OCC retry exhausted");
+                    return Err(anyhow!("lane OCC retry exhausted"));
                 }
                 attempts += 1;
             }
         }
     }
+}
+
+// Lane-owned starts are completion starts: scheduling emits an unstarted upsert
+// before the shared start mutation emits its started upsert. Ordinary starts
+// commit outside the lane and own their tracking. Matching that pair avoids both
+// a scan of every running activity and refreshing an existing start's clocks when
+// another upsert changes its options or cancellation bit. No history event is
+// required, so transient retry-policy starts are included.
+fn newly_started_activity_ids(ops: &[ActivityOp]) -> SmallVec<[String; 4]> {
+    let mut unstarted = HashSet::new();
+    let mut started = SmallVec::new();
+    for op in ops {
+        if let ActivityOp::Upsert(activity) = op {
+            let incarnation = (activity.activity_id.as_str(), activity.schedule_event_id);
+            if activity.started_at.is_none() {
+                unstarted.insert(incarnation);
+            } else if unstarted.remove(&incarnation) {
+                started.push(activity.activity_id.clone());
+            }
+        }
+    }
+    started
 }
 
 fn storage_commit_span(
@@ -1733,10 +2899,16 @@ fn command_type_name(command: &Command) -> &'static str {
         Command::WorkflowTaskFailed(_) => "WorkflowTaskFailed",
         Command::WorkflowTaskTimedOut(_) => "WorkflowTaskTimedOut",
         Command::ActivityResolved(_) => "ActivityResolved",
+        Command::ActivityCompletedById(_) => "ActivityResolved",
         Command::ChildStartConfirmed(_) => "ChildStartConfirmed",
-        Command::ChildResolved(_) => "ChildResolved",
-        Command::ExternalSignalResolved(_) => "ExternalSignalResolved",
-        Command::ExternalCancelResolved(_) => "ExternalCancelResolved",
+        Command::ParentChildStartRecorded(_) => "ParentChildStartRecorded",
+        Command::ChildResolved(_) | Command::ChildResolvedV2 { .. } => "ChildResolved",
+        Command::ExternalSignalResolved(_) | Command::ExternalSignalResolvedV2 { .. } => {
+            "ExternalSignalResolved"
+        }
+        Command::ExternalCancelResolved(_) | Command::ExternalCancelResolvedV2 { .. } => {
+            "ExternalCancelResolved"
+        }
         Command::NexusOperationResolved(_) => "NexusOperationResolved",
         Command::NexusOperationRetry(_) => "NexusOperationRetry",
         Command::NexusCancellationAttempted(_) => "NexusCancellationAttempted",
@@ -1767,6 +2939,97 @@ fn reserved_start_has_direct_delivery(command: &Command) -> bool {
     )
 }
 
+/// Reserve a poll parked at a start's queue as its lane takes the start, and
+/// start the run's first workflow task for that poll in the start's own commit
+/// (`reserved-poll-handoff`). A start with an eager worker carries its own
+/// identity and reserves none.
+async fn reserve_start_poller<P>(publisher: &P, command: &mut Command) -> Option<ReservedPoller>
+where
+    P: DispatchPublisher + ?Sized,
+{
+    let request = match command {
+        Command::Start(request) => request,
+        Command::StartAndUpdate(request) => &mut request.start,
+        _ => return None,
+    };
+    if request.reserved_poller_identity.is_some() {
+        return None;
+    }
+    let queue = QueueKey {
+        namespace_id: request.namespace_id,
+        task_queue: request.task_queue.clone(),
+        task_kind: TaskKind::Workflow,
+        deployment: request.deployment.clone(),
+        build_id: request.build_id.clone(),
+    };
+    let reserved = publisher.reserve_start_poller(&queue).await?;
+    request.reserved_poller_identity = Some(reserved.worker_identity().clone());
+    Some(reserved)
+}
+
+/// Hand a start's first workflow task to the poll its lane reserved, once the
+/// start has committed, whether or not the start's caller still waits. A start
+/// that didn't commit returns the poll, which carries on.
+async fn hand_over_start_poller<P>(
+    publisher: &P,
+    shard_owner: &Arc<RwLock<ShardOwner>>,
+    state: Option<&tokeira_kernel::WorkflowState>,
+    reserved: ReservedPoller,
+) where
+    P: DispatchPublisher + ?Sized,
+{
+    let Some(new_state) = state else {
+        publisher.return_start_poller(reserved).await;
+        return;
+    };
+    let shard_epoch = {
+        let owner = shard_owner.read().expect("shard_owner lock poisoned");
+        owner.owns(execution_home_bundle(
+            new_state.namespace_id.0.as_bytes(),
+            new_state.workflow_id.0.as_bytes(),
+            owner.shard_count(),
+        ))
+    };
+    let task = match shard_epoch {
+        Some(shard_epoch) => crate::runtime::workflow_task::started_workflow_task(
+            new_state,
+            false,
+            reserved.worker_identity().clone(),
+            shard_epoch,
+        ),
+        // The home was lost between the commit and the hand-off; recorded as
+        // the runtime's `current_shard_epoch` records it.
+        None => {
+            runtime_metrics::record_not_shard_owner(NotShardOwnerOperationLabel::CurrentShardEpoch);
+            mark_error_biased_sample(ErrorBiasedSamplingReason::NotShardOwner);
+            Err(anyhow!(
+                "execution home not owned after the start committed"
+            ))
+        }
+    };
+    match task {
+        // The run is durably started, and its first task's start-to-close
+        // timeout is tracked, or rebuilt from committed state by a new
+        // owner's sweep, so a poll gone by now costs that timeout.
+        Ok(task) => {
+            if !reserved.deliver(task) {
+                tracing::warn!(
+                    run_key = %new_state.run_key.0,
+                    "reserved workflow task poller disappeared after durable start commit; timeout scanner will recover"
+                );
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                ?error,
+                run_key = %new_state.run_key.0,
+                "reserved start could not hand over its workflow task; timeout scanner will recover"
+            );
+            publisher.return_start_poller(reserved).await;
+        }
+    }
+}
+
 fn history_event_type_name(event: &HistoryEvent) -> &'static str {
     match &event.kind {
         HistoryEventKind::WorkflowExecutionStarted { .. }
@@ -1795,7 +3058,8 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
         HistoryEventKind::TimerCanceled { .. } => "TimerCanceled",
         HistoryEventKind::TimerFired { .. } => "TimerFired",
         HistoryEventKind::ActivityTaskCancelRequested { .. } => "ActivityTaskCancelRequested",
-        HistoryEventKind::StartChildWorkflowExecutionInitiated { .. } => {
+        HistoryEventKind::StartChildWorkflowExecutionInitiated { .. }
+        | HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 { .. } => {
             "StartChildWorkflowExecutionInitiated"
         }
         HistoryEventKind::ChildWorkflowExecutionStarted { .. } => "ChildWorkflowExecutionStarted",
@@ -1807,17 +3071,23 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
         }
         HistoryEventKind::ChildWorkflowExecutionFailed { .. } => "ChildWorkflowExecutionFailed",
         HistoryEventKind::ChildWorkflowExecutionCanceled { .. } => "ChildWorkflowExecutionCanceled",
-        HistoryEventKind::ChildWorkflowExecutionTerminated { .. } => {
+        HistoryEventKind::ChildWorkflowExecutionTerminated { .. }
+        | HistoryEventKind::ChildWorkflowExecutionTerminatedV2 { .. } => {
             "ChildWorkflowExecutionTerminated"
         }
-        HistoryEventKind::ChildWorkflowExecutionTimedOut { .. } => "ChildWorkflowExecutionTimedOut",
+        HistoryEventKind::ChildWorkflowExecutionTimedOut { .. }
+        | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 { .. } => {
+            "ChildWorkflowExecutionTimedOut"
+        }
         HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. } => {
             "SignalExternalWorkflowExecutionInitiated"
         }
-        HistoryEventKind::ExternalWorkflowExecutionSignaled { .. } => {
+        HistoryEventKind::ExternalWorkflowExecutionSignaled { .. }
+        | HistoryEventKind::ExternalWorkflowExecutionSignaledV2 { .. } => {
             "ExternalWorkflowExecutionSignaled"
         }
-        HistoryEventKind::SignalExternalWorkflowExecutionFailed { .. } => {
+        HistoryEventKind::SignalExternalWorkflowExecutionFailed { .. }
+        | HistoryEventKind::SignalExternalWorkflowExecutionFailedV2 { .. } => {
             "SignalExternalWorkflowExecutionFailed"
         }
         HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated { .. } => {
@@ -1826,7 +3096,8 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
         HistoryEventKind::ExternalWorkflowExecutionCancelRequested { .. } => {
             "ExternalWorkflowExecutionCancelRequested"
         }
-        HistoryEventKind::RequestCancelExternalWorkflowExecutionFailed { .. } => {
+        HistoryEventKind::RequestCancelExternalWorkflowExecutionFailed { .. }
+        | HistoryEventKind::RequestCancelExternalWorkflowExecutionFailedV2 { .. } => {
             "RequestCancelExternalWorkflowExecutionFailed"
         }
         HistoryEventKind::NexusOperationScheduled { .. } => "NexusOperationScheduled",
@@ -1900,56 +3171,9 @@ fn close_continues_into_successor(history_events: &[HistoryEvent]) -> bool {
     })
 }
 
-/// Whether THIS transition authored the run's close — it appended a terminal
-/// workflow event. The parent child-resolution notify must key on this, not
-/// on `new_state.closed_at`: a success-noop commit against an already-closed
-/// run (e.g. a repeat cancel, requestcancelworkflow/api.go:44-53 @ v1.31.0)
-/// carries the closed state but no terminal event, and re-firing the notify
-/// would deliver a duplicate `ChildResolved` — matching the wrong incarnation
-/// when the parent reused the child workflow id.
-fn close_authored_by(history_events: &[HistoryEvent]) -> bool {
-    history_events.iter().any(|event| {
-        matches!(
-            event.kind,
-            HistoryEventKind::WorkflowExecutionCompleted { .. }
-                | HistoryEventKind::WorkflowExecutionFailed { .. }
-                | HistoryEventKind::WorkflowExecutionCanceled { .. }
-                | HistoryEventKind::WorkflowExecutionTerminated { .. }
-                | HistoryEventKind::WorkflowExecutionTimedOut { .. }
-                | HistoryEventKind::WorkflowExecutionContinuedAsNew { .. }
-        )
-    })
-}
-
-/// Detect a reset from a committed close: a `WorkflowTaskFailed` carrying the
-/// `ResetWorkflow` cause names the successor run and the fork point. Returns
-/// `(new_run_id, fork_event_id)` so the lane can materialize the forked run.
-/// Distinguishes a reset close from an ordinary close (which delivers a child
-/// resolution to the parent instead). The reapply exclude bits are NOT on the
-/// marker — the persisted `WorkflowTaskFailed` shape is postcard-positional and
-/// frozen — they ride the committed `Command::Reset` the lane already holds.
-fn extract_reset_metadata(history_events: &[HistoryEvent]) -> Option<(tokeira_types::RunId, i64)> {
-    history_events.iter().find_map(|event| match &event.kind {
-        HistoryEventKind::WorkflowTaskFailed {
-            failure_cause: tokeira_kernel::WorkflowTaskFailedCause::ResetWorkflow,
-            new_run_id: Some(new_run_id),
-            fork_event_id: Some(fork_event_id),
-            ..
-        } => Some((*new_run_id, *fork_event_id)),
-        _ => None,
-    })
-}
-
-/// Walk the base run's post-fork history `[fork_event_id+1 .. end]` and collect
-/// the events the resetter must reapply onto the successor branch, in original
-/// order. v1.31.0's `reapplyEvents` (workflow_resetter.go): signals are
-/// reapplied as-is (unless excluded), execution-options updates are ALWAYS
-/// reapplied (even under `RESET_REAPPLY_TYPE_NONE`), accepted/admitted updates
-/// are re-authored as `WorkflowExecutionUpdateAdmitted` (unless excluded), and
-/// task/lifecycle/cancel events are skipped. The successor's WFT is never
-/// processed by these leaves — they assert only the post-reset history shape —
-/// so reapply just re-emits the eligible event kinds.
-fn collect_reset_reapply(
+/// Select eligible reapply events from a captured lineage segment. The caller
+/// retains attribution alongside these kinds; this selection performs no I/O.
+pub(crate) fn collect_reset_reapply(
     base_history: &[HistoryEvent],
     fork_event_id: i64,
     exclude_signal: bool,
@@ -1995,7 +3219,9 @@ fn collect_reset_reapply(
             | HistoryEventKind::ChildWorkflowExecutionFailed { .. }
             | HistoryEventKind::ChildWorkflowExecutionCanceled { .. }
             | HistoryEventKind::ChildWorkflowExecutionTerminated { .. }
+            | HistoryEventKind::ChildWorkflowExecutionTerminatedV2 { .. }
             | HistoryEventKind::ChildWorkflowExecutionTimedOut { .. }
+            | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 { .. }
                 if !(exclude_signal && exclude_update) =>
             {
                 Some(event.kind.clone())
@@ -2005,13 +3231,140 @@ fn collect_reset_reapply(
         .collect()
 }
 
+/// Install durable-run deadlines before a start's reply or dispatch. Paired
+/// successors use the same path as ordinary starts, with the same execution home.
+pub(crate) fn track_committed_run(
+    new_state: &tokeira_kernel::WorkflowState,
+    history_events: &[HistoryEvent],
+    shard_id: ShardId,
+    workflow_timeout_tracking: &crate::timeout::WorkflowTimeoutTrackingState,
+    wft_timeout_tracking: &crate::wft_timeout::WftTimeoutTrackingState,
+) {
+    if history_events.iter().any(|event| {
+        matches!(
+            event.kind,
+            HistoryEventKind::WorkflowExecutionStarted { .. }
+                | HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+        )
+    }) && (new_state.workflow_execution_timeout.is_some()
+        || new_state.workflow_run_timeout.is_some())
+    {
+        // All starts, including folded starts and successors, install
+        // before replying and while holding write admission. A lost
+        // reply must not lose the deadline, and a caller resuming
+        // after reacquisition must not replace recovered tracking.
+        workflow_timeout_tracking.insert(crate::timeout::WorkflowTimeoutEntry {
+            run_key: new_state.run_key,
+            shard_id,
+            workflow_execution_timeout: new_state.workflow_execution_timeout,
+            workflow_run_timeout: new_state.workflow_run_timeout,
+            started_at: new_state.started_at,
+            workflow_start_delay: new_state.workflow_start_delay,
+            first_run_started_at: new_state.first_run_started_at,
+            has_retry_policy: new_state.retry_policy.is_some(),
+        });
+    }
+    // Workflow-task timeout tracking, split by task type:
+    //
+    // A SPECULATIVE task's deadlines are enforced by PRECISE
+    // in-memory timers (spec speculative-wft R.2) — the coarse
+    // 1s sweep cannot meet the corpus's ~100ms firing margin.
+    // Schedule-to-start while unstarted, start-to-close once a
+    // worker starts it. Deadlines are absolute, so re-arming on
+    // an unrelated commit for the same run is idempotent.
+    //
+    // A NON-speculative sticky task keeps the coarse sweep
+    // (durable, long timeout, no tight race): its
+    // schedule-to-start deadline is tracked so the scanner can
+    // reroute it to the normal queue (sticky raise S2/S3). Any
+    // non-speculative pending (or none) also DISARMS a stale
+    // speculative timer left by a prior task on the run
+    // (completion / conversion-to-normal / failure).
+    match &new_state.pending_workflow_task {
+        Some(pending) if pending.task_type == tokeira_kernel::WorkflowTaskType::Speculative => {
+            if let Some(started_at) = pending.started_at {
+                wft_timeout_tracking.arm_speculative(
+                    new_state.run_key,
+                    shard_id,
+                    pending.logical_seq,
+                    pending.started_event_id.unwrap_or(0),
+                    deadline_after(started_at, new_state.workflow_task_timeout),
+                    crate::wft_timeout::WftTimeoutKind::StartToClose,
+                );
+            } else if let Some(deadline) = pending.schedule_to_start_deadline {
+                wft_timeout_tracking.arm_speculative(
+                    new_state.run_key,
+                    shard_id,
+                    pending.logical_seq,
+                    0,
+                    deadline,
+                    crate::wft_timeout::WftTimeoutKind::ScheduleToStart,
+                );
+            }
+        }
+        Some(pending) => {
+            wft_timeout_tracking.disarm_speculative(new_state.run_key);
+            // Timeout ownership follows the execution home used by
+            // storage and acquisition, not the lane's run-key hash.
+            let home = shard_id;
+            let deadline = if let (Some(started_event_id), Some(started_at)) =
+                (pending.started_event_id, pending.started_at)
+            {
+                Some((
+                    crate::wft_timeout::WftTimeoutKind::StartToClose,
+                    started_event_id,
+                    started_at,
+                    new_state.workflow_task_timeout,
+                ))
+            } else {
+                pending.schedule_to_start_deadline.map(|deadline| {
+                    (
+                        crate::wft_timeout::WftTimeoutKind::ScheduleToStart,
+                        0,
+                        deadline,
+                        time::Duration::ZERO,
+                    )
+                })
+            };
+            if let Some((kind, started_event_id, started_at, workflow_task_timeout)) = deadline {
+                // Install before returning the commit result: loss
+                // of a successful start reply must still leave its
+                // start-to-close recovery path. Response assembly
+                // must never reinstall an older state afterwards.
+                wft_timeout_tracking.insert(crate::wft_timeout::WftTimeoutEntry {
+                    run_key: new_state.run_key,
+                    shard_id: home,
+                    logical_seq: pending.logical_seq,
+                    started_event_id,
+                    started_at,
+                    workflow_task_timeout,
+                    kind,
+                });
+            }
+        }
+        _ => {
+            wft_timeout_tracking.disarm_speculative(new_state.run_key);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    mod atomic_successors;
+    mod cache_generations;
+    mod committed_publish;
+    mod concurrency;
+    mod heartbeat;
+    mod outbound_publication;
     use std::{
         collections::{BTreeMap, HashMap, VecDeque},
+        future::poll_fn,
         sync::{Arc, Mutex},
+        task::Poll,
         time::{Duration as StdDuration, Instant},
     };
+    use tokeira_clock::SystemClock;
+    use tokeira_storage::WriteFence;
 
     use opentelemetry::trace::TracerProvider;
     use proptest::prelude::*;
@@ -2025,14 +3378,14 @@ mod tests {
     };
     use tokeira_storage::{
         BacklogEntry, CommitResult, DispatchableActivityTask, DispatchableWorkflowTask, DueTimer,
-        LeaseOutcome, LeaseRepository, ProjectionBatch, ProjectionLog, ProjectionRecord,
+        LeaseOutcome, LeaseRepository, ProjectionImageKey, ProjectionLog, ProjectionPage,
         RequestRecord, TransitionAuditRecord,
     };
     use tokeira_types::{
-        ExecutionRef, ExecutionStatus, LogicalTaskSeq, Memo, NamespaceId, Payloads,
-        ProjectionCursor, QueueKey, RequestContext, RequestId, RunId, RunKey, SearchAttributes,
-        ShardEpoch, ShardId, TaskKind, TaskQueueName, TransitionSeq as DurableTransitionSeq,
-        WorkerIdentity, WorkflowId, WorkflowType,
+        ExecutionRef, ExecutionStatus, LogicalTaskSeq, Memo, NamespaceId, Payloads, QueueKey,
+        RequestContext, RequestId, RunId, RunKey, SearchAttributes, ShardEpoch, ShardId, TaskKind,
+        TaskQueueName, TransitionSeq as DurableTransitionSeq, WorkerIdentity, WorkflowId,
+        WorkflowType,
     };
     use tokio::{
         runtime::Runtime,
@@ -2186,7 +3539,11 @@ mod tests {
     impl Kernel for MockKernel {
         fn apply(&self, loaded: LoadedRun, command: Command) -> Result<Transition, Reject> {
             let mut state = self.state.lock().expect("state lock poisoned");
-            state.applied_commands.push(command);
+            if matches!(&command, Command::Signal(signal) if signal.signal_name == PANIC_SIGNAL) {
+                drop(state);
+                panic!("the test kernel panics on {PANIC_SIGNAL}");
+            }
+            state.applied_commands.push(command.clone());
             state.loaded_runs.push(loaded.clone());
             if state.reject {
                 return Err(Reject::WorkflowPaused);
@@ -2206,6 +3563,9 @@ mod tests {
                     activity_ops: SmallVec::new(),
                     timer_ops: SmallVec::new(),
                     dispatch_ops: SmallVec::new(),
+                    events_numbered_at_close: 0,
+                    workflow_task_heartbeat_timed_out: false,
+                    growth_limits: None,
                 });
             }
 
@@ -2225,7 +3585,12 @@ mod tests {
                 }
             } else {
                 tokeira_kernel::HistoryEventKind::WorkflowExecutionSignaled {
-                    signal_name: "test".to_string(),
+                    // The signal's own name, so a test can read which
+                    // commands a run's history holds.
+                    signal_name: match &command {
+                        Command::Signal(signal) => signal.signal_name.clone(),
+                        _ => "test".to_string(),
+                    },
                     input: Payloads::default(),
                     header: None,
                     links: Vec::new(),
@@ -2247,9 +3612,16 @@ mod tests {
                 activity_ops: SmallVec::<[tokeira_kernel::ActivityOp; 4]>::new(),
                 timer_ops: SmallVec::<[TimerOp; 4]>::new(),
                 dispatch_ops: state.dispatch_ops.clone(),
+                events_numbered_at_close: 0,
+                workflow_task_heartbeat_timed_out: false,
+                growth_limits: None,
             })
         }
     }
+
+    /// A signal the test kernel panics on, standing in for an activation
+    /// task that ends without finishing.
+    const PANIC_SIGNAL: &str = "panic";
 
     #[derive(Clone)]
     struct MockRepo {
@@ -2259,8 +3631,34 @@ mod tests {
     struct MockRepoState {
         loaded: LoadedRun,
         load_calls: usize,
+        fail_loads: bool,
         commit_calls: usize,
         commit_behaviors: VecDeque<CommitBehavior>,
+        commit_gate: Option<CommitGate>,
+        /// Gates on one run's next commit, for tests that park chosen runs.
+        run_gates: HashMap<RunKey, CommitGate>,
+        /// Commits in flight per run; a second one for the same run would
+        /// mean two activations of that run at once.
+        in_flight: HashMap<RunKey, usize>,
+        overlapped: bool,
+        /// Gates on one run's next load.
+        load_gates: HashMap<RunKey, CommitGate>,
+        /// When set, every load stamps its image with this owner's cache
+        /// generation as the load starts, and every commit records that stamp
+        /// beside the owner's generation as the commit starts.
+        stamp_owner: Option<Arc<RwLock<ShardOwner>>>,
+        stamps: Vec<(u64, u64)>,
+        /// Commits in flight across every run, and the most ever at once.
+        commits_in_flight: usize,
+        commit_high_water: usize,
+        pair_behaviors: VecDeque<PairBehavior>,
+        pairs: Vec<(Transition, Transition)>,
+        fallbacks: Vec<StartRequest>,
+    }
+
+    struct CommitGate {
+        held: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
     }
 
     #[derive(Clone, Copy)]
@@ -2271,16 +3669,103 @@ mod tests {
         Error,
     }
 
+    #[derive(Clone, Copy)]
+    enum PairBehavior {
+        Applied,
+        Conflict,
+        Duplicate,
+        Error,
+        SizeRefused,
+    }
+
     impl MockRepo {
         fn new(initial: LoadedRun, commit_behaviors: Vec<CommitBehavior>) -> Self {
             Self {
                 state: Arc::new(AsyncMutex::new(MockRepoState {
                     loaded: initial,
                     load_calls: 0,
+                    fail_loads: false,
                     commit_calls: 0,
                     commit_behaviors: commit_behaviors.into(),
+                    commit_gate: None,
+                    run_gates: HashMap::new(),
+                    in_flight: HashMap::new(),
+                    overlapped: false,
+                    load_gates: HashMap::new(),
+                    stamp_owner: None,
+                    stamps: Vec::new(),
+                    commits_in_flight: 0,
+                    commit_high_water: 0,
+                    pair_behaviors: VecDeque::new(),
+                    pairs: Vec::new(),
+                    fallbacks: Vec::new(),
                 })),
             }
+        }
+
+        /// Holds the next commit: the receiver fires once it is held, and the
+        /// sender releases it.
+        async fn hold_next_commit(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (held_tx, held_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            self.state.lock().await.commit_gate = Some(CommitGate {
+                held: held_tx,
+                release: release_rx,
+            });
+            (held_rx, release_tx)
+        }
+
+        /// Holds `run_key`'s next commit, as [`Self::hold_next_commit`] does.
+        async fn hold_run_commit(
+            &self,
+            run_key: RunKey,
+        ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (held_tx, held_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            self.state.lock().await.run_gates.insert(
+                run_key,
+                CommitGate {
+                    held: held_tx,
+                    release: release_rx,
+                },
+            );
+            (held_rx, release_tx)
+        }
+
+        /// Whether two commits for one run were ever in flight together.
+        async fn overlapped(&self) -> bool {
+            self.state.lock().await.overlapped
+        }
+
+        /// Holds `run_key`'s next load, as [`Self::hold_next_commit`] does.
+        async fn hold_run_load(
+            &self,
+            run_key: RunKey,
+        ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (held_tx, held_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            self.state.lock().await.load_gates.insert(
+                run_key,
+                CommitGate {
+                    held: held_tx,
+                    release: release_rx,
+                },
+            );
+            (held_rx, release_tx)
+        }
+
+        async fn stamp_generations(&self, owner: Arc<RwLock<ShardOwner>>) {
+            self.state.lock().await.stamp_owner = Some(owner);
+        }
+
+        /// Each commit's image stamp beside the owner's generation at commit.
+        async fn stamps(&self) -> Vec<(u64, u64)> {
+            self.state.lock().await.stamps.clone()
+        }
+
+        /// The most commits ever in flight at once, across every run.
+        async fn commit_high_water(&self) -> usize {
+            self.state.lock().await.commit_high_water
         }
 
         async fn snapshot(&self) -> (usize, usize, LoadedRun) {
@@ -2291,6 +3776,69 @@ mod tests {
 
     #[async_trait]
     impl RunRepository for MockRepo {
+        async fn expand_close_batch(
+            &self,
+            _key: tokeira_storage::IntentKey,
+            _fence: tokeira_storage::WriteFence,
+        ) -> anyhow::Result<bool> {
+            anyhow::bail!("test repository has no outbound store")
+        }
+
+        async fn validate_activity_start_observation(
+            &self,
+            _observed: &tokeira_kernel::WorkflowState,
+            _activity_id: &str,
+            _home: tokeira_types::ShardId,
+            _fence: tokeira_storage::WriteFence,
+        ) -> anyhow::Result<bool> {
+            anyhow::bail!("this fixture does not implement activity start replay")
+        }
+
+        async fn commit_successor_fallback(
+            &self,
+            run: RunKey,
+            closing: Transition,
+            start: Box<StartRequest>,
+            fence: WriteFence,
+        ) -> Result<CommitResult> {
+            let result = self.commit_transition(run, closing, fence).await?;
+            if matches!(result, CommitResult::Applied { .. }) {
+                self.state.lock().await.fallbacks.push(*start);
+            }
+            Ok(result)
+        }
+
+        async fn commit_transition_pair(
+            &self,
+            _run_key: RunKey,
+            closing: Transition,
+            _successor_run_key: RunKey,
+            successor: Transition,
+            _fence: WriteFence,
+        ) -> Result<PairCommitResult> {
+            let mut state = self.state.lock().await;
+            state.pairs.push((closing.clone(), successor.clone()));
+            match state
+                .pair_behaviors
+                .pop_front()
+                .unwrap_or(PairBehavior::SizeRefused)
+            {
+                PairBehavior::Applied => {
+                    state.loaded = LoadedRun::Existing(closing.next_state.clone());
+                    Ok(PairCommitResult::Applied {
+                        closing_state: closing.next_state,
+                        successor_state: successor.next_state,
+                    })
+                }
+                PairBehavior::Conflict => Ok(PairCommitResult::Conflict {
+                    reason: "injected pair conflict".into(),
+                }),
+                PairBehavior::Duplicate => Ok(PairCommitResult::Duplicate),
+                PairBehavior::Error => Err(anyhow!("injected pair rejection")),
+                PairBehavior::SizeRefused => Ok(PairCommitResult::SizeRefused),
+            }
+        }
+
         async fn resolve_execution(&self, _execution: &ExecutionRef) -> Result<Option<RunKey>> {
             Ok(None)
         }
@@ -2310,10 +3858,29 @@ mod tests {
             Ok(Vec::new())
         }
 
-        async fn load_run(&self, _run_key: RunKey) -> Result<LoadedRun> {
+        async fn load_run(&self, run_key: RunKey) -> Result<LoadedRun> {
+            let (gate, stamp) = {
+                let mut state = self.state.lock().await;
+                let stamp = state
+                    .stamp_owner
+                    .as_ref()
+                    .map(|owner| owner.read().expect("owner lock").cache_generation());
+                (state.load_gates.remove(&run_key), stamp)
+            };
+            if let Some(gate) = gate {
+                let _ = gate.held.send(());
+                let _ = gate.release.await;
+            }
             let mut state = self.state.lock().await;
             state.load_calls += 1;
-            Ok(state.loaded.clone())
+            if state.fail_loads {
+                anyhow::bail!("injected run load failure");
+            }
+            let mut loaded = state.loaded.clone();
+            if let (Some(stamp), LoadedRun::Existing(image)) = (stamp, &mut loaded) {
+                image.wft_stamp = stamp;
+            }
+            Ok(loaded)
         }
 
         async fn read_history(
@@ -2346,11 +3913,34 @@ mod tests {
         // carries the real epoch from the ShardOwner.
         async fn commit_transition(
             &self,
-            _run_key: RunKey,
+            run_key: RunKey,
             transition: Transition,
-            _epoch: ShardEpoch,
+            _fence: WriteFence,
         ) -> Result<CommitResult> {
+            let gate = {
+                let mut state = self.state.lock().await;
+                let in_flight = state.in_flight.entry(run_key).or_default();
+                *in_flight += 1;
+                if *in_flight > 1 {
+                    state.overlapped = true;
+                }
+                state.commits_in_flight += 1;
+                state.commit_high_water = state.commit_high_water.max(state.commits_in_flight);
+                if let Some(owner) = &state.stamp_owner {
+                    let generation = owner.read().expect("owner lock").cache_generation();
+                    let stamp = (transition.next_state.wft_stamp, generation);
+                    state.stamps.push(stamp);
+                }
+                let run_gate = state.run_gates.remove(&run_key);
+                state.commit_gate.take().or(run_gate)
+            };
+            if let Some(gate) = gate {
+                let _ = gate.held.send(());
+                let _ = gate.release.await;
+            }
             let mut state = self.state.lock().await;
+            *state.in_flight.entry(run_key).or_default() -= 1;
+            state.commits_in_flight -= 1;
             state.commit_calls += 1;
             match state
                 .commit_behaviors
@@ -2376,9 +3966,9 @@ mod tests {
             run_key: RunKey,
             _execution_home_bundle: ShardId,
             transition: Transition,
-            epoch: ShardEpoch,
+            fence: WriteFence,
         ) -> Result<CommitResult> {
-            self.commit_transition(run_key, transition, epoch).await
+            self.commit_transition(run_key, transition, fence).await
         }
 
         async fn delete_run_for_bundle(
@@ -2386,9 +3976,30 @@ mod tests {
             _run_key: RunKey,
             _execution_home_bundle: ShardId,
             _request: tokeira_storage::DeleteRunRequest,
-            _epoch: ShardEpoch,
+            _fence: WriteFence,
         ) -> Result<tokeira_storage::DeleteRunResult> {
             Err(anyhow!("unused"))
+        }
+
+        async fn abandon_materialization(
+            &self,
+            _run_key: RunKey,
+            _fence: WriteFence,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn purge_run(&self, _run_key: RunKey) -> Result<()> {
+            Ok(())
+        }
+
+        async fn list_run_bulk_writes(
+            &self,
+            _shard_id: tokeira_types::ShardId,
+            _after: Option<RunKey>,
+            _limit: usize,
+        ) -> Result<Vec<tokeira_storage::RunBulkWrite>> {
+            Ok(Vec::new())
         }
 
         async fn materialize_reset_successor(
@@ -2396,6 +4007,8 @@ mod tests {
             _base_run_key: RunKey,
             _fork_event_id: i64,
             successor_run_id: RunId,
+            _expected_current: Option<RunKey>,
+            _fence: WriteFence,
         ) -> Result<()> {
             let mut state = self.state.lock().await;
             let successor_run_key = RunKey::derive(
@@ -2408,6 +4021,46 @@ mod tests {
                 run.run_id = successor_run_id;
             }
             Ok(())
+        }
+
+        /// Read one fixed-cutoff queue-family page without claiming or mutating work.
+        /// Per-row payload errors retain their position; SQL/key errors fail the page.
+        async fn list_activity_dispatch_page(
+            &self,
+            _range: &tokeira_storage::ActivityDiscoveryRange,
+            _cutoff: time::OffsetDateTime,
+            _after: Option<tokeira_storage::ActivityDispatchPosition>,
+            _limit: std::num::NonZeroU32,
+        ) -> Result<tokeira_storage::ActivityDispatchPage> {
+            anyhow::bail!("activity discovery is outside this test repository")
+        }
+
+        /// Enumerate every physical activity slot for a home, including legacy/orphan rows.
+        async fn list_activity_dispatch_home_page(
+            &self,
+            _home: tokeira_types::ShardId,
+            _after: Option<tokeira_storage::ActivityHomePosition>,
+            _limit: std::num::NonZeroU32,
+        ) -> Result<tokeira_storage::ActivityHomePage> {
+            anyhow::bail!("activity discovery is outside this test repository")
+        }
+
+        async fn list_workflow_dispatch_page(
+            &self,
+            _range: &tokeira_storage::WorkflowDiscoveryRange,
+            _after: Option<tokeira_storage::WorkflowDispatchPosition>,
+            _limit: std::num::NonZeroU32,
+        ) -> Result<tokeira_storage::WorkflowDispatchPage> {
+            anyhow::bail!("workflow discovery is outside this test repository")
+        }
+
+        async fn list_workflow_dispatch_for_home(
+            &self,
+            _home: tokeira_types::ShardId,
+            _after: Option<RunKey>,
+            _limit: std::num::NonZeroU32,
+        ) -> Result<Vec<RunKey>> {
+            anyhow::bail!("workflow acquisition is outside this test repository")
         }
 
         async fn list_dispatchable_workflow_tasks(
@@ -2442,7 +4095,10 @@ mod tests {
             Ok(false)
         }
 
-        async fn persist_to_backlog(&self, _entries: Vec<BacklogEntry>) -> Result<()> {
+        async fn persist_to_backlog(
+            &self,
+            _entries: Vec<BacklogEntry>,
+        ) -> std::result::Result<(), tokeira_storage::BacklogPersistError> {
             Ok(())
         }
 
@@ -2462,18 +4118,23 @@ mod tests {
             Ok(Vec::new())
         }
 
-        async fn list_dispatchable_workflow_tasks_for_shard(
+        async fn list_recovery_candidates_for_shard(
             &self,
             _shard_id: ShardId,
+            _cursor: Option<&tokeira_storage::RecoveryCursor>,
             _limit: usize,
-        ) -> Result<Vec<DispatchableWorkflowTask>> {
-            Ok(Vec::new())
+        ) -> Result<tokeira_storage::RecoveryPage> {
+            Ok(tokeira_storage::RecoveryPage {
+                states: Vec::new(),
+                next: None,
+            })
         }
 
         async fn list_due_dispatchable_activity_tasks_for_shard(
             &self,
             _shard_id: ShardId,
             _now: OffsetDateTime,
+            _after: Option<&tokeira_storage::DueActivityDispatch>,
             _limit: usize,
         ) -> Result<Vec<tokeira_storage::DueActivityDispatch>> {
             Ok(Vec::new())
@@ -2483,68 +4144,52 @@ mod tests {
             &self,
             _shard_id: ShardId,
             _now: OffsetDateTime,
+            _after: Option<&DueTimer>,
             _limit: usize,
         ) -> Result<Vec<DueTimer>> {
             Ok(Vec::new())
         }
 
-        async fn list_runs_with_workflow_timeouts_for_shard(
+        async fn delete_due_timer_if_matches(
             &self,
-            _shard_id: ShardId,
-            _limit: usize,
-        ) -> Result<Vec<tokeira_storage::WorkflowTimeoutSweepEntry>> {
-            Ok(Vec::new())
-        }
-
-        async fn list_started_workflow_tasks_for_shard(
-            &self,
-            _shard_id: ShardId,
-            _limit: usize,
-        ) -> Result<Vec<tokeira_storage::WftTimeoutSweepEntry>> {
-            Ok(Vec::new())
-        }
-
-        async fn list_open_activities_for_shard(
-            &self,
-            _shard_id: ShardId,
-            _limit: usize,
-        ) -> Result<Vec<tokeira_storage::ActivitySweepEntry>> {
-            Ok(Vec::new())
-        }
-
-        async fn list_pending_nexus_operations_for_shard(
-            &self,
-            _shard_id: ShardId,
-            _limit: usize,
-        ) -> Result<Vec<tokeira_storage::NexusSweepEntry>> {
-            Ok(Vec::new())
-        }
-
-        async fn list_runs_with_pending_completion_callbacks_for_shard(
-            &self,
-            _shard_id: ShardId,
-            _limit: usize,
-        ) -> Result<Vec<tokeira_storage::CompletionCallbackSweepEntry>> {
-            Ok(Vec::new())
+            _timer: &DueTimer,
+            _reason: tokeira_storage::StaleTimer,
+        ) -> Result<bool> {
+            Ok(false)
         }
     }
 
     #[async_trait]
     impl ProjectionLog for MockRepo {
-        async fn read_from(
+        async fn read_page(
             &self,
-            _cursor: &ProjectionCursor,
+            _partition_id: u32,
+            _fanout: u16,
+            _after: Option<ProjectionImageKey>,
             _limit: usize,
-        ) -> Result<ProjectionBatch> {
-            Ok(ProjectionBatch {
-                records: Vec::<ProjectionRecord>::new(),
-                next_cursor: ProjectionCursor::beginning(0, 1),
+        ) -> Result<ProjectionPage> {
+            Ok(ProjectionPage {
+                images: Vec::new(),
+                oldest_written_at: None,
             })
+        }
+
+        async fn delete_images(
+            &self,
+            _partition_id: u32,
+            _fanout: u16,
+            _keys: &[ProjectionImageKey],
+        ) -> Result<u64> {
+            Ok(0)
         }
     }
 
     #[async_trait]
     impl LeaseRepository for MockRepo {
+        fn bundle_lease_duration(&self) -> Option<time::Duration> {
+            None
+        }
+
         async fn try_acquire_bundle(
             &self,
             _bundle: ShardId,
@@ -2588,6 +4233,8 @@ mod tests {
     struct MockPublisher {
         state: Arc<AsyncMutex<MockPublisherState>>,
         wake: Arc<Notify>,
+        /// The broker whose parked polls starts reserve, when a test gives one.
+        broker: Option<crate::broker::InMemoryBroker>,
     }
 
     #[derive(Default)]
@@ -2603,7 +4250,13 @@ mod tests {
             Self {
                 state: Arc::new(AsyncMutex::new(MockPublisherState::default())),
                 wake: Arc::new(Notify::new()),
+                broker: None,
             }
+        }
+
+        fn with_broker(mut self, broker: crate::broker::InMemoryBroker) -> Self {
+            self.broker = Some(broker);
+            self
         }
 
         async fn with_failure(self) -> Self {
@@ -2623,24 +4276,6 @@ mod tests {
                 submits: state.submits.clone(),
             }
         }
-
-        async fn wait_for_submits(&self, expected: usize) {
-            loop {
-                // Register before the re-check (broker.rs module-doc TOCTOU
-                // invariant): `notify_waiters` stores no permit and signals
-                // only already-enabled waiters, so a check-first loop can lose
-                // the sole wakeup from the spawned successor submit and park
-                // forever — which is exactly how this helper once wedged a
-                // full-suite run for 2h21m.
-                let notified = self.wake.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if self.state.lock().await.submits.len() >= expected {
-                    return;
-                }
-                notified.await;
-            }
-        }
     }
 
     #[derive(Debug, PartialEq)]
@@ -2651,7 +4286,12 @@ mod tests {
 
     #[async_trait]
     impl DispatchPublisher for MockPublisher {
-        async fn publish(&self, run_key: RunKey, ops: &[DispatchOp]) -> Result<()> {
+        async fn publish(
+            &self,
+            run_key: RunKey,
+            _execution_home: ShardId,
+            ops: &[DispatchOp],
+        ) -> Result<()> {
             let mut state = self.state.lock().await;
             state.publishes.push((run_key, ops.to_vec()));
             drop(state);
@@ -2676,6 +4316,17 @@ mod tests {
                 .submit_result
                 .clone()
                 .unwrap_or(CommitResult::Duplicate))
+        }
+
+        async fn reserve_start_poller(&self, queue: &QueueKey) -> Option<ReservedPoller> {
+            self.broker.as_ref()?.try_reserve_poller(queue).await
+        }
+
+        async fn return_start_poller(&self, reserved: ReservedPoller) {
+            match &self.broker {
+                Some(broker) => broker.return_reserved_poller(reserved).await,
+                None => drop(reserved),
+            }
         }
     }
 
@@ -2707,7 +4358,10 @@ mod tests {
     }
 
     impl Kernel for ContinueAsNewKernel {
-        fn apply(&self, loaded: LoadedRun, _command: Command) -> Result<Transition, Reject> {
+        fn apply(&self, loaded: LoadedRun, command: Command) -> Result<Transition, Reject> {
+            if matches!(&command, Command::Start(_)) {
+                return tokeira_kernel::BasicKernel.apply(loaded, command);
+            }
             let LoadedRun::Existing(current) = loaded else {
                 panic!("tests expect an existing run");
             };
@@ -2768,6 +4422,9 @@ mod tests {
                 activity_ops: SmallVec::new(),
                 timer_ops: SmallVec::new(),
                 dispatch_ops: SmallVec::new(),
+                events_numbered_at_close: 0,
+                workflow_task_heartbeat_timed_out: false,
+                growth_limits: None,
             })
         }
     }
@@ -2802,6 +4459,9 @@ mod tests {
                 activity_ops: SmallVec::new(),
                 timer_ops: SmallVec::new(),
                 dispatch_ops: SmallVec::new(),
+                events_numbered_at_close: 0,
+                workflow_task_heartbeat_timed_out: false,
+                growth_limits: None,
             })
         }
     }
@@ -2809,7 +4469,11 @@ mod tests {
     fn sample_state(run_key: RunKey) -> WorkflowState {
         let namespace_id = NamespaceId::new();
         WorkflowState {
+            activity_start_receipts: std::collections::BTreeMap::new(),
+            used_worker_deployment_versions: Some(Vec::new()),
             completed_update_count: 0,
+            signal_count: 0,
+            outbound: Some(Default::default()),
             run_key,
             namespace_id,
             workflow_id: WorkflowId("workflow".to_string()),
@@ -2825,6 +4489,7 @@ mod tests {
             external_payload_size_bytes: 0,
             next_workflow_task_seq: LogicalTaskSeq::ONE,
             pending_workflow_task: Some(PendingWorkflowTask {
+                original_scheduled_at: None,
                 advice: Default::default(),
                 task_type: tokeira_kernel::WorkflowTaskType::Normal,
                 schedule_to_start_deadline: None,
@@ -2872,6 +4537,8 @@ mod tests {
             pending_external_cancels: BTreeMap::new(),
             pending_updates: BTreeMap::new(),
             admitted_updates: std::collections::HashSet::new(),
+            history_admitted_updates: Default::default(),
+            completed_updates: Default::default(),
             pending_nexus_operations: BTreeMap::new(),
             versioning_info: None,
             worker_deployment_name: None,
@@ -2935,6 +4602,37 @@ mod tests {
         )
     }
 
+    /// A lane whose activations each hold one of `slots`, as the runtime's
+    /// lanes share the node's.
+    fn spawn_slotted_lane<R>(
+        lane_id: usize,
+        kernel: MockKernel,
+        repo: R,
+        owner: Arc<RwLock<ShardOwner>>,
+        config: LaneConfig,
+        slots: Arc<Semaphore>,
+    ) -> LaneHandle
+    where
+        R: RunRepository + Clone + 'static,
+    {
+        spawn_lane_with_id(
+            lane_id,
+            kernel,
+            repo,
+            MockPublisher::new(),
+            owner,
+            crate::activity_timeout::ActivityTrackingState::default(),
+            crate::timeout::WorkflowTimeoutTrackingState::default(),
+            crate::wft_timeout::WftTimeoutTrackingState::default(),
+            crate::nexus::NexusTimeoutTrackingState::default(),
+            crate::UpdateRegistry::new(),
+            Arc::new(Mutex::new(HashSet::new())),
+            config,
+            system_clock(),
+            slots,
+        )
+    }
+
     fn test_shard_owner() -> Arc<RwLock<ShardOwner>> {
         let owner = Arc::new(RwLock::new(ShardOwner::new(1)));
         {
@@ -2985,11 +4683,13 @@ mod tests {
             &kernel,
             &repo,
             &shard_owner,
+            &UpdateRegistry::new(),
             run_key,
             sample_command("first"),
-            &config,
             config.max_occ_retries,
             &mut cache,
+            &mut None,
+            &SystemClock,
         )
         .await
         .unwrap();
@@ -2999,11 +4699,13 @@ mod tests {
             &kernel,
             &repo,
             &shard_owner,
+            &UpdateRegistry::new(),
             run_key,
             sample_command("second"),
-            &config,
             config.max_occ_retries,
             &mut cache,
+            &mut None,
+            &SystemClock,
         )
         .await
         .unwrap();
@@ -3012,6 +4714,130 @@ mod tests {
         let (load_calls, commit_calls, _) = repo.snapshot().await;
         assert_eq!(load_calls, 1);
         assert_eq!(commit_calls, 2);
+    }
+
+    // Feature: projection-accumulator, Property 2: complete baseline image equivalence
+    // Feature: projection-accumulator, Property 7: failure isolation and existing commit contract
+    // Cache the persisted winner and discard every losing local fold.
+    #[tokio::test]
+    async fn projection_accumulator_lane_seeds_reloads_and_caches_committed_state() {
+        let key = RunKey::new();
+        let repo = tokeira_storage::InMemoryStore::default();
+        let mut state = sample_state(key);
+        state.transition_seq = DurableTransitionSeq(1);
+        crate::projection_accumulator_tests::commit_state(&repo, state, DurableTransitionSeq::ZERO)
+            .await;
+        let repo =
+            crate::projection_accumulator_tests::legacy_copy(&repo, key, vec!["legacy".into()])
+                .await;
+        let before_noop = repo.snapshot().await.unwrap();
+        let config = LaneConfig::default();
+        let owner = test_shard_owner();
+        let noop = MockKernel::new(SmallVec::new()).with_noop();
+        handle_message(
+            &noop,
+            &repo,
+            &owner,
+            key,
+            sample_command("seed-only"),
+            &config,
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(repo.snapshot().await.unwrap(), before_noop);
+
+        let kernel = MockKernel::new(SmallVec::new());
+        let mut cache = LaneCache::new(&config);
+        let (result, ..) = handle_message_with_cache(
+            &kernel,
+            &repo,
+            &owner,
+            &UpdateRegistry::new(),
+            key,
+            sample_command("cold"),
+            2,
+            &mut cache,
+            &mut None,
+            &SystemClock,
+        )
+        .await
+        .unwrap();
+        let CommitResult::Applied { new_state: first } = result else {
+            panic!("cold commit")
+        };
+        assert_eq!(
+            first.used_worker_deployment_versions,
+            Some(vec!["legacy".into()])
+        );
+        assert_eq!(cache.get(key), Some(LoadedRun::Existing(first.clone())));
+
+        let mut winner = first.clone();
+        winner.transition_seq = first.transition_seq.next();
+        winner
+            .used_worker_deployment_versions
+            .as_mut()
+            .unwrap()
+            .push("winner".into());
+        crate::projection_accumulator_tests::commit_state(&repo, winner, first.transition_seq)
+            .await;
+        let LoadedRun::Existing(mut loser) = cache.get(key).unwrap() else {
+            panic!("cache")
+        };
+        loser
+            .used_worker_deployment_versions
+            .as_mut()
+            .unwrap()
+            .push("loser".into());
+        cache.insert(key, LoadedRun::Existing(loser));
+        let (result, ..) = handle_message_with_cache(
+            &kernel,
+            &repo,
+            &owner,
+            &UpdateRegistry::new(),
+            key,
+            sample_command("occ"),
+            2,
+            &mut cache,
+            &mut None,
+            &SystemClock,
+        )
+        .await
+        .unwrap();
+        let CommitResult::Applied { new_state } = result else {
+            panic!("retry commit")
+        };
+        assert_eq!(
+            new_state.used_worker_deployment_versions,
+            Some(vec!["legacy".into(), "winner".into()])
+        );
+        assert_eq!(cache.get(key), Some(LoadedRun::Existing(new_state.clone())));
+        assert_eq!(
+            repo.load_run(key).await.unwrap(),
+            LoadedRun::Existing(new_state)
+        );
+        cache.evict(key);
+        let (result, ..) = handle_message_with_cache(
+            &kernel,
+            &repo,
+            &owner,
+            &UpdateRegistry::new(),
+            key,
+            sample_command("evicted"),
+            2,
+            &mut cache,
+            &mut None,
+            &SystemClock,
+        )
+        .await
+        .unwrap();
+        let CommitResult::Applied { new_state } = result else {
+            panic!("evicted commit")
+        };
+        assert_eq!(
+            new_state.used_worker_deployment_versions,
+            Some(vec!["legacy".into(), "winner".into()])
+        );
     }
 
     #[tokio::test]
@@ -3061,11 +4887,13 @@ mod tests {
             &kernel,
             &repo,
             &shard_owner,
+            &UpdateRegistry::new(),
             run_key,
             sample_command("conflict"),
-            &config,
             config.max_occ_retries,
             &mut cache,
+            &mut None,
+            &SystemClock,
         )
         .await
         .unwrap();
@@ -3093,6 +4921,47 @@ mod tests {
         assert!(!cache.entries.contains_key(&run_key));
     }
 
+    #[tokio::test]
+    async fn workflow_dispatch_start_submission_preserves_request_across_occ_retries() {
+        let key = RunKey::new();
+        let repo = MockRepo::new(
+            LoadedRun::Existing(sample_state(key)),
+            vec![
+                CommitBehavior::Conflict,
+                CommitBehavior::Conflict,
+                CommitBehavior::Applied,
+            ],
+        );
+        let kernel = MockKernel::new(SmallVec::new());
+        let command = Command::WorkflowTaskStarted(tokeira_kernel::StartWorkflowTaskRequest {
+            logical_seq: LogicalTaskSeq(17),
+            worker_identity: WorkerIdentity("worker".into()),
+            request_id: "one-submission".into(),
+            history_size_bytes: 0,
+            advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+            deployment_transition: None,
+            deployment_transition_revision_number: None,
+            target_version_changed_enabled: false,
+            target_deployment_version: None,
+            polled_task_queue: TaskQueueName("queue".into()),
+            now: OffsetDateTime::UNIX_EPOCH,
+        });
+        let result = handle_message(
+            &kernel,
+            &repo,
+            &test_shard_owner(),
+            key,
+            command.clone(),
+            &LaneConfig::default(),
+            3,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result.0, CommitResult::Applied { .. }));
+        let (commands, _) = kernel.snapshot();
+        assert_eq!(commands, vec![command.clone(), command.clone(), command]);
+    }
+
     proptest! {
         #[test]
         fn lane_cache_never_exceeds_configured_capacity(max_entries in 1usize..32, count in 1usize..128) {
@@ -3110,24 +4979,42 @@ mod tests {
         }
     }
 
+    /// A lane handle whose queue nothing drains, for accounting tests.
+    fn detached_lane() -> LaneHandle {
+        let (wake, _) = mpsc::channel(1);
+        LaneHandle {
+            lane_id: 0,
+            max_occ_retries: LaneConfig::default().max_occ_retries,
+            shared: Arc::new(LaneShared::new(&LaneConfig::default(), test_shard_owner())),
+            wake,
+            identity_requests: Arc::default(),
+            identities: Arc::new(tokeira_types::RandomIdentities),
+        }
+    }
+
     #[test]
-    fn queued_depth_reflects_bounded_channel_occupancy() {
-        let (tx, _rx) = mpsc::channel(4);
-        let handle = LaneHandle { lane_id: 0, tx };
+    fn queued_depth_counts_accepted_unstarted_commands() {
+        let handle = detached_lane();
+        let run_key = RunKey::new();
         assert_eq!(handle.queued_depth(), 0);
 
+        let unspent = handle.reserve(run_key).unwrap();
         let (reply_tx, _reply_rx) = oneshot::channel();
         handle
-            .tx
-            .try_send(LaneMessage::new(
+            .try_enqueue(LaneMessage::new(
                 0,
-                RunKey::new(),
+                run_key,
                 sample_command("queued"),
                 reply_tx,
             ))
             .unwrap();
-
         assert_eq!(handle.queued_depth(), 1);
+        assert_eq!(handle.reserved_claims(), 2);
+
+        // A reservation dropped without a command gives its claim back.
+        drop(unspent);
+        assert_eq!(handle.queued_depth(), 1);
+        assert_eq!(handle.reserved_claims(), 1);
     }
 
     /// Serializes the tests that install tracing dispatchers.
@@ -3175,7 +5062,7 @@ mod tests {
                 let expected_trace_id = context.trace_id_hex();
                 let expected_span_id = context.span_id_hex();
                 let _processing_span =
-                    lane_processing_span(&message, command_type_name(&message.command), ShardId(3));
+                    lane_processing_span(&message, command_type_name(&message.command));
                 (message, expected_trace_id, expected_span_id)
             });
 
@@ -3194,7 +5081,8 @@ mod tests {
             Some(&expected_span_id)
         );
         assert_eq!(fields.get("tokeira.lane_id"), Some(&"7".to_string()));
-        assert_eq!(fields.get("tokeira.shard_id"), Some(&"3".to_string()));
+        assert!(!fields.contains_key("tokeira.shard_id"));
+        assert!(!fields.contains_key("tokeira.bundle_id"));
         assert_eq!(
             fields.get("tokeira.command_type"),
             Some(&"Signal".to_string())
@@ -3212,14 +5100,26 @@ mod tests {
         let dispatch = tracing::Dispatch::new(subscriber);
         let _guard = tracing::dispatcher::set_default(&dispatch);
 
-        let run_key = RunKey::new();
-        let state = sample_state(run_key);
+        let mut state = sample_state(RunKey::new());
+        let home = execution_home_bundle(
+            state.namespace_id.0.as_bytes(),
+            state.workflow_id.0.as_bytes(),
+            8,
+        );
+        state.run_key = RunKey(uuid::Uuid::from_u128(u128::from((home.0 + 1) % 8)));
+        let run_key = state.run_key;
         let repo = MockRepo::new(
             LoadedRun::Existing(state.clone()),
             vec![CommitBehavior::Applied],
         );
         let kernel = MockKernel::new(SmallVec::new());
-        let shard_owner = test_shard_owner();
+        let mut owner = ShardOwner::new(8);
+        owner.record_acquired(home, ShardEpoch(17));
+        owner.mark_active(home);
+        let shard_owner = Arc::new(RwLock::new(owner));
+        let (reply, _) = oneshot::channel();
+        let message = LaneMessage::new(0, run_key, sample_command("span-attrs"), reply);
+        let processing_span = lane_processing_span(&message, command_type_name(&message.command));
 
         let result = handle_message(
             &kernel,
@@ -3230,11 +5130,24 @@ mod tests {
             &LaneConfig::default(),
             5,
         )
+        .instrument(processing_span)
         .await
         .unwrap();
 
         assert!(matches!(result.0, CommitResult::Applied { .. }));
         let captured = capture.0.lock().expect("0 lock poisoned");
+        let processing = captured
+            .iter()
+            .find(|(name, _)| name == "lane.process")
+            .unwrap();
+        assert_eq!(
+            processing.1.get("tokeira.shard_id"),
+            Some(&home.0.to_string())
+        );
+        assert_eq!(
+            processing.1.get("tokeira.bundle_id"),
+            Some(&home.0.to_string())
+        );
         let kernel_span = captured
             .iter()
             .find(|(name, _)| name == "kernel.transition")
@@ -3328,7 +5241,7 @@ mod tests {
         #[test]
         fn property_retry_bound_and_exhaustion(max_retries in 0u32..8) {
             let rt = Runtime::new().unwrap();
-            let (message, load_calls, commit_calls) = rt.block_on(async move {
+            let (message, load_calls, commit_calls, run_key) = rt.block_on(async move {
                 let run_key = RunKey::new();
                 let state = sample_state(run_key);
                 let repo = MockRepo::new(
@@ -3343,9 +5256,11 @@ mod tests {
                     .await
                     .expect_err("retry exhaustion should surface as an error");
                 let (load_calls, commit_calls, _) = repo.snapshot().await;
-                (error.to_string(), load_calls, commit_calls)
+                (error.to_string(), load_calls, commit_calls, run_key)
             });
             prop_assert!(message.contains("retry exhausted"));
+            prop_assert!(!message.contains(&run_key.0.to_string()));
+            prop_assert!(!message.contains("conflict"));
             prop_assert_eq!(load_calls, max_retries as usize + 1);
             prop_assert_eq!(commit_calls, max_retries as usize + 1);
         }
@@ -3397,7 +5312,8 @@ mod tests {
         let kernel = MockKernel::new(sample_dispatch_ops(state.namespace_id));
         let publisher = MockPublisher::new();
         let (first, first_reply) = lane_message(run_key, "first");
-        let (_foreign, _foreign_reply) = lane_message(RunKey::new(), "foreign");
+        let foreign_key = RunKey::new();
+        let (_foreign, _foreign_reply) = lane_message(foreign_key, "foreign");
         let (second, second_reply) = lane_message(run_key, "second");
         let (tx, mut rx) = mpsc::channel(8);
         let activity_tracking = crate::activity_timeout::ActivityTrackingState::default();
@@ -3409,7 +5325,7 @@ mod tests {
         tx.send(second).await.unwrap();
         tx.send(_foreign).await.unwrap();
 
-        let buffered = run_activation(
+        let next_queued = run_activation(
             &kernel,
             &repo,
             &publisher,
@@ -3437,7 +5353,10 @@ mod tests {
             second_reply.await.unwrap().unwrap(),
             CommitResult::Applied { .. }
         ));
-        assert_eq!(buffered.len(), 1);
+        assert_eq!(
+            next_queued.map(|message| message.run_key),
+            Some(foreign_key)
+        );
 
         let (commands, loaded_runs) = kernel.snapshot();
         assert_eq!(commands.len(), 2);
@@ -3455,6 +5374,143 @@ mod tests {
             ]
         );
         assert_eq!(publisher.snapshot().await.publishes.len(), 2);
+    }
+
+    fn spawn_test_lane(kernel: MockKernel, repo: MockRepo) -> LaneHandle {
+        spawn_lane(
+            kernel,
+            repo,
+            MockPublisher::new(),
+            test_shard_owner(),
+            crate::activity_timeout::ActivityTrackingState::default(),
+            crate::timeout::WorkflowTimeoutTrackingState::default(),
+            crate::wft_timeout::WftTimeoutTrackingState::default(),
+            crate::nexus::NexusTimeoutTrackingState::default(),
+            crate::UpdateRegistry::new(),
+            LaneConfig::default(),
+        )
+    }
+
+    fn enqueue_signal(
+        lane: &LaneHandle,
+        run_key: RunKey,
+        label: &str,
+    ) -> oneshot::Receiver<Result<CommitResult>> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        lane.try_enqueue(LaneMessage::new(
+            0,
+            run_key,
+            sample_command(label),
+            reply_tx,
+        ))
+        .unwrap();
+        reply_rx
+    }
+
+    fn applied_signals(kernel: &MockKernel) -> Vec<String> {
+        kernel
+            .snapshot()
+            .0
+            .into_iter()
+            .map(|command| match command {
+                Command::Signal(signal) => signal.signal_name,
+                other => panic!("unexpected command {other:?}"),
+            })
+            .collect()
+    }
+
+    async fn first_poll_error(
+        submit: impl std::future::Future<Output = Result<CommitResult>>,
+    ) -> anyhow::Error {
+        let mut submit = std::pin::pin!(submit);
+        match poll_fn(|cx| Poll::Ready(submit.as_mut().poll(cx))).await {
+            Poll::Ready(Err(error)) => error,
+            Poll::Ready(Ok(result)) => panic!("expected a refusal, got {result:?}"),
+            Poll::Pending => panic!("a refusal must not wait"),
+        }
+    }
+
+    /// Two runs fill the lane's budget while a third run's command is in
+    /// flight. The next submit is refused at once, and the lane, which never
+    /// sends to its own input, drains every accepted command, each run's in
+    /// arrival order.
+    #[tokio::test]
+    async fn a_full_lane_refuses_at_once_and_drains_in_arrival_order() {
+        let (run_a, run_b, run_c) = (RunKey::new(), RunKey::new(), RunKey::new());
+        let repo = MockRepo::new(LoadedRun::Existing(sample_state(run_a)), Vec::new());
+        let (commit_held, release_commit) = repo.hold_next_commit().await;
+        let kernel = MockKernel::new(SmallVec::new());
+        let lane = spawn_test_lane(kernel.clone(), repo);
+
+        let mut replies = vec![enqueue_signal(&lane, run_c, "c-0")];
+        commit_held.await.unwrap();
+        let mut arrivals: HashMap<char, Vec<String>> = HashMap::new();
+        arrivals.entry('c').or_default().push("c-0".into());
+        for index in 1..=LANE_BUDGET {
+            let (run_key, prefix) = if index % 2 == 1 {
+                (run_b, 'b')
+            } else {
+                (run_a, 'a')
+            };
+            let label = format!("{prefix}-{index}");
+            replies.push(enqueue_signal(&lane, run_key, &label));
+            arrivals.entry(prefix).or_default().push(label);
+        }
+        assert_eq!(lane.queued_depth(), LANE_BUDGET);
+
+        let error = first_poll_error(lane.submit(run_c, sample_command("refused"))).await;
+        assert!(error.is::<crate::LaneOverloaded>(), "{error:?}");
+
+        release_commit.send(()).unwrap();
+        tokio::time::timeout(StdDuration::from_secs(10), async {
+            for reply in replies {
+                assert!(matches!(
+                    reply.await.unwrap().unwrap(),
+                    CommitResult::Applied { .. }
+                ));
+            }
+        })
+        .await
+        .expect("the lane stalled at its budget");
+
+        let mut applied: HashMap<char, Vec<String>> = HashMap::new();
+        for label in applied_signals(&kernel) {
+            applied
+                .entry(label.chars().next().unwrap())
+                .or_default()
+                .push(label);
+        }
+        assert_eq!(applied, arrivals);
+        assert_eq!(lane.reserved_claims(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_submit_past_its_runs_share_is_refused_on_its_first_poll() {
+        let (run_a, run_b) = (RunKey::new(), RunKey::new());
+        let repo = MockRepo::new(LoadedRun::Existing(sample_state(run_a)), Vec::new());
+        let (commit_held, release_commit) = repo.hold_next_commit().await;
+        let kernel = MockKernel::new(SmallVec::new());
+        let lane = spawn_test_lane(kernel.clone(), repo);
+
+        let mut replies = vec![enqueue_signal(&lane, run_a, "in-flight")];
+        commit_held.await.unwrap();
+        for index in 0..LANE_BUDGET / 2 {
+            replies.push(enqueue_signal(&lane, run_a, &index.to_string()));
+        }
+
+        let error = first_poll_error(lane.submit(run_a, sample_command("refused"))).await;
+        assert!(error.is::<crate::WorkflowBusy>(), "{error:?}");
+        // The lane itself still has room for other runs.
+        drop(lane.reserve(run_b).expect("another run still has room"));
+
+        release_commit.send(()).unwrap();
+        for reply in replies {
+            assert!(matches!(
+                reply.await.unwrap().unwrap(),
+                CommitResult::Applied { .. }
+            ));
+        }
+        assert!(!applied_signals(&kernel).contains(&"refused".to_string()));
     }
 
     #[tokio::test]
@@ -3484,7 +5540,7 @@ mod tests {
         tx.send(second).await.unwrap();
         tx.send(third).await.unwrap();
 
-        let buffered = run_activation(
+        let next_queued = run_activation(
             &kernel,
             &repo,
             &publisher,
@@ -3504,7 +5560,8 @@ mod tests {
         )
         .await;
 
-        assert!(buffered.is_empty());
+        // The third command stays queued for the run's next activation.
+        assert_eq!(next_queued.map(|message| message.run_key), Some(run_key));
         assert!(matches!(
             first_reply.await.unwrap().unwrap(),
             CommitResult::Applied { .. }
@@ -3513,7 +5570,6 @@ mod tests {
             second_reply.await.unwrap().unwrap(),
             CommitResult::Applied { .. }
         ));
-        assert!(rx.try_recv().is_ok());
     }
 
     #[tokio::test]
@@ -3543,7 +5599,7 @@ mod tests {
         tx.send(second).await.unwrap();
         tx.send(third).await.unwrap();
 
-        let buffered = run_activation(
+        let next_queued = run_activation(
             &kernel,
             &repo,
             &publisher,
@@ -3559,13 +5615,13 @@ mod tests {
         )
         .await;
 
-        assert!(buffered.is_empty());
+        // The failure ends the activation; the third command stays queued.
+        assert_eq!(next_queued.map(|message| message.run_key), Some(run_key));
         assert!(matches!(
             first_reply.await.unwrap().unwrap(),
             CommitResult::Applied { .. }
         ));
         assert!(second_reply.await.unwrap().is_err());
-        assert!(rx.try_recv().is_ok());
     }
 
     #[tokio::test]
@@ -3588,7 +5644,7 @@ mod tests {
         let update_registry = crate::UpdateRegistry::new();
         let shard_owner = test_shard_owner();
 
-        let buffered = run_activation(
+        let next_queued = run_activation(
             &kernel,
             &repo,
             &publisher,
@@ -3604,7 +5660,7 @@ mod tests {
         )
         .await;
 
-        assert!(buffered.is_empty());
+        assert!(next_queued.is_none());
         assert!(matches!(
             first_reply.await.unwrap().unwrap(),
             CommitResult::Applied { .. }
@@ -3661,7 +5717,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_activation_delivers_child_resolution_to_parent_on_child_close() {
+    async fn run_activation_leaves_child_close_delivery_to_committed_intents() {
         let child_run_key = RunKey::new();
         let parent_run_key = RunKey::new();
         let mut state = sample_state(child_run_key);
@@ -3687,7 +5743,7 @@ mod tests {
         let update_registry = crate::UpdateRegistry::new();
         let shard_owner = test_shard_owner();
 
-        let buffered = run_activation(
+        let next_queued = run_activation(
             &kernel,
             &repo,
             &publisher,
@@ -3703,30 +5759,15 @@ mod tests {
         )
         .await;
 
-        assert!(buffered.is_empty());
+        assert!(next_queued.is_none());
         assert!(matches!(
             first_reply.await.unwrap().unwrap(),
             CommitResult::Applied { .. }
         ));
 
-        tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
         let snapshot = publisher.snapshot().await;
-        assert_eq!(snapshot.publishes.len(), 0);
-        assert_eq!(snapshot.submits.len(), 1);
-        assert_eq!(snapshot.submits[0].0, parent_run_key);
-        match &snapshot.submits[0].1 {
-            Command::ChildResolved(request) => {
-                assert_eq!(
-                    request.child_workflow_id,
-                    WorkflowId("child-workflow".to_string())
-                );
-                assert!(matches!(
-                    request.resolution,
-                    tokeira_kernel::ChildResolution::Completed { .. }
-                ));
-            }
-            other => panic!("expected ChildResolved command, got {other:?}"),
-        }
+        assert!(snapshot.publishes.is_empty());
+        assert!(snapshot.submits.is_empty());
     }
 
     #[tokio::test]
@@ -3751,7 +5792,7 @@ mod tests {
         let update_registry = crate::UpdateRegistry::new();
         let shard_owner = test_shard_owner();
 
-        let buffered = run_activation(
+        let next_queued = run_activation(
             &kernel,
             &repo,
             &publisher,
@@ -3767,7 +5808,7 @@ mod tests {
         )
         .await;
 
-        assert!(buffered.is_empty());
+        assert!(next_queued.is_none());
         assert!(matches!(
             first_reply.await.unwrap().unwrap(),
             CommitResult::Applied { .. }
@@ -3778,7 +5819,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_activation_submits_continue_as_new_successor_with_chain_fields() {
+    async fn size_fallback_persists_continue_as_new_successor_with_chain_fields() {
         let run_key = RunKey::new();
         let mut state = sample_state(run_key);
         let chain_start = OffsetDateTime::now_utc() - Duration::hours(2);
@@ -3850,7 +5891,8 @@ mod tests {
                 new_state: successor_state.clone(),
             })
             .await;
-        let (first, first_reply) = lane_message(run_key, "continue");
+        let (mut first, first_reply) = lane_message(run_key, "continue");
+        first.successor_plan = Some(SuccessorPlan::ContinueAsNew { links: Vec::new() });
         let (_tx, mut rx) = mpsc::channel(8);
         let activity_tracking = crate::activity_timeout::ActivityTrackingState::default();
         let tracking = crate::timeout::WorkflowTimeoutTrackingState::default();
@@ -3859,7 +5901,7 @@ mod tests {
         let update_registry = crate::UpdateRegistry::new();
         let shard_owner = test_shard_owner();
 
-        let buffered = run_activation(
+        let next_queued = run_activation(
             &kernel,
             &repo,
             &publisher,
@@ -3875,54 +5917,49 @@ mod tests {
         )
         .await;
 
-        assert!(buffered.is_empty());
+        assert!(next_queued.is_none());
         assert!(matches!(
             first_reply.await.unwrap().unwrap(),
             CommitResult::Applied { .. }
         ));
 
-        publisher.wait_for_submits(1).await;
-        let snapshot = publisher.snapshot().await;
-        assert_eq!(snapshot.submits.len(), 1);
-        match &snapshot.submits[0].1 {
-            Command::Start(request) => {
-                assert_eq!(request.workflow_id, state.workflow_id);
-                assert_eq!(request.namespace_id, state.namespace_id);
-                assert_eq!(request.continued_execution_run_id, Some(state.run_id));
-                assert_eq!(request.first_execution_run_id, Some(first_run_id));
-                assert_eq!(request.first_run_started_at, Some(chain_start));
-                assert_eq!(request.retry_policy, successor_retry_policy);
-                assert_eq!(request.attempt, 1);
-                assert_eq!(
-                    request.workflow_execution_timeout,
-                    Some(Duration::minutes(30))
-                );
-                assert_eq!(request.workflow_run_timeout, Some(Duration::minutes(5)));
-                assert_eq!(request.completion_callbacks, vec![callback]);
-                assert_eq!(
-                    request.inherited_versioning_info,
-                    Some(inherited_versioning_info)
-                );
-                assert_eq!(request.versioning_override, None);
-                assert!(
-                    request
-                        .completion_callbacks
-                        .iter()
-                        .all(|callback| callback.state == CallbackState::Standby)
-                );
-            }
-            other => panic!("expected successor Start request, got {other:?}"),
+        assert!(publisher.snapshot().await.submits.is_empty());
+        let recorded = repo.state.lock().await;
+        assert_eq!(recorded.fallbacks.len(), 1);
+        let request = &recorded.fallbacks[0];
+        {
+            assert_eq!(request.workflow_id, state.workflow_id);
+            assert_eq!(request.namespace_id, state.namespace_id);
+            assert_eq!(request.continued_execution_run_id, Some(state.run_id));
+            assert_eq!(request.first_execution_run_id, Some(first_run_id));
+            assert_eq!(request.first_run_started_at, Some(chain_start));
+            assert_eq!(request.retry_policy, successor_retry_policy);
+            assert_eq!(request.attempt, 1);
+            assert_eq!(
+                request.workflow_execution_timeout,
+                Some(Duration::minutes(30))
+            );
+            assert_eq!(request.workflow_run_timeout, Some(Duration::minutes(5)));
+            assert_eq!(request.completion_callbacks, vec![callback]);
+            assert_eq!(
+                request.inherited_versioning_info,
+                Some(inherited_versioning_info)
+            );
+            assert_eq!(request.versioning_override, None);
+            assert!(
+                request
+                    .completion_callbacks
+                    .iter()
+                    .all(|callback| callback.state == CallbackState::Standby)
+            );
         }
 
-        let tracking_snapshot = tracking.snapshot();
-        assert_eq!(tracking_snapshot.len(), 1);
-        assert_eq!(tracking_snapshot[0].run_key, successor_run_key);
-        assert_eq!(tracking_snapshot[0].first_run_started_at, Some(chain_start));
+        assert!(tracking.snapshot().is_empty());
     }
 
     proptest! {
         #[test]
-        fn property_continue_as_new_detection_triggers_only_for_continued_as_new(
+        fn property_size_fallback_detects_continue_as_new(
             is_continued_as_new in any::<bool>(),
         ) {
             let rt = Runtime::new().unwrap();
@@ -3941,7 +5978,8 @@ mod tests {
                 };
                 kernel.include_continue_event = is_continued_as_new;
                 let publisher = MockPublisher::new();
-                let (first, first_reply) = lane_message(run_key, "continue");
+                let (mut first, first_reply) = lane_message(run_key, "continue");
+        first.successor_plan = Some(SuccessorPlan::ContinueAsNew { links: Vec::new() });
                 let (_tx, mut rx) = mpsc::channel(8);
                 let activity_tracking =
                     crate::activity_timeout::ActivityTrackingState::default();
@@ -3967,22 +6005,15 @@ mod tests {
                 ).await;
 
                 let _ = first_reply.await.unwrap().unwrap();
-                if is_continued_as_new {
-                    publisher.wait_for_submits(1).await;
-                }
-                let snapshot = publisher.snapshot().await;
-                if is_continued_as_new {
-                    prop_assert_eq!(snapshot.submits.len(), 1);
-                } else {
-                    prop_assert!(snapshot.submits.is_empty());
-                }
+                prop_assert!(publisher.snapshot().await.submits.is_empty());
+                prop_assert_eq!(repo.state.lock().await.fallbacks.len(), usize::from(is_continued_as_new));
                 Ok::<(), proptest::test_runner::TestCaseError>(())
             })?;
         }
     }
 
     #[tokio::test]
-    async fn run_activation_returns_predecessor_commit_even_when_successor_start_fails() {
+    async fn size_fallback_remains_durable_when_publisher_fails() {
         let run_key = RunKey::new();
         let state = sample_state(run_key);
         let repo = MockRepo::new(
@@ -3991,7 +6022,8 @@ mod tests {
         );
         let kernel = ContinueAsNewKernel::continued_as_new();
         let publisher = MockPublisher::new().with_failure().await;
-        let (first, first_reply) = lane_message(run_key, "continue");
+        let (mut first, first_reply) = lane_message(run_key, "continue");
+        first.successor_plan = Some(SuccessorPlan::ContinueAsNew { links: Vec::new() });
         let (_tx, mut rx) = mpsc::channel(8);
         let activity_tracking = crate::activity_timeout::ActivityTrackingState::default();
         let tracking = crate::timeout::WorkflowTimeoutTrackingState::default();
@@ -4020,7 +6052,53 @@ mod tests {
             first_reply.await.unwrap().unwrap(),
             CommitResult::Applied { .. }
         ));
-        tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+        assert!(publisher.snapshot().await.submits.is_empty());
+        assert_eq!(repo.state.lock().await.fallbacks.len(), 1);
+        assert!(tracking.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn size_fallback_commit_failure_leaves_close_unpublished() {
+        let run_key = RunKey::new();
+        let state = sample_state(run_key);
+        let repo = MockRepo::new(
+            LoadedRun::Existing(state.clone()),
+            vec![CommitBehavior::Error],
+        );
+        let kernel = ContinueAsNewKernel::continued_as_new();
+        let publisher = MockPublisher::new()
+            .with_submit_result(CommitResult::Duplicate)
+            .await;
+        let (mut first, first_reply) = lane_message(run_key, "continue");
+        first.successor_plan = Some(SuccessorPlan::ContinueAsNew { links: Vec::new() });
+        let (_tx, mut rx) = mpsc::channel(8);
+        let activity_tracking = crate::activity_timeout::ActivityTrackingState::default();
+        let tracking = crate::timeout::WorkflowTimeoutTrackingState::default();
+        let wft_tracking = crate::wft_timeout::WftTimeoutTrackingState::default();
+        let nexus_tracking = crate::nexus::NexusTimeoutTrackingState::default();
+        let update_registry = crate::UpdateRegistry::new();
+        let shard_owner = test_shard_owner();
+
+        let _ = run_activation(
+            &kernel,
+            &repo,
+            &publisher,
+            &shard_owner,
+            &activity_tracking,
+            &tracking,
+            &wft_tracking,
+            &nexus_tracking,
+            &update_registry,
+            &mut rx,
+            first,
+            &LaneConfig::default(),
+        )
+        .await;
+
+        assert!(first_reply.await.unwrap().is_err());
+        assert!(publisher.snapshot().await.submits.is_empty());
+        assert!(repo.state.lock().await.fallbacks.is_empty());
+        assert_eq!(repo.snapshot().await.2, LoadedRun::Existing(state));
         assert!(tracking.snapshot().is_empty());
     }
 
@@ -4086,5 +6164,552 @@ mod tests {
 
         let observed = observed.lock().expect("observed lock poisoned");
         assert!(observed.iter().any(|name| name == "kernel.transition"));
+    }
+
+    /// Applies a start as a new run with the real kernel, whatever the mock
+    /// repository loaded, and any other command as [`MockKernel`] does: the
+    /// mock repository holds one run.
+    #[derive(Clone)]
+    struct StartingKernel(MockKernel);
+
+    impl Kernel for StartingKernel {
+        fn apply(&self, loaded: LoadedRun, command: Command) -> Result<Transition, Reject> {
+            match command {
+                Command::Start(_) => tokeira_kernel::BasicKernel.apply(LoadedRun::Absent, command),
+                other => self.0.apply(loaded, other),
+            }
+        }
+    }
+
+    fn start_queue(request: &StartRequest) -> QueueKey {
+        QueueKey {
+            namespace_id: request.namespace_id,
+            task_queue: request.task_queue.clone(),
+            task_kind: TaskKind::Workflow,
+            deployment: None,
+            build_id: None,
+        }
+    }
+
+    /// A start asking its lane for a parked poll, as `submit_reserving_poller`
+    /// sends it.
+    fn reserving_start_message(
+        request: &StartRequest,
+    ) -> (LaneMessage, oneshot::Receiver<Result<CommitResult>>) {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let mut message = LaneMessage::new(
+            0,
+            request.run_key,
+            Command::Start(request.clone()),
+            reply_tx,
+        );
+        message.reserve_poller = true;
+        (message, reply_rx)
+    }
+
+    /// A poll parked at `queue`, returned once the broker lists its waiter.
+    async fn parked_workflow_poll(
+        broker: &crate::broker::InMemoryBroker,
+        queue: &QueueKey,
+        worker: &WorkerIdentity,
+    ) -> tokio::task::JoinHandle<Result<Option<crate::broker::WorkflowPollResult>>> {
+        let poll = {
+            let broker = broker.clone();
+            let queue = queue.clone();
+            let worker = worker.clone();
+            tokio::spawn(async move {
+                broker
+                    .poll_workflow_activation(&queue, None, &worker, StdDuration::from_secs(30))
+                    .await
+            })
+        };
+        while !broker.queues_with_waiters().await.contains(queue) {
+            tokio::task::yield_now().await;
+        }
+        poll
+    }
+
+    fn other_workflow_task(queue: &QueueKey) -> DispatchableWorkflowTask {
+        DispatchableWorkflowTask {
+            run_key: RunKey::new(),
+            queue: queue.clone(),
+            logical_seq: LogicalTaskSeq::ONE,
+            sticky_preferred: None,
+            normal_queue: None,
+            sticky_deadline: None,
+            priority: None,
+            order: None,
+        }
+    }
+
+    fn publishes_workflow_task(publishes: &[(RunKey, Vec<DispatchOp>)]) -> bool {
+        publishes.iter().any(|(_, ops)| {
+            ops.iter()
+                .any(|op| matches!(op, DispatchOp::EnqueueWorkflowTask { .. }))
+        })
+    }
+
+    /// One activation of a start's lane, with the real kernel.
+    async fn run_start_activation(
+        publisher: &MockPublisher,
+        repo: &MockRepo,
+        shard_owner: &Arc<RwLock<ShardOwner>>,
+        message: LaneMessage,
+    ) {
+        let (_tx, mut rx) = mpsc::channel(8);
+        let next_queued = run_activation(
+            &tokeira_kernel::BasicKernel,
+            repo,
+            publisher,
+            shard_owner,
+            &crate::activity_timeout::ActivityTrackingState::default(),
+            &crate::timeout::WorkflowTimeoutTrackingState::default(),
+            &crate::wft_timeout::WftTimeoutTrackingState::default(),
+            &crate::nexus::NexusTimeoutTrackingState::default(),
+            &crate::UpdateRegistry::new(),
+            &mut rx,
+            message,
+            &LaneConfig {
+                max_occ_retries: 0,
+                ..LaneConfig::default()
+            },
+        )
+        .await;
+        assert!(next_queued.is_none());
+    }
+
+    // Feature: reserved-poll-handoff, Property 3. A start's lane reserves a
+    // parked poll as it takes the start, and hands it the start's first task.
+    #[tokio::test]
+    async fn a_start_lane_reserves_a_parked_poll_and_hands_it_the_first_workflow_task() {
+        let broker = crate::broker::InMemoryBroker::default();
+        let request = crate::runtime::tests::sample_start_request(None, None);
+        let queue = start_queue(&request);
+        let worker = WorkerIdentity("parked-poller".to_string());
+        let poll = parked_workflow_poll(&broker, &queue, &worker).await;
+        let publisher = MockPublisher::new().with_broker(broker.clone());
+        let (message, reply) = reserving_start_message(&request);
+
+        let repo = MockRepo::new(LoadedRun::Absent, vec![CommitBehavior::Applied]);
+        run_start_activation(&publisher, &repo, &test_shard_owner(), message).await;
+
+        let Ok(CommitResult::Applied { new_state }) = reply.await.unwrap() else {
+            panic!("the start should commit");
+        };
+        let started_event_id = new_state
+            .pending_workflow_task
+            .as_ref()
+            .and_then(|task| task.started_event_id)
+            .expect("the start's commit starts its first workflow task");
+        match poll.await.unwrap().unwrap() {
+            Some(crate::broker::WorkflowPollResult::Started(task)) => {
+                assert_eq!(task.run_key, request.run_key);
+                assert_eq!(task.worker_identity, worker);
+                assert_eq!(task.token.started_event_id, started_event_id);
+            }
+            other => panic!("expected the start's first workflow task, got {other:?}"),
+        }
+        // The task went to the poll, not to the queue.
+        assert!(!publishes_workflow_task(
+            &publisher.snapshot().await.publishes
+        ));
+    }
+
+    // Feature: reserved-poll-handoff, Property 3. The lane hands the task over
+    // whether or not the start's caller still waits.
+    #[tokio::test]
+    async fn a_start_lane_hands_over_the_first_workflow_task_after_the_caller_has_gone() {
+        let broker = crate::broker::InMemoryBroker::default();
+        let request = crate::runtime::tests::sample_start_request(None, None);
+        let queue = start_queue(&request);
+        let worker = WorkerIdentity("parked-poller".to_string());
+        let poll = parked_workflow_poll(&broker, &queue, &worker).await;
+        let publisher = MockPublisher::new().with_broker(broker.clone());
+        let (message, reply) = reserving_start_message(&request);
+        // The start's caller gives up before its lane takes the start.
+        drop(reply);
+
+        let repo = MockRepo::new(LoadedRun::Absent, vec![CommitBehavior::Applied]);
+        run_start_activation(&publisher, &repo, &test_shard_owner(), message).await;
+
+        match poll.await.unwrap().unwrap() {
+            Some(crate::broker::WorkflowPollResult::Started(task)) => {
+                assert_eq!(task.run_key, request.run_key);
+                assert_eq!(task.worker_identity, worker);
+            }
+            other => panic!("expected the start's first workflow task, got {other:?}"),
+        }
+    }
+
+    // Feature: reserved-poll-handoff, Property 3. A start that doesn't commit
+    // returns its poll, which carries on.
+    #[tokio::test]
+    async fn a_start_that_does_not_commit_returns_its_poll() {
+        let broker = crate::broker::InMemoryBroker::default();
+        let request = crate::runtime::tests::sample_start_request(None, None);
+        let queue = start_queue(&request);
+        let worker = WorkerIdentity("parked-poller".to_string());
+        let poll = parked_workflow_poll(&broker, &queue, &worker).await;
+        let publisher = MockPublisher::new().with_broker(broker.clone());
+        let (message, reply) = reserving_start_message(&request);
+
+        let repo = MockRepo::new(LoadedRun::Absent, vec![CommitBehavior::Error]);
+        run_start_activation(&publisher, &repo, &test_shard_owner(), message).await;
+
+        assert!(reply.await.unwrap().is_err());
+        // The poll is parked again, and takes the queue's next task.
+        assert!(broker.queues_with_waiters().await.contains(&queue));
+        let next = other_workflow_task(&queue);
+        broker.publish_workflow_task(next.clone(), None).await;
+        match poll.await.unwrap().unwrap() {
+            Some(crate::broker::WorkflowPollResult::Queued(task, _)) => assert_eq!(task, next),
+            other => panic!("expected the queue's next task, got {other:?}"),
+        }
+    }
+
+    // Feature: reserved-poll-handoff, Property 3. With no poll parked, the start
+    // commits its first task unstarted and publishes it.
+    #[tokio::test]
+    async fn a_start_lane_without_a_parked_poll_commits_a_plain_start() {
+        let broker = crate::broker::InMemoryBroker::default();
+        let request = crate::runtime::tests::sample_start_request(None, None);
+        let publisher = MockPublisher::new().with_broker(broker.clone());
+        let (message, reply) = reserving_start_message(&request);
+
+        let repo = MockRepo::new(LoadedRun::Absent, vec![CommitBehavior::Applied]);
+        run_start_activation(&publisher, &repo, &test_shard_owner(), message).await;
+
+        let Ok(CommitResult::Applied { new_state }) = reply.await.unwrap() else {
+            panic!("the start should commit");
+        };
+        let pending = new_state
+            .pending_workflow_task
+            .expect("the start schedules its first workflow task");
+        assert_eq!(pending.started_event_id, None);
+        // The task is published to its queue, for the next poll.
+        assert!(publishes_workflow_task(
+            &publisher.snapshot().await.publishes
+        ));
+    }
+
+    // Feature: reserved-poll-handoff, Property 3. A start reserves nothing while
+    // it waits in its lane's queue, so a parked poll stays free for other work.
+    #[tokio::test]
+    async fn a_parked_poll_stays_free_while_its_start_waits_in_the_lane_queue() {
+        let broker = crate::broker::InMemoryBroker::default();
+        let busy_run = RunKey::new();
+        let repo = MockRepo::new(LoadedRun::Existing(sample_state(busy_run)), Vec::new());
+        let (commit_held, release_commit) = repo.hold_next_commit().await;
+        let publisher = MockPublisher::new().with_broker(broker.clone());
+        let lane = spawn_lane(
+            StartingKernel(MockKernel::new(SmallVec::new())),
+            repo,
+            publisher.clone(),
+            test_shard_owner(),
+            crate::activity_timeout::ActivityTrackingState::default(),
+            crate::timeout::WorkflowTimeoutTrackingState::default(),
+            crate::wft_timeout::WftTimeoutTrackingState::default(),
+            crate::nexus::NexusTimeoutTrackingState::default(),
+            crate::UpdateRegistry::new(),
+            LaneConfig::default(),
+        );
+        // The lane is busy with another run's command.
+        let (reply_tx, busy_reply) = oneshot::channel();
+        lane.try_enqueue(LaneMessage::new(
+            0,
+            busy_run,
+            sample_command("busy"),
+            reply_tx,
+        ))
+        .unwrap();
+        commit_held.await.unwrap();
+
+        let request = crate::runtime::tests::sample_start_request(None, None);
+        let queue = start_queue(&request);
+        let worker = WorkerIdentity("parked-poller".to_string());
+        let poll = parked_workflow_poll(&broker, &queue, &worker).await;
+        let start = {
+            let lane = lane.clone();
+            let command = Command::Start(request.clone());
+            tokio::spawn(
+                async move { lane.submit_reserving_poller(request.run_key, command).await },
+            )
+        };
+        while lane.queued_depth() == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        // Another workflow task reaches the queue while the start waits, and
+        // the parked poll, which nothing has reserved, takes it.
+        let other = other_workflow_task(&queue);
+        broker.publish_workflow_task(other.clone(), None).await;
+        match poll.await.unwrap().unwrap() {
+            Some(crate::broker::WorkflowPollResult::Queued(task, _)) => assert_eq!(task, other),
+            other => panic!("expected the other task, got {other:?}"),
+        }
+
+        // The lane then takes the start with no poll parked and commits a
+        // plain start: its first task goes to its queue, not stranded.
+        release_commit.send(()).unwrap();
+        assert!(matches!(
+            busy_reply.await.unwrap().unwrap(),
+            CommitResult::Applied { .. }
+        ));
+        let CommitResult::Applied { new_state } = start.await.unwrap().unwrap() else {
+            panic!("the start should commit");
+        };
+        assert_eq!(
+            new_state
+                .pending_workflow_task
+                .and_then(|task| task.started_event_id),
+            None
+        );
+        assert!(publishes_workflow_task(
+            &publisher.snapshot().await.publishes
+        ));
+    }
+
+    // Feature: reserved-poll-handoff, Property 3. A start waiting for its
+    // lane's activation slot holds no poll; once it has the slot, it reserves
+    // the parked poll and hands it the first workflow task.
+    #[tokio::test]
+    async fn a_start_reserves_its_parked_poll_only_once_it_holds_a_slot() {
+        let broker = crate::broker::InMemoryBroker::default();
+        let busy_run = RunKey::new();
+        let repo = MockRepo::new(LoadedRun::Existing(sample_state(busy_run)), Vec::new());
+        let (commit_held, release_commit) = repo.hold_next_commit().await;
+        let publisher = MockPublisher::new().with_broker(broker.clone());
+        let lane = spawn_lane(
+            StartingKernel(MockKernel::new(SmallVec::new())),
+            repo,
+            publisher.clone(),
+            test_shard_owner(),
+            crate::activity_timeout::ActivityTrackingState::default(),
+            crate::timeout::WorkflowTimeoutTrackingState::default(),
+            crate::wft_timeout::WftTimeoutTrackingState::default(),
+            crate::nexus::NexusTimeoutTrackingState::default(),
+            crate::UpdateRegistry::new(),
+            LaneConfig::default(),
+        );
+        // Another run's activation holds the lane's only slot.
+        let busy_reply = enqueue_signal(&lane, busy_run, "busy");
+        commit_held.await.unwrap();
+
+        let request = crate::runtime::tests::sample_start_request(None, None);
+        let queue = start_queue(&request);
+        let worker = WorkerIdentity("parked-poller".to_string());
+        let poll = parked_workflow_poll(&broker, &queue, &worker).await;
+        let start = {
+            let lane = lane.clone();
+            let command = Command::Start(request.clone());
+            tokio::spawn(
+                async move { lane.submit_reserving_poller(request.run_key, command).await },
+            )
+        };
+        while lane.queued_depth() == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !poll.is_finished(),
+            "a start waiting for a slot took the poll"
+        );
+
+        release_commit.send(()).unwrap();
+        assert!(matches!(
+            busy_reply.await.unwrap().unwrap(),
+            CommitResult::Applied { .. }
+        ));
+        let CommitResult::Applied { new_state } = start.await.unwrap().unwrap() else {
+            panic!("the start should commit");
+        };
+        let started_event_id = new_state
+            .pending_workflow_task
+            .as_ref()
+            .and_then(|task| task.started_event_id)
+            .expect("the start's commit starts its first workflow task");
+        match poll.await.unwrap().unwrap() {
+            Some(crate::broker::WorkflowPollResult::Started(task)) => {
+                assert_eq!(task.worker_identity, worker);
+                assert_eq!(task.token.started_event_id, started_event_id);
+            }
+            other => panic!("expected the start's first workflow task, got {other:?}"),
+        }
+    }
+
+    // Feature: reserved-poll-handoff, Property 3. A home lost between the commit
+    // and the hand-off returns the poll, which carries on; the started task is
+    // left to its timeout, as a new owner's sweep would find it.
+    #[tokio::test]
+    async fn a_start_whose_home_is_lost_after_its_commit_returns_its_poll() {
+        let broker = crate::broker::InMemoryBroker::default();
+        let request = crate::runtime::tests::sample_start_request(None, None);
+        let queue = start_queue(&request);
+        let worker = WorkerIdentity("parked-poller".to_string());
+        let poll = parked_workflow_poll(&broker, &queue, &worker).await;
+        let publisher = MockPublisher::new().with_broker(broker.clone());
+        let (message, reply) = reserving_start_message(&request);
+        let repo = MockRepo::new(LoadedRun::Absent, vec![CommitBehavior::Applied]);
+        let (commit_held, release_commit) = repo.hold_next_commit().await;
+        let shard_owner = test_shard_owner();
+        let activation = tokio::spawn({
+            let (publisher, repo, shard_owner) =
+                (publisher.clone(), repo.clone(), shard_owner.clone());
+            async move { run_start_activation(&publisher, &repo, &shard_owner, message).await }
+        });
+
+        commit_held.await.unwrap();
+        shard_owner
+            .write()
+            .expect("owner lock poisoned")
+            .mark_draining(ShardId(0));
+        release_commit.send(()).unwrap();
+        activation.await.unwrap();
+
+        assert!(matches!(
+            reply.await.unwrap().unwrap(),
+            CommitResult::Applied { .. }
+        ));
+        assert!(broker.queues_with_waiters().await.contains(&queue));
+        let next = other_workflow_task(&queue);
+        broker.publish_workflow_task(next.clone(), None).await;
+        match poll.await.unwrap().unwrap() {
+            Some(crate::broker::WorkflowPollResult::Queued(task, _)) => assert_eq!(task, next),
+            other => panic!("expected the queue's next task, got {other:?}"),
+        }
+    }
+
+    fn running_activity(attempt: u32) -> tokeira_kernel::ActivityState {
+        let scheduled_at = OffsetDateTime::now_utc();
+        tokeira_kernel::ActivityState {
+            last_attempt_complete_time: None,
+            cancel_requested: false,
+            activity_reset: false,
+            reset_heartbeats: false,
+            started_identity: None,
+            retry_last_worker_identity: None,
+            activity_id: "activity-1".into(),
+            activity_type: "activity-type".into(),
+            schedule_event_id: 7,
+            task_queue: TaskQueueName("activity-q".into()),
+            deployment: None,
+            build_id: None,
+            retired_input: Default::default(),
+            retired_header: Default::default(),
+            last_failure: None,
+            heartbeat_details: None,
+            attempt,
+            retry_policy: None,
+            schedule_to_close_timeout: None,
+            schedule_to_start_timeout: None,
+            start_to_close_timeout: None,
+            heartbeat_timeout: None,
+            scheduled_at,
+            current_attempt_scheduled_at: Some(scheduled_at),
+            started_at: Some(scheduled_at),
+            started_event_id: Some(8),
+            pause_info: None,
+            stamp: 0,
+            priority: None,
+            last_heartbeat_at: None,
+        }
+    }
+
+    // A worker's response waits in its run's lane behind a command in flight
+    // while a retry commits outside the lane. The lane checks the response's
+    // attempt against the state it would change, so the response is refused
+    // and the retry stands
+    // (service/history/api/respondactivitytaskcompleted/api.go:84-86 @ v1.31.0).
+    #[tokio::test]
+    async fn a_response_held_in_its_lane_while_a_retry_commits_is_refused() {
+        let run_key = RunKey::new();
+        let mut state = sample_state(run_key);
+        let activity = running_activity(1);
+        state
+            .activities
+            .insert(activity.activity_id.clone(), activity.clone());
+        // The command in flight loses its first commit to the retry, as a
+        // store does for a write that expects an earlier sequence.
+        let repo = MockRepo::new(
+            LoadedRun::Existing(state.clone()),
+            vec![CommitBehavior::Conflict, CommitBehavior::Applied],
+        );
+        let (commit_held, release_commit) = repo.hold_next_commit().await;
+        let kernel = MockKernel::new(SmallVec::new());
+        let lane = spawn_test_lane(kernel.clone(), repo.clone());
+
+        let in_flight = enqueue_signal(&lane, run_key, "in-flight");
+        commit_held.await.unwrap();
+
+        // The response's token names the running first attempt, which the
+        // lane's cached image still shows.
+        let (reply_tx, response) = oneshot::channel();
+        let mut message = LaneMessage::new(
+            0,
+            run_key,
+            Command::ActivityResolved(tokeira_kernel::ActivityResolvedRequest {
+                activity_id: activity.activity_id.clone(),
+                resolution: tokeira_kernel::ActivityResolution::Completed {
+                    result: Payloads::default(),
+                },
+                worker_identity: None,
+                request: RequestContext::unattributed(OffsetDateTime::now_utc()),
+                now: OffsetDateTime::now_utc(),
+            }),
+            reply_tx,
+        );
+        message.activity_check = Some(ActivityCheck::Response(
+            crate::runtime::activity::ActivityResponseCheck::new(
+                &tokeira_types::ActivityTaskToken {
+                    run_key,
+                    activity_id: activity.activity_id.clone(),
+                    schedule_event_id: activity.schedule_event_id,
+                    attempt: 1,
+                    shard_epoch: ShardEpoch::ZERO,
+                },
+            ),
+        ));
+        lane.try_enqueue(message).unwrap();
+        assert_eq!(lane.queued_depth(), 1);
+
+        // The retry: the second attempt, which no worker has started.
+        let mut retried = state.clone();
+        retried.transition_seq = state.transition_seq.next();
+        let next = retried
+            .activities
+            .get_mut(&activity.activity_id)
+            .expect("activity");
+        next.attempt = 2;
+        next.started_at = None;
+        next.started_event_id = None;
+        let retried_activity = next.clone();
+        repo.state.lock().await.loaded = LoadedRun::Existing(retried);
+
+        release_commit.send(()).unwrap();
+        assert!(matches!(
+            in_flight.await.unwrap().unwrap(),
+            CommitResult::Applied { .. }
+        ));
+        let error = response
+            .await
+            .unwrap()
+            .expect_err("the first attempt's response is refused");
+        assert!(error.is::<crate::ActivityTaskNotFound>(), "{error:?}");
+
+        let (applied, _) = kernel.snapshot();
+        assert!(
+            applied
+                .iter()
+                .all(|command| matches!(command, Command::Signal(_))),
+            "the response reached no transition"
+        );
+        let (_, commit_calls, loaded) = repo.snapshot().await;
+        assert_eq!(commit_calls, 2, "only the command in flight commits");
+        let LoadedRun::Existing(stored) = loaded else {
+            panic!("the run exists");
+        };
+        assert_eq!(
+            stored.activities[&activity.activity_id], retried_activity,
+            "the retry stands"
+        );
     }
 }

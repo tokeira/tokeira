@@ -162,11 +162,11 @@ mod tests {
     fn build_info_exposes_the_storage_owned_schema_contract() {
         let info = summary();
         assert_eq!(info.schema_min_supported_version, 1);
-        assert_eq!(info.schema_target_version, 68);
-        assert_eq!(info.schema_max_readable_version, 68);
+        assert_eq!(info.schema_target_version, 136);
+        assert_eq!(info.schema_max_readable_version, 136);
         assert_eq!(
             info.schema_migration_set_digest,
-            "sha256:270ceac8abf12e8926d1039b9a8e71ae1ff8656f29873e2397f9a7a7513d8953"
+            "sha256:d5fa66846856307eea974e78e28100d5b4e5b038a59923a69bfd85a227bc5a18"
         );
     }
 

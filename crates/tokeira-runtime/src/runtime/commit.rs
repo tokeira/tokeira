@@ -14,17 +14,19 @@
 //!   admitting new commands.
 //! - [`submit_for_owned_shard`](TokeiraRuntime::submit_for_owned_shard) is the
 //!   internal entry point for task-completion follow-ups. It accepts a shard in
-//!   any owned state (even mid-sweep/drain) as long as ownership is recorded,
-//!   so in-flight work can finish a clean handoff.
+//!   recorded ownership at the facade, then takes the lane's Active-acquisition
+//!   permit before applying a transition. It cannot write across recovery.
 //!
-//! These are runtime-local *admission* checks, not the authority: the durable
-//! lease fence at commit time is what actually rejects a superseded owner.
-//! Checking here just avoids handing doomed work to a lane and produces a clean
-//! `NotShardOwner` for the edge to map.
+//! These runtime-local admission checks reject work whose execution home is
+//! unavailable and produce `NotShardOwner` for the edge. Authoritative storage
+//! writes additionally consume the transaction-local lease fence. Integrating that
+//! fence into acquisition repair remains separate from runtime admission.
 use super::*;
+use crate::successor::SuccessorPlan;
 use tokeira_observability::{
     ErrorBiasedSamplingReason, NotShardOwnerOperationLabel, mark_error_biased_sample,
 };
+use tokeira_types::WorkflowId;
 
 impl<R> TokeiraRuntime<R>
 where
@@ -43,39 +45,152 @@ where
     /// the edge maps to the retryable not-owner status. Routing is by run key,
     /// so the same run always serializes on the same lane.
     pub async fn submit(&self, run_key: RunKey, command: Command) -> Result<CommitResult> {
-        let shard_id = self.shard_id_for(run_key).await;
-        // Drain check precedes the active check on purpose: a draining shard is
-        // still Active, so without this an external request would slip through
-        // and reopen work the drain is trying to quiesce.
-        if self.runtime_drain.is_draining() && is_externally_routed_command(&command) {
-            let current_epoch = self
-                .shard_owner
-                .read()
-                .expect("shard_owner lock poisoned")
-                .epoch_of(shard_id)
-                .unwrap_or(ShardEpoch::ZERO);
-            runtime_metrics::record_not_shard_owner(NotShardOwnerOperationLabel::SubmitDrain);
-            mark_error_biased_sample(ErrorBiasedSamplingReason::NotShardOwner);
-            return Err(NotShardOwner::local(shard_id, current_epoch).into());
-        }
-        {
-            let owner = self.shard_owner.read().expect("shard_owner lock poisoned");
-            if !owner.is_active(shard_id) {
-                let current_epoch = owner.epoch_of(shard_id).unwrap_or(ShardEpoch::ZERO);
-                runtime_metrics::record_not_shard_owner(
-                    NotShardOwnerOperationLabel::SubmitInactive,
-                );
+        self.submit_admitted(run_key, command, false, None, None, None)
+            .await
+    }
+
+    /// Claim room for one command for `run_key` on its lane, or refuse at once
+    /// with [`WorkflowBusy`](crate::WorkflowBusy) or
+    /// [`LaneOverloaded`](crate::LaneOverloaded).
+    ///
+    /// This is a pure in-memory check, so a caller that takes it before its
+    /// run-state reads pays for none of them when the lane is at its bounds.
+    /// Dropping the reservation unspent gives the claim back.
+    pub fn reserve_submit(&self, run_key: RunKey) -> Result<SubmitReservation> {
+        Ok(self.pick_lane(run_key).reserve(run_key)?)
+    }
+
+    /// Submit as [`submit`](Self::submit) does, spending a reservation already
+    /// taken for `run_key` instead of taking a new one.
+    pub(super) async fn submit_reserved(
+        &self,
+        run_key: RunKey,
+        command: Command,
+        reservation: SubmitReservation,
+    ) -> Result<CommitResult> {
+        self.submit_admitted(run_key, command, false, Some(reservation), None, None)
+            .await
+    }
+
+    /// Submit a workflow start as [`submit`](Self::submit) does. With
+    /// `reserve_poller`, the start's lane reserves a poll parked at the start's
+    /// queue when it takes the start, and hands it the first workflow task
+    /// once the start has committed (`reserved-poll-handoff`).
+    pub(super) async fn submit_start(
+        &self,
+        run_key: RunKey,
+        command: Command,
+        reserve_poller: bool,
+    ) -> Result<CommitResult> {
+        self.submit_admitted(run_key, command, reserve_poller, None, None, None)
+            .await
+    }
+
+    /// Preserve admission/cache lookup and carry owner validation into every lane attempt.
+    pub(super) async fn submit_workflow_task_start(
+        &self,
+        run_key: RunKey,
+        command: Command,
+        check: Option<super::workflow_task::WorkflowStartCheck>,
+    ) -> Result<CommitResult> {
+        self.submit_admitted(run_key, command, false, None, check, None)
+            .await
+    }
+
+    /// A replacement uses ordinary external admission on the incumbent's lane.
+    /// Return the new image only after reconciling the incumbent's close.
+    pub(super) async fn submit_replacement(
+        &self,
+        run_key: RunKey,
+        terminate: Command,
+        start: Command,
+        reserve_poller: bool,
+    ) -> Result<CommitResult> {
+        self.submit_admitted(run_key, terminate, reserve_poller, None, None, Some(start))
+            .await
+    }
+
+    // All admission variants share the same ownership and post-commit boundary.
+    #[allow(clippy::too_many_arguments)]
+    fn submit_admitted(
+        &self,
+        run_key: RunKey,
+        command: Command,
+        reserve_poller: bool,
+        reservation: Option<SubmitReservation>,
+        check: Option<super::workflow_task::WorkflowStartCheck>,
+        replacement: Option<Command>,
+    ) -> impl std::future::Future<Output = Result<CommitResult>> + '_ {
+        // Keep two-run admission's owned commands and reply images out of each
+        // caller's future, including callers that only submit a single run.
+        Box::pin(async move {
+            self.ready().await?;
+            let shard_id = self.command_home(run_key, &command).await?;
+            // Drain check precedes the active check on purpose: a draining shard is
+            // still Active, so without this an external request would slip through
+            // and reopen work the drain is trying to quiesce.
+            if self.runtime_drain.is_draining() && is_externally_routed_command(&command) {
+                let current_epoch = self
+                    .shard_owner
+                    .read()
+                    .expect("shard_owner lock poisoned")
+                    .epoch_of(shard_id)
+                    .unwrap_or(ShardEpoch::ZERO);
+                runtime_metrics::record_not_shard_owner(NotShardOwnerOperationLabel::SubmitDrain);
                 mark_error_biased_sample(ErrorBiasedSamplingReason::NotShardOwner);
                 return Err(NotShardOwner::local(shard_id, current_epoch).into());
             }
-        }
-        let lane = self.pick_lane(run_key);
-        let lane_id = lane_index_for_run_key(run_key, self.lanes.len());
-        let started = std::time::Instant::now();
-        let result = lane.submit(run_key, command).await?;
-        runtime_metrics::record_lane_submit_duration(lane_id, started.elapsed());
-        self.handle_post_commit(run_key, &result);
-        Ok(result)
+            {
+                let owner = self.shard_owner.read().expect("shard_owner lock poisoned");
+                if !owner.is_active(shard_id) {
+                    let current_epoch = owner.epoch_of(shard_id).unwrap_or(ShardEpoch::ZERO);
+                    runtime_metrics::record_not_shard_owner(
+                        NotShardOwnerOperationLabel::SubmitInactive,
+                    );
+                    mark_error_biased_sample(ErrorBiasedSamplingReason::NotShardOwner);
+                    return Err(NotShardOwner::local(shard_id, current_epoch).into());
+                }
+            }
+            let reservation = match reservation {
+                Some(reservation) => reservation,
+                None => self.pick_lane(run_key).reserve(run_key)?,
+            };
+            debug_assert_eq!(reservation.run_key(), run_key);
+            let lane_id = lane_index_for_run_key(run_key, self.lanes.len());
+            let started = std::time::Instant::now();
+            let replacing = replacement.is_some();
+            let (result, successor) = match replacement {
+                Some(start) => {
+                    reservation
+                        .submit_replacement(command, start, reserve_poller)
+                        .await?
+                }
+                None => (
+                    reservation
+                        .submit_checked_start(command, reserve_poller, check)
+                        .await?,
+                    None,
+                ),
+            };
+            runtime_metrics::record_lane_submit_duration(lane_id, started.elapsed());
+            self.handle_post_commit(run_key, &result);
+            if replacing && matches!(result, CommitResult::Applied { .. }) {
+                match successor {
+                    Some(new_state) => {
+                        let result = CommitResult::Applied {
+                            new_state: *new_state,
+                        };
+                        if let CommitResult::Applied { new_state } = &result {
+                            self.handle_post_commit(new_state.run_key, &result);
+                        }
+                        Ok(result)
+                    }
+                    None => Err(super::lifecycle::ReplacementSizeFallback.into()),
+                }
+            } else {
+                Ok(result)
+            }
+        })
     }
 
     /// Submit a follow-up command for a shard this node owns, bypassing the
@@ -83,32 +198,99 @@ where
     ///
     /// This is the path for work generated *by* in-flight execution — activity
     /// resolutions, Nexus resolutions, workflow-task completions. It admits the
-    /// command as long as the shard's epoch is recorded at all (owned in any
-    /// state), so a sweeping or draining shard can still finish settling its
-    /// outstanding tasks. New external work must go through `submit` instead.
+    /// command only while ownership is recorded; the lane rechecks Active
+    /// acquisition under its serving permit. It cannot write through a sweep.
+    /// New external work must go through `submit` instead.
     pub(super) async fn submit_for_owned_shard(
         &self,
         run_key: RunKey,
         command: Command,
     ) -> Result<CommitResult> {
-        let shard_id = self.shard_id_for(run_key).await;
-        {
-            let owner = self.shard_owner.read().expect("shard_owner lock poisoned");
-            if owner.epoch_of(shard_id).is_none() {
-                runtime_metrics::record_not_shard_owner(
-                    NotShardOwnerOperationLabel::SubmitForOwnedShard,
-                );
-                mark_error_biased_sample(ErrorBiasedSamplingReason::NotShardOwner);
-                return Err(NotShardOwner::local(shard_id, ShardEpoch::ZERO).into());
-            }
-        }
+        self.submit_for_owned_shard_with_successor(run_key, command, None)
+            .await
+    }
+
+    /// Submit a close and its runtime-only successor inputs under owned-home admission.
+    pub(super) async fn submit_for_owned_shard_with_successor(
+        &self,
+        run_key: RunKey,
+        command: Command,
+        successor_plan: Option<SuccessorPlan>,
+    ) -> Result<CommitResult> {
+        let shard_id = self.command_home(run_key, &command).await?;
+        self.submit_for_owned_home_with_successor(run_key, shard_id, command, successor_plan)
+            .await
+    }
+
+    /// Submit using identity already validated from the run's state. The lane
+    /// still validates ownership and the durable fence; avoiding an identity
+    /// request prevents a second wait behind an unrelated lane activation.
+    pub(super) async fn submit_for_owned_home(
+        &self,
+        run_key: RunKey,
+        shard_id: ShardId,
+        command: Command,
+    ) -> Result<CommitResult> {
+        self.submit_for_owned_home_with_successor(run_key, shard_id, command, None)
+            .await
+    }
+
+    async fn submit_for_owned_home_with_successor(
+        &self,
+        run_key: RunKey,
+        shard_id: ShardId,
+        command: Command,
+        successor_plan: Option<SuccessorPlan>,
+    ) -> Result<CommitResult> {
+        self.ensure_home_recorded(shard_id)?;
         let lane = self.pick_lane(run_key);
         let lane_id = lane_index_for_run_key(run_key, self.lanes.len());
         let started = std::time::Instant::now();
-        let result = lane.submit(run_key, command).await?;
+        let result = lane
+            .submit_with_successor(run_key, command, successor_plan)
+            .await?;
         runtime_metrics::record_lane_submit_duration(lane_id, started.elapsed());
         self.handle_post_commit(run_key, &result);
         Ok(result)
+    }
+
+    /// Submit a worker's activity response under owned-home admission. The
+    /// lane applies it only while the token's attempt is the activity's
+    /// current, started attempt in the state the response changes.
+    pub(super) async fn submit_activity_response(
+        &self,
+        token: &tokeira_types::ActivityTaskToken,
+        shard_id: ShardId,
+        request: tokeira_kernel::ActivityResolvedRequest,
+    ) -> Result<CommitResult> {
+        self.ensure_home_recorded(shard_id)?;
+        let run_key = token.run_key;
+        let lane = self.pick_lane(run_key);
+        let lane_id = lane_index_for_run_key(run_key, self.lanes.len());
+        let started = std::time::Instant::now();
+        let result = lane
+            .submit_activity_response(
+                run_key,
+                request,
+                super::activity::ActivityResponseCheck::new(token),
+            )
+            .await?;
+        runtime_metrics::record_lane_submit_duration(lane_id, started.elapsed());
+        self.handle_post_commit(run_key, &result);
+        Ok(result)
+    }
+
+    /// Refuse a submission for a home this node has no recorded ownership of.
+    fn ensure_home_recorded(&self, shard_id: ShardId) -> Result<()> {
+        let owner = self.shard_owner.read().expect("shard_owner lock poisoned");
+        if owner.epoch_of(shard_id).is_none() {
+            runtime_metrics::record_not_shard_owner(
+                NotShardOwnerOperationLabel::SubmitForOwnedShard,
+            );
+            mark_error_biased_sample(ErrorBiasedSamplingReason::NotShardOwner);
+            return Err(NotShardOwner::local(shard_id, ShardEpoch::ZERO).into());
+        }
+        Ok(())
     }
 
     /// Reconcile runtime-local tracking state after a successful commit.
@@ -164,7 +346,7 @@ where
                         new_state.task_queue.clone(),
                         tokeira_types::WorkerTaskClass::Query,
                     );
-                    tokio::spawn(async move {
+                    let _query = self.runtime_shutdown.spawn_request(async move {
                         for query in unblocked {
                             broker
                                 .publish_query_task(crate::query::QueryTask {
@@ -188,7 +370,7 @@ where
         }
     }
 
-    /// The current shard epoch for `run_key`, requiring the shard to be
+    /// The epoch of the loaded state's execution home, requiring it to be
     /// `Active`.
     ///
     /// Used when minting task tokens for *newly started* work: a token must
@@ -197,8 +379,8 @@ where
     /// shard is not actively owned. Contrast
     /// [`shard_epoch_for_completion`](Self::shard_epoch_for_completion), which
     /// is laxer because it validates *already-issued* tokens.
-    pub(super) async fn current_shard_epoch(&self, run_key: RunKey) -> Result<ShardEpoch> {
-        let shard_id = self.shard_id_for(run_key).await;
+    pub(super) async fn current_shard_epoch(&self, state: &WorkflowState) -> Result<ShardEpoch> {
+        let shard_id = self.execution_home(state);
         let owner = self.shard_owner.read().expect("shard_owner lock poisoned");
         owner.owns(shard_id).ok_or_else(|| {
             runtime_metrics::record_not_shard_owner(NotShardOwnerOperationLabel::CurrentShardEpoch);
@@ -211,7 +393,7 @@ where
         })
     }
 
-    /// The current shard epoch for `run_key`, accepting any owned state.
+    /// The epoch of the loaded state's execution home, accepting any owned state.
     ///
     /// Used to validate completions of work that was already started: it reads
     /// the epoch via `epoch_of`, which still returns a value while the shard is
@@ -219,8 +401,15 @@ where
     /// began draining must still be able to report its result during the drain
     /// window, so completion validation must not require `Active`. Errors with
     /// [`NotShardOwner`] only when the shard is not owned at all.
-    pub(super) async fn shard_epoch_for_completion(&self, run_key: RunKey) -> Result<ShardEpoch> {
-        let shard_id = self.shard_id_for(run_key).await;
+    pub(super) async fn shard_epoch_for_completion(
+        &self,
+        state: &WorkflowState,
+    ) -> Result<ShardEpoch> {
+        self.epoch_for_completion_home(self.execution_home(state))
+    }
+
+    /// Validate an already-resolved home without loading the run again.
+    pub(super) fn epoch_for_completion_home(&self, shard_id: ShardId) -> Result<ShardEpoch> {
         let owner = self.shard_owner.read().expect("shard_owner lock poisoned");
         owner.epoch_of(shard_id).ok_or_else(|| {
             runtime_metrics::record_not_shard_owner(
@@ -231,18 +420,45 @@ where
         })
     }
 
-    /// Map a run to its shard using the current live shard count.
-    ///
-    /// The count is read from the shard owner on every call rather than cached,
-    /// because shard topology can change (rebalancing) and a stale count would
-    /// route a run to the wrong shard. The mapping itself is the pure
-    /// [`shard_for`] function.
-    pub(super) async fn shard_id_for(&self, run_key: RunKey) -> ShardId {
-        let shard_count = self
-            .shard_owner
-            .read()
-            .expect("shard_owner lock poisoned")
-            .shard_count();
-        shard_for(run_key, shard_count)
+    /// Stable execution identity, never the run hash used for local lane choice.
+    pub(super) fn execution_home(&self, state: &WorkflowState) -> ShardId {
+        self.home_for_identity(state.namespace_id, &state.workflow_id)
+    }
+
+    fn home_for_identity(&self, namespace_id: NamespaceId, workflow_id: &WorkflowId) -> ShardId {
+        tokeira_types::execution_home_bundle(
+            namespace_id.0.as_bytes(),
+            workflow_id.0.as_bytes(),
+            self.shard_owner
+                .read()
+                .expect("shard_owner lock poisoned")
+                .shard_count(),
+        )
+    }
+
+    async fn command_home(&self, run_key: RunKey, command: &Command) -> Result<ShardId> {
+        // New executions have no stored identity. Every other command shares
+        // the lane's ordinary loaded state instead of reading a second copy.
+        match command {
+            Command::Start(start) => {
+                Ok(self.home_for_identity(start.namespace_id, &start.workflow_id))
+            }
+            Command::StartAndUpdate(request) => {
+                Ok(self.home_for_identity(request.start.namespace_id, &request.start.workflow_id))
+            }
+            Command::SignalWithStart(request) => {
+                Ok(self.home_for_identity(request.namespace_id, &request.workflow_id))
+            }
+            _ => self.shard_id_for(run_key).await,
+        }
+    }
+
+    /// Resolve identity through the lane's cache so routing shares its cold load.
+    pub(super) async fn shard_id_for(&self, run_key: RunKey) -> Result<ShardId> {
+        let (namespace, workflow) = self
+            .pick_lane(run_key)
+            .execution_identity(run_key, self.repo.as_ref())
+            .await?;
+        Ok(self.home_for_identity(namespace, &workflow))
     }
 }

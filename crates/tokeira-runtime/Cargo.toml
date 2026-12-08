@@ -23,7 +23,7 @@ buffa = { version = "0.9", features = ["json"] }
 buffa-types = { version = "0.9", features = ["json"] }
 chrono.workspace = true
 chrono-tz.workspace = true
-connectrpc = { version = "0.9.1", features = ["client"] }
+connectrpc = { version = "0.9.1", default-features = false, features = ["client", "gzip", "json"] }
 dashmap.workspace = true
 metrics.workspace = true
 opentelemetry.workspace = true
@@ -44,16 +44,21 @@ tonic.workspace = true
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
 uuid.workspace = true
-tokeira-kernel = { path = "../tokeira-kernel", version = "0.3.1" }
-tokeira-observability = { path = "../tokeira-observability", version = "0.3.1" }
-tokeira-projection = { path = "../tokeira-projection", version = "0.3.1" }
-tokeira-proto = { path = "../tokeira-proto", version = "0.3.1" }
-tokeira-storage = { path = "../tokeira-storage", version = "0.3.1" }
-tokeira-types = { path = "../tokeira-types", version = "0.3.1" }
-tokeira-chasm = { path = "../tokeira-chasm", version = "0.3.1" }
+tokeira-kernel = { path = "../tokeira-kernel", version = "0.9.0" }
+tokeira-observability = { path = "../tokeira-observability", version = "0.9.0" }
+tokeira-projection = { path = "../tokeira-projection", version = "0.9.0" }
+tokeira-proto = { path = "../tokeira-proto", version = "0.9.0" }
+tokeira-storage = { path = "../tokeira-storage", version = "0.9.0" }
+tokeira-clock = { path = "../tokeira-clock", version = "0.9.0" }
+tokeira-types = { path = "../tokeira-types", version = "0.9.0" }
+tokeira-chasm = { path = "../tokeira-chasm", version = "0.9.0" }
 prost = "0.14"
 
 [features]
+# Exposes manually driven construction and a clock for deterministic fixtures.
+test-support = ["tokeira-types/test-support", "tokeira-storage/test-support", "tokeira-projection/test-support", "tokio/test-util"]
+# Opt-in acquisition checks on an operator-provided ephemeral DSQL cluster.
+dsql-integration = ["tokeira-storage/dsql-integration"]
 # Compiles the dynamic-override read seam (`conformance`) into the wired
 # admission sites. The override registry itself is test-harness machinery this
 # crate never links; the serving application installs read functions at boot.
@@ -61,14 +66,19 @@ prost = "0.14"
 conformance = []
 
 [dev-dependencies]
+tokeira-behaviour-model = { path = "../tokeira-behaviour-model" }
 # Version-less on purpose: `cargo publish` strips path-only dev-dependencies,
 # so the never-published override registry stays test-only.
 tokeira-conformance = { path = "../tokeira-conformance" }
 metrics-util.workspace = true
 proptest = "1"
 prost = "0.14"
+# Lease tests advance a paused tokio clock.
+tokio = { workspace = true, features = ["test-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tokeira-proto = { path = "../tokeira-proto" }
+# Start-read tests attribute each logical run load.
+tokeira-storage = { path = "../tokeira-storage", features = ["test-support"] }
 tokeira-types = { path = "../tokeira-types", features = ["test-support"] }
 tracing-subscriber.workspace = true
 uuid.workspace = true

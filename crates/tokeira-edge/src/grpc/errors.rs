@@ -1,14 +1,23 @@
 use prost::Message as _;
 use tokeira_proto::{
     conversions::ProtoConversionError,
-    public::temporal::api::errordetails::v1::PermissionDeniedFailure,
+    public::temporal::api::{
+        enums::v1::{
+            NamespaceState as ProtoNamespaceState, ResourceExhaustedCause, ResourceExhaustedScope,
+        },
+        errordetails::v1::{
+            NamespaceAlreadyExistsFailure, NamespaceInvalidStateFailure, PermissionDeniedFailure,
+        },
+    },
 };
 use tonic::{
     Code, Status,
     metadata::{MetadataMap, MetadataValue},
 };
 
-use crate::errors::EdgeError;
+use tokeira_storage::NamespaceState;
+
+use crate::errors::{EdgeError, namespace_invalid_state_message};
 
 impl From<EdgeError> for Status {
     fn from(err: EdgeError) -> Self {
@@ -18,8 +27,26 @@ impl From<EdgeError> for Status {
             EdgeError::NotFound(message) => Status::not_found(message),
             EdgeError::AlreadyExists(message) => Status::already_exists(message),
             EdgeError::ResourceExhausted(message) => Status::resource_exhausted(message),
+            EdgeError::ConcurrentLimitExceeded(message) => resource_exhausted_status(
+                ResourceExhaustedCause::ConcurrentLimit,
+                ResourceExhaustedScope::Namespace,
+                message,
+            ),
             EdgeError::Aborted(message) => Status::aborted(message),
             EdgeError::WorkflowClosing => workflow_closing_status(),
+            error @ EdgeError::WorkflowBusy => {
+                busy_workflow_resource_exhausted_status(error.to_string())
+            }
+            EdgeError::LaneOverloaded(message) => resource_exhausted_status(
+                ResourceExhaustedCause::SystemOverloaded,
+                ResourceExhaustedScope::System,
+                message,
+            ),
+            error @ EdgeError::PersistenceLimitExceeded => resource_exhausted_status(
+                ResourceExhaustedCause::PersistenceLimit,
+                ResourceExhaustedScope::System,
+                error.to_string(),
+            ),
             EdgeError::ConsistentQueryBufferExceeded => busy_workflow_resource_exhausted_status(
                 "consistent query buffer is full, this may be caused by too many queries and \
                  workflow not able to process query fast enough"
@@ -44,8 +71,14 @@ impl From<EdgeError> for Status {
                 Status::permission_denied(message)
             }
             EdgeError::NamespaceNotFound(namespace) => namespace_not_found_status(namespace),
-            EdgeError::NamespaceDeleted(namespace) => Status::failed_precondition(namespace),
-            EdgeError::NamespaceAlreadyExists(namespace) => Status::already_exists(namespace),
+            EdgeError::NamespaceInvalidState {
+                namespace,
+                state,
+                allowed,
+            } => namespace_invalid_state_status(namespace, state, allowed),
+            error @ EdgeError::NamespaceAlreadyExists(_) => {
+                namespace_already_exists_status(error.to_string())
+            }
             EdgeError::WorkflowNotFound {
                 namespace: _,
                 workflow_id,
@@ -61,13 +94,6 @@ impl From<EdgeError> for Status {
                 workflow_id,
                 activity_id,
             } => Status::not_found(format!("{namespace}/{workflow_id}/{activity_id}")),
-            EdgeError::ActivityNotStarted {
-                namespace,
-                workflow_id,
-                activity_id,
-            } => Status::failed_precondition(format!(
-                "{namespace}/{workflow_id}/{activity_id} has not started"
-            )),
             EdgeError::WorkflowAlreadyStarted {
                 namespace,
                 workflow_id,
@@ -139,6 +165,7 @@ impl From<EdgeError> for Status {
                 start_request_id,
             } => activity_already_started_status(message, run_id, start_request_id),
             EdgeError::FailedPrecondition(message) => Status::failed_precondition(message),
+            EdgeError::ForwardedStatus(status) => *status,
             EdgeError::Internal(message) => Status::internal(message),
         }
     }
@@ -168,6 +195,75 @@ pub(crate) fn namespace_not_found_status(namespace: String) -> Status {
     };
     Status::with_details_and_metadata(
         Code::NotFound,
+        message,
+        rpc_status.encode_to_vec().into(),
+        MetadataMap::new(),
+    )
+}
+
+/// The wire value of a namespace state (`temporal/api/enums/v1/namespace.proto`).
+fn namespace_state_to_proto(state: NamespaceState) -> i32 {
+    (match state {
+        NamespaceState::Registered => ProtoNamespaceState::Registered,
+        NamespaceState::Deprecated => ProtoNamespaceState::Deprecated,
+        NamespaceState::Deleted => ProtoNamespaceState::Deleted,
+    }) as i32
+}
+
+/// Build v1.31.0's refusal of a call the namespace's state does not accept:
+/// `FailedPrecondition` with the state, the allowed states, and a typed
+/// `NamespaceInvalidStateFailure` naming all three
+/// (`common/rpc/interceptor/namespace_validator.go:359-379 @ v1.31.0`;
+/// `serviceerror/namespace_invalid_state.go:25-62 @ go.temporal.io/api v1.62.8`).
+pub(crate) fn namespace_invalid_state_status(
+    namespace: String,
+    state: NamespaceState,
+    allowed: &[NamespaceState],
+) -> Status {
+    let message = namespace_invalid_state_message(state, allowed);
+    let detail = ProtoAny {
+        type_url: "type.googleapis.com/temporal.api.errordetails.v1.NamespaceInvalidStateFailure"
+            .to_owned(),
+        value: NamespaceInvalidStateFailure {
+            namespace,
+            state: namespace_state_to_proto(state),
+            allowed_states: allowed
+                .iter()
+                .map(|state| namespace_state_to_proto(*state))
+                .collect(),
+        }
+        .encode_to_vec(),
+    };
+    let rpc_status = RpcStatus {
+        code: Code::FailedPrecondition as i32,
+        message: message.clone(),
+        details: vec![detail],
+    };
+    Status::with_details_and_metadata(
+        Code::FailedPrecondition,
+        message,
+        rpc_status.encode_to_vec().into(),
+        MetadataMap::new(),
+    )
+}
+
+/// Build v1.31.0's refusal of a registration that names an existing namespace:
+/// `AlreadyExists` with a typed, empty `NamespaceAlreadyExistsFailure`
+/// (`service/frontend/namespace_handler.go:116-122 @ v1.31.0`;
+/// `serviceerror/namespace_already_exists.go:28-49 @ go.temporal.io/api v1.62.8`).
+pub(crate) fn namespace_already_exists_status(message: String) -> Status {
+    let detail = ProtoAny {
+        type_url: "type.googleapis.com/temporal.api.errordetails.v1.NamespaceAlreadyExistsFailure"
+            .to_owned(),
+        value: NamespaceAlreadyExistsFailure {}.encode_to_vec(),
+    };
+    let rpc_status = RpcStatus {
+        code: Code::AlreadyExists as i32,
+        message: message.clone(),
+        details: vec![detail],
+    };
+    Status::with_details_and_metadata(
+        Code::AlreadyExists,
         message,
         rpc_status.encode_to_vec().into(),
         MetadataMap::new(),
@@ -258,19 +354,30 @@ fn workflow_closing_status() -> Status {
 /// Build a RESOURCE_EXHAUSTED status carrying a `ResourceExhaustedFailure`
 /// detail with cause BUSY_WORKFLOW and scope NAMESPACE — the shape shared by
 /// v1.31.0's `ErrWorkflowClosing` and `ErrConsistentQueryBufferExceeded`
-/// (consts/const.go:62-77 @ v1.31.0). The Go SDK reconstructs
-/// `serviceerror.ResourceExhausted` — including the Cause the corpus asserts —
-/// from the `google.rpc.Status` detail in the trailer.
+/// (consts/const.go:62-77 @ v1.31.0).
 fn busy_workflow_resource_exhausted_status(message: String) -> Status {
+    resource_exhausted_status(
+        ResourceExhaustedCause::BusyWorkflow,
+        ResourceExhaustedScope::Namespace,
+        message,
+    )
+}
+
+/// Build a RESOURCE_EXHAUSTED status carrying a `ResourceExhaustedFailure`
+/// detail with `cause` and `scope`. The Go SDK reconstructs
+/// `serviceerror.ResourceExhausted` — including the Cause and Scope the corpus
+/// asserts — from the `google.rpc.Status` detail in the trailer.
+fn resource_exhausted_status(
+    cause: ResourceExhaustedCause,
+    scope: ResourceExhaustedScope,
+    message: String,
+) -> Status {
     use prost::Message as _;
-    use tokeira_proto::public::temporal::api::{
-        enums::v1::{ResourceExhaustedCause, ResourceExhaustedScope},
-        errordetails::v1::ResourceExhaustedFailure,
-    };
+    use tokeira_proto::public::temporal::api::errordetails::v1::ResourceExhaustedFailure;
 
     let failure = ResourceExhaustedFailure {
-        cause: ResourceExhaustedCause::BusyWorkflow as i32,
-        scope: ResourceExhaustedScope::Namespace as i32,
+        cause: cause as i32,
+        scope: scope as i32,
     };
     let detail = ProtoAny {
         type_url: "type.googleapis.com/temporal.api.errordetails.v1.ResourceExhaustedFailure"
@@ -451,6 +558,17 @@ struct ProtoAny {
     value: Vec<u8>,
 }
 
+/// The typed details a status carries, as type URL and encoded message pairs.
+#[cfg(test)]
+pub(crate) fn status_details(status: &Status) -> Vec<(String, Vec<u8>)> {
+    RpcStatus::decode(status.details())
+        .expect("decode google.rpc.Status")
+        .details
+        .into_iter()
+        .map(|detail| (detail.type_url, detail.value))
+        .collect()
+}
+
 fn err_static(message: &'static str) -> &'static str {
     message
 }
@@ -467,8 +585,6 @@ pub fn proto_conversion_status(err: ProtoConversionError) -> Status {
 
 #[cfg(test)]
 mod tests {
-    use prost::Message as _;
-
     use super::*;
     use tonic::Code;
 
@@ -530,14 +646,6 @@ mod tests {
                 Code::NotFound,
             ),
             (
-                EdgeError::ActivityNotStarted {
-                    namespace: "default".to_string(),
-                    workflow_id: "wf".to_string(),
-                    activity_id: "act".to_string(),
-                },
-                Code::FailedPrecondition,
-            ),
-            (
                 EdgeError::WorkflowAlreadyStarted {
                     namespace: "default".to_string(),
                     workflow_id: "wf".to_string(),
@@ -546,7 +654,11 @@ mod tests {
                 Code::AlreadyExists,
             ),
             (
-                EdgeError::NamespaceDeleted("default".to_string()),
+                EdgeError::NamespaceInvalidState {
+                    namespace: "default".to_string(),
+                    state: NamespaceState::Deleted,
+                    allowed: crate::errors::NAMESPACE_STATES_DEFAULT,
+                },
                 Code::FailedPrecondition,
             ),
             (
@@ -580,6 +692,43 @@ mod tests {
             let status: Status = err.into();
             assert_eq!(status.code(), code);
         }
+    }
+
+    /// An update to a paused workflow answers v1.31.0's plain FailedPrecondition,
+    /// and one to a workflow whose task keeps failing its WorkflowNotReady, with
+    /// the typed detail (`updateworkflow/api.go:128-143 @ v1.31.0`).
+    #[test]
+    fn update_refusals_answer_as_v1_31_0_does() {
+        let paused = Status::from(EdgeError::from(anyhow::Error::from(
+            tokeira_runtime::UpdatePaused,
+        )));
+        assert_eq!(paused.code(), Code::FailedPrecondition);
+        assert_eq!(
+            paused.message(),
+            "Workflow is paused. Cannot update the workflow."
+        );
+        assert!(
+            RpcStatus::decode(paused.details())
+                .map(|rpc| rpc.details.is_empty())
+                .unwrap_or(true),
+            "a paused workflow's refusal carries no typed detail"
+        );
+
+        let failing = Status::from(EdgeError::from(anyhow::Error::from(
+            tokeira_runtime::WorkflowNotReady {
+                message: tokeira_runtime::UPDATE_WORKFLOW_TASK_FAILING,
+            },
+        )));
+        assert_eq!(failing.code(), Code::FailedPrecondition);
+        assert_eq!(
+            failing.message(),
+            "Unable to perform workflow execution update due to Workflow Task in failed state."
+        );
+        let rpc = RpcStatus::decode(failing.details()).expect("google.rpc.Status");
+        assert_eq!(
+            rpc.details[0].type_url,
+            "type.googleapis.com/temporal.api.errordetails.v1.WorkflowNotReadyFailure"
+        );
     }
 
     #[test]
@@ -647,6 +796,182 @@ mod tests {
             .expect("decode failure detail");
         assert_eq!(failure.run_id, "run-123");
         assert_eq!(failure.start_request_id, "req-abc");
+    }
+
+    #[test]
+    fn concurrent_limit_status_carries_its_cause_and_scope() {
+        use tokeira_proto::public::temporal::api::{
+            enums::v1::ResourceExhaustedScope, errordetails::v1::ResourceExhaustedFailure,
+        };
+
+        // `TestReturnUpdateInFlightLimitError` asserts the reconstructed
+        // `serviceerror.ResourceExhausted`'s Cause and Scope
+        // (`tests/update_workflow_test.go:5806-5858 @ v1.31.0`).
+        let message = "limit on number of concurrent in-flight updates has been reached (1)";
+        let status: Status = EdgeError::ConcurrentLimitExceeded(message.to_owned()).into();
+        assert_eq!(status.code(), Code::ResourceExhausted);
+        assert_eq!(status.message(), message);
+        let rpc_status = RpcStatus::decode(status.details()).expect("decode google.rpc.Status");
+        let detail = &rpc_status.details[0];
+        assert_eq!(
+            detail.type_url,
+            "type.googleapis.com/temporal.api.errordetails.v1.ResourceExhaustedFailure"
+        );
+        let failure =
+            ResourceExhaustedFailure::decode(detail.value.as_slice()).expect("decode detail");
+        assert_eq!(
+            failure.cause,
+            ResourceExhaustedCause::ConcurrentLimit as i32
+        );
+        assert_eq!(failure.scope, ResourceExhaustedScope::Namespace as i32);
+    }
+
+    fn decode_resource_exhausted(status: &Status) -> (i32, i32) {
+        use tokeira_proto::public::temporal::api::errordetails::v1::ResourceExhaustedFailure;
+
+        let rpc_status = RpcStatus::decode(status.details()).expect("decode google.rpc.Status");
+        let detail = &rpc_status.details[0];
+        assert_eq!(
+            detail.type_url,
+            "type.googleapis.com/temporal.api.errordetails.v1.ResourceExhaustedFailure"
+        );
+        let failure =
+            ResourceExhaustedFailure::decode(detail.value.as_slice()).expect("decode detail");
+        (failure.cause, failure.scope)
+    }
+
+    #[test]
+    fn a_busy_run_answers_v1_31_0s_busy_workflow() {
+        // `ErrResourceExhaustedBusyWorkflow` (`service/history/consts/const.go @ v1.31.0`).
+        let error = EdgeError::from(anyhow::Error::new(tokeira_runtime::WorkflowBusy));
+        assert_eq!(error.status_code(), http::StatusCode::TOO_MANY_REQUESTS);
+        let status: Status = error.into();
+        assert_eq!(status.code(), Code::ResourceExhausted);
+        assert_eq!(status.message(), "Workflow is busy.");
+        assert_eq!(
+            decode_resource_exhausted(&status),
+            (
+                ResourceExhaustedCause::BusyWorkflow as i32,
+                ResourceExhaustedScope::Namespace as i32
+            )
+        );
+    }
+
+    #[test]
+    fn an_overloaded_lane_answers_the_system_overloaded_shape() {
+        // The shape of `ErrCacheFull` (`common/cache/lru.go @ v1.31.0`).
+        let error = EdgeError::from(anyhow::Error::new(tokeira_runtime::LaneOverloaded));
+        assert_eq!(error.status_code(), http::StatusCode::TOO_MANY_REQUESTS);
+        let status: Status = error.into();
+        assert_eq!(status.code(), Code::ResourceExhausted);
+        assert_eq!(
+            status.message(),
+            tokeira_runtime::LaneOverloaded.to_string()
+        );
+        assert_eq!(
+            decode_resource_exhausted(&status),
+            (
+                ResourceExhaustedCause::SystemOverloaded as i32,
+                ResourceExhaustedScope::System as i32
+            )
+        );
+    }
+
+    #[test]
+    fn persistence_limit_status_matches_v1_31_0s_system_limit() {
+        use tokeira_proto::public::temporal::api::{
+            enums::v1::ResourceExhaustedScope, errordetails::v1::ResourceExhaustedFailure,
+        };
+
+        // `ErrPersistenceSystemLimitExceeded`
+        // (`common/persistence/persistence_rate_limited_clients.go:23-28 @ v1.31.0`).
+        let status: Status = EdgeError::PersistenceLimitExceeded.into();
+        assert_eq!(status.code(), Code::ResourceExhausted);
+        assert_eq!(status.message(), "System Persistence Max QPS Reached.");
+        let rpc_status = RpcStatus::decode(status.details()).expect("decode google.rpc.Status");
+        let failure = ResourceExhaustedFailure::decode(rpc_status.details[0].value.as_slice())
+            .expect("decode detail");
+        assert_eq!(
+            failure.cause,
+            ResourceExhaustedCause::PersistenceLimit as i32
+        );
+        assert_eq!(failure.scope, ResourceExhaustedScope::System as i32);
+    }
+
+    #[test]
+    fn namespace_invalid_state_status_carries_typed_detail() {
+        let status: Status = EdgeError::NamespaceInvalidState {
+            namespace: "orders".to_owned(),
+            state: NamespaceState::Deprecated,
+            allowed: crate::errors::NAMESPACE_STATES_REGISTERED,
+        }
+        .into();
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert_eq!(
+            status.message(),
+            "Namespace has invalid state: Deprecated. Must be Registered."
+        );
+
+        let rpc_status = RpcStatus::decode(status.details()).expect("decode google.rpc.Status");
+        assert_eq!(rpc_status.code, Code::FailedPrecondition as i32);
+        assert_eq!(rpc_status.message, status.message());
+        assert_eq!(rpc_status.details.len(), 1);
+        let detail = &rpc_status.details[0];
+        assert_eq!(
+            detail.type_url,
+            "type.googleapis.com/temporal.api.errordetails.v1.NamespaceInvalidStateFailure"
+        );
+        let failure = NamespaceInvalidStateFailure::decode(detail.value.as_slice())
+            .expect("decode namespace-invalid-state detail");
+        assert_eq!(failure.namespace, "orders");
+        assert_eq!(failure.state, ProtoNamespaceState::Deprecated as i32);
+        assert_eq!(
+            failure.allowed_states,
+            vec![ProtoNamespaceState::Registered as i32]
+        );
+
+        let status: Status = EdgeError::NamespaceInvalidState {
+            namespace: "orders".to_owned(),
+            state: NamespaceState::Deleted,
+            allowed: crate::errors::NAMESPACE_STATES_DEFAULT,
+        }
+        .into();
+        assert_eq!(
+            status.message(),
+            "Namespace has invalid state: Deleted. Must be Registered or Deprecated."
+        );
+        let rpc_status = RpcStatus::decode(status.details()).expect("decode google.rpc.Status");
+        let failure = NamespaceInvalidStateFailure::decode(rpc_status.details[0].value.as_slice())
+            .expect("decode namespace-invalid-state detail");
+        assert_eq!(failure.state, ProtoNamespaceState::Deleted as i32);
+        assert_eq!(
+            failure.allowed_states,
+            vec![
+                ProtoNamespaceState::Registered as i32,
+                ProtoNamespaceState::Deprecated as i32
+            ]
+        );
+    }
+
+    #[test]
+    fn namespace_already_exists_status_carries_typed_detail() {
+        let status: Status = EdgeError::NamespaceAlreadyExists("my \"orders\"".to_owned()).into();
+        assert_eq!(status.code(), Code::AlreadyExists);
+        assert_eq!(
+            status.message(),
+            r#"Namespace "my \"orders\"" already exists"#
+        );
+
+        let rpc_status = RpcStatus::decode(status.details()).expect("decode google.rpc.Status");
+        assert_eq!(rpc_status.code, Code::AlreadyExists as i32);
+        assert_eq!(rpc_status.message, status.message());
+        assert_eq!(rpc_status.details.len(), 1);
+        let detail = &rpc_status.details[0];
+        assert_eq!(
+            detail.type_url,
+            "type.googleapis.com/temporal.api.errordetails.v1.NamespaceAlreadyExistsFailure"
+        );
+        assert!(detail.value.is_empty());
     }
 
     #[test]

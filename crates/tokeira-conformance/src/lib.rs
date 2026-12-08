@@ -132,6 +132,16 @@ pub struct KeySpec {
 /// `Wired` set always equals the set of keys a real accessor reads — which is
 /// exactly the honesty boundary the spec requires.
 pub static KEY_CLASSIFICATION: &[KeySpec] = &[
+    KeySpec {
+        key: "history.workflowTaskHeartbeatTimeout",
+        value_type: ValueType::Duration,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "system.enableActivityEagerExecution",
+        value_type: ValueType::Bool,
+        disposition: Disposition::Wired,
+    },
     // The HTTP gateway consults the global Host allow-list before body decode
     // on every annotated request (`allowedHostsMiddleware`,
     // service/frontend/http_api_server.go @ v1.31.0).
@@ -243,6 +253,15 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
     },
     KeySpec {
         key: "limit.numPendingCancelRequests.error",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
+    // The pending Nexus operation limit, resolved with the limits above for a
+    // workflow task's commands (`workflow-task-command-limits`). v1.31.0
+    // defaults it to 30 and has no disabled value
+    // (`components/nexusoperations/config.go:36-43 @ v1.31.0`).
+    KeySpec {
+        key: "component.nexusoperations.limit.operation.concurrency",
         value_type: ValueType::Int,
         disposition: Disposition::Wired,
     },
@@ -361,7 +380,9 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
     },
     // Kernel-consulted constants — never overridable. A runtime-mutable read
     // inside the pure kernel would make the same history replay differently
-    // (`CONTINUE_AS_NEW_MIN_INTERVAL`, `MAX_BUFFERED_EVENTS` @ tokeira-kernel).
+    // (`CONTINUE_AS_NEW_MIN_INTERVAL` @ tokeira-kernel; the buffered event
+    // limits in `tokeira_kernel::limits`, `run-growth-limits`; the signal limit,
+    // `signal-update-limits`, which no corpus test overrides).
     KeySpec {
         key: "history.workflowIdReuseMinimalInterval",
         value_type: ValueType::Duration,
@@ -372,32 +393,104 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         value_type: ValueType::Int,
         disposition: Disposition::KernelExcluded,
     },
-    // Size limits tokeira does not enforce — there is no consult site to
-    // override, so an override is rejected rather than fabricating a limit.
     KeySpec {
-        key: "limit.mutableStateSize.error",
+        key: "history.maximumBufferedEventsSizeInBytes",
         value_type: ValueType::Int,
-        disposition: Disposition::NotEnforced,
+        disposition: Disposition::KernelExcluded,
     },
+    KeySpec {
+        key: "history.maximumSignalsPerExecution",
+        value_type: ValueType::Int,
+        disposition: Disposition::KernelExcluded,
+    },
+    // Payload limits checked when a request arrives (`payload-admission-limits`),
+    // read through the edge's `grpc/payload_limits.rs` accessors, and on a
+    // workflow task's commands (`workflow-task-command-limits`), resolved by the
+    // runtime for the kernel. Production builds compile v1.31.0's values; only
+    // this harness overrides them, so its tests that shrink a limit can run.
     KeySpec {
         key: "limit.blobSize.error",
         value_type: ValueType::Int,
-        disposition: Disposition::NotEnforced,
+        disposition: Disposition::Wired,
     },
+    KeySpec {
+        key: "limit.blobSize.warn",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "limit.memoSize.error",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "limit.memoSize.warn",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "frontend.searchAttributesNumberOfKeysLimit",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "frontend.searchAttributesSizeOfValueLimit",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "frontend.searchAttributesTotalSizeLimit",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
+    // A run's growth limits (`run-growth-limits`), resolved by the runtime for
+    // each commit it makes, and the stored activity failure limit. Production
+    // builds compile v1.31.0's values; only this harness overrides them. The
+    // warn values are consulted too, for the logs above them.
     KeySpec {
         key: "limit.historySize.error",
         value_type: ValueType::Int,
-        disposition: Disposition::NotEnforced,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "limit.historySize.warn",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
     },
     KeySpec {
         key: "limit.historyCount.error",
         value_type: ValueType::Int,
-        disposition: Disposition::NotEnforced,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "limit.historyCount.warn",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "limit.mutableStateSize.error",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "limit.mutableStateSize.warn",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "system.transactionSizeLimit",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "limit.mutableStateActivityFailureSize.error",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
     },
     // Continue-as-new advice thresholds. Pinned v1.31.0 constants in the
     // runtime, consulted once per workflow-task start through
     // `tokeira_runtime::continue_as_new_advice_policy` (continue-as-new-advice,
-    // Requirement 3.3); the hard `limit.*.error` limits above stay unenforced.
+    // Requirement 3.3).
     KeySpec {
         key: "limit.historySize.suggestContinueAsNew",
         value_type: ValueType::Int,
@@ -408,6 +501,9 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         value_type: ValueType::Int,
         disposition: Disposition::Wired,
     },
+    // The total update limit sets the advice's update threshold with its ratio,
+    // and is itself enforced, with the in-flight update limit, when an update is
+    // admitted (`tokeira_runtime::update::update_limits`, `signal-update-limits`).
     KeySpec {
         key: "history.maxTotalUpdates",
         value_type: ValueType::Int,
@@ -423,6 +519,11 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
     KeySpec {
         key: "history.maxTotalUpdates.suggestContinueAsNewThreshold",
         value_type: ValueType::Double,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "history.maxInFlightUpdates",
+        value_type: ValueType::Int,
         disposition: Disposition::Wired,
     },
 ];
@@ -751,6 +852,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn workflow_task_heartbeat_override_is_duration_and_scope_reset_drops_it() {
+        let registry = ConformanceOverrides::default();
+        let key = "history.workflowTaskHeartbeatTimeout";
+        let timeout = Duration::from_secs(5);
+        assert!(registry.set(key, OverrideValue::Duration(timeout)).is_ok());
+        assert_eq!(registry.get_duration(key), Some(timeout));
+        registry.reset();
+        assert_eq!(registry.get_duration(key), None);
+        assert!(registry.set(key, OverrideValue::Bool(true)).is_err());
+    }
+
+    #[test]
+    fn eager_activity_override_is_boolean_and_scope_reset_drops_it() {
+        let registry = ConformanceOverrides::default();
+        let key = "system.enableActivityEagerExecution";
+        assert!(registry.set(key, OverrideValue::Bool(true)).is_ok());
+        assert_eq!(registry.get_bool(key), Some(true));
+        let before = registry.scope_generation();
+        registry.reset();
+        assert!(registry.scope_generation() > before);
+        assert_eq!(registry.get_bool(key), None);
+        assert!(registry.set(key, OverrideValue::Int(1)).is_err());
+    }
+
     /// Keys are matched case-insensitively. The fork bridge delivers
     /// `setting.Key()` lowercased (Temporal keys are case-insensitive), so a
     /// lowercase set must be honoured and observed by the canonical-case consult
@@ -794,10 +920,30 @@ mod tests {
             ),
             Err(OverrideError::KernelExcluded(_))
         ));
+        // A run's growth limits are wired (`run-growth-limits`), so no key is
+        // `NotEnforced` today.
+        assert!(
+            overrides
+                .set("limit.mutableStateSize.error", OverrideValue::Int(410_000))
+                .is_ok()
+        );
         assert!(matches!(
-            overrides.set("limit.mutableStateSize.error", OverrideValue::Int(410_000)),
-            Err(OverrideError::NotEnforced(_))
+            overrides.set(
+                "history.maximumBufferedEventsSizeInBytes",
+                OverrideValue::Int(10 * 1024 * 1024)
+            ),
+            Err(OverrideError::KernelExcluded(_))
         ));
+        assert!(matches!(
+            overrides.set("history.maximumSignalsPerExecution", OverrideValue::Int(10)),
+            Err(OverrideError::KernelExcluded(_))
+        ));
+        // The update limits the corpus lowers are wired (`signal-update-limits`).
+        assert!(
+            overrides
+                .set("history.maxInFlightUpdates", OverrideValue::Int(1))
+                .is_ok()
+        );
         assert!(matches!(
             overrides.set("", OverrideValue::Int(1)),
             Err(OverrideError::MissingKey)

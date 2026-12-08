@@ -14,7 +14,7 @@ use std::{
 use async_trait::async_trait;
 use serde::Serialize;
 
-use crate::ObservabilityError;
+use crate::{ObservabilityError, redaction::redact_message};
 
 /// Readiness state for one dependency or background loop.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -87,7 +87,7 @@ pub struct ReadinessRegistry {
 
 /// Mutable readiness handle for long-running loops.
 ///
-/// Background components such as projection workers can update this handle when
+/// Background components such as projectors can update this handle when
 /// they enter degraded or unavailable states without implementing a bespoke
 /// async check.
 #[derive(Clone, Debug)]
@@ -226,14 +226,7 @@ fn duration_millis(duration: Duration) -> u64 {
 }
 
 fn sanitize_readiness_message(message: String) -> String {
-    let mut sanitized = message;
-    for marker in ["password", "token", "secret", "credential", "authorization"] {
-        if sanitized.to_lowercase().contains(marker) {
-            sanitized = "[redacted]".to_string();
-            break;
-        }
-    }
-    sanitized
+    redact_message(&message).to_owned()
 }
 
 #[cfg(test)]

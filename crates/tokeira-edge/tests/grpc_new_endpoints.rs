@@ -12,8 +12,7 @@ use tokeira_edge::{
     EdgeInterceptors, EmptyVisibilityApi, InMemoryNamespaceCache, InMemoryOperatorApi,
     LocalOnlyRouter, LongPollConfig, LongPollGate, NamespaceCache, PendingQueryStore,
     PollerRegistry, ResolvedNamespace, WorkflowExecutionDescription, WorkflowService,
-    grpc::workflow_service::WorkflowServiceGrpc, translate::to_internal::namespace_id_for,
-    workflow_service::ExecutionResolver,
+    grpc::workflow_service::WorkflowServiceGrpc, workflow_service::ExecutionResolver,
 };
 use tokeira_kernel::LoadedRun;
 use tokeira_proto::{
@@ -26,13 +25,18 @@ use tokeira_proto::{
     },
 };
 use tokeira_runtime::{
-    BacklogConfig, LaneConfig, TimerScannerConfig, TokeiraRuntime, WorkflowTimeoutScannerConfig,
+    LaneConfig, TimerScannerConfig, TokeiraRuntime, WorkflowTimeoutScannerConfig,
 };
 use tokeira_storage::{InMemoryStore, RunRepository, WorkerDeploymentRepository};
 use tokeira_types::{ExecutionRef, NamespaceId, WorkflowId};
 use tonic::{Code, Request};
 
 use tokeira_edge::grpc::runtime_adapter::RuntimeAdapter;
+
+#[path = "grpc_new_endpoints/activity_cancel_retry.rs"]
+mod activity_cancel_retry;
+#[path = "grpc_new_endpoints/activity_policy.rs"]
+mod activity_policy;
 
 struct StoreExecutionResolver {
     repo: Arc<InMemoryStore>,
@@ -178,6 +182,7 @@ impl StoreExecutionResolver {
                                         }
                                     }),
                                 },
+                                last_heartbeat_at: None,
                             },
                         )
                         .collect(),
@@ -197,6 +202,7 @@ impl StoreExecutionResolver {
                         .collect(),
                     pending_workflow_task: state.pending_workflow_task.as_ref().map(|task| {
                         tokeira_edge::translate::PendingWorkflowTaskDescription {
+                            original_scheduled_at: task.original_scheduled_at,
                             is_started: task.started_event_id.is_some(),
                             scheduled_at: task.scheduled_at,
                             started_at: task.started_at,
@@ -245,14 +251,14 @@ impl StoreExecutionResolver {
 }
 
 async fn build_grpc(store: Arc<InMemoryStore>) -> WorkflowServiceGrpc {
-    build_grpc_with_namespaces(store, vec![ResolvedNamespace::active("default")]).await
+    build_grpc_with_namespaces(store, vec![ResolvedNamespace::default()]).await
 }
 
 async fn build_grpc_with_namespaces(
     store: Arc<InMemoryStore>,
     namespaces_to_seed: Vec<ResolvedNamespace>,
 ) -> WorkflowServiceGrpc {
-    let ns_id = namespace_id_for("default");
+    let ns_id = tokeira_types::DEFAULT_NAMESPACE_ID;
     let worker_deployments: Arc<dyn WorkerDeploymentRepository> = store.clone();
     let runtime = Arc::new(
         TokeiraRuntime::new(
@@ -261,7 +267,6 @@ async fn build_grpc_with_namespaces(
             LaneConfig::default(),
             TimerScannerConfig::default(),
             WorkflowTimeoutScannerConfig::default(),
-            BacklogConfig::default(),
         )
         .with_worker_deployment_repository(worker_deployments),
     );
@@ -777,7 +782,7 @@ async fn worker_deployment_registry_recovers_after_runtime_restart() {
     assert!(!pre_restart_token.is_empty());
 
     let recovered_records = store
-        .list_all_for_namespace(namespace_id_for("default"))
+        .list_all_for_namespace(tokeira_types::DEFAULT_NAMESPACE_ID)
         .await
         .expect("list all deployments for recovery");
     assert_eq!(recovered_records.len(), 1);
@@ -935,7 +940,7 @@ async fn worker_deployment_routing_cycle_projects_describe_versioning_info() {
 
     let run_key = store
         .resolve_execution(&ExecutionRef {
-            namespace_id: namespace_id_for("default"),
+            namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
             workflow_id: WorkflowId("routing-wf".to_string()),
             run_id: Some(tokeira_types::RunId(
                 uuid::Uuid::parse_str(&run_id).expect("valid run id"),
@@ -1145,7 +1150,7 @@ async fn terminate_workflow_via_grpc() {
 
     // Verify the workflow is terminated by loading
     // the run directly from the store
-    let ns_id = namespace_id_for("default");
+    let ns_id = tokeira_types::DEFAULT_NAMESPACE_ID;
     let run_key = store
         .resolve_execution(&ExecutionRef {
             namespace_id: ns_id,
@@ -1722,4 +1727,65 @@ async fn query_paused_workflow_returns_rejection_via_grpc() {
         response.query_result.is_none(),
         "rejected query must not carry a result"
     );
+}
+
+#[tokio::test]
+async fn signal_with_start_request_is_exposed_by_describe_and_later_start() {
+    let grpc = build_grpc(Arc::new(InMemoryStore::default())).await;
+    let start = workflowservice::StartWorkflowExecutionRequest {
+        namespace: "default".into(),
+        workflow_id: "signal-start-request".into(),
+        workflow_type: Some(tokeira_proto::common::WorkflowType {
+            name: "example".into(),
+        }),
+        task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
+            name: "queue".into(),
+            ..Default::default()
+        }),
+        request_id: "signal-start-request".into(),
+        ..Default::default()
+    };
+    let created = grpc
+        .signal_with_start_workflow_execution(Request::new(
+            workflowservice::SignalWithStartWorkflowExecutionRequest {
+                namespace: start.namespace.clone(),
+                workflow_id: start.workflow_id.clone(),
+                workflow_type: start.workflow_type.clone(),
+                task_queue: start.task_queue.clone(),
+                request_id: start.request_id.clone(),
+                signal_name: "initial".into(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let described = grpc
+        .describe_workflow_execution(Request::new(
+            workflowservice::DescribeWorkflowExecutionRequest {
+                namespace: start.namespace.clone(),
+                execution: Some(tokeira_proto::common::WorkflowExecution {
+                    workflow_id: start.workflow_id.clone(),
+                    run_id: created.run_id.clone(),
+                }),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let extended = described.workflow_extended_info.unwrap();
+    let info = &extended.request_id_infos[&start.request_id];
+    assert_eq!(info.event_id, 1);
+    assert_eq!(
+        info.event_type,
+        enums::EventType::WorkflowExecutionStarted as i32
+    );
+    assert!(!info.buffered);
+    let retried = grpc
+        .start_workflow_execution(Request::new(start))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(retried.run_id, created.run_id);
+    assert!(retried.started);
 }

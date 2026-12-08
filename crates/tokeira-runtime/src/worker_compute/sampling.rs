@@ -7,12 +7,15 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, TryLockError},
+    sync::{Arc, Mutex, RwLock, TryLockError},
 };
 
 use anyhow::Result;
 use time::OffsetDateTime;
-use tokeira_storage::{RunRepository, WorkerComputeQueueSample, WorkerComputeRepository};
+use tokeira_storage::{
+    RecoveryCursor, RunRepository, WorkerComputeQueueSample, WorkerComputeRepository,
+    reconstructible_nexus_deliveries,
+};
 use tokeira_types::{
     ControllerInstanceKey, IncarnationId, QueueKey, ShardId, TaskKind, WorkerComputeQueueKey,
     WorkerComputeTaskType,
@@ -23,6 +26,9 @@ use crate::{
 };
 
 use super::{MetricsSnapshot, QUEUE_SAMPLE_TTL, TaskTypeMetrics};
+
+/// Recovery candidates the sampler decodes per page.
+const SAMPLE_PAGE: usize = 100;
 
 /// Monotonic process-local totals for one exact-version queue.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -93,10 +99,10 @@ struct QueueSamplerState {
 
 /// Periodic producer of durable advisory queue snapshots.
 ///
-/// Workflow and activity backlog combines disposable ready state with the disjoint
-/// durable backlog. Nexus uses live ready state and the maximum of that count and
-/// reconstructible authoritative pending deliveries, avoiding obvious double counting
-/// while remaining conservative after broker loss.
+/// Workflow and activity backlog combines volatile ready state with durable dispatch
+/// intent. Retained offers count only through that intent. Nexus uses live ready state
+/// and the maximum of that count and reconstructible authoritative pending deliveries,
+/// avoiding obvious double counting while remaining conservative after broker loss.
 pub struct WorkerComputeQueueSampler<R> {
     run_repository: Arc<R>,
     sample_repository: Arc<dyn WorkerComputeRepository>,
@@ -106,6 +112,7 @@ pub struct WorkerComputeQueueSampler<R> {
     nexus_registry: NexusEndpointRegistry,
     queue_metrics: WorkerComputeQueueMetrics,
     writer_id: IncarnationId,
+    deployment_registry: Arc<RwLock<Option<crate::deployment_registry::DeploymentRegistry>>>,
     state: Arc<Mutex<QueueSamplerState>>,
 }
 
@@ -141,8 +148,17 @@ where
             nexus_registry,
             queue_metrics,
             writer_id,
+            deployment_registry: Arc::new(RwLock::new(None)),
             state: Arc::new(Mutex::new(QueueSamplerState::default())),
         }
+    }
+
+    pub(crate) fn with_deployment_registry(
+        mut self,
+        registry: Arc<RwLock<Option<crate::deployment_registry::DeploymentRegistry>>>,
+    ) -> Self {
+        self.deployment_registry = registry;
+        self
     }
 
     /// Produce and persist one bounded-write sample pass at explicit time.
@@ -160,57 +176,91 @@ where
                 .or_insert(count);
         }
 
-        for queue in self
-            .run_repository
-            .list_versioned_backlog_queue_keys()
-            .await?
-        {
-            let Some(key) = sample_key_from_queue(&queue) else {
-                continue;
-            };
-            let durable_count = self
-                .run_repository
-                .backlog_stats_by_priority(&queue)
-                .await?
-                .values()
-                .fold(0_u64, |total, band| {
-                    total.saturating_add(u64::try_from(band.count).unwrap_or(u64::MAX))
-                });
-            backlog
-                .entry(key)
-                .and_modify(|current| *current = current.saturating_add(durable_count))
-                .or_insert(durable_count);
-        }
-
         let mut nexus_live = self.nexus_broker.versioned_backlog_counts().await;
         let mut nexus_reconstructed = BTreeMap::<WorkerComputeQueueKey, u64>::new();
+        // Only recovery candidates can hold reconstructible deliveries (open
+        // runs with pending Nexus operations), so each tick reads those runs,
+        // a page at a time, rather than every run of every active shard
+        // (recovery-index Requirement 5).
         for shard_id in active_shards {
-            for delivery in self
-                .run_repository
-                .list_reconstructible_nexus_deliveries_for_shard(*shard_id, now, usize::MAX)
-                .await?
-            {
-                let Some(endpoint) = self.nexus_registry.resolve(&delivery.endpoint) else {
-                    continue;
+            let mut cursor: Option<RecoveryCursor> = None;
+            loop {
+                let page = self
+                    .run_repository
+                    .list_recovery_candidates_for_shard(*shard_id, cursor.as_ref(), SAMPLE_PAGE)
+                    .await?;
+                // Count normal intent once on its execution owner. Retained
+                // offers on another queue owner are excluded from broker counts.
+                let source = crate::discovery::WorkflowSource {
+                    repo: self.run_repository.clone(),
+                    registry: self.deployment_registry.clone(),
                 };
-                let EndpointTarget::Worker {
-                    namespace_id,
-                    task_queue,
-                } = endpoint.target
-                else {
-                    continue;
-                };
-                let key = WorkerComputeQueueKey {
-                    namespace_id,
-                    deployment_name: tokeira_types::DeploymentId(delivery.version.deployment_name),
-                    build_id: tokeira_types::BuildId(delivery.version.build_id),
-                    task_type: WorkerComputeTaskType::Nexus,
-                    task_queue,
-                };
-                nexus_reconstructed
-                    .entry(key)
-                    .and_modify(|count| *count = count.saturating_add(1))
-                    .or_insert(1);
+                let registry = self
+                    .deployment_registry
+                    .read()
+                    .expect("deployment registry lock poisoned")
+                    .clone();
+                for state in &page.states {
+                    // Every pending activity is a recovery candidate. Derive here
+                    // so each due row counts once at its execution owner, even
+                    // without poll demand or after its offer has been handed out.
+                    for row in tokeira_storage::derive_activity_dispatch(state, *shard_id)?
+                        .into_values()
+                        .filter(|row| row.dispatch_at <= now)
+                    {
+                        let (queue, _) = crate::runtime::workflow_task::route_activity_task_queue(
+                            registry.as_ref(),
+                            state,
+                            row.queue,
+                            row.dispatch_revision,
+                        )
+                        .await?;
+                        if let Some(key) = sample_key_from_queue(&queue) {
+                            *backlog.entry(key).or_default() += 1;
+                        }
+                    }
+
+                    if let Some(row) = tokeira_storage::derive_workflow_dispatch(state, *shard_id)
+                        && !row.sticky
+                        && let Some(task) = source.resolve(&row).await?
+                        && let Some(key) = sample_key_from_queue(&task.queue)
+                    {
+                        *backlog.entry(key).or_default() += 1;
+                    }
+                }
+                for delivery in page
+                    .states
+                    .iter()
+                    .flat_map(|state| reconstructible_nexus_deliveries(state, now))
+                {
+                    let Some(endpoint) = self.nexus_registry.resolve(&delivery.endpoint) else {
+                        continue;
+                    };
+                    let EndpointTarget::Worker {
+                        namespace_id,
+                        task_queue,
+                    } = endpoint.target
+                    else {
+                        continue;
+                    };
+                    let key = WorkerComputeQueueKey {
+                        namespace_id,
+                        deployment_name: tokeira_types::DeploymentId(
+                            delivery.version.deployment_name,
+                        ),
+                        build_id: tokeira_types::BuildId(delivery.version.build_id),
+                        task_type: WorkerComputeTaskType::Nexus,
+                        task_queue,
+                    };
+                    nexus_reconstructed
+                        .entry(key)
+                        .and_modify(|count| *count = count.saturating_add(1))
+                        .or_insert(1);
+                }
+                match page.next {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
             }
         }
         for (key, reconstructed) in nexus_reconstructed {

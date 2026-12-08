@@ -27,9 +27,12 @@
 //! (Requirement 11.6) — because a retry has already moved the attempt on and the
 //! validate-then-drop gate would have reaped its timer.
 
-use tokeira_chasm::{ChasmError, MutableContext, Task, TaskKind};
+use prost::Message as _;
+use tokeira_chasm::{ChasmError, MutableContext, Task, TaskKind, TaskOutcome};
+use tokeira_proto::failure::{Failure, failure::FailureInfo};
 
 use crate::{
+    callbacks::{self, CallbackAttemptOutcome, CallbackSpec},
     state::{ActivityState, ActivityStatus},
     tasks::{
         DISPATCH_TASK_ID, DispatchTask, HEARTBEAT_TASK_ID, HeartbeatTimer,
@@ -37,6 +40,44 @@ use crate::{
         ScheduleToCloseTimer, ScheduleToStartTimer, StartToCloseTimer,
     },
 };
+
+/// Translate the durable activity outcome for an Internal callback. The result
+/// and failure remain opaque Temporal bytes; active states have no outcome.
+/// Missing or malformed timeout failure metadata yields the Unspecified type (0).
+pub fn terminal_outcome(state: &ActivityState) -> Option<TaskOutcome> {
+    match state.status() {
+        ActivityStatus::Completed => Some(TaskOutcome::Completed {
+            payload: state.result.clone(),
+        }),
+        ActivityStatus::Failed => Some(TaskOutcome::Failed {
+            failure: if state.failure_payload.is_empty() {
+                Failure {
+                    message: state.failure.clone(),
+                    ..Default::default()
+                }
+                .encode_to_vec()
+            } else {
+                state.failure_payload.clone()
+            },
+            retryable: false,
+        }),
+        ActivityStatus::Canceled => Some(TaskOutcome::Canceled {
+            details: state.canceled_details.clone(),
+        }),
+        ActivityStatus::Terminated => Some(TaskOutcome::Terminated),
+        ActivityStatus::TimedOut => {
+            let timeout_type = Failure::decode(state.failure_payload.as_slice())
+                .ok()
+                .and_then(|failure| match failure.failure_info {
+                    Some(FailureInfo::TimeoutFailureInfo(info)) => Some(info.timeout_type),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            Some(TaskOutcome::TimedOut { timeout_type })
+        }
+        _ => None,
+    }
+}
 
 /// The kind of timeout a [`ActivityEvent::TimedOut`] records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +110,28 @@ impl TimeoutType {
 /// needs; richer provenance (worker identity, deployment) rides later.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActivityEvent {
+    /// Attach callbacks before completion; Internal targets are executor-only at
+    /// the edge, since this pure component cannot identify the caller (decision D2).
+    CallbacksAttached {
+        /// Seeds `<request_id>-<index>` identities for idempotent upsert.
+        request_id: String,
+        /// Destinations in attach order; the component assigns state and time.
+        callbacks: Vec<CallbackSpec>,
+        /// Caller-supplied cap, including existing ids before upsert.
+        max_callbacks: usize,
+    },
+    /// Record one delivery result while preserving the activity's terminal status.
+    CallbackAttempted {
+        /// Attached callback identity.
+        id: String,
+        /// Classified delivery result with any retry deadline supplied by the executor.
+        outcome: CallbackAttemptOutcome,
+    },
+    /// Finish callback backoff and stage another delivery with the new attempt fence.
+    CallbackRetryDue {
+        /// Attached callback identity.
+        id: String,
+    },
     /// Initial scheduling (begins attempt 1).
     Scheduled,
     /// Retry after a failed attempt (begins the next attempt).
@@ -173,6 +236,9 @@ impl ActivityEvent {
     /// A short stable name for the event, used in [`ChasmError::IllegalTransition`].
     fn name(&self) -> &'static str {
         match self {
+            ActivityEvent::CallbacksAttached { .. } => "CallbacksAttached",
+            ActivityEvent::CallbackAttempted { .. } => "CallbackAttempted",
+            ActivityEvent::CallbackRetryDue { .. } => "CallbackRetryDue",
             ActivityEvent::Scheduled => "Scheduled",
             ActivityEvent::Rescheduled { .. } => "Rescheduled",
             ActivityEvent::Started { .. } => "Started",
@@ -195,6 +261,12 @@ pub fn legal_target(from: ActivityStatus, event: &ActivityEvent) -> Option<Activ
     let legal =
         |allowed: &[ActivityStatus], to: ActivityStatus| allowed.contains(&from).then_some(to);
     match event {
+        ActivityEvent::CallbacksAttached { .. } => {
+            legal(&[Unspecified, Scheduled, Started, CancelRequested], from)
+        }
+        ActivityEvent::CallbackAttempted { .. } | ActivityEvent::CallbackRetryDue { .. } => {
+            Some(from)
+        }
         ActivityEvent::Scheduled => legal(&[Unspecified], Scheduled),
         ActivityEvent::Rescheduled { .. } => legal(&[Started], Scheduled),
         ActivityEvent::Started { .. } => legal(&[Scheduled], Started),
@@ -223,14 +295,27 @@ pub fn legal_target(from: ActivityStatus, event: &ActivityEvent) -> Option<Activ
 ///   returning `Ok(())` (Requirement 11.6).
 /// - On `Scheduled`/`Rescheduled` the dispatch task and the relevant pure timers
 ///   are scheduled; on `Started` the start-to-close and heartbeat timers are
-///   scheduled. Terminal transitions schedule nothing; validate-then-drop reaps the
-///   outstanding timers.
+///   scheduled. Terminal transitions stage standby callbacks and validate-then-drop
+///   reaps the outstanding activity timers. Callback bookkeeping preserves activity status.
 pub fn apply(
     state: &mut ActivityState,
     event: ActivityEvent,
     ctx: &mut dyn MutableContext,
 ) -> Result<(), ChasmError> {
     let from = state.status();
+
+    if let ActivityEvent::CallbacksAttached { callbacks, .. } = &event {
+        // Empty attachment precedes the closed check upstream, including on a
+        // closed activity (chasm/lib/activity/activity.go:435–441 @ v1.32.0).
+        if callbacks.is_empty() {
+            return Ok(());
+        }
+        if from.is_terminal() {
+            return Err(ChasmError::FailedPrecondition(
+                "cannot attach callbacks to a closed activity".to_owned(),
+            ));
+        }
+    }
 
     // Stamp fence: a timeout for a superseded attempt is a no-op (Requirement 11.6).
     if let ActivityEvent::TimedOut { stamp, .. } = &event
@@ -246,6 +331,17 @@ pub fn apply(
 
     let now = ctx.now_unix_nanos();
     match &event {
+        ActivityEvent::CallbacksAttached {
+            request_id,
+            callbacks,
+            max_callbacks,
+        } => {
+            callbacks::attach(state, request_id, callbacks, *max_callbacks, now)?;
+        }
+        ActivityEvent::CallbackAttempted { id, outcome } => {
+            callbacks::record_attempt(state, id, outcome, ctx, now)?
+        }
+        ActivityEvent::CallbackRetryDue { id } => callbacks::retry_due(state, id, ctx)?,
         ActivityEvent::Scheduled => {
             state.attempt += 1;
             state.stamp += 1;
@@ -269,7 +365,7 @@ pub fn apply(
             // echo stay pinned to it (`activity.go:537,686 @ v1.31.0`;
             // `TransitionRescheduled` does not re-add the schedule-to-close timer).
             // The per-attempt anchor is the retry's start time.
-            let retry_scheduled = now + *interval_nanos;
+            let retry_scheduled = crate::timeouts::deadline_after_nanos(now, *interval_nanos);
             state.attempt_scheduled_time_nanos = retry_scheduled;
             state.last_attempt_complete_time_nanos = now;
             state.current_retry_interval_nanos = *interval_nanos;
@@ -306,7 +402,10 @@ pub fn apply(
                     START_TO_CLOSE_TASK_ID,
                     &StartToCloseTimer {
                         stamp: state.stamp,
-                        fire_at_nanos: started + state.start_to_close_nanos,
+                        fire_at_nanos: crate::timeouts::deadline_after_nanos(
+                            started,
+                            state.start_to_close_nanos,
+                        ),
                     },
                 )?;
             }
@@ -316,7 +415,10 @@ pub fn apply(
                     HEARTBEAT_TASK_ID,
                     &HeartbeatTimer {
                         stamp: state.stamp,
-                        fire_at_nanos: started + state.heartbeat_nanos,
+                        fire_at_nanos: crate::timeouts::deadline_after_nanos(
+                            started,
+                            state.heartbeat_nanos,
+                        ),
                     },
                 )?;
             }
@@ -368,20 +470,25 @@ pub fn apply(
             state.terminate_request_id = request_id.clone();
             state.terminate_identity = identity.clone();
         }
-        // Record the latest heartbeat details and time; status is unchanged (the
-        // `to == from` target above), so the attempt is untouched. The heartbeat
-        // does NOT schedule a fresh pure timer: the heartbeat-timeout deadline is
-        // re-derived from `max(last_heartbeat, started)` by the runtime sweeper
-        // (`timeouts::due_timeout`), so pushing `last_heartbeat_time_nanos` out is
-        // what keeps the activity alive between heartbeats. Re-deriving (rather than
-        // arming a new per-heartbeat task) keeps the node outbox bounded — a long
-        // run of heartbeats does not accumulate timer tasks. This mirrors the v1.31.0
-        // *effect* (`activity.go:577-585` re-anchors the heartbeat timeout), with the
-        // anchor carried on state instead of on a fresh task (a deliberate
-        // history-is-authority simplification; the timer is a derived effect).
+        // Persist a replacement deadline so restart recovery needs only the
+        // outbox. At close, validation drops timers anchored before this heartbeat
+        // (`activity.go:576-585`, `activity_tasks.go:236-247 @ v1.31.0`).
         ActivityEvent::Heartbeat { details } => {
             state.last_heartbeat_details = details.clone();
             state.last_heartbeat_time_nanos = now;
+            if state.heartbeat_nanos > 0 {
+                schedule_pure(
+                    ctx,
+                    HEARTBEAT_TASK_ID,
+                    &HeartbeatTimer {
+                        stamp: state.stamp,
+                        fire_at_nanos: crate::timeouts::deadline_after_nanos(
+                            now,
+                            state.heartbeat_nanos,
+                        ),
+                    },
+                )?;
+            }
         }
         ActivityEvent::TimedOut {
             timeout_type,
@@ -391,7 +498,7 @@ pub fn apply(
             // `FailureReasonActivityTimeout = "activity %v timeout"`
             // (`common/util.go:95 @ v1.31.0`) with the timeout type's enum name.
             state.failure = format!("activity {} timeout", timeout_type.as_str());
-            // The edge supplies the structured `Failure` (with `TimeoutFailureInfo`);
+            // The timeout event supplies the structured `Failure` (with `TimeoutFailureInfo`);
             // store it so the describe/poll outcome round-trips the timeout type.
             if !failure_payload.is_empty() {
                 state.failure_payload = failure_payload.clone();
@@ -400,11 +507,16 @@ pub fn apply(
     }
 
     state.set_status(to);
+    if to.is_terminal() {
+        callbacks::schedule_standby(state, ctx)?;
+    }
     // Record the close time on the first terminal transition (`now` is the
     // transition's logical clock). This persists it on the node so the visibility
     // snapshot's close time is recomputable from state alone — the repair scanner's
     // precondition (Req 10.11).
-    if to.is_terminal() && state.close_time_nanos == 0 {
+    // Delivery bookkeeping must not move the activity's close time, even if its
+    // original terminal transition used the injected clock's zero value.
+    if to.is_terminal() && !from.is_terminal() && state.close_time_nanos == 0 {
         state.close_time_nanos = now;
     }
     Ok(())
@@ -432,7 +544,10 @@ fn schedule_attempt_timers(
             SCHEDULE_TO_START_TASK_ID,
             &ScheduleToStartTimer {
                 stamp: state.stamp,
-                fire_at_nanos: anchor + state.schedule_to_start_nanos,
+                fire_at_nanos: crate::timeouts::deadline_after_nanos(
+                    anchor,
+                    state.schedule_to_start_nanos,
+                ),
             },
         )?;
     }
@@ -442,7 +557,10 @@ fn schedule_attempt_timers(
             SCHEDULE_TO_CLOSE_TASK_ID,
             &ScheduleToCloseTimer {
                 stamp: state.stamp,
-                fire_at_nanos: state.scheduled_time_nanos + state.schedule_to_close_nanos,
+                fire_at_nanos: crate::timeouts::deadline_after_nanos(
+                    state.scheduled_time_nanos,
+                    state.schedule_to_close_nanos,
+                ),
             },
         )?;
     }
@@ -489,8 +607,97 @@ mod tests {
     use super::*;
     use tokeira_chasm::{Context, ExecutionInfo, ExecutionKey};
 
-    /// Decode a postcard-encoded task payload (test-only; the runtime will use the
-    /// validators directly once wired).
+    #[test]
+    fn terminal_outcomes_preserve_each_durable_result() {
+        let failure = Failure {
+            message: "failed".into(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut state = ActivityState {
+            result: vec![1],
+            failure: "fallback".into(),
+            failure_payload: failure.clone(),
+            canceled_details: vec![2],
+            ..Default::default()
+        };
+        for (status, outcome) in [
+            (
+                ActivityStatus::Completed,
+                TaskOutcome::Completed { payload: vec![1] },
+            ),
+            (
+                ActivityStatus::Failed,
+                TaskOutcome::Failed {
+                    failure,
+                    retryable: false,
+                },
+            ),
+            (
+                ActivityStatus::Canceled,
+                TaskOutcome::Canceled { details: vec![2] },
+            ),
+            (ActivityStatus::Terminated, TaskOutcome::Terminated),
+        ] {
+            state.set_status(status);
+            assert_eq!(terminal_outcome(&state), Some(outcome));
+        }
+        state.set_status(ActivityStatus::TimedOut);
+        for timeout_type in 0..=4 {
+            state.failure_payload = Failure {
+                failure_info: Some(FailureInfo::TimeoutFailureInfo(
+                    tokeira_proto::failure::TimeoutFailureInfo {
+                        timeout_type,
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            assert_eq!(
+                terminal_outcome(&state),
+                Some(TaskOutcome::TimedOut { timeout_type })
+            );
+        }
+        state.set_status(ActivityStatus::Failed);
+        state.failure_payload.clear();
+        assert_eq!(
+            terminal_outcome(&state),
+            Some(TaskOutcome::Failed {
+                failure: Failure {
+                    message: "fallback".into(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+                retryable: false,
+            })
+        );
+        for status in [
+            ActivityStatus::Unspecified,
+            ActivityStatus::Scheduled,
+            ActivityStatus::Started,
+            ActivityStatus::CancelRequested,
+        ] {
+            state.set_status(status);
+            assert_eq!(terminal_outcome(&state), None);
+        }
+    }
+
+    fn apply(
+        state: &mut ActivityState,
+        event: ActivityEvent,
+        ctx: &mut dyn MutableContext,
+    ) -> Result<(), ChasmError> {
+        let result = super::apply(state, event, ctx);
+        assert!(state.callbacks.is_empty());
+        assert_eq!(
+            crate::lifecycle_of(state),
+            crate::lifecycle_for(state.status())
+        );
+        result
+    }
+
+    /// Decode a scheduled task for assertions without executing its handler.
     fn decode_task<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ChasmError> {
         postcard::from_bytes(bytes).map_err(|e| ChasmError::Validation(format!("decode task: {e}")))
     }
@@ -525,6 +732,7 @@ mod tests {
     }
 
     impl MutableContext for TestCtx {
+        fn resolve_task(&mut self, _id: tokeira_chasm::TaskId) {}
         fn add_task(
             &mut self,
             kind: TaskKind,

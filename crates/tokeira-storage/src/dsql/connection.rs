@@ -8,6 +8,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    future::Future,
     sync::{
         Arc, Mutex, RwLock as StdRwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -17,22 +18,24 @@ use std::{
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection, Postgres, Transaction};
 use tokeira_observability::DbClassLabel;
 use tokio::{
     sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore},
     task::JoinHandle,
 };
 
-use crate::{ConnectionDirector, DbClass, metrics};
+use crate::{ConnectionDirector, DbClass, PersistenceCapacityExhausted, metrics};
 
 use super::{
-    DsqlPoolConfig, Reservoir, ReservoirEntry, ReturnedConnection,
+    DsqlPoolConfig, MIN_TARGET, Reservoir, ReservoirEntry, ReservoirError, ReturnedConnection,
     config::ReservoirConfig,
     connection_coordinator::EmbeddedConnectionCoordinator,
     control_lease::{OwnershipAdmissionGate, OwnershipAdmissionPermit, OwnershipAdmissionState},
     embedded_reservoir,
     embedded_reservoir::EmbeddedReservoir,
+    operation::{BrokenFlag, note_checkout},
+    reservoir::LiveCharge,
 };
 
 const LEAK_SUSPECT_AFTER: StdDuration = StdDuration::from_secs(30);
@@ -40,6 +43,9 @@ const LEAK_SCAN_INTERVAL: StdDuration = StdDuration::from_secs(5);
 const EMBEDDED_SHUTDOWN_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 const CLASS_BUDGET_PRESSURE_AFTER: StdDuration = StdDuration::from_secs(5);
 const CLASS_BUDGET_WARNING_COOLDOWN: StdDuration = StdDuration::from_secs(60);
+
+#[cfg(test)]
+mod transaction_tests;
 
 #[derive(Debug, Default)]
 struct ClassPressure {
@@ -202,13 +208,46 @@ impl ClassBudgets {
         result
     }
 
-    /// Replace allocations while preserving old permits, waiters, and cooldowns.
+    /// Change each class's allocation in place, preserving permits already
+    /// held, waiters, and cooldowns.
+    ///
+    /// A raised allocation adds permits at once. A lowered one forgets the
+    /// permits that are free and collects the rest as their holders release
+    /// them: a task waits for those permits on the class's own semaphore and
+    /// forgets them. Tokio's semaphore serves waiters in order, so callers
+    /// that arrive after the change queue behind that task, and the permits in
+    /// use fall to the new allocation as work completes. Replacing the
+    /// semaphores instead would admit a fresh allocation alongside every
+    /// permit still held, so after a directive lowered the target, more
+    /// callers could be admitted than the node has connections.
     pub async fn reconfigure(&self, allocations: &HashMap<DbClass, usize>) -> Result<()> {
         let total_budget = validate_allocations(allocations)?;
-        let mut budgets = self.budgets.write().await;
-        *budgets = build_budget_map(allocations);
+        let budgets = self.budgets.write().await;
         let mut totals = self.totals.write().await;
-        *totals = allocations.clone();
+        for class in all_classes() {
+            let (Some(semaphore), Some(current)) = (budgets.get(&class), totals.get_mut(&class))
+            else {
+                bail!("missing budget for class {class:?}");
+            };
+            let wanted = allocations[&class];
+            if wanted > *current {
+                semaphore.add_permits(wanted - *current);
+            } else if wanted < *current {
+                let excess = *current - wanted;
+                let outstanding = excess - semaphore.forget_permits(excess);
+                if outstanding > 0 {
+                    let semaphore = Arc::clone(semaphore);
+                    let outstanding = u32::try_from(outstanding).unwrap_or(u32::MAX);
+                    tokio::spawn(async move {
+                        // A closed semaphore (shutdown) ends the collection.
+                        if let Ok(permits) = semaphore.acquire_many_owned(outstanding).await {
+                            permits.forget();
+                        }
+                    });
+                }
+            }
+            *current = wanted;
+        }
         self.total_budget.store(total_budget, Ordering::Release);
         drop(totals);
         drop(budgets);
@@ -308,6 +347,27 @@ impl ReservoirController {
             Self::Embedded(reservoir) => reservoir.config().target_ready,
         }
     }
+
+    /// The operator's configured warm-connection target, which a controller
+    /// budget can lower but never raise (`Reservoir::reconfigure_target`).
+    fn configured_target(&self) -> usize {
+        match self {
+            Self::Distributed(reservoir) => reservoir.config().target_ready,
+            Self::Embedded(reservoir) => reservoir.config().target_ready,
+        }
+    }
+}
+
+/// A connection budget directive as the reservoir applies it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConnectionBudget {
+    /// This node's share of the cluster's connection rate, which its fallback
+    /// limiter admits at while DynamoDB fails.
+    pub rate_per_second: f64,
+    /// This node's share of the cluster's connections.
+    pub capacity: u64,
+    /// An absolute ceiling on this node's reservoir from the controller.
+    pub max_reservoir_size: u32,
 }
 
 #[derive(Debug)]
@@ -324,8 +384,9 @@ pub struct DsqlConnectionDirector {
     /// established immediate-checkout behavior.
     accepting: AtomicBool,
     admission_lock: AsyncMutex<()>,
-    /// Managed embedded ownership admission. Distributed mode never installs
-    /// this gate and therefore retains its established acquisition path.
+    /// Owner admission: the managed embedded engine's claim, or a distributed
+    /// node's single-node claim when it has no controller. A director with no
+    /// gate keeps its established acquisition path.
     ownership_gate: StdRwLock<Option<OwnershipAdmissionGate>>,
     /// Tracks long-lived checkouts without using stack traces or raw call-site
     /// strings as labels. The call-site dimension is derived from `DbClass`.
@@ -339,7 +400,9 @@ impl DsqlConnectionDirector {
     /// Start the background connection reservoir and class-budget controller.
     pub fn start(config: DsqlPoolConfig, reservoir: Reservoir) -> Result<Self> {
         let reservoir = Arc::new(ReservoirController::Distributed(reservoir));
-        let class_budgets = Arc::new(ClassBudgets::new(&default_allocations(&config.reservoir))?);
+        let class_budgets = Arc::new(ClassBudgets::new(&default_allocations(
+            config.reservoir.target_ready,
+        ))?);
         let in_flight = Arc::new(AtomicUsize::new(0));
         let in_flight_changed = Arc::new(Notify::new());
         let leak_tracker = Arc::new(CheckoutLeakTracker::default());
@@ -369,7 +432,9 @@ impl DsqlConnectionDirector {
         reservoir: EmbeddedReservoir,
     ) -> Result<Self> {
         let reservoir = Arc::new(ReservoirController::Embedded(reservoir));
-        let class_budgets = Arc::new(ClassBudgets::new(&default_allocations(config))?);
+        let class_budgets = Arc::new(ClassBudgets::new(&default_allocations(
+            config.target_ready,
+        ))?);
         let in_flight = Arc::new(AtomicUsize::new(0));
         let in_flight_changed = Arc::new(Notify::new());
         let leak_tracker = Arc::new(CheckoutLeakTracker::default());
@@ -400,26 +465,45 @@ impl DsqlConnectionDirector {
         self.class_budgets.reconfigure(allocations).await
     }
 
-    /// Apply a placement-controller connection budget to the reservoir: cap
-    /// the warm target at `min(configured target_ready, max_reservoir_size)`
-    /// and retire idle connections above it. Returns how many were retired.
+    /// Apply a placement-controller connection budget and return the target
+    /// applied: `min(configured target_ready, max_reservoir_size, capacity)`,
+    /// at least [`MIN_TARGET`].
+    ///
+    /// Idle connections above the target retire now and checked-out ones as
+    /// they come back; the class budgets are recomputed from the target, so
+    /// admitted callers never outnumber the connections the node may hold;
+    /// and the directive's rate share becomes the fallback limiter's rate.
     ///
     /// A directive can only lower the target, never raise it above the
     /// operator's configuration; the cluster-wide share is a ceiling on this
-    /// node, not a licence to exceed local limits. Only the distributed
-    /// reservoir is budgeted: the embedded engine never joins a placement
-    /// controller, so a directive reaching an embedded director is a wiring
-    /// error and is reported as one.
-    pub fn apply_connection_budget(&self, max_reservoir_size: u32) -> Result<usize> {
+    /// node, not a licence to exceed local limits. The controller divides the
+    /// cluster's connections among the nodes it budgets, so their targets sum
+    /// to at most its budget. Only the distributed reservoir is budgeted: the
+    /// embedded engine never joins a placement controller, so a directive
+    /// reaching an embedded director is a wiring error and is reported as one.
+    pub async fn apply_connection_budget(&self, budget: ConnectionBudget) -> Result<usize> {
         let ReservoirController::Distributed(reservoir) = self.reservoir.as_ref() else {
             bail!("connection budgets apply only to the distributed DSQL reservoir");
         };
-        let target = usize::try_from(max_reservoir_size)
+        let requested = usize::try_from(budget.max_reservoir_size)
             .unwrap_or(usize::MAX)
-            .min(reservoir.config().target_ready)
-            .max(1);
-        reservoir.reconfigure_target(u32::try_from(target).unwrap_or(u32::MAX));
-        Ok(reservoir.retire_excess(u32::try_from(target).unwrap_or(u32::MAX)))
+            .min(usize::try_from(budget.capacity).unwrap_or(usize::MAX));
+        let (retired, target) = reservoir.reconfigure_target(requested);
+        self.class_budgets
+            .reconfigure(&default_allocations(target))
+            .await?;
+        reservoir
+            .limiter()
+            .set_fallback_rate(budget.rate_per_second);
+        tracing::debug!(
+            rate_per_second = budget.rate_per_second,
+            capacity = budget.capacity,
+            max_reservoir_size = budget.max_reservoir_size,
+            reservoir_target = target,
+            retired,
+            "applied a connection budget to the DSQL reservoir"
+        );
+        Ok(target)
     }
 
     /// Warm connections available for immediate checkout, reported to the
@@ -433,44 +517,58 @@ impl DsqlConnectionDirector {
         self.reservoir.target_ready()
     }
 
-    /// Install the singleton-owner gate on an embedded director exactly once.
+    /// The most commits this director can ever admit at once: the `Commit`
+    /// class allocation at the configured target.
     ///
-    /// The shared gate makes loss of the DSQL owner claim close both the
-    /// in-process RPC boundary and subsequent physical connection checkouts.
+    /// Controller budgets only lower the live target, and the class budgets
+    /// follow it, so the live `Commit` allocation never exceeds this value.
+    /// It is fixed for the director's life, which lets callers size
+    /// structures once; the live permit count still gates every commit.
+    pub fn commit_concurrency_ceiling(&self) -> usize {
+        commit_allocation(self.reservoir.configured_target())
+    }
+
+    /// Install the singleton-owner gate on the director exactly once.
+    ///
+    /// The shared gate makes loss of the DSQL owner claim close subsequent
+    /// physical connection checkouts, and for the embedded engine its
+    /// in-process RPC boundary too. The embedded director and the coordinated
+    /// reservoir's director honour it the same way.
     pub fn install_ownership_gate(&self, gate: OwnershipAdmissionGate) -> Result<()> {
-        if !matches!(self.reservoir.as_ref(), ReservoirController::Embedded(_)) {
-            bail!("ownership admission is available only for embedded DSQL");
-        }
         let mut installed = self
             .ownership_gate
             .write()
-            .expect("embedded ownership gate lock poisoned");
+            .expect("DSQL ownership gate lock poisoned");
         if installed.is_some() {
-            bail!("embedded DSQL ownership admission is already installed");
+            bail!("DSQL ownership admission is already installed");
         }
         *installed = Some(gate);
         Ok(())
     }
 
-    /// Acquire the control connection needed to conditionally release the
-    /// owner claim after ordinary ownership admission has closed.
+    /// Acquire a control connection past the owner gate, for the owner
+    /// claim's own renewals and its conditional release once ordinary
+    /// admission has closed.
     ///
-    /// This narrow shutdown seam bypasses only the owner gate. Director
-    /// shutdown admission and every class/physical pool bound still apply.
+    /// This narrow seam bypasses only the owner gate. Director shutdown
+    /// admission and every class/physical pool bound still apply.
     pub async fn acquire_shutdown_control(&self) -> Result<DsqlPermit> {
-        let ReservoirController::Embedded(reservoir) = self.reservoir.as_ref() else {
-            bail!("shutdown control acquisition is available only for embedded DSQL");
-        };
-        self.acquire_embedded(DbClass::Control, reservoir, false)
-            .await
+        match self.reservoir.as_ref() {
+            ReservoirController::Distributed(reservoir) => {
+                self.acquire_distributed(DbClass::Control, reservoir, false)
+                    .await
+            }
+            ReservoirController::Embedded(reservoir) => {
+                self.acquire_embedded(DbClass::Control, reservoir, false)
+                    .await
+            }
+        }
     }
 
     pub async fn shutdown(&self) -> Result<()> {
         match self.reservoir.as_ref() {
             ReservoirController::Distributed(reservoir) => {
-                // Preserve the pre-embedded distributed shutdown path exactly:
-                // stop diagnostics, then let the original reservoir release its
-                // DynamoDB slot blocks.
+                // Stop diagnostics, then the reservoir's background tasks.
                 self.reporter_handle.abort();
                 self.leak_detector_handle.abort();
                 reservoir.shutdown().await
@@ -542,7 +640,7 @@ impl ConnectionDirector for DsqlConnectionDirector {
     async fn acquire(&self, class: DbClass) -> Result<DsqlPermit> {
         match self.reservoir.as_ref() {
             ReservoirController::Distributed(reservoir) => {
-                self.acquire_distributed(class, reservoir).await
+                self.acquire_distributed(class, reservoir, true).await
             }
             ReservoirController::Embedded(reservoir) => {
                 self.acquire_embedded(class, reservoir, true).await
@@ -556,14 +654,45 @@ impl DsqlConnectionDirector {
         &self,
         class: DbClass,
         reservoir: &Reservoir,
+        enforce_ownership: bool,
     ) -> Result<DsqlPermit> {
-        // This is the pre-embedded `tokeirad` acquisition sequence: class
-        // permit, immediate checkout, and the existing slot-block-backed permit.
+        // Class permit, then a checkout bounded by `CHECKOUT_WAIT`. An
+        // installed owner gate admits the checkout first, as on the embedded
+        // path, and holds its admission until the permit drops.
+        let ownership_gate = enforce_ownership
+            .then(|| {
+                self.ownership_gate
+                    .read()
+                    .expect("DSQL ownership gate lock poisoned")
+                    .clone()
+            })
+            .flatten();
+        let ownership_guard = ownership_gate
+            .as_ref()
+            .map(OwnershipAdmissionGate::admit)
+            .transpose()?;
         let started = Instant::now();
         let class_guard = self.class_budgets.acquire(class).await?;
-        let entry = reservoir.checkout()?;
+        // The class permit may have waited while the gate closed: a closed gate
+        // starts no checkout, though the admission it counted drains normally.
+        if ownership_gate
+            .as_ref()
+            .is_some_and(|gate| gate.state() != OwnershipAdmissionState::Open)
+        {
+            bail!("DSQL connection admission is closed");
+        }
+        // A reservoir still empty after `CHECKOUT_WAIT` is backpressure (Req
+        // 12.2): the class permit drops with this frame. The typed context lets
+        // the edge answer as v1.31.0 does when persistence capacity is spent,
+        // and the reservoir error stays underneath for callers that retry on it.
+        let entry = reservoir.checkout().await.map_err(|error| match error {
+            ReservoirError::Empty => {
+                anyhow::Error::new(error).context(PersistenceCapacityExhausted)
+            }
+            ReservoirError::Closed => anyhow::Error::new(error),
+        })?;
         // From this point until `DsqlPermit::drop`, the connection is out of
-        // the ready reservoir but still owns exactly one slot reservation.
+        // the ready reservoir and its live charge travels with the permit.
         let in_flight = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
         metrics::record_dsql_pool_checkout_duration(db_class_label(class), started.elapsed());
         metrics::set_dsql_reservoir_in_flight(in_flight);
@@ -574,10 +703,10 @@ impl DsqlConnectionDirector {
             entry,
             class_guard,
             reservoir.return_sender(),
-            reservoir.slot_manager(),
             Arc::clone(&self.in_flight),
             Arc::clone(&self.leak_tracker),
             leak_checkout,
+            ownership_guard,
         ))
     }
 
@@ -651,12 +780,22 @@ impl Drop for DsqlConnectionDirector {
 #[async_trait]
 pub(crate) trait DsqlConnectionAcquirer: std::fmt::Debug + Send + Sync {
     async fn acquire(&self, class: DbClass) -> Result<DsqlPermit>;
+
+    /// See [`DsqlConnectionDirector::commit_concurrency_ceiling`]. Test
+    /// acquirers have no class budgets and report none.
+    fn commit_concurrency_ceiling(&self) -> Option<usize> {
+        None
+    }
 }
 
 #[async_trait]
 impl DsqlConnectionAcquirer for DsqlConnectionDirector {
     async fn acquire(&self, class: DbClass) -> Result<DsqlPermit> {
         ConnectionDirector::acquire(self, class).await
+    }
+
+    fn commit_concurrency_ceiling(&self) -> Option<usize> {
+        Some(DsqlConnectionDirector::commit_concurrency_ceiling(self))
     }
 }
 
@@ -737,6 +876,9 @@ impl CheckoutLeakTracker {
     }
 }
 
+/// An admitted reservoir connection, returned or retired when the permit drops.
+/// Start transactions through this permit so interrupted startup cannot expose
+/// an untracked server transaction to the next borrower.
 #[derive(Debug)]
 pub struct DsqlPermit {
     /// Operation class that consumed this permit.
@@ -751,11 +893,20 @@ pub struct DsqlPermit {
     created_at: std::time::Instant,
     /// Maximum lifetime assigned when the connection was created.
     max_lifetime: std::time::Duration,
-    /// Semaphore permit enforcing operation-class admission.
-    _class_guard: OwnedSemaphorePermit,
-    /// Mode-specific return and slot-accounting path. The distributed variant
-    /// retains the original DynamoDB slot manager; embedded uses only local state.
+    /// Set by a failed operation that left this connection unusable; shared
+    /// with whichever reservoir holds the connection next.
+    broken: BrokenFlag,
+    /// Semaphore permit enforcing operation-class admission. On the
+    /// distributed path it travels back with the connection and is released
+    /// by the return processor, once the connection is checkable-out again;
+    /// see the `reservoir` module.
+    class_guard: Option<OwnedSemaphorePermit>,
+    /// Mode-specific return path.
     reservoir_return: PermitReturn,
+    /// The distributed connection's place in its reservoir's live count. It
+    /// travels back with the connection, or drops with the permit and gives
+    /// the place back; the embedded pool counts through its coordinator.
+    live: Option<LiveCharge>,
     /// Shared in-flight counter owned by the director.
     director_in_flight: Arc<AtomicUsize>,
     in_flight_changed: Option<Arc<Notify>>,
@@ -763,7 +914,7 @@ pub struct DsqlPermit {
     leak_checkout: CheckoutLeak,
     /// Caller-set flag that causes return processing to discard the connection.
     marked_bad: bool,
-    /// Managed embedded owner admission held for the checkout lifetime.
+    /// Owner admission held for the checkout lifetime, when a gate is installed.
     _ownership_guard: Option<OwnershipAdmissionPermit>,
 }
 
@@ -771,7 +922,6 @@ pub struct DsqlPermit {
 enum PermitReturn {
     Distributed {
         sender: tokio::sync::mpsc::UnboundedSender<ReturnedConnection>,
-        slot_manager: Arc<super::SlotBlockManager>,
     },
     Embedded {
         sender: tokio::sync::mpsc::UnboundedSender<embedded_reservoir::ReturnedConnection>,
@@ -780,10 +930,12 @@ enum PermitReturn {
 }
 
 impl PermitReturn {
+    /// Give back the embedded pool's slot for a connection that is not
+    /// returned. A distributed connection's place goes back when its
+    /// [`LiveCharge`] drops, so there is nothing to release here.
     fn release_slot(&self) {
-        match self {
-            Self::Distributed { slot_manager, .. } => slot_manager.release_slot(),
-            Self::Embedded { coordinator, .. } => coordinator.release_slot(),
+        if let Self::Embedded { coordinator, .. } = self {
+            coordinator.release_slot();
         }
     }
 }
@@ -794,27 +946,29 @@ impl DsqlPermit {
         entry: ReservoirEntry,
         class_guard: OwnedSemaphorePermit,
         reservoir_return: tokio::sync::mpsc::UnboundedSender<ReturnedConnection>,
-        slot_manager: Arc<super::SlotBlockManager>,
         director_in_flight: Arc<AtomicUsize>,
         leak_tracker: Arc<CheckoutLeakTracker>,
         leak_checkout: CheckoutLeak,
+        ownership_guard: Option<OwnershipAdmissionPermit>,
     ) -> Self {
+        note_checkout(&entry.broken);
         Self {
             class,
             connection: Some(entry.connection),
             created_at: entry.created_at,
             max_lifetime: entry.max_lifetime,
-            _class_guard: class_guard,
+            broken: entry.broken,
+            class_guard: Some(class_guard),
             reservoir_return: PermitReturn::Distributed {
                 sender: reservoir_return,
-                slot_manager,
             },
+            live: Some(entry.live),
             director_in_flight,
             in_flight_changed: None,
             leak_tracker,
             leak_checkout,
             marked_bad: false,
-            _ownership_guard: None,
+            _ownership_guard: ownership_guard,
         }
     }
 
@@ -832,16 +986,19 @@ impl DsqlPermit {
         leak_checkout: CheckoutLeak,
         ownership_guard: Option<OwnershipAdmissionPermit>,
     ) -> Self {
+        note_checkout(&entry.broken);
         Self {
             class,
             connection: Some(entry.connection),
             created_at: entry.created_at,
             max_lifetime: entry.max_lifetime,
-            _class_guard: class_guard,
+            broken: entry.broken,
+            class_guard: Some(class_guard),
             reservoir_return: PermitReturn::Embedded {
                 sender: reservoir_return,
                 coordinator,
             },
+            live: None,
             director_in_flight,
             in_flight_changed: Some(in_flight_changed),
             leak_tracker,
@@ -851,6 +1008,9 @@ impl DsqlPermit {
         }
     }
 
+    /// Borrow the connection for statements outside a new transaction.
+    /// Use [`Self::begin`] or [`Self::begin_read_only`] for transaction startup;
+    /// starting through the raw connection bypasses cancellation retirement.
     pub fn connection(&mut self) -> Result<&mut PgConnection> {
         let Some(connection) = self.connection.as_mut() else {
             bail!("DSQL permit connection already returned");
@@ -858,12 +1018,55 @@ impl DsqlPermit {
         Ok(&mut *connection)
     }
 
+    /// Start a write transaction, retiring this connection if startup fails or
+    /// is cancelled. A returned transaction retains SQLx's rollback-on-drop.
+    #[allow(clippy::disallowed_methods)] // The permit guards this raw start against cancellation.
+    pub async fn begin(&mut self) -> Result<Transaction<'_, Postgres>> {
+        let connection = self
+            .connection
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("DSQL permit connection already returned"))?;
+        Ok(guard_transaction_start(&mut self.marked_bad, connection.begin()).await?)
+    }
+
+    /// Start a repeatable-read, read-only snapshot with the same cancellation
+    /// retirement guarantee as [`Self::begin`].
+    #[allow(clippy::disallowed_methods)] // The permit guards this raw start against cancellation.
+    pub async fn begin_read_only(&mut self) -> Result<Transaction<'_, Postgres>> {
+        let connection = self
+            .connection
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("DSQL permit connection already returned"))?;
+        Ok(guard_transaction_start(
+            &mut self.marked_bad,
+            connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"),
+        )
+        .await?)
+    }
+
+    /// Retire this connection through the existing return path, even if a later
+    /// statement succeeds. The slot remains owned until retirement.
     pub fn mark_bad(&mut self) {
         // Consumers call this when SQL usage indicates the connection should
         // not be reused. The actual discard happens in `Drop`/return
         // processing so callers keep a simple RAII API.
         self.marked_bad = true;
     }
+}
+
+async fn guard_transaction_start<T, E>(
+    marked_bad: &mut bool,
+    start: impl Future<Output = std::result::Result<T, E>>,
+) -> std::result::Result<T, E> {
+    // SQLx 0.9.0 postgres/transaction.rs records transaction depth only after
+    // BEGIN completes. Its cancellation rollback is a no-op at depth zero, so
+    // an interrupted BEGIN can leave server state SQLx cannot roll back. Mark
+    // before polling, and restore only on success; Drop/return still does no I/O.
+    let previously_bad = *marked_bad;
+    *marked_bad = true;
+    let transaction = start.await?;
+    *marked_bad = previously_bad;
+    Ok(transaction)
 }
 
 impl Drop for DsqlPermit {
@@ -881,14 +1084,22 @@ impl Drop for DsqlPermit {
         if let Some(connection) = self.connection.take() {
             if self.created_at.elapsed() <= self.max_lifetime {
                 let return_failed = match &self.reservoir_return {
-                    PermitReturn::Distributed { sender, .. } => sender
+                    // A closed channel hands the returned connection back in
+                    // the error, which drops here with its live charge.
+                    PermitReturn::Distributed { sender } => sender
                         .send(ReturnedConnection {
                             entry: ReservoirEntry {
                                 connection,
                                 created_at: self.created_at,
                                 max_lifetime: self.max_lifetime,
+                                broken: self.broken.clone(),
+                                live: self
+                                    .live
+                                    .take()
+                                    .expect("a distributed checkout carries its live charge"),
                             },
                             marked_bad: self.marked_bad,
+                            class_permit: self.class_guard.take(),
                         })
                         .is_err(),
                     PermitReturn::Embedded { sender, .. } => sender
@@ -897,6 +1108,7 @@ impl Drop for DsqlPermit {
                                 connection,
                                 created_at: self.created_at,
                                 max_lifetime: self.max_lifetime,
+                                broken: self.broken.clone(),
                             },
                             marked_bad: self.marked_bad,
                         })
@@ -998,16 +1210,17 @@ fn build_budget_map(allocations: &HashMap<DbClass, usize>) -> HashMap<DbClass, A
         .collect()
 }
 
-/// Compute default per-class allocations that sum exactly to `target_ready`.
+/// Compute default per-class allocations that sum exactly to `target`, or to
+/// [`MIN_TARGET`] for a smaller one.
 ///
 /// Priority ratios: Control 10%, Commit 50%, Read 20%, Projection 10%,
 /// Maintenance gets the remainder. Each class gets at least 1 permit.
-fn default_allocations(config: &ReservoirConfig) -> HashMap<DbClass, usize> {
-    let total = config.target_ready.max(5);
+fn default_allocations(target: usize) -> HashMap<DbClass, usize> {
+    let total = target.max(MIN_TARGET);
     // Allocate one permit to every class first, then distribute the remaining
     // capacity by priority. This preserves liveness for maintenance/control
     // while biasing the pool toward commit throughput.
-    let remaining = total - 5;
+    let remaining = total - MIN_TARGET;
     let control = 1 + remaining / 10;
     let commit = 1 + remaining / 2;
     let read = 1 + remaining / 5;
@@ -1022,6 +1235,14 @@ fn default_allocations(config: &ReservoirConfig) -> HashMap<DbClass, usize> {
     allocations.insert(DbClass::Projection, projection);
     allocations.insert(DbClass::Maintenance, maintenance);
     allocations
+}
+
+/// The `Commit` share of [`default_allocations`] for `target`.
+fn commit_allocation(target: usize) -> usize {
+    default_allocations(target)
+        .get(&DbClass::Commit)
+        .copied()
+        .expect("default allocations cover every class")
 }
 
 fn all_classes() -> [DbClass; 5] {
@@ -1354,11 +1575,10 @@ mod tests {
             connection: None,
             created_at: std::time::Instant::now(),
             max_lifetime: std::time::Duration::from_secs(60),
-            _class_guard: class_guard,
-            reservoir_return: PermitReturn::Distributed {
-                sender: return_tx,
-                slot_manager: crate::dsql::SlotBlockManager::local_for_tests(1),
-            },
+            broken: BrokenFlag::default(),
+            class_guard: Some(class_guard),
+            reservoir_return: PermitReturn::Distributed { sender: return_tx },
+            live: None,
             director_in_flight: Arc::clone(&in_flight),
             in_flight_changed: None,
             leak_tracker: Arc::clone(&leak_tracker),
@@ -1388,27 +1608,138 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connection_budget_caps_distributed_reservoir_target() {
-        let director = distributed_director(8);
-        assert_eq!(director.reservoir_target(), 8);
+    async fn the_commit_ceiling_is_the_commit_allocation_at_the_configured_target() {
+        let director = Arc::new(distributed_director(50));
+        let ceiling = default_allocations(50)[&DbClass::Commit];
+        assert_eq!(director.commit_concurrency_ceiling(), ceiling);
 
-        assert_eq!(director.apply_connection_budget(3).unwrap(), 0);
-        assert_eq!(director.reservoir_target(), 3);
-        assert_eq!(director.ready_connections(), 0);
+        let repository = crate::dsql::DsqlRunRepository::new(
+            director.clone(),
+            16,
+            16,
+            crate::CurrentExecutionConflictPolicy::Reject,
+            time::Duration::seconds(30),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::RunRepository::commit_concurrency_ceiling(&repository),
+            Some(ceiling)
+        );
+        let shared: Arc<dyn crate::RunRepository> = Arc::new(repository);
+        assert_eq!(
+            crate::RunRepository::commit_concurrency_ceiling(&shared),
+            Some(ceiling)
+        );
+
+        // A controller budget lowers the live allocation, never the ceiling.
+        director
+            .apply_connection_budget(budget(20, 10_000))
+            .await
+            .unwrap();
+        // Nothing holds a permit, so the available count is the allocation.
+        assert_eq!(
+            director
+                .class_budgets
+                .class_available(DbClass::Commit)
+                .await,
+            Some(default_allocations(20)[&DbClass::Commit])
+        );
+        assert_eq!(director.commit_concurrency_ceiling(), ceiling);
+    }
+
+    fn budget(capacity: u64, max_reservoir_size: u32) -> ConnectionBudget {
+        ConnectionBudget {
+            rate_per_second: 1.0,
+            capacity,
+            max_reservoir_size,
+        }
     }
 
     #[tokio::test]
-    async fn connection_budget_never_raises_target_above_configuration() {
+    async fn connection_budget_caps_the_target_at_the_capacity_share() {
+        let director = distributed_director(50);
+        assert_eq!(director.reservoir_target(), 50);
+
+        // The controller's absolute ceiling is the cluster's whole budget; the
+        // node's share is its capacity.
+        assert_eq!(
+            director
+                .apply_connection_budget(budget(20, 10_000))
+                .await
+                .unwrap(),
+            20
+        );
+        assert_eq!(director.reservoir_target(), 20);
+        assert_eq!(director.class_budgets.total_budget(), 20);
+        assert_eq!(
+            director
+                .apply_connection_budget(budget(10_000, 12))
+                .await
+                .unwrap(),
+            12
+        );
+        assert_eq!(director.class_budgets.total_budget(), 12);
+    }
+
+    #[tokio::test]
+    async fn connection_budget_never_raises_target_above_configuration_or_below_one_per_class() {
         let director = distributed_director(8);
 
-        director.apply_connection_budget(3).unwrap();
-        director.apply_connection_budget(100).unwrap();
+        director
+            .apply_connection_budget(budget(6, 6))
+            .await
+            .unwrap();
+        director
+            .apply_connection_budget(budget(100, 100))
+            .await
+            .unwrap();
         assert_eq!(director.reservoir_target(), 8);
+        assert_eq!(director.class_budgets.total_budget(), 8);
 
-        // The expiry reset a runtime applies after a dropped controller
-        // stream: a share of one keeps the node alive at the floor.
-        director.apply_connection_budget(0).unwrap();
-        assert_eq!(director.reservoir_target(), 1);
+        director
+            .apply_connection_budget(budget(0, 0))
+            .await
+            .unwrap();
+        assert_eq!(director.reservoir_target(), MIN_TARGET);
+        assert_eq!(director.class_budgets.total_budget(), MIN_TARGET);
+    }
+
+    #[tokio::test]
+    async fn a_lowered_allocation_collects_permits_as_their_holders_release_them() {
+        let budgets = ClassBudgets::new(&test_allocations(3)).unwrap();
+        let held: Vec<_> = acquire_all(&budgets, DbClass::Commit, 3).await;
+        budgets.reconfigure(&test_allocations(1)).await.unwrap();
+        assert_eq!(budgets.total_budget(), 5);
+
+        // Two of the three held permits are owed back; the next caller waits
+        // until they and its own permit are free.
+        let mut waiter = Box::pin(budgets.acquire(DbClass::Commit));
+        let mut held = held.into_iter();
+        for _ in 0..2 {
+            drop(held.next());
+            tokio::task::yield_now().await;
+            assert!(
+                waiter
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        drop(held.next());
+        let _permit = waiter.await.unwrap();
+        assert_eq!(budgets.class_available(DbClass::Commit).await, Some(0));
+    }
+
+    async fn acquire_all(
+        budgets: &ClassBudgets,
+        class: DbClass,
+        count: usize,
+    ) -> Vec<OwnedSemaphorePermit> {
+        let mut held = Vec::with_capacity(count);
+        for _ in 0..count {
+            held.push(budgets.acquire(class).await.unwrap());
+        }
+        held
     }
 
     #[test]
@@ -1475,15 +1806,42 @@ mod tests {
             prop_assert_eq!(budgets.total_budget(), expected);
         }
 
+        // Feature: dsql-reservoir-redesign, Property 6: Class Budget Sum Invariant
         #[test]
-        fn default_class_budget_sum_invariant(target_ready in 5usize..500) {
-            let config = ReservoirConfig {
-                target_ready,
-                ..ReservoirConfig::default()
-            };
-            let allocations = default_allocations(&config);
-            prop_assert_eq!(allocations.values().sum::<usize>(), target_ready);
-            prop_assert!(allocations.values().all(|permits| *permits >= 1));
+        fn class_budgets_sum_to_the_target_a_directive_applies(
+            configured in MIN_TARGET..500usize,
+            directives in prop::collection::vec((0u64..600, 0u32..600), 1..8),
+        ) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let director = distributed_director(configured);
+                for (capacity, max_reservoir_size) in directives {
+                    let target = director
+                        .apply_connection_budget(budget(capacity, max_reservoir_size))
+                        .await
+                        .unwrap();
+                    let expected = configured
+                        .min(usize::try_from(capacity).unwrap())
+                        .min(usize::try_from(max_reservoir_size).unwrap())
+                        .max(MIN_TARGET);
+                    prop_assert_eq!(target, expected);
+                    prop_assert_eq!(director.reservoir_target(), expected);
+                    prop_assert_eq!(director.class_budgets.total_budget(), expected);
+                    let allocations = default_allocations(target);
+                    prop_assert_eq!(allocations.values().sum::<usize>(), expected);
+                    prop_assert!(allocations.values().all(|permits| *permits >= 1));
+                    for class in all_classes() {
+                        prop_assert_eq!(
+                            director.class_budgets.class_available(class).await,
+                            Some(allocations[&class])
+                        );
+                    }
+                }
+                Ok(())
+            })?;
         }
     }
 }

@@ -11,22 +11,27 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, bail, ensure};
 use serde::{Serialize, de::DeserializeOwned};
-use tokeira_kernel::{ActivityState, TimerState, state::Priority};
-use tokeira_types::{EventPrincipal, Payloads, ProjectionCursor, WorkflowRuleRecord};
+use tokeira_kernel::state::Priority;
+use tokeira_types::{Payloads, WorkflowRuleRecord};
 
-// The hot-state and history-batch envelopes live in the feature-independent
-// `crate::codec` so the in-memory store accounts the History Size with the
-// same bytes; they are re-exported here so DSQL call sites keep one codec path.
+// The hot-state and history-batch envelopes, and the encodings of the rows the
+// paged bulk writes size, live in the feature-independent `crate::codec`: the
+// in-memory store accounts the History Size and DSQL's transaction limits with
+// the same bytes. They are re-exported here so DSQL call sites keep one codec
+// path.
 pub use crate::codec::{
-    BlobFormatError, decode_history_events, decode_workflow_state, encode_history_events,
-    encode_workflow_state, history_batch_encoded_len,
+    BlobFormatError, StateExtensionError, decode_backlog_payload, decode_history_events,
+    decode_history_principals, decode_projection_context, decode_timer_state,
+    decode_workflow_state, encode_backlog_payload, encode_history_events,
+    encode_history_principals, encode_projection_context, encode_timer_state,
+    encode_workflow_state, ensure_contiguous_prefix, history_batch_encoded_len, measured_state_len,
+    reset_history_batches,
 };
 use crate::{
-    BacklogPayload, ProjectionContext, StoredTaskQueueConfig, StoredTaskQueueConfigKind,
+    StoredNamespace, StoredTaskQueueConfig, StoredTaskQueueConfigKind,
     StoredTaskQueueConfigMetadata, StoredWorkerDeployment, WorkerComputeControllerRecord,
 };
 
-const BACKLOG_ENVELOPE_VERSION: u32 = 0x544B_4251;
 const TASK_QUEUE_CONFIG_DOCUMENT_VERSION: u32 = 1;
 
 /// Postcard's encoded empty sequence retained for the locked `projection_log.ops_data` column.
@@ -35,13 +40,6 @@ const TASK_QUEUE_CONFIG_DOCUMENT_VERSION: u32 = 1;
 /// this column `NOT NULL`. Writing the established one-byte representation keeps
 /// new rows compatible without retaining the retired kernel type or its codec.
 pub const LEGACY_EMPTY_PROJECTION_OPS_DATA: &[u8] = &[0];
-
-#[derive(Serialize, serde::Deserialize)]
-struct BacklogEnvelope {
-    version: u32,
-    payload: BacklogPayload,
-    priority: Option<Priority>,
-}
 
 #[derive(Serialize, serde::Deserialize)]
 struct TaskQueueConfigDocument {
@@ -84,75 +82,15 @@ pub fn decode_worker_compute_controller(bytes: &[u8]) -> Result<WorkerComputeCon
     decode(bytes)
 }
 
-/// Serialize the batch-aligned history-principal sidecar.
-pub fn encode_history_principals(principals: &[Option<EventPrincipal>]) -> Result<Vec<u8>> {
-    encode(&principals)
-}
-
-/// Deserialize the batch-aligned history-principal sidecar.
-pub fn decode_history_principals(bytes: &[u8]) -> Result<Vec<Option<EventPrincipal>>> {
-    decode(bytes)
-}
-
-/// Serialize the activity materialization used by timeout sweepers.
-pub fn encode_activity_state(state: &ActivityState) -> Result<Vec<u8>> {
-    encode(state)
-}
-
-/// Deserialize one activity side-table row.
-pub fn decode_activity_state(bytes: &[u8]) -> Result<ActivityState> {
-    decode(bytes)
-}
-
-/// Serialize timer metadata that is not already indexed in `timer_bucket`.
-pub fn encode_timer_state(state: &TimerState) -> Result<Vec<u8>> {
-    encode(state)
-}
-
-/// Deserialize one timer side-table row.
-pub fn decode_timer_state(bytes: &[u8]) -> Result<TimerState> {
-    decode(bytes)
-}
-
-/// Serialize backlog payload and public delivery metadata for the generic backlog table.
-pub fn encode_backlog_payload(
-    payload: &BacklogPayload,
-    priority: Option<&Priority>,
-) -> Result<Vec<u8>> {
-    encode(&BacklogEnvelope {
-        version: BACKLOG_ENVELOPE_VERSION,
-        payload: payload.clone(),
-        priority: priority.cloned(),
-    })
-}
-
-/// Deserialize backlog payload and delivery metadata after a queue drain.
+/// The `activity_dispatch.input_data` every row is written with: an empty payload
+/// list, one byte.
 ///
-/// Before the schema baseline, rows contained a bare [`BacklogPayload`]. The
-/// explicit envelope marker prevents an old enum discriminant from being
-/// mistaken for the new shape, while the fallback keeps a real old byte fixture
-/// readable with default Priority.
-pub fn decode_backlog_payload(bytes: &[u8]) -> Result<(BacklogPayload, Option<Priority>)> {
-    if let Ok(envelope) = decode::<BacklogEnvelope>(bytes)
-        && envelope.version == BACKLOG_ENVELOPE_VERSION
-    {
-        return Ok((envelope.payload, envelope.priority));
-    }
-    decode(bytes).map(|payload| (payload, None))
-}
-
-/// Serialize activity input payloads for `activity_dispatch.input_data`.
-///
-/// This intentionally stores only `Payloads`: row columns already carry the
-/// queue, activity id, attempt, and schedule event id, so duplicating a whole
-/// backlog payload would create two sources of truth.
-pub fn encode_payloads(payloads: &Payloads) -> Result<Vec<u8>> {
-    encode(payloads)
-}
-
-/// Deserialize activity input payloads from `activity_dispatch.input_data`.
-pub fn decode_payloads(bytes: &[u8]) -> Result<Payloads> {
-    decode(bytes)
+/// An activity's input lives only in its ActivityTaskScheduled event
+/// (`activity-inputs-from-history`). The column is `NOT NULL`, so it stays, and no
+/// read selects it, so a row an earlier release wrote, input and all, reads the
+/// same.
+pub fn empty_input_data() -> Result<Vec<u8>> {
+    encode(&Payloads::default())
 }
 
 /// Serialize effective activity dispatch Priority.
@@ -162,26 +100,6 @@ pub fn encode_priority(priority: &Priority) -> Result<Vec<u8>> {
 
 /// Deserialize effective activity dispatch Priority.
 pub fn decode_priority(bytes: &[u8]) -> Result<Priority> {
-    decode(bytes)
-}
-
-/// Serialize projection delivery context for replayable projection records.
-pub fn encode_projection_context(ctx: &ProjectionContext) -> Result<Vec<u8>> {
-    encode(ctx)
-}
-
-/// Deserialize projection delivery context.
-pub fn decode_projection_context(bytes: &[u8]) -> Result<ProjectionContext> {
-    decode(bytes)
-}
-
-/// Serialize projection cursors used by projector checkpoints.
-pub fn encode_projection_cursor(cursor: &ProjectionCursor) -> Result<Vec<u8>> {
-    encode(cursor)
-}
-
-/// Deserialize projection cursors used by projector checkpoints.
-pub fn decode_projection_cursor(bytes: &[u8]) -> Result<ProjectionCursor> {
     decode(bytes)
 }
 
@@ -277,6 +195,16 @@ fn validate_task_queue_config(record: &StoredTaskQueueConfig) -> Result<()> {
     Ok(())
 }
 
+/// Serialize one complete namespace record as the current document version.
+pub fn encode_namespace(record: &StoredNamespace) -> Result<Vec<u8>> {
+    crate::namespace::encode_namespace_document(record)
+}
+
+/// Deserialize and validate one namespace record of either document version.
+pub fn decode_namespace(bytes: &[u8]) -> Result<StoredNamespace> {
+    crate::namespace::decode_namespace_document(bytes)
+}
+
 /// Serialize one namespace Workflow Rule record.
 pub fn encode_workflow_rule(record: &WorkflowRuleRecord) -> Result<Vec<u8>> {
     encode(record)
@@ -291,17 +219,26 @@ pub fn decode_workflow_rule(bytes: &[u8]) -> Result<WorkflowRuleRecord> {
 mod tests {
     use std::collections::BTreeMap;
 
+    use crate::{BacklogPayload, ProjectionContext};
     use proptest::prelude::*;
     use time::OffsetDateTime;
     use tokeira_kernel::{HistoryEvent, HistoryEventKind};
     use tokeira_types::{
-        ArchetypeId, ExecutionStatus, LogicalTaskSeq, Memo, NamespaceId, Payload, ProjectionCursor,
-        RunId, RunKey, SearchAttributes, TaskQueueName, TransitionSeq, VisibilityLifecycleState,
-        WorkflowId, WorkflowType,
+        ArchetypeId, ExecutionStatus, LogicalTaskSeq, Memo, NamespaceId, Payload, RunId, RunKey,
+        SearchAttributes, TaskQueueName, VisibilityLifecycleState, WorkflowId, WorkflowType,
     };
     use uuid::Uuid;
 
     use super::*;
+
+    #[test]
+    fn dispatch_rows_write_an_empty_input_of_one_byte() {
+        assert_eq!(empty_input_data().unwrap(), [0]);
+        assert_eq!(
+            decode::<Payloads>(&empty_input_data().unwrap()).unwrap(),
+            Payloads::default()
+        );
+    }
 
     // Encoded by `encode_history_events` at f27ee1d9, before the append-only
     // started-event V2 variant existed. Keeping literal bytes avoids a shadow
@@ -441,32 +378,6 @@ mod tests {
 
     proptest! {
         #[test]
-        fn projection_cursor_round_trips(partition_id in 0u32..64, fanout in 1u16..64) {
-            let cursor = ProjectionCursor::beginning(partition_id, fanout);
-            let encoded = encode_projection_cursor(&cursor).unwrap();
-            let decoded = decode_projection_cursor(&encoded).unwrap();
-            prop_assert_eq!(decoded, cursor);
-        }
-
-        #[test]
-        fn projection_cursor_position_round_trips(
-            partition_id in 0u32..64,
-            fanout in 1u16..64,
-            run_key in proptest::option::of(any::<u128>()),
-            transition_seq in proptest::option::of(0u64..10_000),
-        ) {
-            let cursor = ProjectionCursor {
-                partition_id,
-                fanout,
-                last_run_key: run_key.map(|value| RunKey(Uuid::from_u128(value))),
-                last_transition_seq: transition_seq.map(TransitionSeq),
-            };
-            let encoded = encode_projection_cursor(&cursor).unwrap();
-            let decoded = decode_projection_cursor(&encoded).unwrap();
-            prop_assert_eq!(decoded, cursor);
-        }
-
-        #[test]
         fn projection_context_round_trips(ctx in arb_projection_context()) {
             let encoded = encode_projection_context(&ctx).unwrap();
             let decoded = decode_projection_context(&encoded).unwrap();
@@ -500,14 +411,6 @@ mod tests {
             let encoded = encode_backlog_payload(&payload, priority.as_ref()).unwrap();
             let decoded = decode_backlog_payload(&encoded).unwrap();
             prop_assert_eq!(decoded, (payload, priority));
-        }
-
-        #[test]
-        fn payloads_round_trips(bytes in prop::collection::vec(any::<u8>(), 0..128)) {
-            let payloads = Payloads(vec![tokeira_types::Payload::new(bytes)]);
-            let encoded = encode_payloads(&payloads).unwrap();
-            let decoded = decode_payloads(&encoded).unwrap();
-            prop_assert_eq!(decoded, payloads);
         }
 
         // Feature: configuration-policy, Property 10: task-queue codec equivalence

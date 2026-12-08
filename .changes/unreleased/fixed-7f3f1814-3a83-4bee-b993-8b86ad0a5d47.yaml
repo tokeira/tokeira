@@ -1,0 +1,5 @@
+kind: fixed
+body: Signal-with-start now records its start request ID, so Describe lists it and a later start with that ID returns the same run, as in v1.31.0.
+time: 2026-12-07T00:00:00+00:00
+custom:
+    Slice: 7f3f1814-3a83-4bee-b993-8b86ad0a5d47

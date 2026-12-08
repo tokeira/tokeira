@@ -59,6 +59,11 @@ effect" model.
 
 ## Architecture
 
+The original delivery below is refined by [atomic-successors](../atomic-successors/design.md)
+for commit ordering and [successor-semantics](../successor-semantics/design.md) for
+field sources and retry-to-cron selection. Successor creation is part of the
+authoritative paired commit; dispatch remains a derived effect.
+
 Changes span three planes; only the first two touch the kernel.
 
 - **Kernel (Req 1.1, 1.2):** add the `new_execution_run_id` field; replace the hardcoded failure-close
@@ -73,12 +78,15 @@ flowchart TD
     Worker -->|RespondWorkflowTaskCompleted with FailWorkflowExecution| RtCWT["runtime: complete_workflow_task"]
     RtCWT --> Eval["retry_continuation_for_completion<br/>(retry.go semantics, mint successor id)"]
     Eval -->|retry| CmdR["failure-close command carrying<br/>RetryContinuation::Retry{run_id, backoff}"]
-    Eval -->|terminal| CmdT["failure-close command carrying<br/>RetryContinuation::Terminal{retry_state}"]
+    Eval -->|terminal and no cron| CmdT["failure-close command carrying<br/>RetryContinuation::Terminal{retry_state}"]
+    Eval -->|terminal with cron| CmdC["cron completion carrying evaluated retry state"]
     CmdR --> Kern["kernel: emit WorkflowExecutionFailed<br/>{retry_state, new_execution_run_id}"]
     CmdT --> Kern
-    Kern --> Commit["storage: fenced commit (authoritative close)"]
-    Commit -->|new_execution_run_id present| Succ["runtime lane: start attempt-N+1 successor<br/>(backoff-delayed first WFT)"]
-    Commit -->|terminal| Done["chain ends"]
+    CmdC --> Kern
+    Kern -->|new_execution_run_id present| Succ["runtime lane: build and apply selected retry or cron start"]
+    Succ --> Pair["storage: fenced paired commit"]
+    Kern -->|no successor| Commit["storage: fenced single-run close"]
+    Commit --> Done["chain ends"]
     Client -->|GetHistory CLOSE_EVENT, no follows-next-run capability| Fix["edge: FixFollowEvents<br/>rewrite closing event -> synthetic ContinuedAsNew"]
 ```
 
@@ -143,7 +151,7 @@ carries a `FailWorkflowExecution` command. Evaluates, per `retry.go:32-116` /
 
 1. failure type ∈ `NonRetryableErrorTypes` → `Terminal(NonRetryableFailure)`.
 2. `MaximumAttempts > 0 && attempt >= MaximumAttempts` → `Terminal(MaximumAttemptsReached)`.
-3. workflow-execution-expiration exceeded → `Terminal(_)` (per retry.go).
+3. next-run start strictly after workflow-execution expiration → `Terminal(Timeout)`; equality permits retry. An unrepresentable next start remains after any representable expiration, rather than saturating into equality (`service/history/workflow/retry.go:109-112 @ v1.31.0`).
 4. otherwise → `Retry { new_run_id: mint(), backoff: InitialInterval × Coefficient^(attempt-1) capped by
    MaximumInterval }`.
 
@@ -167,10 +175,14 @@ Idempotency (Req 5.1.3): the successor id is fixed by the predecessor's committe
 
 ### Edge: start-time `EnsureDefaults` (Req 3.1)
 
-Apply v1.31.0 workflow retry-policy defaults at the start leg (edge translate): `InitialInterval` 1s,
+Apply v1.31.0 workflow retry-policy defaults at the start leg, start-child and continue-as-new
+command translation, and both schedule firing paths: `InitialInterval` 1s,
 `BackoffCoefficient` 2.0, `MaximumInterval` 100×`InitialInterval`, `MaximumAttempts` 0 (unlimited) unless
-set (`retry_policy.go:32-67 @ v1.31.0`). Needed for the tests' backoff math. Activity-side `EnsureDefaults`
-already landed and is not regressed.
+set (`service/history/api/command_attr_validator.go:442,516,566-578` and `common/retrypolicy/retry_policy.go:32-56 @ v1.31.0`). Reuse the workflow translation helper for commands; its domain defaulting
+function is shared with schedule firing in the runtime. Child initiated history and successor started
+history carry the normalized policy. Schedule create/update retains zero fields until firing
+(`service/frontend/workflow_handler.go:3812-3861,4528-4532`;
+`service/worker/scheduler/activities.go:67-74 @ v1.31.0`). Activity defaults are unchanged.
 
 ### Edge: CLOSE_EVENT chain-following (Req 3.2)
 
@@ -202,9 +214,9 @@ as a follow-up gated on edge client-capability plumbing.
 
 - **P1 — Retry links a successor.** Retry-eligible FailWorkflow → `WorkflowExecutionFailed` with
   `InProgress` + `Some(new_execution_run_id)`. (Req 1.2, 4.2)
-- **P2 — Max-attempts terminal.** At `MaximumAttempts` → `MaximumAttemptsReached` + `None`. (Req 4.1)
-- **P3 — Non-retryable terminal.** Non-retryable type match → `NonRetryableFailure` + `None`. (Req 4.1)
-- **P4 — No policy unchanged.** `retry_policy == None` → `RetryPolicyNotSet` + `None`. (Req 1.2)
+- **P2 — Max-attempts terminal without cron.** At `MaximumAttempts`, with no selected cron continuation → `MaximumAttemptsReached` + `None`. (Req 4.1)
+- **P3 — Non-retryable terminal without cron.** Non-retryable type match, with no selected cron continuation → `NonRetryableFailure` + `None`. (Req 4.1)
+- **P4 — No policy without cron unchanged.** `retry_policy == None`, with no selected cron continuation → `RetryPolicyNotSet` + `None`. (Req 1.2)
 - **P5 — Successor chain fields.** Successor `StartRequest` carries `attempt = N+1`,
   `continued_execution_run_id = predecessor`, inherited first-run fields, backoff-delayed WFT. (Req 2.2)
 - **P6 — Event round-trip.** `WorkflowExecutionFailed` round-trips with/without the field; absent field
@@ -216,9 +228,10 @@ as a follow-up gated on edge client-capability plumbing.
 ## Error Handling
 
 No new `Reject` variants. The failure-close continuation reuses the existing WFT-completed fencing and
-rejects. Runtime retry evaluation is total (always yields a `RetryContinuation`); a mint/start failure of
-the successor is surfaced as today for continue-as-new (predecessor close returned; successor-start error
-logged/retried by the lane), never leaving the predecessor un-closed. `FixFollowEvents` is a read-path
+rejects. Runtime retry evaluation is total (always yields a `RetryContinuation`).
+A successor preparation/apply failure rejects the pair without closing the predecessor.
+Only an explicit pair size refusal permits the existing separate-start fallback,
+whose failure is logged after the predecessor has closed. `FixFollowEvents` is a read-path
 projection and cannot mutate state.
 
 ## Testing Strategy

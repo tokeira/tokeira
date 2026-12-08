@@ -111,7 +111,6 @@ pub(crate) enum Command {
         action: ConfigAction,
     },
     Compat(CompatArgs),
-    Ci(CiArgs),
     Release(ReleaseArgs),
     Observability {
         #[command(subcommand)]
@@ -323,12 +322,6 @@ pub(crate) struct CompatArgs {
 }
 
 #[derive(Args)]
-pub(crate) struct CiArgs {
-    #[command(subcommand)]
-    pub command: CiCommand,
-}
-
-#[derive(Args)]
 pub(crate) struct ReleaseArgs {
     #[command(subcommand)]
     pub command: ReleaseCommand,
@@ -399,46 +392,6 @@ pub(crate) enum CompatCommand {
 }
 
 #[derive(Subcommand)]
-pub(crate) enum CiCommand {
-    Check {
-        #[arg(long)]
-        json: bool,
-        #[arg(long)]
-        update_lock: bool,
-        /// Run only the named check; repeat to select more than one.
-        #[arg(long = "check", value_enum)]
-        checks: Vec<CliCiCheck>,
-    },
-    Build {
-        #[arg(long)]
-        versioned: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    LockUpdate {
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-pub(crate) enum CliCiCheck {
-    ProtoMonotonicity,
-    ServerCompatMonotonicity,
-    BumpTrailer,
-    Fmt,
-    Lint,
-    Check,
-    Nextest,
-    Doctests,
-    Rustdoc,
-    Deny,
-    Links,
-    ChangelogFragments,
-    PackageDryRun,
-}
-
-#[derive(Subcommand)]
 pub(crate) enum ImageCommand {
     /// List images declared by the selected definition-bound platform.
     List {
@@ -450,22 +403,6 @@ pub(crate) enum ImageCommand {
         arch: CliArch,
         #[arg(long)]
         tag: Option<String>,
-    },
-    /// Push a locally built image to the selected platform registry.
-    Push {
-        #[arg(long, default_value = "latest")]
-        tag: String,
-        #[arg(long)]
-        image: Option<String>,
-        #[arg(long)]
-        yes: bool,
-    },
-    /// Mirror authored upstream images into the selected platform registry.
-    Mirror {
-        #[arg(long)]
-        image: Option<String>,
-        #[arg(long)]
-        yes: bool,
     },
 }
 

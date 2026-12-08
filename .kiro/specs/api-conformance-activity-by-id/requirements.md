@@ -56,7 +56,10 @@ silently broaden the v1.31.0 claim.
 - **Token validation:** `RecordActivityTaskHeartbeat`, Complete, Failed, and Canceled all call
   `IsActivityTaskNotFoundForToken`; for a non-empty scheduled event id it rejects an attempt mismatch
   (`service/history/api/activity_util.go:58-78 @ v1.31.0`). Reset does not create an exception to this
-  shared validator.
+  shared validator. The same helper rejects a response to an attempt that has not started, except a
+  completion by ID, which records the start itself
+  (`service/history/api/respondactivitytaskcompleted/api.go:84-110 @ v1.31.0`). v1.31.0 runs it under
+  the workflow lock, against the state the response changes (Requirement 13).
 - **Spec ownership:** this revision supersedes stale activity-management assumptions without
   reopening the completed `kernel-pause-activity-management` Feature-11 record.
 
@@ -93,7 +96,7 @@ silently broaden the v1.31.0 claim.
 |---|---|
 | Activity already completed/failed/canceled before ById resolve | `ActivityNotFound` or terminal-specific `FAILED_PRECONDITION`, matching token-path semantics |
 | Duplicate terminal token response | Preserve existing token-path idempotency/error behavior |
-| ById heartbeat for scheduled-but-not-started activity | Success with `cancel_requested = false`; compare against Temporal behavior in conformance tests |
+| ById heartbeat for scheduled-but-not-started activity | `NOT_FOUND` with `ErrActivityTaskNotFound`'s message, without a write (Requirement 2.4) |
 | Cancel details accepted | Details must be emitted in `ActivityTaskCanceled` history event |
 
 ## Requirements
@@ -109,7 +112,8 @@ silently broaden the v1.31.0 claim.
 3. IF the `activity_id` does not correspond to a pending activity in the resolved run, THEN THE Edge SHALL return a gRPC `NOT_FOUND` status indicating the activity was not found.
 4. WHEN the `run_id` field is empty, THE Edge SHALL resolve to the current (latest) run for the given `(namespace, workflow_id)`.
 5. IF the `run_id` field is non-empty but does not parse as a valid `RunId`, THEN THE Edge SHALL return a gRPC `INVALID_ARGUMENT` status.
-6. IF the `activity_id` corresponds to a scheduled but not-yet-started activity and the RPC attempts to complete, fail, or cancel that activity, THEN THE Edge SHALL return a gRPC `FAILED_PRECONDITION` status indicating the activity has not started.
+6. IF the `activity_id` corresponds to a scheduled but not-yet-started activity and the RPC attempts to fail or cancel that activity, THEN THE Edge SHALL return gRPC `NOT_FOUND` with `invalid activityID or activity already timed out or invoking workflow is completed`, without a write (`service/history/api/respondactivitytaskfailed/api.go:83-85`, `service/history/api/respondactivitytaskcanceled/api.go:81-83`, `service/history/consts/const.go:44-45 @ v1.31.0`). WHEN the RPC completes that activity by ID, THE Runtime SHALL compute a start carrying the caller's identity, the completion, and a workflow task when none is pending and the workflow is not paused, and commit them in one transition (`service/history/api/respondactivitytaskcompleted/api.go:90-128`, `service/history/api/update_workflow_util.go:79-118 @ v1.31.0`).
+7. IF the resolved run is closed, THEN THE Edge SHALL return v1.31.0's `ErrWorkflowCompleted`, a gRPC `NOT_FOUND` status with the message `workflow execution already completed`, for every ById activity RPC, whether or not the activity exists or has started; this check precedes criteria 3 and 6 and Requirement 2.4. v1.31.0's history handlers check `IsWorkflowExecutionRunning` before they resolve the activity id (`service/history/api/recordactivitytaskheartbeat/api.go:51-53`, `service/history/api/respondactivitytaskcompleted/api.go:60-61`, `service/history/api/respondactivitytaskfailed/api.go:61-62`, `service/history/api/respondactivitytaskcanceled/api.go:59-60`; `ErrWorkflowCompleted` at `service/history/consts/const.go:51 @ v1.31.0`).
 
 ### Requirement 2: Record Activity Task Heartbeat By ID
 
@@ -130,7 +134,7 @@ silently broaden the v1.31.0 claim.
 
 #### Acceptance Criteria
 
-1. WHEN a `RespondActivityTaskCompletedById` request is received with valid identifiers and a result payload, THE Edge SHALL delegate to the same runtime activity completion path used by the token-based `RespondActivityTaskCompleted`.
+1. WHEN a `RespondActivityTaskCompletedById` request is received with valid identifiers for a started activity and a result payload, THE Edge SHALL delegate to the same runtime activity completion path used by the token-based `RespondActivityTaskCompleted`.
 2. WHEN the activity completion is committed, THE Edge SHALL return a successful empty response.
 3. WHEN the activity completion is committed, THE Edge SHALL notify the history lane so that the workflow task is scheduled promptly.
 
@@ -291,3 +295,34 @@ with optional attempt, heartbeat, and jitter reset behavior.
    workflow task.
 9. WHEN a paused activity is actually unpaused, THE kernel SHALL increment its activity stamp even
    if the activity is currently running.
+
+### Requirement 13: The Attempt a Response Answers
+
+**User Story:** As a workflow author, I want a worker's response applied only to the attempt it
+answers, so that a retry or reset is never resolved by an earlier attempt's response.
+
+#### Acceptance Criteria
+
+1. WHEN a completion, failure, cancellation or heartbeat carries a task token, THE runtime SHALL
+   apply it only if the token's schedule event and attempt name the activity's current attempt and
+   a worker has started that attempt. Otherwise THE Edge SHALL return `NOT_FOUND` with
+   `ErrActivityTaskNotFound`'s message, and nothing SHALL be written
+   (`service/history/api/activity_util.go:58-79`; `service/history/consts/const.go:44-45 @ v1.31.0`).
+2. WHEN a response names its activity by ID, THE runtime SHALL apply it to the attempt that is
+   current when it is written, whatever retry or start commits while the response waits: a
+   response by ID names no attempt, and v1.31.0 compares the attempt only for a token that carries
+   a scheduled event ID (`service/history/api/activity_util.go:58-79 @ v1.31.0`). A failure,
+   cancellation or heartbeat by ID SHALL be refused as in criterion 1 only when that attempt has
+   not started. A completion by ID SHALL keep recording the start itself (Requirement 3).
+3. THE runtime SHALL make the check of criterion 1 against the state the response changes: in the
+   response's lane for a completion, a terminal failure and a cancellation, in the retry's own
+   commit for a failure that schedules a retry, and in the heartbeat's own commit. A retry or reset
+   that commits after an earlier read of the token SHALL leave a response by token refused and
+   the retry or reset in place.
+4. THE attempt check SHALL come before the check that cancellation was requested
+   (`service/history/api/respondactivitytaskcanceled/api.go:81-88 @ v1.31.0`).
+5. THE kernel SHALL refuse, as an internal error, a completion, failure or cancellation applied to
+   an attempt no worker started. It SHALL NOT record one with an empty started event ID. Only a
+   timeout ends an unstarted attempt, and its event carries the empty started event ID.
+6. v1.31.0's helper also compares failover versions, which exist for replication across clusters.
+   Tokeira has no such replication, so those comparisons have no counterpart.

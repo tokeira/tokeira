@@ -123,7 +123,10 @@ flowchart LR
    `ACTIVE` before schema work.
 8. Bootstrap the idempotent control-lease table, acquire the schema-migration lease,
    assess compatibility, and apply the approved forward plan if policy is automatic.
-9. Acquire the separate embedded-owner lease and start its renewer.
+9. Acquire the separate embedded-owner lease and start its renewer, which runs through
+   an expired takeover's quiescence and the stack's recovery. The gate opens at the end
+   of quiescence only if every renewal until then was confirmed in time. A failed start
+   during quiescence leaves the claim to expire.
 10. Factor the current DSQL service-stack builder through `StackTransport::Embedded`,
     recover from authoritative DSQL state, and open in-process admission.
 11. Return an `Engine` with an immutable redacted startup report. Failure at any phase
@@ -256,9 +259,13 @@ point requires `Engine::start_with_embedded_config` and therefore cannot create 
 resources from an old call site.
 
 For listener-backed distributed DSQL, `DsqlInfraConfig` gains
-`migration_policy: Option<DsqlMigrationPolicy>`. Validation rejects DSQL startup when it
-is absent. Managed embedded defaulting to `Automatic` happens only after the explicit
-`ManagedDsql` mode and `CreateOrRecover` intent have been validated.
+`migration_policy: Option<DsqlMigrationPolicy>`. An absent or `ValidateOnly` policy
+selects the validate-only schema check that runs before the node builds its stack, and
+`Automatic` is refused before the node connects: a distributed node never migrates the
+schema it shares
+([distributed-schema-startup-check](../distributed-schema-startup-check/design.md)).
+Managed embedded defaulting to `Automatic` happens only after the explicit `ManagedDsql`
+mode and `CreateOrRecover` intent have been validated.
 
 ### 2. Managed DSQL control plane (`crates/tokeira-managed-dsql`)
 
@@ -708,7 +715,9 @@ attempts conditional release.
 
 The embedded-owner claim complements rather than replaces the existing per-shard DSQL
 leases and epochs. After owner acquisition, the existing self-assignment path acquires all
-configured shards for the same process incarnation before admission opens. Clean shutdown
+configured shards for the same process incarnation, and runs the recovery sweep for each,
+before admission opens (runtime-sweeper-recovery Requirement 11.6). A shard whose lease
+or sweep fails rolls back the shards already taken and fails startup. Clean shutdown
 relinquishes those shard leases before releasing the singleton owner claim; crash recovery
 waits for their existing expiry/fencing rules. No shard epoch or transition shape changes.
 
@@ -930,7 +939,7 @@ sequences; they do not use wall-clock sleeps.
 
 *For any* serialized embedded configuration, decoding and validation SHALL select exactly
 one of the three declared modes, default an absent mode only to in-memory, default managed
-migration only after explicit `create_or_recover`, require existing/distributed migration
+migration only after explicit `create_or_recover`, require an existing-mode migration
 policy, reject unknown fields, and enforce the embedded resource envelope without
 changing modes.
 
@@ -1117,6 +1126,8 @@ per-run transition bytes SHALL be identical.
 Startup errors occur before a service handle exists and are returned as typed Rust errors.
 The existing `Engine::start*` compatibility methods adapt them into `anyhow::Error`.
 After ownership loss, calls through existing endpoint clones return gRPC `UNAVAILABLE`.
+`EmbeddedEngineStartError` is `#[non_exhaustive]`, so hosts must handle future variants.
+Other phase failures return `Phase { phase }` and log the outermost cause once at error level, redacted, without its source chain.
 
 | Condition | Internal error | External result |
 |---|---|---|
@@ -1133,17 +1144,19 @@ After ownership loss, calls through existing endpoint clones return gRPC `UNAVAI
 | Terminal or multi-Region-only cluster status | `ManagedDsqlError::UnsupportedStatus` | Startup error including status and canonical identity |
 | Wake or pool warmup timeout | `EmbeddedStorageError::WakeTimeout` | Startup error; pool closed |
 | Invalid build schema contract/baseline | Build-script failure | Compilation fails |
-| Schema too old/future/unknown/checksum/digest mismatch | `SchemaCompatibilityError::Incompatible` | Startup/schema-command error with observed/allowed/target/category |
-| Validate-only schema behind target | `SchemaCompatibilityError::MigrationRequired` | Startup/schema-command error; schema unchanged |
+| Schema too old/future/unknown/checksum/digest mismatch | `SchemaDecision::Reject(SchemaIncompatibility)` | `EmbeddedEngineStartError::SchemaIncompatible` with observed/allowed/target/category; no endpoint |
+| Validate-only schema behind target | `SchemaDecision::MigrationRequired` | `EmbeddedEngineStartError::SchemaMigrationRequired` with current/target versions; schema unchanged |
 | DSQL OCC during idempotent schema step | `SchemaCompatibilityError::OccConflict` | Bounded retry under migration claim |
-| Migration claim busy | `ControlLeaseError::Busy` | Startup/schema-command error with owner and expiry |
+| Migration claim busy | `ControlLeaseError::Busy` | `EmbeddedEngineStartError::SchemaMigrationLeaseHeld` with owner and expiry |
 | Migration fenced or async index invalid/failed | `SchemaCompatibilityError::{Fenced,IndexFailed}` | Startup fails; no service handle |
-| Embedded owner busy | `ControlLeaseError::Busy` | Startup error with redacted owner/expiry |
+| Embedded owner busy | `ControlLeaseError::Busy` | `EmbeddedEngineStartError::OwnerLeaseHeld` with non-secret owner incarnation and expiry |
+| Expired owner's quiescence would end after the startup deadline | Quiescence check after `ExpiredTakeover` | `EmbeddedEngineStartError::OwnerQuiescenceExceedsDeadline` with the remaining wait; the claim is left to expire, not released, so a retry waits a full quiescence again; an already elapsed deadline returns `DeadlineExceeded { phase: Ownership }` |
+| Control-lease acquisition or managed lifecycle exhausts startup budget | `ControlLeaseError::DeadlineElapsed` / `ManagedDsqlError::DeadlineExceeded` | `EmbeddedEngineStartError::DeadlineExceeded` with the active phase |
 | Embedded owner lost after startup | `ControlLeaseError::Fenced` | Admission closes; endpoint calls return `UNAVAILABLE` |
-| Startup phase failure after local resources exist | `EmbeddedEngineStartError::Phase` | Reverse unwind; no endpoint |
-| In-process drain deadline | `EmbeddedEngineShutdownError::DrainTimeout` | Explicit shutdown returns error after cancellation; claim release/pool close still attempted |
-| Conditional claim release fails | `EmbeddedEngineShutdownError::OwnershipRelease` | Aggregated shutdown error; claim expires naturally |
-| Pool shutdown fails | `EmbeddedEngineShutdownError::Storage` | Aggregated shutdown error; no AWS delete/protection mutation |
+| Other startup phase failure | `EmbeddedEngineStartError::Phase` | Cause logged once at error level, redacted (a fixed reason when there is no cause); reverse unwind; no endpoint |
+| In-process drain deadline | `EmbeddedShutdownFailure::RpcDrain` | `EmbeddedEngineShutdownError` after cancellation, listing each failed stage; claim release/pool close still attempted |
+| Conditional claim release fails | `EmbeddedShutdownFailure::OwnershipRelease` | Listed in `EmbeddedEngineShutdownError`; claim expires naturally |
+| Pool shutdown fails | `EmbeddedShutdownFailure::Storage` | Listed in `EmbeddedEngineShutdownError`; no AWS delete/protection mutation |
 | Invalid/absent trace context | No error | New root span; Temporal operation proceeds |
 | Destruction lacks confirmation | `ManagedDsqlError::ConfirmationRequired` | No AWS mutation; presentation and confirmation policy are adapter-owned |
 | Destruction plan descriptor revision/identity changed | `ManagedDsqlError::StalePlan` | No AWS mutation; operator must re-plan |

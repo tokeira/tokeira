@@ -257,6 +257,10 @@ proptest! {
             (proto.pending_workflow_task.as_ref(), edge.pending_workflow_task.as_ref())
         {
             prop_assert_eq!(actual.attempt, expected.attempt as i32);
+            prop_assert_eq!(actual.original_scheduled_time, Some(prost_types::Timestamp {
+                seconds: expected.original_scheduled_at.map_or(-62_135_596_800, |at| at.unix_timestamp()),
+                nanos: expected.original_scheduled_at.map_or(0, |at| at.nanosecond() as i32),
+            }));
             prop_assert_eq!(
                 actual.state,
                 if expected.is_started {
@@ -365,6 +369,8 @@ proptest! {
             }
             WorkflowCommand::RecordMarker { .. }
             | WorkflowCommand::ContinueAsNew { .. }
+            | WorkflowCommand::ContinueAsNewWithBackoff { .. }
+            | WorkflowCommand::StartTimerWithTimeout { .. }
             | WorkflowCommand::RequestCancelActivity { .. }
             | WorkflowCommand::ScheduleNexusOperation { .. } => {
                 prop_assert!(workflow_command_to_proto(&cmd).is_ok());
@@ -379,7 +385,8 @@ proptest! {
             WorkflowCommand::UpdateCompleted { .. }
             | WorkflowCommand::UpdateRejected { .. }
             | WorkflowCommand::RequestNewWorkflowTask
-            | WorkflowCommand::InvalidSearchAttributes { .. } => {
+            | WorkflowCommand::InvalidSearchAttributes { .. }
+            | WorkflowCommand::InvalidDuration { .. } => {
                 prop_assert!(workflow_command_to_proto(&cmd).is_err());
             }
         }
@@ -398,7 +405,8 @@ proptest! {
             WorkflowCommand::UpdateCompleted { .. }
             | WorkflowCommand::UpdateRejected { .. }
             | WorkflowCommand::RequestNewWorkflowTask
-            | WorkflowCommand::InvalidSearchAttributes { .. } => {
+            | WorkflowCommand::InvalidSearchAttributes { .. }
+            | WorkflowCommand::InvalidDuration { .. } => {
                 prop_assert!(workflow_command_to_proto(&cmd).is_err());
             }
             _ => {}
@@ -435,6 +443,7 @@ proptest! {
     }
 
     #[test]
+    // Feature: edge-eager-dispatch, Property 10
     fn property_schedule_activity_preserves_request_eager_execution(
         cmd in arb_schedule_activity_command()
     ) {
@@ -576,7 +585,11 @@ fn expected_code(err: &EdgeError) -> Code {
         EdgeError::NotFound(_) => Code::NotFound,
         EdgeError::AlreadyExists(_) => Code::AlreadyExists,
         EdgeError::ResourceExhausted(_) => Code::ResourceExhausted,
+        EdgeError::ConcurrentLimitExceeded(_) => Code::ResourceExhausted,
         EdgeError::WorkflowClosing => Code::ResourceExhausted,
+        EdgeError::WorkflowBusy => Code::ResourceExhausted,
+        EdgeError::LaneOverloaded(_) => Code::ResourceExhausted,
+        EdgeError::PersistenceLimitExceeded => Code::ResourceExhausted,
         EdgeError::ConsistentQueryBufferExceeded => Code::ResourceExhausted,
         EdgeError::WorkflowNotReady(_) => Code::FailedPrecondition,
         EdgeError::QueryFailed { .. } => Code::InvalidArgument,
@@ -588,12 +601,11 @@ fn expected_code(err: &EdgeError) -> Code {
         | EdgeError::WorkflowNotFound { .. }
         | EdgeError::ActivityNotFound { .. }
         | EdgeError::BatchOperationNotFound { .. } => Code::NotFound,
-        EdgeError::ActivityNotStarted { .. } => Code::FailedPrecondition,
         EdgeError::WorkflowAlreadyStarted { .. }
         | EdgeError::WorkflowStartRejected { .. }
         | EdgeError::BatchOperationAlreadyExists { .. } => Code::AlreadyExists,
         EdgeError::ActivityExecutionAlreadyStarted { .. } => Code::AlreadyExists,
-        EdgeError::NamespaceDeleted(_) => Code::FailedPrecondition,
+        EdgeError::NamespaceInvalidState { .. } => Code::FailedPrecondition,
         EdgeError::NamespaceAlreadyExists(_) => Code::AlreadyExists,
         EdgeError::TooManyLongPolls => Code::ResourceExhausted,
         EdgeError::LongPollAdmissionTimeout => Code::DeadlineExceeded,
@@ -601,6 +613,7 @@ fn expected_code(err: &EdgeError) -> Code {
         EdgeError::ServiceUnavailable(_) => Code::Unavailable,
         EdgeError::NotShardOwner { .. } => Code::Aborted,
         EdgeError::FailedPrecondition(_) => Code::FailedPrecondition,
+        EdgeError::ForwardedStatus(status) => status.code(),
         EdgeError::Internal(_) => Code::Internal,
         EdgeError::Aborted(_) => Code::Aborted,
     }
@@ -809,6 +822,7 @@ fn arb_poll_request() -> impl Strategy<Value = PollWorkflowTaskQueueRequest> {
             build_id: None,
             sticky_run: None,
             timeout: Duration::from_secs(60),
+            caller_deadline: None,
             sticky_ttl: Duration::from_secs(30),
             normal_task_queue: None,
         },
@@ -1081,6 +1095,7 @@ fn arb_pending_activity() -> impl Strategy<Value = PendingActivityDescription> {
                 paused: false,
                 pause_info: None,
                 activity_options: tokeira_edge::translate::ActivityOptions::default(),
+                last_heartbeat_at: None,
             },
         )
 }
@@ -1116,16 +1131,21 @@ fn arb_pending_wft() -> impl Strategy<Value = PendingWorkflowTaskDescription> {
         0i64..4_000_000_000i64,
         prop::option::of(0i64..4_000_000_000i64),
         1u32..5,
+        prop::option::of(0i64..4_000_000_000i64),
     )
-        .prop_map(|(is_started, scheduled_at, started_at, attempt)| {
-            PendingWorkflowTaskDescription {
-                is_started,
-                scheduled_at: OffsetDateTime::from_unix_timestamp(scheduled_at).unwrap(),
-                started_at: started_at
-                    .map(|secs| OffsetDateTime::from_unix_timestamp(secs).unwrap()),
-                attempt,
-            }
-        })
+        .prop_map(
+            |(is_started, scheduled_at, started_at, attempt, original)| {
+                PendingWorkflowTaskDescription {
+                    original_scheduled_at: original
+                        .map(|seconds| OffsetDateTime::from_unix_timestamp(seconds).unwrap()),
+                    is_started,
+                    scheduled_at: OffsetDateTime::from_unix_timestamp(scheduled_at).unwrap(),
+                    started_at: started_at
+                        .map(|secs| OffsetDateTime::from_unix_timestamp(secs).unwrap()),
+                    attempt,
+                }
+            },
+        )
 }
 
 fn arb_list_response() -> impl Strategy<Value = ListWorkflowExecutionsResponse> {
@@ -1223,6 +1243,7 @@ fn arb_workflow_command() -> impl Strategy<Value = WorkflowCommand> {
                 input,
                 header: None,
                 request_eager_execution: false,
+                use_workflow_build_id: false,
                 retry_policy: None,
                 deployment: None,
                 build_id: None,
@@ -1267,7 +1288,6 @@ fn arb_workflow_command() -> impl Strategy<Value = WorkflowCommand> {
             .prop_map(
                 |(workflow_type, task_queue, input, memo, search_attributes)| {
                     WorkflowCommand::ContinueAsNew {
-                        backoff_start_interval: None,
                         new_run_id: tokeira_types::RunId::new(),
                         workflow_type: tokeira_types::WorkflowType(workflow_type),
                         task_queue: tokeira_types::TaskQueueName(task_queue),
@@ -1301,7 +1321,7 @@ fn arb_workflow_command() -> impl Strategy<Value = WorkflowCommand> {
                 WorkflowCommand::StartChildWorkflow {
                     child_workflow_id: tokeira_types::WorkflowId(child_workflow_id),
                     namespace: Some(namespace_id.0.to_string()),
-                    namespace_id,
+                    namespace_id: tokeira_types::NamespaceId(uuid::Uuid::nil()),
                     workflow_type: tokeira_types::WorkflowType(workflow_type),
                     task_queue: tokeira_types::TaskQueueName(task_queue),
                     input,
@@ -1322,7 +1342,7 @@ fn arb_workflow_command() -> impl Strategy<Value = WorkflowCommand> {
             let target_namespace_id = tokeira_types::NamespaceId::new();
             WorkflowCommand::SignalExternalWorkflowExecution {
                 target_namespace: Some(target_namespace_id.0.to_string()),
-                target_namespace_id,
+                target_namespace_id: tokeira_types::NamespaceId(uuid::Uuid::nil()),
                 target_workflow_id: tokeira_types::WorkflowId(target_workflow_id),
                 target_run_id: Some(tokeira_types::RunId::new()),
                 signal_name: "sig".into(),
@@ -1335,7 +1355,7 @@ fn arb_workflow_command() -> impl Strategy<Value = WorkflowCommand> {
             let target_namespace_id = tokeira_types::NamespaceId::new();
             WorkflowCommand::RequestCancelExternalWorkflowExecution {
                 target_namespace: Some(target_namespace_id.0.to_string()),
-                target_namespace_id,
+                target_namespace_id: tokeira_types::NamespaceId(uuid::Uuid::nil()),
                 target_workflow_id: tokeira_types::WorkflowId(target_workflow_id),
                 target_run_id: Some(tokeira_types::RunId::new()),
                 control: "ctl".into(),
@@ -1403,9 +1423,10 @@ fn arb_schedule_activity_command() -> impl Strategy<Value = WorkflowCommand> {
         arb_small_string(),
         arb_payloads(),
         any::<bool>(),
+        any::<bool>(),
     )
         .prop_map(
-            |(activity_id, task_queue, input, request_eager_execution)| {
+            |(activity_id, task_queue, input, request_eager_execution, use_workflow_build_id)| {
                 WorkflowCommand::ScheduleActivity {
                     activity_id,
                     activity_type: "activity-type".into(),
@@ -1413,6 +1434,7 @@ fn arb_schedule_activity_command() -> impl Strategy<Value = WorkflowCommand> {
                     input,
                     header: None,
                     request_eager_execution,
+                    use_workflow_build_id,
                     retry_policy: None,
                     deployment: None,
                     build_id: None,
@@ -1440,7 +1462,11 @@ fn arb_edge_error() -> impl Strategy<Value = EdgeError> {
         )
             .prop_map(|(action, namespace)| EdgeError::Forbidden { action, namespace }),
         arb_small_string().prop_map(EdgeError::NamespaceNotFound),
-        arb_small_string().prop_map(EdgeError::NamespaceDeleted),
+        arb_small_string().prop_map(|namespace| EdgeError::NamespaceInvalidState {
+            namespace,
+            state: tokeira_edge::namespace_cache::NamespaceState::Deleted,
+            allowed: tokeira_edge::errors::NAMESPACE_STATES_DEFAULT,
+        }),
         (arb_small_string(), arb_small_string()).prop_map(|(namespace, workflow_id)| {
             EdgeError::WorkflowNotFound {
                 namespace,
@@ -1508,6 +1534,7 @@ fn arb_poll_activity_request() -> impl Strategy<Value = PollActivityTaskQueueReq
             build_id: None,
             worker_rate_limit: None,
             timeout: Duration::from_secs(60),
+            caller_deadline: None,
         },
     )
 }
@@ -1525,6 +1552,8 @@ fn arb_poll_activity_response() -> impl Strategy<Value = PollActivityTaskQueueRe
             |(token, activity_id, input, attempt, workflow_id, run_key)| {
                 let token_bytes = serialize_activity_token(&token);
                 PollActivityTaskQueueResponse {
+                    replayed: false,
+                    priority: None,
                     task_token: token_bytes,
                     activity_id,
                     run_id: RunId(Uuid::from_u128(run_key)),
@@ -1589,6 +1618,7 @@ proptest! {
         );
     }
 
+    // Feature: edge-eager-dispatch, Property 11
     #[test]
     fn property_completed_response_projection(
         edge in arb_completed_response()
@@ -1764,6 +1794,7 @@ proptest! {
             input: input.clone(),
             wait_policy,
             timeout: Duration::from_secs(30),
+            request_bytes: 0,
         };
         let proto =
             workflowservice::UpdateWorkflowExecutionRequest {
@@ -1796,9 +1827,11 @@ proptest! {
                 ),
                 ..Default::default()
             };
+        let request_bytes =
+            prost::Message::encoded_len(proto.request.as_ref().unwrap()) as u64;
         let roundtrip =
             update_request_to_edge(proto).unwrap();
-        prop_assert_eq!(roundtrip, edge);
+        prop_assert_eq!(roundtrip, UpdateWorkflowExecutionRequest { request_bytes, ..edge });
     }
 
     // Property 5h: Update response projection

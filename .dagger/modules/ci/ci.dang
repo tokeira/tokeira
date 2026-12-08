@@ -1,0 +1,177 @@
+"""
+Tokeira's own checks, beside the Rust bar that the rust module runs.
+
+The agent-file check and the offline link check over the Markdown corpus
+guard the documentation. The history checks hold the Temporal pins, the
+compatibility bump trailers and the changelog fragments to the release
+process. They read commits, not edits that are not committed, and fetch the
+release tags and the release branch from the public repository.
+"""
+type Ci {
+  """
+  Check that AGENTS.md is within its byte budget and CLAUDE.md is present.
+
+  AGENTS.md may be at most 32,768 bytes: every agent pays for every byte of
+  it in every session ("How to read this file"). CLAUDE.md is the import
+  that brings AGENTS.md into Claude Code (AGENTS.md §12.1), and must be a
+  file.
+  """
+  agentFiles(ws: Workspace!): Void @check {
+    let files = ws.directory("/", include: [ciAgentsFile, ciClaudeFile])
+    if (files.exists(ciAgentsFile, expectedType: ExistsType.REGULAR_TYPE) == false) {
+      raise "ci: " + ciAgentsFile + " is missing"
+    }
+    let size = files.file(ciAgentsFile).size
+    if (size > ciAgentsBudget) {
+      raise "ci: " + ciAgentsFile + " is " + `${size}` + " bytes, over its budget of "
+        + `${ciAgentsBudget}` + ": cut before you append"
+    }
+    if (files.exists(ciClaudeFile, expectedType: ExistsType.REGULAR_TYPE) == false) {
+      raise "ci: " + ciClaudeFile + " is missing: Claude Code reads " + ciAgentsFile
+        + " only through its import"
+    }
+    null
+  }
+
+  """
+  Check the relative links of every Markdown file, off the network.
+
+  lychee's offline mode checks that each relative link names a file or a
+  directory of the repository, and skips every URL. It reads the hidden
+  directories too, which reaches the specs under .kiro/. A run that finds
+  no link at all fails too: it means the check read the wrong files.
+  """
+  docLinks(ws: Workspace!): Void @check {
+    let ran = ciLycheeRun(ws)
+    let report = if (ran.exists(ciLycheeReport)) { ran.file(ciLycheeReport).contents } else { "" }
+    let command = (["lychee"] + ciLycheeArguments).join(" ")
+    if (ran.exitCode != 0) {
+      raise "ci: " + command + " failed:\n" + report + ran.stdout + ran.stderr
+    } else if (ciLycheeFoundNothing(report)) {
+      raise "ci: " + command + " found no link to check:\n" + report + ran.stdout + ran.stderr
+    }
+    null
+  }
+
+  """
+  Check that TEMPORAL_PROTO_VERSION has not gone back since the last release.
+
+  The Temporal proto pin in pinned.rs may not be lower at HEAD than at the
+  latest release tag, unless HEAD, or a commit since the tag that changed
+  pinned.rs, has a Proto-Downgrade trailer.
+  """
+  protoMonotonicity(ws: Workspace!): Void @check {
+    ciMonotonic(ws, "TEMPORAL_PROTO_VERSION", "Proto-Downgrade")
+  }
+
+  """
+  Check that TEMPORAL_SERVER_COMPAT has not gone back since the last release.
+
+  The Temporal server compatibility pin in pinned.rs may not be lower at HEAD
+  than at the latest release tag, unless HEAD, or a commit since the tag that
+  changed pinned.rs, has a Server-Compat-Downgrade trailer.
+  """
+  serverCompatMonotonicity(ws: Workspace!): Void @check {
+    ciMonotonic(ws, "TEMPORAL_SERVER_COMPAT", "Server-Compat-Downgrade")
+  }
+
+  """
+  Check that each change to TEMPORAL_SERVER_COMPAT has a bump trailer.
+
+  Since the latest release tag, a commit that changes the pin has the trailer
+  "Server-Compat-Bump: <old> -> <new>, trigger: <1, 2 or 3>", with the
+  versions it changes the pin from and to.
+  """
+  bumpTrailer(ws: Workspace!): Void @check {
+    ciBumpTrailers(ws)
+  }
+
+  """
+  Check the changelog fragments against the release process.
+
+  Every fragment in .changes/unreleased must be one that the release train
+  admits. A change against the release branch adds a fragment that changie
+  can batch on its own, unless it touches only the changelog, manifests,
+  Cargo.lock or the release configuration. A release preparation must match
+  what changie makes of the release branch's fragments.
+  """
+  changelogFragments(ws: Workspace!): Void @check {
+    ciChangelog(ws)
+  }
+}
+
+let ciAgentsFile: String! = "AGENTS.md"
+
+let ciClaudeFile: String! = "CLAUDE.md"
+
+# The most bytes AGENTS.md may have: 32 KiB.
+let ciAgentsBudget: Int! = 32768
+
+# The release of lychee that the link check runs.
+let ciLycheeVersion: String! = "0.24.2"
+
+# lychee's arguments. The pattern is lychee's own to expand: no shell
+# reads it.
+let ciLycheeArguments: [String!]! = [
+  "--offline",
+  "--no-progress",
+  "--hidden",
+  "--exclude-path", ".git",
+  "--exclude-path", "target",
+  "./**/*.md",
+]
+
+# Where lychee writes its report, as Markdown.
+let ciLycheeReport: String! = "/tmp/lychee-report.md"
+
+# Whether a report says that lychee found no link: a Total of 0 in the
+# report's summary table. A run that left no report at all found nothing
+# either.
+let ciLycheeFoundNothing(report: String!): Boolean! {
+  report == "" or report.replaceMatches(`Total\s+\|\s+0`, "") != report
+}
+
+# The image the link check runs in, by the digest of its multi-platform
+# index. lychee loads the system's CA certificates when it starts, even
+# offline, and the image is there to supply them.
+let ciLycheeImage: String! = "alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf"
+
+# The lychee binary for a platform, from the project's release archive. The
+# engine checks the archive against the digest before it unpacks it, without
+# the directory that wraps its files. It is the musl build, which is linked
+# statically, so it runs in any image.
+let ciLycheeBinary(platform: String!): File! {
+  let triple = if (platform == "linux/amd64") {
+    "x86_64-unknown-linux-musl"
+  } else if (platform == "linux/arm64") {
+    "aarch64-unknown-linux-musl"
+  } else {
+    raise "ci: no pinned lychee for " + platform
+  }
+  let digest = if (platform == "linux/amd64") {
+    "73657a111819a30c47c08352896796f23d64e4eb2b3ed39b6d32149241566fc5"
+  } else {
+    "5d0b0e3aeab240f41920c633a6eaf97599be6eedda034b36e858ede7dba5e535"
+  }
+  http(
+    "https://github.com/lycheeverse/lychee/releases/download/lychee-v" + ciLycheeVersion
+      + "/lychee-" + triple + ".tar.gz",
+    checksum: "sha256:" + digest,
+  ).extract(stripComponents: 1).file("lychee")
+}
+
+# The link check's step: lychee over the repository's files, without those
+# that .gitignore ignores, as a fresh checkout has them. A link may name any
+# file, so the step reads them all, and runs again after any edit. It
+# reaches no network.
+let ciLycheeRun(ws: Workspace!): Container! {
+  let base = container.from(ciLycheeImage)
+  base
+    .withFile("/usr/local/bin/lychee", ciLycheeBinary(`${base.platform}`))
+    .withMountedDirectory("/repository", ws.directory("/", gitignore: true))
+    .withWorkdir("/repository")
+    .withExec(
+      ["lychee", "--format", "markdown", "--output", ciLycheeReport] + ciLycheeArguments,
+      expect: ANY,
+    )
+}

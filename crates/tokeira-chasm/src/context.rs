@@ -3,9 +3,10 @@
 //! Two object-safe traits gate what component code may do, mirroring upstream
 //! CHASM's `context.go @ v1.31.0`:
 //!
-//! - [`Context`] (read-only) — read execution metadata and (once the tree lands)
-//!   load components and read fields. It exposes neither field mutation nor task
-//!   scheduling (Requirement 6.3).
+//! - [`Context`] (read-only) — read execution metadata and logical time. It
+//!   exposes neither field mutation nor task scheduling (Requirement 6.3).
+//!   Component and lazy field reads are absent from this trait; the runtime
+//!   materializes root data before invoking component code.
 //! - [`MutableContext`] (read-write) — additionally permits field mutation and
 //!   [`add_task`](MutableContext::add_task). It is available **only inside a
 //!   transition** (`UpdateComponent`/`StartExecution`), never on a read path
@@ -23,16 +24,15 @@
 use crate::{
     error::ChasmError,
     node::{ExecutionInfo, ExecutionKey},
-    task::TaskKind,
+    task::{TaskId, TaskKind},
 };
 
 /// Read-only access available on every path (reads and transitions alike).
 ///
-/// At this layer it exposes the execution's identity, its summary
-/// [`ExecutionInfo`], and the engine's logical clock. Component/field *reads*
-/// resolve against the live node tree and are added with the runtime engine
-/// (Layer 2); the trait is introduced here so the pure contracts that consume it
-/// (lifecycle and task validation) have a stable, object-safe surface to name.
+/// Exposes execution identity, [`ExecutionInfo`], and logical time so lifecycle
+/// and task validation remain deterministic. It has no component or field-read
+/// method: the runtime supplies materialized root data separately, and this
+/// context cannot resolve a node-backed field.
 pub trait Context {
     /// The key identifying the execution this context operates on.
     fn execution_key(&self) -> &ExecutionKey;
@@ -49,18 +49,21 @@ pub trait Context {
 
 /// Read-write access, available **only inside a transition**.
 ///
-/// Extends [`Context`] with the two mutating capabilities a transition needs:
-/// scheduling a task into the owning node's outbox, and marking the component's
-/// node dirty after mutating its in-memory state. Both are absent from [`Context`]
+/// Extends [`Context`] with scheduling and resolving outbox tasks, and marking
+/// the component's node dirty after mutating its in-memory state. These are absent from [`Context`]
 /// so a read path structurally cannot schedule work or mutate state
 /// (Requirement 6.3, 6.4).
 ///
 /// `add_task` takes the **pre-serialized** task fields rather than a generic
 /// `T: Task` so the trait stays object-safe (`&mut dyn MutableContext`). The
 /// engine's typed wrapper serializes a typed [`Task`](crate::task::Task) and calls
-/// this; the task receives its stable [`TaskId`](crate::task::TaskId) at transition
+/// this; the task receives its stable [`TaskId`] at transition
 /// close, so none is supplied here.
 pub trait MutableContext: Context {
+    /// Stage removal of a previously scheduled task by its stable id. Resolving
+    /// an absent task is a no-op; removal commits with the enclosing transition.
+    fn resolve_task(&mut self, id: TaskId);
+
     /// Schedule a task into the owning component node's outbox (Requirement 7.2).
     ///
     /// `kind` selects the pure/side-effect outbox; `task_type_id` names the

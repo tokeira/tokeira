@@ -13,49 +13,99 @@
 //! ([`InMemoryStore::from_snapshot`]). The format is deliberately unstable
 //! across Tokeira versions — mismatched snapshots are refused, never migrated.
 
+mod namespace;
+
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
-    sync::Arc,
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    ops::Bound,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+    },
     time::Instant,
 };
 
 use anyhow::Result;
 use async_trait::async_trait;
 use time::OffsetDateTime;
-use tokeira_kernel::{
-    ActivityOp, BasicKernel, CallbackState, DispatchOp, LoadedRun, ReplayContext, TimerOp,
-    Transition, WorkflowState, merge_priority,
-};
+use tokeira_kernel::{BasicKernel, LoadedRun, ReplayContext, TimerOp, Transition, WorkflowState};
 use tokeira_types::{
-    ExecutionRef, ExecutionStatus, GenerationCounter, NamespaceId, ProjectionCursor, QueueKey,
-    RequestId, RunId, RunKey, ShardEpoch, ShardId, TaskKind, TransitionSeq, WorkflowId,
-    WorkflowRuleRecord,
+    ExecutionRef, GenerationCounter, NamespaceId, QueueKey, RequestId, RunId, RunKey, ShardEpoch,
+    ShardId, TaskKind, TransitionSeq, WorkflowId, WorkflowRuleRecord,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 #[cfg(test)]
 use crate::DeliveryOrder;
+use tokeira_clock::{Clock, system_clock};
+#[cfg(test)]
+use tokeira_kernel::{ActivityOp, DispatchOp};
+#[cfg(test)]
+use tokeira_types::ExecutionStatus;
+
+mod activity_repair;
+#[cfg(test)]
+mod close_batch_tests;
+mod outbound;
+#[cfg(test)]
+mod outbound_tests;
+mod outbound_upgrade;
+#[cfg(test)]
+mod outbound_upgrade_tests;
+mod placement;
+#[cfg(test)]
+mod placement_tests;
+mod preparation;
+#[cfg(test)]
+mod preparation_tests;
+mod successor;
+#[cfg(test)]
+pub(crate) mod successor_tests;
+mod transition;
+#[cfg(feature = "test-support")]
+mod witness;
+
+#[cfg(test)]
+#[path = "activity_dispatch_memory_tests.rs"]
+mod activity_dispatch_tests;
+#[cfg(test)]
+mod atomic_successors_tests;
 use crate::{
+    PlacementPage, PlacementProgress, TimerPosition,
     api::{
-        ActivityDispatchIdentity, ActivitySweepEntry, AttributedHistoryEvent, BacklogEntry,
-        BudgetAllocationResult, BundleLease, CommitResult, CompletionCallbackSweepEntry,
-        ConflictToken, ConnectionDirector, ControlRepository, CurrentExecutionConflictPolicy,
-        DbClass, DbPermit, DeleteRunRequest, DeleteRunResult, DeploymentCasResult, DeploymentKey,
-        DeploymentName, DispatchableActivityTask, DispatchableWorkflowTask, DueActivityDispatch,
-        DueTimer, GenerationAdvanceResult, LeaseOutcome, LeaseRepository, NexusSweepEntry,
-        ProjectionBatch, ProjectionLog, ProjectionRecord, ProvenancePut,
-        ReconstructibleNexusDelivery, RequestRecord, RunHistoryStats, RunRepository,
-        StoredTaskQueueConfig, StoredTaskQueueConfigKey, StoredWorkerDeployment,
-        TaskQueueConfigCasResult, TaskQueueConfigRepository, TransitionAuditRecord,
-        WftTimeoutSweepEntry, WorkerDeploymentRepository, WorkerDeploymentVersionKey,
-        WorkerTaskProvenance, WorkerTaskProvenanceError, WorkerTaskProvenanceStore,
-        WorkflowRuleCreateResult, WorkflowRuleDeleteResult, WorkflowTimeoutSweepEntry,
+        ActivityDispatchIdentity, AttributedHistoryEvent, BacklogEntry, BacklogPersistError,
+        BudgetAllocationResult, BulkWritePhase, BundleLease, CommitResult, ConflictToken,
+        ConnectionDirector, ControlRepository, CurrentExecutionConflictPolicy, DbClass, DbPermit,
+        DeleteRunRequest, DeleteRunResult, DeploymentCasResult, DeploymentKey, DeploymentName,
+        DispatchableActivityTask, DispatchableWorkflowTask, DueActivityDispatch, DueTimer,
+        GenerationAdvanceResult, LeaseFenceLost, LeaseOutcome, LeaseRepository, ProjectionImageKey,
+        ProjectionLog, ProjectionPage, ProjectionRecord, ProvenancePut, RequestRecord,
+        RunBulkWrite, RunHistoryStats, RunRepository, StaleTimer, StoredTaskQueueConfig,
+        StoredTaskQueueConfigKey, StoredWorkerDeployment, TaskQueueConfigCasResult,
+        TaskQueueConfigRepository, TransitionAuditRecord, WorkerDeploymentRepository,
+        WorkerDeploymentVersionKey, WorkerTaskProvenance, WorkerTaskProvenanceError,
+        WorkerTaskProvenanceStore, WorkflowRuleCreateResult, WorkflowRuleDeleteResult, WriteFence,
         deleted_workflow_projection_context, dispatchable_workflow_task,
-        reconstructible_nexus_deliveries, workflow_is_open_and_pinned_to_version,
-        workflow_projection_context_with_previous,
+        prepare_workflow_projection, seed_workflow_projection_accumulator,
+        workflow_is_open_and_pinned_to_version,
+    },
+    codec::{
+        ExtensionSection, apply_state_extension, decode_exact, decode_extension, encode_extension,
+        encode_state_extension,
     },
     metrics as storage_metrics,
+    placement_upgrade::shard_uuid,
+    recovery_index::{
+        RecoveryCursor, RecoveryPage, RecoveryPhase, read_candidate_page, recovery_needed,
+    },
+    workflow_dispatch::{
+        WorkflowDiscoveryRange, WorkflowDispatchPage, WorkflowDispatchPosition,
+        WorkflowDispatchRow, derive_workflow_dispatch,
+    },
+    write_budget::{MAX_RESET_BATCH_BYTES, TransactionModel, WriteBudget, WriteCost, pages},
 };
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// In-memory store intended for local development and semantic tests.
 ///
@@ -67,9 +117,39 @@ use crate::{
 /// authoritative history stream, request-dedupe records, and a transition audit
 /// log instead of silently dropping them. That makes crash/recovery semantics
 /// visible in tests and keeps the dev store aligned with the architecture docs.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct InMemoryStore {
+    identities: Arc<dyn tokeira_types::IdentitySource>,
     inner: Arc<Mutex<StoreState>>,
+    placement_ready: Arc<AtomicBool>,
+    /// Outbound readiness as last computed under `inner`'s lock. Runtime
+    /// construction checks readiness without waiting for that lock, so it reads
+    /// this while another task, such as a second runtime on the same store,
+    /// holds the lock. Construction seeds it, and each recovery page records it.
+    outbound_ready: Arc<AtomicBool>,
+    /// How long a lease lasts, when the store grants leases for a duration as
+    /// DSQL does (`bundle-lease-fence`). Without one a lease lasts until it is
+    /// released.
+    lease_duration: Option<time::Duration>,
+    /// What expiries are judged against and what a reset successor's start is
+    /// stamped with. It must be the clock the runtime and the edge stamp
+    /// deadlines with; see [`tokeira_clock`].
+    clock: Arc<dyn Clock>,
+    /// Whether this handle's lease renewals wait, as if its owner couldn't
+    /// reach storage. Clones share it, so one runtime and the test driving it
+    /// see one switch; [`InMemoryStore::with_own_renewal_stall`] gives a handle
+    /// its own, so a harness can cut one node of several off.
+    renewal_stall: Arc<watch::Sender<bool>>,
+    /// The memory store has no commit budget, so it reports no ceiling unless
+    /// a test asks for one with
+    /// [`InMemoryStore::with_commit_concurrency_ceiling`].
+    commit_concurrency_ceiling: Option<usize>,
+}
+
+impl Default for InMemoryStore {
+    fn default() -> Self {
+        Self::with_shard_count(0)
+    }
 }
 
 // Manual impl: summarizes without taking the interior lock — a `Debug` that
@@ -104,6 +184,18 @@ struct StoreState {
     execution_index: HashMap<(NamespaceId, String, RunId), RunKey>,
     /// Materialized hot state by run key.
     runs: HashMap<RunKey, WorkflowState>,
+    /// Deleted immutable state retained only for outstanding outbound proof.
+    retained_runs: HashMap<RunKey, Vec<u8>>,
+    outbound_upgrade: Option<crate::outbound_upgrade::OutboundUpgradeProgress>,
+    /// Updated under the run-write lock; snapshots rebuild this derived view.
+    workflow_dispatch: HashMap<RunKey, WorkflowDispatchRow>,
+    /// Reconstructible source operations, maintained with every run write.
+    outbound_operations: BTreeMap<tokeira_kernel::OperationKey, crate::OperationRow>,
+    /// Immutable close obligations; retirement is durable and never reconstructed.
+    outbound_intents: BTreeMap<crate::IntentKey, crate::IntentRow>,
+    preparations: BTreeMap<uuid::Uuid, crate::outbound::preparation::PreparationRecord>,
+    successor_reservations:
+        HashMap<(NamespaceId, String), crate::outbound::successor::SuccessorReservation>,
     /// Persisted History Size by run key: the sum of
     /// [`crate::codec::history_batch_encoded_len`] over every committed batch,
     /// maintained in the same lock acquisition as the batch so it mirrors the
@@ -113,6 +205,8 @@ struct StoreState {
     worker_deployments: HashMap<DeploymentKey, StoredWorkerDeployment>,
     /// Durable namespace Workflow Rules in deterministic id order.
     workflow_rules: HashMap<NamespaceId, BTreeMap<String, WorkflowRuleRecord>>,
+    /// Durable namespace records by immutable ID, tombstones included.
+    namespaces: HashMap<NamespaceId, crate::StoredNamespace>,
     /// Public task-queue delivery policy, independent from workflow history.
     task_queue_configs: HashMap<StoredTaskQueueConfigKey, StoredTaskQueueConfig>,
     /// Scoped Worker token evidence, independent of authoritative run state.
@@ -136,27 +230,36 @@ struct StoreState {
     request_dedupe: HashMap<(NamespaceId, String, String), RequestRecord>,
     /// Test/admin transition audit records.
     transition_audit: HashMap<RunKey, Vec<TransitionAuditRecord>>,
-    /// Projection records awaiting projection workers.
-    projection_log: Vec<ProjectionRecord>,
-    /// Disposable cursor-to-log-position index for projection reads.
+    /// Projection images awaiting projectors, in the DSQL log's key order.
+    projection_log: BTreeMap<ProjectionLogKey, ProjectionRecord>,
+    /// Disposable pointer to the latest projection image of each run.
     ///
     /// Keeping this outside the snapshot document avoids duplicating durable
     /// state. Restore reconstructs it from `projection_log` before the store is
     /// exposed.
-    projection_cursor_offsets: HashMap<(u32, u16, RunKey, TransitionSeq), usize>,
-    /// Disposable pointer to the latest projection image for each run.
-    latest_projection_offsets: HashMap<RunKey, usize>,
+    latest_projection_keys: HashMap<RunKey, ProjectionLogKey>,
+    /// Counts actual image lookups without changing the production path.
+    #[cfg(test)]
+    projection_image_lookups: AtomicUsize,
     /// Shard lease state keyed by shard id.
     bundle_leases: HashMap<ShardId, BundleLeaseRow>,
+    /// When each lease expires, under a lease duration, on the store's clock.
+    /// Snapshots don't carry it.
+    ///
+    /// Expiries are judged where every node's calls meet, on one clock, as
+    /// DSQL judges them on its own. Each caller's tokio clock would not do: a
+    /// tokio `Instant` counts from its own runtime's start, so an expiry one
+    /// node writes and another judges need not line up.
+    bundle_lease_expiries: HashMap<ShardId, OffsetDateTime>,
     /// Controller routing generation singleton.
     routing_generation: GenerationCounter,
     /// CAS version for controller connection-budget allocation.
     budget_version: u64,
     /// Durable dispatch source for activity work.
     ///
-    /// Do not infer dispatchability from `activity_state_table`: started,
-    /// paused, or workflow-paused activities can still have durable activity
-    /// state while being intentionally absent from this map.
+    /// Do not infer dispatchability from run state: started, paused, or
+    /// workflow-paused activities stay in `WorkflowState::activities` while
+    /// being intentionally absent from this map.
     activity_dispatch: HashMap<(RunKey, String), ActivityDispatchEntry>,
     /// Ordered backlog for tasks that could not be immediately handed to a worker.
     dispatch_backlog: VecDeque<BacklogEntry>,
@@ -164,67 +267,252 @@ struct StoreState {
     conflict_injections: HashMap<RunKey, usize>,
     /// Current workflow-id conflict behavior for start transitions.
     conflict_policy: CurrentExecutionConflictPolicy,
-    /// Activity timeout/sweep materialization.
-    activity_state_table: HashMap<(RunKey, String), tokeira_kernel::ActivityState>,
-    /// Timer sweep materialization.
-    timer_bucket: HashMap<(RunKey, String), tokeira_kernel::TimerState>,
+    /// Timer sweep materialization. Activities have no counterpart: they live
+    /// only in run state, as on DSQL (`activity-state-writes`).
+    timer_bucket: BTreeMap<TimerPosition, tokeira_kernel::TimerState>,
+    /// Persisted separately from semantic state so restore cannot repair a fixture.
+    placement_progress: Option<PlacementProgress>,
+    /// Independent hot columns, present only when a fixture differs from state.
+    placement_columns: BTreeMap<RunKey, (NamespaceId, WorkflowId)>,
     /// Deterministic run-to-shard mapping.
     run_shard_map: HashMap<RunKey, ShardId>,
     /// Total shard count for deterministic assignment.
     shard_count: u32,
+    /// Bulk-write records by run (`bounded-bulk-writes`): the runs whose rows
+    /// are being written or removed across transactions. A run is in `runs` or
+    /// here, never both, as on DSQL.
+    bulk_writes: BTreeMap<RunKey, RunBulkWrite>,
+    /// Test hook: how many more transactions of covered writes succeed before
+    /// the next one fails without changing anything.
+    bulk_write_failure: Option<usize>,
+    /// Test hook: how many of the next reads of one history event fail.
+    history_event_read_failures: usize,
+    #[cfg(test)]
+    pair_failure: Option<usize>,
+    /// Every covered write transaction's total, for the budget properties.
+    #[cfg(test)]
+    modeled_transactions: Vec<WriteCost>,
+    /// Test override; production always uses the shared transaction budget.
+    outbound_budget: Option<WriteBudget>,
+    #[cfg(test)]
+    modeled_outbound_transactions: Vec<WriteCost>,
+}
+
+fn timer_position(
+    run_key: RunKey,
+    shard: ShardId,
+    timer: &tokeira_kernel::TimerState,
+) -> TimerPosition {
+    TimerPosition {
+        shard: shard_uuid(shard),
+        run_key,
+        timer_id: timer.timer_id.clone(),
+        fire_at: timer.fire_at,
+    }
 }
 
 impl StoreState {
-    fn append_projection_record(&mut self, record: ProjectionRecord) {
-        let offset = self.projection_log.len();
-        self.projection_cursor_offsets.insert(
-            (
-                record.partition_id,
-                record.fanout,
-                record.run_key,
-                record.transition_seq,
-            ),
-            offset,
-        );
-        self.latest_projection_offsets
-            .insert(record.run_key, offset);
-        self.projection_log.push(record);
+    fn outbound_budget(&self) -> WriteBudget {
+        self.outbound_budget.unwrap_or(WriteBudget::TRANSACTION)
     }
 
-    fn rebuild_projection_indexes(&mut self) {
-        self.projection_cursor_offsets.clear();
-        self.latest_projection_offsets.clear();
-        for (offset, record) in self.projection_log.iter().enumerate() {
-            self.projection_cursor_offsets.insert(
-                (
-                    record.partition_id,
-                    record.fanout,
-                    record.run_key,
-                    record.transition_seq,
-                ),
-                offset,
-            );
-            self.latest_projection_offsets
-                .insert(record.run_key, offset);
+    fn record_outbound_transaction(&mut self, model: &TransactionModel) {
+        #[cfg(test)]
+        self.modeled_outbound_transactions.push(model.total());
+        #[cfg(not(test))]
+        let _ = model;
+    }
+
+    /// Open one transaction of a covered write (`bounded-bulk-writes`). A
+    /// failure injected for tests stops the write here, before the transaction
+    /// changes anything, as a refused DSQL transaction does.
+    fn begin_bulk_transaction(&mut self) -> Result<TransactionModel> {
+        match self.bulk_write_failure {
+            Some(0) => {
+                self.bulk_write_failure = None;
+                Err(anyhow::anyhow!("injected bulk-write transaction failure"))
+            }
+            Some(remaining) => {
+                self.bulk_write_failure = Some(remaining - 1);
+                Ok(TransactionModel::default())
+            }
+            None => Ok(TransactionModel::default()),
         }
     }
 
-    fn projection_read_start(&self, cursor: &ProjectionCursor) -> usize {
-        let Some(transition_seq) = cursor.last_transition_seq else {
-            return 0;
+    /// Close a covered write's transaction once all its writes are declared and
+    /// accepted, just before they are applied.
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn commit_bulk_transaction(&mut self, model: &TransactionModel) {
+        #[cfg(test)]
+        self.modeled_transactions.push(model.total());
+        #[cfg(not(test))]
+        let _ = model;
+    }
+
+    /// Fail unless `run_key`'s record still says it is being materialized: the
+    /// check every transaction of a materialization makes, as DSQL's read of the
+    /// record `FOR UPDATE` does.
+    fn ensure_materializing(&self, run_key: RunKey) -> Result<()> {
+        match self.bulk_writes.get(&run_key) {
+            Some(record) if record.phase == BulkWritePhase::Materializing => Ok(()),
+            _ => Err(anyhow::anyhow!(
+                "the materialization of {run_key:?} was abandoned"
+            )),
+        }
+    }
+
+    /// The fence check of a write of a run's authoritative state
+    /// (`bundle-lease-fence`): the lease must still name the fence's owner at
+    /// its epoch. It runs under the store's lock, which orders it with every
+    /// change of ownership, as DSQL's fence read does at commit.
+    fn check_fence(&self, fence: &WriteFence) -> Result<(), LeaseFenceLost> {
+        let WriteFence::Lease(fence) = fence else {
+            return Ok(());
         };
-        let Some(run_key) = cursor.last_run_key else {
-            return self.projection_log.len();
-        };
-        self.projection_cursor_offsets
-            .get(&(cursor.partition_id, cursor.fanout, run_key, transition_seq))
-            .map_or(self.projection_log.len(), |offset| offset + 1)
+        match self.bundle_leases.get(&fence.home) {
+            Some((Some(owner), epoch, _endpoint))
+                if *owner == fence.owner && *epoch == fence.epoch =>
+            {
+                Ok(())
+            }
+            found => Err(LeaseFenceLost {
+                home: fence.home,
+                epoch: fence.epoch,
+                found: found
+                    .map(|(owner, epoch, _endpoint)| (owner.clone().unwrap_or_default(), *epoch)),
+            }),
+        }
+    }
+
+    /// Remove a run's first `batches` history batches, as DSQL stores them: the
+    /// first `batches` transition-audit records with events, the records
+    /// without events among them, and their events from the run's history.
+    fn purge_history_batches(&mut self, run_key: RunKey, batches: usize) {
+        let mut removed_events = 0usize;
+        if let Some(records) = self.transition_audit.get_mut(&run_key) {
+            let mut taken = 0usize;
+            let cut = records
+                .iter()
+                .position(|record| {
+                    if !record.history_events.is_empty() {
+                        if taken == batches {
+                            return true;
+                        }
+                        taken += 1;
+                        removed_events += record.history_events.len();
+                    }
+                    false
+                })
+                .unwrap_or(records.len());
+            records.drain(..cut);
+        }
+        if let Some(history) = self.history.get_mut(&run_key) {
+            history.drain(..removed_events.min(history.len()));
+        }
+        if let Some(principals) = self.history_principals.get_mut(&run_key) {
+            principals.drain(..removed_events.min(principals.len()));
+        }
+    }
+
+    fn append_projection_record(&mut self, record: ProjectionRecord) {
+        let key = projection_log_key(&record);
+        self.latest_projection_keys.insert(record.run_key, key);
+        self.projection_log.insert(key, record);
+    }
+
+    fn rebuild_projection_indexes(&mut self) {
+        self.latest_projection_keys.clear();
+        // Key order puts each run's images in transition order, so the last one
+        // seen is the run's latest.
+        for key in self.projection_log.keys() {
+            self.latest_projection_keys.insert(key.2, *key);
+        }
     }
 
     fn latest_projection(&self, run_key: RunKey) -> Option<&ProjectionRecord> {
-        self.latest_projection_offsets
+        #[cfg(test)]
+        self.projection_image_lookups
+            .fetch_add(1, Ordering::Relaxed);
+        self.latest_projection_keys
             .get(&run_key)
-            .and_then(|offset| self.projection_log.get(*offset))
+            .and_then(|key| self.projection_log.get(key))
+    }
+
+    /// The latest image of `run_key`, without counting a lookup.
+    #[cfg(test)]
+    fn latest_image(&self, run_key: RunKey) -> Option<&ProjectionRecord> {
+        self.latest_projection_keys
+            .get(&run_key)
+            .and_then(|key| self.projection_log.get(key))
+    }
+
+    fn projection_page(
+        &self,
+        partition_id: u32,
+        fanout: u16,
+        after: Option<ProjectionImageKey>,
+        limit: usize,
+    ) -> Vec<ProjectionRecord> {
+        let start = match after {
+            Some(after) => {
+                Bound::Excluded((partition_id, fanout, after.run_key, after.transition_seq))
+            }
+            None => Bound::Included((
+                partition_id,
+                fanout,
+                RunKey(uuid::Uuid::nil()),
+                TransitionSeq(0),
+            )),
+        };
+        let end = Bound::Included((
+            partition_id,
+            fanout,
+            RunKey(uuid::Uuid::from_u128(u128::MAX)),
+            TransitionSeq(u64::MAX),
+        ));
+        self.projection_log
+            .range((start, end))
+            .take(limit)
+            .map(|(_, record)| record.clone())
+            .collect()
+    }
+
+    /// Delete the named images, except the latest image of a run whose stored state
+    /// is unseeded: its next load seeds the run's accumulator from that image
+    /// (`projection-passes` criterion 2.4).
+    fn delete_projection_images(
+        &mut self,
+        partition_id: u32,
+        fanout: u16,
+        keys: &[ProjectionImageKey],
+    ) -> u64 {
+        let mut deleted = 0;
+        for image in keys {
+            let key = (partition_id, fanout, image.run_key, image.transition_seq);
+            let latest = self.latest_projection_keys.get(&image.run_key) == Some(&key);
+            let unseeded = self
+                .runs
+                .get(&image.run_key)
+                .is_some_and(|state| state.used_worker_deployment_versions.is_none());
+            if (latest && unseeded) || self.projection_log.remove(&key).is_none() {
+                continue;
+            }
+            deleted += 1;
+            if latest {
+                let run_images = (partition_id, fanout, image.run_key, TransitionSeq(0))
+                    ..=(partition_id, fanout, image.run_key, TransitionSeq(u64::MAX));
+                match self.projection_log.range(run_images).next_back() {
+                    Some((newest, _)) => {
+                        self.latest_projection_keys.insert(image.run_key, *newest);
+                    }
+                    None => {
+                        self.latest_projection_keys.remove(&image.run_key);
+                    }
+                }
+            }
+        }
+        deleted
     }
 }
 
@@ -255,7 +543,7 @@ impl WorkerTaskProvenanceStore for InMemoryStore {
         Ok(store
             .worker_task_provenance
             .get(&token_digest)
-            .filter(|record| record.expires_at > OffsetDateTime::now_utc())
+            .filter(|record| record.expires_at > self.clock.now())
             .cloned())
     }
 
@@ -291,6 +579,9 @@ impl WorkerTaskProvenanceStore for InMemoryStore {
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct ActivityDispatchEntry {
+    key: uuid::Uuid,
+    execution_home: ShardId,
+    queue_key: Option<String>,
     task: DispatchableActivityTask,
     /// Durable eligibility time: the row exists from commit, but delivery
     /// queries surface it only once `dispatch_at <= now` — the persisted
@@ -300,6 +591,53 @@ struct ActivityDispatchEntry {
     schedule_to_start_timeout: Option<time::Duration>,
     start_to_close_timeout: Option<time::Duration>,
     heartbeat_timeout: Option<time::Duration>,
+}
+
+impl ActivityDispatchEntry {
+    fn from_row(
+        row: &crate::ActivityDispatchRow,
+        activity: &tokeira_kernel::ActivityState,
+    ) -> Self {
+        Self {
+            key: row.key,
+            execution_home: row.execution_home,
+            queue_key: Some(row.queue_key.clone()),
+            task: row.task(),
+            dispatch_at: row.dispatch_at,
+            schedule_to_close_timeout: activity.schedule_to_close_timeout,
+            schedule_to_start_timeout: activity.schedule_to_start_timeout,
+            start_to_close_timeout: activity.start_to_close_timeout,
+            heartbeat_timeout: activity.heartbeat_timeout,
+        }
+    }
+
+    fn row(&self) -> Result<crate::ActivityDispatchRow, crate::ActivityDispatchDataError> {
+        let row = crate::ActivityDispatchRow {
+            key: self.key,
+            incarnation: crate::ActivityIncarnation {
+                run_key: self.task.run_key,
+                activity_id: self.task.activity_id.clone(),
+                schedule_event_id: self.task.schedule_event_id,
+                attempt: self.task.attempt,
+                stamp: self.task.stamp,
+            },
+            execution_home: self.execution_home,
+            queue: self.task.queue.clone(),
+            queue_key: self
+                .queue_key
+                .clone()
+                .ok_or_else(|| crate::ActivityDispatchDataError {
+                    run_key: self.task.run_key,
+                    activity_id: self.task.activity_id.clone(),
+                    reason: "legacy row requires fenced acquisition repair".into(),
+                })?,
+            priority: self.task.priority.clone(),
+            dispatch_revision: self.task.dispatch_revision,
+            dispatch_at: self.dispatch_at,
+        };
+        row.validate()?;
+        Ok(row)
+    }
 }
 
 impl StoreState {
@@ -316,6 +654,38 @@ impl StoreState {
 }
 
 impl InMemoryStore {
+    /// Capture every stored history at one lock boundary, including closed runs.
+    /// Fixtures can inspect this cut after teardown, when service reads are no
+    /// longer available, without dropping incomplete executions from comparison.
+    #[cfg(feature = "test-support")]
+    pub async fn history_snapshot(&self) -> BTreeMap<RunKey, Vec<tokeira_kernel::HistoryEvent>> {
+        self.inner
+            .lock()
+            .await
+            .history
+            .iter()
+            .map(|(run, events)| (*run, events.clone()))
+            .collect()
+    }
+
+    /// Reinsert authoritative maps in a chosen order without changing their
+    /// contents. Fixtures use this only at quiescence to detect traversal leaks.
+    #[cfg(feature = "test-support")]
+    pub async fn permute_host_maps(&self, reverse: bool) {
+        let mut state = self.inner.lock().await;
+        permute_map(&mut state.runs, reverse);
+        permute_map(&mut state.workflow_dispatch, reverse);
+        permute_map(&mut state.activity_dispatch, reverse);
+        permute_map(&mut state.history, reverse);
+    }
+
+    /// Lower the outbound budget for generated crash tests without changing production limits.
+    pub async fn set_outbound_write_budget(&self, budget: WriteBudget) {
+        assert!(budget.rows <= WriteBudget::TRANSACTION.rows);
+        assert!(budget.bytes <= WriteBudget::TRANSACTION.bytes);
+        self.inner.lock().await.outbound_budget = Some(budget);
+    }
+
     /// Create a store with a configured shard count for
     /// shard-filtered queries.
     pub fn with_shard_count(shard_count: u32) -> Self {
@@ -323,9 +693,56 @@ impl InMemoryStore {
             shard_count,
             ..StoreState::default()
         };
+        let outbound_ready = outbound_upgrade::ready(&state);
         Self {
             inner: Arc::new(Mutex::new(state)),
+            placement_ready: Arc::new(AtomicBool::new(true)),
+            outbound_ready: Arc::new(AtomicBool::new(outbound_ready)),
+            lease_duration: None,
+            clock: system_clock(),
+            identities: Arc::new(tokeira_types::RandomIdentities),
+            renewal_stall: Arc::new(watch::Sender::new(false)),
+            commit_concurrency_ceiling: None,
         }
+    }
+
+    /// Grant leases for `duration`, as DSQL does: a lease its owner hasn't
+    /// renewed in time can be taken over (`bundle-lease-fence`). Expiry is
+    /// judged on the store's clock ([`InMemoryStore::with_clock`]).
+    pub fn with_lease_duration(mut self, duration: time::Duration) -> Self {
+        assert!(duration.is_positive(), "a lease duration must be positive");
+        self.lease_duration = Some(duration);
+        self
+    }
+
+    /// Report `ceiling` as this handle's commit concurrency ceiling, as a DSQL
+    /// repository reports its commit allocation, so a test can size a
+    /// runtime's activation slots above its lane count.
+    pub fn with_commit_concurrency_ceiling(mut self, ceiling: usize) -> Self {
+        self.commit_concurrency_ceiling = Some(ceiling);
+        self
+    }
+
+    /// Share fixture entropy with the runtime before cloning store handles.
+    /// Preparation generations must remain independent of host randomness.
+    pub fn with_identity_source(
+        mut self,
+        identities: Arc<dyn tokeira_types::IdentitySource>,
+    ) -> Self {
+        self.identities = identities;
+        self
+    }
+
+    /// Judge expiries and stamp reset successors with `clock` instead of the
+    /// system clock, for a fixture that runs the store in simulated time.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// When a lease granted at `now` expires, under a lease duration.
+    fn lease_expiry(&self, now: OffsetDateTime) -> Option<OffsetDateTime> {
+        self.lease_duration.map(|duration| now + duration)
     }
 
     /// Inject `count` synthetic OCC conflicts for
@@ -336,6 +753,46 @@ impl InMemoryStore {
     pub async fn inject_conflict(&self, run_key: RunKey, count: usize) {
         let mut store = self.inner.lock().await;
         store.conflict_injections.insert(run_key, count);
+    }
+
+    /// This handle on the same store, with a renewal stall of its own:
+    /// [`InMemoryStore::stall_lease_renewals`] on it stalls only the renewals
+    /// made through it. A harness gives one node such a handle to cut that
+    /// node, and no other, off from renewing.
+    pub fn with_own_renewal_stall(mut self) -> Self {
+        self.renewal_stall = Arc::new(watch::Sender::new(false));
+        self
+    }
+
+    /// Make every lease renewal through this handle, and its clones, wait
+    /// until [`InMemoryStore::resume_lease_renewals`], as if its owner couldn't
+    /// reach storage, so its lease lapses while it keeps working. Tests use it
+    /// for the owner's local deadline and for a takeover (`bundle-lease-fence`).
+    pub fn stall_lease_renewals(&self) {
+        self.renewal_stall.send_replace(true);
+    }
+
+    /// Let the renewals [`InMemoryStore::stall_lease_renewals`] holds go on.
+    /// Each then runs as it would have arriving now, so it is refused if
+    /// another owner took the lease over meanwhile.
+    pub fn resume_lease_renewals(&self) {
+        self.renewal_stall.send_replace(false);
+    }
+
+    /// Make the covered bulk writes (`bounded-bulk-writes`) fail after
+    /// `succeed` more of their transactions: the next one fails before it
+    /// changes anything. Tests use it to stop a spill, a deletion, a purge or a
+    /// materialization at any transaction.
+    pub async fn fail_bulk_write_after(&self, succeed: usize) {
+        self.inner.lock().await.bulk_write_failure = Some(succeed);
+    }
+
+    /// Make the next `count` reads of one history event
+    /// ([`RunRepository::read_history_event`]) fail. Tests use it to show that
+    /// an activity start whose read of its scheduled event fails changes nothing
+    /// (`activity-inputs-from-history`).
+    pub async fn fail_history_event_reads(&self, count: usize) {
+        self.inner.lock().await.history_event_read_failures = count;
     }
 
     /// Override the current-execution conflict policy
@@ -363,14 +820,31 @@ impl InMemoryStore {
     /// refused — never migrated — by any other (see
     /// [`InMemoryStore::from_snapshot`]). Test-only hooks (injected OCC
     /// conflicts, injected conflict policy) are not part of the snapshot.
+    ///
+    /// Data that runs carry outside `WorkflowState`'s positional layout (each
+    /// activity's last heartbeat time) follows the document as a snapshot
+    /// extension: [`SNAPSHOT_EXTENSION_MAGIC`], then a section listing each
+    /// such run's state extension in run-key order. A store with no such data
+    /// writes no extension, so its snapshot is byte-identical to one written by
+    /// Tokeira 0.2.0–0.5.1 (activity-heartbeat-time, Requirement 7).
     pub async fn snapshot(&self) -> Result<Vec<u8>, SnapshotError> {
-        let doc = {
+        let (doc, extension) = {
             let store = self.inner.lock().await;
-            SnapshotDoc::capture(&store)
+            if store.runs.values().any(|run| {
+                run.outbound.as_ref().is_some_and(|outbound| {
+                    outbound.version != tokeira_kernel::OUTBOUND_STATE_VERSION
+                })
+            }) {
+                return Err(SnapshotError::Extension(
+                    "unsupported outbound state version",
+                ));
+            }
+            (SnapshotDoc::capture(&store), snapshot_extension(&store)?)
         };
         let mut bytes =
             postcard::to_allocvec(&SNAPSHOT_FORMAT_VERSION).map_err(SnapshotError::Encode)?;
         bytes.extend_from_slice(&postcard::to_allocvec(&doc).map_err(SnapshotError::Encode)?);
+        bytes.extend_from_slice(&extension);
         Ok(bytes)
     }
 
@@ -380,8 +854,9 @@ impl InMemoryStore {
     /// Restore is boot-only by design: there is deliberately no way to load a
     /// snapshot into a live store, because swapping state under a running
     /// runtime would violate every lease and fencing assumption built on top
-    /// of the repository. Hand the restored store to a fresh runtime and let
-    /// the normal recovery sweep rebuild derived dispatch state — the result
+    /// of the repository. Call [`crate::prepare_execution_placement`] before
+    /// handing the restored store to a fresh runtime. The normal recovery sweep
+    /// then rebuilds derived dispatch state — the result
     /// is indistinguishable from a process restart against durable storage.
     ///
     /// Absolute-time semantics carry over: a timer whose fire time passed
@@ -398,7 +873,9 @@ impl InMemoryStore {
     /// [`SNAPSHOT_FORMAT_VERSION`] (checked before any payload decoding);
     /// [`SnapshotError::Decode`] for truncated or corrupt input;
     /// [`SnapshotError::TrailingBytes`] when decodable payload is followed by
-    /// leftover bytes. Never panics on any input.
+    /// bytes that do not open a snapshot extension;
+    /// [`SnapshotError::Extension`] when the snapshot extension is malformed.
+    /// Never panics on any input.
     pub fn from_snapshot(bytes: &[u8]) -> Result<Self, SnapshotError> {
         let (found, rest) =
             postcard::take_from_bytes::<u32>(bytes).map_err(SnapshotError::Decode)?;
@@ -410,11 +887,88 @@ impl InMemoryStore {
         }
         let (doc, trailing) =
             postcard::take_from_bytes::<SnapshotDoc>(rest).map_err(SnapshotError::Decode)?;
-        if !trailing.is_empty() {
-            return Err(SnapshotError::TrailingBytes(trailing.len()));
+        let legacy_runs = doc.legacy_runs.clone();
+        let mut state = doc.into_state();
+        if legacy_runs.windows(2).any(|keys| keys[0] >= keys[1])
+            || legacy_runs.iter().any(|key| !state.runs.contains_key(key))
+        {
+            return Err(SnapshotError::Extension("invalid legacy source inventory"));
         }
+        if !trailing.is_empty() {
+            let opens_extension = matches!(
+                postcard::take_from_bytes::<u32>(trailing),
+                Ok((magic, _)) if magic == SNAPSHOT_EXTENSION_MAGIC
+            );
+            if !opens_extension {
+                return Err(SnapshotError::TrailingBytes(trailing.len()));
+            }
+            apply_snapshot_extension(&mut state, trailing).map_err(SnapshotError::Extension)?;
+        }
+        for (key, bytes) in &state.retained_runs {
+            let retained = crate::codec::decode_workflow_state(*key, bytes)
+                .map_err(|_| SnapshotError::Extension("invalid retained outbound source"))?;
+            if retained.is_open()
+                || state.runs.contains_key(key)
+                || !state
+                    .bulk_writes
+                    .get(key)
+                    .is_some_and(|record| record.phase == BulkWritePhase::Purging)
+            {
+                return Err(SnapshotError::Extension(
+                    "retained source is not logically deleted",
+                ));
+            }
+        }
+        // This snapshot version establishes the compatible-writer boundary. Empty
+        // outbound metadata needs no extension; an older snapshot is rejected above.
+        for run in state.runs.values_mut() {
+            if legacy_runs.contains(&run.run_key) && run.outbound.is_some() {
+                return Err(SnapshotError::Extension(
+                    "legacy run has current outbound metadata",
+                ));
+            }
+            if !legacy_runs.contains(&run.run_key) {
+                run.outbound.get_or_insert_with(Default::default);
+            }
+        }
+        for run in state.runs.values().filter(|run| run.outbound.is_some()) {
+            let home = tokeira_types::execution_home_bundle(
+                run.namespace_id.0.as_bytes(),
+                run.workflow_id.0.as_bytes(),
+                Self::effective_shard_count(&state),
+            );
+            // Restore completes deferred deletions by rebuilding only current causes;
+            // obsolete index rows carry no authoritative state.
+            for row in crate::derive_operations(run, home)
+                .map_err(|_| SnapshotError::Extension("invalid outbound operation metadata"))?
+            {
+                state.outbound_operations.insert(row.incarnation.key, row);
+            }
+        }
+        // Reconstruct after applying every extension; the frozen snapshot layout
+        // contains all authoritative inputs and needs no redundant row payload.
+        state.workflow_dispatch = state
+            .runs
+            .values()
+            .filter_map(|run| {
+                let home = tokeira_types::execution_home_bundle(
+                    run.namespace_id.0.as_bytes(),
+                    run.workflow_id.0.as_bytes(),
+                    Self::effective_shard_count(&state),
+                );
+                derive_workflow_dispatch(run, home).map(|row| (run.run_key, row))
+            })
+            .collect();
+        let outbound_ready = outbound_upgrade::ready(&state);
         Ok(Self {
-            inner: Arc::new(Mutex::new(doc.into_state())),
+            inner: Arc::new(Mutex::new(state)),
+            placement_ready: Arc::new(AtomicBool::new(false)),
+            outbound_ready: Arc::new(AtomicBool::new(outbound_ready)),
+            lease_duration: None,
+            clock: system_clock(),
+            identities: Arc::new(tokeira_types::RandomIdentities),
+            renewal_stall: Arc::new(watch::Sender::new(false)),
+            commit_concurrency_ceiling: None,
         })
     }
 }
@@ -434,7 +988,50 @@ impl InMemoryStore {
 // v4: the per-run `history_size` map, plus the continue-as-new advice fields on
 // `WorkflowState` and `HistoryEventKind::WorkflowTaskStarted` that changed the
 // positional layout of every `runs` and `history` entry.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 4;
+// v5: `DispatchableActivityTask` and `DispatchOp::EnqueueActivityTask` lost their
+// input, which changed the layout of the activity dispatch entries and of the
+// transition audit records that hold the op (`activity-inputs-from-history`).
+//
+// Data carried in the snapshot extension after the document (each activity's
+// last heartbeat time) does not change the document and needs no bump; releases
+// without the extension refuse it as trailing bytes (activity-heartbeat-time,
+// Requirement 7).
+// v6: required outbound identities and child gates. A v5 reader would ignore the
+// unknown state-extension tag and could release children or lose selected identities.
+// v7: retained deleted sources and intent target lineage pins.
+// v8: complete activity row coordinates and required start-request receipts.
+// Old readers must not discard the receipt extension and start a request twice.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 8;
+
+/// Magic that opens the snapshot extension after a snapshot's document (`"TKSX"`).
+pub const SNAPSHOT_EXTENSION_MAGIC: u32 = 0x544B_5358;
+
+/// Snapshot-extension tag of the section listing each run's state extension.
+///
+/// The payload is a `Vec<(RunKey, Vec<u8>)>` in run-key order, holding exactly
+/// the bytes the hot-state codec appends after that run's state.
+pub const RUN_STATE_EXTENSION_SECTION: u32 = 1;
+
+/// Snapshot-extension tag of the section listing the bulk-write records.
+///
+/// The payload is a postcard `Vec<RunBulkWrite>` in run-key order, a layout
+/// frozen from its first release. A release without the section drops the
+/// records, and with them its knowledge of the unfinished writes; their rows
+/// stay unreachable, since a recorded run has no mutable state.
+pub const BULK_WRITE_SECTION: u32 = 2;
+
+/// Physical placement and startup progress, outside the frozen run-state layout.
+pub const PLACEMENT_SECTION: u32 = 3;
+
+/// Namespace records as an earlier release wrote them: a postcard
+/// `Vec<(NamespaceId, record)>` in ID order whose record has one `deleted` flag.
+/// Still read, never written; its layout is frozen.
+pub const NAMESPACE_SECTION: u32 = 4;
+
+/// Namespace records in ID order, each a versioned namespace document, outside
+/// the positional snapshot layout. A snapshot with neither namespace section
+/// restores none, and startup seeds the default namespace.
+pub const NAMESPACE_DOCUMENT_SECTION: u32 = 5;
 
 /// Errors from the [`InMemoryStore`] snapshot persist/restore surface.
 #[derive(Debug, thiserror::Error)]
@@ -455,10 +1052,14 @@ pub enum SnapshotError {
     /// The payload failed to decode (truncated or corrupt input).
     #[error("failed to decode snapshot: {0}")]
     Decode(postcard::Error),
-    /// Decodable payload followed by leftover bytes — the input is not a
-    /// snapshot this build wrote.
+    /// Decodable payload followed by leftover bytes that do not open a
+    /// snapshot extension — the input is not a snapshot this build wrote.
     #[error("snapshot has {0} trailing bytes after the payload")]
     TrailingBytes(usize),
+    /// The snapshot extension after the payload is malformed, or names a run
+    /// the snapshot does not hold or names one twice.
+    #[error("snapshot extension is malformed: {0}")]
+    Extension(&'static str),
     /// The state failed to encode.
     #[error("failed to encode snapshot: {0}")]
     Encode(postcard::Error),
@@ -474,10 +1075,19 @@ pub enum SnapshotError {
 /// counterpart here and are reset to defaults on restore.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SnapshotDoc {
+    legacy_runs: Vec<RunKey>,
+    outbound_upgrade: Option<crate::outbound_upgrade::OutboundUpgradeProgress>,
+    successor_reservations: Vec<(
+        (NamespaceId, String),
+        crate::outbound::successor::SuccessorReservation,
+    )>,
+    preparations: Vec<(uuid::Uuid, crate::outbound::preparation::PreparationRecord)>,
+    outbound_intents: Vec<(crate::IntentKey, crate::IntentRow)>,
     current_open: Vec<((NamespaceId, String), RunKey)>,
     current_execution: Vec<((NamespaceId, String), RunKey)>,
     execution_index: Vec<((NamespaceId, String, RunId), RunKey)>,
     runs: Vec<(RunKey, WorkflowState)>,
+    retained_runs: Vec<(RunKey, Vec<u8>)>,
     history_size: Vec<(RunKey, i64)>,
     worker_deployments: Vec<(DeploymentKey, StoredWorkerDeployment)>,
     workflow_rules: Vec<(NamespaceId, Vec<(String, WorkflowRuleRecord)>)>,
@@ -494,10 +1104,134 @@ struct SnapshotDoc {
     budget_version: u64,
     activity_dispatch: Vec<((RunKey, String), ActivityDispatchEntry)>,
     dispatch_backlog: Vec<BacklogEntry>,
+    /// Always written empty, and discarded on restore: the store keeps no
+    /// activity state table (`activity-state-writes`). The slot keeps the
+    /// document's layout, so snapshots decode across releases unchanged.
     activity_state_table: Vec<((RunKey, String), tokeira_kernel::ActivityState)>,
     timer_bucket: Vec<((RunKey, String), tokeira_kernel::TimerState)>,
     run_shard_map: Vec<(RunKey, ShardId)>,
     shard_count: u32,
+}
+
+/// The snapshot extension for `state`, or no bytes when no run has a state
+/// extension.
+fn snapshot_extension(state: &StoreState) -> Result<Vec<u8>, SnapshotError> {
+    let mut run_keys = state.runs.keys().collect::<Vec<_>>();
+    run_keys.sort_unstable();
+    let mut runs = Vec::new();
+    for run_key in run_keys {
+        crate::codec::validate_activity_receipts(&state.runs[run_key])
+            .map_err(SnapshotError::Extension)?;
+        let extension =
+            encode_state_extension(&state.runs[run_key]).map_err(SnapshotError::Encode)?;
+        if !extension.is_empty() {
+            runs.push((*run_key, extension));
+        }
+    }
+    let mut sections = Vec::new();
+    if !runs.is_empty() {
+        sections.push(ExtensionSection {
+            tag: RUN_STATE_EXTENSION_SECTION,
+            payload: postcard::to_allocvec(&runs).map_err(SnapshotError::Encode)?,
+        });
+    }
+    if !state.bulk_writes.is_empty() {
+        let records = state.bulk_writes.values().copied().collect::<Vec<_>>();
+        sections.push(ExtensionSection {
+            tag: BULK_WRITE_SECTION,
+            payload: postcard::to_allocvec(&records).map_err(SnapshotError::Encode)?,
+        });
+    }
+    placement::capture_extension(state, &mut sections)?;
+    if !state.namespaces.is_empty() {
+        let documents = sorted_pairs(&state.namespaces)
+            .iter()
+            .map(|(_, record)| crate::namespace::encode_namespace_document(record))
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map_err(|_| SnapshotError::Extension("unencodable namespace record"))?;
+        sections.push(ExtensionSection {
+            tag: NAMESPACE_DOCUMENT_SECTION,
+            payload: postcard::to_allocvec(&documents).map_err(SnapshotError::Encode)?,
+        });
+    }
+    encode_extension(SNAPSHOT_EXTENSION_MAGIC, &sections).map_err(SnapshotError::Encode)
+}
+
+/// Apply a snapshot extension to the store restored from the same snapshot.
+fn apply_snapshot_extension(state: &mut StoreState, bytes: &[u8]) -> Result<(), &'static str> {
+    for section in decode_extension(SNAPSHOT_EXTENSION_MAGIC, bytes)? {
+        if section.tag == NAMESPACE_SECTION || section.tag == NAMESPACE_DOCUMENT_SECTION {
+            let records: Vec<crate::StoredNamespace> = if section.tag == NAMESPACE_SECTION {
+                decode_exact::<Vec<(NamespaceId, crate::namespace::NamespaceDocumentV1)>>(
+                    &section.payload,
+                )
+                .ok_or("undecodable namespace section")?
+                .into_iter()
+                .map(|(id, record)| (id == record.namespace_id).then(|| record.into()))
+                .collect::<Option<_>>()
+                .ok_or("invalid or duplicate namespace in snapshot extension")?
+            } else {
+                decode_exact::<Vec<Vec<u8>>>(&section.payload)
+                    .ok_or("undecodable namespace section")?
+                    .iter()
+                    .map(|document| crate::namespace::decode_namespace_document(document).ok())
+                    .collect::<Option<_>>()
+                    .ok_or("undecodable namespace section")?
+            };
+            // One snapshot holds one of the two sections, so names and IDs are
+            // checked across both.
+            for record in records {
+                if record.revision == 0
+                    || state
+                        .namespaces
+                        .values()
+                        .any(|stored| stored.name == record.name)
+                    || state
+                        .namespaces
+                        .insert(record.namespace_id, record)
+                        .is_some()
+                {
+                    return Err("invalid or duplicate namespace in snapshot extension");
+                }
+            }
+            continue;
+        }
+        if section.tag == PLACEMENT_SECTION {
+            placement::apply_extension(state, &section.payload)?;
+            continue;
+        }
+        if section.tag == BULK_WRITE_SECTION {
+            let records = decode_exact::<Vec<RunBulkWrite>>(&section.payload)
+                .ok_or("undecodable bulk-write section")?;
+            for record in records {
+                if state.runs.contains_key(&record.run_key) {
+                    return Err("snapshot extension records a bulk write for a run with state");
+                }
+                if state.bulk_writes.insert(record.run_key, record).is_some() {
+                    return Err("bulk write recorded twice in the snapshot extension");
+                }
+            }
+            continue;
+        }
+        if section.tag != RUN_STATE_EXTENSION_SECTION {
+            // A later release's section: its data is safe to drop by rule.
+            continue;
+        }
+        let runs = decode_exact::<Vec<(RunKey, Vec<u8>)>>(&section.payload)
+            .ok_or("undecodable run state extension section")?;
+        let mut listed = BTreeSet::new();
+        for (run_key, extension) in runs {
+            if !listed.insert(run_key) {
+                return Err("run listed twice in the snapshot extension");
+            }
+            let run = state
+                .runs
+                .get_mut(&run_key)
+                .ok_or("snapshot extension names a run the snapshot does not hold")?;
+            apply_state_extension(run, &extension)?;
+        }
+    }
+    Ok(())
 }
 
 /// Clone a map into sorted-key pair order for canonical encoding.
@@ -523,9 +1257,18 @@ impl SnapshotDoc {
             current_execution,
             execution_index,
             runs,
+            retained_runs,
+            outbound_upgrade,
+            workflow_dispatch: _,
+            outbound_operations: _,
+            outbound_budget: _,
+            outbound_intents,
+            preparations,
+            successor_reservations,
             history_size,
             worker_deployments,
             workflow_rules,
+            namespaces: _,
             task_queue_configs,
             worker_task_provenance,
             deployment_token_hwm,
@@ -534,25 +1277,58 @@ impl SnapshotDoc {
             request_dedupe,
             transition_audit,
             projection_log,
-            projection_cursor_offsets: _,
-            latest_projection_offsets: _,
+            latest_projection_keys: _,
+            #[cfg(test)]
+                projection_image_lookups: _,
             bundle_leases,
+            bundle_lease_expiries: _,
             routing_generation,
             budget_version,
             activity_dispatch,
             dispatch_backlog,
             conflict_injections: _,
             conflict_policy: _,
-            activity_state_table,
             timer_bucket,
+            placement_progress: _,
+            placement_columns: _,
             run_shard_map,
             shard_count,
+            // Carried by the snapshot extension, after the document.
+            bulk_writes: _,
+            bulk_write_failure: _,
+            history_event_read_failures: _,
+            #[cfg(test)]
+                pair_failure: _,
+            #[cfg(test)]
+                modeled_transactions: _,
+            #[cfg(test)]
+                modeled_outbound_transactions: _,
         } = state;
         Self {
+            legacy_runs: {
+                let mut keys = runs
+                    .values()
+                    .filter(|run| run.outbound.is_none())
+                    .map(|run| run.run_key)
+                    .collect::<Vec<_>>();
+                keys.sort();
+                keys
+            },
+            outbound_upgrade: outbound_upgrade.clone(),
+            successor_reservations: sorted_pairs(successor_reservations),
+            preparations: preparations
+                .iter()
+                .map(|(key, row)| (*key, row.clone()))
+                .collect(),
+            outbound_intents: outbound_intents
+                .iter()
+                .map(|(key, row)| (*key, row.clone()))
+                .collect(),
             current_open: sorted_pairs(current_open),
             current_execution: sorted_pairs(current_execution),
             execution_index: sorted_pairs(execution_index),
             runs: sorted_pairs(runs),
+            retained_runs: sorted_pairs(retained_runs),
             history_size: sorted_pairs(history_size),
             worker_deployments: sorted_pairs(worker_deployments),
             workflow_rules: {
@@ -577,25 +1353,48 @@ impl SnapshotDoc {
             history_principals: sorted_pairs(history_principals),
             request_dedupe: sorted_pairs(request_dedupe),
             transition_audit: sorted_pairs(transition_audit),
-            projection_log: projection_log.clone(),
+            projection_log: projection_log.values().cloned().collect(),
             bundle_leases: sorted_pairs(bundle_leases),
             routing_generation: *routing_generation,
             budget_version: *budget_version,
             activity_dispatch: sorted_pairs(activity_dispatch),
             dispatch_backlog: dispatch_backlog.iter().cloned().collect(),
-            activity_state_table: sorted_pairs(activity_state_table),
-            timer_bucket: sorted_pairs(timer_bucket),
+            activity_state_table: Vec::new(),
+            // The frozen document retains a logical view. The extension
+            // preserves physical duplicates and locations when they differ.
+            timer_bucket: {
+                let logical: BTreeMap<_, _> = timer_bucket
+                    .iter()
+                    .map(|(key, timer)| ((key.run_key, key.timer_id.clone()), timer.clone()))
+                    .collect();
+                logical.into_iter().collect()
+            },
             run_shard_map: sorted_pairs(run_shard_map),
             shard_count: *shard_count,
         }
     }
 
     fn into_state(self) -> StoreState {
+        let run_shard_map: HashMap<_, _> = self.run_shard_map.into_iter().collect();
+        let timer_bucket = self
+            .timer_bucket
+            .iter()
+            .map(|((run_key, _), timer)| {
+                let shard = run_shard_map.get(run_key).copied().unwrap_or(ShardId(0));
+                (timer_position(*run_key, shard, timer), timer.clone())
+            })
+            .collect();
         let mut state = StoreState {
             current_open: self.current_open.into_iter().collect(),
             current_execution: self.current_execution.into_iter().collect(),
             execution_index: self.execution_index.into_iter().collect(),
             runs: self.runs.into_iter().collect(),
+            retained_runs: self.retained_runs.into_iter().collect(),
+            workflow_dispatch: HashMap::new(),
+            outbound_operations: BTreeMap::new(),
+            outbound_intents: self.outbound_intents.into_iter().collect(),
+            preparations: self.preparations.into_iter().collect(),
+            successor_reservations: self.successor_reservations.into_iter().collect(),
             history_size: self.history_size.into_iter().collect(),
             worker_deployments: self.worker_deployments.into_iter().collect(),
             workflow_rules: self
@@ -603,6 +1402,7 @@ impl SnapshotDoc {
                 .into_iter()
                 .map(|(namespace_id, rules)| (namespace_id, rules.into_iter().collect()))
                 .collect(),
+            namespaces: HashMap::new(),
             task_queue_configs: self.task_queue_configs.into_iter().collect(),
             worker_task_provenance: self.worker_task_provenance.into_iter().collect(),
             deployment_token_hwm: self.deployment_token_hwm.into_iter().collect(),
@@ -610,10 +1410,17 @@ impl SnapshotDoc {
             history_principals: self.history_principals.into_iter().collect(),
             request_dedupe: self.request_dedupe.into_iter().collect(),
             transition_audit: self.transition_audit.into_iter().collect(),
-            projection_log: self.projection_log,
-            projection_cursor_offsets: HashMap::new(),
-            latest_projection_offsets: HashMap::new(),
+            // Any order restores: the log's key order is the map's.
+            projection_log: self
+                .projection_log
+                .into_iter()
+                .map(|record| (projection_log_key(&record), record))
+                .collect(),
+            latest_projection_keys: HashMap::new(),
+            #[cfg(test)]
+            projection_image_lookups: AtomicUsize::new(0),
             bundle_leases: self.bundle_leases.into_iter().collect(),
+            bundle_lease_expiries: HashMap::new(),
             routing_generation: self.routing_generation,
             budget_version: self.budget_version,
             activity_dispatch: self.activity_dispatch.into_iter().collect(),
@@ -622,10 +1429,25 @@ impl SnapshotDoc {
             // durable state, and durable state has no synthetic conflicts.
             conflict_injections: HashMap::new(),
             conflict_policy: CurrentExecutionConflictPolicy::default(),
-            activity_state_table: self.activity_state_table.into_iter().collect(),
-            timer_bucket: self.timer_bucket.into_iter().collect(),
-            run_shard_map: self.run_shard_map.into_iter().collect(),
+            // `self.activity_state_table` is discarded: entries there come from
+            // earlier releases, and nothing reads them.
+            timer_bucket,
+            outbound_upgrade: self.outbound_upgrade,
+            placement_progress: None,
+            placement_columns: BTreeMap::new(),
+            run_shard_map,
             shard_count: self.shard_count,
+            // Restored from the snapshot extension when the snapshot has one.
+            bulk_writes: BTreeMap::new(),
+            bulk_write_failure: None,
+            history_event_read_failures: 0,
+            #[cfg(test)]
+            pair_failure: None,
+            #[cfg(test)]
+            modeled_transactions: Vec::new(),
+            #[cfg(test)]
+            modeled_outbound_transactions: Vec::new(),
+            outbound_budget: None,
         };
         // These maps only accelerate reads over the durable-equivalent log;
         // rebuilding them at boot preserves snapshot bytes and makes them
@@ -637,6 +1459,259 @@ impl SnapshotDoc {
 
 #[async_trait]
 impl RunRepository for InMemoryStore {
+    #[cfg(feature = "test-support")]
+    async fn witness_participants(
+        &self,
+        target: &crate::test_hooks::RunWriteTarget,
+    ) -> Option<Vec<RunKey>> {
+        self.witness_write_participants(target).await
+    }
+
+    fn commit_concurrency_ceiling(&self) -> Option<usize> {
+        self.commit_concurrency_ceiling
+    }
+
+    async fn load_outbound_source(&self, run: RunKey) -> Result<LoadedRun> {
+        let store = self.inner.lock().await;
+        if let Some(state) = store.runs.get(&run) {
+            return Ok(LoadedRun::Existing(state.clone()));
+        }
+        store
+            .retained_runs
+            .get(&run)
+            .map(|bytes| crate::codec::decode_workflow_state(run, bytes).map(LoadedRun::Existing))
+            .unwrap_or(Ok(LoadedRun::Absent))
+    }
+    async fn read_published_preparations(
+        &self,
+        home: tokeira_types::ShardId,
+        bound: crate::ScanBound<uuid::Uuid>,
+        after: Option<uuid::Uuid>,
+        limit: usize,
+    ) -> anyhow::Result<crate::OutboundPage<uuid::Uuid, crate::PreparationToken>> {
+        self.published_preparations(home, bound, after, limit).await
+    }
+
+    async fn complete_run_preparation(
+        &self,
+        token: crate::PreparationToken,
+        fence: crate::WriteFence,
+    ) -> anyhow::Result<bool> {
+        self.complete_preparation(token, fence).await
+    }
+
+    async fn commit_successor_fallback(
+        &self,
+        run: tokeira_types::RunKey,
+        closing: tokeira_kernel::Transition,
+        start: Box<tokeira_kernel::StartRequest>,
+        fence: crate::WriteFence,
+    ) -> anyhow::Result<crate::CommitResult> {
+        self.commit_fallback(run, closing, start, fence).await
+    }
+
+    async fn find_run_preparation(
+        &self,
+        request_key: &str,
+    ) -> Result<Option<crate::PreparationToken>> {
+        let store = self.inner.lock().await;
+        let token = store
+            .preparations
+            .values()
+            .find(|row| row.request_key == request_key)
+            .map(|row| row.token.clone());
+        #[cfg(feature = "test-support")]
+        if let Some(token) = &token {
+            store.observe_run(token.target_run);
+        }
+        Ok(token)
+    }
+
+    async fn prepare_run_publication(
+        &self,
+        preparation: Box<crate::RunPreparation>,
+        fence: WriteFence,
+    ) -> anyhow::Result<crate::PreparationToken> {
+        self.prepare_publication(preparation, fence).await
+    }
+
+    async fn publish_prepared_run(
+        &self,
+        token: crate::PreparationToken,
+        fence: WriteFence,
+    ) -> anyhow::Result<crate::PublicationResult> {
+        self.publish_preparation(token, fence).await
+    }
+
+    async fn abandon_prepared_run(
+        &self,
+        token: crate::PreparationToken,
+        fence: WriteFence,
+    ) -> anyhow::Result<bool> {
+        self.abandon_preparation(token, fence).await
+    }
+
+    async fn read_operation_page(
+        &self,
+        home: ShardId,
+        kind: tokeira_kernel::OperationKind,
+        bound: crate::ScanBound<tokeira_kernel::OperationKey>,
+        after: Option<tokeira_kernel::OperationKey>,
+        limit: usize,
+    ) -> Result<crate::OutboundPage<tokeira_kernel::OperationKey, crate::OperationRow>> {
+        self.outbound_operation_page(home, kind, bound, after, limit)
+            .await
+    }
+    async fn read_intent_page(
+        &self,
+        home: ShardId,
+        bound: crate::ScanBound<crate::IntentKey>,
+        after: Option<crate::IntentKey>,
+        limit: usize,
+    ) -> Result<crate::OutboundPage<crate::IntentKey, crate::IntentDescriptor>> {
+        self.outbound_intent_page(home, bound, after, limit).await
+    }
+    async fn load_intent(&self, key: crate::IntentKey) -> Result<Option<crate::IntentRow>> {
+        let store = self.inner.lock().await;
+        #[cfg(feature = "test-support")]
+        store.observe_run(key.source_run);
+        Ok(store.outbound_intents.get(&key).cloned())
+    }
+    async fn reconcile_outbound_run(
+        &self,
+        home: ShardId,
+        run: RunKey,
+        fence: WriteFence,
+    ) -> Result<()> {
+        self.repair_outbound(home, run, fence).await
+    }
+    async fn expand_close_batch(
+        &self,
+        key: crate::IntentKey,
+        fence: crate::WriteFence,
+    ) -> anyhow::Result<bool> {
+        self.expand_outbound_batch(key, fence).await
+    }
+    async fn retire_intent(
+        &self,
+        proof: crate::IntentRetirement,
+        fence: WriteFence,
+    ) -> Result<bool> {
+        self.retire_outbound_intent(proof, fence).await
+    }
+    async fn commit_outbound_transition(
+        &self,
+        run: RunKey,
+        transition: Transition,
+        guard: crate::DeliveryGuard,
+        source_fence: WriteFence,
+        fence: WriteFence,
+    ) -> Result<CommitResult> {
+        self.commit_guarded(run, transition, Some((guard, source_fence)), fence)
+            .await
+    }
+
+    fn commit_transition_pair<'life0, 'async_trait>(
+        &'life0 self,
+        run_key: RunKey,
+        closing: Transition,
+        successor_run_key: RunKey,
+        successor: Transition,
+        fence: WriteFence,
+    ) -> crate::api::ForwardedCommit<'async_trait, crate::PairCommitResult>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(self.commit_pair(run_key, closing, successor_run_key, successor, None, fence))
+    }
+    fn commit_outbound_transition_pair<'life0, 'async_trait>(
+        &'life0 self,
+        run_key: RunKey,
+        closing: Transition,
+        successor_run_key: RunKey,
+        successor: Transition,
+        guard: crate::DeliveryGuard,
+        source_fence: WriteFence,
+        fence: WriteFence,
+    ) -> crate::api::ForwardedCommit<'async_trait, crate::PairCommitResult>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(self.commit_pair(
+            run_key,
+            closing,
+            successor_run_key,
+            successor,
+            Some((guard, source_fence)),
+            fence,
+        ))
+    }
+    fn recovery_is_empty(&self) -> bool {
+        self.inner.try_lock().is_ok_and(|state| {
+            state.runs.is_empty()
+                && state.workflow_dispatch.is_empty()
+                && state.timer_bucket.is_empty()
+                && state.bulk_writes.is_empty()
+        })
+    }
+
+    fn outbound_ready(&self) -> bool {
+        // Never wait: while another task holds the lock, the readiness last
+        // recorded under it answers.
+        match self.inner.try_lock() {
+            Ok(store) => self.record_outbound_ready(&store),
+            Err(_) => self.outbound_ready.load(AtomicOrdering::Acquire),
+        }
+    }
+    async fn ensure_outbound_prepared(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.record_outbound_ready(&*self.inner.lock().await),
+            "outbound recovery is unprepared; run tokeirad storage outbound-recovery plan/apply with every writer stopped"
+        );
+        Ok(())
+    }
+    async fn outbound_upgrade_status(
+        &self,
+    ) -> Result<crate::outbound_upgrade::OutboundUpgradeStatus> {
+        self.memory_outbound_upgrade_status().await
+    }
+    async fn read_outbound_upgrade_run(
+        &self,
+        after: Option<RunKey>,
+    ) -> Result<Option<WorkflowState>> {
+        let store = self.inner.lock().await;
+        let state = store
+            .runs
+            .iter()
+            .filter(|(key, _)| after.is_none_or(|after| **key > after))
+            .min_by_key(|(key, _)| **key)
+            .map(|(_, state)| state.clone());
+        #[cfg(feature = "test-support")]
+        if let Some(state) = &state {
+            store.observe_run(state.run_key);
+        }
+        Ok(state)
+    }
+    async fn commit_outbound_upgrade_page(
+        &self,
+        expected: Option<crate::outbound_upgrade::OutboundUpgradeProgress>,
+        next: crate::outbound_upgrade::OutboundUpgradeProgress,
+        write: Option<crate::outbound_upgrade::OutboundUpgradeWrite>,
+    ) -> Result<()> {
+        self.memory_outbound_upgrade_page(expected, next, write)
+            .await
+    }
+
+    fn placement_ready(&self) -> bool {
+        self.placement_ready.load(AtomicOrdering::Acquire)
+    }
+
+    async fn prepare_placement_page(&self) -> Result<PlacementPage> {
+        self.prepare_memory_placement_page().await
+    }
+
     #[tracing::instrument(name = "storage.resolve_execution", skip(self), fields(namespace_id = %execution.namespace_id.0, workflow_id = %execution.workflow_id.0))]
     async fn resolve_execution(&self, execution: &ExecutionRef) -> Result<Option<RunKey>> {
         let _started = Instant::now();
@@ -656,6 +1731,10 @@ impl RunRepository for InMemoryStore {
                 .get(&(execution.namespace_id, execution.workflow_id.0.clone()))
                 .copied())
         };
+        #[cfg(feature = "test-support")]
+        if let Ok(Some(run)) = &result {
+            store.observe_run(*run);
+        }
         storage_metrics::record_storage_operation("resolve_execution", "success");
         result
     }
@@ -666,10 +1745,15 @@ impl RunRepository for InMemoryStore {
         workflow_id: &WorkflowId,
     ) -> Result<Option<RunKey>> {
         let store = self.inner.lock().await;
-        Ok(store
+        let run = store
             .current_execution
             .get(&(namespace_id, workflow_id.0.clone()))
-            .copied())
+            .copied();
+        #[cfg(feature = "test-support")]
+        if let Some(run) = run {
+            store.observe_run(run);
+        }
+        Ok(run)
     }
 
     async fn list_runs_for_namespace(&self, namespace_id: NamespaceId) -> Result<Vec<RunKey>> {
@@ -680,6 +1764,8 @@ impl RunRepository for InMemoryStore {
             .filter_map(|(run_key, state)| (state.namespace_id == namespace_id).then_some(*run_key))
             .collect::<Vec<_>>();
         run_keys.sort_by_key(|run_key| run_key.0);
+        #[cfg(feature = "test-support")]
+        store.observe_runs(run_keys.iter().copied());
         Ok(run_keys)
     }
 
@@ -690,11 +1776,65 @@ impl RunRepository for InMemoryStore {
             .map(|(loaded, _)| loaded)
     }
 
+    async fn validate_activity_start_observation(
+        &self,
+        observed: &WorkflowState,
+        activity_id: &str,
+        home: ShardId,
+        fence: WriteFence,
+    ) -> Result<bool> {
+        fence.ensure_home(home)?;
+        crate::read_probe::logical(observed.run_key);
+        let store = self.inner.lock().await;
+        #[cfg(feature = "test-support")]
+        store.observe_run(observed.run_key);
+        store.check_fence(&fence)?;
+        let Some(current) = store.runs.get(&observed.run_key) else {
+            return Ok(false);
+        };
+        anyhow::ensure!(
+            tokeira_types::execution_home_bundle(
+                current.namespace_id.0.as_bytes(),
+                current.workflow_id.0.as_bytes(),
+                Self::effective_shard_count(&store),
+            ) == home,
+            "activity start observation home mismatch"
+        );
+        Ok(
+            crate::activity_dispatch::activity_start_observation_matches(
+                observed,
+                current,
+                activity_id,
+            ),
+        )
+    }
+
     async fn load_run_with_stats(&self, run_key: RunKey) -> Result<(LoadedRun, RunHistoryStats)> {
+        crate::read_probe::logical(run_key);
         let started = Instant::now();
         let store = self.inner.lock().await;
+        #[cfg(feature = "test-support")]
+        store.observe_run(run_key);
         let loaded = match store.runs.get(&run_key) {
-            Some(state) => LoadedRun::Existing(state.clone()),
+            Some(state) => {
+                let mut state = state.clone();
+                if state.used_worker_deployment_versions.is_none() {
+                    // State, statistics and seed share this lock. Only the returned
+                    // copy is ready: a load alone must not make pruning safe.
+                    seed_workflow_projection_accumulator(
+                        &mut state,
+                        store.latest_projection(run_key),
+                    )?;
+                }
+                if crate::codec::completed_updates_missing(&state) {
+                    // The history read under the state's lock is the one the state
+                    // belongs to.
+                    state.completed_updates = tokeira_kernel::completed_update_ids(
+                        store.history.get(&run_key).into_iter().flatten(),
+                    );
+                }
+                LoadedRun::Existing(state)
+            }
             None => LoadedRun::Absent,
         };
         let stats = RunHistoryStats {
@@ -714,6 +1854,8 @@ impl RunRepository for InMemoryStore {
     ) -> Result<Vec<tokeira_kernel::HistoryEvent>> {
         let started = Instant::now();
         let store = self.inner.lock().await;
+        #[cfg(feature = "test-support")]
+        store.observe_run(run_key);
         let result = if let Some(history) = store.history.get(&run_key) {
             Ok(history
                 .iter()
@@ -729,6 +1871,33 @@ impl RunRepository for InMemoryStore {
         result
     }
 
+    #[tracing::instrument(name = "storage.read_history_event", skip(self), fields(run_key = %run_key.0, event_id))]
+    async fn read_history_event(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<tokeira_kernel::HistoryEvent>> {
+        let mut store = self.inner.lock().await;
+        #[cfg(feature = "test-support")]
+        store.observe_run(run_key);
+        if store.history_event_read_failures > 0 {
+            store.history_event_read_failures -= 1;
+            anyhow::bail!(
+                "injected failure reading event {event_id} of run {}",
+                run_key.0
+            );
+        }
+        // A run's history is held in event-id order.
+        let event = store.history.get(&run_key).and_then(|history| {
+            history
+                .binary_search_by_key(&event_id, |event| event.event_id)
+                .ok()
+                .map(|index| history[index].clone())
+        });
+        storage_metrics::record_storage_operation("read_history_event", "success");
+        Ok(event)
+    }
+
     #[tracing::instrument(name = "storage.read_attributed_history", skip(self), fields(run_key = %run_key.0, after_event_id, limit))]
     async fn read_attributed_history(
         &self,
@@ -737,6 +1906,8 @@ impl RunRepository for InMemoryStore {
         limit: usize,
     ) -> Result<Vec<AttributedHistoryEvent>> {
         let store = self.inner.lock().await;
+        #[cfg(feature = "test-support")]
+        store.observe_run(run_key);
         let Some(history) = store.history.get(&run_key) else {
             return Ok(Vec::new());
         };
@@ -778,6 +1949,10 @@ impl RunRepository for InMemoryStore {
             request_id.0.clone(),
         );
         let found = store.request_dedupe.get(&key).cloned();
+        #[cfg(feature = "test-support")]
+        if let Some(record) = &found {
+            store.observe_run(record.run_key);
+        }
         Ok(match (found, execution.run_id) {
             (Some(record), Some(run_id)) if record.run_id == run_id => Some(record),
             (Some(record), None) => Some(record),
@@ -787,6 +1962,8 @@ impl RunRepository for InMemoryStore {
 
     async fn read_transition_audit(&self, run_key: RunKey) -> Result<Vec<TransitionAuditRecord>> {
         let store = self.inner.lock().await;
+        #[cfg(feature = "test-support")]
+        store.observe_run(run_key);
         Ok(store
             .transition_audit
             .get(&run_key)
@@ -800,6 +1977,15 @@ impl RunRepository for InMemoryStore {
         version: &WorkerDeploymentVersionKey,
     ) -> Result<bool> {
         let store = self.inner.lock().await;
+        // The boolean has no distinguished witness row. Record the namespace's
+        // snapshot, so HashMap short-circuit order cannot select its evidence.
+        #[cfg(feature = "test-support")]
+        store.observe_runs(
+            store
+                .runs
+                .values()
+                .filter_map(|state| (state.namespace_id == namespace_id).then_some(state.run_key)),
+        );
         Ok(store
             .runs
             .values()
@@ -887,409 +2073,26 @@ impl RunRepository for InMemoryStore {
             .unwrap_or_default())
     }
 
-    #[tracing::instrument(name = "storage.commit_transition", skip(self, transition), fields(run_key = %run_key.0, expected_seq = transition.expected_seq.0, epoch = epoch.0))]
     async fn commit_transition(
         &self,
         run_key: RunKey,
         transition: Transition,
-        epoch: ShardEpoch,
+        fence: WriteFence,
     ) -> Result<CommitResult> {
-        let started = Instant::now();
-        if transition.history_events.len() != transition.event_principals.len() {
-            anyhow::bail!(
-                "history/principal sidecar length mismatch: {} events, {} principals",
-                transition.history_events.len(),
-                transition.event_principals.len()
-            );
-        }
-        let state = transition.next_state.clone();
-        let namespace = Some(state.namespace_id.0.to_string());
-        let mut store = self.inner.lock().await;
-        if epoch != ShardEpoch::ZERO {
-            let shard_id = tokeira_types::execution_home_bundle(
-                state.namespace_id.0.as_bytes(),
-                state.workflow_id.0.as_bytes(),
-                Self::effective_shard_count(&store),
-            );
-            match store.bundle_leases.get(&shard_id) {
-                Some((_owner, current_epoch, _endpoint)) if *current_epoch == epoch => {}
-                Some((_owner, current_epoch, _endpoint)) => {
-                    storage_metrics::record_commit_transition_duration(
-                        namespace.clone(),
-                        "conflict",
-                        started.elapsed(),
-                    );
-                    storage_metrics::record_storage_operation("commit_transition", "conflict");
-                    return Ok(CommitResult::Conflict {
-                        reason: format!(
-                            "stale shard epoch {:?} for shard {:?}; current {:?}",
-                            epoch, shard_id, current_epoch
-                        ),
-                    });
-                }
-                None => {
-                    storage_metrics::record_commit_transition_duration(
-                        namespace.clone(),
-                        "conflict",
-                        started.elapsed(),
-                    );
-                    storage_metrics::record_storage_operation("commit_transition", "conflict");
-                    return Ok(CommitResult::Conflict {
-                        reason: format!(
-                            "no active lease for shard {:?} at epoch {:?}",
-                            shard_id, epoch
-                        ),
-                    });
-                }
-            }
-        }
-        if let Some(remaining) = store.conflict_injections.get_mut(&run_key)
-            && *remaining > 0
-        {
-            *remaining -= 1;
-            storage_metrics::record_commit_transition_duration(
-                namespace.clone(),
-                "conflict",
-                started.elapsed(),
-            );
-            storage_metrics::record_storage_operation("commit_transition", "conflict");
-            return Ok(CommitResult::Conflict {
-                reason: format!("injected conflict for run {:?}", run_key),
-            });
-        }
-
-        let current_seq = store
-            .runs
-            .get(&run_key)
-            .map(|state| state.transition_seq)
-            .unwrap_or(tokeira_types::TransitionSeq::ZERO);
-        if current_seq != transition.expected_seq {
-            storage_metrics::record_commit_transition_duration(
-                namespace.clone(),
-                "conflict",
-                started.elapsed(),
-            );
-            storage_metrics::record_storage_operation("commit_transition", "conflict");
-            return Ok(CommitResult::Conflict {
-                reason: format!(
-                    "expected seq {:?}, found {:?}",
-                    transition.expected_seq, current_seq
-                ),
-            });
-        }
-
-        let workflow_key = (state.namespace_id, state.workflow_id.0.clone());
-
-        for op in &transition.request_dedupe_ops {
-            let dedupe_key = (
-                workflow_key.0,
-                workflow_key.1.clone(),
-                op.request_id.0.clone(),
-            );
-            // Request-id dedupe is scoped to the RUN, mirroring v1.31.0 where
-            // request ids live in the run's mutable state: a request id reused
-            // against a NEW run (e.g. signal-with-start after the prior run
-            // closed) is fresh, not a duplicate
-            // (`pendingSignalRequestedIDs` / `request_id_infos` are per-run,
-            // mutable_state_impl.go:2361-2398 @ v1.31.0; start-retry dedup is
-            // the conflict-resolution layer's job, not this table's).
-            if store
-                .request_dedupe
-                .get(&dedupe_key)
-                .is_some_and(|record| record.run_id == state.run_id)
-            {
-                storage_metrics::record_commit_transition_duration(
-                    namespace.clone(),
-                    "duplicate",
-                    started.elapsed(),
-                );
-                storage_metrics::record_storage_operation("commit_transition", "duplicate");
-                return Ok(CommitResult::Duplicate);
-            }
-        }
-
-        if transition.expected_seq == tokeira_types::TransitionSeq::ZERO && state.status.is_open() {
-            match store.conflict_policy {
-                CurrentExecutionConflictPolicy::Reject
-                | CurrentExecutionConflictPolicy::AllowAfterClose => {
-                    if let Some(existing_run) = store.current_open.get(&workflow_key)
-                        && *existing_run != run_key
-                        && let Some(existing_state) = store.runs.get(existing_run)
-                        && existing_state.status.is_open()
-                    {
-                        storage_metrics::record_commit_transition_duration(
-                            namespace.clone(),
-                            "conflict",
-                            started.elapsed(),
-                        );
-                        storage_metrics::record_storage_operation("commit_transition", "conflict");
-                        // Report the current-execution collision (not deny): the
-                        // runtime resolves it by the request's
-                        // WorkflowIdConflictPolicy. Distinct from a transient
-                        // `Conflict` so the lane does not OCC-retry it.
-                        return Ok(CommitResult::CurrentExecutionConflict {
-                            existing_run_key: *existing_run,
-                            existing_status: existing_state.status,
-                            request_ids: existing_state
-                                .request_id_infos
-                                .iter()
-                                .map(|(id, info)| (id.clone(), info.clone()))
-                                .collect(),
-                        });
-                    }
-                }
-            }
-        }
-
-        // The History Size advances with the batch it accounts for, under the
-        // same lock acquisition, exactly as the DSQL commit writes the column
-        // in the transaction that inserts the batch (Requirement 1.1). A
-        // transition without events leaves it unchanged.
-        let history_size_bytes = {
-            let prior = store.history_size.get(&run_key).copied().unwrap_or(0);
-            let appended = if transition.history_events.is_empty() {
-                0
-            } else {
-                crate::codec::history_batch_encoded_len(&transition.history_events)?
-            };
-            let total = prior.saturating_add(appended);
-            store.history_size.insert(run_key, total);
-            total
-        };
-        store
-            .history
-            .entry(run_key)
-            .or_default()
-            .extend(transition.history_events.iter().cloned());
-        store
-            .history_principals
-            .entry(run_key)
-            .or_default()
-            .extend(transition.event_principals.iter().cloned());
-
-        store
-            .transition_audit
-            .entry(run_key)
-            .or_default()
-            .push(TransitionAuditRecord {
-                run_key,
-                transition_seq: state.transition_seq,
-                history_events: transition.history_events.iter().cloned().collect(),
-                activity_ops: transition.activity_ops.iter().cloned().collect(),
-                timer_ops: transition.timer_ops.iter().cloned().collect(),
-                dispatch_ops: transition.dispatch_ops.iter().cloned().collect(),
-            });
-
-        for op in &transition.request_dedupe_ops {
-            let key = (
-                workflow_key.0,
-                workflow_key.1.clone(),
-                op.request_id.0.clone(),
-            );
-            store.request_dedupe.insert(
-                key,
-                RequestRecord {
-                    namespace_id: state.namespace_id,
-                    workflow_id: state.workflow_id.clone(),
-                    run_id: state.run_id,
-                    run_key,
-                    request_id: op.request_id.clone(),
-                    first_seen_transition_seq: state.transition_seq,
-                },
-            );
-        }
-
-        for op in &transition.activity_ops {
-            match op {
-                ActivityOp::Upsert(activity) => {
-                    store
-                        .activity_state_table
-                        .insert((run_key, activity.activity_id.clone()), activity.clone());
-                    // Activity state and activity dispatch are intentionally
-                    // separate. Upserts always refresh state, but dispatch rows
-                    // only survive while the activity remains eligible to be
-                    // offered to a worker.
-                    if activity.started_at.is_some() || activity.pause_info.is_some() {
-                        store
-                            .activity_dispatch
-                            .remove(&(run_key, activity.activity_id.clone()));
-                    } else if let Some(entry) = store
-                        .activity_dispatch
-                        .get_mut(&(run_key, activity.activity_id.clone()))
-                    {
-                        entry.task.queue = QueueKey {
-                            namespace_id: state.namespace_id,
-                            task_queue: activity.task_queue.clone(),
-                            task_kind: TaskKind::Activity,
-                            deployment: activity
-                                .deployment
-                                .clone()
-                                .or_else(|| state.deployment.clone()),
-                            build_id: activity.build_id.clone().or_else(|| state.build_id.clone()),
-                        };
-                        entry.task.input = activity.input.clone();
-                        entry.task.schedule_event_id = activity.schedule_event_id;
-                        entry.task.attempt = activity.attempt;
-                        // Keep the dispatch row's stamp in step with the activity
-                        // so a recovery-reconstructed task is never spuriously
-                        // fenced at start.
-                        entry.task.stamp = activity.stamp;
-                        entry.task.priority =
-                            merge_priority(state.priority.as_ref(), activity.priority.as_ref());
-                        // Options/retry updates re-anchor eligibility from the
-                        // authoritative attempt schedule; a state without one
-                        // (legacy/initial) keeps the row's existing time.
-                        entry.dispatch_at = activity
-                            .current_attempt_scheduled_at
-                            .unwrap_or(entry.dispatch_at);
-                        entry.schedule_to_close_timeout = activity.schedule_to_close_timeout;
-                        entry.schedule_to_start_timeout = activity.schedule_to_start_timeout;
-                        entry.start_to_close_timeout = activity.start_to_close_timeout;
-                        entry.heartbeat_timeout = activity.heartbeat_timeout;
-                    }
-                }
-                ActivityOp::Delete { activity_id } => {
-                    store
-                        .activity_state_table
-                        .remove(&(run_key, activity_id.clone()));
-                    store
-                        .activity_dispatch
-                        .remove(&(run_key, activity_id.clone()));
-                }
-            }
-        }
-
-        for op in &transition.timer_ops {
-            match op {
-                TimerOp::Upsert(timer) => {
-                    store
-                        .timer_bucket
-                        .insert((run_key, timer.timer_id.clone()), timer.clone());
-                }
-                TimerOp::Delete { timer_id } => {
-                    store.timer_bucket.remove(&(run_key, timer_id.clone()));
-                }
-            }
-        }
-
-        for op in &transition.dispatch_ops {
-            if let DispatchOp::EnqueueActivityTask {
-                queue,
-                activity_id,
-                input,
-                schedule_event_id,
-                attempt,
-                dispatch_revision,
-                stamp,
-                dispatch_at,
-                schedule_to_close_timeout,
-                schedule_to_start_timeout,
-                start_to_close_timeout,
-                heartbeat_timeout,
-                priority,
-            } = op
-            {
-                // Enqueue is the only state transition effect that creates an
-                // activity dispatch entry. Later ActivityOp::Upsert values may
-                // update or remove this entry, but they cannot create it.
-                store.activity_dispatch.insert(
-                    (run_key, activity_id.clone()),
-                    ActivityDispatchEntry {
-                        task: DispatchableActivityTask {
-                            run_key,
-                            queue: queue.clone(),
-                            activity_id: activity_id.clone(),
-                            input: input.clone(),
-                            schedule_event_id: *schedule_event_id,
-                            attempt: *attempt,
-                            dispatch_revision: *dispatch_revision,
-                            stamp: *stamp,
-                            priority: priority.clone(),
-                            order: None,
-                        },
-                        dispatch_at: *dispatch_at,
-                        schedule_to_close_timeout: *schedule_to_close_timeout,
-                        schedule_to_start_timeout: *schedule_to_start_timeout,
-                        start_to_close_timeout: *start_to_close_timeout,
-                        heartbeat_timeout: *heartbeat_timeout,
-                    },
-                );
-            }
-        }
-        if state.status == ExecutionStatus::Paused {
-            // Workflow pause suppresses all queued activity dispatch for this
-            // run while preserving activity_state_table for later unpause.
-            store
-                .activity_dispatch
-                .retain(|(entry_run_key, _), _| entry_run_key != &run_key);
-        }
-
-        store.runs.insert(run_key, state.clone());
-        store.execution_index.insert(
-            (
-                state.namespace_id,
-                state.workflow_id.0.clone(),
-                state.run_id,
-            ),
-            run_key,
-        );
-
-        if transition.expected_seq == tokeira_types::TransitionSeq::ZERO {
-            store
-                .current_execution
-                .insert(workflow_key.clone(), run_key);
-        }
-
-        if state.status.is_open() {
-            store.current_open.insert(workflow_key.clone(), run_key);
-        } else if store.current_open.get(&workflow_key) == Some(&run_key) {
-            store.current_open.remove(&workflow_key);
-        }
-
-        // The projection log carries a complete post-transition visibility
-        // image. Emitting a row for every committed transition keeps the
-        // in-memory reference store aligned with DSQL and prevents visibility
-        // freshness from depending on whether the kernel emitted a legacy delta.
-        let previous_projection = store
-            .latest_projection(run_key)
-            .map(|record| record.context.clone());
-        store.append_projection_record(ProjectionRecord {
-            partition_id: partition_for(run_key),
-            fanout: 1,
-            run_key,
-            transition_seq: state.transition_seq,
-            context: workflow_projection_context_with_previous(
-                &state,
-                previous_projection.as_ref(),
-                history_size_bytes,
-            )?,
-        });
-
-        if transition.expected_seq == tokeira_types::TransitionSeq::ZERO {
-            let shard_id = shard_for_run_key(run_key, Self::effective_shard_count(&store));
-            store.run_shard_map.insert(run_key, shard_id);
-        }
-
-        storage_metrics::record_commit_transition_duration(namespace, "applied", started.elapsed());
-        storage_metrics::record_storage_operation("commit_transition", "success");
-        Ok(CommitResult::Applied { new_state: state })
+        self.commit_guarded(run_key, transition, None, fence).await
     }
 
     async fn commit_transition_for_bundle(
         &self,
         run_key: RunKey,
-        _execution_home_bundle: ShardId,
+        execution_home_bundle: ShardId,
         transition: Transition,
-        epoch: ShardEpoch,
+        fence: WriteFence,
     ) -> Result<CommitResult> {
-        // Pass the real epoch through to commit_transition so the epoch check
-        // and the mutation write execute under the same Mutex lock acquisition.
-        // Previously this method acquired the lock for an epoch check, dropped
-        // it, then called commit_transition with ShardEpoch::ZERO — creating a
-        // TOCTOU race window. commit_transition already performs an atomic epoch
-        // check when epoch != ShardEpoch::ZERO, so forwarding the real epoch is
-        // sufficient to close the race.
-        self.commit_transition(run_key, transition, epoch).await
+        // The fence passes through, so its check and the write happen under one
+        // acquisition of the store's lock (`bundle-lease-fence`).
+        fence.ensure_home(execution_home_bundle)?;
+        self.commit_transition(run_key, transition, fence).await
     }
 
     #[tracing::instrument(
@@ -1299,7 +2102,7 @@ impl RunRepository for InMemoryStore {
             run_key = %run_key.0,
             bundle = execution_home_bundle.0,
             expected_seq = request.expected_seq.0,
-            epoch = epoch.0
+            epoch = fence.epoch().0
         )
     )]
     async fn delete_run_for_bundle(
@@ -1307,9 +2110,13 @@ impl RunRepository for InMemoryStore {
         run_key: RunKey,
         execution_home_bundle: ShardId,
         request: DeleteRunRequest,
-        epoch: ShardEpoch,
+        fence: WriteFence,
     ) -> Result<DeleteRunResult> {
+        fence.ensure_home(execution_home_bundle)?;
         let mut store = self.inner.lock().await;
+        // The fence comes first, as DSQL's fence read is the first statement of
+        // the deletion's transaction.
+        store.check_fence(&fence)?;
         let Some(state) = store.runs.get(&run_key).cloned() else {
             return Ok(DeleteRunResult::NotFound);
         };
@@ -1327,26 +2134,6 @@ impl RunRepository for InMemoryStore {
             });
         }
 
-        if epoch != ShardEpoch::ZERO {
-            match store.bundle_leases.get(&execution_home_bundle) {
-                Some((_owner, current_epoch, _endpoint)) if *current_epoch == epoch => {}
-                Some((_owner, current_epoch, _endpoint)) => {
-                    return Ok(DeleteRunResult::Conflict {
-                        reason: format!(
-                            "stale shard epoch {epoch:?} for shard {execution_home_bundle:?}; current {current_epoch:?}"
-                        ),
-                    });
-                }
-                None => {
-                    return Ok(DeleteRunResult::Conflict {
-                        reason: format!(
-                            "no active lease for shard {execution_home_bundle:?} at epoch {epoch:?}"
-                        ),
-                    });
-                }
-            }
-        }
-
         if state.transition_seq != request.expected_seq {
             return Ok(DeleteRunResult::Conflict {
                 reason: format!(
@@ -1361,6 +2148,8 @@ impl RunRepository for InMemoryStore {
             });
         }
 
+        successor::guard_pointer(&store, &state)?;
+        let retained = crate::codec::encode_workflow_state(&state)?;
         let tombstone_seq = state.transition_seq.next();
         let mut tombstone_state = state.clone();
         tombstone_state.transition_seq = tombstone_seq;
@@ -1376,15 +2165,35 @@ impl RunRepository for InMemoryStore {
                 history_size_bytes,
             )?,
         };
-        // The tombstone and purge share this lock acquisition. No reader can
-        // observe the run removed without its anti-resurrection record present.
-        store.append_projection_record(tombstone.clone());
-
         let workflow_key = (state.namespace_id, state.workflow_id.0.clone());
+        let names_run = store.current_execution.get(&workflow_key) == Some(&run_key);
+        // The first transaction of a deletion (`bounded-bulk-writes`): the
+        // tombstone, the pointer when it names the run, the run's state and
+        // dispatch row, and the record that the purge finishes from.
+        let mut model = store.begin_bulk_transaction()?;
+        model.write(&[crate::codec::encode_projection_context(&tombstone.context)?.len()]);
+        model.delete(
+            usize::from(names_run)
+                + 1
+                + usize::from(store.workflow_dispatch.contains_key(&run_key)),
+        );
+        // DSQL moves only the inline state part; existing overflow parts stay
+        // in place. The value ceiling conservatively bounds that first part.
+        model.write(&[retained
+            .len()
+            .min(crate::write_budget::DSQL_MAX_VALUE_BYTES)]);
+        model.write(&[]);
+        store.commit_bulk_transaction(&model);
+
+        // The tombstone, the run's removal and its purge record share this lock
+        // acquisition, as they share DSQL's transaction: no reader can observe
+        // the run removed without its anti-resurrection record, and the rows the
+        // purge removes later are already unreachable.
+        store.append_projection_record(tombstone.clone());
         if store.current_open.get(&workflow_key) == Some(&run_key) {
             store.current_open.remove(&workflow_key);
         }
-        if store.current_execution.get(&workflow_key) == Some(&run_key) {
+        if names_run {
             store.current_execution.remove(&workflow_key);
         }
         store.execution_index.remove(&(
@@ -1392,28 +2201,20 @@ impl RunRepository for InMemoryStore {
             state.workflow_id.0.clone(),
             state.run_id,
         ));
+        store.retained_runs.insert(run_key, retained);
         store.runs.remove(&run_key);
         store.history_size.remove(&run_key);
-        store.history.remove(&run_key);
-        store.history_principals.remove(&run_key);
-        store.transition_audit.remove(&run_key);
         store.run_shard_map.remove(&run_key);
         store.conflict_injections.remove(&run_key);
-        store
-            .request_dedupe
-            .retain(|_, record| record.run_key != run_key);
-        store
-            .activity_state_table
-            .retain(|(candidate, _), _| *candidate != run_key);
-        store
-            .timer_bucket
-            .retain(|(candidate, _), _| *candidate != run_key);
-        store
-            .activity_dispatch
-            .retain(|(candidate, _), _| *candidate != run_key);
-        store
-            .dispatch_backlog
-            .retain(|entry| entry.run_key != run_key);
+        store.workflow_dispatch.remove(&run_key);
+        store.bulk_writes.insert(
+            run_key,
+            RunBulkWrite {
+                run_key,
+                shard_id: execution_home_bundle,
+                phase: BulkWritePhase::Purging,
+            },
+        );
 
         Ok(DeleteRunResult::Deleted { tombstone })
     }
@@ -1423,55 +2224,58 @@ impl RunRepository for InMemoryStore {
         base_run_key: RunKey,
         fork_event_id: i64,
         successor_run_id: RunId,
+        expected_current: Option<RunKey>,
+        fence: WriteFence,
     ) -> Result<()> {
-        let mut store = self.inner.lock().await;
-
-        let base_state = store
-            .runs
-            .get(&base_run_key)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("base run not found: {:?}", base_run_key))?;
+        // The steps of DSQL's materialization (`bounded-bulk-writes`), each a
+        // transaction of its own under the lock and the model, so a test can stop
+        // the materialization between any two.
+        let (base_state, copied_history, copied_principals, shard_count) = {
+            let store = self.inner.lock().await;
+            let base_state = store
+                .runs
+                .get(&base_run_key)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("base run not found: {:?}", base_run_key))?;
+            let base_history = store
+                .history
+                .get(&base_run_key)
+                .ok_or_else(|| anyhow::anyhow!("base history not found: {:?}", base_run_key))?;
+            // The fork event is the WFT-FINISH event being reset; the successor
+            // branch keeps only the events BEFORE it — v1.31.0 rebuilds mutable
+            // state to `WorkflowTaskFinishEventId - 1`
+            // (`baseRebuildLastEventID`, resetworkflow/api.go:119 @ v1.31.0). The
+            // replayed successor thus ends with that WFT still started; the reset
+            // flow then fails it with cause ResetWorkflow and re-dispatches.
+            let prefix_len = base_history
+                .iter()
+                .position(|event| event.event_id == fork_event_id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "fork_event_id {} outside committed history for {:?}",
+                        fork_event_id,
+                        base_run_key
+                    )
+                })?;
+            let copied_history: Vec<_> = base_history[..prefix_len].to_vec();
+            let copied_principals = store
+                .history_principals
+                .get(&base_run_key)
+                .map(|principals| principals[..prefix_len].to_vec())
+                .unwrap_or_else(|| vec![None; prefix_len]);
+            (
+                base_state,
+                copied_history,
+                copied_principals,
+                Self::effective_shard_count(&store),
+            )
+        };
+        crate::codec::ensure_contiguous_prefix(base_run_key, &copied_history)?;
         let successor_run_key = RunKey::derive(
             base_state.namespace_id,
             &base_state.workflow_id,
             successor_run_id,
         );
-
-        if store.runs.contains_key(&successor_run_key) {
-            anyhow::bail!(
-                "successor run already exists for {:?}: {:?}",
-                successor_run_id,
-                successor_run_key
-            );
-        }
-
-        let base_history = store
-            .history
-            .get(&base_run_key)
-            .ok_or_else(|| anyhow::anyhow!("base history not found: {:?}", base_run_key))?;
-
-        // The fork event is the WFT-FINISH event being reset; the successor
-        // branch keeps only the events BEFORE it — v1.31.0 rebuilds mutable
-        // state to `WorkflowTaskFinishEventId - 1`
-        // (`baseRebuildLastEventID`, resetworkflow/api.go:119 @ v1.31.0). The
-        // replayed successor thus ends with that WFT still started; the reset
-        // flow then fails it with cause ResetWorkflow and re-dispatches.
-        let prefix_len = base_history
-            .iter()
-            .position(|event| event.event_id == fork_event_id)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "fork_event_id {} outside committed history for {:?}",
-                    fork_event_id,
-                    base_run_key
-                )
-            })?;
-        let copied_history: Vec<_> = base_history[..prefix_len].to_vec();
-        let copied_principals = store
-            .history_principals
-            .get(&base_run_key)
-            .map(|principals| principals[..prefix_len].to_vec())
-            .unwrap_or_else(|| vec![None; prefix_len]);
 
         let kernel = BasicKernel;
         let replay_ctx = ReplayContext {
@@ -1500,19 +2304,219 @@ impl RunRepository for InMemoryStore {
         // (TestResetWorkflowAfterTimeout resets well past the base's 1s
         // window and still expects a usable successor). Tokeira's sweep
         // derives both deadlines from these two anchors.
-        let materialized_at = time::OffsetDateTime::now_utc();
+        let materialized_at = self.clock.now();
         successor_state.started_at = materialized_at;
         successor_state.first_run_started_at = Some(materialized_at);
+        let home = tokeira_types::execution_home_bundle(
+            successor_state.namespace_id.0.as_bytes(),
+            successor_state.workflow_id.0.as_bytes(),
+            shard_count,
+        );
+        fence.ensure_home(home)?;
+        let dispatch = derive_workflow_dispatch(&successor_state, home);
+        if let Some(row) = &dispatch {
+            row.validate()?;
+        }
 
-        // The successor's History Size is the encoded size of the copied prefix
-        // as one batch, which is how the DSQL materialization persists it
-        // (Requirement 1.6).
-        let prefix_size = crate::codec::history_batch_encoded_len(&copied_history)?;
-        store.history_size.insert(successor_run_key, prefix_size);
-        store.history.insert(successor_run_key, copied_history);
-        store
-            .history_principals
-            .insert(successor_run_key, copied_principals);
+        // The copied history in batches DSQL can store; its History Size is the
+        // sum of their encoded sizes, as for any run (`continue-as-new-advice`
+        // Requirement 1.6).
+        let batches = crate::codec::reset_history_batches(
+            &copied_history,
+            &copied_principals,
+            MAX_RESET_BATCH_BYTES,
+        )?;
+        let mut costs = Vec::with_capacity(batches.len() + successor_state.timers.len());
+        let mut history_size = 0i64;
+        for batch in &batches {
+            let events = crate::codec::encode_history_events(&copied_history[batch.clone()])?.len();
+            history_size = history_size.saturating_add(i64::try_from(events).unwrap_or(i64::MAX));
+            costs.push((
+                WriteCost::write(events),
+                principals_len(&copied_principals[batch.clone()])?,
+            ));
+        }
+        let activities = crate::derive_activity_dispatch(&successor_state, home)?
+            .into_values()
+            .collect::<Vec<_>>();
+        let timers = successor_state.timers.values().cloned().collect::<Vec<_>>();
+        for timer in &timers {
+            costs.push((
+                WriteCost::write(crate::codec::encode_timer_state(timer)?.len()),
+                0,
+            ));
+        }
+
+        for row in &activities {
+            costs.push((row.write_cost()?, 0));
+        }
+
+        {
+            let mut store = self.inner.lock().await;
+            store.check_fence(&fence)?;
+            anyhow::ensure!(
+                !store.runs.contains_key(&successor_run_key),
+                "successor run already exists for {:?}: {:?}",
+                successor_run_id,
+                successor_run_key
+            );
+            anyhow::ensure!(
+                !store.bulk_writes.contains_key(&successor_run_key),
+                "successor run {successor_run_key:?} already has a bulk-write record"
+            );
+            anyhow::ensure!(
+                !preparation::target_is_preparing(&store, successor_run_key),
+                "successor has a preparation generation"
+            );
+            let mut model = store.begin_bulk_transaction()?;
+            model.write(&[]);
+            store.commit_bulk_transaction(&model);
+            store.bulk_writes.insert(
+                successor_run_key,
+                RunBulkWrite {
+                    run_key: successor_run_key,
+                    shard_id: home,
+                    phase: BulkWritePhase::Materializing,
+                },
+            );
+        }
+
+        // The unpublished target is exclusively held by its bulk-write guard.
+        // Discard obsolete derived slots in bounded pages before staging the
+        // desired set, keeping the final visibility transaction constant-sized.
+        loop {
+            let mut store = self.inner.lock().await;
+            store.check_fence(&fence)?;
+            store.ensure_materializing(successor_run_key)?;
+            let mut keys: Vec<_> = store
+                .activity_dispatch
+                .keys()
+                .filter(|(run, _)| *run == successor_run_key)
+                .cloned()
+                .collect();
+            keys.sort();
+            keys.truncate(crate::ACTIVITY_DISPATCH_PAGE_LIMIT as usize);
+            if keys.is_empty() {
+                break;
+            }
+            let mut model = store.begin_bulk_transaction()?;
+            for _ in &keys {
+                model.write(&[]);
+            }
+            store.commit_bulk_transaction(&model);
+            for key in keys {
+                store.activity_dispatch.remove(&key);
+            }
+            drop(store);
+            tokio::task::yield_now().await;
+        }
+
+        // The batches, then the timer rows, in pages within the budget. The
+        // pages count each batch's principals with its events.
+        let page_costs = costs
+            .iter()
+            .map(|(cost, principals)| WriteCost {
+                rows: cost.rows,
+                bytes: cost.bytes + principals,
+            })
+            .collect::<Vec<_>>();
+        for page in pages(&page_costs, WriteBudget::TRANSACTION) {
+            // Let other operations run between transactions, as they can on DSQL.
+            tokio::task::yield_now().await;
+            let mut store = self.inner.lock().await;
+            store.check_fence(&fence)?;
+            store.ensure_materializing(successor_run_key)?;
+            let wanted = page
+                .clone()
+                .filter_map(|index| {
+                    index
+                        .checked_sub(batches.len() + timers.len())
+                        .and_then(|index| activities.get(index))
+                })
+                .map(|row| (row.key, row.clone()))
+                .collect();
+            transition::validate_activity_slots(&store, successor_run_key, &wanted)?;
+            let mut model = store.begin_bulk_transaction()?;
+            for (cost, principals) in &costs[page.clone()] {
+                model.write(&[cost.bytes, *principals]);
+            }
+            store.commit_bulk_transaction(&model);
+            for index in page {
+                if let Some(batch) = batches.get(index) {
+                    store
+                        .history
+                        .entry(successor_run_key)
+                        .or_default()
+                        .extend(copied_history[batch.clone()].iter().cloned());
+                    store
+                        .history_principals
+                        .entry(successor_run_key)
+                        .or_default()
+                        .extend(copied_principals[batch.clone()].iter().cloned());
+                    store
+                        .transition_audit
+                        .entry(successor_run_key)
+                        .or_default()
+                        .push(TransitionAuditRecord {
+                            run_key: successor_run_key,
+                            transition_seq: successor_state.transition_seq,
+                            history_events: copied_history[batch.clone()].to_vec(),
+                            activity_ops: Vec::new(),
+                            timer_ops: Vec::new(),
+                            dispatch_ops: Vec::new(),
+                        });
+                } else if let Some(timer) = timers.get(index - batches.len()) {
+                    store.timer_bucket.insert(
+                        timer_position(successor_run_key, home, timer),
+                        timer.clone(),
+                    );
+                } else {
+                    let row = &activities[index - batches.len() - timers.len()];
+                    let activity = &successor_state.activities[&row.incarnation.activity_id];
+                    store.activity_dispatch.insert(
+                        (successor_run_key, activity.activity_id.clone()),
+                        ActivityDispatchEntry::from_row(row, activity),
+                    );
+                }
+            }
+        }
+
+        // The final transaction makes the successor visible and current, only
+        // while the pointer names the run it named when the reset was admitted
+        // (v1.31.0 asserts the same, `assertRunIDAndUpdateCurrentExecution`,
+        // common/persistence/sql/execution_util.go:966-1009 @ v1.31.0).
+        tokio::task::yield_now().await;
+        let mut store = self.inner.lock().await;
+        store.check_fence(&fence)?;
+        store.ensure_materializing(successor_run_key)?;
+        let workflow_key = (
+            successor_state.namespace_id,
+            successor_state.workflow_id.0.clone(),
+        );
+        successor::guard_pointer(&store, &successor_state)?;
+        let current = store.current_execution.get(&workflow_key).copied();
+        anyhow::ensure!(
+            current == expected_current,
+            "the current run of workflow {:?} changed while its reset was materialized: \
+             expected {:?}, found {:?}",
+            successor_state.workflow_id,
+            expected_current,
+            current
+        );
+        let mut model = store.begin_bulk_transaction()?;
+        model.write(&[crate::codec::encode_workflow_state(&successor_state)?.len()]);
+        if dispatch.is_some() {
+            model.write(&[]);
+        }
+        model.write(&[]);
+        model.delete(1);
+        store.commit_bulk_transaction(&model);
+        if let Some(row) = dispatch {
+            store.workflow_dispatch.insert(successor_run_key, row);
+        } else {
+            store.workflow_dispatch.remove(&successor_run_key);
+        }
+        store.history_size.insert(successor_run_key, history_size);
         store
             .runs
             .insert(successor_run_key, successor_state.clone());
@@ -1524,39 +2528,398 @@ impl RunRepository for InMemoryStore {
             ),
             successor_run_key,
         );
-        store.current_execution.insert(
-            (
-                successor_state.namespace_id,
-                successor_state.workflow_id.0.clone(),
-            ),
-            successor_run_key,
-        );
+        store
+            .current_execution
+            .insert(workflow_key.clone(), successor_run_key);
         if successor_state.status.is_open() {
-            store.current_open.insert(
-                (
-                    successor_state.namespace_id,
-                    successor_state.workflow_id.0.clone(),
-                ),
-                successor_run_key,
-            );
+            store.current_open.insert(workflow_key, successor_run_key);
         }
+        store.run_shard_map.insert(successor_run_key, home);
+        store.bulk_writes.remove(&successor_run_key);
 
-        for activity in successor_state.activities.values() {
-            store.activity_state_table.insert(
-                (successor_run_key, activity.activity_id.clone()),
-                activity.clone(),
-            );
-        }
-        for timer in successor_state.timers.values() {
-            store
-                .timer_bucket
-                .insert((successor_run_key, timer.timer_id.clone()), timer.clone());
-        }
-
-        let shard_id = shard_for_run_key(successor_run_key, Self::effective_shard_count(&store));
-        store.run_shard_map.insert(successor_run_key, shard_id);
+        // The reset trait returns only unit. Capture the newly visible image
+        // under this lock so instrumentation never needs a racing follow-up load.
+        #[cfg(feature = "test-support")]
+        crate::test_hooks::record_read(successor_run_key, Some(successor_state.transition_seq));
 
         Ok(())
+    }
+
+    async fn reconcile_workflow_dispatch_run(
+        &self,
+        home: ShardId,
+        run_key: RunKey,
+        fence: WriteFence,
+    ) -> Result<()> {
+        fence.ensure_home(home)?;
+        let mut store = self.inner.lock().await;
+        store.check_fence(&fence)?;
+        // The same critical section protects the authoritative read and its
+        // derived replacement. Repair never replays a transition or folds the
+        // projection accumulator.
+        let row = if let Some(state) = store.runs.get(&run_key) {
+            let actual = tokeira_types::execution_home_bundle(
+                state.namespace_id.0.as_bytes(),
+                state.workflow_id.0.as_bytes(),
+                Self::effective_shard_count(&store),
+            );
+            anyhow::ensure!(
+                actual == home,
+                "workflow dispatch repair home mismatch for {run_key:?}"
+            );
+            derive_workflow_dispatch(state, home)
+        } else {
+            if let Some(row) = store.workflow_dispatch.get(&run_key) {
+                anyhow::ensure!(
+                    row.execution_home == home,
+                    "orphan dispatch repair home mismatch for {run_key:?}"
+                );
+            }
+            None
+        };
+        if let Some(row) = row {
+            row.validate()?;
+            store.workflow_dispatch.insert(run_key, row);
+        } else {
+            store.workflow_dispatch.remove(&run_key);
+        }
+        Ok(())
+    }
+
+    async fn reconcile_activity_dispatch_page(
+        &self,
+        home: ShardId,
+        run_key: RunKey,
+        after: Option<crate::ActivityRepairCursor>,
+        fence: WriteFence,
+    ) -> Result<crate::ActivityRepairPage> {
+        self.repair_activities(home, run_key, after, fence).await
+    }
+
+    async fn abandon_materialization(&self, run_key: RunKey, fence: WriteFence) -> Result<()> {
+        let mut store = self.inner.lock().await;
+        store.check_fence(&fence)?;
+        if store
+            .preparations
+            .values()
+            .any(|record| record.token.target_run == run_key)
+        {
+            return Ok(());
+        }
+        if !store
+            .bulk_writes
+            .get(&run_key)
+            .is_some_and(|record| record.phase == BulkWritePhase::Materializing)
+        {
+            return Ok(());
+        }
+        let mut model = store.begin_bulk_transaction()?;
+        model.write(&[]);
+        store.commit_bulk_transaction(&model);
+        if let Some(record) = store.bulk_writes.get_mut(&run_key) {
+            record.phase = BulkWritePhase::Purging;
+        }
+        Ok(())
+    }
+
+    async fn purge_run(&self, run_key: RunKey) -> Result<()> {
+        // A purge runs from any node, so its own switch is unfenced.
+        self.abandon_materialization(run_key, WriteFence::Unfenced)
+            .await?;
+        let budget = WriteBudget::TRANSACTION.rows - 1;
+        loop {
+            // Let other operations run between transactions, as they can on DSQL.
+            tokio::task::yield_now().await;
+            let mut store = self.inner.lock().await;
+            if !store
+                .bulk_writes
+                .get(&run_key)
+                .is_some_and(|record| record.phase == BulkWritePhase::Purging)
+                || store.runs.contains_key(&run_key)
+                || outbound::purge_pinned(&store, run_key)?
+                || store.preparations.values().any(|record| {
+                    record.token.target_run == run_key
+                        && record.phase
+                            != crate::outbound::preparation::PreparationPhase::Reconciled
+                })
+            {
+                return Ok(());
+            }
+            if store.retained_runs.contains_key(&run_key) {
+                let mut model = store.begin_bulk_transaction()?;
+                model.delete(1);
+                store.commit_bulk_transaction(&model);
+                store.retained_runs.remove(&run_key);
+                continue;
+            }
+            let operations: Vec<_> = store
+                .outbound_operations
+                .keys()
+                .filter(|key| key.source_run == run_key)
+                .take(budget)
+                .copied()
+                .collect();
+            if !operations.is_empty() {
+                let mut model = store.begin_bulk_transaction()?;
+                model.delete(operations.len());
+                store.commit_bulk_transaction(&model);
+                for key in operations {
+                    store.outbound_operations.remove(&key);
+                }
+                continue;
+            }
+            // One table per transaction, in DSQL's order. History is last here:
+            // DSQL removes the parts of a run's values after it, and this store
+            // holds none. Nothing recreates a row of a recorded run, so a table
+            // once empty stays empty, and the record goes only with the last
+            // history rows.
+            let dedupe = store
+                .request_dedupe
+                .iter()
+                .filter(|(_, record)| record.run_key == run_key)
+                .map(|(key, _)| key.clone())
+                .take(budget)
+                .collect::<Vec<_>>();
+            if !dedupe.is_empty() {
+                let mut model = store.begin_bulk_transaction()?;
+                model.delete(dedupe.len());
+                store.commit_bulk_transaction(&model);
+                for key in dedupe {
+                    store.request_dedupe.remove(&key);
+                }
+                continue;
+            }
+            let timers = store
+                .timer_bucket
+                .keys()
+                .filter(|key| key.run_key == run_key)
+                .take(budget)
+                .cloned()
+                .collect::<Vec<_>>();
+            if !timers.is_empty() {
+                let mut model = store.begin_bulk_transaction()?;
+                model.delete(timers.len());
+                store.commit_bulk_transaction(&model);
+                for key in timers {
+                    store.timer_bucket.remove(&key);
+                }
+                continue;
+            }
+            let dispatch = store
+                .activity_dispatch
+                .keys()
+                .filter(|(candidate, _)| *candidate == run_key)
+                .take(budget)
+                .cloned()
+                .collect::<Vec<_>>();
+            if !dispatch.is_empty() {
+                let mut model = store.begin_bulk_transaction()?;
+                model.delete(dispatch.len());
+                store.commit_bulk_transaction(&model);
+                for key in dispatch {
+                    store.activity_dispatch.remove(&key);
+                }
+                continue;
+            }
+            let backlog = store
+                .dispatch_backlog
+                .iter()
+                .filter(|entry| entry.run_key == run_key)
+                .take(budget)
+                .count();
+            if backlog > 0 {
+                let mut model = store.begin_bulk_transaction()?;
+                model.delete(backlog);
+                store.commit_bulk_transaction(&model);
+                let mut left = backlog;
+                store.dispatch_backlog.retain(|entry| {
+                    if entry.run_key == run_key && left > 0 {
+                        left -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                continue;
+            }
+            let rows = history_rows(&store, run_key);
+            let last = rows < budget;
+            let page = if last { rows } else { budget };
+            let mut model = store.begin_bulk_transaction()?;
+            model.delete(page + 2 * usize::from(last));
+            store.commit_bulk_transaction(&model);
+            store.purge_history_batches(run_key, page);
+            if last {
+                store.transition_audit.remove(&run_key);
+                store.history.remove(&run_key);
+                store.history_principals.remove(&run_key);
+                store.bulk_writes.remove(&run_key);
+                store
+                    .preparations
+                    .retain(|_, record| record.token.target_run != run_key);
+                return Ok(());
+            }
+        }
+    }
+
+    async fn list_run_bulk_writes(
+        &self,
+        shard_id: ShardId,
+        after: Option<RunKey>,
+        limit: usize,
+    ) -> Result<Vec<RunBulkWrite>> {
+        let store = self.inner.lock().await;
+        let rows: Vec<RunBulkWrite> = store
+            .bulk_writes
+            .values()
+            .filter(|record| {
+                record.shard_id == shard_id && after.is_none_or(|after| record.run_key > after)
+            })
+            .take(limit)
+            .copied()
+            .collect();
+        #[cfg(feature = "test-support")]
+        store.observe_runs(rows.iter().map(|row| row.run_key));
+        Ok(rows)
+    }
+
+    async fn list_activity_dispatch_page(
+        &self,
+        range: &crate::ActivityDiscoveryRange,
+        cutoff: OffsetDateTime,
+        after: Option<crate::ActivityDispatchPosition>,
+        limit: std::num::NonZeroU32,
+    ) -> Result<crate::ActivityDispatchPage> {
+        let store = self.inner.lock().await;
+        let digest = range.lookup_key();
+        let limit = limit.get().min(crate::ACTIVITY_DISPATCH_PAGE_LIMIT) as usize;
+        let mut entries: Vec<_> = store
+            .activity_dispatch
+            .values()
+            .filter_map(|entry| {
+                let position = crate::ActivityDispatchPosition {
+                    dispatch_at: entry.dispatch_at,
+                    key: entry.key,
+                };
+                (entry.task.queue.namespace_id == range.namespace_id
+                    && entry.queue_key.as_ref() == Some(&digest)
+                    && entry.dispatch_at <= cutoff
+                    && after.is_none_or(|after| position > after))
+                .then_some((position, entry))
+            })
+            .collect();
+        entries.sort_unstable_by_key(|(position, _)| *position);
+        entries.truncate(limit);
+        #[cfg(feature = "test-support")]
+        store.observe_runs(entries.iter().map(|(_, entry)| entry.task.run_key));
+        Ok(crate::ActivityDispatchPage {
+            last_examined: entries.last().map(|(position, _)| *position),
+            exhausted: entries.len() < limit,
+            candidates: entries
+                .into_iter()
+                .map(|(position, entry)| crate::ActivityDispatchCandidate {
+                    position,
+                    row: entry.row().map_err(Into::into),
+                })
+                .collect(),
+        })
+    }
+
+    async fn list_activity_dispatch_home_page(
+        &self,
+        home: ShardId,
+        after: Option<crate::ActivityHomePosition>,
+        limit: std::num::NonZeroU32,
+    ) -> Result<crate::ActivityHomePage> {
+        let store = self.inner.lock().await;
+        let limit = limit.get().min(crate::ACTIVITY_DISPATCH_PAGE_LIMIT) as usize;
+        let mut candidates: Vec<_> = store
+            .activity_dispatch
+            .values()
+            .filter(|entry| entry.execution_home == home)
+            .map(|entry| crate::ActivityHomePosition {
+                run_key: entry.task.run_key,
+                key: entry.key,
+            })
+            .filter(|position| after.is_none_or(|after| *position > after))
+            .collect();
+        candidates.sort_unstable();
+        candidates.truncate(limit);
+        #[cfg(feature = "test-support")]
+        store.observe_runs(candidates.iter().map(|position| position.run_key));
+        Ok(crate::ActivityHomePage {
+            last_examined: candidates.last().copied(),
+            exhausted: candidates.len() < limit,
+            candidates,
+        })
+    }
+
+    async fn list_workflow_dispatch_page(
+        &self,
+        range: &WorkflowDiscoveryRange,
+        after: Option<WorkflowDispatchPosition>,
+        limit: std::num::NonZeroU32,
+    ) -> Result<WorkflowDispatchPage> {
+        let store = self.inner.lock().await;
+        let page = workflow_dispatch_page_with_keys(
+            &store,
+            range,
+            after,
+            limit,
+            WorkflowDispatchRow::lookup_keys,
+        );
+        #[cfg(feature = "test-support")]
+        store.observe_runs(page.candidates.iter().map(|row| row.incarnation.run_key));
+        Ok(page)
+    }
+
+    async fn list_workflow_dispatch_for_home(
+        &self,
+        home: ShardId,
+        after: Option<RunKey>,
+        limit: std::num::NonZeroU32,
+    ) -> Result<Vec<RunKey>> {
+        let store = self.inner.lock().await;
+        let mut keys: Vec<_> = store
+            .workflow_dispatch
+            .values()
+            .filter(|row| row.execution_home == home)
+            .map(|row| row.incarnation.run_key)
+            .filter(|key| after.is_none_or(|position| *key > position))
+            .collect();
+        keys.sort_unstable();
+        keys.truncate(limit.get() as usize);
+        #[cfg(feature = "test-support")]
+        store.observe_runs(keys.iter().copied());
+        Ok(keys)
+    }
+
+    async fn list_sticky_workflow_dispatch(
+        &self,
+        home: ShardId,
+        after: Option<RunKey>,
+        limit: std::num::NonZeroU32,
+    ) -> Result<crate::StickyWorkflowDispatchPage> {
+        let limit = limit.get().min(crate::STICKY_WORKFLOW_PAGE_LIMIT) as usize;
+        let store = self.inner.lock().await;
+        let mut candidates: Vec<_> = store
+            .workflow_dispatch
+            .values()
+            .filter(|row| {
+                row.execution_home == home
+                    && row.sticky
+                    && after.is_none_or(|key| row.incarnation.run_key > key)
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|row| row.incarnation.run_key);
+        candidates.truncate(limit);
+        #[cfg(feature = "test-support")]
+        store.observe_runs(candidates.iter().map(|row| row.incarnation.run_key));
+        Ok(crate::StickyWorkflowDispatchPage {
+            last_examined: candidates.last().map(|row| row.incarnation.run_key),
+            exhausted: candidates.len() < limit,
+            candidates: candidates.into_iter().cloned().collect(),
+        })
     }
 
     async fn list_dispatchable_workflow_tasks(
@@ -1579,6 +2942,8 @@ impl RunRepository for InMemoryStore {
                 break;
             }
         }
+        #[cfg(feature = "test-support")]
+        store.observe_runs(out.iter().map(|task| task.run_key));
         Ok(out)
     }
 
@@ -1597,14 +2962,10 @@ impl RunRepository for InMemoryStore {
             .filter(|entry| &entry.task.queue == queue && entry.dispatch_at <= now)
             .cloned()
             .collect::<Vec<_>>();
-        due.sort_by(|a, b| {
-            (a.dispatch_at, a.task.run_key, &a.task.activity_id).cmp(&(
-                b.dispatch_at,
-                b.task.run_key,
-                &b.task.activity_id,
-            ))
-        });
+        due.sort_unstable_by_key(|entry| (entry.dispatch_at, entry.key));
         due.truncate(limit);
+        #[cfg(feature = "test-support")]
+        store.observe_runs(due.iter().map(|entry| entry.task.run_key));
         Ok(due.into_iter().map(|entry| entry.task).collect())
     }
 
@@ -1620,14 +2981,10 @@ impl RunRepository for InMemoryStore {
             .filter(|entry| &entry.task.queue == queue)
             .cloned()
             .collect::<Vec<_>>();
-        rows.sort_by(|a, b| {
-            (a.dispatch_at, a.task.run_key, &a.task.activity_id).cmp(&(
-                b.dispatch_at,
-                b.task.run_key,
-                &b.task.activity_id,
-            ))
-        });
+        rows.sort_unstable_by_key(|entry| (entry.dispatch_at, entry.key));
         rows.truncate(limit);
+        #[cfg(feature = "test-support")]
+        store.observe_runs(rows.iter().map(|entry| entry.task.run_key));
         Ok(rows.into_iter().map(|entry| entry.task).collect())
     }
 
@@ -1653,9 +3010,53 @@ impl RunRepository for InMemoryStore {
         Ok(matches)
     }
 
-    async fn persist_to_backlog(&self, entries: Vec<BacklogEntry>) -> Result<()> {
-        let mut store = self.inner.lock().await;
-        store.dispatch_backlog.extend(entries);
+    async fn persist_to_backlog(
+        &self,
+        entries: Vec<BacklogEntry>,
+    ) -> std::result::Result<(), BacklogPersistError> {
+        let costs = entries
+            .iter()
+            .map(|entry| {
+                crate::codec::encode_backlog_payload(&entry.payload, entry.priority.as_ref())
+                    .map(|payload| WriteCost::write(payload.len()))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map_err(|source| BacklogPersistError {
+                persisted: 0,
+                source,
+            })?;
+        // The pages commit one by one, as DSQL's transactions do, so a failed
+        // page leaves the pages before it stored.
+        let mut entries = entries.into_iter();
+        for page in pages(&costs, WriteBudget::TRANSACTION) {
+            // Let other operations run between transactions, as they can on DSQL.
+            tokio::task::yield_now().await;
+            let mut store = self.inner.lock().await;
+            let declared = store.begin_bulk_transaction().map(|mut model| {
+                for cost in &costs[page.clone()] {
+                    model.write(&[cost.bytes]);
+                }
+                model
+            });
+            let model = declared.map_err(|source| BacklogPersistError {
+                persisted: page.start,
+                source,
+            })?;
+            store.commit_bulk_transaction(&model);
+            // An entry whose backlog identity is already held keeps the held
+            // entry, as DSQL's `ON CONFLICT (key) DO NOTHING` does
+            // (`runtime-durable-backlog` criterion 3.8).
+            let mut held = store
+                .dispatch_backlog
+                .iter()
+                .map(BacklogEntry::identity)
+                .collect::<std::collections::HashSet<_>>();
+            for entry in entries.by_ref().take(page.len()) {
+                if held.insert(entry.identity()) {
+                    store.dispatch_backlog.push_back(entry);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1676,6 +3077,104 @@ impl RunRepository for InMemoryStore {
         kept.extend(remaining);
         store.dispatch_backlog = kept;
         Ok(drained)
+    }
+
+    async fn dispose_workflow_backlog_page(
+        &self,
+        after: Option<uuid::Uuid>,
+    ) -> Result<crate::WorkflowBacklogDisposal> {
+        let mut store = self.inner.lock().await;
+        let mut entries = store
+            .dispatch_backlog
+            .iter()
+            .map(|entry| {
+                // Memory has no SQL primary key; a stable identity digest gives
+                // its disposable cursor the same seek/deferral contract.
+                let queue = postcard::to_allocvec(&entry.queue)?;
+                let payload = crate::codec::encode_backlog_payload(&entry.payload, None)?;
+                let key = tokeira_types::dsql_spread_uuid(&[
+                    &queue,
+                    &payload,
+                    entry.run_key.0.as_bytes(),
+                ]);
+                Ok((key, entry.clone()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        entries.retain(|(key, _)| after.is_none_or(|after| *key > after));
+        entries.sort_by_key(|(key, _)| *key);
+        let exhausted = entries.len() <= crate::LEGACY_WORKFLOW_KEYS;
+        entries.truncate(crate::LEGACY_WORKFLOW_KEYS);
+        let mut removed = std::collections::HashSet::new();
+        for (_, entry) in &entries {
+            let state = store.runs.get(&entry.run_key);
+            let home = state.map(|state| {
+                tokeira_types::execution_home_bundle(
+                    state.namespace_id.0.as_bytes(),
+                    state.workflow_id.0.as_bytes(),
+                    store.shard_count.max(1),
+                )
+            });
+            let covered = match (&entry.queue.task_kind, &entry.payload) {
+                (TaskKind::Workflow, _) => {
+                    let expected = state.and_then(|state| {
+                        crate::derive_workflow_dispatch(
+                            state,
+                            home.expect("existing state has home"),
+                        )
+                    });
+                    store.workflow_dispatch.get(&entry.run_key) == expected.as_ref()
+                }
+                (
+                    TaskKind::Activity,
+                    crate::BacklogPayload::Activity {
+                        activity_id,
+                        schedule_event_id,
+                        attempt,
+                        ..
+                    },
+                ) if !activity_id.is_empty() && *schedule_event_id > 0 && *attempt > 0 => {
+                    match state {
+                        None => true,
+                        Some(state) => match crate::derive_activity_dispatch(
+                            state,
+                            home.expect("existing state has home"),
+                        ) {
+                            Ok(desired) => {
+                                let key = crate::activity_dispatch_key(entry.run_key, activity_id);
+                                match store
+                                    .activity_dispatch
+                                    .values()
+                                    .find(|entry| entry.key == key)
+                                    .map(ActivityDispatchEntry::row)
+                                    .transpose()
+                                {
+                                    Ok(current) => desired.get(&key) == current.as_ref(),
+                                    Err(_) => false,
+                                }
+                            }
+                            Err(_) => false,
+                        },
+                    }
+                }
+                _ => false,
+            };
+            if covered {
+                removed.insert(entry.identity());
+            }
+        }
+        let mut model = store.begin_bulk_transaction()?;
+        model.delete(removed.len());
+        store.commit_bulk_transaction(&model);
+        store
+            .dispatch_backlog
+            .retain(|entry| !removed.contains(&entry.identity()));
+        Ok(crate::WorkflowBacklogDisposal {
+            last_examined: entries.last().map(|(key, _)| *key),
+            examined: entries.len(),
+            deleted: removed.len(),
+            deferred: entries.len() - removed.len(),
+            exhausted,
+        })
     }
 
     async fn backlog_stats_by_priority(
@@ -1743,11 +3242,14 @@ impl RunRepository for InMemoryStore {
     async fn list_due_timers(&self, now: OffsetDateTime, limit: usize) -> Result<Vec<DueTimer>> {
         let store = self.inner.lock().await;
         let mut due = Vec::new();
-        for ((run_key, _), timer) in &store.timer_bucket {
+        for (position, timer) in &store.timer_bucket {
             if timer.fire_at <= now {
+                #[cfg(feature = "test-support")]
+                store.observe_run(position.run_key);
                 due.push(DueTimer {
-                    run_key: *run_key,
+                    run_key: position.run_key,
                     timer_id: timer.timer_id.clone(),
+                    fire_at: timer.fire_at,
                 });
                 if due.len() >= limit {
                     return Ok(due);
@@ -1757,42 +3259,49 @@ impl RunRepository for InMemoryStore {
         Ok(due)
     }
 
-    async fn list_dispatchable_workflow_tasks_for_shard(
+    async fn list_recovery_candidates_for_shard(
         &self,
         shard_id: ShardId,
+        cursor: Option<&RecoveryCursor>,
         limit: usize,
-    ) -> Result<Vec<DispatchableWorkflowTask>> {
+    ) -> Result<RecoveryPage> {
         let store = self.inner.lock().await;
-
-        // Collect matching run keys first so we can do the
-        // mutable sticky cleanup without cloning the shard map.
-        let candidates: Vec<RunKey> = store
-            .runs
-            .keys()
-            .filter(|rk| store.run_shard_map.get(rk) == Some(&shard_id))
-            .copied()
-            .collect();
-
-        let mut out = Vec::new();
-        for run_key in candidates {
-            let Some(state) = store.runs.get(&run_key) else {
-                continue;
+        // Every state here is written with the current predicate, so there
+        // are no legacy rows: the legacy phase is always empty and candidates
+        // are the shard's runs whose state holds recovery work (recovery-index
+        // Requirement 6), read through the same two-phase cursor as DSQL.
+        let (rows, next) = read_candidate_page(cursor, limit, |phase, after, limit| {
+            let mut rows: Vec<(RunKey, WorkflowState)> = match phase {
+                RecoveryPhase::Legacy => Vec::new(),
+                RecoveryPhase::Flagged => store
+                    .runs
+                    .values()
+                    .filter(|state| {
+                        store.run_shard_map.get(&state.run_key) == Some(&shard_id)
+                            && recovery_needed(state)
+                            && after.is_none_or(|after| state.run_key > after)
+                    })
+                    .map(|state| (state.run_key, state.clone()))
+                    .collect(),
             };
-            let Some(task) = dispatchable_workflow_task(state) else {
-                continue;
-            };
-            out.push(task);
-            if out.len() >= limit {
-                break;
-            }
-        }
-        Ok(out)
+            rows.sort_by_key(|(run_key, _)| *run_key);
+            rows.truncate(limit);
+            std::future::ready(Ok(rows))
+        })
+        .await?;
+        #[cfg(feature = "test-support")]
+        store.observe_runs(rows.iter().map(|(run, _)| *run));
+        Ok(RecoveryPage {
+            states: rows.into_iter().map(|(_, state)| state).collect(),
+            next,
+        })
     }
 
     async fn list_due_dispatchable_activity_tasks_for_shard(
         &self,
         shard_id: ShardId,
         now: OffsetDateTime,
+        after: Option<&DueActivityDispatch>,
         limit: usize,
     ) -> Result<Vec<DueActivityDispatch>> {
         let store = self.inner.lock().await;
@@ -1800,22 +3309,28 @@ impl RunRepository for InMemoryStore {
             .activity_dispatch
             .values()
             .filter(|entry| {
-                store.run_shard_map.get(&entry.task.run_key) == Some(&shard_id)
+                entry.execution_home == shard_id
                     && entry.dispatch_at <= now
+                    && after.is_none_or(|after| {
+                        (entry.dispatch_at, entry.key)
+                            > (
+                                after.dispatch_at,
+                                crate::activity_dispatch_key(
+                                    after.task.run_key,
+                                    &after.task.activity_id,
+                                ),
+                            )
+                    })
             })
             .cloned()
             .collect::<Vec<_>>();
         // Sorted before truncation (determinism rule); `dispatch_at` first so
         // a bounded reconciliation pass sees the longest-overdue rows and a
         // pruned stale head admits later rows next pass.
-        due.sort_by(|a, b| {
-            (a.dispatch_at, a.task.run_key, &a.task.activity_id).cmp(&(
-                b.dispatch_at,
-                b.task.run_key,
-                &b.task.activity_id,
-            ))
-        });
+        due.sort_unstable_by_key(|entry| (entry.dispatch_at, entry.key));
         due.truncate(limit);
+        #[cfg(feature = "test-support")]
+        store.observe_runs(due.iter().map(|entry| entry.task.run_key));
         Ok(due
             .into_iter()
             .map(|entry| DueActivityDispatch {
@@ -1829,218 +3344,59 @@ impl RunRepository for InMemoryStore {
         &self,
         shard_id: ShardId,
         now: OffsetDateTime,
+        after: Option<&DueTimer>,
         limit: usize,
     ) -> Result<Vec<DueTimer>> {
         let store = self.inner.lock().await;
-        let mut due = Vec::new();
-        for ((run_key, _), timer) in &store.timer_bucket {
-            if store.run_shard_map.get(run_key) != Some(&shard_id) {
-                continue;
-            }
-            if timer.fire_at <= now {
-                due.push(DueTimer {
-                    run_key: *run_key,
-                    timer_id: timer.timer_id.clone(),
-                });
-                if due.len() >= limit {
-                    break;
-                }
-            }
-        }
+        let key = |timer: &DueTimer| (timer.fire_at, timer.run_key, timer.timer_id.clone());
+        let mut due = store
+            .timer_bucket
+            .iter()
+            .filter(|(position, timer)| {
+                position.shard == shard_uuid(shard_id) && timer.fire_at <= now
+            })
+            .map(|(position, timer)| DueTimer {
+                run_key: position.run_key,
+                timer_id: timer.timer_id.clone(),
+                fire_at: timer.fire_at,
+            })
+            .filter(|timer| after.is_none_or(|after| key(timer) > key(after)))
+            .collect::<Vec<_>>();
+        // The DSQL listing's order (`timer_bucket`'s primary key after
+        // `shard_id`), so a cursor resumes the same way in both stores.
+        due.sort_by_key(key);
+        due.truncate(limit);
+        #[cfg(feature = "test-support")]
+        store.observe_runs(due.iter().map(|timer| timer.run_key));
         Ok(due)
     }
 
-    async fn list_runs_with_workflow_timeouts_for_shard(
+    async fn delete_due_timer_if_matches(
         &self,
-        shard_id: ShardId,
-        limit: usize,
-    ) -> Result<Vec<WorkflowTimeoutSweepEntry>> {
-        let store = self.inner.lock().await;
-        let mut out = Vec::new();
-        for state in store.runs.values() {
-            if store.run_shard_map.get(&state.run_key) != Some(&shard_id) {
-                continue;
-            }
-            if !state.is_open() {
-                continue;
-            }
-            if state.workflow_execution_timeout.is_none() && state.workflow_run_timeout.is_none() {
-                continue;
-            }
-            out.push(WorkflowTimeoutSweepEntry {
-                run_key: state.run_key,
-                workflow_execution_timeout: state.workflow_execution_timeout,
-                workflow_run_timeout: state.workflow_run_timeout,
-                started_at: state.started_at,
-                workflow_start_delay: state.workflow_start_delay,
-                first_run_started_at: state.first_run_started_at,
-                has_retry_policy: state.retry_policy.is_some(),
-            });
-            if out.len() >= limit {
-                break;
-            }
+        timer: &DueTimer,
+        reason: StaleTimer,
+    ) -> Result<bool> {
+        let mut store = self.inner.lock().await;
+        // A reset's successor holds its timer rows before its final transaction
+        // makes it visible, so a timer whose run is missing keeps its row while
+        // the run is being materialized, or once it exists.
+        if reason == StaleTimer::RunMissing
+            && (store.runs.contains_key(&timer.run_key)
+                || store
+                    .bulk_writes
+                    .get(&timer.run_key)
+                    .is_some_and(|record| record.phase == BulkWritePhase::Materializing))
+        {
+            return Ok(false);
         }
-        Ok(out)
-    }
-
-    async fn list_started_workflow_tasks_for_shard(
-        &self,
-        shard_id: ShardId,
-        limit: usize,
-    ) -> Result<Vec<WftTimeoutSweepEntry>> {
-        let store = self.inner.lock().await;
-        let mut out = Vec::new();
-        for state in store.runs.values() {
-            if store.run_shard_map.get(&state.run_key) != Some(&shard_id) {
-                continue;
-            }
-            let Some(pending) = state.pending_workflow_task.as_ref() else {
-                continue;
-            };
-            let (Some(started_event_id), Some(started_at)) =
-                (pending.started_event_id, pending.started_at)
-            else {
-                continue;
-            };
-            out.push(WftTimeoutSweepEntry {
-                run_key: state.run_key,
-                logical_seq: pending.logical_seq,
-                started_event_id,
-                started_at,
-                workflow_task_timeout: state.workflow_task_timeout,
-            });
-            if out.len() >= limit {
-                break;
-            }
-        }
-        Ok(out)
-    }
-
-    async fn list_open_activities_for_shard(
-        &self,
-        shard_id: ShardId,
-        limit: usize,
-    ) -> Result<Vec<ActivitySweepEntry>> {
-        let store = self.inner.lock().await;
-        let mut out = Vec::new();
-        for ((run_key, _), activity) in &store.activity_state_table {
-            if store.run_shard_map.get(run_key) != Some(&shard_id) {
-                continue;
-            }
-            out.push(ActivitySweepEntry {
-                run_key: *run_key,
-                activity_id: activity.activity_id.clone(),
-                schedule_event_id: activity.schedule_event_id,
-                attempt: activity.attempt,
-                original_scheduled_at: activity.scheduled_at,
-                current_attempt_scheduled_at: activity.current_attempt_scheduled_at,
-                started_at: activity.started_at,
-                schedule_to_close_timeout: activity.schedule_to_close_timeout,
-                schedule_to_start_timeout: activity.schedule_to_start_timeout,
-                start_to_close_timeout: activity.start_to_close_timeout,
-                heartbeat_timeout: activity.heartbeat_timeout,
-            });
-            if out.len() >= limit {
-                break;
-            }
-        }
-        Ok(out)
-    }
-
-    async fn list_pending_nexus_operations_for_shard(
-        &self,
-        shard_id: ShardId,
-        limit: usize,
-    ) -> Result<Vec<NexusSweepEntry>> {
-        let store = self.inner.lock().await;
-        let mut out = Vec::new();
-        for state in store.runs.values() {
-            if store.run_shard_map.get(&state.run_key) != Some(&shard_id) {
-                continue;
-            }
-            if !state.is_open() {
-                continue;
-            }
-            for op in state.pending_nexus_operations.values() {
-                // Only include operations with at least one timeout configured —
-                // operations without any timeout don't need tracking reconstruction.
-                if op.schedule_to_close_timeout.is_none()
-                    && op.schedule_to_start_timeout.is_none()
-                    && op.start_to_close_timeout.is_none()
-                {
-                    continue;
-                }
-                out.push(NexusSweepEntry {
-                    run_key: state.run_key,
-                    operation_id: op.operation_id.clone(),
-                    scheduled_event_id: op.scheduled_event_id,
-                    scheduled_at: op.scheduled_at,
-                });
-                if out.len() >= limit {
-                    return Ok(out);
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    async fn list_reconstructible_nexus_deliveries_for_shard(
-        &self,
-        shard_id: ShardId,
-        now: OffsetDateTime,
-        limit: usize,
-    ) -> Result<Vec<ReconstructibleNexusDelivery>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let store = self.inner.lock().await;
-        let mut out = Vec::new();
-        for state in store.runs.values() {
-            if store.run_shard_map.get(&state.run_key) != Some(&shard_id) {
-                continue;
-            }
-            for delivery in reconstructible_nexus_deliveries(state, now) {
-                out.push(delivery);
-                if out.len() == limit {
-                    return Ok(out);
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    async fn list_runs_with_pending_completion_callbacks_for_shard(
-        &self,
-        shard_id: ShardId,
-        limit: usize,
-    ) -> Result<Vec<CompletionCallbackSweepEntry>> {
-        let store = self.inner.lock().await;
-        let mut out = Vec::new();
-        for state in store.runs.values() {
-            if store.run_shard_map.get(&state.run_key) != Some(&shard_id) {
-                continue;
-            }
-            // A callback is pending delivery once the run closes: `Scheduled` (fired,
-            // not yet attempted) or `BackingOff` (attempt failed, awaiting retry). Both
-            // must be re-watched so a `Scheduled` callback whose first attempt was lost
-            // to a crash is re-driven; terminal/Standby callbacks are not the scanner's.
-            for (callback_index, callback) in state.completion_callbacks.iter().enumerate() {
-                if !matches!(
-                    callback.state,
-                    CallbackState::Scheduled | CallbackState::BackingOff
-                ) {
-                    continue;
-                }
-                out.push(CompletionCallbackSweepEntry {
-                    run_key: state.run_key,
-                    callback_index,
-                });
-                if out.len() >= limit {
-                    return Ok(out);
-                }
-            }
-        }
-        Ok(out)
+        let before = store.timer_bucket.len();
+        store.timer_bucket.retain(|key, _| {
+            key.run_key != timer.run_key
+                || key.timer_id != timer.timer_id
+                || key.fire_at != timer.fire_at
+        });
+        let matches = before != store.timer_bucket.len();
+        Ok(matches)
     }
 }
 
@@ -2190,77 +3546,88 @@ impl TaskQueueConfigRepository for InMemoryStore {
 
 #[async_trait]
 impl ProjectionLog for InMemoryStore {
-    async fn read_from(&self, cursor: &ProjectionCursor, limit: usize) -> Result<ProjectionBatch> {
+    async fn read_page(
+        &self,
+        partition_id: u32,
+        fanout: u16,
+        after: Option<ProjectionImageKey>,
+        limit: usize,
+    ) -> Result<ProjectionPage> {
         let store = self.inner.lock().await;
-        let mut out = Vec::new();
-        // Empty polls dominate steady-state projection traffic. Resolving the
-        // cursor through the derived offset map starts at the unconsumed
-        // suffix instead of rescanning the whole log while holding the same
-        // lock used by authoritative commits.
-        let start = store.projection_read_start(cursor);
-        for record in &store.projection_log[start..] {
-            if record.partition_id != cursor.partition_id || record.fanout != cursor.fanout {
-                continue;
-            }
-            out.push(record.clone());
-            if out.len() >= limit {
-                break;
-            }
-        }
-        let next_cursor = match out.last() {
-            Some(last) => ProjectionCursor {
-                partition_id: cursor.partition_id,
-                fanout: cursor.fanout,
-                last_run_key: Some(last.run_key),
-                last_transition_seq: Some(last.transition_seq),
-            },
-            None => cursor.clone(),
-        };
-        Ok(ProjectionBatch {
-            records: out,
-            next_cursor,
+        Ok(ProjectionPage {
+            images: store.projection_page(partition_id, fanout, after, limit),
+            oldest_written_at: None,
         })
+    }
+
+    async fn delete_images(
+        &self,
+        partition_id: u32,
+        fanout: u16,
+        keys: &[ProjectionImageKey],
+    ) -> Result<u64> {
+        let mut store = self.inner.lock().await;
+        Ok(store.delete_projection_images(partition_id, fanout, keys))
     }
 }
 
 #[async_trait]
 impl LeaseRepository for InMemoryStore {
+    fn bundle_lease_duration(&self) -> Option<time::Duration> {
+        self.lease_duration
+    }
+
     async fn try_acquire_bundle(
         &self,
         bundle: ShardId,
         owner: String,
         node_endpoint: String,
     ) -> Result<LeaseOutcome> {
-        let mut store = self.inner.lock().await;
-        match store.bundle_leases.get_mut(&bundle) {
+        let now = self.clock.now();
+        let expiry = self.lease_expiry(now);
+        let mut guard = self.inner.lock().await;
+        let StoreState {
+            bundle_leases,
+            bundle_lease_expiries,
+            ..
+        } = &mut *guard;
+        // DSQL's three statements (`bundle-lease-fence`): an insert at epoch 1,
+        // a refresh by the owner of an unexpired lease that keeps the epoch, and
+        // a takeover of a released or expired lease that advances it.
+        let lapsed = bundle_lease_expiries
+            .get(&bundle)
+            .is_some_and(|expiry| *expiry <= now);
+        let outcome = match bundle_leases.get_mut(&bundle) {
             Some((current_owner, current_epoch, current_endpoint)) => {
-                if current_owner.as_deref() == Some(owner.as_str()) {
+                if current_owner.as_deref() == Some(owner.as_str()) && !lapsed {
                     *current_endpoint = Some(node_endpoint);
-                    Ok(LeaseOutcome::Acquired {
+                    LeaseOutcome::Acquired {
                         epoch: *current_epoch,
-                    })
-                } else if current_owner.is_none() {
+                    }
+                } else if current_owner.is_none() || lapsed {
                     *current_epoch = current_epoch.next();
                     *current_owner = Some(owner);
                     *current_endpoint = Some(node_endpoint);
-                    Ok(LeaseOutcome::Acquired {
+                    LeaseOutcome::Acquired {
                         epoch: *current_epoch,
-                    })
+                    }
                 } else {
-                    Ok(LeaseOutcome::Rejected {
+                    return Ok(LeaseOutcome::Rejected {
                         current_owner: current_owner.clone().unwrap_or_default(),
                         current_epoch: *current_epoch,
-                    })
+                    });
                 }
             }
             None => {
                 let epoch = ShardEpoch(1);
-                store
-                    .bundle_leases
-                    .insert(bundle, (Some(owner), epoch, Some(node_endpoint)));
-                Ok(LeaseOutcome::Acquired { epoch })
+                bundle_leases.insert(bundle, (Some(owner), epoch, Some(node_endpoint)));
+                LeaseOutcome::Acquired { epoch }
             }
+        };
+        if let Some(expiry) = expiry {
+            bundle_lease_expiries.insert(bundle, expiry);
         }
+        Ok(outcome)
     }
 
     async fn renew_bundle(
@@ -2270,29 +3637,48 @@ impl LeaseRepository for InMemoryStore {
         epoch: ShardEpoch,
         node_endpoint: String,
     ) -> Result<LeaseOutcome> {
-        let mut store = self.inner.lock().await;
-        match store.bundle_leases.get_mut(&bundle) {
+        // A stalled renewal waits before it reaches the store, as a statement
+        // that can't reach DSQL does, and runs as if it arrived when it goes
+        // on: its expiry is stamped then, and its owner and epoch are checked
+        // against the lease as it is then.
+        self.renewal_stall
+            .subscribe()
+            .wait_for(|stalled| !*stalled)
+            .await
+            .expect("the handle keeps its renewal stall's sender");
+        let expiry = self.lease_expiry(self.clock.now());
+        let mut guard = self.inner.lock().await;
+        let StoreState {
+            bundle_leases,
+            bundle_lease_expiries,
+            ..
+        } = &mut *guard;
+        // One conditional update, as DSQL's renewal: the owner at its epoch
+        // extends its lease, and nothing else changes (`bundle-lease-fence`).
+        match bundle_leases.get_mut(&bundle) {
             Some((current_owner, current_epoch, current_endpoint))
                 if current_owner.as_deref() == Some(owner.as_str()) && *current_epoch == epoch =>
             {
                 *current_endpoint = Some(node_endpoint);
+                if let Some(expiry) = expiry {
+                    bundle_lease_expiries.insert(bundle, expiry);
+                }
                 Ok(LeaseOutcome::Renewed { epoch })
             }
             Some((current_owner, current_epoch, _endpoint)) => Ok(LeaseOutcome::Rejected {
                 current_owner: current_owner.clone().unwrap_or_default(),
                 current_epoch: *current_epoch,
             }),
-            None => {
-                store
-                    .bundle_leases
-                    .insert(bundle, (Some(owner), epoch, Some(node_endpoint)));
-                Ok(LeaseOutcome::Acquired { epoch })
-            }
+            None => Ok(LeaseOutcome::Rejected {
+                current_owner: String::new(),
+                current_epoch: ShardEpoch::ZERO,
+            }),
         }
     }
 
     async fn list_bundle_leases(&self) -> Result<Vec<BundleLease>> {
         let store = self.inner.lock().await;
+        let now = self.clock.now();
         Ok(store
             .bundle_leases
             .iter()
@@ -2300,7 +3686,11 @@ impl LeaseRepository for InMemoryStore {
                 bundle_id: *bundle_id,
                 owner_node_id: owner.clone(),
                 epoch: *epoch,
-                lease_until: OffsetDateTime::now_utc(),
+                lease_until: store
+                    .bundle_lease_expiries
+                    .get(bundle_id)
+                    .copied()
+                    .unwrap_or(now),
                 node_endpoint: endpoint.clone(),
             })
             .collect())
@@ -2313,26 +3703,32 @@ impl LeaseRepository for InMemoryStore {
         epoch: ShardEpoch,
     ) -> Result<LeaseOutcome> {
         let mut store = self.inner.lock().await;
-        match store.bundle_leases.get_mut(&bundle) {
+        let outcome = match store.bundle_leases.get_mut(&bundle) {
             Some((current_owner, current_epoch, current_endpoint))
                 if current_owner.as_deref() == Some(owner.as_str()) && *current_epoch == epoch =>
             {
                 *current_owner = None;
                 *current_epoch = current_epoch.next();
                 *current_endpoint = None;
-                Ok(LeaseOutcome::Acquired {
+                LeaseOutcome::Acquired {
                     epoch: *current_epoch,
-                })
+                }
             }
-            Some((current_owner, current_epoch, _endpoint)) => Ok(LeaseOutcome::Rejected {
-                current_owner: current_owner.clone().unwrap_or_default(),
-                current_epoch: *current_epoch,
-            }),
-            None => Ok(LeaseOutcome::Rejected {
-                current_owner: String::new(),
-                current_epoch: ShardEpoch::ZERO,
-            }),
-        }
+            Some((current_owner, current_epoch, _endpoint)) => {
+                return Ok(LeaseOutcome::Rejected {
+                    current_owner: current_owner.clone().unwrap_or_default(),
+                    current_epoch: *current_epoch,
+                });
+            }
+            None => {
+                return Ok(LeaseOutcome::Rejected {
+                    current_owner: String::new(),
+                    current_epoch: ShardEpoch::ZERO,
+                });
+            }
+        };
+        store.bundle_lease_expiries.remove(&bundle);
+        Ok(outcome)
     }
 }
 
@@ -2389,15 +3785,111 @@ impl ConnectionDirector for InMemoryStore {
     }
 }
 
+/// A projection image's place in the log: partition, fanout, run key, transition.
+type ProjectionLogKey = (u32, u16, RunKey, TransitionSeq);
+
+fn projection_log_key(record: &ProjectionRecord) -> ProjectionLogKey {
+    (
+        record.partition_id,
+        record.fanout,
+        record.run_key,
+        record.transition_seq,
+    )
+}
+
 fn partition_for(run_key: RunKey) -> u32 {
-    // TODO(perf): make projection partitioning configurable by the real storage
-    // implementation. For the dev store we keep it simple and deterministic.
+    // The in-memory store fixes the fanout at 16 for deterministic fixtures;
+    // DSQL uses its configured projection_partition_count.
     let raw = run_key.0.as_u128();
     (raw as u32) % 16
 }
 
-fn shard_for_run_key(run_key: RunKey, shard_count: u32) -> ShardId {
-    ShardId((run_key.0.as_u128() as u32) % shard_count.max(1))
+fn workflow_dispatch_page_with_keys(
+    store: &StoreState,
+    range: &WorkflowDiscoveryRange,
+    after: Option<WorkflowDispatchPosition>,
+    limit: std::num::NonZeroU32,
+    row_keys: impl Fn(&WorkflowDispatchRow) -> [String; 3],
+) -> WorkflowDispatchPage {
+    let keys = range.lookup_keys();
+    let (mode, _, _) = range.routing.coordinates();
+    let mut rows: Vec<_> = store
+        .workflow_dispatch
+        .values()
+        .filter(|row| {
+            !row.sticky
+                && row.namespace_id == range.namespace_id
+                && row.routing.coordinates().0 == mode
+                && row_keys(row) == keys
+                && after.is_none_or(|position| row.position() > position)
+        })
+        .cloned()
+        .collect();
+    rows.sort_by_key(WorkflowDispatchRow::position);
+    rows.truncate(limit.get() as usize);
+    WorkflowDispatchPage {
+        last_examined: rows.last().map(WorkflowDispatchRow::position),
+        exhausted: rows.len() < limit.get() as usize,
+        candidates: rows,
+    }
+}
+
+/// The run's history rows as DSQL stores them: one per commit that recorded
+/// events, which is one transition-audit record with events.
+fn history_rows(store: &StoreState, run_key: RunKey) -> usize {
+    store.transition_audit.get(&run_key).map_or(0, |records| {
+        records
+            .iter()
+            .filter(|record| !record.history_events.is_empty())
+            .count()
+    })
+}
+
+/// The size of a history batch's principals as DSQL stores them: none when no
+/// event has a principal (`insert_history_batch` writes NULL).
+fn principals_len(principals: &[Option<tokeira_types::EventPrincipal>]) -> Result<usize> {
+    if principals.iter().any(Option::is_some) {
+        Ok(crate::codec::encode_history_principals(principals)?.len())
+    } else {
+        Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod contract_tests;
+#[cfg(test)]
+#[path = "projection_accumulator_tests.rs"]
+pub(crate) mod projection_accumulator_tests;
+
+#[cfg(test)]
+#[path = "used_deployment_versions_tests.rs"]
+pub(crate) mod used_deployment_versions_tests;
+
+#[cfg(test)]
+#[path = "workflow_dispatch_memory_tests.rs"]
+mod workflow_dispatch_tests;
+
+#[cfg(test)]
+#[path = "bulk_write_memory_tests.rs"]
+mod bulk_write_tests;
+
+#[cfg(test)]
+#[path = "bulk_write_memory_properties.rs"]
+mod bulk_write_properties;
+
+#[cfg(test)]
+#[path = "lease_fence_memory_tests.rs"]
+mod lease_fence_tests;
+
+#[cfg(feature = "test-support")]
+fn permute_map<K: Ord + std::hash::Hash, V>(map: &mut HashMap<K, V>, reverse: bool) {
+    let mut entries: Vec<_> = map.drain().collect();
+    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    if reverse {
+        entries.reverse();
+    }
+    // A fresh hasher varies bucket layout as well as insertion order.
+    *map = entries.into_iter().collect();
 }
 
 #[cfg(test)]
@@ -2862,9 +4354,13 @@ mod tests {
         );
     }
 
-    fn sample_state(run_key: RunKey) -> WorkflowState {
+    pub(super) fn sample_state(run_key: RunKey) -> WorkflowState {
         WorkflowState {
+            activity_start_receipts: std::collections::BTreeMap::new(),
+            used_worker_deployment_versions: Some(Vec::new()),
             completed_update_count: 0,
+            signal_count: 0,
+            outbound: Some(Default::default()),
             run_key,
             namespace_id: NamespaceId::new(),
             workflow_id: WorkflowId("workflow".into()),
@@ -2880,6 +4376,7 @@ mod tests {
             external_payload_size_bytes: 0,
             next_workflow_task_seq: LogicalTaskSeq(1),
             pending_workflow_task: Some(PendingWorkflowTask {
+                original_scheduled_at: None,
                 advice: Default::default(),
                 task_type: tokeira_kernel::WorkflowTaskType::Normal,
                 schedule_to_start_deadline: None,
@@ -2927,6 +4424,8 @@ mod tests {
             pending_external_cancels: Default::default(),
             pending_updates: Default::default(),
             admitted_updates: Default::default(),
+            history_admitted_updates: Default::default(),
+            completed_updates: Default::default(),
             pending_nexus_operations: Default::default(),
             versioning_info: None,
             worker_deployment_name: None,
@@ -2946,7 +4445,7 @@ mod tests {
         }
     }
 
-    fn start_transition(run_key: RunKey) -> Transition {
+    pub(super) fn start_transition(run_key: RunKey) -> Transition {
         Transition {
             expected_seq: TransitionSeq::ZERO,
             next_state: sample_state(run_key),
@@ -2956,6 +4455,85 @@ mod tests {
             activity_ops: Default::default(),
             timer_ops: Default::default(),
             dispatch_ops: Default::default(),
+            events_numbered_at_close: 0,
+            workflow_task_heartbeat_timed_out: false,
+            growth_limits: None,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(100))]
+
+        // Feature: projection-accumulator, Property 1: no projection reads in commits
+        // Ordinary commits never fetch an earlier projection image.
+        #[test]
+        fn projection_accumulator_commits_do_not_read_images(
+            versions in prop::collection::vec(prop::option::of("[a-z]{1,4}"), 1..12),
+            seed in prop::collection::vec("[ab]{0,8}", 0..12),
+        ) {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                for bundle in [false, true] {
+                let store = InMemoryStore::default();
+                let run_key = RunKey::new();
+                let mut transition = start_transition(run_key);
+                transition.next_state.used_worker_deployment_versions = Some(seed.clone());
+                for version in &versions {
+                    transition.next_state.versioning_info = version.clone().map(|build_id| WorkflowVersioningInfo {
+                        deployment_version: Some(WorkerDeploymentVersionRef {
+                            deployment_name: "deployment".to_owned(),
+                            build_id,
+                        }),
+                        ..Default::default()
+                    });
+                    let result = super::projection_accumulator_tests::commit(&store, transition.clone(), bundle, WriteFence::Unfenced).await.unwrap();
+                    let CommitResult::Applied { new_state } = result else {
+                        panic!("valid transition rejected: {result:?}");
+                    };
+                    transition.expected_seq = new_state.transition_seq;
+                    prop_assert_eq!(store.load_run(run_key).await.unwrap(), LoadedRun::Existing(new_state.clone()));
+                    transition.next_state = new_state;
+                    transition.next_state.transition_seq.0 += 1;
+                }
+                prop_assert_eq!(store.inner.lock().await.projection_image_lookups.load(Ordering::Relaxed), 0);
+                }
+                Ok(())
+            })?;
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(100))]
+
+        // Feature: projection-accumulator, Property 5: extension compatibility
+        // Snapshots retain absent/empty/value states and refuse malformed run payloads.
+        #[test]
+        fn projection_accumulator_snapshot_compatibility(
+            versions in prop::option::of(prop::collection::vec("[ab]{0,6}", 0..16)),
+        ) {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let store = InMemoryStore::default();
+                let run_key = RunKey::new();
+                let mut state = sample_state(run_key);
+                state.used_worker_deployment_versions = versions.clone();
+                store.inner.lock().await.runs.insert(run_key, state.clone());
+                let snapshot = store.snapshot().await.unwrap();
+                let restored = InMemoryStore::from_snapshot(&snapshot).unwrap();
+                assert_eq!(restored.inner.lock().await.runs[&run_key], state);
+
+                let doc = SnapshotDoc::capture(&*store.inner.lock().await);
+                let positional = postcard::to_allocvec(&(SNAPSHOT_FORMAT_VERSION, &doc)).unwrap();
+                assert!(snapshot.starts_with(&positional));
+                let mut broken_payload = postcard::to_allocvec(&versions.unwrap_or_default()).unwrap();
+                broken_payload.push(0);
+                let run_extension = encode_extension(crate::codec::WORKFLOW_STATE_EXTENSION_MAGIC, &[ExtensionSection {
+                    tag: crate::codec::USED_WORKER_DEPLOYMENT_VERSIONS_SECTION,
+                    payload: broken_payload,
+                }]).unwrap();
+                let mut broken = positional;
+                broken.extend(framed_snapshot_extension(SNAPSHOT_EXTENSION_MAGIC, &[run_state_section(&[(run_key, run_extension)])]));
+                assert!(matches!(InMemoryStore::from_snapshot(&broken), Err(SnapshotError::Extension(_))));
+            });
         }
     }
 
@@ -3028,8 +4606,11 @@ mod tests {
                                 activity_ops: Default::default(),
                                 timer_ops: Default::default(),
                                 dispatch_ops: Default::default(),
+                                events_numbered_at_close: 0,
+                                workflow_task_heartbeat_timed_out: false,
+                                growth_limits: None,
                             },
-                            ShardEpoch::ZERO,
+                            WriteFence::Unfenced,
                         )
                         .await
                         .expect("commit");
@@ -3063,7 +4644,7 @@ mod tests {
                             expected_seq,
                             deleted_at: fixed_now(),
                         },
-                        ShardEpoch::ZERO,
+                        WriteFence::Unfenced,
                     )
                     .await
                     .expect("delete");
@@ -3079,82 +4660,315 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn projection_cursor_indexes_preserve_pagination_after_snapshot_restore() {
-        let store = InMemoryStore::default();
-        let run_a = RunKey(uuid::Uuid::from_u128(1));
-        let other_partition = RunKey(uuid::Uuid::from_u128(2));
-        let run_b = RunKey(uuid::Uuid::from_u128(17));
+    fn image_keys(page: &ProjectionPage) -> Vec<(RunKey, TransitionSeq)> {
+        page.images
+            .iter()
+            .map(|record| (record.run_key, record.transition_seq))
+            .collect()
+    }
 
-        let CommitResult::Applied {
-            new_state: mut run_a_state,
-        } = store
-            .commit_transition(run_a, start_transition(run_a), ShardEpoch::ZERO)
-            .await
-            .unwrap()
-        else {
-            panic!("first projection transition must apply");
+    fn image_key(run_key: RunKey, transition_seq: u64) -> ProjectionImageKey {
+        ProjectionImageKey {
+            run_key,
+            transition_seq: TransitionSeq(transition_seq),
+        }
+    }
+
+    async fn commit_second_transition(store: &InMemoryStore, run_key: RunKey) {
+        let LoadedRun::Existing(mut state) = store.load_run(run_key).await.unwrap() else {
+            panic!("the run exists");
         };
+        state.transition_seq = state.transition_seq.next();
         store
             .commit_transition(
-                other_partition,
-                start_transition(other_partition),
-                ShardEpoch::ZERO,
-            )
-            .await
-            .unwrap();
-        store
-            .commit_transition(run_b, start_transition(run_b), ShardEpoch::ZERO)
-            .await
-            .unwrap();
-
-        run_a_state.transition_seq = run_a_state.transition_seq.next();
-        store
-            .commit_transition(
-                run_a,
+                run_key,
                 Transition {
                     expected_seq: TransitionSeq(1),
-                    next_state: run_a_state,
+                    next_state: state,
                     history_events: Default::default(),
                     event_principals: Default::default(),
                     request_dedupe_ops: Default::default(),
                     activity_ops: Default::default(),
                     timer_ops: Default::default(),
                     dispatch_ops: Default::default(),
+                    events_numbered_at_close: 0,
+                    workflow_task_heartbeat_timed_out: false,
+                    growth_limits: None,
                 },
-                ShardEpoch::ZERO,
+                WriteFence::Unfenced,
             )
             .await
             .unwrap();
+    }
 
-        let cursor = ProjectionCursor {
-            partition_id: 1,
-            fanout: 1,
-            last_run_key: Some(run_a),
-            last_transition_seq: Some(TransitionSeq(1)),
-        };
-        let batch = store.read_from(&cursor, 10).await.unwrap();
+    // `projection-passes` criterion 2.1: a partition's images are read in DSQL's key
+    // order, whatever order they were committed in, before and after a snapshot.
+    #[tokio::test]
+    async fn projection_pages_follow_key_order_across_snapshot_restore() {
+        let store = InMemoryStore::default();
+        let run_b = RunKey(uuid::Uuid::from_u128(17));
+        let other_partition = RunKey(uuid::Uuid::from_u128(2));
+        let run_a = RunKey(uuid::Uuid::from_u128(1));
+        for run_key in [run_b, other_partition, run_a] {
+            store
+                .commit_transition(run_key, start_transition(run_key), WriteFence::Unfenced)
+                .await
+                .unwrap();
+        }
+        commit_second_transition(&store, run_a).await;
+
+        let whole = store.read_page(1, 1, None, 10).await.unwrap();
         assert_eq!(
-            batch
-                .records
-                .iter()
-                .map(|record| (record.run_key, record.transition_seq))
-                .collect::<Vec<_>>(),
-            vec![(run_b, TransitionSeq(1)), (run_a, TransitionSeq(2))]
+            image_keys(&whole),
+            vec![
+                (run_a, TransitionSeq(1)),
+                (run_a, TransitionSeq(2)),
+                (run_b, TransitionSeq(1)),
+            ]
+        );
+        assert_eq!(whole.oldest_written_at, None);
+        let first = store.read_page(1, 1, None, 2).await.unwrap();
+        let rest = store
+            .read_page(1, 1, Some(first.images[1].key()), 2)
+            .await
+            .unwrap();
+        assert_eq!(image_keys(&first), image_keys(&whole)[..2]);
+        assert_eq!(image_keys(&rest), image_keys(&whole)[2..]);
+        assert!(
+            store
+                .read_page(1, 1, None, 0)
+                .await
+                .unwrap()
+                .images
+                .is_empty()
         );
 
         let restored = InMemoryStore::from_snapshot(&store.snapshot().await.unwrap()).unwrap();
-        assert_eq!(restored.read_from(&cursor, 10).await.unwrap(), batch);
-        let inner = restored.inner.lock().await;
+        assert_eq!(restored.read_page(1, 1, None, 10).await.unwrap(), whole);
         assert_eq!(
-            inner.projection_cursor_offsets.len(),
-            inner.projection_log.len()
-        );
-        assert_eq!(
-            inner
+            restored
+                .inner
+                .lock()
+                .await
                 .latest_projection(run_a)
                 .map(|record| record.transition_seq),
             Some(TransitionSeq(2))
+        );
+    }
+
+    // `projection-passes` criterion 3.5: snapshots carry the log as a list, and any
+    // order of that list restores the same log.
+    #[tokio::test]
+    async fn a_snapshot_log_restores_in_any_order() {
+        let store = InMemoryStore::default();
+        let run_keys = [17, 1, 33].map(|key| RunKey(uuid::Uuid::from_u128(key)));
+        for run_key in run_keys {
+            store
+                .commit_transition(run_key, start_transition(run_key), WriteFence::Unfenced)
+                .await
+                .unwrap();
+            commit_second_transition(&store, run_key).await;
+        }
+        let state = store.inner.lock().await;
+        let mut doc = SnapshotDoc::capture(&state);
+        doc.projection_log.reverse();
+        let restored = doc.into_state();
+
+        assert_eq!(restored.projection_log, state.projection_log);
+        assert_eq!(
+            restored.latest_projection_keys,
+            state.latest_projection_keys
+        );
+    }
+
+    // `projection-passes` criteria 2.3 and 2.4: a delete removes exactly the named
+    // images, a key already gone deletes nothing, and the latest image of a run whose
+    // stored state is unseeded stays until the run is ready.
+    #[tokio::test]
+    async fn deleting_images_keeps_only_an_unseeded_runs_latest_image() {
+        let store = InMemoryStore::default();
+        let ready = RunKey(uuid::Uuid::from_u128(1));
+        let unseeded = RunKey(uuid::Uuid::from_u128(17));
+        let untouched = RunKey(uuid::Uuid::from_u128(33));
+        for run_key in [ready, unseeded, untouched] {
+            store
+                .commit_transition(run_key, start_transition(run_key), WriteFence::Unfenced)
+                .await
+                .unwrap();
+            commit_second_transition(&store, run_key).await;
+        }
+        store
+            .inner
+            .lock()
+            .await
+            .runs
+            .get_mut(&unseeded)
+            .unwrap()
+            .used_worker_deployment_versions = None;
+        let named = [
+            image_key(ready, 1),
+            image_key(ready, 2),
+            image_key(unseeded, 1),
+            image_key(unseeded, 2),
+        ];
+
+        assert_eq!(store.delete_images(1, 1, &named).await.unwrap(), 3);
+        assert_eq!(store.delete_images(1, 1, &named).await.unwrap(), 0);
+        assert_eq!(
+            image_keys(&store.read_page(1, 1, None, 10).await.unwrap()),
+            vec![
+                (unseeded, TransitionSeq(2)),
+                (untouched, TransitionSeq(1)),
+                (untouched, TransitionSeq(2)),
+            ]
+        );
+        {
+            let inner = store.inner.lock().await;
+            assert_eq!(inner.latest_image(ready), None);
+            assert_eq!(
+                inner
+                    .latest_image(unseeded)
+                    .map(|record| record.transition_seq),
+                Some(TransitionSeq(2))
+            );
+        }
+        let LoadedRun::Existing(loaded) = store.load_run(unseeded).await.unwrap() else {
+            panic!("the unseeded run exists");
+        };
+        assert!(loaded.used_worker_deployment_versions.is_some());
+
+        store
+            .inner
+            .lock()
+            .await
+            .runs
+            .get_mut(&unseeded)
+            .unwrap()
+            .used_worker_deployment_versions = Some(Vec::new());
+        assert_eq!(
+            store
+                .delete_images(1, 1, &[image_key(unseeded, 2), image_key(untouched, 1)])
+                .await
+                .unwrap(),
+            2
+        );
+        let inner = store.inner.lock().await;
+        assert_eq!(inner.latest_image(unseeded), None);
+        assert_eq!(
+            inner
+                .latest_image(untouched)
+                .map(|record| record.transition_seq),
+            Some(TransitionSeq(2))
+        );
+    }
+
+    /// Commit the run's next transition, carrying `versions` as its accumulator.
+    async fn commit_with_versions(store: &InMemoryStore, run_key: RunKey, versions: Vec<String>) {
+        let mut transition = start_transition(run_key);
+        if let LoadedRun::Existing(state) = store.load_run(run_key).await.unwrap() {
+            transition.expected_seq = state.transition_seq;
+            transition.next_state = state;
+            transition.next_state.transition_seq = transition.expected_seq.next();
+        }
+        transition.next_state.used_worker_deployment_versions = Some(versions);
+        store
+            .commit_transition(run_key, transition, WriteFence::Unfenced)
+            .await
+            .unwrap();
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        // Feature: projection-passes, Property 2: Deleting is safe
+        // Whatever images a projector asks the store to delete, every unseeded run
+        // keeps its latest image, and its next load seeds that image's list.
+        #[test]
+        fn prop_deletes_keep_every_unseeded_runs_seed(
+            runs in prop::collection::vec(
+                (1u64..=3, prop::collection::vec("[a-c]", 0..4), any::<bool>()),
+                1..6,
+            ),
+            rounds in prop::collection::vec(prop::collection::vec(any::<prop::sample::Index>(), 0..8), 1..4),
+        ) {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let store = InMemoryStore::default();
+                let mut expected = Vec::new();
+                let mut keys = Vec::new();
+                for (index, (transitions, versions, unseeded)) in runs.iter().enumerate() {
+                    // Run keys ending in 1 put every run in partition 1.
+                    let run_key = RunKey(uuid::Uuid::from_u128(index as u128 * 16 + 1));
+                    for transition_seq in 1..=*transitions {
+                        let seen = versions.len().min(transition_seq as usize);
+                        commit_with_versions(&store, run_key, versions[..seen].to_vec()).await;
+                        keys.push(image_key(run_key, transition_seq));
+                    }
+                    let seen = versions.len().min(*transitions as usize);
+                    expected.push((run_key, *transitions, versions[..seen].to_vec(), *unseeded));
+                }
+                // Runs restored from a snapshot an earlier release wrote are unseeded.
+                let store = InMemoryStore::from_snapshot(&store.snapshot().await.unwrap()).unwrap();
+                for (run_key, _, _, unseeded) in &expected {
+                    if *unseeded {
+                        store.inner.lock().await.runs.get_mut(run_key).unwrap()
+                            .used_worker_deployment_versions = None;
+                    }
+                }
+                for round in &rounds {
+                    let named = round.iter().map(|index| *index.get(&keys)).collect::<Vec<_>>();
+                    store.delete_images(1, 1, &named).await.unwrap();
+                    for (run_key, transitions, versions, unseeded) in &expected {
+                        if !*unseeded {
+                            continue;
+                        }
+                        let latest = store.inner.lock().await.latest_image(*run_key)
+                            .map(|record| record.transition_seq);
+                        prop_assert_eq!(latest, Some(TransitionSeq(*transitions)));
+                        let LoadedRun::Existing(loaded) = store.load_run(*run_key).await.unwrap() else {
+                            return Err(TestCaseError::fail("the run exists"));
+                        };
+                        prop_assert_eq!(loaded.used_worker_deployment_versions.as_ref(), Some(versions));
+                    }
+                }
+                Ok(())
+            })?;
+        }
+    }
+
+    // Deleting a run's latest image leaves its newest remaining image as the latest.
+    #[tokio::test]
+    async fn deleting_a_latest_image_points_at_the_newest_left() {
+        let store = InMemoryStore::default();
+        let run_key = RunKey(uuid::Uuid::from_u128(1));
+        store
+            .commit_transition(run_key, start_transition(run_key), WriteFence::Unfenced)
+            .await
+            .unwrap();
+        commit_second_transition(&store, run_key).await;
+
+        assert_eq!(
+            store
+                .delete_images(1, 1, &[image_key(run_key, 2)])
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .inner
+                .lock()
+                .await
+                .latest_image(run_key)
+                .map(|record| record.transition_seq),
+            Some(TransitionSeq(1))
+        );
+        assert_eq!(
+            store
+                .delete_images(2, 1, &[image_key(run_key, 1)])
+                .await
+                .unwrap(),
+            0,
+            "a key names its partition"
         );
     }
 
@@ -3182,7 +4996,7 @@ mod tests {
         transition.event_principals.push(Some(principal.clone()));
 
         store
-            .commit_transition(run_key, transition, ShardEpoch::ZERO)
+            .commit_transition(run_key, transition, WriteFence::Unfenced)
             .await
             .expect("commit attributed event");
         let attributed = store
@@ -3209,7 +5023,7 @@ mod tests {
             ..WorkflowVersioningInfo::default()
         });
 
-        let projection = workflow_projection_context_with_previous(&state, None, 0).unwrap();
+        let projection = prepare_workflow_projection(&state, 0).unwrap();
         assert_eq!(
             projection
                 .search_attributes
@@ -3242,7 +5056,7 @@ mod tests {
                 .search_attributes
                 .0
                 .contains_key("TemporalUsedWorkerDeploymentVersions"),
-            "a pinned override is not a used version until a WFT completes"
+            "a pinned override adds nothing to the used-versions list"
         );
         assert!(
             !state
@@ -3253,37 +5067,44 @@ mod tests {
         );
     }
 
+    // The image copies the run's used-versions list and leaves the attribute out
+    // while the list is empty, whatever the stored deployment version says
+    // (`used-deployment-versions` criterion 2.5).
     #[test]
-    fn projection_accumulates_used_worker_deployment_versions_after_completion() {
+    fn projection_copies_the_used_versions_list() {
         let run_key = RunKey::new();
         let mut state = sample_state(run_key);
         state.versioning_info = Some(WorkflowVersioningInfo {
             behavior: tokeira_kernel::VersioningBehavior::AutoUpgrade,
             deployment_version: Some(WorkerDeploymentVersionRef {
                 deployment_name: "deployment".to_owned(),
-                build_id: "build-1".to_owned(),
+                build_id: "stored".to_owned(),
             }),
             ..WorkflowVersioningInfo::default()
         });
-
-        let first = workflow_projection_context_with_previous(&state, None, 0).unwrap();
-        state.versioning_info.as_mut().unwrap().deployment_version =
-            Some(WorkerDeploymentVersionRef {
-                deployment_name: "deployment".to_owned(),
-                build_id: "build-2".to_owned(),
-            });
-        let second = workflow_projection_context_with_previous(&state, Some(&first), 0).unwrap();
-
-        assert_eq!(
-            second
+        let listed = |state: &WorkflowState| {
+            prepare_workflow_projection(state, 0)
+                .unwrap()
                 .search_attributes
                 .0
-                .get("TemporalUsedWorkerDeploymentVersions"),
-            Some(&SearchAttrValue::KeywordList(vec![
+                .get("TemporalUsedWorkerDeploymentVersions")
+                .cloned()
+        };
+
+        assert_eq!(listed(&state), None);
+        state.used_worker_deployment_versions = Some(vec![
+            "deployment:build-1".to_owned(),
+            "deployment:build-2".to_owned(),
+        ]);
+        assert_eq!(
+            listed(&state),
+            Some(SearchAttrValue::KeywordList(vec![
                 "deployment:build-1".to_owned(),
                 "deployment:build-2".to_owned(),
             ]))
         );
+        state.used_worker_deployment_versions = None;
+        assert!(prepare_workflow_projection(&state, 0).is_err());
     }
 
     // The completion-callback sweep query must surface BOTH `Scheduled` (first delivery
@@ -3318,17 +5139,24 @@ mod tests {
             callback(CallbackState::Succeeded),
         ];
         store
-            .commit_transition(run_key, transition, ShardEpoch::ZERO)
+            .commit_transition(run_key, transition, WriteFence::Unfenced)
             .await
             .unwrap();
 
-        let entries = store
-            .list_runs_with_pending_completion_callbacks_for_shard(ShardId(0), usize::MAX)
+        // The closed run is still a recovery candidate because it has callbacks
+        // awaiting delivery, and its entries name exactly those callbacks.
+        let page = store
+            .list_recovery_candidates_for_shard(ShardId(0), None, 100)
             .await
             .unwrap();
-        let indices: BTreeSet<usize> = entries
+        let state = page
+            .states
             .iter()
-            .filter(|entry| entry.run_key == run_key)
+            .find(|state| state.run_key == run_key)
+            .expect("a closed run with pending callbacks is a candidate");
+        let indices: BTreeSet<usize> = crate::recovery_entries(state)
+            .completion_callbacks
+            .iter()
             .map(|entry| entry.callback_index)
             .collect();
         assert_eq!(
@@ -3338,7 +5166,100 @@ mod tests {
         );
     }
 
-    fn activity_state(activity_id: &str) -> tokeira_kernel::ActivityState {
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        // Feature: recovery-index, Property 2: Paging returns every Candidate exactly once, in order
+        #[test]
+        fn property_candidate_paging_returns_every_candidate_once_in_order(
+            runs in proptest::collection::vec(any::<bool>(), 0..16),
+            limit in 1usize..6,
+        ) {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let shard_count = 2;
+                let store = InMemoryStore::with_shard_count(shard_count);
+                let mut expected = Vec::new();
+                for (index, needs_work) in runs.into_iter().enumerate() {
+                    let run_key = RunKey::new();
+                    let mut transition = start_transition(run_key);
+                    transition.next_state.workflow_id = WorkflowId(format!("wf-{index}"));
+                    if !needs_work {
+                        transition.next_state.pending_workflow_task = None;
+                    }
+                    let home = tokeira_types::execution_home_bundle(
+                        transition.next_state.namespace_id.0.as_bytes(),
+                        transition.next_state.workflow_id.0.as_bytes(),
+                        shard_count,
+                    );
+                    store
+                        .commit_transition(run_key, transition, WriteFence::Unfenced)
+                        .await
+                        .unwrap();
+                    if needs_work && home == ShardId(0) {
+                        expected.push(run_key);
+                    }
+                }
+                expected.sort();
+
+                let mut listed = Vec::new();
+                let mut cursor = None;
+                loop {
+                    let page = store
+                        .list_recovery_candidates_for_shard(ShardId(0), cursor.as_ref(), limit)
+                        .await
+                        .unwrap();
+                    prop_assert!(page.states.len() <= limit);
+                    listed.extend(page.states.iter().map(|state| state.run_key));
+                    match page.next {
+                        Some(next) => cursor = Some(next),
+                        None => break,
+                    }
+                }
+                prop_assert_eq!(listed, expected);
+                Ok::<(), proptest::test_runner::TestCaseError>(())
+            })?;
+        }
+
+        // Feature: recovery-index, Property 4: The stored flag matches the committed state
+        #[test]
+        fn property_a_run_is_listed_exactly_when_its_committed_state_needs_recovery(
+            flags in proptest::collection::vec(any::<bool>(), 1..6),
+        ) {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let store = InMemoryStore::with_shard_count(1);
+                let run_key = RunKey::new();
+                let base = sample_state(run_key);
+                for (index, needs_work) in flags.into_iter().enumerate() {
+                    let mut state = base.clone();
+                    state.transition_seq = TransitionSeq(index as u64 + 1);
+                    if !needs_work {
+                        state.pending_workflow_task = None;
+                    }
+                    let mut transition = start_transition(run_key);
+                    transition.expected_seq = TransitionSeq(index as u64);
+                    transition.next_state = state.clone();
+                    let result = store
+                        .commit_transition(run_key, transition, WriteFence::Unfenced)
+                        .await
+                        .unwrap();
+                    let applied = matches!(result, CommitResult::Applied { .. });
+                    prop_assert!(applied);
+
+                    let page = store
+                        .list_recovery_candidates_for_shard(ShardId(0), None, 10)
+                        .await
+                        .unwrap();
+                    let listed = page.states.iter().any(|listed| listed.run_key == run_key);
+                    prop_assert_eq!(listed, recovery_needed(&state));
+                }
+                Ok::<(), proptest::test_runner::TestCaseError>(())
+            })?;
+        }
+    }
+
+    pub(super) fn activity_state(activity_id: &str) -> tokeira_kernel::ActivityState {
         tokeira_kernel::ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
@@ -3352,8 +5273,8 @@ mod tests {
             task_queue: TaskQueueName("activity-q".into()),
             deployment: None,
             build_id: None,
-            input: tokeira_types::Payloads::default(),
-            header: None,
+            retired_input: Default::default(),
+            retired_header: Default::default(),
             last_failure: None,
             heartbeat_details: None,
             attempt: 2,
@@ -3363,12 +5284,13 @@ mod tests {
             start_to_close_timeout: Some(Duration::seconds(20)),
             heartbeat_timeout: Some(Duration::seconds(5)),
             scheduled_at: fixed_now(),
-            current_attempt_scheduled_at: None,
+            current_attempt_scheduled_at: Some(fixed_now()),
             started_at: None,
             started_event_id: None,
             pause_info: None,
             stamp: 0,
             priority: None,
+            last_heartbeat_at: None,
         }
     }
 
@@ -3405,7 +5327,6 @@ mod tests {
             .push(DispatchOp::EnqueueActivityTask {
                 queue: queue.clone(),
                 activity_id: "activity-1".to_owned(),
-                input: tokeira_types::Payloads::default(),
                 schedule_event_id: 7,
                 attempt,
                 dispatch_revision: 4,
@@ -3418,10 +5339,124 @@ mod tests {
                 priority: None,
             });
         store
-            .commit_transition(run_key, transition, ShardEpoch::ZERO)
+            .commit_transition(run_key, transition, WriteFence::Unfenced)
             .await
             .unwrap();
         (run_key, queue)
+    }
+
+    /// A cursor resumes the due-timer listing strictly after the row it
+    /// names, in `(fire_at, run_key, timer_id)` order, even once that row is
+    /// gone.
+    #[tokio::test]
+    async fn due_timer_listing_resumes_after_its_cursor() {
+        let store = InMemoryStore::default();
+        for (index, offset) in [0, 5, 0].into_iter().enumerate() {
+            let run_key = RunKey::new();
+            let mut transition = start_transition(run_key);
+            let timer = timer_state(
+                &format!("timer-{index}"),
+                fixed_now() + Duration::seconds(offset),
+            );
+            transition.timer_ops.push(TimerOp::Upsert(timer.clone()));
+            transition
+                .next_state
+                .timers
+                .insert(timer.timer_id.clone(), timer);
+            store
+                .commit_transition(run_key, transition, WriteFence::Unfenced)
+                .await
+                .unwrap();
+        }
+        let due_at = fixed_now() + Duration::seconds(10);
+
+        let all = store
+            .list_due_timers_for_shard(ShardId(0), due_at, None, 10)
+            .await
+            .unwrap();
+        let key = |timer: &DueTimer| (timer.fire_at, timer.run_key, timer.timer_id.clone());
+        assert_eq!(all.len(), 3);
+        assert!(all.windows(2).all(|pair| key(&pair[0]) < key(&pair[1])));
+
+        let mut paged = Vec::new();
+        let mut after: Option<DueTimer> = None;
+        loop {
+            let page = store
+                .list_due_timers_for_shard(ShardId(0), due_at, after.as_ref(), 1)
+                .await
+                .unwrap();
+            let Some(row) = page.into_iter().next() else {
+                break;
+            };
+            paged.push(row.clone());
+            after = Some(row);
+        }
+        assert_eq!(paged, all);
+
+        assert!(
+            store
+                .delete_due_timer_if_matches(&all[0], StaleTimer::RunClosed)
+                .await
+                .unwrap()
+        );
+        let rest = store
+            .list_due_timers_for_shard(ShardId(0), due_at, Some(&all[0]), 10)
+            .await
+            .unwrap();
+        assert_eq!(rest, all[1..]);
+    }
+
+    /// A cursor resumes the due activity-dispatch listing strictly after the
+    /// row it names, even once that row is pruned.
+    #[tokio::test]
+    async fn due_activity_dispatch_listing_resumes_after_its_cursor() {
+        let store = InMemoryStore::default();
+        for offset in [0, 5, 0] {
+            seed_dispatch_row(&store, fixed_now() + Duration::seconds(offset), 1, 0).await;
+        }
+        let due_at = fixed_now() + Duration::seconds(10);
+
+        let all = store
+            .list_due_dispatchable_activity_tasks_for_shard(ShardId(0), due_at, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(
+            all.windows(2)
+                .all(|pair| pair[0].dispatch_at <= pair[1].dispatch_at)
+        );
+
+        let mut paged = Vec::new();
+        let mut after: Option<DueActivityDispatch> = None;
+        loop {
+            let page = store
+                .list_due_dispatchable_activity_tasks_for_shard(
+                    ShardId(0),
+                    due_at,
+                    after.as_ref(),
+                    1,
+                )
+                .await
+                .unwrap();
+            let Some(row) = page.into_iter().next() else {
+                break;
+            };
+            paged.push(row.clone());
+            after = Some(row);
+        }
+        assert_eq!(paged, all);
+
+        assert!(
+            store
+                .delete_activity_dispatch_if_matches(&all[0].identity())
+                .await
+                .unwrap()
+        );
+        let rest = store
+            .list_due_dispatchable_activity_tasks_for_shard(ShardId(0), due_at, Some(&all[0]), 10)
+            .await
+            .unwrap();
+        assert_eq!(rest, all[1..]);
     }
 
     #[tokio::test]
@@ -3448,7 +5483,7 @@ mod tests {
         );
         assert!(
             store
-                .list_due_dispatchable_activity_tasks_for_shard(ShardId(0), fixed_now(), 10)
+                .list_due_dispatchable_activity_tasks_for_shard(ShardId(0), fixed_now(), None, 10)
                 .await
                 .unwrap()
                 .is_empty()
@@ -3464,9 +5499,9 @@ mod tests {
         assert_eq!(due[0].run_key, run_key);
         assert_eq!(due[0].attempt, 2);
         assert_eq!(due[0].stamp, 5);
-        assert_eq!(due[0].dispatch_revision, 4);
+        assert_eq!(due[0].dispatch_revision, 0);
         let due_for_shard = store
-            .list_due_dispatchable_activity_tasks_for_shard(ShardId(0), dispatch_at, 10)
+            .list_due_dispatchable_activity_tasks_for_shard(ShardId(0), dispatch_at, None, 10)
             .await
             .unwrap();
         assert_eq!(due_for_shard.len(), 1);
@@ -3497,7 +5532,7 @@ mod tests {
             .insert(updated.activity_id.clone(), updated.clone());
         update.activity_ops.push(ActivityOp::Upsert(updated));
         store
-            .commit_transition(run_key, update, ShardEpoch::ZERO)
+            .commit_transition(run_key, update, WriteFence::Unfenced)
             .await
             .unwrap();
 
@@ -3523,7 +5558,7 @@ mod tests {
         let first_due = fixed_now() + Duration::seconds(5);
         let (run_key, queue) = seed_dispatch_row(&store, first_due, 2, 5).await;
         let observed = store
-            .list_due_dispatchable_activity_tasks_for_shard(ShardId(0), first_due, 10)
+            .list_due_dispatchable_activity_tasks_for_shard(ShardId(0), first_due, None, 10)
             .await
             .unwrap()
             .remove(0)
@@ -3548,7 +5583,6 @@ mod tests {
         replace.dispatch_ops.push(DispatchOp::EnqueueActivityTask {
             queue: queue.clone(),
             activity_id: "activity-1".to_owned(),
-            input: tokeira_types::Payloads::default(),
             schedule_event_id: 7,
             attempt: 3,
             dispatch_revision: 4,
@@ -3561,7 +5595,7 @@ mod tests {
             priority: None,
         });
         store
-            .commit_transition(run_key, replace, ShardEpoch::ZERO)
+            .commit_transition(run_key, replace, WriteFence::Unfenced)
             .await
             .unwrap();
 
@@ -3575,7 +5609,7 @@ mod tests {
             "a superseded observation deletes nothing"
         );
         let current = store
-            .list_due_dispatchable_activity_tasks_for_shard(ShardId(0), replaced_due, 10)
+            .list_due_dispatchable_activity_tasks_for_shard(ShardId(0), replaced_due, None, 10)
             .await
             .unwrap()
             .remove(0);
@@ -3608,127 +5642,79 @@ mod tests {
     #[tokio::test]
     async fn started_activity_upsert_removes_dispatch_entry() {
         let store = InMemoryStore::default();
-        let run_key = RunKey::new();
-        let mut transition = start_transition(run_key);
-        let queue = QueueKey {
-            namespace_id: transition.next_state.namespace_id,
-            task_queue: TaskQueueName("queue".into()),
-            task_kind: TaskKind::Activity,
-            deployment: None,
-            build_id: None,
+        let (run_key, queue) = seed_dispatch_row(&store, fixed_now(), 1, 0).await;
+        assert_eq!(
+            store
+                .list_all_dispatchable_activity_tasks(&queue, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let LoadedRun::Existing(state) = store.load_run(run_key).await.unwrap() else {
+            panic!("seeded run")
         };
-        transition
-            .activity_ops
-            .push(ActivityOp::Upsert(activity_state("activity-1")));
-        transition
-            .dispatch_ops
-            .push(DispatchOp::EnqueueActivityTask {
-                queue: queue.clone(),
-                activity_id: "activity-1".to_owned(),
-                input: tokeira_types::Payloads::default(),
-                schedule_event_id: 7,
-                attempt: 1,
-                dispatch_revision: 0,
-                stamp: 0,
-                dispatch_at: OffsetDateTime::UNIX_EPOCH,
-                schedule_to_close_timeout: None,
-                schedule_to_start_timeout: None,
-                start_to_close_timeout: None,
-                heartbeat_timeout: None,
-                priority: None,
-            });
+        let mut transition = super::projection_accumulator_tests::following(&state);
+        let activity = transition
+            .next_state
+            .activities
+            .get_mut("activity-1")
+            .unwrap();
+        activity.started_at = Some(fixed_now());
+        activity.started_event_id = Some(9);
         store
-            .commit_transition(run_key, transition, ShardEpoch::ZERO)
+            .commit_transition(run_key, transition, WriteFence::Unfenced)
             .await
             .unwrap();
-
-        let mut started = activity_state("activity-1");
-        started.started_at = Some(fixed_now());
-        started.started_event_id = Some(9);
-        let mut started_transition = start_transition(run_key);
-        started_transition.expected_seq = TransitionSeq(1);
-        started_transition.next_state.transition_seq = TransitionSeq(2);
-        started_transition.next_state.namespace_id = queue.namespace_id;
-        started_transition
-            .activity_ops
-            .push(ActivityOp::Upsert(started));
-        store
-            .commit_transition(run_key, started_transition, ShardEpoch::ZERO)
-            .await
-            .unwrap();
-
-        let tasks = store
-            .list_all_dispatchable_activity_tasks(&queue, 10)
-            .await
-            .unwrap();
-        assert!(tasks.is_empty());
+        assert!(
+            store
+                .list_all_dispatchable_activity_tasks(&queue, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
     async fn still_dispatchable_activity_upsert_updates_existing_dispatch_entry() {
         let store = InMemoryStore::default();
-        let run_key = RunKey::new();
-        let mut transition = start_transition(run_key);
-        let old_queue = QueueKey {
-            namespace_id: transition.next_state.namespace_id,
-            task_queue: TaskQueueName("old-queue".into()),
-            task_kind: TaskKind::Activity,
-            deployment: None,
-            build_id: None,
+        let (run_key, queue) = seed_dispatch_row(&store, fixed_now(), 1, 0).await;
+        assert_eq!(
+            store
+                .list_all_dispatchable_activity_tasks(&queue, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let LoadedRun::Existing(state) = store.load_run(run_key).await.unwrap() else {
+            panic!("seeded run")
         };
-        transition
-            .activity_ops
-            .push(ActivityOp::Upsert(activity_state("activity-1")));
-        transition
-            .dispatch_ops
-            .push(DispatchOp::EnqueueActivityTask {
-                queue: old_queue.clone(),
-                activity_id: "activity-1".to_owned(),
-                input: tokeira_types::Payloads::default(),
-                schedule_event_id: 7,
-                attempt: 1,
-                dispatch_revision: 0,
-                stamp: 0,
-                dispatch_at: OffsetDateTime::UNIX_EPOCH,
-                schedule_to_close_timeout: None,
-                schedule_to_start_timeout: None,
-                start_to_close_timeout: None,
-                heartbeat_timeout: None,
-                priority: None,
-            });
+        let mut transition = super::projection_accumulator_tests::following(&state);
+        let activity = transition
+            .next_state
+            .activities
+            .get_mut("activity-1")
+            .unwrap();
+        activity.task_queue = TaskQueueName("new-queue".into());
+        activity.attempt = 2;
         store
-            .commit_transition(run_key, transition, ShardEpoch::ZERO)
+            .commit_transition(run_key, transition, WriteFence::Unfenced)
             .await
             .unwrap();
-
-        let mut updated = activity_state("activity-1");
-        updated.task_queue = TaskQueueName("new-queue".into());
-        updated.attempt = 2;
-        let mut update_transition = start_transition(run_key);
-        update_transition.expected_seq = TransitionSeq(1);
-        update_transition.next_state.transition_seq = TransitionSeq(2);
-        update_transition.next_state.namespace_id = old_queue.namespace_id;
-        update_transition
-            .activity_ops
-            .push(ActivityOp::Upsert(updated));
-        store
-            .commit_transition(run_key, update_transition, ShardEpoch::ZERO)
-            .await
-            .unwrap();
-
-        let new_queue = QueueKey {
-            task_queue: TaskQueueName("new-queue".into()),
-            ..old_queue.clone()
-        };
         assert!(
             store
-                .list_all_dispatchable_activity_tasks(&old_queue, 10)
+                .list_all_dispatchable_activity_tasks(&queue, 10)
                 .await
                 .unwrap()
                 .is_empty()
         );
+        let selected = QueueKey {
+            task_queue: TaskQueueName("new-queue".into()),
+            ..queue
+        };
         let tasks = store
-            .list_all_dispatchable_activity_tasks(&new_queue, 10)
+            .list_all_dispatchable_activity_tasks(&selected, 10)
             .await
             .unwrap();
         assert_eq!(tasks.len(), 1);
@@ -3738,182 +5724,137 @@ mod tests {
     #[tokio::test]
     async fn paused_activity_upsert_removes_dispatch_entry() {
         let store = InMemoryStore::default();
-        let run_key = RunKey::new();
-        let mut transition = start_transition(run_key);
-        let queue = QueueKey {
-            namespace_id: transition.next_state.namespace_id,
-            task_queue: TaskQueueName("queue".into()),
-            task_kind: TaskKind::Activity,
-            deployment: None,
-            build_id: None,
+        let (run_key, queue) = seed_dispatch_row(&store, fixed_now(), 1, 0).await;
+        assert_eq!(
+            store
+                .list_all_dispatchable_activity_tasks(&queue, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let LoadedRun::Existing(state) = store.load_run(run_key).await.unwrap() else {
+            panic!("seeded run")
         };
+        let mut transition = super::projection_accumulator_tests::following(&state);
         transition
-            .activity_ops
-            .push(ActivityOp::Upsert(activity_state("activity-1")));
-        transition
-            .dispatch_ops
-            .push(DispatchOp::EnqueueActivityTask {
-                queue: queue.clone(),
-                activity_id: "activity-1".to_owned(),
-                input: tokeira_types::Payloads::default(),
-                schedule_event_id: 7,
-                attempt: 1,
-                dispatch_revision: 0,
-                stamp: 0,
-                dispatch_at: OffsetDateTime::UNIX_EPOCH,
-                schedule_to_close_timeout: None,
-                schedule_to_start_timeout: None,
-                start_to_close_timeout: None,
-                heartbeat_timeout: None,
-                priority: None,
-            });
-        store
-            .commit_transition(run_key, transition, ShardEpoch::ZERO)
-            .await
-            .unwrap();
-
-        let mut paused = activity_state("activity-1");
-        paused.pause_info = Some(ActivityPauseInfo {
+            .next_state
+            .activities
+            .get_mut("activity-1")
+            .unwrap()
+            .pause_info = Some(ActivityPauseInfo {
             pause_time: fixed_now(),
-            identity: "tester".to_owned(),
-            reason: "maintenance".to_owned(),
+            identity: "tester".into(),
+            reason: "maintenance".into(),
             rule_id: None,
         });
-        let mut pause_transition = start_transition(run_key);
-        pause_transition.expected_seq = TransitionSeq(1);
-        pause_transition.next_state.transition_seq = TransitionSeq(2);
-        pause_transition.next_state.namespace_id = queue.namespace_id;
-        pause_transition
-            .activity_ops
-            .push(ActivityOp::Upsert(paused));
         store
-            .commit_transition(run_key, pause_transition, ShardEpoch::ZERO)
+            .commit_transition(run_key, transition, WriteFence::Unfenced)
             .await
             .unwrap();
-
-        let tasks = store
-            .list_all_dispatchable_activity_tasks(&queue, 10)
-            .await
-            .unwrap();
-        assert!(tasks.is_empty());
+        assert!(
+            store
+                .list_all_dispatchable_activity_tasks(&queue, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
     async fn workflow_pause_removes_activity_dispatch_entries_for_run() {
         let store = InMemoryStore::default();
-        let run_key = RunKey::new();
-        let mut transition = start_transition(run_key);
-        let queue = QueueKey {
-            namespace_id: transition.next_state.namespace_id,
-            task_queue: TaskQueueName("queue".into()),
-            task_kind: TaskKind::Activity,
-            deployment: None,
-            build_id: None,
+        let (run_key, queue) = seed_dispatch_row(&store, fixed_now(), 1, 0).await;
+        assert_eq!(
+            store
+                .list_all_dispatchable_activity_tasks(&queue, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let LoadedRun::Existing(state) = store.load_run(run_key).await.unwrap() else {
+            panic!("seeded run")
         };
-        for activity_id in ["activity-1", "activity-2"] {
-            transition
-                .activity_ops
-                .push(ActivityOp::Upsert(activity_state(activity_id)));
-            transition
-                .dispatch_ops
-                .push(DispatchOp::EnqueueActivityTask {
-                    queue: queue.clone(),
-                    activity_id: activity_id.to_owned(),
-                    input: tokeira_types::Payloads::default(),
-                    schedule_event_id: 7,
-                    attempt: 1,
-                    dispatch_revision: 0,
-                    stamp: 0,
-                    dispatch_at: OffsetDateTime::UNIX_EPOCH,
-                    schedule_to_close_timeout: None,
-                    schedule_to_start_timeout: None,
-                    start_to_close_timeout: None,
-                    heartbeat_timeout: None,
-                    priority: None,
-                });
-        }
-        store
-            .commit_transition(run_key, transition, ShardEpoch::ZERO)
-            .await
-            .unwrap();
-
-        let mut pause_transition = start_transition(run_key);
-        pause_transition.expected_seq = TransitionSeq(1);
-        pause_transition.next_state.transition_seq = TransitionSeq(2);
-        pause_transition.next_state.namespace_id = queue.namespace_id;
-        pause_transition.next_state.status = ExecutionStatus::Paused;
-        pause_transition.next_state.pause_info = Some(PauseInfo {
+        let mut transition = super::projection_accumulator_tests::following(&state);
+        let mut other = activity_state("activity-2");
+        other.task_queue = queue.task_queue.clone();
+        transition
+            .next_state
+            .activities
+            .insert(other.activity_id.clone(), other);
+        transition.next_state.status = ExecutionStatus::Paused;
+        transition.next_state.pause_info = Some(PauseInfo {
             pause_time: fixed_now(),
-            identity: "tester".to_owned(),
-            reason: "maintenance".to_owned(),
-            request_id: "pause-1".to_owned(),
+            identity: "tester".into(),
+            reason: "maintenance".into(),
+            request_id: "pause-1".into(),
         });
         store
-            .commit_transition(run_key, pause_transition, ShardEpoch::ZERO)
+            .commit_transition(run_key, transition, WriteFence::Unfenced)
             .await
             .unwrap();
-
-        let tasks = store
-            .list_all_dispatchable_activity_tasks(&queue, 10)
-            .await
-            .unwrap();
-        assert!(tasks.is_empty());
+        assert!(
+            store
+                .list_all_dispatchable_activity_tasks(&queue, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
     async fn unpaused_activity_reenqueue_restores_dispatch_entry() {
         let store = InMemoryStore::default();
-        let run_key = RunKey::new();
-        let mut transition = start_transition(run_key);
-        let queue = QueueKey {
-            namespace_id: transition.next_state.namespace_id,
-            task_queue: TaskQueueName("queue".into()),
-            task_kind: TaskKind::Activity,
-            deployment: None,
-            build_id: None,
+        let (run_key, queue) = seed_dispatch_row(&store, fixed_now(), 1, 0).await;
+        assert_eq!(
+            store
+                .list_all_dispatchable_activity_tasks(&queue, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let LoadedRun::Existing(state) = store.load_run(run_key).await.unwrap() else {
+            panic!("seeded run")
         };
-        let mut paused = activity_state("activity-1");
-        paused.pause_info = Some(ActivityPauseInfo {
+        let mut transition = super::projection_accumulator_tests::following(&state);
+        transition
+            .next_state
+            .activities
+            .get_mut("activity-1")
+            .unwrap()
+            .pause_info = Some(ActivityPauseInfo {
             pause_time: fixed_now(),
-            identity: "tester".to_owned(),
-            reason: "maintenance".to_owned(),
+            identity: "tester".into(),
+            reason: "maintenance".into(),
             rule_id: None,
         });
-        transition.activity_ops.push(ActivityOp::Upsert(paused));
         store
-            .commit_transition(run_key, transition, ShardEpoch::ZERO)
+            .commit_transition(run_key, transition, WriteFence::Unfenced)
             .await
             .unwrap();
-
-        let mut unpause_transition = start_transition(run_key);
-        unpause_transition.expected_seq = TransitionSeq(1);
-        unpause_transition.next_state.transition_seq = TransitionSeq(2);
-        unpause_transition.next_state.namespace_id = queue.namespace_id;
-        unpause_transition
-            .activity_ops
-            .push(ActivityOp::Upsert(activity_state("activity-1")));
-        unpause_transition
-            .dispatch_ops
-            .push(DispatchOp::EnqueueActivityTask {
-                queue: queue.clone(),
-                activity_id: "activity-1".to_owned(),
-                input: tokeira_types::Payloads::default(),
-                schedule_event_id: 7,
-                attempt: 1,
-                dispatch_revision: 0,
-                stamp: 0,
-                dispatch_at: OffsetDateTime::UNIX_EPOCH,
-                schedule_to_close_timeout: None,
-                schedule_to_start_timeout: None,
-                start_to_close_timeout: None,
-                heartbeat_timeout: None,
-                priority: None,
-            });
+        assert!(
+            store
+                .list_all_dispatchable_activity_tasks(&queue, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let LoadedRun::Existing(state) = store.load_run(run_key).await.unwrap() else {
+            panic!("paused activity")
+        };
+        let mut transition = super::projection_accumulator_tests::following(&state);
+        transition
+            .next_state
+            .activities
+            .get_mut("activity-1")
+            .unwrap()
+            .pause_info = None;
         store
-            .commit_transition(run_key, unpause_transition, ShardEpoch::ZERO)
+            .commit_transition(run_key, transition, WriteFence::Unfenced)
             .await
             .unwrap();
-
         let tasks = store
             .list_all_dispatchable_activity_tasks(&queue, 10)
             .await
@@ -3986,7 +5927,6 @@ mod tests {
                 transition.dispatch_ops.push(DispatchOp::EnqueueActivityTask {
                     queue: queue.clone(),
                     activity_id: activity_id.clone(),
-                    input: tokeira_types::Payloads::default(),
                     schedule_event_id: 42,
                     attempt: 3,
                     dispatch_revision: 0,
@@ -3999,7 +5939,13 @@ mod tests {
                     priority: None,
                 });
 
-                let result = store.commit_transition(run_key, transition, ShardEpoch::ZERO).await.unwrap();
+                let mut activity = activity_state(&activity_id);
+                activity.task_queue = queue.task_queue.clone();
+                activity.schedule_event_id = 42;
+                activity.attempt = 3;
+                activity.current_attempt_scheduled_at = Some(OffsetDateTime::UNIX_EPOCH);
+                transition.next_state.activities.insert(activity_id.clone(), activity);
+                let result = store.commit_transition(run_key, transition, WriteFence::Unfenced).await.unwrap();
                 assert!(matches!(result, CommitResult::Applied { .. }));
                 let tasks = store.list_all_dispatchable_activity_tasks(&queue, 10).await.unwrap();
                 assert_eq!(tasks.len(), 1);
@@ -4032,7 +5978,6 @@ mod tests {
                 transition.dispatch_ops.push(DispatchOp::EnqueueActivityTask {
                     queue: queue.clone(),
                     activity_id: activity_id.clone(),
-                    input: tokeira_types::Payloads::default(),
                     schedule_event_id: 42,
                     attempt: 3,
                     dispatch_revision: 0,
@@ -4045,7 +5990,7 @@ mod tests {
                     priority: None,
                 });
                 transition.activity_ops.push(ActivityOp::Upsert(activity_state(&activity_id)));
-                let _ = store.commit_transition(run_key, transition, ShardEpoch::ZERO).await.unwrap();
+                let _ = store.commit_transition(run_key, transition, WriteFence::Unfenced).await.unwrap();
 
                 let mut delete_transition = Transition {
                     expected_seq: TransitionSeq(1),
@@ -4056,12 +6001,15 @@ mod tests {
                     activity_ops: Default::default(),
                     timer_ops: Default::default(),
                     dispatch_ops: Default::default(),
+                    events_numbered_at_close: 0,
+                    workflow_task_heartbeat_timed_out: false,
+                    growth_limits: None,
                 };
                 delete_transition.next_state.transition_seq = TransitionSeq(2);
                 delete_transition
                     .activity_ops
                     .push(ActivityOp::Delete { activity_id: activity_id.clone() });
-                let _ = store.commit_transition(run_key, delete_transition, ShardEpoch::ZERO).await.unwrap();
+                let _ = store.commit_transition(run_key, delete_transition, WriteFence::Unfenced).await.unwrap();
 
                 let tasks = store.list_all_dispatchable_activity_tasks(&queue, 10).await.unwrap();
                 assert!(tasks.is_empty());
@@ -4087,7 +6035,6 @@ mod tests {
                 first.dispatch_ops.push(DispatchOp::EnqueueActivityTask {
                     queue: queue.clone(),
                     activity_id: activity_id.clone(),
-                    input: tokeira_types::Payloads::default(),
                     schedule_event_id: 42,
                     attempt: 3,
                     dispatch_revision: 0,
@@ -4100,7 +6047,7 @@ mod tests {
                     priority: None,
                 });
                 first.activity_ops.push(ActivityOp::Upsert(activity_state(&activity_id)));
-                let _ = store.commit_transition(run_key, first, ShardEpoch::ZERO).await.unwrap();
+                let _ = store.commit_transition(run_key, first, WriteFence::Unfenced).await.unwrap();
                 let before = store.list_all_dispatchable_activity_tasks(&queue, 10).await.unwrap();
 
                 store.inject_conflict(run_key, 1).await;
@@ -4113,13 +6060,15 @@ mod tests {
                     activity_ops: Default::default(),
                     timer_ops: Default::default(),
                     dispatch_ops: Default::default(),
+                    events_numbered_at_close: 0,
+                    workflow_task_heartbeat_timed_out: false,
+                    growth_limits: None,
                 };
                 conflict.next_state.namespace_id = queue.namespace_id;
                 conflict.next_state.transition_seq = TransitionSeq(2);
                 conflict.dispatch_ops.push(DispatchOp::EnqueueActivityTask {
                     queue: queue.clone(),
                     activity_id: "other".into(),
-                    input: tokeira_types::Payloads::default(),
                     schedule_event_id: 99,
                     attempt: 1,
                     dispatch_revision: 0,
@@ -4131,7 +6080,7 @@ mod tests {
                     heartbeat_timeout: None,
                     priority: None,
                 });
-                let result = store.commit_transition(run_key, conflict, ShardEpoch::ZERO).await.unwrap();
+                let result = store.commit_transition(run_key, conflict, WriteFence::Unfenced).await.unwrap();
                 assert!(matches!(result, CommitResult::Conflict { .. }));
 
                 let after = store.list_all_dispatchable_activity_tasks(&queue, 10).await.unwrap();
@@ -4154,8 +6103,7 @@ mod tests {
                     transition.dispatch_ops.push(DispatchOp::EnqueueActivityTask {
                         queue: if idx % 2 == 0 { activity_queue.clone() } else { other_queue.clone() },
                         activity_id: format!("a{idx}"),
-                        input: tokeira_types::Payloads::default(),
-                        schedule_event_id: idx as i64,
+                        schedule_event_id: idx as i64 + 1,
                         attempt: 1,
                         dispatch_revision: 0,
                         stamp: 0,
@@ -4166,7 +6114,7 @@ mod tests {
                     heartbeat_timeout: None,
                     priority: None,
                 });
-                    let _ = store.commit_transition(run_key, transition, ShardEpoch::ZERO).await.unwrap();
+                    let _ = store.commit_transition(run_key, transition, WriteFence::Unfenced).await.unwrap();
                 }
 
                 let tasks = store.list_all_dispatchable_activity_tasks(&activity_queue, limit).await.unwrap();
@@ -4283,10 +6231,10 @@ mod tests {
                 let run_key = RunKey::new();
                 store.inject_conflict(run_key, count).await;
                 for _ in 0..count {
-                    let result = store.commit_transition(run_key, start_transition(run_key), ShardEpoch::ZERO).await.unwrap();
+                    let result = store.commit_transition(run_key, start_transition(run_key), WriteFence::Unfenced).await.unwrap();
                     assert!(matches!(result, CommitResult::Conflict { .. }));
                 }
-                let result = store.commit_transition(run_key, start_transition(run_key), ShardEpoch::ZERO).await.unwrap();
+                let result = store.commit_transition(run_key, start_transition(run_key), WriteFence::Unfenced).await.unwrap();
                 assert!(matches!(result, CommitResult::Applied { .. }));
             });
         }
@@ -4316,7 +6264,7 @@ mod tests {
                         transition.next_state.workflow_id =
                             WorkflowId(format!("{prefix}-{index}"));
                         let result = store
-                            .commit_transition(run_key, transition, ShardEpoch::ZERO)
+                            .commit_transition(run_key, transition, WriteFence::Unfenced)
                             .await
                             .unwrap();
                         assert!(matches!(result, CommitResult::Applied { .. }));
@@ -4352,13 +6300,13 @@ mod tests {
                 let mut t1 = start_transition(run_key_1);
                 t1.next_state.namespace_id = namespace_id;
                 t1.next_state.workflow_id = workflow_id.clone();
-                let _ = store.commit_transition(run_key_1, t1, ShardEpoch::ZERO).await.unwrap();
+                let _ = store.commit_transition(run_key_1, t1, WriteFence::Unfenced).await.unwrap();
 
                 let run_key_2 = RunKey::new();
                 let mut t2 = start_transition(run_key_2);
                 t2.next_state.namespace_id = namespace_id;
                 t2.next_state.workflow_id = workflow_id;
-                let result = store.commit_transition(run_key_2, t2, ShardEpoch::ZERO).await.unwrap();
+                let result = store.commit_transition(run_key_2, t2, WriteFence::Unfenced).await.unwrap();
                 assert!(matches!(result, CommitResult::CurrentExecutionConflict { .. }));
             });
         }
@@ -4372,7 +6320,7 @@ mod tests {
                 let mut upsert = start_transition(run_key);
                 upsert.activity_ops.push(ActivityOp::Upsert(activity_state(&activity_id)));
                 upsert.timer_ops.push(TimerOp::Upsert(timer_state("timer-1", fixed_now())));
-                let _ = store.commit_transition(run_key, upsert, ShardEpoch::ZERO).await.unwrap();
+                let _ = store.commit_transition(run_key, upsert, WriteFence::Unfenced).await.unwrap();
                 assert_eq!(store.list_due_timers(fixed_now(), 10).await.unwrap().len(), 1);
 
                 let mut delete = Transition {
@@ -4384,11 +6332,14 @@ mod tests {
                     activity_ops: Default::default(),
                     timer_ops: Default::default(),
                     dispatch_ops: Default::default(),
+                    events_numbered_at_close: 0,
+                    workflow_task_heartbeat_timed_out: false,
+                    growth_limits: None,
                 };
                 delete.next_state.transition_seq = TransitionSeq(2);
                 delete.activity_ops.push(ActivityOp::Delete { activity_id });
                 delete.timer_ops.push(TimerOp::Delete { timer_id: "timer-1".into() });
-                let _ = store.commit_transition(run_key, delete, ShardEpoch::ZERO).await.unwrap();
+                let _ = store.commit_transition(run_key, delete, WriteFence::Unfenced).await.unwrap();
                 assert!(store.list_due_timers(fixed_now(), 10).await.unwrap().is_empty());
             });
         }
@@ -4408,7 +6359,7 @@ mod tests {
                 let mut open = start_transition(run_key_1);
                 open.next_state.namespace_id = namespace_id;
                 open.next_state.workflow_id = workflow_id.clone();
-                let _ = store.commit_transition(run_key_1, open, ShardEpoch::ZERO).await.unwrap();
+                let _ = store.commit_transition(run_key_1, open, WriteFence::Unfenced).await.unwrap();
 
                 let mut close = Transition {
                     expected_seq: TransitionSeq(1),
@@ -4419,6 +6370,9 @@ mod tests {
                     activity_ops: Default::default(),
                     timer_ops: Default::default(),
                     dispatch_ops: Default::default(),
+                    events_numbered_at_close: 0,
+                    workflow_task_heartbeat_timed_out: false,
+                    growth_limits: None,
                 };
                 close.next_state.namespace_id = namespace_id;
                 close.next_state.workflow_id = workflow_id.clone();
@@ -4426,18 +6380,18 @@ mod tests {
                 close.next_state.closed_at = Some(fixed_now());
                 close.next_state.pending_workflow_task = None;
                 close.next_state.transition_seq = TransitionSeq(2);
-                let _ = store.commit_transition(run_key_1, close, ShardEpoch::ZERO).await.unwrap();
+                let _ = store.commit_transition(run_key_1, close, WriteFence::Unfenced).await.unwrap();
 
                 let run_key_2 = RunKey::new();
                 let mut reopen = start_transition(run_key_2);
                 reopen.next_state.namespace_id = namespace_id;
                 reopen.next_state.workflow_id = workflow_id;
-                let result = store.commit_transition(run_key_2, reopen, ShardEpoch::ZERO).await.unwrap();
+                let result = store.commit_transition(run_key_2, reopen, WriteFence::Unfenced).await.unwrap();
                 assert!(matches!(result, CommitResult::Applied { .. }));
             });
         }
 
-        // Feature: storage-memory-fidelity, Property 11: Independent structures mirror WorkflowState maps
+        // Feature: storage-memory-fidelity, Property 11: Independent timer structure mirrors WorkflowState maps
         #[test]
         fn property_independent_structures_mirror_workflow_state(activity_id in arb_activity_id()) {
             let rt = tokio::runtime::Runtime::new().unwrap();
@@ -4453,21 +6407,14 @@ mod tests {
                 t1.timer_ops.push(TimerOp::Upsert(tmr.clone()));
                 t1.next_state.activities.insert(activity_id.clone(), act);
                 t1.next_state.timers.insert(timer_id.clone(), tmr);
-                let _ = store.commit_transition(run_key, t1, ShardEpoch::ZERO).await.unwrap();
+                let _ = store.commit_transition(run_key, t1, WriteFence::Unfenced).await.unwrap();
 
                 let inner = store.inner.lock().await;
                 for (rk, state) in &inner.runs {
-                    for (aid, act_state) in &state.activities {
-                        assert_eq!(inner.activity_state_table.get(&(*rk, aid.clone())), Some(act_state));
-                    }
-                    for (tid, tmr_state) in &state.timers {
-                        assert_eq!(inner.timer_bucket.get(&(*rk, tid.clone())), Some(tmr_state));
+                    for tmr_state in state.timers.values() {
+                        assert_eq!(inner.timer_bucket.get(&timer_position(*rk, inner.run_shard_map[rk], tmr_state)), Some(tmr_state));
                     }
                 }
-                assert_eq!(
-                    inner.activity_state_table.len(),
-                    inner.runs.values().map(|s| s.activities.len()).sum::<usize>()
-                );
                 assert_eq!(
                     inner.timer_bucket.len(),
                     inner.runs.values().map(|s| s.timers.len()).sum::<usize>()
@@ -4504,6 +6451,146 @@ mod tests {
                 assert_eq!(remaining.len(), first + second - drained.len().min(first + second));
             });
         }
+
+        // Feature: runtime-durable-backlog, Property 10: Backlog persistence is idempotent
+        #[test]
+        fn property_backlog_persistence_is_idempotent(
+            batches in proptest::collection::vec(
+                proptest::collection::vec((0usize..2, 0usize..2, 0usize..4, any::<u64>()), 0..6),
+                0..6,
+            ),
+        ) {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let store = InMemoryStore::default();
+                let workflow_queues =
+                    [sample_queue(TaskKind::Workflow), sample_queue(TaskKind::Workflow)];
+                let activity_queues =
+                    [sample_queue(TaskKind::Activity), sample_queue(TaskKind::Activity)];
+                let runs = [RunKey::new(), RunKey::new()];
+                let mut first = HashMap::new();
+                for batch in batches {
+                    let entries: Vec<_> = batch
+                        .into_iter()
+                        .map(|(queue, run, task, tie)| {
+                            let (queue, payload) = if task < 2 {
+                                (
+                                    workflow_queues[queue].clone(),
+                                    crate::api::BacklogPayload::Workflow {
+                                        logical_seq: LogicalTaskSeq(task as u64 + 1),
+                                    },
+                                )
+                            } else {
+                                (
+                                    activity_queues[queue].clone(),
+                                    crate::api::BacklogPayload::Activity {
+                                        activity_id: "a1".into(),
+                                        retired_input: Default::default(),
+                                        schedule_event_id: 7,
+                                        attempt: task as u32 - 1,
+                                        dispatch_revision: 0,
+                                        stamp: 0,
+                                    },
+                                )
+                            };
+                            BacklogEntry {
+                                run_key: runs[run],
+                                queue,
+                                payload,
+                                priority: None,
+                                scheduled_at: fixed_now(),
+                                // Outside the identity, so a duplicate differs from the
+                                // entry it duplicates.
+                                order: DeliveryOrder {
+                                    priority_key: 3,
+                                    fair_pass: 0,
+                                    insertion_tie: tie,
+                                },
+                            }
+                        })
+                        .collect();
+                    for entry in &entries {
+                        first.entry(entry.identity()).or_insert_with(|| entry.clone());
+                    }
+                    // Every call succeeds, duplicates included.
+                    store.persist_to_backlog(entries).await.unwrap();
+                }
+
+                // One entry per identity, and it is the first one persisted.
+                let mut stored = Vec::new();
+                for queue in workflow_queues.iter().chain(&activity_queues) {
+                    stored.extend(store.drain_backlog(queue, usize::MAX).await.unwrap());
+                }
+                assert_eq!(stored.len(), first.len());
+                for entry in &stored {
+                    assert_eq!(first.get(&entry.identity()), Some(entry));
+                }
+            });
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        // Feature: history-pagination, Property 1: Pages concatenate to the history
+        #[test]
+        fn property_history_pages_concatenate_to_the_history(
+            event_count in 0usize..=3_000,
+            limit in 1usize..=2_000,
+            start in 0usize..=3_000,
+        ) {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let store = InMemoryStore::default();
+                let run_key = RunKey::new();
+                let history: Vec<HistoryEvent> = (1..=event_count as i64)
+                    .map(|event_id| {
+                        history_event(
+                            event_id,
+                            fixed_now(),
+                            HistoryEventKind::WorkflowExecutionTerminated {
+                                reason: format!("event-{event_id}"),
+                                details: None,
+                                identity: "history-test".to_string(),
+                                links: Vec::new(),
+                            },
+                        )
+                    })
+                    .collect();
+                store.inner.lock().await.history.insert(run_key, history.clone());
+
+                // Pages from event 0, each after the previous page's last event.
+                let mut pages = Vec::new();
+                let mut cursor = 0;
+                loop {
+                    let page = store.read_history(run_key, cursor, limit).await.unwrap();
+                    assert!(page.len() <= limit);
+                    let short = page.len() < limit;
+                    if let Some(last) = page.last() {
+                        cursor = last.event_id;
+                    }
+                    pages.push(page);
+                    if short {
+                        break;
+                    }
+                }
+                let (last_page, full_pages) = pages.split_last().unwrap();
+                assert!(full_pages.iter().all(|page| page.len() == limit));
+                assert!(last_page.len() < limit);
+                let concatenated: Vec<HistoryEvent> = pages.concat();
+                assert_eq!(concatenated, history);
+
+                assert_eq!(store.read_history_to_end(run_key, 0).await.unwrap(), history);
+                let after = start.min(event_count);
+                assert_eq!(
+                    store
+                        .read_history_to_end(run_key, after as i64)
+                        .await
+                        .unwrap(),
+                    history[after..].to_vec()
+                );
+            });
+        }
     }
 
     #[tokio::test]
@@ -4517,7 +6604,7 @@ mod tests {
         t1.next_state.namespace_id = namespace_id;
         t1.next_state.workflow_id = workflow_id.clone();
         let _ = store
-            .commit_transition(run_key_1, t1, ShardEpoch::ZERO)
+            .commit_transition(run_key_1, t1, WriteFence::Unfenced)
             .await
             .unwrap();
 
@@ -4526,7 +6613,7 @@ mod tests {
         t2.next_state.namespace_id = namespace_id;
         t2.next_state.workflow_id = workflow_id;
         let result = store
-            .commit_transition(run_key_2, t2, ShardEpoch::ZERO)
+            .commit_transition(run_key_2, t2, WriteFence::Unfenced)
             .await
             .unwrap();
         assert!(matches!(
@@ -4550,7 +6637,7 @@ mod tests {
         open.next_state.namespace_id = namespace_id;
         open.next_state.workflow_id = workflow_id.clone();
         let _ = store
-            .commit_transition(run_key_1, open, ShardEpoch::ZERO)
+            .commit_transition(run_key_1, open, WriteFence::Unfenced)
             .await
             .unwrap();
 
@@ -4563,6 +6650,9 @@ mod tests {
             activity_ops: Default::default(),
             timer_ops: Default::default(),
             dispatch_ops: Default::default(),
+            events_numbered_at_close: 0,
+            workflow_task_heartbeat_timed_out: false,
+            growth_limits: None,
         };
         close.next_state.namespace_id = namespace_id;
         close.next_state.workflow_id = workflow_id.clone();
@@ -4571,7 +6661,7 @@ mod tests {
         close.next_state.pending_workflow_task = None;
         close.next_state.transition_seq = TransitionSeq(2);
         let _ = store
-            .commit_transition(run_key_1, close, ShardEpoch::ZERO)
+            .commit_transition(run_key_1, close, WriteFence::Unfenced)
             .await
             .unwrap();
 
@@ -4580,7 +6670,7 @@ mod tests {
         reopen.next_state.namespace_id = namespace_id;
         reopen.next_state.workflow_id = workflow_id;
         let result = store
-            .commit_transition(run_key_2, reopen, ShardEpoch::ZERO)
+            .commit_transition(run_key_2, reopen, WriteFence::Unfenced)
             .await
             .unwrap();
         assert!(matches!(result, CommitResult::Applied { .. }));
@@ -4595,12 +6685,65 @@ mod tests {
             .timer_ops
             .push(TimerOp::Upsert(timer_state("timer-1", fixed_now())));
         let _ = store
-            .commit_transition(run_key, transition, ShardEpoch::ZERO)
+            .commit_transition(run_key, transition, WriteFence::Unfenced)
             .await
             .unwrap();
         let due = store.list_due_timers(fixed_now(), 10).await.unwrap();
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].timer_id, "timer-1");
+    }
+
+    #[tokio::test]
+    async fn delete_due_timer_if_matches_spares_a_replacement_row() {
+        let store = InMemoryStore::default();
+        let run_key = RunKey::new();
+        let mut transition = start_transition(run_key);
+        transition
+            .timer_ops
+            .push(TimerOp::Upsert(timer_state("timer-1", fixed_now())));
+        let _ = store
+            .commit_transition(run_key, transition, WriteFence::Unfenced)
+            .await
+            .unwrap();
+        let read = store
+            .list_due_timers(fixed_now(), 10)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(read.fire_at, fixed_now());
+
+        let replacement = DueTimer {
+            fire_at: fixed_now() + Duration::seconds(5),
+            ..read.clone()
+        };
+        {
+            let mut inner = store.inner.lock().await;
+            inner.timer_bucket.retain(|key, _| key.run_key != run_key);
+            let timer = timer_state("timer-1", replacement.fire_at);
+            inner
+                .timer_bucket
+                .insert(timer_position(run_key, ShardId(0), &timer), timer);
+        }
+
+        assert!(
+            !store
+                .delete_due_timer_if_matches(&read, StaleTimer::RunClosed)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .delete_due_timer_if_matches(&replacement, StaleTimer::RunClosed)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .list_due_timers(fixed_now() + Duration::minutes(1), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -4629,11 +6772,11 @@ mod tests {
         store.inject_conflict(run_key, 3).await;
         store.inject_conflict(run_key, 1).await;
         let first = store
-            .commit_transition(run_key, start_transition(run_key), ShardEpoch::ZERO)
+            .commit_transition(run_key, start_transition(run_key), WriteFence::Unfenced)
             .await
             .unwrap();
         let second = store
-            .commit_transition(run_key, start_transition(run_key), ShardEpoch::ZERO)
+            .commit_transition(run_key, start_transition(run_key), WriteFence::Unfenced)
             .await
             .unwrap();
         assert!(matches!(first, CommitResult::Conflict { .. }));
@@ -4665,7 +6808,7 @@ mod tests {
                     queue: queue.clone(),
                     payload: crate::api::BacklogPayload::Activity {
                         activity_id: "a1".into(),
-                        input: tokeira_types::Payloads::default(),
+                        retired_input: Default::default(),
                         schedule_event_id: 7,
                         attempt: 1,
                         dispatch_revision: 0,
@@ -4714,7 +6857,6 @@ mod tests {
             .push(DispatchOp::EnqueueActivityTask {
                 queue: sample_queue(TaskKind::Activity),
                 activity_id: "a1".into(),
-                input: tokeira_types::Payloads::default(),
                 schedule_event_id: 3,
                 attempt: 1,
                 dispatch_revision: 0,
@@ -4727,7 +6869,7 @@ mod tests {
                 priority: None,
             });
         let _ = store
-            .commit_transition(run_key, transition, ShardEpoch::ZERO)
+            .commit_transition(run_key, transition, WriteFence::Unfenced)
             .await
             .unwrap();
         assert!(
@@ -4761,7 +6903,6 @@ mod tests {
                 build_id: None,
             },
             activity_id: "a1".into(),
-            input: tokeira_types::Payloads::default(),
             schedule_event_id: 3,
             attempt: 1,
             dispatch_revision: 0,
@@ -4777,7 +6918,7 @@ mod tests {
             .activity_ops
             .push(ActivityOp::Upsert(activity_state("a1")));
         let _ = store
-            .commit_transition(run_key, first, ShardEpoch::ZERO)
+            .commit_transition(run_key, first, WriteFence::Unfenced)
             .await
             .unwrap();
 
@@ -4795,6 +6936,9 @@ mod tests {
             activity_ops: Default::default(),
             timer_ops: Default::default(),
             dispatch_ops: Default::default(),
+            events_numbered_at_close: 0,
+            workflow_task_heartbeat_timed_out: false,
+            growth_limits: None,
         };
         duplicate.next_state.namespace_id = namespace_id;
         duplicate.next_state.workflow_id = workflow_id;
@@ -4807,7 +6951,7 @@ mod tests {
             request_id: RequestId("req-1".into()),
         });
         let result = store
-            .commit_transition(run_key, duplicate, ShardEpoch::ZERO)
+            .commit_transition(run_key, duplicate, WriteFence::Unfenced)
             .await
             .unwrap();
         assert!(matches!(result, CommitResult::Duplicate));
@@ -4954,9 +7098,23 @@ mod tests {
         // resetworkflow/api.go:119) — the reset WFT is still STARTED and the
         // activity/timer it commanded (events 5/6) never happened on this
         // branch.
-        RunRepository::materialize_reset_successor(&store, base_run_key, 4, successor_run_id)
-            .await
-            .unwrap();
+        let expected = RunRepository::find_latest_run(
+            &store,
+            base_state.namespace_id,
+            &base_state.workflow_id,
+        )
+        .await
+        .unwrap();
+        RunRepository::materialize_reset_successor(
+            &store,
+            base_run_key,
+            4,
+            successor_run_id,
+            expected,
+            WriteFence::Unfenced,
+        )
+        .await
+        .unwrap();
 
         let LoadedRun::Existing(successor) = RunRepository::load_run(&store, successor_run_key)
             .await
@@ -5045,10 +7203,16 @@ mod tests {
         )
         .await;
 
-        let err =
-            RunRepository::materialize_reset_successor(&store, base_run_key, 99, RunId::new())
-                .await
-                .unwrap_err();
+        let err = RunRepository::materialize_reset_successor(
+            &store,
+            base_run_key,
+            99,
+            RunId::new(),
+            Some(base_run_key),
+            WriteFence::Unfenced,
+        )
+        .await
+        .unwrap_err();
 
         assert!(err.to_string().contains("outside committed history"));
     }
@@ -5128,9 +7292,23 @@ mod tests {
         )
         .await;
 
-        RunRepository::materialize_reset_successor(&store, base_run_key, 2, successor_run_id)
-            .await
-            .unwrap();
+        let expected = RunRepository::find_latest_run(
+            &store,
+            base_state.namespace_id,
+            &base_state.workflow_id,
+        )
+        .await
+        .unwrap();
+        RunRepository::materialize_reset_successor(
+            &store,
+            base_run_key,
+            2,
+            successor_run_id,
+            expected,
+            WriteFence::Unfenced,
+        )
+        .await
+        .unwrap();
 
         let resolved = RunRepository::resolve_execution(
             &store,
@@ -5235,11 +7413,19 @@ mod tests {
                 .await;
 
                 // Exclusive cut: forking at event 2 keeps only the start event.
+                let expected = RunRepository::find_latest_run(
+                    &store,
+                    base_state.namespace_id,
+                    &base_state.workflow_id,
+                )
+                .await
+                .unwrap();
                 RunRepository::materialize_reset_successor(
                     &store,
                     base_run_key,
                     2,
                     successor_run_id,
+                    expected, WriteFence::Unfenced,
                 )
                 .await
                 .unwrap();
@@ -5319,13 +7505,20 @@ mod tests {
                 ));
 
                 let run_key = RunKey::new();
-                // First commit with correct epoch
+                let fence = |epoch| {
+                    WriteFence::Lease(crate::ExecutionHomeFence {
+                        home: shard_id,
+                        owner: "owner".into(),
+                        epoch,
+                    })
+                };
+                // First commit with the correct fence
                 let t = start_transition(run_key);
                 let result = store
                     .commit_transition(
                         run_key,
                         t,
-                        current_epoch,
+                        fence(current_epoch),
                     )
                     .await
                     .unwrap();
@@ -5347,21 +7540,24 @@ mod tests {
                         activity_ops: Default::default(),
                         timer_ops: Default::default(),
                         dispatch_ops: Default::default(),
+                        events_numbered_at_close: 0,
+                        workflow_task_heartbeat_timed_out: false,
+                        growth_limits: None,
                     };
                     t2.next_state.transition_seq =
                         TransitionSeq(2);
-                    let result = store
+                    let error = store
                         .commit_transition(
                             run_key,
                             t2,
-                            stale,
+                            fence(stale),
                         )
                         .await
-                        .unwrap();
-                    assert!(matches!(
-                        result,
-                        CommitResult::Conflict { .. }
-                    ));
+                        .expect_err("a stale fence must not commit");
+                    assert!(
+                        error.downcast_ref::<LeaseFenceLost>().is_some(),
+                        "{error:?}"
+                    );
                 }
             });
         }
@@ -5385,15 +7581,13 @@ mod tests {
 
                 for idx in 0..run_count {
                     let run_key = RunKey::new();
-                    let shard_id = ShardId(
-                        (run_key.0.as_u128() as u32) % shard_count,
-                    );
-                    run_shards.push((run_key, shard_id));
-
                     let mut t = start_transition(run_key);
                     t.next_state.namespace_id = ns;
                     t.next_state.workflow_id =
                         WorkflowId(format!("wf-{idx}"));
+                    let shard_id = tokeira_types::execution_home_bundle(
+                        t.next_state.namespace_id.0.as_bytes(), t.next_state.workflow_id.0.as_bytes(), shard_count);
+                    run_shards.push((run_key, shard_id));
                     t.next_state.workflow_execution_timeout =
                         Some(Duration::minutes(5));
                     t.next_state.workflow_run_timeout =
@@ -5409,15 +7603,14 @@ mod tests {
                         retry_last_worker_identity: None,
                         activity_id: act_id.clone(),
                         activity_type: "activity-type".into(),
-                        schedule_event_id: idx as i64,
+                        schedule_event_id: idx as i64 + 1,
                         task_queue: TaskQueueName(
                             "q".into(),
                         ),
                         deployment: None,
                         build_id: None,
-                        input:
-                            tokeira_types::Payloads::default(),
-                        header: None,
+                        retired_input: Default::default(),
+                        retired_header: Default::default(),
                         last_failure: None,
                         heartbeat_details: None,
                         attempt: 1,
@@ -5429,12 +7622,13 @@ mod tests {
                         start_to_close_timeout: None,
                         heartbeat_timeout: None,
                         scheduled_at: fixed_now(),
-                        current_attempt_scheduled_at: None,
+                        current_attempt_scheduled_at: Some(fixed_now()),
                         started_at: None,
                         started_event_id: None,
                         pause_info: None,
                         stamp: 0,
                         priority: None,
+                        last_heartbeat_at: None,
                     };
                     t.activity_ops.push(
                         tokeira_kernel::ActivityOp::Upsert(
@@ -5472,8 +7666,6 @@ mod tests {
                         DispatchOp::EnqueueActivityTask {
                             queue,
                             activity_id: act_id,
-                            input:
-                                tokeira_types::Payloads::default(),
                             schedule_event_id: idx as i64,
                             attempt: 1,
                             dispatch_revision: 0,
@@ -5493,7 +7685,7 @@ mod tests {
                         .commit_transition(
                             run_key,
                             t,
-                            ShardEpoch::ZERO,
+                            WriteFence::Unfenced,
                         )
                         .await
                         .unwrap();
@@ -5512,13 +7704,26 @@ mod tests {
                             .map(|(rk, _)| *rk)
                             .collect();
 
-                    let wf_tasks = store
-                        .list_dispatchable_workflow_tasks_for_shard(
+                    let candidates = store
+                        .list_recovery_candidates_for_shard(
                             sid,
+                            None,
                             usize::MAX,
                         )
                         .await
                         .unwrap();
+                    assert!(candidates.next.is_none());
+                    let entries: Vec<_> = candidates
+                        .states
+                        .iter()
+                        .map(crate::recovery_entries)
+                        .collect();
+                    let wf_tasks: Vec<_> = entries
+                        .iter()
+                        .filter_map(|entries| {
+                            entries.dispatchable_workflow_task.as_ref()
+                        })
+                        .collect();
                     assert_eq!(
                         wf_tasks.len(),
                         expected_runs.len(),
@@ -5534,6 +7739,7 @@ mod tests {
                         .list_due_dispatchable_activity_tasks_for_shard(
                             sid,
                             OffsetDateTime::now_utc(),
+                            None,
                             usize::MAX,
                         )
                         .await
@@ -5553,6 +7759,7 @@ mod tests {
                         .list_due_timers_for_shard(
                             sid,
                             fixed_now(),
+                            None,
                             usize::MAX,
                         )
                         .await
@@ -5568,13 +7775,10 @@ mod tests {
                         );
                     }
 
-                    let wf_timeouts = store
-                        .list_runs_with_workflow_timeouts_for_shard(
-                            sid,
-                            usize::MAX,
-                        )
-                        .await
-                        .unwrap();
+                    let wf_timeouts: Vec<_> = entries
+                        .iter()
+                        .filter_map(|entries| entries.workflow_timeout.as_ref())
+                        .collect();
                     assert_eq!(
                         wf_timeouts.len(),
                         expected_runs.len(),
@@ -5586,13 +7790,10 @@ mod tests {
                         );
                     }
 
-                    let activities = store
-                        .list_open_activities_for_shard(
-                            sid,
-                            usize::MAX,
-                        )
-                        .await
-                        .unwrap();
+                    let activities: Vec<_> = entries
+                        .iter()
+                        .flat_map(|entries| entries.activities.iter())
+                        .collect();
                     assert_eq!(
                         activities.len(),
                         expected_runs.len(),
@@ -5621,7 +7822,7 @@ mod tests {
         start.next_state.run_id = run_id;
         let mut closed_state = start.next_state.clone();
         store
-            .commit_transition(run_key, start, ShardEpoch::ZERO)
+            .commit_transition(run_key, start, WriteFence::Unfenced)
             .await
             .unwrap();
 
@@ -5638,9 +7839,12 @@ mod tests {
             activity_ops: Default::default(),
             timer_ops: Default::default(),
             dispatch_ops: Default::default(),
+            events_numbered_at_close: 0,
+            workflow_task_heartbeat_timed_out: false,
+            growth_limits: None,
         };
         store
-            .commit_transition(run_key, close, ShardEpoch::ZERO)
+            .commit_transition(run_key, close, WriteFence::Unfenced)
             .await
             .unwrap();
     }
@@ -5709,7 +7913,6 @@ mod tests {
                     transition.dispatch_ops.push(DispatchOp::EnqueueActivityTask {
                         queue: activity_queue.clone(),
                         activity_id,
-                        input: tokeira_types::Payloads::default(),
                         schedule_event_id: index as i64 + 1,
                         attempt: 1,
                         dispatch_revision: 0,
@@ -5723,7 +7926,7 @@ mod tests {
                     });
                 }
                 let commit = store
-                    .commit_transition(run_key, transition, ShardEpoch::ZERO)
+                    .commit_transition(run_key, transition, WriteFence::Unfenced)
                     .await
                     .unwrap();
                 prop_assert!(
@@ -5739,7 +7942,7 @@ mod tests {
                                 queue: activity_queue.clone(),
                                 payload: crate::api::BacklogPayload::Activity {
                                     activity_id: format!("backlog-{index}"),
-                                    input: tokeira_types::Payloads::default(),
+                                    retired_input: Default::default(),
                                     schedule_event_id: index as i64 + 1,
                                     attempt: 1,
                                     dispatch_revision: 0,
@@ -5757,6 +7960,21 @@ mod tests {
                     )
                     .await
                     .unwrap();
+                {
+                    let mut inner = store.inner.lock().await;
+                    for index in 0..side_row_count {
+                        let id = format!("activity-{index}");
+                        inner.activity_dispatch.insert((run_key, id.clone()), ActivityDispatchEntry {
+                            key: crate::activity_dispatch_key(run_key, &id), execution_home: ShardId(0), queue_key: None,
+                            task: DispatchableActivityTask {
+                                run_key, queue: activity_queue.clone(), activity_id: id, schedule_event_id: index as i64 + 1,
+                                attempt: 1, dispatch_revision: 0, stamp: 0, priority: None, order: None,
+                            },
+                            dispatch_at: fixed_now(), schedule_to_close_timeout: None, schedule_to_start_timeout: None,
+                            start_to_close_timeout: None, heartbeat_timeout: None,
+                        });
+                    }
+                }
                 store.inject_conflict(run_key, 1).await;
 
                 {
@@ -5772,17 +7990,9 @@ mod tests {
                     );
                     prop_assert_eq!(
                         inner
-                            .activity_state_table
-                            .keys()
-                            .filter(|(candidate, _)| *candidate == run_key)
-                            .count(),
-                        side_row_count,
-                    );
-                    prop_assert_eq!(
-                        inner
                             .timer_bucket
                             .keys()
-                            .filter(|(candidate, _)| *candidate == run_key)
+                            .filter(|key| key.run_key == run_key)
                             .count(),
                         side_row_count,
                     );
@@ -5812,7 +8022,7 @@ mod tests {
                             expected_seq: TransitionSeq(1),
                             deleted_at: fixed_now() + Duration::seconds(1),
                         },
-                        ShardEpoch::ZERO,
+                        WriteFence::Unfenced,
                     )
                     .await
                     .unwrap();
@@ -5828,11 +8038,14 @@ mod tests {
                 prop_assert!(tombstone.context.memo.0.is_empty());
                 prop_assert!(tombstone.context.search_attributes.0.is_empty());
 
+                // The first transaction leaves the run unreachable and recorded;
+                // its purge removes the rest (`bounded-bulk-writes`).
                 prop_assert!(matches!(
                     store.load_run(run_key).await.unwrap(),
                     LoadedRun::Absent
                 ));
-                prop_assert!(store.read_history(run_key, 0, usize::MAX).await.unwrap().is_empty());
+                store.purge_run(run_key).await.unwrap();
+                prop_assert!(store.read_history_to_end(run_key, 0).await.unwrap().is_empty());
                 prop_assert_eq!(
                     store
                         .resolve_execution(&ExecutionRef {
@@ -5852,11 +8065,11 @@ mod tests {
                 prop_assert!(!inner.run_shard_map.contains_key(&run_key));
                 prop_assert!(!inner.conflict_injections.contains_key(&run_key));
                 prop_assert!(inner.request_dedupe.values().all(|record| record.run_key != run_key));
-                prop_assert!(inner.activity_state_table.keys().all(|(candidate, _)| *candidate != run_key));
-                prop_assert!(inner.timer_bucket.keys().all(|(candidate, _)| *candidate != run_key));
+                prop_assert!(inner.timer_bucket.keys().all(|key| key.run_key != run_key));
                 prop_assert!(inner.activity_dispatch.keys().all(|(candidate, _)| *candidate != run_key));
                 prop_assert!(inner.dispatch_backlog.iter().all(|entry| entry.run_key != run_key));
-                prop_assert_eq!(inner.projection_log.last(), Some(&tombstone));
+                prop_assert!(!inner.bulk_writes.contains_key(&run_key));
+                prop_assert_eq!(inner.latest_image(run_key), Some(&tombstone));
                 Ok(())
             })?;
         }
@@ -5924,7 +8137,7 @@ mod tests {
                     start.next_state.workflow_id = workflow_id.clone();
                     start.next_state.run_id = run_id;
                     let result = store
-                        .commit_transition(run_key, start, ShardEpoch::ZERO)
+                        .commit_transition(run_key, start, WriteFence::Unfenced)
                         .await
                         .unwrap();
                     prop_assert!(
@@ -5944,7 +8157,7 @@ mod tests {
                             expected_seq: TransitionSeq(2),
                             deleted_at: fixed_now(),
                         },
-                        ShardEpoch::ZERO,
+                        WriteFence::Unfenced,
                     )
                     .await
                     .unwrap();
@@ -6344,7 +8557,6 @@ mod tests {
                         build_id: None,
                     },
                     activity_id: "activity-1".to_owned(),
-                    input: tokeira_types::Payloads::default(),
                     schedule_event_id: 7,
                     attempt: 1,
                     dispatch_revision: 0,
@@ -6374,7 +8586,7 @@ mod tests {
                         .commit_transition(
                             run_key,
                             seeded_start_transition(run_key, op),
-                            ShardEpoch::ZERO,
+                            WriteFence::Unfenced,
                         )
                         .await
                         .unwrap();
@@ -6433,6 +8645,230 @@ mod tests {
                         .unwrap();
                 }
             }
+        }
+    }
+
+    /// Commit one run per entry of `runs`, each holding the listed activities
+    /// with their optional heartbeat times (seconds after `fixed_now`).
+    async fn store_with_heartbeat_times(
+        runs: &[BTreeMap<String, Option<i64>>],
+    ) -> (
+        InMemoryStore,
+        Vec<(RunKey, BTreeMap<String, Option<OffsetDateTime>>)>,
+    ) {
+        let store = InMemoryStore::default();
+        let mut expected = Vec::new();
+        for activities in runs {
+            let run_key = RunKey::new();
+            let mut transition = start_transition(run_key);
+            let mut times = BTreeMap::new();
+            for (activity_id, offset) in activities {
+                let mut activity = activity_state(activity_id);
+                activity.last_heartbeat_at =
+                    offset.map(|offset| fixed_now() + Duration::nanoseconds(offset));
+                times.insert(activity_id.clone(), activity.last_heartbeat_at);
+                transition
+                    .next_state
+                    .activities
+                    .insert(activity_id.clone(), activity.clone());
+                transition.activity_ops.push(ActivityOp::Upsert(activity));
+            }
+            store
+                .commit_transition(run_key, transition, WriteFence::Unfenced)
+                .await
+                .unwrap();
+            expected.push((run_key, times));
+        }
+        (store, expected)
+    }
+
+    /// The bytes after a snapshot's document.
+    fn snapshot_trailer(snapshot: &[u8]) -> &[u8] {
+        let (_, rest) = postcard::take_from_bytes::<u32>(snapshot).unwrap();
+        let (_, trailer) = postcard::take_from_bytes::<SnapshotDoc>(rest).unwrap();
+        trailer
+    }
+
+    fn framed_snapshot_extension(magic: u32, sections: &[ExtensionSection]) -> Vec<u8> {
+        postcard::to_allocvec(&(magic, sections)).unwrap()
+    }
+
+    fn run_state_section(runs: &[(RunKey, Vec<u8>)]) -> ExtensionSection {
+        ExtensionSection {
+            tag: RUN_STATE_EXTENSION_SECTION,
+            payload: postcard::to_allocvec(&runs).unwrap(),
+        }
+    }
+
+    /// One way to make the bytes after a snapshot's document not a well-formed
+    /// snapshot extension.
+    #[derive(Clone, Debug)]
+    enum MalformedSnapshotExtension {
+        WrongMagic(u32),
+        Truncated(prop::sample::Index),
+        Trailing(Vec<u8>),
+        RepeatedTag,
+        UnknownRun,
+        RunListedTwice,
+        BadRunExtension(Vec<u8>),
+    }
+
+    fn arb_malformed_snapshot_extension() -> impl Strategy<Value = MalformedSnapshotExtension> {
+        prop_oneof![
+            any::<u32>()
+                .prop_filter("not the magic", |magic| *magic != SNAPSHOT_EXTENSION_MAGIC)
+                .prop_map(MalformedSnapshotExtension::WrongMagic),
+            any::<prop::sample::Index>().prop_map(MalformedSnapshotExtension::Truncated),
+            prop::collection::vec(any::<u8>(), 1..8).prop_map(MalformedSnapshotExtension::Trailing),
+            Just(MalformedSnapshotExtension::RepeatedTag),
+            Just(MalformedSnapshotExtension::UnknownRun),
+            Just(MalformedSnapshotExtension::RunListedTwice),
+            // Never a valid state extension: empty, or not opened by its magic.
+            prop::collection::vec(any::<u8>(), 0..8)
+                .prop_filter("not the state extension magic", |bytes| {
+                    !matches!(
+                        postcard::take_from_bytes::<u32>(bytes),
+                        Ok((magic, _)) if magic == crate::codec::WORKFLOW_STATE_EXTENSION_MAGIC
+                    )
+                })
+                .prop_map(MalformedSnapshotExtension::BadRunExtension),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        // Feature: activity-heartbeat-time, Property 9: Snapshots carry the times and
+        // stay compatible
+        #[test]
+        fn property_snapshots_carry_heartbeat_times(
+            runs in prop::collection::vec(
+                prop::collection::btree_map(
+                    "[a-z]{1,6}",
+                    prop::option::of(-1_000_000_000_000i64..1_000_000_000_000),
+                    0..4,
+                ),
+                0..4,
+            ),
+        ) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let (store, expected) = store_with_heartbeat_times(&runs).await;
+                let snapshot = store.snapshot().await.unwrap();
+                let restored = InMemoryStore::from_snapshot(&snapshot).unwrap();
+                for (run_key, times) in &expected {
+                    let LoadedRun::Existing(state) = restored.load_run(*run_key).await.unwrap()
+                    else {
+                        panic!("restored run {run_key:?} is missing");
+                    };
+                    for (activity_id, time) in times {
+                        prop_assert_eq!(state.activities[activity_id].last_heartbeat_at, *time);
+                    }
+                }
+                prop_assert_eq!(&restored.snapshot().await.unwrap(), &snapshot);
+                // Ready runs carry tag 3 even without heartbeat times; an empty
+                // store still needs no snapshot extension.
+                prop_assert_eq!(snapshot_trailer(&snapshot).is_empty(), expected.is_empty());
+                Ok(())
+            })?;
+        }
+
+        // Feature: activity-heartbeat-time, Property 10: Malformed snapshot
+        // extensions are rejected
+        #[test]
+        fn property_malformed_snapshot_extensions_are_rejected(
+            malformed in arb_malformed_snapshot_extension(),
+            // Tags 1–5 hold run state, bulk writes, physical placement, the earlier
+            // namespace records and the namespace documents.
+            unknown_tag in (NAMESPACE_DOCUMENT_SECTION + 1)..64,
+        ) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let runs = [BTreeMap::from([("a".to_owned(), Some(5))])];
+                let (store, expected) = store_with_heartbeat_times(&runs).await;
+                let run_key = expected[0].0;
+                let snapshot = store.snapshot().await.unwrap();
+                let document = &snapshot[..snapshot.len() - snapshot_trailer(&snapshot).len()];
+                let run_extension = encode_state_extension(
+                    &match store.load_run(run_key).await.unwrap() {
+                        LoadedRun::Existing(state) => state,
+                        LoadedRun::Absent => panic!("seeded run is missing"),
+                    },
+                )
+                .unwrap();
+                let valid = run_state_section(&[(run_key, run_extension.clone())]);
+
+                // An unknown tag next to the known section is ignored.
+                let mut tolerant = document.to_vec();
+                tolerant.extend(framed_snapshot_extension(
+                    SNAPSHOT_EXTENSION_MAGIC,
+                    &[
+                        valid.clone(),
+                        ExtensionSection { tag: unknown_tag, payload: vec![1, 2, 3] },
+                    ],
+                ));
+                prop_assert!(InMemoryStore::from_snapshot(&tolerant).is_ok());
+
+                let full = framed_snapshot_extension(SNAPSHOT_EXTENSION_MAGIC, std::slice::from_ref(&valid));
+                let magic_len = postcard::to_allocvec(&SNAPSHOT_EXTENSION_MAGIC).unwrap().len();
+                let suffix = match &malformed {
+                    MalformedSnapshotExtension::WrongMagic(magic) => {
+                        framed_snapshot_extension(*magic, std::slice::from_ref(&valid))
+                    }
+                    // Cut after the magic, so the bytes still open an extension.
+                    MalformedSnapshotExtension::Truncated(cut) => {
+                        full[..magic_len + cut.index(full.len() - magic_len)].to_vec()
+                    }
+                    MalformedSnapshotExtension::Trailing(extra) => {
+                        let mut bytes = full.clone();
+                        bytes.extend_from_slice(extra);
+                        bytes
+                    }
+                    MalformedSnapshotExtension::RepeatedTag => framed_snapshot_extension(
+                        SNAPSHOT_EXTENSION_MAGIC,
+                        &[valid.clone(), valid.clone()],
+                    ),
+                    MalformedSnapshotExtension::UnknownRun => framed_snapshot_extension(
+                        SNAPSHOT_EXTENSION_MAGIC,
+                        &[run_state_section(&[(RunKey::new(), run_extension.clone())])],
+                    ),
+                    MalformedSnapshotExtension::RunListedTwice => framed_snapshot_extension(
+                        SNAPSHOT_EXTENSION_MAGIC,
+                        &[run_state_section(&[
+                            (run_key, run_extension.clone()),
+                            (run_key, run_extension.clone()),
+                        ])],
+                    ),
+                    MalformedSnapshotExtension::BadRunExtension(bytes) => {
+                        framed_snapshot_extension(
+                            SNAPSHOT_EXTENSION_MAGIC,
+                            &[run_state_section(&[(run_key, bytes.clone())])],
+                        )
+                    }
+                };
+                let mut bytes = document.to_vec();
+                bytes.extend_from_slice(&suffix);
+                let result = InMemoryStore::from_snapshot(&bytes);
+                if matches!(malformed, MalformedSnapshotExtension::WrongMagic(_)) {
+                    // Bytes that do not open an extension are refused as before.
+                    prop_assert!(
+                        matches!(result, Err(SnapshotError::TrailingBytes(count)) if count == suffix.len())
+                    );
+                } else {
+                    prop_assert!(
+                        matches!(result, Err(SnapshotError::Extension(_))),
+                        "expected an extension error, got {:?}",
+                        result.err()
+                    );
+                }
+                Ok(())
+            })?;
         }
     }
 
@@ -6495,8 +8931,10 @@ mod tests {
                     other => prop_assert!(false, "expected VersionMismatch, got {other:?}"),
                 }
 
-                // (b) Any proper prefix fails to decode.
-                let cut_at = cut.index(snapshot.len());
+                // (b) Any proper prefix of the positional document fails to
+                // decode. Removing the whole optional extension remains valid.
+                let trailer = snapshot_trailer(&snapshot);
+                let cut_at = cut.index(snapshot.len() - trailer.len());
                 prop_assert!(matches!(
                     InMemoryStore::from_snapshot(&snapshot[..cut_at]),
                     Err(SnapshotError::Decode(_))
@@ -6505,10 +8943,14 @@ mod tests {
                 // (c) Trailing bytes after a decodable payload are refused.
                 let mut padded = snapshot.clone();
                 padded.extend_from_slice(&trailing);
-                prop_assert!(matches!(
-                    InMemoryStore::from_snapshot(&padded),
-                    Err(SnapshotError::TrailingBytes(count)) if count == trailing.len()
-                ));
+                if trailer.is_empty() {
+                    prop_assert!(matches!(
+                        InMemoryStore::from_snapshot(&padded),
+                        Err(SnapshotError::TrailingBytes(count)) if count == trailing.len()
+                    ));
+                } else {
+                    prop_assert!(matches!(InMemoryStore::from_snapshot(&padded), Err(SnapshotError::Extension(_))));
+                }
 
                 // (d) Arbitrary bytes never panic (any Result is acceptable).
                 let _ = InMemoryStore::from_snapshot(&garbage);
@@ -6555,7 +8997,7 @@ mod tests {
                     .commit_transition(
                         injected_key,
                         start_transition(injected_key),
-                        ShardEpoch::ZERO,
+                        WriteFence::Unfenced,
                     )
                     .await
                     .unwrap();
@@ -6592,6 +9034,22 @@ mod tests {
         match InMemoryStore::from_snapshot(&bytes) {
             Err(SnapshotError::VersionMismatch { found, supported }) => {
                 assert_eq!(found, 2);
+                assert_eq!(supported, SNAPSHOT_FORMAT_VERSION);
+            }
+            other => panic!("expected VersionMismatch, got {other:?}"),
+        }
+    }
+
+    /// A snapshot of version 4, whose dispatch entries and enqueue ops carry an
+    /// activity's input, is refused before its document is decoded
+    /// (`activity-inputs-from-history`).
+    #[test]
+    fn from_snapshot_refuses_v4_whose_entries_carry_inputs() {
+        assert_eq!(SNAPSHOT_FORMAT_VERSION, 8);
+        let bytes = postcard::to_allocvec(&4_u32).unwrap();
+        match InMemoryStore::from_snapshot(&bytes) {
+            Err(SnapshotError::VersionMismatch { found, supported }) => {
+                assert_eq!(found, 4);
                 assert_eq!(supported, SNAPSHOT_FORMAT_VERSION);
             }
             other => panic!("expected VersionMismatch, got {other:?}"),
@@ -6637,7 +9095,7 @@ mod tests {
                     name: "operator".into(),
                 }));
                 writer_store
-                    .commit_transition(run_key, transition, ShardEpoch::ZERO)
+                    .commit_transition(run_key, transition, WriteFence::Unfenced)
                     .await
                     .unwrap();
             }
@@ -6671,4 +9129,564 @@ mod tests {
             assert_eq!(state.runs.len(), state.execution_index.len());
         }
     }
+
+    // ── activity-state-writes ──
+
+    /// One generated change to activity `index`: 0 schedules it, 1 starts it,
+    /// 2 moves it to another task queue, 3 deletes it.
+    fn arb_activity_steps() -> impl Strategy<Value = Vec<(usize, u8)>> {
+        prop::collection::vec((0usize..3, 0u8..4), 1..24)
+    }
+
+    /// Commits a start and then one transition per step to a new run, and
+    /// returns the run with the dispatch queue each activity should still
+    /// have, by the dispatch rules of `dsql-side-tables` Requirement 19.
+    async fn commit_activity_steps(
+        store: &InMemoryStore,
+        steps: &[(usize, u8)],
+    ) -> (RunKey, BTreeMap<String, String>) {
+        let run_key = RunKey::new();
+        let base = sample_state(run_key);
+        let mut start = start_transition(run_key);
+        start.next_state = base.clone();
+        let _ = store
+            .commit_transition(run_key, start, WriteFence::Unfenced)
+            .await
+            .unwrap();
+
+        let mut activities = BTreeMap::new();
+        let mut expected_dispatch = BTreeMap::new();
+        let mut seq = 1;
+        for (index, action) in steps {
+            let activity_id = format!("activity-{index}");
+            let mut transition = start_transition(run_key);
+            transition.expected_seq = TransitionSeq(seq);
+            transition.next_state = base.clone();
+            transition.next_state.transition_seq = TransitionSeq(seq + 1);
+            match action {
+                0 => {
+                    let activity = activity_state(&activity_id);
+                    transition
+                        .dispatch_ops
+                        .push(DispatchOp::EnqueueActivityTask {
+                            queue: QueueKey {
+                                namespace_id: base.namespace_id,
+                                task_queue: activity.task_queue.clone(),
+                                task_kind: TaskKind::Activity,
+                                deployment: None,
+                                build_id: None,
+                            },
+                            activity_id: activity_id.clone(),
+                            schedule_event_id: activity.schedule_event_id,
+                            attempt: activity.attempt,
+                            dispatch_revision: 0,
+                            stamp: activity.stamp,
+                            dispatch_at: fixed_now(),
+                            schedule_to_close_timeout: None,
+                            schedule_to_start_timeout: None,
+                            start_to_close_timeout: None,
+                            heartbeat_timeout: None,
+                            priority: None,
+                        });
+                    transition
+                        .activity_ops
+                        .push(ActivityOp::Upsert(activity.clone()));
+                    expected_dispatch.insert(activity_id.clone(), activity.task_queue.0.clone());
+                    activities.insert(activity_id, activity);
+                }
+                1 | 2 => {
+                    let Some(mut activity) = activities.get(&activity_id).cloned() else {
+                        continue;
+                    };
+                    if *action == 1 {
+                        activity.started_at = Some(fixed_now());
+                        activity.started_event_id = Some(9);
+                        expected_dispatch.remove(&activity_id);
+                    } else {
+                        activity.task_queue = TaskQueueName("activity-q-moved".into());
+                        if let Some(queue) = expected_dispatch.get_mut(&activity_id) {
+                            queue.clone_from(&activity.task_queue.0);
+                        }
+                    }
+                    transition
+                        .activity_ops
+                        .push(ActivityOp::Upsert(activity.clone()));
+                    activities.insert(activity_id, activity);
+                }
+                _ => {
+                    if activities.remove(&activity_id).is_none() {
+                        continue;
+                    }
+                    transition.activity_ops.push(ActivityOp::Delete {
+                        activity_id: activity_id.clone(),
+                    });
+                    expected_dispatch.remove(&activity_id);
+                }
+            }
+            transition.next_state.activities = activities.clone().into_iter().collect();
+            let result = store
+                .commit_transition(run_key, transition, WriteFence::Unfenced)
+                .await
+                .unwrap();
+            assert!(matches!(result, CommitResult::Applied { .. }));
+            seq += 1;
+        }
+        (run_key, expected_dispatch)
+    }
+
+    /// The snapshot document a store writes, decoded.
+    async fn snapshot_doc(store: &InMemoryStore) -> SnapshotDoc {
+        let bytes = store.snapshot().await.unwrap();
+        let (_, rest) = postcard::take_from_bytes::<u32>(&bytes).unwrap();
+        postcard::take_from_bytes::<SnapshotDoc>(rest).unwrap().0
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        // Feature: activity-state-writes, Property 1: No activity state outside run state
+        #[test]
+        fn property_activity_ops_record_nothing_outside_run_state(steps in arb_activity_steps()) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            rt.block_on(async {
+                let store = InMemoryStore::default();
+                let (run_key, expected_dispatch) = commit_activity_steps(&store, &steps).await;
+
+                let dispatch: BTreeMap<String, String> = store
+                    .inner
+                    .lock()
+                    .await
+                    .activity_dispatch
+                    .iter()
+                    .filter(|((candidate, _), _)| *candidate == run_key)
+                    .map(|((_, activity_id), entry)| {
+                        (activity_id.clone(), entry.task.queue.task_queue.0.clone())
+                    })
+                    .collect();
+                prop_assert_eq!(dispatch, expected_dispatch);
+                prop_assert!(snapshot_doc(&store).await.activity_state_table.is_empty());
+                Ok(())
+            })?;
+        }
+
+        // Feature: activity-state-writes, Property 2: Snapshots from earlier releases restore
+        #[test]
+        fn property_earlier_release_snapshots_restore(
+            steps in arb_activity_steps(),
+            earlier in prop::collection::vec(arb_activity_id(), 0..6),
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            rt.block_on(async {
+                let store = InMemoryStore::default();
+                let (run_key, _) = commit_activity_steps(&store, &steps).await;
+                let bytes = store.snapshot().await.unwrap();
+
+                // The same snapshot, with the activity state table an earlier
+                // release would have written.
+                let (version, rest) = postcard::take_from_bytes::<u32>(&bytes).unwrap();
+                let (mut doc, extension) = postcard::take_from_bytes::<SnapshotDoc>(rest).unwrap();
+                prop_assert!(doc.activity_state_table.is_empty());
+                doc.activity_state_table = earlier
+                    .iter()
+                    .map(|activity_id| ((run_key, activity_id.clone()), activity_state(activity_id)))
+                    .collect();
+                let mut filled = postcard::to_allocvec(&version).unwrap();
+                filled.extend_from_slice(&postcard::to_allocvec(&doc).unwrap());
+                filled.extend_from_slice(extension);
+
+                let from_filled = InMemoryStore::from_snapshot(&filled).unwrap();
+                let from_empty = InMemoryStore::from_snapshot(&bytes).unwrap();
+                prop_assert_eq!(from_filled.snapshot().await.unwrap(), bytes.clone());
+                prop_assert_eq!(from_empty.snapshot().await.unwrap(), bytes);
+                Ok(())
+            })?;
+        }
+    }
+
+    /// `run-growth-limits`: both stores check each commit against the limits
+    /// the transition carries, in v1.31.0's order, and write nothing of a
+    /// commit they refuse.
+    mod run_growth {
+        use tokeira_kernel::limits::{RunGrowthLimits, RunLimit, RunLimitExceeded};
+
+        use super::*;
+        use crate::growth::{CommitMeasures, check_commit};
+
+        /// Limits small enough for generated values to fall on both sides.
+        const LIMITS: RunGrowthLimits = RunGrowthLimits {
+            history_size_error: 100,
+            history_size_warn: 50,
+            history_count_error: 100,
+            history_count_warn: 50,
+            state_size_error: 100,
+            state_size_warn: 50,
+            transaction_size: 100,
+        };
+
+        /// Limits that never refuse.
+        const UNBOUNDED: RunGrowthLimits = RunGrowthLimits {
+            history_size_error: usize::MAX,
+            history_size_warn: usize::MAX,
+            history_count_error: usize::MAX,
+            history_count_warn: usize::MAX,
+            state_size_error: usize::MAX,
+            state_size_warn: usize::MAX,
+            transaction_size: usize::MAX,
+        };
+
+        fn runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+        }
+
+        fn checked(
+            existing: bool,
+            open: bool,
+            last_event_id: i64,
+            events_numbered_at_close: u32,
+            growth_limits: Option<RunGrowthLimits>,
+        ) -> Transition {
+            let mut transition = start_transition(RunKey::new());
+            if existing {
+                transition.expected_seq = TransitionSeq(3);
+            }
+            transition.next_state.status = if open {
+                ExecutionStatus::Running
+            } else {
+                ExecutionStatus::Completed
+            };
+            transition.next_state.last_event_id = last_event_id;
+            transition.events_numbered_at_close = events_numbered_at_close;
+            transition.growth_limits = growth_limits;
+            transition
+        }
+
+        /// v1.31.0's outcome for one commit under [`LIMITS`]
+        /// (`context.go:406-463`; `history_manager.go:362-373 @ v1.31.0`).
+        fn v1_31_0_outcome(
+            existing: bool,
+            open: bool,
+            prior: i64,
+            count: i64,
+            state: usize,
+            batch: usize,
+        ) -> Option<RunLimit> {
+            if existing && open {
+                if prior > 100 {
+                    return Some(RunLimit::HistorySize);
+                }
+                if count > 100 {
+                    return Some(RunLimit::HistoryCount);
+                }
+                if state > 100 {
+                    return Some(RunLimit::StateSize);
+                }
+            }
+            (batch > 100).then_some(RunLimit::TransactionSize)
+        }
+
+        /// The next commit of `state` with `count` new events.
+        fn next_commit(
+            state: &WorkflowState,
+            count: usize,
+            growth_limits: RunGrowthLimits,
+        ) -> Transition {
+            let mut next = state.clone();
+            next.transition_seq = state.transition_seq.next();
+            next.last_event_id = state.last_event_id + count as i64;
+            let events = scheduled_events(state.last_event_id + 1, count);
+            Transition {
+                expected_seq: state.transition_seq,
+                next_state: next,
+                event_principals: vec![None; events.len()].into(),
+                history_events: events.into(),
+                request_dedupe_ops: Default::default(),
+                activity_ops: Default::default(),
+                timer_ops: Default::default(),
+                dispatch_ops: Default::default(),
+                events_numbered_at_close: 0,
+                workflow_task_heartbeat_timed_out: false,
+                growth_limits: Some(growth_limits),
+            }
+        }
+
+        fn refused(result: Result<CommitResult>) -> Option<RunLimitExceeded> {
+            result.err()?.downcast_ref::<RunLimitExceeded>().cloned()
+        }
+
+        async fn current(store: &InMemoryStore, run_key: RunKey) -> (WorkflowState, i64, usize) {
+            let (loaded, stats) = store.load_run_with_stats(run_key).await.expect("load");
+            let LoadedRun::Existing(state) = loaded else {
+                panic!("run is missing");
+            };
+            let events = store
+                .inner
+                .lock()
+                .await
+                .history
+                .get(&run_key)
+                .map_or(0, Vec::len);
+            (state, stats.history_size_bytes, events)
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(256))]
+
+            // Feature: run-growth-limits, Property 1: Growth checks match v1.31.0's
+            #[test]
+            fn property_1_growth_checks_match_v1_31_0(
+                existing in any::<bool>(),
+                open in any::<bool>(),
+                prior in 0i64..200,
+                last_event_id in 0i64..200,
+                numbered in 0u32..20,
+                state in 0usize..200,
+                batch in 0usize..200,
+            ) {
+                let measures = CommitMeasures {
+                    prior_history_size: prior,
+                    measured_state_size: state,
+                    batch_size: batch,
+                };
+                let unchecked = checked(existing, open, last_event_id, numbered, None);
+                prop_assert_eq!(check_commit(RunKey::new(), &unchecked, measures), Ok(()));
+                let limited = checked(existing, open, last_event_id, numbered, Some(LIMITS));
+                let outcome = check_commit(RunKey::new(), &limited, measures)
+                    .map_err(|breach| breach.limit);
+                let count = last_event_id - i64::from(numbered);
+                let want = v1_31_0_outcome(existing, open, prior, count, state, batch);
+                prop_assert_eq!(outcome, want.map_or(Ok(()), Err));
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            // Feature: run-growth-limits, Property 1: Growth checks match v1.31.0's
+            #[test]
+            fn property_1_a_refused_commit_writes_nothing(
+                batches in prop::collection::vec(0usize..5, 1..10),
+                history_size_error in 0usize..1500,
+                transaction_size in 0usize..400,
+            ) {
+                runtime().block_on(async move {
+                    let store = InMemoryStore::default();
+                    let run_key = RunKey::new();
+                    let mut start = start_transition(run_key);
+                    start.next_state.last_event_id = 1;
+                    start.history_events = scheduled_events(1, 1).into();
+                    start.event_principals = vec![None].into();
+                    store
+                        .commit_transition(run_key, start, WriteFence::Unfenced)
+                        .await
+                        .expect("start");
+                    let limits = RunGrowthLimits {
+                        history_size_error,
+                        transaction_size,
+                        ..UNBOUNDED
+                    };
+                    for count in batches {
+                        let (state, history_size, events) = current(&store, run_key).await;
+                        let transition = next_commit(&state, count, limits);
+                        let batch = if count == 0 {
+                            0
+                        } else {
+                            usize::try_from(
+                                crate::codec::history_batch_encoded_len(&transition.history_events)
+                                    .expect("batch size"),
+                            )
+                            .expect("size")
+                        };
+                        let want = if usize::try_from(history_size).expect("size") > history_size_error {
+                            Some(RunLimit::HistorySize)
+                        } else if batch > transaction_size {
+                            Some(RunLimit::TransactionSize)
+                        } else {
+                            None
+                        };
+                        let result = store
+                            .commit_transition(run_key, transition, WriteFence::Unfenced)
+                            .await;
+                        match want {
+                            Some(limit) => {
+                                let breach = refused(result);
+                                prop_assert_eq!(breach.map(|breach| breach.limit), Some(limit));
+                                let after = current(&store, run_key).await;
+                                prop_assert_eq!(after.0.transition_seq, state.transition_seq);
+                                prop_assert_eq!(after.1, history_size);
+                                prop_assert_eq!(after.2, events);
+                            }
+                            None => {
+                                let applied = matches!(result, Ok(CommitResult::Applied { .. }));
+                                prop_assert!(applied);
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+
+        #[test]
+        fn each_breach_carries_v1_31_0_s_message() {
+            let measures = |prior, state, batch| CommitMeasures {
+                prior_history_size: prior,
+                measured_state_size: state,
+                batch_size: batch,
+            };
+            let open = checked(true, true, 1, 0, Some(LIMITS));
+            assert_eq!(
+                check_commit(RunKey::new(), &open, measures(101, 0, 0))
+                    .unwrap_err()
+                    .message,
+                "Workflow history size exceeds limit."
+            );
+            assert_eq!(
+                check_commit(
+                    RunKey::new(),
+                    &checked(true, true, 101, 0, Some(LIMITS)),
+                    measures(0, 0, 0)
+                )
+                .unwrap_err()
+                .message,
+                "Workflow history count exceeds limit."
+            );
+            assert_eq!(
+                check_commit(RunKey::new(), &open, measures(0, 101, 0))
+                    .unwrap_err()
+                    .message,
+                "Workflow mutable state size exceeds limit."
+            );
+            assert_eq!(
+                check_commit(RunKey::new(), &open, measures(0, 0, 101))
+                    .unwrap_err()
+                    .message,
+                "transaction size of 101 bytes exceeds limit of 100 bytes"
+            );
+            assert_eq!(
+                RunLimit::TransactionSize.termination_reason(),
+                "Transaction size exceeds limit."
+            );
+        }
+
+        #[test]
+        fn the_measured_state_leaves_out_each_activitys_retired_fields() {
+            let mut state = sample_state(RunKey::new());
+            for index in 0..3 {
+                let activity = activity_state(&format!("activity-{index}"));
+                state
+                    .activities
+                    .insert(activity.activity_id.clone(), activity);
+            }
+            let encoded = crate::codec::encode_workflow_state(&state).expect("encode");
+            assert_eq!(
+                crate::codec::workflow_state_encoded_len(&state).expect("length"),
+                encoded.len()
+            );
+            // An activity's empty input and absent header encode as one byte each.
+            assert_eq!(
+                crate::codec::measured_state_len(encoded.len(), &state).expect("measure"),
+                encoded.len() - 2 * state.activities.len()
+            );
+        }
+
+        #[tokio::test]
+        async fn a_first_write_over_the_batch_limit_creates_nothing() {
+            let store = InMemoryStore::default();
+            let run_key = RunKey::new();
+            let mut start = start_transition(run_key);
+            start.next_state.last_event_id = 3;
+            start.history_events = scheduled_events(1, 3).into();
+            start.event_principals = vec![None; 3].into();
+            start.growth_limits = Some(RunGrowthLimits {
+                transaction_size: 10,
+                ..UNBOUNDED
+            });
+            let breach = refused(
+                store
+                    .commit_transition(run_key, start, WriteFence::Unfenced)
+                    .await,
+            )
+            .expect("refused");
+            assert_eq!(breach.limit, RunLimit::TransactionSize);
+            assert!(matches!(
+                store.load_run(run_key).await.expect("load"),
+                LoadedRun::Absent
+            ));
+        }
+
+        #[tokio::test]
+        async fn the_history_count_is_checked_at_the_limit_and_one_over() {
+            let store = InMemoryStore::default();
+            let run_key = RunKey::new();
+            let mut start = start_transition(run_key);
+            start.next_state.last_event_id = 99;
+            store
+                .commit_transition(run_key, start, WriteFence::Unfenced)
+                .await
+                .expect("start");
+            let limits = RunGrowthLimits {
+                history_count_error: 100,
+                ..UNBOUNDED
+            };
+
+            let (state, _, _) = current(&store, run_key).await;
+            let at_limit = store
+                .commit_transition(
+                    run_key,
+                    next_commit(&state, 1, limits),
+                    WriteFence::Unfenced,
+                )
+                .await
+                .expect("commit");
+            assert!(matches!(at_limit, CommitResult::Applied { .. }));
+
+            let (state, _, _) = current(&store, run_key).await;
+            let breach = refused(
+                store
+                    .commit_transition(
+                        run_key,
+                        next_commit(&state, 1, limits),
+                        WriteFence::Unfenced,
+                    )
+                    .await,
+            )
+            .expect("refused");
+            assert_eq!(breach.limit, RunLimit::HistoryCount);
+
+            // The same event, numbered when v1.31.0 finishes the write, isn't
+            // counted until the next one.
+            let mut finishing = next_commit(&state, 1, limits);
+            finishing.events_numbered_at_close = 1;
+            let applied = store
+                .commit_transition(run_key, finishing, WriteFence::Unfenced)
+                .await
+                .expect("commit");
+            assert!(matches!(applied, CommitResult::Applied { .. }));
+        }
+    }
 }
+
+#[cfg(test)]
+mod commit_ceiling_tests {
+    use super::*;
+
+    #[test]
+    fn the_memory_store_reports_no_commit_ceiling() {
+        assert_eq!(InMemoryStore::default().commit_concurrency_ceiling(), None);
+        let shared = Arc::new(InMemoryStore::default().with_commit_concurrency_ceiling(7));
+        assert_eq!(RunRepository::commit_concurrency_ceiling(&shared), Some(7));
+    }
+}
+
+#[cfg(test)]
+#[path = "memory/child_replacement_tests.rs"]
+mod child_replacement_tests;

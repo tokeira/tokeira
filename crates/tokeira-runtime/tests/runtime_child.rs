@@ -7,7 +7,7 @@ use tokeira_kernel::{
     WorkflowTaskCompletedRequest,
 };
 use tokeira_runtime::{
-    BacklogConfig, LaneConfig, TimerScannerConfig, TokeiraRuntime, WorkflowTimeoutScannerConfig,
+    LaneConfig, TimerScannerConfig, TokeiraRuntime, WorkflowTimeoutScannerConfig,
 };
 use tokeira_storage::{CommitResult, InMemoryStore, RunRepository};
 use tokeira_types::{
@@ -24,7 +24,6 @@ async fn child_workflow_happy_path_delivers_start_and_completion_back_to_parent(
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     );
     let namespace_id = NamespaceId::new();
     let parent_workflow_id = WorkflowId("parent-happy".to_string());
@@ -73,11 +72,15 @@ async fn child_workflow_happy_path_delivers_start_and_completion_back_to_parent(
                 reuse_policy: tokeira_kernel::WorkflowIdReusePolicy::AllowDuplicate,
                 priority: None,
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
     tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
@@ -117,11 +120,15 @@ async fn child_workflow_happy_path_delivers_start_and_completion_back_to_parent(
             commands: vec![WorkflowCommand::CompleteWorkflow {
                 result: payloads("child-result"),
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
     tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
@@ -159,7 +166,6 @@ async fn parent_close_policy_terminate_closes_started_child() -> Result<()> {
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     );
     let namespace_id = NamespaceId::new();
     let parent_workflow_id = WorkflowId("parent-terminate".to_string());
@@ -200,11 +206,15 @@ async fn parent_close_policy_terminate_closes_started_child() -> Result<()> {
             commands: vec![WorkflowCommand::CompleteWorkflow {
                 result: payloads("parent-done"),
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
     tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
@@ -230,7 +240,6 @@ async fn parent_close_policy_request_cancel_requests_cancel_on_child() -> Result
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     );
     let namespace_id = NamespaceId::new();
     let parent_workflow_id = WorkflowId("parent-cancel".to_string());
@@ -271,11 +280,15 @@ async fn parent_close_policy_request_cancel_requests_cancel_on_child() -> Result
             commands: vec![WorkflowCommand::CompleteWorkflow {
                 result: payloads("parent-done"),
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
     tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
@@ -302,7 +315,6 @@ async fn duplicate_child_start_delivers_failed_confirmation_to_parent() -> Resul
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     );
     let namespace_id = NamespaceId::new();
     let parent_workflow_id = WorkflowId("parent-duplicate".to_string());
@@ -361,11 +373,15 @@ async fn duplicate_child_start_delivers_failed_confirmation_to_parent() -> Resul
                 reuse_policy: tokeira_kernel::WorkflowIdReusePolicy::AllowDuplicate,
                 priority: None,
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
     tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
@@ -438,11 +454,15 @@ async fn start_parent_with_child(
                 reuse_policy: tokeira_kernel::WorkflowIdReusePolicy::AllowDuplicate,
                 priority: None,
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 

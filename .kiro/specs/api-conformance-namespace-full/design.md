@@ -21,7 +21,7 @@ namespace comparison belongs to edge admission.
   tombstone creation.
 - `VisibilityApi::apply_deletion` removes each deleted run from the visibility projection.
 - `NamespaceCache` owns namespace metadata lookup, atomic mark-and-rename, and final
-  tombstone removal for the current in-memory namespace registry.
+  tombstone removal for the namespace records stored durably by `NamespaceRepository`.
 
 ### Non-goals
 
@@ -73,10 +73,27 @@ async fn remove(&self, name: &str) -> Result<Option<ResolvedNamespace>>;
 ```
 
 `ResolvedNamespace.namespace_id` is populated before any rename. The deleted-name
-generator starts with the first five namespace-ID characters and lengthens the prefix on
-collision, matching `GenerateDeletedNamespaceNameActivity`
-(`service/worker/deletenamespace/activities.go @ v1.31.0`). Normal list calls filter
-deleted records unless `include_deleted` is explicitly requested.
+generator starts with the first five namespace-ID characters, keeps a name that already
+ends with the candidate suffix, and lengthens the prefix when another namespace holds the
+candidate name, following `GenerateDeletedNamespaceNameActivity` step for step
+(`service/worker/deletenamespace/activities.go:171-205 @ v1.31.0`). Normal list calls
+filter deleted records unless `include_deleted` is explicitly requested.
+
+### Namespace state admission (`crates/tokeira-edge/src/interceptors.rs`)
+
+Each action declares the states it accepts. Admission resolves the namespace, by name or
+through the task token, and refuses a state outside that set with
+`EdgeError::NamespaceInvalidState`, which carries the namespace, its state and the
+accepted states. `RegisterNamespace` and `DescribeNamespace` skip the check, and
+`DeleteNamespace` keeps its own lookup by name or ID and accepts every state. The Nexus
+HTTP routes resolve a namespace in any state, authorize the caller, and then apply the
+default states.
+
+### Nexus endpoint check (`crates/tokeira-edge/src/operator_service.rs`)
+
+Before the mark, `DeleteNamespace` pages through the Nexus endpoint registry and refuses a
+namespace that an endpoint's worker target names. A failure to list endpoints is an
+internal error, and the namespace is left unchanged.
 
 ### Authoritative run enumeration (`crates/tokeira-storage/src/api.rs`)
 
@@ -103,6 +120,13 @@ namespace mark became visible.
 The coordinator runs in a spawned task. A failure is logged and leaves the namespace
 tombstone intact, making incomplete reclaim observable and retryable rather than falsely
 reporting final deletion.
+
+The coordinator acts only on a record with a deletion in progress. A repeated
+`DeleteNamespace` stores a new deletion, with its own delay and no removal deadline. A
+coordinator that finishes waiting re-reads the record and removes the tombstone only if
+the stored deadline is still the one it waited for; otherwise it starts again from the
+stored deletion, which gives the outcome of v1.31.0's terminate-if-running reclaim
+workflow (`service/worker/deletenamespace/workflow.go:63-70, 170-188 @ v1.31.0`).
 
 ### Operator gRPC (`crates/tokeira-edge/src/grpc/operator_service.rs`)
 
@@ -133,8 +157,20 @@ task-token namespace authoritative, matching `extractNamespace`
 - `name`: mutable current name; changes to the deleted temporary name during deletion.
 - `namespace_id`: stable identity; populated before rename and never derived from the
   temporary name.
-- `deleted`: lifecycle tombstone flag exposed as `NAMESPACE_STATE_DELETED`.
+- `state`: `REGISTERED`, `DEPRECATED` or `DELETED`, exposed as the namespace's
+  `NamespaceState`.
+- `deletion`: present only while a `DeleteNamespace` is in progress; holds the selected
+  delay and, once reclaim has finished, the removal deadline.
 - Existing config fields remain unchanged by delete.
+
+### Stored namespace document
+
+The stored document is version 2: it holds `state` and `deletion` as above. Version 1
+held one `deleted` flag with the delay and deadline beside it. The decoder reads both
+versions and the encoder writes version 2 only; no column changed, so there is no
+migration. A version 1 record with the flag set reads as state `DELETED`, with a deletion
+in progress only if its name ends with its deleted suffix or it holds a removal deadline,
+the two marks only a `DeleteNamespace` leaves.
 
 ### `DeleteNamespaceRequest` edge DTO
 
@@ -157,9 +193,10 @@ namespace identity by name or ID.
 ### Property 2: Mark-and-rename preserves identity
 
 *For any* valid namespace name, stable ID, and finite set of occupied names, successful
-deletion marking produces a collision-free deleted name using the shortest available ID
-prefix of length at least five, preserves every config field and the stable namespace
-ID, sets state `DELETED`, and removes the original name lookup.
+deletion marking produces the deleted name v1.31.0's loop produces (the shortest ID
+prefix of length at least five whose candidate name is free, or the current name when it
+already ends with a candidate suffix the loop reaches), preserves every config field and
+the stable namespace ID, sets state `DELETED`, and removes the original name lookup.
 
 **Validates: Requirements 3.6, 3.7, 3.8, 3.9**
 
@@ -199,11 +236,12 @@ update leaves the prior record unchanged.
 
 ### Property 7: Deprecated namespace read/write split
 
-*For any* active namespace, deprecation is monotonic and idempotent; after deprecation,
-all new-start admission paths reject with `FAILED_PRECONDITION` while namespace and
-workflow read paths continue to resolve the existing data.
+*For any* namespace in state `REGISTERED` or `DEPRECATED`, deprecation stores
+`DEPRECATED` and a repeat changes nothing; after deprecation, `StartWorkflowExecution` and
+`SignalWithStartWorkflowExecution` are refused with the state error while every other
+call is admitted.
 
-**Validates: Requirements 2.1, 2.2, 2.3, 2.4**
+**Validates: Requirements 2.1, 2.2, 2.3, 2.4, 5.1, 5.4**
 
 ## Error Handling
 
@@ -213,6 +251,10 @@ workflow read paths continue to resolve the existing data.
 | Name and ID both set | `EdgeError::BadRequest` | `INVALID_ARGUMENT`, exact v1.31.0 message |
 | Unknown name or ID | `EdgeError::NamespaceNotFound` | `NOT_FOUND` / `NamespaceNotFound` |
 | System namespace | `EdgeError::FailedPrecondition` | `FAILED_PRECONDITION` |
+| A Nexus endpoint targets the namespace | `EdgeError::FailedPrecondition` | `FAILED_PRECONDITION`, exact v1.31.0 message |
+| State not accepted by the call | `EdgeError::NamespaceInvalidState` | `FAILED_PRECONDITION`, exact v1.31.0 message, `NamespaceInvalidStateFailure` detail |
+| State update not allowed | `EdgeError::BadRequest` | `INVALID_ARGUMENT`, `Invalid namespace state update.` |
+| Duplicate registration | `EdgeError::NamespaceAlreadyExists` | `ALREADY_EXISTS`, exact v1.31.0 message, `NamespaceAlreadyExistsFailure` detail |
 | Mark-and-rename storage failure | `EdgeError::Internal` | `INTERNAL` |
 | Background reclaim failure | structured error log; tombstone retained | RPC already returned success; final removal does not occur |
 | Task-token namespace mismatch | `EdgeError::BadRequest` | `INVALID_ARGUMENT`, exact v1.31.0 message |

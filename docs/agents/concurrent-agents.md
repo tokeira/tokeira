@@ -281,7 +281,7 @@ against kiro.dev/docs/cli/v3 when upgrading.
 | `tkw clean [--base <ref>]` | Remove tkw worktrees whose branch is fully merged |
 | `tkw tidy` | Periodic hygiene: clean + prune + `cargo sweep` + machete report + `kache gc` |
 | `tkw hook post-edit\|stop` | The hook bodies Claude/Kiro configs invoke |
-| `tkw devbox sync\|run\|bar` | Offload cargo work for the *current worktree* to a Namespace Devbox ([namespace-devboxes.md](namespace-devboxes.md)) |
+| `tkw devbox sync\|run\|bar\|markers\|down` | Offload cargo work for the *current worktree* to a Namespace Devbox — `--tag` leases one from a pool, `down` stops it ([namespace-devboxes.md](namespace-devboxes.md)) |
 
 The ownership rule, enforced in code: tkw only ever **removes** worktrees it created.
 Claude's and the app's worktrees have their own lifecycles; `tkw tidy` will sweep stale
@@ -385,15 +385,18 @@ edges trimmed; it prints `kache stats` and a `df` so the reclaim is visible. Del
 
 ## Repo-specific notes
 
-- **Environment prerequisites:** toolchain via `rust-toolchain.toml` (stable 1.97.1); fmt
-  needs the dated nightly (`NIGHTLY_FMT_TOOLCHAIN` in ci.yml, currently
-  `nightly-2026-06-16` — advance with local dev); `protoc` on PATH (prost-build compiles
-  `proto/upstream/`; CI installs protobuf-compiler for exactly this); `gh` only at the
-  §10.6 PR boundary (never Codex).
-- **Linker:** the tracked `.cargo/config.toml` links with lld (`-fuse-ld=lld` via clang)
-  on aarch64 and sets `debug = "line-tables-only"` — deliberate link-time tuning that
-  every worktree inherits. kache skips linked outputs, so link time is unaffected by the
-  cache either way; keep or benchmark lld independently of this practice.
+- **Environment prerequisites:** toolchain via `rust-toolchain.toml` (stable 1.99.1); fmt
+  needs the dated nightly (`fmtToolchain` in `dagger.toml`, currently
+  `nightly-2026-06-16` — advance with local dev); `gh` only at the §10.6 PR boundary
+  (never Codex). Protobuf generation uses `protox`, including SDK build scripts;
+  no system `protoc` is required.
+- **Linker:** the tracked `.cargo/config.toml` links Apple-silicon macOS builds with lld
+  (`-fuse-ld=lld` via clang, which runs the `ld64.lld` on `PATH`) and sets
+  `debug = "line-tables-only"` — deliberate link-time tuning that every worktree
+  inherits. With the macOS 27 SDKs, lld must be 23.1.3 or newer: their `.tbd` stubs list
+  an `arm64e.x1` target that older lld rejects as malformed, and every link then fails on
+  undefined libSystem symbols. kache skips linked outputs, so link time is unaffected by
+  the cache either way; keep or benchmark lld independently of this practice.
 - **Conformance runs:** `run_suite.sh` launches `target/debug/tokeirad` from whichever
   checkout runs it — per-worktree targets mean parallel suites don't collide on the
   binary, but they do share the DSQL/storage layer a suite points at; keep live-suite

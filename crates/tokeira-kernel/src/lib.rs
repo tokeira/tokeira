@@ -20,7 +20,11 @@
 pub mod advice;
 pub mod command;
 pub mod event;
+mod integrity;
 pub mod kernel;
+pub mod limits;
+pub mod outbound;
+pub mod payload_size;
 pub mod state;
 pub mod transition;
 
@@ -28,5 +32,6 @@ pub use advice::*;
 pub use command::*;
 pub use event::*;
 pub use kernel::*;
+pub use outbound::*;
 pub use state::*;
 pub use transition::*;

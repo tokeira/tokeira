@@ -138,7 +138,8 @@ When the current execution is closed, the start outcome is exactly what the exis
 
 - **Kernel unit/golden**: Fail → already-started reject; UseExisting attach emits
   `WorkflowExecutionOptionsUpdated` and records the request-id map; TerminateExisting orders
-  terminate-then-start; request-id map maps started vs options-updated correctly.
+  atomic replacement (separate commits only after a transaction-size refusal); request-id map maps
+  started vs options-updated correctly.
 - **Property (proptest)**: Property 1 (single winner), Property 4 (request-id map shape for a start +
   K attaches).
 - **Storage**: `commit_transition` returns `CurrentExecutionConflict` (not `Conflict`) for an open
@@ -158,10 +159,12 @@ When the current execution is closed, the start outcome is exactly what the exis
   workflow. Before relying on the existing emission, verify tokeira's `WorkflowExecutionOptionsUpdated`
   attributes/position match what v1.31.0 produces and what the SDK replay accepts; if the existing
   emission is malformed, fixing it is in scope for this feature (it is the attach mechanism).
-- **TerminateExisting ordering.** Must reuse the engine's existing current-execution transfer
-  mechanics; this design does not introduce a new two-run transaction primitive — confirm the current
-  start path can express terminate-incumbent-then-start within the lane's per-run model, and raise a
-  conformance defect against the engine plan if it cannot.
+- **TerminateExisting ordering.** The incumbent's lane builds both transitions before
+  `commit_transition_pair` atomically terminates it, creates the new run and moves the current
+  pointer (`service/history/api/startworkflow/api.go:464-530 @ v1.31.0`). A moved pointer causes
+  bounded policy re-resolution. Only a pair refused for transaction size falls back to separate
+  termination and start commits; this exception can expose the terminated incumbent before the
+  new run is current.
 
 ## Out of Scope
 

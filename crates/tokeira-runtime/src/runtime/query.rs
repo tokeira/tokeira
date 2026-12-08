@@ -16,6 +16,8 @@
 //!   whether the caller returns at admission or blocks for the final
 //!   resolution. The caller registration is always cleaned up on every error
 //!   and timeout path so a failed update cannot leak a parked waiter.
+use tokeira_kernel::deadline_after;
+
 use super::*;
 use crate::errors::UpdateLifecycleError;
 use tokeira_observability::{QueryDispatchOutcomeLabel, QueryDispatchPathLabel};
@@ -24,7 +26,7 @@ fn query_sticky_deadline(
     enqueued_at: OffsetDateTime,
     schedule_to_start_timeout: Duration,
 ) -> OffsetDateTime {
-    enqueued_at + schedule_to_start_timeout
+    deadline_after(enqueued_at, schedule_to_start_timeout)
 }
 
 impl<R> TokeiraRuntime<R>
@@ -146,7 +148,7 @@ where
                 .timers
                 .get(tokeira_kernel::WORKFLOW_START_DELAY_TIMER_ID)
                 .filter(|_| state.pending_workflow_task.is_none())
-                && OffsetDateTime::now_utc() + timeout_after < delay_timer.fire_at
+                && deadline_after(self.clock.now(), timeout_after) < delay_timer.fire_at
             {
                 return Err(crate::errors::WorkflowNotReady {
                     message: "Workflow task is not scheduled yet.",
@@ -205,7 +207,7 @@ where
                 .map(|version| BuildId(version.build_id.clone()));
         }
 
-        let now = OffsetDateTime::now_utc();
+        let now = self.clock.now();
         let deadline = now
             .checked_add(timeout_after)
             .ok_or_else(|| anyhow!("query deadline exceeds the supported time range"))?;
@@ -230,7 +232,7 @@ where
         let required_barrier = state.last_event_id;
 
         let (response_tx, response_rx) = oneshot::channel();
-        let query_id = Uuid::new_v4().to_string();
+        let query_id = self.identities.next_uuid().to_string();
         let origin = WorkerTaskOrigin::from_queue_key(
             &queue,
             state.task_queue.clone(),
@@ -325,6 +327,11 @@ where
     /// `Accepted` wait policy (phase 1) while `Completed` callers block on a
     /// oneshot until the lane notifies the `UpdateRegistry` with the final
     /// resolution.
+    ///
+    /// `request_bytes` is the request's protobuf-encoded size, which the edge
+    /// measured; the in-flight payload limit sums it over a run's held updates
+    /// (`signal-update-limits` criterion 2.11).
+    #[allow(clippy::too_many_arguments)]
     pub async fn update_workflow(
         &self,
         execution: ExecutionRef,
@@ -334,6 +341,7 @@ where
         request: RequestContext,
         timeout_after: Duration,
         wait_policy: UpdateWaitPolicy,
+        request_bytes: u64,
     ) -> Result<UpdateLifecycleSnapshot> {
         let run_key = self
             .repo
@@ -341,21 +349,39 @@ where
             .await?
             .ok_or_else(|| anyhow!("execution not found"))?;
 
+        // A running workflow refuses the request first, when it is paused,
+        // failing or closing (`refuse_update`). Only then is the id looked up,
+        // in the state the refusals read.
+        let lookup = match self.repo.load_run(run_key).await? {
+            LoadedRun::Existing(state) => {
+                self.refuse_update(run_key, &state)?;
+                self.look_up_update_in(run_key, &state, execution.clone(), &update_id)
+                    .await?
+            }
+            LoadedRun::Absent => UpdateLookup::Unknown,
+        };
         // Dedupe by update id BEFORE admitting: an update already known
         // durably (accepted/completed events, kernel-admitted state) attaches
         // to the in-flight update or replays its outcome — repeated requests
         // sharing an id get one update and one result, and never a second
         // WFT (`FindOrCreate` attach + `GetUpdateOutcome` replay,
-        // registry.go:398-484 @ v1.31.0).
-        if self
-            .update_lifecycle_snapshot(run_key, execution.clone(), &update_id)
-            .await?
-            .is_some()
-        {
-            return self
-                .wait_for_update_stage(run_key, execution, update_id, wait_policy, timeout_after)
-                .await;
-        }
+        // registry.go:398-484 @ v1.31.0). A lost update's retry is admitted
+        // anew, taking over the id the run still holds.
+        let readmit = match lookup {
+            UpdateLookup::Found(_) => {
+                return self
+                    .wait_for_update_stage(
+                        run_key,
+                        execution,
+                        update_id,
+                        wait_policy,
+                        timeout_after,
+                    )
+                    .await;
+            }
+            UpdateLookup::Lost => true,
+            UpdateLookup::Unknown => false,
+        };
 
         let (wait_tx, wait_rx) = oneshot::channel::<UpdateResolution>();
         let created = self.update_registry.register(
@@ -364,6 +390,7 @@ where
             update_name.clone(),
             input.clone(),
             request.caller_identity.clone().unwrap_or_default(),
+            request_bytes,
             wait_policy.clone(),
             wait_tx,
         );
@@ -382,12 +409,18 @@ where
                 .await;
         }
 
+        // The lane sets the held requests' sizes from the state it loads, just
+        // before the kernel checks the update limits.
         let command = Command::Update(UpdateRequest {
             update_id: update_id.clone(),
             update_name,
             input,
             request,
-            now: OffsetDateTime::now_utc(),
+            now: self.clock.now(),
+            limits: crate::update::update_limits(),
+            request_bytes,
+            in_flight_request_bytes: 0,
+            readmit,
         });
 
         let submit_result = self.submit(run_key, command).await;
@@ -409,18 +442,8 @@ where
                     .await;
             }
             Err(error) => {
-                if let Some(exceeded) = error.downcast_ref::<crate::UpdateLimitExceeded>() {
-                    self.update_registry.notify(
-                        run_key,
-                        &update_id,
-                        UpdateResolution::AdmissionLimitExceeded {
-                            limit: exceeded.limit,
-                        },
-                    );
-                } else {
-                    self.update_registry.remove(run_key, &update_id);
-                }
-                return Err(error);
+                self.update_registry.remove(run_key, &update_id);
+                return Err(update_refusal(error));
             }
         };
 
@@ -603,9 +626,6 @@ where
             Ok(Ok(UpdateResolution::AbortedByClosingWorkflow)) => {
                 Err(crate::errors::UpdateAbortedByClosingWorkflow.into())
             }
-            Ok(Ok(UpdateResolution::AdmissionLimitExceeded { limit })) => {
-                Err(crate::UpdateLimitExceeded { limit }.into())
-            }
             Ok(Ok(UpdateResolution::WorkflowContinuing)) => {
                 Err(crate::errors::WorkflowClosing.into())
             }
@@ -690,15 +710,74 @@ where
         execution: ExecutionRef,
         update_id: &str,
     ) -> Result<Option<UpdateLifecycleSnapshot>> {
-        let state = match self.repo.load_run(run_key).await? {
-            LoadedRun::Existing(state) => state,
-            LoadedRun::Absent => return Ok(None),
-        };
+        Ok(
+            match self.look_up_update(run_key, execution, update_id).await? {
+                UpdateLookup::Found(snapshot) => Some(snapshot),
+                UpdateLookup::Lost | UpdateLookup::Unknown => None,
+            },
+        )
+    }
+
+    /// Refuse an update request to a running workflow, before its id is looked
+    /// up, in v1.31.0's order: a paused workflow, then one whose workflow task
+    /// keeps failing, then one that is closing (`updateworkflow/api.go:118-155
+    /// @ v1.31.0`). A closed workflow is refused nothing here: its lookup answers
+    /// with the update's outcome, and otherwise the kernel refuses the request.
+    ///
+    /// The refusals read the state the request is then looked up in, so a
+    /// request that attaches to an update in flight is checked here alone, as
+    /// v1.31.0 checks a request just before the workflow changes. The kernel
+    /// checks the paused and failing refusals again when it admits a new update,
+    /// since the run can change before the lane applies it. The closing record
+    /// is this runtime's volatile one, as v1.31.0's is, so its check runs only
+    /// here, as the signal's does.
+    pub(super) fn refuse_update(&self, run_key: RunKey, state: &WorkflowState) -> Result<()> {
+        let close_attempted = self
+            .close_attempt_tracking
+            .lock()
+            .expect("close-attempt tracking lock")
+            .contains(&run_key);
+        let closing = close_attempted
+            && state
+                .pending_workflow_task
+                .as_ref()
+                .is_some_and(|pending| pending.started_event_id.is_some());
+        match UpdateRefusal::of(state.status, state.workflow_task_attempt, closing) {
+            Some(refusal) => Err(refusal.into_error()),
+            None => Ok(()),
+        }
+    }
+
+    /// Find the update `update_id` of `run_key` as a client sees it: in history,
+    /// as an update the run holds admitted, or nowhere.
+    async fn look_up_update(
+        &self,
+        run_key: RunKey,
+        execution: ExecutionRef,
+        update_id: &str,
+    ) -> Result<UpdateLookup> {
+        match self.repo.load_run(run_key).await? {
+            LoadedRun::Existing(state) => {
+                self.look_up_update_in(run_key, &state, execution, update_id)
+                    .await
+            }
+            LoadedRun::Absent => Ok(UpdateLookup::Unknown),
+        }
+    }
+
+    /// [`Self::look_up_update`] in `state`, the run's state as already read.
+    async fn look_up_update_in(
+        &self,
+        run_key: RunKey,
+        state: &WorkflowState,
+        execution: ExecutionRef,
+        update_id: &str,
+    ) -> Result<UpdateLookup> {
         let workflow_execution = ExecutionRef {
             run_id: Some(state.run_id),
             ..execution
         };
-        let history = self.repo.read_history(run_key, 0, usize::MAX).await?;
+        let history = self.repo.read_history_to_end(run_key, 0).await?;
 
         let mut accepted = None;
         for event in history {
@@ -715,7 +794,7 @@ where
                     accepted_event_id,
                     result,
                 } if event_update_id == update_id => {
-                    return Ok(Some(UpdateLifecycleSnapshot {
+                    return Ok(UpdateLookup::Found(UpdateLifecycleSnapshot {
                         workflow_execution: workflow_execution.clone(),
                         update_id: update_id.to_string(),
                         update_name: accepted
@@ -763,7 +842,7 @@ where
                             }
                         }
                     };
-                    return Ok(Some(UpdateLifecycleSnapshot {
+                    return Ok(UpdateLookup::Found(UpdateLifecycleSnapshot {
                         workflow_execution: workflow_execution.clone(),
                         update_id: update_id.to_string(),
                         update_name: resolved_name,
@@ -777,7 +856,7 @@ where
                     rejected_request_sequencing_event_id,
                     ..
                 } if event_update_id == update_id => {
-                    return Ok(Some(UpdateLifecycleSnapshot {
+                    return Ok(UpdateLookup::Found(UpdateLifecycleSnapshot {
                         workflow_execution: workflow_execution.clone(),
                         update_id: update_id.to_string(),
                         update_name: accepted
@@ -802,7 +881,7 @@ where
             // with `acceptedUpdateCompletedWorkflowFailure` when the workflow
             // is no longer running (registry.go:455-484 @ v1.31.0).
             if !state.is_open() {
-                return Ok(Some(UpdateLifecycleSnapshot {
+                return Ok(UpdateLookup::Found(UpdateLifecycleSnapshot {
                     workflow_execution: workflow_execution.clone(),
                     update_id: update_id.to_string(),
                     update_name,
@@ -810,7 +889,7 @@ where
                     outcome: Some(UpdateOutcome::AcceptedRunClosed),
                 }));
             }
-            return Ok(Some(UpdateLifecycleSnapshot {
+            return Ok(UpdateLookup::Found(UpdateLifecycleSnapshot {
                 workflow_execution: workflow_execution.clone(),
                 update_id: update_id.to_string(),
                 update_name,
@@ -819,16 +898,21 @@ where
             }));
         }
 
-        if state.admitted_updates.contains(update_id)
-            || self
-                .update_registry
-                .contains_registered_update(run_key, update_id)
+        // An admitted update is one whose request this node holds, or one its
+        // WorkflowExecutionUpdateAdmitted event delivers. Any other admitted id
+        // is lost: a restart took its request, and v1.31.0, having forgotten it
+        // on reload, finds no update (`update/registry.go:168-236, 461-480 @
+        // v1.31.0`). The id leaves the run's state with the next command.
+        if self
+            .update_registry
+            .contains_registered_update(run_key, update_id)
+            || state.history_admitted_updates.contains(update_id)
         {
             let (update_name, _) = self
                 .update_registry
                 .peek_update_info(run_key, update_id)
                 .unwrap_or_default();
-            return Ok(Some(UpdateLifecycleSnapshot {
+            return Ok(UpdateLookup::Found(UpdateLifecycleSnapshot {
                 workflow_execution: workflow_execution.clone(),
                 update_id: update_id.to_string(),
                 update_name,
@@ -836,8 +920,11 @@ where
                 outcome: None,
             }));
         }
+        if state.admitted_updates.contains(update_id) {
+            return Ok(UpdateLookup::Lost);
+        }
 
-        Ok(None)
+        Ok(UpdateLookup::Unknown)
     }
 
     async fn wait_for_history_stage(
@@ -872,12 +959,87 @@ where
     }
 }
 
+/// One of v1.31.0's refusals of an update request to a running workflow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateRefusal {
+    /// The workflow is paused.
+    Paused,
+    /// The workflow's task keeps failing: its attempt is
+    /// [`tokeira_kernel::limits::FAIL_UPDATE_WORKFLOW_TASK_ATTEMPT`] or more.
+    Failing,
+    /// The workflow has tried to close, and a workflow task is started.
+    Closing,
+}
+
+impl UpdateRefusal {
+    /// The refusal that answers an update request to a run with this `status`,
+    /// workflow task attempt and closing record: the first of v1.31.0's that
+    /// holds, in its order (`updateworkflow/api.go:118-155 @ v1.31.0`), or none.
+    /// A closed run gets none, since its lookup answers. Nothing here depends on
+    /// the update's id, so a request repeating a known id is refused as a new
+    /// one is.
+    fn of(status: ExecutionStatus, workflow_task_attempt: u32, closing: bool) -> Option<Self> {
+        if !status.is_open() {
+            None
+        } else if status == ExecutionStatus::Paused {
+            Some(Self::Paused)
+        } else if workflow_task_attempt >= tokeira_kernel::limits::FAIL_UPDATE_WORKFLOW_TASK_ATTEMPT
+        {
+            Some(Self::Failing)
+        } else if closing {
+            Some(Self::Closing)
+        } else {
+            None
+        }
+    }
+
+    /// The error a client gets for this refusal.
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Paused => crate::errors::UpdatePaused.into(),
+            Self::Failing => crate::errors::WorkflowNotReady {
+                message: crate::errors::UPDATE_WORKFLOW_TASK_FAILING,
+            }
+            .into(),
+            Self::Closing => crate::errors::WorkflowClosing.into(),
+        }
+    }
+}
+
+/// What a client finds for an update id (`look_up_update`).
+enum UpdateLookup {
+    /// An update in history, or one the run holds admitted.
+    Found(UpdateLifecycleSnapshot),
+    /// An id the run holds admitted whose request a restart lost and that no
+    /// history event delivers: v1.31.0 has forgotten it, so a retry is a new
+    /// update.
+    Lost,
+    /// No update with this id.
+    Unknown,
+}
+
 fn requested_stage(wait_policy: UpdateWaitPolicy) -> UpdateLifecycleStage {
     match wait_policy {
         UpdateWaitPolicy::Unspecified => UpdateLifecycleStage::Unspecified,
         UpdateWaitPolicy::Admitted => UpdateLifecycleStage::Admitted,
         UpdateWaitPolicy::Accepted => UpdateLifecycleStage::Accepted,
         UpdateWaitPolicy::Completed => UpdateLifecycleStage::Completed,
+    }
+}
+
+/// The kernel's paused and failing refusals of an update request, which a
+/// change between the runtime's read and the lane's apply can still raise,
+/// answered as [`TokeiraRuntime::refuse_update`] answers them; any other error as
+/// it is.
+fn update_refusal(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<crate::KernelRejected>() {
+        Some(crate::KernelRejected(tokeira_kernel::Reject::WorkflowPaused)) => {
+            UpdateRefusal::Paused.into_error()
+        }
+        Some(crate::KernelRejected(tokeira_kernel::Reject::UpdateWorkflowTaskFailing)) => {
+            UpdateRefusal::Failing.into_error()
+        }
+        _ => error,
     }
 }
 
@@ -894,8 +1056,73 @@ fn is_duplicate_update_reject(error: &anyhow::Error) -> bool {
 mod tests {
     use proptest::prelude::*;
     use time::{Duration, OffsetDateTime};
+    use tokeira_types::ExecutionStatus;
 
-    use super::query_sticky_deadline;
+    use super::{UpdateRefusal, query_sticky_deadline, update_refusal};
+
+    fn status() -> impl Strategy<Value = ExecutionStatus> {
+        prop_oneof![
+            Just(ExecutionStatus::Running),
+            Just(ExecutionStatus::Paused),
+            Just(ExecutionStatus::Completed),
+            Just(ExecutionStatus::Failed),
+            Just(ExecutionStatus::Cancelled),
+            Just(ExecutionStatus::Terminated),
+            Just(ExecutionStatus::ContinuedAsNew),
+            Just(ExecutionStatus::TimedOut),
+        ]
+    }
+
+    proptest! {
+        // Feature: update-refusals, Property 1: The refusals come first, in order
+        #[test]
+        fn the_first_refusal_that_holds_answers(
+            status in status(),
+            attempt in 0u32..6,
+            closing in any::<bool>(),
+        ) {
+            let refusal = UpdateRefusal::of(status, attempt, closing);
+            let holding = [
+                (status == ExecutionStatus::Paused, UpdateRefusal::Paused),
+                (attempt >= 3, UpdateRefusal::Failing),
+                (closing, UpdateRefusal::Closing),
+            ];
+            let expected = status
+                .is_open()
+                .then(|| holding.iter().find(|(holds, _)| *holds).map(|(_, refusal)| *refusal))
+                .flatten();
+            prop_assert_eq!(refusal, expected);
+        }
+    }
+
+    /// The kernel's refusals, raised when the run changed after the runtime's
+    /// read, answer as the runtime's own do; any other error passes through.
+    #[test]
+    fn the_kernels_update_refusals_answer_as_the_runtimes() {
+        let paused =
+            update_refusal(crate::KernelRejected(tokeira_kernel::Reject::WorkflowPaused).into());
+        assert!(
+            paused
+                .downcast_ref::<crate::errors::UpdatePaused>()
+                .is_some()
+        );
+        let failing = update_refusal(
+            crate::KernelRejected(tokeira_kernel::Reject::UpdateWorkflowTaskFailing).into(),
+        );
+        assert_eq!(
+            failing
+                .downcast_ref::<crate::errors::WorkflowNotReady>()
+                .map(|not_ready| not_ready.message),
+            Some(crate::errors::UPDATE_WORKFLOW_TASK_FAILING)
+        );
+        let other = update_refusal(
+            crate::KernelRejected(tokeira_kernel::Reject::RunClosed(
+                ExecutionStatus::Completed,
+            ))
+            .into(),
+        );
+        assert!(other.downcast_ref::<crate::KernelRejected>().is_some());
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(100))]

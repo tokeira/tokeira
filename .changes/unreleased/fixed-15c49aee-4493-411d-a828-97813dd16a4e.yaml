@@ -1,0 +1,5 @@
+kind: fixed
+body: An update that marks a namespace deleted no longer reclaims its workflows, and DeleteNamespace refuses a Nexus endpoint's target and restarts a repeated reclaim, as in v1.31.0.
+time: 2026-12-08T00:01:00+00:00
+custom:
+    Slice: 15c49aee-4493-411d-a828-97813dd16a4e

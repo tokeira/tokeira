@@ -68,10 +68,10 @@ proptest! {
     // The complete interpolated limit error survives multi-operation wrapping
     // (service/history/workflow/update/registry.go:438-449 @ v1.32.0).
     #[test]
-    fn update_limit_failure_retains_operation_shape(limit in -1i64..2001) {
-        let exceeded = tokeira_runtime::UpdateLimitExceeded { limit };
+    fn update_limit_failure_retains_operation_shape(limit in 0usize..2001) {
+        let exceeded = tokeira_kernel::limits::UpdateLimitExceeded::total(limit);
         let status = multi_operation_failure_to_status(crate::translate::MultiOperationFailure::Update {
-            started: false, error: crate::errors::EdgeError::from(anyhow::Error::new(exceeded)),
+            started: false, error: crate::errors::EdgeError::from(anyhow::Error::new(tokeira_runtime::KernelRejected(tokeira_kernel::Reject::UpdateLimitExceeded(exceeded.clone())))),
         });
         prop_assert_eq!(status.code(), Code::FailedPrecondition);
         prop_assert_eq!(status.message(), "Update-with-Start could not be executed.");
@@ -85,8 +85,8 @@ proptest! {
     }
 
     // Feature: v132-lifecycle-fidelity, Property 20: eager dispatch guards
-    // Keep the wire compatibility flag through translation without adding it to
-    // the kernel command (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:528-549 @ v1.32.0).
+    // The wire compatibility flag reaches the command the kernel's guard reads
+    // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:528-549 @ v1.32.0).
     #[test]
     fn eager_build_compatibility_flag_reaches_delivery(flags in prop::collection::vec(any::<bool>(), 0..16)) {
         let mut expected = std::collections::HashSet::new();
@@ -104,7 +104,11 @@ proptest! {
             }
         }).collect();
         let result = respond_completed_request_to_edge(workflowservice::RespondWorkflowTaskCompletedRequest { namespace: "default".into(), commands, ..Default::default() }).unwrap();
-        prop_assert_eq!(result.eager_use_workflow_build_id, expected);
+        let compatible: std::collections::HashSet<String> = result.commands.iter().filter_map(|command| match command.semantic_command() {
+            tokeira_kernel::WorkflowCommand::ScheduleActivity { activity_id, use_workflow_build_id: true, .. } => Some(activity_id.clone()),
+            _ => None,
+        }).collect();
+        prop_assert_eq!(compatible, expected);
     }
 
     // Feature: v132-lifecycle-fidelity, Property 5: running-workflow start leg
@@ -189,7 +193,11 @@ proptest! {
         } else {
             let mut without_callbacks = request;
             without_callbacks.request.as_mut().unwrap().completion_callbacks.clear();
-            prop_assert_eq!(result.unwrap(), update_request_to_edge(without_callbacks).unwrap());
+            // The measured size is the request's as received, callbacks included.
+            let accepted = result.unwrap();
+            let mut expected = update_request_to_edge(without_callbacks).unwrap();
+            expected.request_bytes = accepted.request_bytes;
+            prop_assert_eq!(accepted, expected);
         }
     }
 }

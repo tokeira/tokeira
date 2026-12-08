@@ -18,14 +18,13 @@ use tokeira_kernel::{
     HistoryEventKind, SignalRequest, StartRequest, WorkflowCommand, WorkflowTaskCompletedRequest,
 };
 use tokeira_runtime::{
-    ActivityTimeoutScannerConfig, BacklogConfig, COMPLETION_TOKEN_VERSION,
-    CompletionCallbackScannerConfig, CompletionDeliveryOutcome, EndpointTarget,
-    InMemoryNexusEndpointStore, LaneConfig, NexusCancelResult, NexusCompletion,
-    NexusCompletionClient, NexusCompletionDeps, NexusCompletionRuntimeConfig, NexusCompletionToken,
-    NexusEndpointRegistry, NexusEndpointSpec, NexusEndpointSpecTarget, NexusEndpointStore,
-    NexusHttpClient, NexusStartResult, NexusTaskCorrelation, NexusTaskRequest,
-    NexusTimeoutScannerConfig, SYSTEM_CALLBACK_URL, TimerScannerConfig, TokeiraRuntime,
-    WorkflowTimeoutScannerConfig,
+    ActivityTimeoutScannerConfig, COMPLETION_TOKEN_VERSION, CompletionCallbackScannerConfig,
+    CompletionDeliveryOutcome, EndpointTarget, InMemoryNexusEndpointStore, LaneConfig,
+    NexusCancelResult, NexusCompletion, NexusCompletionClient, NexusCompletionDeps,
+    NexusCompletionRuntimeConfig, NexusCompletionToken, NexusEndpointRegistry, NexusEndpointSpec,
+    NexusEndpointSpecTarget, NexusEndpointStore, NexusHttpClient, NexusStartResult,
+    NexusTaskCorrelation, NexusTaskRequest, NexusTimeoutScannerConfig, SYSTEM_CALLBACK_URL,
+    TimerScannerConfig, TokeiraRuntime, WorkflowTimeoutScannerConfig,
 };
 use tokeira_storage::{CommitResult, InMemoryStore, RunRepository};
 use tokeira_types::{
@@ -35,6 +34,12 @@ use tokeira_types::{
 use tokio::{runtime::Runtime, sync::Barrier};
 use tracing_subscriber::layer::SubscriberExt as _;
 use uuid::Uuid;
+
+/// How long a test waits for a Worker-target Nexus task. The outbound driver
+/// publishes it to the broker after the completing call has returned, so on a
+/// busy machine it can arrive well after that call. A poll returns as soon as
+/// the task arrives, so a passing test never waits this long.
+const NEXUS_TASK_WAIT: tokio::time::Duration = tokio::time::Duration::from_secs(2);
 
 /// Build a store-backed [`NexusEndpointRegistry`] seeded with `(name, target)` pairs.
 /// Mirrors how the live endpoint admin populates the shared store, so dispatch tests
@@ -215,11 +220,15 @@ async fn nexus_schedule_sync_complete_delivers_completed_resolution() -> Result<
                 schedule_to_start_timeout: None,
                 start_to_close_timeout: None,
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -292,19 +301,19 @@ async fn nexus_async_started_times_out_via_scanner() -> Result<()> {
                 service: "charge".to_string(),
                 operation: "authorize".to_string(),
                 input: payloads("input"),
-                // A non-zero schedule-to-close that elapses almost immediately:
-                // v1.31.0 treats a zero timeout as "no deadline" (it only emits the
-                // timeout task when the duration is non-zero), so the deadline must
-                // be a real, small interval for the scanner to fire.
-                schedule_to_close_timeout: Some(time::Duration::milliseconds(1)),
+                schedule_to_close_timeout: None,
                 schedule_to_start_timeout: None,
-                start_to_close_timeout: None,
+                start_to_close_timeout: Some(time::Duration::milliseconds(1)),
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -381,11 +390,15 @@ async fn nexus_cancel_requests_without_resolving() -> Result<()> {
                 schedule_to_start_timeout: None,
                 start_to_close_timeout: None,
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -451,11 +464,15 @@ async fn nexus_cancel_requests_without_resolving() -> Result<()> {
             worker_deployment_name: None,
             sticky: None,
             commands: vec![WorkflowCommand::CancelNexusOperation { scheduled_event_id }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -584,11 +601,15 @@ async fn nexus_schedule_to_start_times_out_via_scanner() -> Result<()> {
                 schedule_to_start_timeout: Some(time::Duration::milliseconds(20)),
                 start_to_close_timeout: None,
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -637,7 +658,6 @@ fn runtime_with_registry(
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
         ActivityTimeoutScannerConfig::default(),
         NexusTimeoutScannerConfig {
             scan_interval: tokio::time::Duration::from_millis(10),
@@ -699,11 +719,15 @@ async fn worker_targeted_nexus_schedule_publishes_to_broker() -> Result<()> {
                 schedule_to_start_timeout: None,
                 start_to_close_timeout: None,
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -712,7 +736,7 @@ async fn worker_targeted_nexus_schedule_publishes_to_broker() -> Result<()> {
         .poll(
             namespace_id,
             TaskQueueName("nexus-q".to_string()),
-            tokio::time::Duration::from_millis(50),
+            NEXUS_TASK_WAIT,
         )
         .await
         .expect("worker-targeted nexus task should publish");
@@ -804,11 +828,15 @@ async fn worker_targeted_nexus_cancel_publishes_to_broker() -> Result<()> {
                 schedule_to_start_timeout: None,
                 start_to_close_timeout: None,
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
     let start_task = runtime
@@ -816,7 +844,7 @@ async fn worker_targeted_nexus_cancel_publishes_to_broker() -> Result<()> {
         .poll(
             namespace_id,
             TaskQueueName("nexus-q".to_string()),
-            tokio::time::Duration::from_millis(50),
+            NEXUS_TASK_WAIT,
         )
         .await
         .expect("worker-targeted nexus start should publish");
@@ -850,6 +878,7 @@ async fn worker_targeted_nexus_cancel_publishes_to_broker() -> Result<()> {
                 run_key,
                 "op-1".to_string(),
                 scheduled_event_id,
+                None,
                 tokeira_kernel::NexusResolution::Started {
                     operation_token: "handler-token".to_string(),
                     links: Vec::new(),
@@ -895,11 +924,15 @@ async fn worker_targeted_nexus_cancel_publishes_to_broker() -> Result<()> {
             worker_deployment_name: None,
             sticky: None,
             commands: vec![WorkflowCommand::CancelNexusOperation { scheduled_event_id }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -908,7 +941,7 @@ async fn worker_targeted_nexus_cancel_publishes_to_broker() -> Result<()> {
         .poll(
             namespace_id,
             TaskQueueName("nexus-q".to_string()),
-            tokio::time::Duration::from_millis(50),
+            NEXUS_TASK_WAIT,
         )
         .await
         .expect("worker-targeted nexus cancel should publish");
@@ -998,11 +1031,15 @@ async fn worker_targeted_cancel_before_start_is_delivered_after_started_resoluti
                 schedule_to_start_timeout: None,
                 start_to_close_timeout: None,
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -1011,7 +1048,7 @@ async fn worker_targeted_cancel_before_start_is_delivered_after_started_resoluti
         .poll(
             namespace_id,
             TaskQueueName("nexus-q".to_string()),
-            tokio::time::Duration::from_millis(50),
+            NEXUS_TASK_WAIT,
         )
         .await
         .expect("start task should be published");
@@ -1069,11 +1106,15 @@ async fn worker_targeted_cancel_before_start_is_delivered_after_started_resoluti
             worker_deployment_name: None,
             sticky: None,
             commands: vec![WorkflowCommand::CancelNexusOperation { scheduled_event_id }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -1108,6 +1149,7 @@ async fn worker_targeted_cancel_before_start_is_delivered_after_started_resoluti
                 run_key,
                 "op-1".to_string(),
                 scheduled_event_id,
+                None,
                 tokeira_kernel::NexusResolution::Started {
                     operation_token: "handler-token".to_string(),
                     links: Vec::new(),
@@ -1120,7 +1162,7 @@ async fn worker_targeted_cancel_before_start_is_delivered_after_started_resoluti
         .poll(
             namespace_id,
             TaskQueueName("nexus-q".to_string()),
-            tokio::time::Duration::from_millis(50),
+            NEXUS_TASK_WAIT,
         )
         .await
         .expect("started resolution should release the pending cancel");
@@ -1198,6 +1240,9 @@ proptest! {
                         schedule_to_start_timeout: None,
                         start_to_close_timeout: None,
                     }],
+                    eager_activities: Default::default(),
+                    inline_workflow_task: None,
+                    heartbeat: Default::default(),
                     force_new_workflow_task: false,
                     limits: Default::default(),
                     delivered_update_ids: Vec::new(),
@@ -1205,6 +1250,7 @@ proptest! {
                         time::OffsetDateTime::UNIX_EPOCH,
                     ),
                     now: OffsetDateTime::now_utc(),
+                    command_sizes: Vec::new(),
                 })
                 .await
                 .expect("schedule nexus op");
@@ -1214,7 +1260,7 @@ proptest! {
                 .poll(
                     namespace_id,
                     TaskQueueName("nexus-q".to_string()),
-                    tokio::time::Duration::from_millis(50),
+                    NEXUS_TASK_WAIT,
                 )
                 .await
                 .expect("start task");
@@ -1302,7 +1348,7 @@ proptest! {
                 .resolve_nexus_operation(
                     run_key,
                     expected_operation_id.clone(),
-                    scheduled_event_id,
+                    scheduled_event_id,None,
                     tokeira_kernel::NexusResolution::Started {
                         operation_token: handler_token.clone(),
                         links: Vec::new(),
@@ -1352,6 +1398,9 @@ proptest! {
                 worker_deployment_name: None,
                 sticky: None,
                     commands: vec![WorkflowCommand::CancelNexusOperation { scheduled_event_id }],
+                    eager_activities: Default::default(),
+                    inline_workflow_task: None,
+                    heartbeat: Default::default(),
                     force_new_workflow_task: false,
                     limits: Default::default(),
                     delivered_update_ids: Vec::new(),
@@ -1359,6 +1408,7 @@ proptest! {
                         time::OffsetDateTime::UNIX_EPOCH,
                     ),
                     now: OffsetDateTime::now_utc(),
+                    command_sizes: Vec::new(),
                 })
                 .await
                 .expect("cancel nexus op");
@@ -1368,7 +1418,7 @@ proptest! {
                 .poll(
                     namespace_id,
                     TaskQueueName("nexus-q".to_string()),
-                    tokio::time::Duration::from_millis(50),
+                    NEXUS_TASK_WAIT,
                 )
                 .await
                 .expect("cancel task");
@@ -1469,11 +1519,15 @@ async fn nexus_unknown_endpoint_delivers_failed_resolution() -> Result<()> {
                 schedule_to_start_timeout: None,
                 start_to_close_timeout: None,
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -1568,11 +1622,15 @@ async fn cross_namespace_async_nexus_completes_back_to_originator() -> Result<()
                 schedule_to_start_timeout: None,
                 start_to_close_timeout: None,
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -1584,7 +1642,7 @@ async fn cross_namespace_async_nexus_completes_back_to_originator() -> Result<()
         .poll(
             ns_agents,
             TaskQueueName("odori-agent-nexus-q".to_string()),
-            tokio::time::Duration::from_millis(50),
+            NEXUS_TASK_WAIT,
         )
         .await
         .expect("worker-targeted nexus task should publish to the agents-namespace broker");
@@ -1632,6 +1690,7 @@ async fn cross_namespace_async_nexus_completes_back_to_originator() -> Result<()
                 parent_run_key,
                 "op-agent".to_string(),
                 scheduled_event_id,
+                None,
                 tokeira_kernel::NexusResolution::Started {
                     operation_token: String::new(),
                     links: Vec::new()
@@ -1662,6 +1721,7 @@ async fn cross_namespace_async_nexus_completes_back_to_originator() -> Result<()
                 parent_run_key,
                 "op-agent".to_string(),
                 scheduled_event_id,
+                None,
                 tokeira_kernel::NexusResolution::Completed {
                     result: payloads("agent-turn-result"),
                     links: Vec::new(),
@@ -2059,7 +2119,6 @@ fn runtime_with_completion_client(
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
         ActivityTimeoutScannerConfig::default(),
         NexusTimeoutScannerConfig::default(),
         registry,
@@ -2154,11 +2213,15 @@ async fn close_workflow_with_callbacks(
             worker_deployment_name: None,
             sticky: None,
             commands: vec![close],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
     Ok(run_key)
@@ -2556,14 +2619,16 @@ async fn sweep_rebuilds_backing_off_completion_callbacks() -> Result<()> {
     })
     .await?;
 
-    // The default single-shard store homes every run on shard 0; the rebuild query finds
-    // the backing-off callback there.
-    let entries = store
-        .list_runs_with_pending_completion_callbacks_for_shard(
-            tokeira_types::ShardId(0),
-            usize::MAX,
-        )
+    // The default single-shard store homes every run on shard 0; the run is a
+    // recovery candidate there, and its entries name the backing-off callback.
+    let page = store
+        .list_recovery_candidates_for_shard(tokeira_types::ShardId(0), None, 100)
         .await?;
+    let entries: Vec<_> = page
+        .states
+        .iter()
+        .flat_map(|state| tokeira_storage::recovery_entries(state).completion_callbacks)
+        .collect();
     assert!(
         entries
             .iter()
@@ -2644,7 +2709,6 @@ async fn completion_callback_exhausts_max_attempts_to_failed() -> Result<()> {
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
         ActivityTimeoutScannerConfig::default(),
         NexusTimeoutScannerConfig::default(),
         seed_registry(vec![]),

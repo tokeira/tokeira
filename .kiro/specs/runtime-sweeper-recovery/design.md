@@ -1,5 +1,20 @@
 # Design Document: Sweeper and Recovery
 
+## Workflow dispatch alignment
+
+[Workflow-dispatch](../workflow-dispatch/requirements.md) Requirements 7–8 supersede
+the workflow-only republish/read-only recovery assumptions and expired-affinity
+cleanup described below. Its acquisition protocol repairs missing and stale rows
+under the execution-home transaction fence, restores pending absolute sticky
+deadlines even after affinity reset, and serves only after both walks and timeout
+reconstruction succeed. The lease-fence prerequisite is explicit in its
+[design](../workflow-dispatch/design.md); a separate epoch precheck is insufficient.
+Activity and unrelated timeout recovery retain their existing contracts.
+
+This is a planned replacement, not an implementation claim. The
+[workflow-dispatch task plan](../workflow-dispatch/tasks.md) tracks its code and
+verification; existing completion marks below retain their historical meaning.
+
 ## Overview
 
 This design covers the sweeper and recovery subsystem for the Tokeira runtime. The sweeper is a one-time scan executed after shard acquisition that reconstructs volatile delivery state (broker queues, timeout tracking maps) from authoritative durable storage. Combined with epoch-fenced shard leases, it ensures no dispatchable work is lost across failovers while preventing stale owners from committing.
@@ -7,7 +22,7 @@ This design covers the sweeper and recovery subsystem for the Tokeira runtime. T
 The feature spans five areas:
 
 1. **Shard lifecycle** — lease acquisition with epoch fencing, periodic renewal, and graceful relinquish/drain.
-2. **Post-failover reconstruction** — sweeping `workflow_hot`, `activity_state`, and `timer_bucket` to republish pending tasks and due timers.
+2. **Post-failover reconstruction** — sweeping `workflow_hot` (through the recovery candidate listing), due `activity_dispatch` rows, and `timer_bucket` to republish pending tasks and due timers.
 3. **Timeout tracking reconstruction** — rebuilding `ActivityTrackingState`, `WorkflowTimeoutTrackingState`, and `NexusTimeoutTrackingState` from authoritative storage.
 4. **Shard-scoped scanning** — restricting all background scanners (timer, workflow timeout, activity timeout, Nexus timeout) to runs belonging to owned shards.
 5. **InMemoryStore shard awareness** — adding shard-to-run mapping and shard-filtered query variants to the development store.
@@ -58,7 +73,7 @@ sequenceDiagram
 
     Runtime->>Store: list_due_timers_for_shard(shard_id, now)
     Store-->>Runtime: due timers
-    Runtime->>Runtime: inject TimerDue commands
+    Runtime->>Runtime: inject the timer scanner's commands
 
     Runtime->>Store: list_open_runs_with_workflow_timeouts(shard_id)
     Store-->>Runtime: runs with timeout config
@@ -202,7 +217,7 @@ pub struct ActivityState {
 
 Ownership: `scheduled_at` is set by the kernel when processing `ScheduleActivity`. `started_at` is set by the runtime in `start_activity_task` (the activity-start OCC upsert that bumps `stamp`). This matches the existing codebase where activity starts are runtime-side operations, not kernel history events.
 
-On sweep recovery, `last_heartbeat_at` defaults to `None` (falls back to `started_at` for heartbeat timeout evaluation — may produce false-positive heartbeat timeouts if the activity had been heartbeating regularly before failover but the elapsed time since `started_at` exceeds the heartbeat timeout; this is an accepted trade-off since suppressing heartbeat evaluation entirely would leave genuinely unresponsive activities undetected) and `cancel_requested` defaults to `false` (re-established on next worker heartbeat).
+On sweep recovery, `last_heartbeat_at` is the activity's persisted last heartbeat time ([activity-heartbeat-time](../activity-heartbeat-time/design.md)), and heartbeat timeout evaluation runs from the later of `started_at` and that time. `cancel_requested` defaults to `false`; the heartbeat response reads the durable `ActivityState.cancel_requested`, so nothing is lost.
 
 ### Durable PendingNexusOperation Extension
 
@@ -343,6 +358,8 @@ if token.shard_epoch != current_epoch {
 }
 ```
 
+This read checks the epoch before the response reaches its lane. It does not fence the token's attempt: the attempt is checked again against the state the response changes (`api-conformance-activity-by-id` Requirement 13).
+
 Note: completion validation uses `epoch_of()` (returns epoch in any state including Draining), not `owns()` (returns epoch only when Active). This allows in-flight completions to succeed during the Draining phase, consistent with Requirement 15.3. Command admission uses `is_active()` to gate new work.
 
 ### Shard-to-Run Mapping
@@ -480,7 +497,7 @@ pub struct NexusTimeoutEntry {
 
 ### Property 7: Due timer sweep completeness
 
-*For any* set of due timers belonging to runs in a shard, after `sweep_shard` completes, a `Command::TimerDue` SHALL have been submitted to the appropriate lane for each due timer.
+*For any* set of due timers belonging to runs in a shard, after `sweep_shard` completes, the command the timer scanner submits for each due timer (`Command::WorkflowStartDelayElapsed` for the start-delay timer, `Command::TimerDue` otherwise) SHALL have been submitted to the appropriate lane.
 
 **Validates: Requirements 6.1, 6.2**
 
@@ -566,6 +583,7 @@ pub struct NexusTimeoutEntry {
 
 - Storage query failure during sweep (e.g., `list_dispatchable_workflow_tasks_for_shard` fails): Log at error level, retry the failed query with backoff. If the sweep cannot complete after bounded retries, relinquish the shard rather than operating with incomplete state.
 - Broker publication failure during sweep: Log at warn level. The broker is in-memory and should not fail, but if it does (e.g., channel full), retry. This is a transient condition.
+- Due timer command rejected or failing during the sweep: handled as the timer scanner handles it (Requirement 6.5). The row of a closed or missing run is deleted if it still has the fire time that was read; any other rejection is logged at debug level and any other failure at warn level, and the row is left for the scanner. The sweep continues either way.
 
 ### Command Admission Failures
 

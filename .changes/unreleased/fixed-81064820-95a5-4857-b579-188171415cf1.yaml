@@ -1,0 +1,5 @@
+kind: fixed
+body: Start, signal-with-start and update-with-start now refuse the two workflow ID policy pairs that v1.31.0 refuses.
+time: 2026-12-07T00:00:00+00:00
+custom:
+    Slice: 81064820-95a5-4857-b579-188171415cf1

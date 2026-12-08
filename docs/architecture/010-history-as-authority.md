@@ -70,7 +70,6 @@ RunAuthority(run) =
   (
     workflow_hot(run),
     history_batches(run),
-    activity_state(run, *),
     timer_rows(run, *),
     request_dedupe(run, *)
   )
@@ -80,7 +79,7 @@ where:
 
 - `workflow_hot` contains the latest transition sequence, last event ID, status, wait bits, sticky hints, and small summary fields,
 - `history_batches` are immutable append-only event batches,
-- `activity_state` holds the normalized current state of each open activity,
+- `activity_dispatch` holds a row for each activity that can be offered to a worker, while the activity itself lives in the run's state,
 - `timer_rows` hold outstanding due-time obligations,
 - `request_dedupe` prevents duplicate state transitions on retry.
 
@@ -124,7 +123,7 @@ A transition typically does all of the following atomically:
 
 1. append a batch of history events,
 2. update `workflow_hot`,
-3. upsert/delete affected activity rows,
+3. upsert/delete affected activity dispatch rows,
 4. upsert/delete affected timer rows,
 5. record request dedupe,
 6. emit dispatch intents,
@@ -137,7 +136,7 @@ In Tokeira, that single transition can produce:
 - `WorkflowTaskCompleted`
 - `ActivityTaskScheduled`
 - updated `workflow_hot` with no outstanding WFT,
-- `activity_state` for the new activity,
+- the new activity in the run's state, with its `activity_dispatch` row,
 - a derived `DispatchActivityTask` effect,
 - optional visibility changes.
 
@@ -175,7 +174,7 @@ Per-run single-writer transitions are easier to model than cross-service queue c
 
 ### Easier rebuild
 
-If dispatch backlog disappears, rebuild it from `workflow_hot` and `activity_state`.  
+If dispatch backlog disappears, rebuild it from `workflow_hot` and `activity_dispatch`.\
 If visibility disappears, rebuild it from projection logs or even from history plus summary state.
 
 ### Better fit for Aurora DSQL

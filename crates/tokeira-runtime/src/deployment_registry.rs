@@ -32,6 +32,7 @@ use std::{
 
 use thiserror::Error;
 use time::{Duration, OffsetDateTime};
+use tokeira_clock::{Clock, system_clock};
 use tokeira_storage::{
     BuildId, ComputeConfig, ComputeConfigScalingGroup, ComputeProvider, ComputeScaler,
     ConflictToken, DeploymentCasResult, DeploymentKey, DeploymentName, DeploymentTaskQueueType,
@@ -202,47 +203,43 @@ fn drainage_refresh_interval() -> Duration {
         .unwrap_or(DRAINAGE_REFRESH_INTERVAL)
 }
 
-/// Clock used by the registry to stamp caller-visible state transitions.
-pub trait RegistryClock: Send + Sync {
-    fn now(&self) -> OffsetDateTime;
-}
-
-/// Production registry clock backed by the system UTC clock.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SystemRegistryClock;
-
-impl RegistryClock for SystemRegistryClock {
-    fn now(&self) -> OffsetDateTime {
-        OffsetDateTime::now_utc()
-    }
-}
-
 /// Runtime owner for Worker Deployment registry state.
 #[derive(Clone)]
 pub struct DeploymentRegistry {
+    identities: Arc<dyn tokeira_types::IdentitySource>,
     repository: Arc<dyn WorkerDeploymentRepository>,
     run_repository: Option<Arc<dyn RunRepository>>,
     worker_registry: WorkerRegistry,
-    clock: Arc<dyn RegistryClock>,
+    clock: Arc<dyn Clock>,
     membership_cache: Arc<Mutex<HashMap<VersionMembershipCacheKey, CachedMembership>>>,
     reactivation_cache: Arc<Mutex<HashMap<VersionReactivationCacheKey, OffsetDateTime>>>,
     worker_compute_reconcile_sink: Arc<Mutex<Arc<dyn WorkerComputeReconcileSink>>>,
 }
 
 impl DeploymentRegistry {
+    /// Share request-id allocation with the stack that owns this registry.
+    pub fn with_identity_source(
+        mut self,
+        identities: Arc<dyn tokeira_types::IdentitySource>,
+    ) -> Self {
+        self.identities = identities;
+        self
+    }
+
     pub fn new(
         repository: Arc<dyn WorkerDeploymentRepository>,
         worker_registry: WorkerRegistry,
     ) -> Self {
-        Self::with_clock(repository, worker_registry, Arc::new(SystemRegistryClock))
+        Self::with_clock(repository, worker_registry, system_clock())
     }
 
     pub fn with_clock(
         repository: Arc<dyn WorkerDeploymentRepository>,
         worker_registry: WorkerRegistry,
-        clock: Arc<dyn RegistryClock>,
+        clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
+            identities: Arc::new(tokeira_types::RandomIdentities),
             repository,
             run_repository: None,
             worker_registry,
@@ -264,7 +261,7 @@ impl DeploymentRegistry {
             repository,
             run_repository,
             worker_registry,
-            Arc::new(SystemRegistryClock),
+            system_clock(),
         )
     }
 
@@ -272,9 +269,10 @@ impl DeploymentRegistry {
         repository: Arc<dyn WorkerDeploymentRepository>,
         run_repository: Arc<dyn RunRepository>,
         worker_registry: WorkerRegistry,
-        clock: Arc<dyn RegistryClock>,
+        clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
+            identities: Arc::new(tokeira_types::RandomIdentities),
             repository,
             run_repository: Some(run_repository),
             worker_registry,
@@ -1191,7 +1189,7 @@ impl DeploymentRegistry {
         // Default an empty request_id to a generated UUID so the dedupe set always has a
         // stable key, matching the server-side defaulting in `workflow_handler.go:185 @
         // v1.31.0`.
-        let effective_request_id = effective_request_id(&cmd.request_id);
+        let effective_request_id = effective_request_id(&cmd.request_id, self.identities.as_ref());
         let max_versions = max_versions_per_deployment();
         let poller_window = active_poller_window();
         self.mutate_deployment(&key, |loaded, now| {
@@ -3176,9 +3174,12 @@ fn validate_non_empty_key(key: &str, label: &str) -> Result<(), RegistryError> {
     }
 }
 
-fn effective_request_id(request_id: &str) -> String {
+fn effective_request_id(
+    request_id: &str,
+    identities: &dyn tokeira_types::IdentitySource,
+) -> String {
     if request_id.is_empty() {
-        uuid::Uuid::new_v4().to_string()
+        identities.next_uuid().to_string()
     } else {
         request_id.to_string()
     }
@@ -3345,6 +3346,7 @@ fn decode_page_token(token: &str) -> Option<DeploymentName> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use tokeira_storage::WriteFence;
 
     #[cfg(feature = "conformance")]
     use std::time::Duration as StdDuration;
@@ -3363,7 +3365,7 @@ mod tests {
     };
     use tokeira_types::{
         Memo, NamespaceId, Payloads, RequestContext, RequestId, RunId, RunKey, SearchAttributes,
-        ShardEpoch, TaskQueueName, WorkerIdentity, WorkflowId, WorkflowType,
+        TaskQueueName, WorkerIdentity, WorkflowId, WorkflowType,
     };
     use tokio::task::JoinSet;
 
@@ -3377,7 +3379,7 @@ mod tests {
     #[derive(Debug)]
     struct FixedClock(OffsetDateTime);
 
-    impl RegistryClock for FixedClock {
+    impl Clock for FixedClock {
         fn now(&self) -> OffsetDateTime {
             self.0
         }
@@ -3393,7 +3395,7 @@ mod tests {
         }
     }
 
-    impl RegistryClock for AdjustableClock {
+    impl Clock for AdjustableClock {
         fn now(&self) -> OffsetDateTime {
             *self.0.lock().expect("test clock lock poisoned")
         }
@@ -3876,7 +3878,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             store
-                .commit_transition(run_key, transition, ShardEpoch::ZERO)
+                .commit_transition(run_key, transition, WriteFence::Unfenced)
                 .await
                 .unwrap(),
             CommitResult::Applied { .. }
@@ -3904,7 +3906,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             store
-                .commit_transition(run_key, transition, ShardEpoch::ZERO)
+                .commit_transition(run_key, transition, WriteFence::Unfenced)
                 .await
                 .unwrap(),
             CommitResult::Applied { .. }

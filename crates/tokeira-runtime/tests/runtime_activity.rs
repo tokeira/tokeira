@@ -8,8 +8,8 @@ use tokeira_kernel::{
     UpdateActivityOptionsRequest, WorkflowCommand, WorkflowTaskCompletedRequest,
 };
 use tokeira_runtime::{
-    ActivityTokenResolutionError, BacklogConfig, LaneConfig, TimerScannerConfig, TokeiraRuntime,
-    WorkflowTimeoutScannerConfig,
+    ActivityTokenResolutionError, LaneConfig, TimerScannerConfig, TokeiraRuntime,
+    UpdateActivitiesOptionsRequest, WorkflowTimeoutScannerConfig,
 };
 use tokeira_storage::{CommitResult, InMemoryStore, RunRepository};
 use tokeira_types::{
@@ -27,7 +27,6 @@ async fn schedule_poll_complete_activity_produces_completed_history() -> Result<
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     );
     let namespace_id = NamespaceId::new();
     let workflow_id = WorkflowId("activity-complete".to_string());
@@ -76,7 +75,6 @@ async fn retryable_activity_failure_redispatches_next_attempt() -> Result<()> {
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     );
     let namespace_id = NamespaceId::new();
 
@@ -118,12 +116,42 @@ async fn retryable_activity_failure_redispatches_next_attempt() -> Result<()> {
         .fail_activity_task(
             first.token,
             Payload::new(b"boom".to_vec()),
-            Some("retryable".to_string()),
-            false,
+            tokeira_runtime::retry::ActivityFailure::Application {
+                error_type: "retryable".to_string(),
+                non_retryable: false,
+                next_retry_delay: None,
+            },
+            None,
             None,
             RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
         )
         .await?;
+
+    let LoadedRun::Existing(retrying) = store.load_run(first.run_key).await? else {
+        panic!("retrying run must remain present");
+    };
+    let rows = store
+        .list_all_dispatchable_activity_tasks(&activity_queue(namespace_id), 100)
+        .await?;
+    assert_eq!(
+        rows.len(),
+        1,
+        "retry intent must be committed: {:?}",
+        retrying.activities
+    );
+    assert_eq!(rows[0].attempt, 2);
+    let page = store
+        .list_activity_dispatch_page(
+            &tokeira_storage::ActivityDiscoveryRange {
+                namespace_id,
+                queue_name: activity_queue(namespace_id).task_queue,
+            },
+            OffsetDateTime::now_utc() + Duration::days(1),
+            None,
+            std::num::NonZeroU32::new(64).unwrap(),
+        )
+        .await?;
+    assert_eq!(page.candidates.len(), 1, "retry must be discoverable");
 
     // The retried attempt is published only after the 1s retry backoff
     // (v1.31.0 dispatches retries on a retry timer, activity.go:74 @ v1.31.0),
@@ -162,7 +190,6 @@ async fn retryable_activity_failure_preserves_versioned_queue() -> Result<()> {
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     );
     let namespace_id = NamespaceId::new();
     let deployment = DeploymentId("deploy-a".to_string());
@@ -220,8 +247,12 @@ async fn retryable_activity_failure_preserves_versioned_queue() -> Result<()> {
         .fail_activity_task(
             first.token,
             Payload::new(b"boom".to_vec()),
-            Some("retryable".to_string()),
-            false,
+            tokeira_runtime::retry::ActivityFailure::Application {
+                error_type: "retryable".to_string(),
+                non_retryable: false,
+                next_retry_delay: None,
+            },
+            None,
             None,
             RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
         )
@@ -269,7 +300,6 @@ async fn non_retryable_activity_failure_submits_failed_resolution() -> Result<()
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     );
     let namespace_id = NamespaceId::new();
     let run_key = start_and_schedule_activity(
@@ -300,8 +330,12 @@ async fn non_retryable_activity_failure_submits_failed_resolution() -> Result<()
         .fail_activity_task(
             started.token,
             Payload::new(b"boom".to_vec()),
-            Some("fatal".to_string()),
-            false,
+            tokeira_runtime::retry::ActivityFailure::Application {
+                error_type: "fatal".to_string(),
+                non_retryable: false,
+                next_retry_delay: None,
+            },
+            None,
             None,
             RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
         )
@@ -355,7 +389,6 @@ async fn republish_activity_queue_after_restart_restores_pollability() -> Result
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     );
     let _ = start_and_schedule_activity(
         &runtime,
@@ -366,24 +399,36 @@ async fn republish_activity_queue_after_restart_restores_pollability() -> Result
     )
     .await?;
 
+    let shutdown = runtime.shutdown_handle();
+    shutdown.begin_shutdown();
+    shutdown
+        .wait(std::time::Instant::now() + std::time::Duration::from_secs(10))
+        .await?;
+    drop(runtime);
+
     let restarted = TokeiraRuntime::new(
         store.clone(),
         2,
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     );
+    restarted.ready().await?;
     let count = restarted
         .republish_activity_queue(activity_queue(namespace_id), 10)
         .await?;
-    assert!(count >= 1);
+    assert_eq!(
+        count, 0,
+        "waking discovery performs no synchronous publication"
+    );
 
+    // After the restart only a discovery pass republishes the activity, so the
+    // poll window must cover the pass.
     let started = restarted
         .poll_activity_task(
             activity_queue(namespace_id),
             WorkerIdentity("worker-a".to_string()),
-            tokio::time::Duration::from_millis(5),
+            tokio::time::Duration::from_secs(5),
         )
         .await?;
     assert!(started.is_some());
@@ -399,7 +444,6 @@ async fn resolve_activity_token_matches_started_activity() -> Result<()> {
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     );
     let namespace_id = NamespaceId::new();
     let run_key = start_and_schedule_activity(
@@ -438,7 +482,6 @@ async fn resolve_activity_token_distinguishes_missing_and_not_started() -> Resul
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     );
     let namespace_id = NamespaceId::new();
     let run_key = start_and_schedule_activity(
@@ -479,6 +522,105 @@ async fn resolve_activity_token_distinguishes_missing_and_not_started() -> Resul
     Ok(())
 }
 
+/// v1.31.0 checks that a run is still running before it looks an activity up by id, so a
+/// closed run refuses resolution alike for a pending activity, which it keeps, and for an
+/// activity it never had.
+#[tokio::test]
+async fn resolve_activity_token_refuses_a_closed_run() -> Result<()> {
+    let store = Arc::new(InMemoryStore::default());
+    let runtime = TokeiraRuntime::new(
+        store.clone(),
+        2,
+        LaneConfig::default(),
+        TimerScannerConfig::default(),
+        WorkflowTimeoutScannerConfig::default(),
+    );
+    let namespace_id = NamespaceId::new();
+    let start = runtime
+        .start_workflow(start_request(
+            namespace_id,
+            WorkflowId("activity-by-id-closed".to_string()),
+            "req-start",
+        ))
+        .await?;
+    let run_key = match start {
+        CommitResult::Applied { new_state } => new_state.run_key,
+        other => panic!("unexpected start result: {other:?}"),
+    };
+    let workflow_task = runtime
+        .poll_workflow_task(
+            workflow_queue(namespace_id),
+            WorkerIdentity("worker-a".to_string()),
+            tokio::time::Duration::from_millis(5),
+        )
+        .await?
+        .expect("workflow task should be pollable");
+    // Scheduling the activity and completing in one task closes the run with
+    // the activity still pending.
+    let _ = runtime
+        .complete_workflow_task(WorkflowTaskCompletedRequest {
+            client_discards_speculative_with_events: false,
+            token: workflow_task.token,
+            identity: WorkerIdentity("worker-a".to_string()),
+            sdk_metadata: None,
+            metering_metadata: None,
+            worker_version: None,
+            versioning_behavior: tokeira_kernel::VersioningBehavior::Unspecified,
+            deployment_version: None,
+            worker_deployment_name: None,
+            sticky: None,
+            commands: vec![
+                WorkflowCommand::ScheduleActivity {
+                    activity_id: "activity-1".to_string(),
+                    activity_type: "activity-type".to_string(),
+                    task_queue: TaskQueueName("activity-q".to_string()),
+                    input: payloads("input"),
+                    header: None,
+                    request_eager_execution: false,
+                    use_workflow_build_id: false,
+                    retry_policy: None,
+                    deployment: None,
+                    build_id: None,
+                    schedule_to_close_timeout: Some(Duration::minutes(5)),
+                    schedule_to_start_timeout: Some(Duration::seconds(30)),
+                    start_to_close_timeout: Some(Duration::minutes(1)),
+                    heartbeat_timeout: Some(Duration::seconds(20)),
+                    priority: None,
+                },
+                WorkflowCommand::CompleteWorkflow {
+                    result: payloads("done"),
+                },
+            ],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
+            force_new_workflow_task: false,
+            limits: Default::default(),
+            delivered_update_ids: Vec::new(),
+            request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
+            now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
+        })
+        .await?;
+    let LoadedRun::Existing(state) = store.load_run(run_key).await? else {
+        panic!("run should exist");
+    };
+    assert!(!state.is_open());
+    assert!(state.activities.contains_key("activity-1"));
+
+    for activity_id in ["activity-1", "missing-activity"] {
+        let error = runtime
+            .resolve_activity_token(run_key, activity_id)
+            .await
+            .expect_err("a closed run should not resolve an activity token");
+        assert!(
+            matches!(error, ActivityTokenResolutionError::RunClosed { .. }),
+            "{activity_id}: {error:?}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn cancel_activity_task_emits_canceled_history_with_worker_identity() -> Result<()> {
     let store = Arc::new(InMemoryStore::default());
@@ -488,7 +630,6 @@ async fn cancel_activity_task_emits_canceled_history_with_worker_identity() -> R
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     );
     let namespace_id = NamespaceId::new();
     let run_key = start_and_schedule_activity(
@@ -510,6 +651,57 @@ async fn cancel_activity_task_emits_canceled_history_with_worker_identity() -> R
         .expect("activity should be pollable");
     let identity = WorkerIdentity("worker-a".to_string());
     let details = payloads("cancel-details");
+
+    // A worker may acknowledge only a requested cancellation
+    // (service/history/api/respondactivitytaskcanceled/api.go:81-95 @ v1.31.0).
+    let now = OffsetDateTime::now_utc();
+    runtime
+        .submit(
+            run_key,
+            Command::Signal(tokeira_kernel::SignalRequest {
+                signal_name: "cancel".into(),
+                input: Payloads::default(),
+                header: None,
+                links: Vec::new(),
+                request: RequestContext::unattributed(now),
+                now,
+            }),
+        )
+        .await?;
+    let task = runtime
+        .poll_workflow_task(
+            workflow_queue(namespace_id),
+            identity.clone(),
+            tokio::time::Duration::from_millis(5),
+        )
+        .await?
+        .expect("cancel task");
+    runtime
+        .complete_workflow_task(WorkflowTaskCompletedRequest {
+            client_discards_speculative_with_events: false,
+            token: task.token,
+            identity: identity.clone(),
+            sdk_metadata: None,
+            metering_metadata: None,
+            worker_version: None,
+            versioning_behavior: tokeira_kernel::VersioningBehavior::Unspecified,
+            deployment_version: None,
+            worker_deployment_name: None,
+            sticky: None,
+            commands: vec![WorkflowCommand::RequestCancelActivity {
+                scheduled_event_id: started.token.schedule_event_id,
+            }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
+            force_new_workflow_task: false,
+            limits: Default::default(),
+            delivered_update_ids: Vec::new(),
+            request: RequestContext::unattributed(now),
+            now,
+            command_sizes: Vec::new(),
+        })
+        .await?;
 
     runtime
         .cancel_activity_task(
@@ -544,7 +736,6 @@ async fn update_activity_options_applies_field_changes_to_scheduled_activity() -
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     );
     let namespace_id = NamespaceId::new();
     let run_key = start_and_schedule_activity(
@@ -600,6 +791,94 @@ async fn update_activity_options_applies_field_changes_to_scheduled_activity() -
     );
     assert_eq!(activity.start_to_close_timeout, Some(Duration::minutes(2)));
     assert_eq!(activity.heartbeat_timeout, None);
+    Ok(())
+}
+
+// Feature: history-pagination, Property 4: Single facts come from state or by id
+#[tokio::test]
+async fn restoring_activity_options_reads_the_scheduled_event_by_id() -> Result<()> {
+    let store = Arc::new(InMemoryStore::default());
+    let runtime = TokeiraRuntime::new(
+        store.clone(),
+        2,
+        LaneConfig::default(),
+        TimerScannerConfig::default(),
+        WorkflowTimeoutScannerConfig::default(),
+    );
+    let run_key = start_and_schedule_activity(
+        &runtime,
+        NamespaceId::new(),
+        WorkflowId("restore-activity-options".to_string()),
+        "activity-1",
+        None,
+    )
+    .await?;
+    let request = |request_id: &str| RequestContext {
+        request_id: RequestId(request_id.to_string()),
+        caller_identity: Some("operator".to_string()),
+        principal: None,
+        received_at: OffsetDateTime::now_utc(),
+    };
+
+    // Move the options away from those the activity was scheduled with...
+    runtime
+        .submit(
+            run_key,
+            Command::UpdateActivityOptions(UpdateActivityOptionsRequest {
+                target: tokeira_kernel::ActivityControlTarget::Id("activity-1".to_string()),
+                task_queue: FieldChange::Set(TaskQueueName("activity-q-b".to_string())),
+                schedule_to_close_timeout: FieldChange::Set(Some(Duration::minutes(9))),
+                schedule_to_start_timeout: FieldChange::Unchanged,
+                start_to_close_timeout: FieldChange::Set(Some(Duration::minutes(2))),
+                heartbeat_timeout: FieldChange::Clear,
+                retry_policy: tokeira_kernel::ActivityRetryPolicyPatch::default(),
+                priority: ActivityPriorityPatch::Unchanged,
+                original_options: std::collections::BTreeMap::new(),
+                restore_original_options: false,
+                reschedule_at: std::collections::BTreeMap::new(),
+                request: request("req-change-activity-options"),
+                now: OffsetDateTime::now_utc(),
+            }),
+        )
+        .await?;
+    // ...then restore them, which reads the activity's scheduled event.
+    runtime
+        .update_activity_options(
+            run_key,
+            UpdateActivitiesOptionsRequest {
+                target: tokeira_kernel::ActivityControlTarget::Id("activity-1".to_string()),
+                task_queue: FieldChange::Unchanged,
+                schedule_to_close_timeout: FieldChange::Unchanged,
+                schedule_to_start_timeout: FieldChange::Unchanged,
+                start_to_close_timeout: FieldChange::Unchanged,
+                heartbeat_timeout: FieldChange::Unchanged,
+                retry_policy: tokeira_kernel::ActivityRetryPolicyPatch::default(),
+                priority: ActivityPriorityPatch::Unchanged,
+                restore_original_options: true,
+                request: request("req-restore-activity-options"),
+                now: OffsetDateTime::now_utc(),
+            },
+        )
+        .await?;
+
+    let LoadedRun::Existing(state) = store.load_run(run_key).await? else {
+        panic!("run should exist after the restore");
+    };
+    let activity = state
+        .activities
+        .get("activity-1")
+        .expect("activity should still be tracked");
+    assert_eq!(activity.task_queue, TaskQueueName("activity-q".to_string()));
+    assert_eq!(
+        activity.schedule_to_close_timeout,
+        Some(Duration::minutes(5))
+    );
+    assert_eq!(
+        activity.schedule_to_start_timeout,
+        Some(Duration::seconds(30))
+    );
+    assert_eq!(activity.start_to_close_timeout, Some(Duration::minutes(1)));
+    assert_eq!(activity.heartbeat_timeout, Some(Duration::seconds(20)));
     Ok(())
 }
 
@@ -671,6 +950,7 @@ async fn start_and_schedule_activity_with_version(
                 input: payloads("input"),
                 header: None,
                 request_eager_execution: false,
+                use_workflow_build_id: false,
                 retry_policy,
                 deployment,
                 build_id,
@@ -680,11 +960,15 @@ async fn start_and_schedule_activity_with_version(
                 heartbeat_timeout: Some(Duration::seconds(20)),
                 priority: None,
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -791,24 +1075,17 @@ fn payloads(value: &str) -> Payloads {
     }])
 }
 
-/// Runtime with an aggressive activity scanner so durable-dispatch
-/// reconciliation is observable within test time, and a reconciliation
-/// budget the starvation test can pin to one row per pass.
-fn reconciling_runtime(
-    store: Arc<InMemoryStore>,
-    max_dispatch_reconciliations_per_scan: usize,
-) -> TokeiraRuntime<InMemoryStore> {
+/// Short owner-timer ticks expose eligibility and timeout progress in this fixture.
+fn reconciling_runtime(store: Arc<InMemoryStore>) -> TokeiraRuntime<InMemoryStore> {
     TokeiraRuntime::new_with_nexus(
         store,
         2,
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
         tokeira_runtime::ActivityTimeoutScannerConfig {
             scan_interval: tokio::time::Duration::from_millis(50),
             max_timeouts_per_scan: 100,
-            max_dispatch_reconciliations_per_scan,
         },
         tokeira_runtime::NexusTimeoutScannerConfig::default(),
         tokeira_runtime::NexusEndpointRegistry::default(),
@@ -863,7 +1140,7 @@ fn activity_pause_rule(id: &str, predicate: &str) -> tokeira_types::WorkflowRule
 #[tokio::test(flavor = "multi_thread")]
 async fn dropped_offer_is_rediscovered_by_durable_dispatch_reconciliation() -> Result<()> {
     let store = Arc::new(InMemoryStore::default());
-    let runtime = reconciling_runtime(store.clone(), 100);
+    let runtime = reconciling_runtime(store.clone());
     let namespace_id = NamespaceId::new();
     let run_key = start_and_schedule_activity(
         &runtime,
@@ -946,7 +1223,7 @@ async fn dropped_offer_is_rediscovered_by_durable_dispatch_reconciliation() -> R
 #[tokio::test(flavor = "multi_thread")]
 async fn retry_backoff_is_respected_by_reconciliation_and_recovery() -> Result<()> {
     let store = Arc::new(InMemoryStore::default());
-    let runtime = reconciling_runtime(store.clone(), 100);
+    let runtime = reconciling_runtime(store.clone());
     let namespace_id = NamespaceId::new();
     let policy = RetryPolicy {
         initial_interval: Duration::seconds(2),
@@ -976,8 +1253,12 @@ async fn retry_backoff_is_respected_by_reconciliation_and_recovery() -> Result<(
         .fail_activity_task(
             first.token,
             Payload::new(b"boom".to_vec()),
-            Some("retryable".to_string()),
-            false,
+            tokeira_runtime::retry::ActivityFailure::Application {
+                error_type: "retryable".to_string(),
+                non_retryable: false,
+                next_retry_delay: None,
+            },
+            None,
             None,
             RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
         )
@@ -1004,6 +1285,13 @@ async fn retry_backoff_is_respected_by_reconciliation_and_recovery() -> Result<(
         "a retry must not be delivered inside its backoff"
     );
 
+    let shutdown = runtime.shutdown_handle();
+    shutdown.begin_shutdown();
+    shutdown
+        .wait(std::time::Instant::now() + std::time::Duration::from_secs(10))
+        .await?;
+    drop(runtime);
+
     // A shard-recovery sweep during the window must not publish it either.
     let recovered = TokeiraRuntime::new_with_nexus_and_shards(
         store.clone(),
@@ -1011,11 +1299,9 @@ async fn retry_backoff_is_respected_by_reconciliation_and_recovery() -> Result<(
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
         tokeira_runtime::ActivityTimeoutScannerConfig {
             scan_interval: tokio::time::Duration::from_millis(50),
             max_timeouts_per_scan: 100,
-            max_dispatch_reconciliations_per_scan: 100,
         },
         tokeira_runtime::NexusTimeoutScannerConfig::default(),
         tokeira_runtime::NexusEndpointRegistry::default(),
@@ -1058,7 +1344,7 @@ async fn retry_backoff_is_respected_by_reconciliation_and_recovery() -> Result<(
 #[tokio::test(flavor = "multi_thread")]
 async fn parked_offer_is_not_duplicated_by_reconciliation() -> Result<()> {
     let store = Arc::new(InMemoryStore::default());
-    let runtime = reconciling_runtime(store.clone(), 100);
+    let runtime = reconciling_runtime(store.clone());
     let namespace_id = NamespaceId::new();
     let run_key = start_and_schedule_activity(
         &runtime,
@@ -1111,7 +1397,7 @@ async fn parked_offer_is_not_duplicated_by_reconciliation() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn backoff_interval_rule_between_publication_and_start_pauses_durably() -> Result<()> {
     let store = Arc::new(InMemoryStore::default());
-    let runtime = reconciling_runtime(store.clone(), 100);
+    let runtime = reconciling_runtime(store.clone());
     let namespace_id = NamespaceId::new();
     let policy = RetryPolicy {
         initial_interval: Duration::seconds(1),
@@ -1140,8 +1426,12 @@ async fn backoff_interval_rule_between_publication_and_start_pauses_durably() ->
         .fail_activity_task(
             first.token,
             Payload::new(b"boom".to_vec()),
-            Some("retryable".to_string()),
-            false,
+            tokeira_runtime::retry::ActivityFailure::Application {
+                error_type: "retryable".to_string(),
+                non_retryable: false,
+                next_retry_delay: None,
+            },
+            None,
             None,
             RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
         )
@@ -1149,6 +1439,11 @@ async fn backoff_interval_rule_between_publication_and_start_pauses_durably() ->
 
     // Take the published attempt-2 offer WITHOUT starting it, then install
     // the rule — the exact window between publication and Started.
+    //
+    // An offer is only a delivery premise. The live scanner can read attempt
+    // 1's dispatch row before attempt 1's start commits and publish it after
+    // that offer is gone, so a stale attempt-1 offer may come first. A start
+    // would refuse it; this test never starts it, so pass over it.
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(10);
     let offer = loop {
         if let Some(offer) = runtime
@@ -1159,14 +1454,19 @@ async fn backoff_interval_rule_between_publication_and_start_pauses_durably() ->
             )
             .await?
         {
-            break offer;
+            if offer.task.attempt == 2 {
+                break offer;
+            }
+            assert_eq!(
+                offer.task.attempt, 1,
+                "only a stale attempt-1 offer may come before attempt 2"
+            );
         }
         assert!(
             tokio::time::Instant::now() < deadline,
             "attempt 2 offer must publish after its backoff"
         );
     };
-    assert_eq!(offer.task.attempt, 2);
     store
         .create_workflow_rule(
             namespace_id,
@@ -1221,7 +1521,7 @@ async fn backoff_interval_rule_between_publication_and_start_pauses_durably() ->
 #[tokio::test(flavor = "multi_thread")]
 async fn backoff_interval_rule_is_clean_non_match_for_first_attempt() -> Result<()> {
     let store = Arc::new(InMemoryStore::default());
-    let runtime = reconciling_runtime(store.clone(), 100);
+    let runtime = reconciling_runtime(store.clone());
     let namespace_id = NamespaceId::new();
     store
         .create_workflow_rule(

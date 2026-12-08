@@ -7,8 +7,12 @@
 //! `ShardOwner` struct that tracks which shards the current
 //! node owns, their epochs, and their lifecycle state.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
+use tokeira_storage::{ExecutionHomeFence, WriteFence};
 use tokeira_types::{RunKey, ShardEpoch, ShardId};
 use tokio_util::sync::CancellationToken;
 
@@ -42,6 +46,8 @@ pub enum ShardState {
 /// Per-shard ownership record held by the runtime node.
 #[derive(Debug)]
 pub struct OwnedShard {
+    generation: u64,
+    deadline: Arc<Mutex<Option<tokio::time::Instant>>>,
     /// Epoch obtained when the lease was acquired.
     pub epoch: ShardEpoch,
     /// Current lifecycle state.
@@ -51,6 +57,18 @@ pub struct OwnedShard {
     pub cancel: CancellationToken,
 }
 
+impl OwnedShard {
+    fn active(&self) -> bool {
+        self.state == ShardState::Active
+            && !self.cancel.is_cancelled()
+            && self
+                .deadline
+                .lock()
+                .expect("acquisition deadline lock poisoned")
+                .is_none_or(|deadline| tokio::time::Instant::now() < deadline)
+    }
+}
+
 /// Tracks which shards the current runtime node owns.
 ///
 /// Each shard transitions through `Sweeping → Active →
@@ -58,25 +76,123 @@ pub struct OwnedShard {
 /// in the `Active` state accept new commands.
 #[derive(Debug)]
 pub struct ShardOwner {
+    pub(crate) timer_wake: crate::scanner::TimerWake,
     shards: HashMap<ShardId, OwnedShard>,
     shard_count: u32,
+    next_generation: u64,
+    cache_generation: u64,
+    write_barriers: HashMap<ShardId, Arc<tokio::sync::RwLock<()>>>,
+    /// The lease owner this node's writes are fenced with, under
+    /// controller-managed placement (`bundle-lease-fence`).
+    lease_owner: Option<String>,
+}
+
+/// Identity of one local acquisition attempt, including repeated sweeps at the
+/// same durable epoch. The token is cancelled before a replacement is installed.
+#[derive(Clone, Debug)]
+pub(crate) struct ShardAcquisition {
+    pub(crate) shard_id: ShardId,
+    pub(crate) epoch: ShardEpoch,
+    pub(crate) generation: u64,
+    pub(crate) cancel: CancellationToken,
+    pub(crate) deadline: Arc<Mutex<Option<tokio::time::Instant>>>,
+}
+
+impl ShardAcquisition {
+    pub(crate) fn valid(&self) -> bool {
+        !self.cancel.is_cancelled()
+            && self
+                .deadline
+                .lock()
+                .expect("acquisition deadline lock poisoned")
+                .is_none_or(|deadline| tokio::time::Instant::now() < deadline)
+    }
 }
 
 impl ShardOwner {
+    /// Fence this node's writes with its leases, which name it as
+    /// `owner_identity`: for controller-managed placement
+    /// (`bundle-lease-fence`). A node that assigns itself every home writes
+    /// unfenced.
+    pub(crate) fn fence_writes(&mut self, owner_identity: String) {
+        self.lease_owner = Some(owner_identity);
+    }
+
+    /// The fence of a write at `home` under the acquisition at `epoch`: the
+    /// home's lease at that epoch when this node's writes are fenced, or
+    /// unfenced.
+    pub(crate) fn fence_at(&self, home: ShardId, epoch: ShardEpoch) -> WriteFence {
+        match &self.lease_owner {
+            Some(owner) => WriteFence::Lease(ExecutionHomeFence {
+                home,
+                owner: owner.clone(),
+                epoch,
+            }),
+            None => WriteFence::Unfenced,
+        }
+    }
+
+    /// The fence of a write at `home` now, from the epoch at which this node
+    /// holds it. `None` when this node's writes are fenced and it doesn't hold
+    /// the home, so the write mustn't happen.
+    pub(crate) fn write_fence(&self, home: ShardId) -> Option<WriteFence> {
+        if self.lease_owner.is_none() {
+            return Some(WriteFence::Unfenced);
+        }
+        self.epoch_of(home).map(|epoch| self.fence_at(home, epoch))
+    }
+
+    /// Cancel the home's acquisition at `epoch` once a write has found its
+    /// lease lost, as a lost renewal cancels it, so the home admits nothing
+    /// more (`bundle-lease-fence`). An acquisition at another epoch, a later
+    /// one, is left alone.
+    pub(crate) fn cancel_lost_acquisition(&self, home: ShardId, epoch: ShardEpoch) {
+        if let Some(owned) = self.shards.get(&home)
+            && owned.epoch == epoch
+        {
+            owned.cancel.cancel();
+        }
+    }
+    pub(crate) fn write_barrier(&self, home: ShardId) -> Arc<tokio::sync::RwLock<()>> {
+        self.write_barriers
+            .get(&home)
+            .expect("owned home has a write barrier")
+            .clone()
+    }
+
     /// Create a new owner with the given total shard count.
     ///
     /// No shards are owned initially.
     pub fn new(shard_count: u32) -> Self {
         assert!(shard_count > 0, "shard_count must be > 0");
         Self {
+            timer_wake: crate::scanner::TimerWake::default(),
             shards: HashMap::new(),
             shard_count,
+            next_generation: 0,
+            cache_generation: 0,
+            write_barriers: HashMap::new(),
+            lease_owner: None,
         }
     }
 
     /// Total number of shards in the cluster.
     pub fn shard_count(&self) -> u32 {
         self.shard_count
+    }
+
+    pub(crate) fn cache_generation(&self) -> u64 {
+        self.cache_generation
+    }
+
+    /// Call under the exclusive home writer barrier after multi-run publication.
+    /// Lanes check this generation after admission, before even a kernel no-op;
+    /// invalidation therefore requires no cross-lane request or deadlock-prone wait.
+    pub(crate) fn invalidate_published_states(&mut self) {
+        self.cache_generation = self
+            .cache_generation
+            .checked_add(1)
+            .expect("local cache generation exhausted");
     }
 
     /// Record that a shard lease was acquired with the given
@@ -86,16 +202,57 @@ impl ShardOwner {
     /// cancel shard-scoped background tasks when the shard
     /// is relinquished.
     pub fn record_acquired(&mut self, shard_id: ShardId, epoch: ShardEpoch) -> CancellationToken {
+        self.invalidate_published_states();
+        self.write_barriers.entry(shard_id).or_default();
+        if let Some(previous) = self.shards.get(&shard_id) {
+            previous.cancel.cancel();
+        }
+        self.next_generation = self
+            .next_generation
+            .checked_add(1)
+            .expect("local acquisition generation exhausted");
         let cancel = CancellationToken::new();
         self.shards.insert(
             shard_id,
             OwnedShard {
+                generation: self.next_generation,
+                deadline: Arc::new(Mutex::new(None)),
                 epoch,
                 state: ShardState::Sweeping,
                 cancel: cancel.clone(),
             },
         );
         cancel
+    }
+
+    pub(crate) fn acquisition(&self, shard_id: ShardId) -> Option<ShardAcquisition> {
+        self.shards.get(&shard_id).map(|owned| ShardAcquisition {
+            shard_id,
+            epoch: owned.epoch,
+            generation: owned.generation,
+            cancel: owned.cancel.clone(),
+            deadline: owned.deadline.clone(),
+        })
+    }
+
+    pub(crate) fn matches_acquisition(&self, acquisition: &ShardAcquisition) -> bool {
+        self.shards.get(&acquisition.shard_id).is_some_and(|owned| {
+            owned.epoch == acquisition.epoch && owned.generation == acquisition.generation
+        })
+    }
+
+    pub(crate) fn acquisition_active(&self, acquisition: &ShardAcquisition) -> bool {
+        self.matches_acquisition(acquisition)
+            && acquisition.valid()
+            && self.owns(acquisition.shard_id) == Some(acquisition.epoch)
+    }
+
+    pub(crate) fn activate_acquisition(&mut self, acquisition: &ShardAcquisition) -> bool {
+        if !self.matches_acquisition(acquisition) || !acquisition.valid() {
+            return false;
+        }
+        self.mark_active(acquisition.shard_id);
+        true
     }
 
     /// Transition a shard from `Sweeping` to `Active`.
@@ -105,6 +262,8 @@ impl ShardOwner {
     pub fn mark_active(&mut self, shard_id: ShardId) {
         if let Some(owned) = self.shards.get_mut(&shard_id) {
             owned.state = ShardState::Active;
+            self.timer_wake
+                .changed(shard_id, time::PrimitiveDateTime::MIN.assume_utc());
         }
     }
 
@@ -135,7 +294,7 @@ impl ShardOwner {
     /// or not owned at all.
     pub fn owns(&self, shard_id: ShardId) -> Option<ShardEpoch> {
         self.shards.get(&shard_id).and_then(|owned| {
-            if owned.state == ShardState::Active {
+            if owned.active() {
                 Some(owned.epoch)
             } else {
                 None
@@ -145,9 +304,7 @@ impl ShardOwner {
 
     /// Returns `true` only if the shard is in `Active` state.
     pub fn is_active(&self, shard_id: ShardId) -> bool {
-        self.shards
-            .get(&shard_id)
-            .is_some_and(|o| o.state == ShardState::Active)
+        self.shards.get(&shard_id).is_some_and(|o| o.active())
     }
 
     /// Returns the epoch for a shard regardless of state.
@@ -166,13 +323,9 @@ impl ShardOwner {
 
     /// Iterator over active shard IDs only.
     pub fn active_shards(&self) -> impl Iterator<Item = ShardId> + '_ {
-        self.shards.iter().filter_map(|(id, o)| {
-            if o.state == ShardState::Active {
-                Some(*id)
-            } else {
-                None
-            }
-        })
+        self.shards
+            .iter()
+            .filter_map(|(id, o)| if o.active() { Some(*id) } else { None })
     }
 }
 
@@ -282,6 +435,42 @@ mod tests {
         assert!(!owner.is_active(ShardId(3)));
         assert_eq!(owner.owns(ShardId(3)), None);
         assert!(cancel.is_cancelled());
+    }
+
+    /// Under controller-managed placement each write's fence is the home's
+    /// lease at the epoch this node holds it, and a home it doesn't hold has
+    /// none; without a placement controller every write is unfenced
+    /// (`bundle-lease-fence` criterion 2.7).
+    #[test]
+    fn write_fences_come_from_the_lease_this_node_holds() {
+        let mut owner = ShardOwner::new(4);
+        let _cancel = owner.record_acquired(ShardId(1), ShardEpoch(7));
+        assert_eq!(owner.write_fence(ShardId(1)), Some(WriteFence::Unfenced));
+        assert_eq!(owner.write_fence(ShardId(2)), Some(WriteFence::Unfenced));
+
+        owner.fence_writes("node-a".to_owned());
+        assert!(owner.lease_owner.is_some());
+        assert_eq!(
+            owner.write_fence(ShardId(1)),
+            Some(WriteFence::Lease(ExecutionHomeFence {
+                home: ShardId(1),
+                owner: "node-a".to_owned(),
+                epoch: ShardEpoch(7),
+            }))
+        );
+        assert_eq!(owner.write_fence(ShardId(2)), None);
+
+        let previous = owner.acquisition(ShardId(1)).unwrap();
+        let _cancel = owner.record_acquired(ShardId(1), ShardEpoch(8));
+        owner.cancel_lost_acquisition(ShardId(1), ShardEpoch(7));
+        let current = owner.acquisition(ShardId(1)).unwrap();
+        assert!(previous.cancel.is_cancelled());
+        assert!(
+            !current.cancel.is_cancelled(),
+            "a later acquisition is left alone"
+        );
+        owner.cancel_lost_acquisition(ShardId(1), ShardEpoch(8));
+        assert!(current.cancel.is_cancelled());
     }
 
     #[test]
@@ -452,6 +641,7 @@ mod tests {
                     has_retry_policy: false,
                 });
                 ats.insert(ActivityTrackingEntry {
+                    timeouts: None,
                     run_key: rk,
                     shard_id: shard_a,
                     activity_id: format!("a-{i}"),
@@ -462,6 +652,7 @@ mod tests {
                     cancel_requested: false,
                 });
                 nts.insert(NexusTimeoutEntry {
+                    timeouts: None,
                     run_key: rk,
                     shard_id: shard_a,
                     operation_id: format!("n-{i}"),
@@ -484,6 +675,7 @@ mod tests {
                     has_retry_policy: false,
                 });
                 ats.insert(ActivityTrackingEntry {
+                    timeouts: None,
                     run_key: rk,
                     shard_id: shard_b,
                     activity_id: format!("b-{i}"),
@@ -494,6 +686,7 @@ mod tests {
                     cancel_requested: false,
                 });
                 nts.insert(NexusTimeoutEntry {
+                    timeouts: None,
                     run_key: rk,
                     shard_id: shard_b,
                     operation_id: format!("nb-{i}"),
@@ -586,6 +779,7 @@ mod tests {
                     has_retry_policy: false,
                 });
                 ats.insert(ActivityTrackingEntry {
+                    timeouts: None,
                     run_key: rk,
                     shard_id: shard_a,
                     activity_id: format!("a-{i}"),
@@ -596,6 +790,7 @@ mod tests {
                     cancel_requested: false,
                 });
                 nts.insert(NexusTimeoutEntry {
+                    timeouts: None,
                     run_key: rk,
                     shard_id: shard_a,
                     operation_id: format!("n-{i}"),
@@ -618,6 +813,7 @@ mod tests {
                     has_retry_policy: false,
                 });
                 ats.insert(ActivityTrackingEntry {
+                    timeouts: None,
                     run_key: rk,
                     shard_id: shard_b,
                     activity_id: format!("b-{i}"),
@@ -628,6 +824,7 @@ mod tests {
                     cancel_requested: false,
                 });
                 nts.insert(NexusTimeoutEntry {
+                    timeouts: None,
                     run_key: rk,
                     shard_id: shard_b,
                     operation_id: format!("nb-{i}"),

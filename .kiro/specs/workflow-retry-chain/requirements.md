@@ -141,8 +141,8 @@ history readers (and `FixFollowEvents`) can follow a retry chain exactly as v1.3
 1. THE `HistoryEventKind::WorkflowExecutionFailed` variant SHALL gain a field
    `new_execution_run_id: Option<RunId>` annotated `#[serde(default)]`, mirroring
    `WorkflowExecutionTimedOut` (`event.rs:130`).
-2. `new_execution_run_id` SHALL be `Some(run_id)` if and only if retry continues (the run is Failed and
-   an attempt-N+1 successor is being started); it SHALL be `None` on terminal failure.
+2. WHEN a failed run selects a retry or cron successor, THE kernel SHALL set
+   `new_execution_run_id` to that successor's run id; otherwise it is absent.
    (`workflow_task_completed_handler.go:788 @ v1.31.0`.)
 3. THE field SHALL serialize and deserialize without loss, and prior records lacking the field SHALL
    deserialize to `None` (round-trip property).
@@ -160,10 +160,10 @@ and the retry *evaluation* stays out of the pure kernel.
    (the derived `RetryState`).
 2. WHEN the `RetryContinuation` is "retry", THE Kernel SHALL emit `WorkflowExecutionFailed` with
    `retry_state = InProgress` and `new_execution_run_id = Some(successor)`.
-3. WHEN the `RetryContinuation` is "terminal", THE Kernel SHALL emit `WorkflowExecutionFailed` with the
+3. WHEN the `RetryContinuation` is "terminal" and no cron continuation is selected, THE Kernel SHALL emit `WorkflowExecutionFailed` with the
    supplied terminal `RetryState` (`MaximumAttemptsReached`, `NonRetryableFailure`, or
    `RetryPolicyNotSet`) and `new_execution_run_id = None`.
-4. THE existing behaviour for a run with **no** retry policy SHALL be preserved exactly: terminal,
+4. THE existing behaviour for a run with **no** retry policy and no cron continuation SHALL be preserved exactly: terminal,
    `retry_state = RetryPolicyNotSet`, `new_execution_run_id = None`.
 5. THE `RetryContinuation` is carried on a **dedicated `WorkflowTaskCompletedWithRetry` command**
    (decided 2026-07-02; design.md §"Command shape" option (a)), parallel to the existing
@@ -188,7 +188,7 @@ semantics, so the kernel stays pure and the decision is correct.
    invoked on a FailWorkflow completion.
 2. THE evaluation SHALL apply, per `retry.go:32-116` and `mutable_state_impl.go:1630-1649 @ v1.31.0`:
    non-retryable error-type match → `NonRetryableFailure`; `attempt >= MaximumAttempts` (when
-   `MaximumAttempts > 0`) → `MaximumAttemptsReached`; workflow-execution-expiration exceeded → terminal;
+   `MaximumAttempts > 0`) → `MaximumAttemptsReached`; a next-run start strictly after workflow-execution expiration → `Timeout`, while equality SHALL permit retry (`service/history/workflow/retry.go:109-112 @ v1.31.0`);
    otherwise retry with `backoff = InitialInterval × BackoffCoefficient^(attempt-1)`, capped by
    `MaximumInterval`.
 3. WHEN retry applies, THE runtime SHALL mint the successor `RunId` and pass it (with the computed
@@ -201,18 +201,14 @@ mirroring the continue-as-new successor path, so the chain is durable and observ
 
 #### Acceptance Criteria
 
-1. WHEN a Failed-with-retry close commits, THE runtime lane SHALL start the successor run, mirroring the
-   continue-as-new / cron successor block (`crates/tokeira-runtime/src/lane.rs`), with: same
+1. WHEN a Failed-with-retry close is applied by the kernel, THE runtime lane SHALL apply its successor start and commit both transitions in one fenced transaction, with: same
    `workflow_id`, `workflow_type`, `task_queue`, `input`, `retry_policy`, and timeouts;
    `attempt = predecessor.attempt + 1`; `continued_execution_run_id = Some(predecessor run id)`;
    inherited `first_execution_run_id` and `first_run_started_at`; the predecessor's close failure carried
    as the successor's `continued_failure`.
 2. THE successor's first workflow task SHALL be delayed by the computed backoff interval (the successor
    starts in a backoff state, first WFT scheduled after the delay), matching v1.31.0.
-3. IF the successor start fails, THE predecessor's committed Failed close SHALL still be returned (the
-   successor start is a derived effect after the authoritative close, mirroring the existing
-   continue-as-new "predecessor commit returned even when successor start fails" behaviour in
-   `lane.rs`).
+3. IF the successor start is rejected, THE runtime SHALL fail the close without committing either run. Only an explicit storage size refusal SHALL permit committing the close alone and spawning the already-built successor directly on its lane; a failed fallback start SHALL leave that close unchanged.
 
 ---
 
@@ -225,12 +221,21 @@ backoff math matches v1.31.0 (the tests assert the 1s `InitialInterval` default)
 
 #### Acceptance Criteria
 
-1. WHEN `StartWorkflowExecution` (and the start leg of any start-like RPC) supplies a `RetryPolicy`
-   with unset fields, THE Edge SHALL apply the v1.31.0 workflow retry-policy defaults
-   (`EnsureDefaults`, `retry_policy.go:32-67 @ v1.31.0`): `InitialInterval` 1s, `BackoffCoefficient` 2.0,
+1. WHEN `StartWorkflowExecution`, signal-with-start, multi-operation start, a schedule firing,
+   or a start-child or continue-as-new command supplies a `RetryPolicy` with unset fields,
+   THE system SHALL apply the v1.31.0 workflow retry-policy defaults before storing the new
+   run or recording its started event (`service/history/api/command_attr_validator.go:442,516,566-578` and `common/retrypolicy/retry_policy.go:32-56 @ v1.31.0`): `InitialInterval` 1s, `BackoffCoefficient` 2.0,
    `MaximumInterval` 100×`InitialInterval`, `MaximumAttempts` 0 (unlimited) unless set.
 2. THE activity-side `EnsureDefaults` already landed SHALL NOT be regressed; this requirement adds the
    workflow-start-side application.
+3. WHEN a workflow command omits its retry policy, THE translation SHALL preserve `None`;
+   WHEN its policy has explicitly set valid fields, THE translation SHALL preserve their values
+   (`service/history/api/command_attr_validator.go:570-578` and
+   `common/retrypolicy/retry_policy.go:40-56 @ v1.31.0`).
+4. WHEN a schedule is created or updated, THE system SHALL retain unset retry fields in its action;
+   WHEN that action fires, THE system SHALL default the start policy without rewriting the action
+   (`service/frontend/workflow_handler.go:3812-3861,4528-4532` and
+   `service/worker/scheduler/activities.go:67-74 @ v1.31.0`).
 
 ### Requirement 3.2: CLOSE_EVENT-Filtered Reads Follow the Chain
 
@@ -268,9 +273,9 @@ are reported with the right `retry_state` and no dangling successor.
 
 #### Acceptance Criteria
 
-1. WHEN `attempt` reaches `MaximumAttempts`, THE final `WorkflowExecutionFailed` SHALL carry
+1. WHEN `attempt` reaches `MaximumAttempts` and no cron continuation is selected, THE final `WorkflowExecutionFailed` SHALL carry
    `retry_state = MaximumAttemptsReached` and no `new_execution_run_id`; no successor SHALL start.
-2. WHEN the failure's type matches a `NonRetryableErrorTypes` entry, THE final
+2. WHEN the failure's type matches a `NonRetryableErrorTypes` entry and no cron continuation is selected, THE final
    `WorkflowExecutionFailed` SHALL carry `retry_state = NonRetryableFailure` and no
    `new_execution_run_id`; no successor SHALL start.
 
@@ -300,11 +305,9 @@ inspection is conformant.
 1. FOR ALL retry chains, every run except the first SHALL carry
    `continued_execution_run_id = Some(predecessor)` and all runs SHALL share one
    `first_execution_run_id`.
-2. FOR ALL terminal failures (`MaximumAttemptsReached`, `NonRetryableFailure`, `RetryPolicyNotSet`),
+2. FOR ALL terminal retry decisions (`MaximumAttemptsReached`, `NonRetryableFailure`, `RetryPolicyNotSet`) without a cron continuation,
    `WorkflowExecutionFailed.new_execution_run_id` SHALL be `None`.
-3. FOR ALL Failed-with-retry closes, exactly one successor run SHALL be started (no duplicate successors
-   on retry of the close command — the successor start is idempotent on the predecessor's committed
-   `new_execution_run_id`).
+3. FOR ALL Failed-with-retry closes, exactly one successor SHALL be written with the close, retaining the same `new_execution_run_id` across conflict retries. Only the explicit size fallback SHALL write it separately, using that same identity.
 
 ---
 
@@ -317,21 +320,21 @@ inspection is conformant.
    `new_execution_run_id = Some(_)`.
    `// Feature: workflow-retry-chain, Property 1`
 
-### Requirement P2: Maximum-Attempts Failure Is Terminal
-1. FOR ALL open WorkflowState at `attempt == MaximumAttempts`, WHEN the failure-close is applied with a
+### Requirement P2: Maximum-Attempts Failure Without Cron Is Terminal
+1. FOR ALL open WorkflowState at `attempt == MaximumAttempts` without a selected cron continuation, WHEN the failure-close is applied with a
    "terminal(MaximumAttemptsReached)" `RetryContinuation`, THE emitted `WorkflowExecutionFailed` SHALL
    carry `retry_state = MaximumAttemptsReached` and `new_execution_run_id = None`.
    `// Feature: workflow-retry-chain, Property 2`
 
-### Requirement P3: Non-Retryable Failure Is Terminal
-1. FOR ALL open WorkflowState with a `RetryPolicy` whose `NonRetryableErrorTypes` matches the failure,
+### Requirement P3: Non-Retryable Failure Without Cron Is Terminal
+1. FOR ALL open WorkflowState with a `RetryPolicy` whose `NonRetryableErrorTypes` matches the failure and without a selected cron continuation,
    WHEN the failure-close is applied with a "terminal(NonRetryableFailure)" `RetryContinuation`, THE
    emitted `WorkflowExecutionFailed` SHALL carry `retry_state = NonRetryableFailure` and
    `new_execution_run_id = None`.
    `// Feature: workflow-retry-chain, Property 3`
 
 ### Requirement P4: No Retry Policy Preserves Existing Behaviour
-1. FOR ALL open WorkflowState with `retry_policy == None`, WHEN the failure-close is applied, THE emitted
+1. FOR ALL open WorkflowState with `retry_policy == None` and no selected cron continuation, WHEN the failure-close is applied, THE emitted
    `WorkflowExecutionFailed` SHALL carry `retry_state = RetryPolicyNotSet` and
    `new_execution_run_id = None` (unchanged from today).
    `// Feature: workflow-retry-chain, Property 4`

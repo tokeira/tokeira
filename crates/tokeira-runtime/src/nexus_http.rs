@@ -37,6 +37,11 @@ use opentelemetry::KeyValue;
 use percent_encoding::percent_decode_str;
 use prost::Message as _;
 use serde::Deserialize;
+#[cfg(feature = "test-support")]
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicUsize, Ordering},
+};
 use time::Duration;
 use tokeira_kernel::{Link, LinkWorkflowEventReference};
 use tokeira_types::{Payload, Payloads};
@@ -103,6 +108,36 @@ const URL_SCHEME_TEMPORAL: &str = "temporal";
 const EVENT_REFERENCE_TYPE: &str = "EventReference";
 const REQUEST_ID_REFERENCE_TYPE: &str = "RequestIdReference";
 
+#[cfg(feature = "test-support")]
+static MANUAL_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+#[cfg(feature = "test-support")]
+static MANUAL_HTTP_BUILDS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(feature = "test-support")]
+fn manual_http() -> reqwest::Client {
+    MANUAL_HTTP
+        .get_or_init(|| {
+            // Native roots can require a keychain read. Reuse that setup, but never
+            // retain idle connections whose driver belongs to a previous runtime.
+            let http = reqwest::Client::builder()
+                .pool_max_idle_per_host(0)
+                .build()
+                .expect("manual Nexus HTTP client construction");
+            MANUAL_HTTP_BUILDS.fetch_add(1, Ordering::Relaxed);
+            http
+        })
+        .clone()
+}
+
+/// Number of native-root-loading client builds performed for manual stacks.
+///
+/// This counts only the shared client's initialization; ordinary clients keep
+/// their independent construction and pooling policy.
+#[cfg(feature = "test-support")]
+pub fn manual_http_client_build_count() -> usize {
+    MANUAL_HTTP_BUILDS.load(Ordering::Relaxed)
+}
+
 /// reqwest-backed [`NexusHttpClient`]. The inner client is cheaply cloneable and
 /// connection-pools, so a single instance is shared across all dispatches.
 #[derive(Debug)]
@@ -117,6 +152,14 @@ impl Default for HttpNexusClient {
 }
 
 impl HttpNexusClient {
+    /// Use the process-wide, non-pooling client across isolated test runtimes.
+    #[cfg(feature = "test-support")]
+    pub fn for_manual_stack() -> Self {
+        Self {
+            http: manual_http(),
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             http: reqwest::Client::new(),
@@ -371,6 +414,14 @@ impl Default for HttpNexusCompletionClient {
 }
 
 impl HttpNexusCompletionClient {
+    /// Use the same non-pooling client as manual stacks' outbound Nexus calls.
+    #[cfg(feature = "test-support")]
+    pub fn for_manual_stack() -> Self {
+        Self {
+            http: manual_http(),
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             http: reqwest::Client::new(),
@@ -499,8 +550,8 @@ impl NexusCompletionClient for HttpNexusCompletionClient {
         token: &str,
         operation_token: &str,
         completion: NexusCompletion,
-        // Best-effort `Nexus-Link` headers are not essential to resolution (design.md
-        // §5); their encoder lands with the link producer in Wave 4/5.
+        // Completion resolution uses the token and body. Stored callback links
+        // are ignored here, so the POST carries no best-effort `Nexus-Link` metadata.
         _links: &[Link],
     ) -> Result<CompletionDeliveryOutcome> {
         let mut request = self

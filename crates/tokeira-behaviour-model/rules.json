@@ -1,0 +1,1812 @@
+{
+  "rules": [
+    {
+      "key": "activity.retry-precedence",
+      "area": "workflow-activities",
+      "input_domain": "Optional policy, cancellation flag, effective pause, upstream failure.",
+      "precondition": "Running workflow; successful state access; effective policy values after admission.",
+      "observable_outputs": "Terminal RetryState, pause, or evaluate backoff.",
+      "rows": [
+        {
+          "transition": "No policy: RetryPolicyNotSet.",
+          "citations": [
+            {
+              "function": "RetryActivity",
+              "path": "service/history/workflow/mutable_state_impl.go",
+              "start": 6243,
+              "end": 6245,
+              "tag": "v1.31.0",
+              "source_digest": "bd06d0b11f5ca74f1250cdbac1841a43ad98f408bbc996ddba54e1512fd12d83",
+              "range_digest": "7a90e0bd00eea27030bd8baca2e25281afa80d27248acecb1219c4cd550675c5"
+            }
+          ]
+        },
+        {
+          "transition": "Cancellation requested: CancelRequested, regardless of failure or pause.",
+          "citations": [
+            {
+              "function": "RetryActivity",
+              "path": "service/history/workflow/mutable_state_impl.go",
+              "start": 6246,
+              "end": 6248,
+              "tag": "v1.31.0",
+              "source_digest": "bd06d0b11f5ca74f1250cdbac1841a43ad98f408bbc996ddba54e1512fd12d83",
+              "range_digest": "189f4a5648f1d64ad23237c43a9ec6538a2695ec3ceafe0a7e88d461746ffc90"
+            }
+          ]
+        },
+        {
+          "transition": "ScheduleToStart or ScheduleToClose failure: Timeout.",
+          "citations": [
+            {
+              "function": "RetryActivity",
+              "path": "service/history/workflow/mutable_state_impl.go",
+              "start": 6260,
+              "end": 6266,
+              "tag": "v1.31.0",
+              "source_digest": "bd06d0b11f5ca74f1250cdbac1841a43ad98f408bbc996ddba54e1512fd12d83",
+              "range_digest": "e4e09b8ea50ab04e53313666718582776a37308c4cf6a05f4c57d5fab4427b56"
+            }
+          ]
+        },
+        {
+          "transition": "Non-retryable failure: NonRetryableFailure.",
+          "citations": [
+            {
+              "function": "RetryActivity",
+              "path": "service/history/workflow/mutable_state_impl.go",
+              "start": 6268,
+              "end": 6270,
+              "tag": "v1.31.0",
+              "source_digest": "bd06d0b11f5ca74f1250cdbac1841a43ad98f408bbc996ddba54e1512fd12d83",
+              "range_digest": "63f01c129355201bba53ae52c7580c4277301caa47f2479797838aa43efab74c"
+            }
+          ]
+        },
+        {
+          "transition": "Effective pause: increment attempt and clear started state, retaining activity even with exhausted budget.",
+          "citations": [
+            {
+              "function": "RetryActivity",
+              "path": "service/history/workflow/mutable_state_impl.go",
+              "start": 6272,
+              "end": 6298,
+              "tag": "v1.31.0",
+              "source_digest": "bd06d0b11f5ca74f1250cdbac1841a43ad98f408bbc996ddba54e1512fd12d83",
+              "range_digest": "51cbdd41edc88a30fede9e51e7629c82c73c880b565275b2f4fb56fd55bb1771"
+            }
+          ]
+        },
+        {
+          "transition": "Otherwise calculate backoff before incrementing attempt and scheduling.",
+          "citations": [
+            {
+              "function": "RetryActivity",
+              "path": "service/history/workflow/mutable_state_impl.go",
+              "start": 6300,
+              "end": 6325,
+              "tag": "v1.31.0",
+              "source_digest": "bd06d0b11f5ca74f1250cdbac1841a43ad98f408bbc996ddba54e1512fd12d83",
+              "range_digest": "5d8bce93df3531cb0c141a30bffa6288bde446380eee60da0042644fac91d8a3"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "awaiting-calibration"
+      }
+    },
+    {
+      "key": "activity.retryability",
+      "area": "workflow-activities",
+      "input_domain": "Optional upstream failure and exact excluded error-type strings.",
+      "precondition": "Running workflow; successful state access; effective policy values after admission.",
+      "observable_outputs": "Boolean retryability.",
+      "rows": [
+        {
+          "transition": "Nil failure retries.",
+          "citations": [
+            {
+              "function": "isRetryable",
+              "path": "service/history/workflow/retry.go",
+              "start": 115,
+              "end": 118,
+              "tag": "v1.31.0",
+              "source_digest": "2004d9df19eb84c127f2dc10ca49cd912677bcb1ad7660c7f97ef444d0655405",
+              "range_digest": "90f02ca1b0f266db0fd48962e60d67c0198965cb4107faef802a5c13bc3a6dcb"
+            }
+          ]
+        },
+        {
+          "transition": "Terminated or canceled failure does not retry.",
+          "citations": [
+            {
+              "function": "isRetryable",
+              "path": "service/history/workflow/retry.go",
+              "start": 120,
+              "end": 122,
+              "tag": "v1.31.0",
+              "source_digest": "2004d9df19eb84c127f2dc10ca49cd912677bcb1ad7660c7f97ef444d0655405",
+              "range_digest": "9ad18c2cc8a7663295cc844af2570a9684c7d27e9e0a6d948a0a9aa10acb59c9"
+            }
+          ]
+        },
+        {
+          "transition": "StartToClose and Heartbeat retry unless TemporalTimeout:<type> is excluded; other timeouts do not.",
+          "citations": [
+            {
+              "function": "isRetryable",
+              "path": "service/history/workflow/retry.go",
+              "start": 124,
+              "end": 135,
+              "tag": "v1.31.0",
+              "source_digest": "2004d9df19eb84c127f2dc10ca49cd912677bcb1ad7660c7f97ef444d0655405",
+              "range_digest": "aac759c75774b26974bc16dfe90dc001e6ea32b67b54956d0ec38327caa6c374"
+            }
+          ]
+        },
+        {
+          "transition": "Server failure retries unless marked non-retryable.",
+          "citations": [
+            {
+              "function": "isRetryable",
+              "path": "service/history/workflow/retry.go",
+              "start": 137,
+              "end": 139,
+              "tag": "v1.31.0",
+              "source_digest": "2004d9df19eb84c127f2dc10ca49cd912677bcb1ad7660c7f97ef444d0655405",
+              "range_digest": "154f367f32ce47559d59aeb1db8ed8bc49a1af76b9209a2295295f9bffb6f15c"
+            }
+          ]
+        },
+        {
+          "transition": "Application failure retries unless non-retryable or its exact type is excluded.",
+          "citations": [
+            {
+              "function": "isRetryable",
+              "path": "service/history/workflow/retry.go",
+              "start": 141,
+              "end": 149,
+              "tag": "v1.31.0",
+              "source_digest": "2004d9df19eb84c127f2dc10ca49cd912677bcb1ad7660c7f97ef444d0655405",
+              "range_digest": "f9a2b11411fd76333f25e3c84cfd411bd7bfc9a796da2799d4200a534f224153"
+            }
+          ]
+        },
+        {
+          "transition": "Other failures retry.",
+          "citations": [
+            {
+              "function": "isRetryable",
+              "path": "service/history/workflow/retry.go",
+              "start": 151,
+              "end": 152,
+              "tag": "v1.31.0",
+              "source_digest": "2004d9df19eb84c127f2dc10ca49cd912677bcb1ad7660c7f97ef444d0655405",
+              "range_digest": "21634dbd705546689b071093f5c1293c05fde3fcdc3be6c3e33a5753357ca599"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "awaiting-calibration"
+      }
+    },
+    {
+      "key": "activity.retry-delay",
+      "area": "workflow-activities",
+      "input_domain": "Application failure with optional signed duration; normalized attempt and policy.",
+      "precondition": "Running workflow; successful state access; effective policy values after admission.",
+      "observable_outputs": "Requested delay replaces the exponential interval AND policy maximum.",
+      "rows": [
+        {
+          "transition": "Only application failures supply next_retry_delay; a present zero is still a request.",
+          "citations": [
+            {
+              "function": "nextRetryDelayFrom",
+              "path": "service/history/workflow/retry.go",
+              "start": 56,
+              "end": 68,
+              "tag": "v1.31.0",
+              "source_digest": "2004d9df19eb84c127f2dc10ca49cd912677bcb1ad7660c7f97ef444d0655405",
+              "range_digest": "8f00d0a37e48e9ab979fc5a3eee6d3cfaedb8b00df856a518027c64d8410ca5c"
+            }
+          ]
+        },
+        {
+          "transition": "Requested delay becomes the maximum interval.",
+          "citations": [
+            {
+              "function": "RetryActivity",
+              "path": "service/history/workflow/mutable_state_impl.go",
+              "start": 6300,
+              "end": 6317,
+              "tag": "v1.31.0",
+              "source_digest": "bd06d0b11f5ca74f1250cdbac1841a43ad98f408bbc996ddba54e1512fd12d83",
+              "range_digest": "1c0c8a83ec19ffbf946cea3b1b0f8803abf72d949ae438866ff98924dc3a7ddb"
+            }
+          ]
+        },
+        {
+          "transition": "Present requested delay wins; absent uses exponential.",
+          "citations": [
+            {
+              "function": "MakeBackoffAlgorithm",
+              "path": "common/backoff/retry.go",
+              "start": 188,
+              "end": 197,
+              "tag": "v1.31.0",
+              "source_digest": "6ecdbdf978a560a9ac89e0558543df7c0817633ceb4245111765542f9059b325",
+              "range_digest": "c370dcc5d0360fb3131f690d51f31eb28e6d856423590235507afe3b596fa234"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "awaiting-calibration"
+      }
+    },
+    {
+      "key": "activity.retry-window",
+      "area": "workflow-activities",
+      "input_domain": "Signed intervals, int32 attempts, optional explicit expiration and current time.",
+      "precondition": "Running workflow; successful state access; effective policy values after admission. If the expiration check is reached, the next start is not exactly expiration; that instant belongs to activity.retry-expiration-equality.",
+      "observable_outputs": "Retry delay or MaximumAttemptsReached/Timeout.",
+      "rows": [
+        {
+          "transition": "Normalize attempts below one and absent/zero expiration.",
+          "citations": [
+            {
+              "function": "nextBackoffInterval",
+              "path": "service/history/workflow/retry.go",
+              "start": 81,
+              "end": 87,
+              "tag": "v1.31.0",
+              "source_digest": "2004d9df19eb84c127f2dc10ca49cd912677bcb1ad7660c7f97ef444d0655405",
+              "range_digest": "e69e73b81503c0071c118561238c1b7dc4afb51197bf64d75081f9171e3fb573"
+            }
+          ]
+        },
+        {
+          "transition": "Positive maximum attempts reached ends retry.",
+          "citations": [
+            {
+              "function": "nextBackoffInterval",
+              "path": "service/history/workflow/retry.go",
+              "start": 96,
+              "end": 98,
+              "tag": "v1.31.0",
+              "source_digest": "2004d9df19eb84c127f2dc10ca49cd912677bcb1ad7660c7f97ef444d0655405",
+              "range_digest": "eaa9c278227fc966b626d4bf524cfb6317ca10f9e65e67d27d5585356545fd84"
+            }
+          ]
+        },
+        {
+          "transition": "No maximum interval and nonpositive interval: Timeout.",
+          "citations": [
+            {
+              "function": "nextBackoffInterval",
+              "path": "service/history/workflow/retry.go",
+              "start": 100,
+              "end": 103,
+              "tag": "v1.31.0",
+              "source_digest": "2004d9df19eb84c127f2dc10ca49cd912677bcb1ad7660c7f97ef444d0655405",
+              "range_digest": "1bf2cfdbf08eb88f2e04d9160cbc15cea1034ca84c7a48b10ff626843df1cdcc"
+            }
+          ]
+        },
+        {
+          "transition": "Nonzero maximum replaces nonpositive or excessive interval.",
+          "citations": [
+            {
+              "function": "nextBackoffInterval",
+              "path": "service/history/workflow/retry.go",
+              "start": 105,
+              "end": 107,
+              "tag": "v1.31.0",
+              "source_digest": "2004d9df19eb84c127f2dc10ca49cd912677bcb1ad7660c7f97ef444d0655405",
+              "range_digest": "44866204ad2232760ac915138df681910266839dd205f6278076f14c3453541d"
+            }
+          ]
+        },
+        {
+          "transition": "Next start strictly after expiration: Timeout; before expiration or without expiration: retry.",
+          "citations": [
+            {
+              "function": "nextBackoffInterval",
+              "path": "service/history/workflow/retry.go",
+              "start": 109,
+              "end": 112,
+              "tag": "v1.31.0",
+              "source_digest": "2004d9df19eb84c127f2dc10ca49cd912677bcb1ad7660c7f97ef444d0655405",
+              "range_digest": "0e0b1357bdc7c597e79007eeeeea80c52f92ec4fdff7add19255ca2e5b9e5f80"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "awaiting-calibration"
+      }
+    },
+    {
+      "key": "activity.retry-expiration-equality",
+      "area": "workflow-activities",
+      "input_domain": "A next-attempt start exactly equal to the explicit retry expiration, after interval capping.",
+      "precondition": "Retry precedence and attempt/interval guards permit another attempt; now plus the effective interval equals expiration exactly.",
+      "observable_outputs": "The effective retry interval and InProgress rather than Timeout.",
+      "rows": [
+        {
+          "transition": "Equality does not satisfy After, so the next attempt may start at expiration.",
+          "citations": [
+            {
+              "function": "nextBackoffInterval",
+              "path": "service/history/workflow/retry.go",
+              "start": 109,
+              "end": 112,
+              "tag": "v1.31.0",
+              "source_digest": "2004d9df19eb84c127f2dc10ca49cd912677bcb1ad7660c7f97ef444d0655405",
+              "range_digest": "0e0b1357bdc7c597e79007eeeeea80c52f92ec4fdff7add19255ca2e5b9e5f80"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "source-only",
+        "reason": "A recording cannot force the server retry calculation to run at the exact nanosecond for which the next start equals expiration."
+      }
+    },
+    {
+      "key": "activity.exponential-interval",
+      "area": "workflow-activities",
+      "input_domain": "Signed nanosecond initial interval, finite coefficient >= 1, int32 attempt; positive overflow uses arm64 conversion.",
+      "precondition": "Running workflow; successful state access; effective policy values after admission.",
+      "observable_outputs": "Nonnegative signed nanoseconds; negative results clamp to zero.",
+      "rows": [
+        {
+          "transition": "Multiply initial nanoseconds by coefficient to attempt minus one, taking the whole power as Go's math.Pow does; convert to signed duration and clamp.",
+          "citations": [
+            {
+              "function": "ExponentialBackoffAlgorithm",
+              "path": "common/backoff/retry.go",
+              "start": 180,
+              "end": 185,
+              "tag": "v1.31.0",
+              "source_digest": "6ecdbdf978a560a9ac89e0558543df7c0817633ceb4245111765542f9059b325",
+              "range_digest": "53ef5ea49fb11a0ca9fefa0e1d3e5fdd2c667d1ef180f6bbcb5690e54bdeabdc"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "awaiting-calibration"
+      }
+    },
+    {
+      "key": "activity.policy-defaults",
+      "area": "workflow-activities",
+      "input_domain": "Upstream RetryPolicy using default activity retry settings.",
+      "precondition": "Running workflow; successful state access; effective policy values after admission.",
+      "observable_outputs": "Zero initial -> 1s; zero maximum -> 100 times initial; zero coefficient -> 2; unlimited attempts stay zero.",
+      "rows": [
+        {
+          "transition": "Default settings are 1s, 100x, 2, unlimited.",
+          "citations": [
+            {
+              "function": "DefaultDefaultRetrySettings",
+              "path": "common/retrypolicy/retry_policy.go",
+              "start": 32,
+              "end": 37,
+              "tag": "v1.31.0",
+              "source_digest": "d6f72f8448a23c8221e6b896d04dfcaa16419c59b556ff8bcd06df593cf6375d",
+              "range_digest": "7a27c02939c7ec121c822597d1c15445b1649414d179afa39ea4e102ec64fefa"
+            }
+          ]
+        },
+        {
+          "transition": "Default zero attempts then zero initial, zero maximum, zero coefficient, in that order.",
+          "citations": [
+            {
+              "function": "EnsureDefaults",
+              "path": "common/retrypolicy/retry_policy.go",
+              "start": 40,
+              "end": 56,
+              "tag": "v1.31.0",
+              "source_digest": "d6f72f8448a23c8221e6b896d04dfcaa16419c59b556ff8bcd06df593cf6375d",
+              "range_digest": "a4e3191009a85cd99dd21b796eeacc2ac284d4bdf0162eab6f628941273a31d1"
+            }
+          ]
+        },
+        {
+          "transition": "DurationValue delegates to AsDuration: seconds-product overflow saturates by the sign of seconds even when opposite-sign nanos bring the exact sum back into range.",
+          "citations": [
+            {
+              "function": "DurationValue",
+              "path": "common/primitives/timestamp/duration.go",
+              "start": 21,
+              "end": 25,
+              "tag": "v1.31.0",
+              "source_digest": "559cc98458ba4c591ec2bf3a3d90fc3b8a898c1084f1c33ba30747f4ca4d6d1a",
+              "range_digest": "6c991bf3128c7b2d72a6d8e6b03104862e8c3a533121996344729ceb04b2cdc9"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "awaiting-calibration"
+      }
+    },
+    {
+      "key": "activity.policy-validation",
+      "area": "workflow-activities",
+      "input_domain": "Defaulted upstream activity RetryPolicy, including raw duration signs, all coefficients, int32 attempts and excluded error types.",
+      "precondition": "ScheduleActivityTask under default activity retry settings; supplied policy has passed EnsureDefaults.",
+      "observable_outputs": "Accepted policy with capped intervals, or the first InvalidArgument message.",
+      "rows": [
+        {
+          "transition": "Absent command policy becomes empty before normalization.",
+          "citations": [
+            {
+              "function": "ValidateActivityScheduleAttributes",
+              "path": "service/history/api/command_attr_validator.go",
+              "start": 99,
+              "end": 110,
+              "tag": "v1.31.0",
+              "source_digest": "993bafd862228eedb1c2b023bc4b0c6d51f82c4d561f5f957f924fda6791aa7e",
+              "range_digest": "a15147c70722ecb3d2f60377b764f0ac925e7cb8f9498f1f506547eb3037478b"
+            }
+          ]
+        },
+        {
+          "transition": "Embedded activity validates the retry policy before lengths, priority and timeouts; defaulting precedes validation.",
+          "citations": [
+            {
+              "function": "validateAndNormalizeActivityAttributes",
+              "path": "chasm/lib/activity/validator.go",
+              "start": 98,
+              "end": 125,
+              "tag": "v1.31.0",
+              "source_digest": "febab2bea6c28c140a926aaf5256857a7800664541df8c1a4816a3055e56590e",
+              "range_digest": "26b61e65cbbc08a49c5ac8b79684e8b4776b30665464926f009473a708934279"
+            },
+            {
+              "function": "validateActivityRetryPolicy",
+              "path": "chasm/lib/activity/validator.go",
+              "start": 128,
+              "end": 140,
+              "tag": "v1.31.0",
+              "source_digest": "febab2bea6c28c140a926aaf5256857a7800664541df8c1a4816a3055e56590e",
+              "range_digest": "7add7fbe2a160f95bbde911ea4385cc3d6548dedf3dd307b4bfd202068666c8e"
+            }
+          ]
+        },
+        {
+          "transition": "MaximumAttempts equal to one accepts unchanged, bypassing every check and cap.",
+          "citations": [
+            {
+              "function": "Validate",
+              "path": "common/retrypolicy/retry_policy.go",
+              "start": 65,
+              "end": 69,
+              "tag": "v1.31.0",
+              "source_digest": "d6f72f8448a23c8221e6b896d04dfcaa16419c59b556ff8bcd06df593cf6375d",
+              "range_digest": "7e2d1284b988660c01b6aa7f5d7f6f8b77b51eb7e0d6e2c472b51c2c20ae1342"
+            }
+          ]
+        },
+        {
+          "transition": "InitialInterval rejects mismatched signs before a negative converted duration, with the field-specific error prefix.",
+          "citations": [
+            {
+              "function": "Validate",
+              "path": "common/retrypolicy/retry_policy.go",
+              "start": 70,
+              "end": 72,
+              "tag": "v1.31.0",
+              "source_digest": "d6f72f8448a23c8221e6b896d04dfcaa16419c59b556ff8bcd06df593cf6375d",
+              "range_digest": "e36d6f43ce9bd1a52577e8d85259fc922262a0dbb8c66a25c054e49e92b9c6e1"
+            },
+            {
+              "function": "ValidateAndCapProtoDuration",
+              "path": "common/primitives/timestamp/duration.go",
+              "start": 14,
+              "end": 16,
+              "tag": "v1.31.0",
+              "source_digest": "559cc98458ba4c591ec2bf3a3d90fc3b8a898c1084f1c33ba30747f4ca4d6d1a",
+              "range_digest": "aa1de0ebbe2b0c517e35313ce7cb6ba1279bcdf67f212ce04e120decd90d0086"
+            },
+            {
+              "function": "ValidateAndCapProtoDuration",
+              "path": "common/primitives/timestamp/duration.go",
+              "start": 73,
+              "end": 80,
+              "tag": "v1.31.0",
+              "source_digest": "559cc98458ba4c591ec2bf3a3d90fc3b8a898c1084f1c33ba30747f4ca4d6d1a",
+              "range_digest": "28145e253612e09603ae3bbf39c60b4abe0c10f6f850056e8bde8f84e2720905"
+            }
+          ]
+        },
+        {
+          "transition": "InitialInterval above 100 years is capped to 3153600000 seconds and zero nanos; nil and nonnegative intervals at or below the cap remain unchanged.",
+          "citations": [
+            {
+              "function": "Validate",
+              "path": "common/retrypolicy/retry_policy.go",
+              "start": 70,
+              "end": 72,
+              "tag": "v1.31.0",
+              "source_digest": "d6f72f8448a23c8221e6b896d04dfcaa16419c59b556ff8bcd06df593cf6375d",
+              "range_digest": "e36d6f43ce9bd1a52577e8d85259fc922262a0dbb8c66a25c054e49e92b9c6e1"
+            },
+            {
+              "function": "ValidateAndCapProtoDuration",
+              "path": "common/primitives/timestamp/duration.go",
+              "start": 10,
+              "end": 12,
+              "tag": "v1.31.0",
+              "source_digest": "559cc98458ba4c591ec2bf3a3d90fc3b8a898c1084f1c33ba30747f4ca4d6d1a",
+              "range_digest": "cd2d420cca5c6b00ed3b6c72c8ad3bef6637d53133273da9b1d9462bc4ad1490"
+            },
+            {
+              "function": "ValidateAndCapProtoDuration",
+              "path": "common/primitives/timestamp/duration.go",
+              "start": 67,
+              "end": 88,
+              "tag": "v1.31.0",
+              "source_digest": "559cc98458ba4c591ec2bf3a3d90fc3b8a898c1084f1c33ba30747f4ca4d6d1a",
+              "range_digest": "bfba2406133aec7a654bc6bee2731b6766955d2e3bf57e691645ad071eb63c7f"
+            }
+          ]
+        },
+        {
+          "transition": "BackoffCoefficient below one is rejected; NaN passes the less-than comparison.",
+          "citations": [
+            {
+              "function": "Validate",
+              "path": "common/retrypolicy/retry_policy.go",
+              "start": 73,
+              "end": 75,
+              "tag": "v1.31.0",
+              "source_digest": "d6f72f8448a23c8221e6b896d04dfcaa16419c59b556ff8bcd06df593cf6375d",
+              "range_digest": "4d31ce745d7cdc82a6223c21e875c031aa1986c679e300af81c4c50e7aa4b40e"
+            }
+          ]
+        },
+        {
+          "transition": "MaximumInterval rejects mismatched signs before a negative converted duration, with the field-specific error prefix.",
+          "citations": [
+            {
+              "function": "Validate",
+              "path": "common/retrypolicy/retry_policy.go",
+              "start": 76,
+              "end": 78,
+              "tag": "v1.31.0",
+              "source_digest": "d6f72f8448a23c8221e6b896d04dfcaa16419c59b556ff8bcd06df593cf6375d",
+              "range_digest": "542c939b53f89d9dbc474d0cba3dd3995959c728c8f39893565645290fc44c75"
+            },
+            {
+              "function": "ValidateAndCapProtoDuration",
+              "path": "common/primitives/timestamp/duration.go",
+              "start": 14,
+              "end": 16,
+              "tag": "v1.31.0",
+              "source_digest": "559cc98458ba4c591ec2bf3a3d90fc3b8a898c1084f1c33ba30747f4ca4d6d1a",
+              "range_digest": "aa1de0ebbe2b0c517e35313ce7cb6ba1279bcdf67f212ce04e120decd90d0086"
+            },
+            {
+              "function": "ValidateAndCapProtoDuration",
+              "path": "common/primitives/timestamp/duration.go",
+              "start": 73,
+              "end": 80,
+              "tag": "v1.31.0",
+              "source_digest": "559cc98458ba4c591ec2bf3a3d90fc3b8a898c1084f1c33ba30747f4ca4d6d1a",
+              "range_digest": "28145e253612e09603ae3bbf39c60b4abe0c10f6f850056e8bde8f84e2720905"
+            }
+          ]
+        },
+        {
+          "transition": "MaximumInterval above 100 years is capped to 3153600000 seconds and zero nanos; nil and nonnegative intervals at or below the cap remain unchanged.",
+          "citations": [
+            {
+              "function": "Validate",
+              "path": "common/retrypolicy/retry_policy.go",
+              "start": 76,
+              "end": 78,
+              "tag": "v1.31.0",
+              "source_digest": "d6f72f8448a23c8221e6b896d04dfcaa16419c59b556ff8bcd06df593cf6375d",
+              "range_digest": "542c939b53f89d9dbc474d0cba3dd3995959c728c8f39893565645290fc44c75"
+            },
+            {
+              "function": "ValidateAndCapProtoDuration",
+              "path": "common/primitives/timestamp/duration.go",
+              "start": 10,
+              "end": 12,
+              "tag": "v1.31.0",
+              "source_digest": "559cc98458ba4c591ec2bf3a3d90fc3b8a898c1084f1c33ba30747f4ca4d6d1a",
+              "range_digest": "cd2d420cca5c6b00ed3b6c72c8ad3bef6637d53133273da9b1d9462bc4ad1490"
+            },
+            {
+              "function": "ValidateAndCapProtoDuration",
+              "path": "common/primitives/timestamp/duration.go",
+              "start": 67,
+              "end": 88,
+              "tag": "v1.31.0",
+              "source_digest": "559cc98458ba4c591ec2bf3a3d90fc3b8a898c1084f1c33ba30747f4ca4d6d1a",
+              "range_digest": "bfba2406133aec7a654bc6bee2731b6766955d2e3bf57e691645ad071eb63c7f"
+            }
+          ]
+        },
+        {
+          "transition": "A positive MaximumInterval below InitialInterval after both caps is rejected.",
+          "citations": [
+            {
+              "function": "Validate",
+              "path": "common/retrypolicy/retry_policy.go",
+              "start": 79,
+              "end": 81,
+              "tag": "v1.31.0",
+              "source_digest": "d6f72f8448a23c8221e6b896d04dfcaa16419c59b556ff8bcd06df593cf6375d",
+              "range_digest": "667ef7cb639ca0241167213f04b5ddddfc58faf33a20a2c78ddac7353a250779"
+            }
+          ]
+        },
+        {
+          "transition": "Negative MaximumAttempts is rejected.",
+          "citations": [
+            {
+              "function": "Validate",
+              "path": "common/retrypolicy/retry_policy.go",
+              "start": 82,
+              "end": 84,
+              "tag": "v1.31.0",
+              "source_digest": "d6f72f8448a23c8221e6b896d04dfcaa16419c59b556ff8bcd06df593cf6375d",
+              "range_digest": "9d970a2a1bbf0c796fd9d4162be6989761c72be15d3930390e365abf75ebf4a8"
+            }
+          ]
+        },
+        {
+          "transition": "Each TemporalTimeout: suffix must parse as a non-unspecified timeout; other excluded strings pass unchanged. The first invalid suffix determines the message.",
+          "citations": [
+            {
+              "function": "Validate",
+              "path": "common/retrypolicy/retry_policy.go",
+              "start": 86,
+              "end": 94,
+              "tag": "v1.31.0",
+              "source_digest": "d6f72f8448a23c8221e6b896d04dfcaa16419c59b556ff8bcd06df593cf6375d",
+              "range_digest": "3c2bf8483c280e72e3235f2454564dd15baac5290c6997f14fe276fd771031dd"
+            }
+          ]
+        },
+        {
+          "transition": "All remaining policies are accepted.",
+          "citations": [
+            {
+              "function": "Validate",
+              "path": "common/retrypolicy/retry_policy.go",
+              "start": 96,
+              "end": 97,
+              "tag": "v1.31.0",
+              "source_digest": "d6f72f8448a23c8221e6b896d04dfcaa16419c59b556ff8bcd06df593cf6375d",
+              "range_digest": "c28fb29430091e46ad7bc38895bcfdea69fc296f9e7529ff2e9cfa4b54cb1fdd"
+            }
+          ]
+        },
+        {
+          "transition": "The normalized retry policy replaces the command policy and is recorded in ActivityTaskScheduled.",
+          "citations": [
+            {
+              "function": "ValidateActivityScheduleAttributes",
+              "path": "service/history/api/command_attr_validator.go",
+              "start": 123,
+              "end": 133,
+              "tag": "v1.31.0",
+              "source_digest": "993bafd862228eedb1c2b023bc4b0c6d51f82c4d561f5f957f924fda6791aa7e",
+              "range_digest": "5cc9acf249f74132c9509087dffbf6c5ca6f5eaded462096b6a0a0452ddf76a8"
+            },
+            {
+              "function": "CreateActivityTaskScheduledEvent",
+              "path": "service/history/historybuilder/event_factory.go",
+              "start": 228,
+              "end": 245,
+              "tag": "v1.31.0",
+              "source_digest": "af04bada2c987d58c8b508352bdb8d86bb033b1d9033c373c92efcb65f0ffb8e",
+              "range_digest": "b6a829fb2031db6af1ff9fd73d633e35fcedf76a4f5fa2f8f903a4b5187e4a53"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "awaiting-calibration"
+      }
+    },
+    {
+      "key": "activity.options-reschedule",
+      "area": "workflow-activities",
+      "input_domain": "Current int32 attempt, policy, scheduled time, optional last completion time.",
+      "precondition": "Running workflow; successful state access; effective policy values after admission.",
+      "observable_outputs": "Updated scheduled time, retaining nanosecond precision.",
+      "rows": [
+        {
+          "transition": "Attempt <= 1 preserves scheduled time.",
+          "citations": [
+            {
+              "function": "GetNextScheduledTime",
+              "path": "service/history/workflow/activity.go",
+              "start": 238,
+              "end": 239,
+              "tag": "v1.31.0",
+              "source_digest": "7c6b533591437292b773e9acbadf61766ac6eec49e98316b225fd476e8f2d427",
+              "range_digest": "d12e76759fcad7f86b58c484ca9abcc81fac25673e848d5d5bab0b0c2fcb75dc"
+            }
+          ]
+        },
+        {
+          "transition": "Retry uses current attempt in exponential calculation.",
+          "citations": [
+            {
+              "function": "GetNextScheduledTime",
+              "path": "service/history/workflow/activity.go",
+              "start": 239,
+              "end": 241,
+              "tag": "v1.31.0",
+              "source_digest": "7c6b533591437292b773e9acbadf61766ac6eec49e98316b225fd476e8f2d427",
+              "range_digest": "43019dc1a11cd696f54628bd24afcbc72890571cb0c3e33c41f528f90a91b9a3"
+            }
+          ]
+        },
+        {
+          "transition": "Nonzero maximum replaces nonpositive or excessive interval.",
+          "citations": [
+            {
+              "function": "GetNextScheduledTime",
+              "path": "service/history/workflow/activity.go",
+              "start": 243,
+              "end": 245,
+              "tag": "v1.31.0",
+              "source_digest": "7c6b533591437292b773e9acbadf61766ac6eec49e98316b225fd476e8f2d427",
+              "range_digest": "8eb7a1202d4c039f369b4398002e0aafb3043f09dca46862c964952bdccbc09c"
+            }
+          ]
+        },
+        {
+          "transition": "Positive result adds to last completion (nil timestamp means Unix epoch); otherwise retain schedule.",
+          "citations": [
+            {
+              "function": "GetNextScheduledTime",
+              "path": "service/history/workflow/activity.go",
+              "start": 247,
+              "end": 251,
+              "tag": "v1.31.0",
+              "source_digest": "7c6b533591437292b773e9acbadf61766ac6eec49e98316b225fd476e8f2d427",
+              "range_digest": "9293c33a7dffc6635fb934d619abd96c039d0d93784c583959f3536fb468cea3"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "awaiting-calibration"
+      }
+    },
+    {
+      "key": "activity.completion-time",
+      "area": "workflow-activities",
+      "input_domain": "Prior completion timestamp, explicit time, worker failure or server timeout.",
+      "precondition": "Running workflow; successful state access; effective policy values after admission.",
+      "observable_outputs": "Worker failure records now; timeout preserves previous value.",
+      "rows": [
+        {
+          "transition": "Worker failure records completion before RetryActivity.",
+          "citations": [
+            {
+              "function": "Invoke",
+              "path": "service/history/api/respondactivitytaskfailed/api.go",
+              "start": 97,
+              "end": 105,
+              "tag": "v1.31.0",
+              "source_digest": "2589d6cf24d2d9cc1fdd0c0875695844b4250190f19a881e9bf2e3d167e73573",
+              "range_digest": "cc4740eb0d6a09e76e249e1624969d2d1969b40ed3b2c4948aec8174672a1c2a"
+            }
+          ]
+        },
+        {
+          "transition": "Recording stores current UTC time.",
+          "citations": [
+            {
+              "function": "RecordLastActivityCompleteTime",
+              "path": "service/history/workflow/mutable_state_impl.go",
+              "start": 6336,
+              "end": 6341,
+              "tag": "v1.31.0",
+              "source_digest": "bd06d0b11f5ca74f1250cdbac1841a43ad98f408bbc996ddba54e1512fd12d83",
+              "range_digest": "8d90938a69907b0fce924a273e823b3349b706fe6e3c11f6a5c6f4d1ab366606"
+            }
+          ]
+        },
+        {
+          "transition": "Timeout invokes RetryActivity without recording a completion.",
+          "citations": [
+            {
+              "function": "processSingleActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 292,
+              "end": 361,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "1a921b85af33e59b971ac385562f063c6047f8d21ec8ba7d8b2e604393954ece"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "awaiting-calibration"
+      }
+    },
+    {
+      "key": "activity.timeout-selection",
+      "area": "workflow-activities",
+      "input_domain": "Scheduled, paused, first/current schedule, optional start/heartbeat, signed timeouts.",
+      "precondition": "Running workflow; successful state access; effective policy values after admission.",
+      "observable_outputs": "Ordered (deadline, timeout type) candidates for one activity.",
+      "rows": [
+        {
+          "transition": "With only ScheduleToClose supplied and no shorter run limit, admission sets ScheduleToStart and StartToClose to that duration; an unstarted first attempt therefore ties ScheduleToStart with ScheduleToClose.",
+          "citations": [
+            {
+              "function": "validateAndNormalizeTimeouts",
+              "path": "chasm/lib/activity/validator.go",
+              "start": 166,
+              "end": 176,
+              "tag": "v1.31.0",
+              "source_digest": "febab2bea6c28c140a926aaf5256857a7800664541df8c1a4816a3055e56590e",
+              "range_digest": "fbcc5d5380c0e432e9f6fe75b197cbd479aad138eeb1395b7d665c4a2bae3323"
+            },
+            {
+              "function": "ValidateActivityScheduleAttributes",
+              "path": "service/history/api/command_attr_validator.go",
+              "start": 112,
+              "end": 131,
+              "tag": "v1.31.0",
+              "source_digest": "993bafd862228eedb1c2b023bc4b0c6d51f82c4d561f5f957f924fda6791aa7e",
+              "range_digest": "bd068a18117993b41581875ba9fc87c37836a46d020b4f4c139121fb0a20d54d"
+            }
+          ]
+        },
+        {
+          "transition": "Paused activities have no timers.",
+          "citations": [
+            {
+              "function": "LoadAndSortActivityTimers",
+              "path": "service/history/workflow/timer_sequence.go",
+              "start": 174,
+              "end": 184,
+              "tag": "v1.31.0",
+              "source_digest": "a1cec53034155f1c8dc8e321223d5b233bceaefdda011d467e6b7a94c49a9cba",
+              "range_digest": "267e49c1f23369624234968af21e5f5459e42863b696ee368f63691b0aa34dcc"
+            }
+          ]
+        },
+        {
+          "transition": "ScheduleToStart requires scheduled and unstarted; zero disables; anchor current schedule.",
+          "citations": [
+            {
+              "function": "getActivityScheduleToStartTimeout",
+              "path": "service/history/workflow/timer_sequence.go",
+              "start": 229,
+              "end": 257,
+              "tag": "v1.31.0",
+              "source_digest": "a1cec53034155f1c8dc8e321223d5b233bceaefdda011d467e6b7a94c49a9cba",
+              "range_digest": "8c57ed7657c1e71062d69f1357abfe0e383d8ac9ed124d808c1b5527ddbba012"
+            }
+          ]
+        },
+        {
+          "transition": "ScheduleToClose requires scheduled; zero disables; anchor first schedule or fallback to current.",
+          "citations": [
+            {
+              "function": "getActivityScheduleToCloseTimeout",
+              "path": "service/history/workflow/timer_sequence.go",
+              "start": 259,
+              "end": 289,
+              "tag": "v1.31.0",
+              "source_digest": "a1cec53034155f1c8dc8e321223d5b233bceaefdda011d467e6b7a94c49a9cba",
+              "range_digest": "ce9d795a9f81596cc68e849b991d064f7cd828e0a9a1648748acd2af07cc7199"
+            }
+          ]
+        },
+        {
+          "transition": "StartToClose requires scheduled and started; zero disables; anchor start.",
+          "citations": [
+            {
+              "function": "getActivityStartToCloseTimeout",
+              "path": "service/history/workflow/timer_sequence.go",
+              "start": 291,
+              "end": 319,
+              "tag": "v1.31.0",
+              "source_digest": "a1cec53034155f1c8dc8e321223d5b233bceaefdda011d467e6b7a94c49a9cba",
+              "range_digest": "098fe7dac360fb534237a185aad951312ae85f7b736c13aeca18b75d3da09540"
+            }
+          ]
+        },
+        {
+          "transition": "Heartbeat requires scheduled and started; zero disables; anchor max(start,last heartbeat).",
+          "citations": [
+            {
+              "function": "getActivityHeartbeatTimeout",
+              "path": "service/history/workflow/timer_sequence.go",
+              "start": 321,
+              "end": 359,
+              "tag": "v1.31.0",
+              "source_digest": "a1cec53034155f1c8dc8e321223d5b233bceaefdda011d467e6b7a94c49a9cba",
+              "range_digest": "c31151d42d4dc34d280aeac31ec87dea34cf725913d8e39da21b5db329926d97"
+            }
+          ]
+        },
+        {
+          "transition": "Sort by deadline, scheduled event ID, then numeric timeout type.",
+          "citations": [
+            {
+              "function": "TimerSequenceIDs.Less",
+              "path": "service/history/workflow/timer_sequence.go",
+              "start": 393,
+              "end": 425,
+              "tag": "v1.31.0",
+              "source_digest": "a1cec53034155f1c8dc8e321223d5b233bceaefdda011d467e6b7a94c49a9cba",
+              "range_digest": "7d4dd3dd63ffb295aabcbd52260c49e0c2a4a18708ddb14ca1d1959d82348d1a"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "awaiting-calibration"
+      }
+    },
+    {
+      "key": "activity.timeout-due",
+      "area": "workflow-activities",
+      "input_domain": "Scheduled timer deadline and effective reference time at exact equality, controlled submillisecond offsets, or an exact task-fire-time clock-skew boundary.",
+      "precondition": "The comparison probes an exact clock boundary at nanosecond/millisecond precision; ordinary observations well before or after a deadline do not establish source-only coverage under this rule.",
+      "observable_outputs": "Due at millisecond precision, with task fire time as clock-skew floor.",
+      "rows": [
+        {
+          "transition": "Compare truncated deadline <= truncated max(reference,fire time).",
+          "citations": [
+            {
+              "function": "IsTimeExpired",
+              "path": "service/history/queues/queue_scheduled.go",
+              "start": 280,
+              "end": 300,
+              "tag": "v1.31.0",
+              "source_digest": "5ad554c85d023d384d57fe471edcdd40268708febe4c343af9372b26ff7ae8d5",
+              "range_digest": "7775063f190ed28328d0e4445db1cd8bd8e3c997c8a3f246a67811d1bd817dc6"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "source-only",
+        "reason": "Recordings cannot select the exact sub-millisecond instant of timer processing."
+      }
+    },
+    {
+      "key": "activity.timeout-result",
+      "area": "workflow-activities",
+      "input_domain": "Timer attempt/current attempt, timeout type, RetryActivity result.",
+      "precondition": "Running workflow; successful state access; effective policy values after admission.",
+      "observable_outputs": "Stale no-op, retained activity, or terminal type and retry state.",
+      "rows": [
+        {
+          "transition": "Process due timers in sorted order; a terminal timeout removes the activity, so later timers for it are skipped.",
+          "citations": [
+            {
+              "function": "executeActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 243,
+              "end": 267,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "b328d7ead197a90bb34b8a4d721044ca1f3febaed16383d9fa6a68ab0b0c8861"
+            },
+            {
+              "function": "ApplyActivityTaskTimedOutEvent",
+              "path": "service/history/workflow/mutable_state_impl.go",
+              "start": 4345,
+              "end": 4351,
+              "tag": "v1.31.0",
+              "source_digest": "bd06d0b11f5ca74f1250cdbac1841a43ad98f408bbc996ddba54e1512fd12d83",
+              "range_digest": "1f5f33195a4399ae16abd96d6c15444112eebd8395cafe1ec8b07bdbecf5d8ce"
+            }
+          ]
+        },
+        {
+          "transition": "Older attempt timer is ignored.",
+          "citations": [
+            {
+              "function": "processSingleActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 292,
+              "end": 295,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "51a35d40e69a2a1c13fe3808062a4a1169297965795ce249201463d957bca14b"
+            }
+          ]
+        },
+        {
+          "transition": "All timer types go through RetryActivity.",
+          "citations": [
+            {
+              "function": "processSingleActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 300,
+              "end": 305,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "c0b96870309c5d8e77d0c398fcaae753fc1927b02eaf5ffa62da9d254d569325"
+            }
+          ]
+        },
+        {
+          "transition": "RetryState Timeout converts the final failure to ScheduleToClose except ScheduleToStart.",
+          "citations": [
+            {
+              "function": "processSingleActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 307,
+              "end": 316,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "5c03858720669ac506034a89bf400c3603c892082d4b2166fc2d1bc5b85292ec"
+            }
+          ]
+        },
+        {
+          "transition": "InProgress retains activity without workflow task.",
+          "citations": [
+            {
+              "function": "processSingleActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 334,
+              "end": 339,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "37020a6545a4f811128e71ed28b4bd4be6ae6cc91708a72dab256a97fa8165fc"
+            }
+          ]
+        },
+        {
+          "transition": "Terminal event includes last heartbeat details and schedules a workflow task.",
+          "citations": [
+            {
+              "function": "processSingleActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 341,
+              "end": 361,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "b24e8519c0dc6daa268ceffe2622f7a31f72c30ac598c203f5aef88ac72abffd"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "awaiting-calibration"
+      }
+    },
+    {
+      "key": "activity.timeout-failure",
+      "area": "workflow-activities",
+      "input_domain": "Fired timeout type, retained or terminal outcome with RetryState, optional heartbeat details and last recorded failure.",
+      "precondition": "Processed non-stale timer; successful retry/state access. Last recorded failure is already subject to upstream retention and truncation; those rules are outside this decision.",
+      "observable_outputs": "Failure message, source, timeout type, heartbeat details and cause.",
+      "rows": [
+        {
+          "transition": "Retained: activity <Type> timeout with source Server and the fired type; no heartbeat details or cause.",
+          "citations": [
+            {
+              "function": "NewTimeoutFailure",
+              "path": "common/failure/failure.go",
+              "start": 11,
+              "end": 12,
+              "tag": "v1.31.0",
+              "source_digest": "c4cc259329dd6cacf86ca7881f89149e8c4f8f6e708212d88803e6b13a0a0966",
+              "range_digest": "d335477650d18f8bf7d88f566022bc0054b505829c08a1aa0a2ddbfa2dfbeddc"
+            },
+            {
+              "function": "NewTimeoutFailure",
+              "path": "common/failure/failure.go",
+              "start": 36,
+              "end": 46,
+              "tag": "v1.31.0",
+              "source_digest": "c4cc259329dd6cacf86ca7881f89149e8c4f8f6e708212d88803e6b13a0a0966",
+              "range_digest": "1a44666069ca74ce16b298573e4c697e4f7c303ae061761693d63cba6b011baa"
+            },
+            {
+              "function": "FailureReasonActivityTimeout",
+              "path": "common/util.go",
+              "start": 94,
+              "end": 95,
+              "tag": "v1.31.0",
+              "source_digest": "19dae1c2229b6787467997770088f15faefcffdd5cdec90c39b6127631ddb14b",
+              "range_digest": "4c7b0609c75d6ad71ece1ffdf22cebdc127afad46dd59d22a6c79f5e9aa17ec5"
+            },
+            {
+              "function": "processSingleActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 300,
+              "end": 302,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "87e727a94d37339ac7be6da3dfd515823f410ca4e866bd6c8c5b9fa8842420d6"
+            },
+            {
+              "function": "processSingleActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 334,
+              "end": 341,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "e6f264e2808a89fbd1d2f641ad6cf4b0f58821b8fbd4383125c09bebe8d2ab79"
+            },
+            {
+              "function": "updateActivityInfoForRetries",
+              "path": "service/history/workflow/mutable_state_impl.go",
+              "start": 6360,
+              "end": 6377,
+              "tag": "v1.31.0",
+              "source_digest": "bd06d0b11f5ca74f1250cdbac1841a43ad98f408bbc996ddba54e1512fd12d83",
+              "range_digest": "9b59140082848c64c3e8b068ca6ef96ca8a7e7908bbe00d34ded904341e04eaf"
+            },
+            {
+              "function": "UpdateActivityInfoForRetries",
+              "path": "service/history/workflow/activity.go",
+              "start": 63,
+              "end": 82,
+              "tag": "v1.31.0",
+              "source_digest": "7c6b533591437292b773e9acbadf61766ac6eec49e98316b225fd476e8f2d427",
+              "range_digest": "c3b6a2b6014488f82fb324878da09d65c5c3eaa88a6a9a5b8e4e6cea50f6e930"
+            }
+          ]
+        },
+        {
+          "transition": "Terminal with RetryState other than Timeout: preserve the activity <Type> timeout message and fired type, with source Server.",
+          "citations": [
+            {
+              "function": "NewTimeoutFailure",
+              "path": "common/failure/failure.go",
+              "start": 11,
+              "end": 12,
+              "tag": "v1.31.0",
+              "source_digest": "c4cc259329dd6cacf86ca7881f89149e8c4f8f6e708212d88803e6b13a0a0966",
+              "range_digest": "d335477650d18f8bf7d88f566022bc0054b505829c08a1aa0a2ddbfa2dfbeddc"
+            },
+            {
+              "function": "NewTimeoutFailure",
+              "path": "common/failure/failure.go",
+              "start": 36,
+              "end": 46,
+              "tag": "v1.31.0",
+              "source_digest": "c4cc259329dd6cacf86ca7881f89149e8c4f8f6e708212d88803e6b13a0a0966",
+              "range_digest": "1a44666069ca74ce16b298573e4c697e4f7c303ae061761693d63cba6b011baa"
+            },
+            {
+              "function": "FailureReasonActivityTimeout",
+              "path": "common/util.go",
+              "start": 94,
+              "end": 95,
+              "tag": "v1.31.0",
+              "source_digest": "19dae1c2229b6787467997770088f15faefcffdd5cdec90c39b6127631ddb14b",
+              "range_digest": "4c7b0609c75d6ad71ece1ffdf22cebdc127afad46dd59d22a6c79f5e9aa17ec5"
+            },
+            {
+              "function": "processSingleActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 300,
+              "end": 302,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "87e727a94d37339ac7be6da3dfd515823f410ca4e866bd6c8c5b9fa8842420d6"
+            },
+            {
+              "function": "processSingleActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 307,
+              "end": 316,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "5c03858720669ac506034a89bf400c3603c892082d4b2166fc2d1bc5b85292ec"
+            }
+          ]
+        },
+        {
+          "transition": "Terminal Timeout except ScheduleToStart: use the insufficient retry time message and ScheduleToClose type, with source Server.",
+          "citations": [
+            {
+              "function": "processSingleActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 307,
+              "end": 316,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "5c03858720669ac506034a89bf400c3603c892082d4b2166fc2d1bc5b85292ec"
+            },
+            {
+              "function": "NewTimeoutFailure",
+              "path": "common/failure/failure.go",
+              "start": 36,
+              "end": 46,
+              "tag": "v1.31.0",
+              "source_digest": "c4cc259329dd6cacf86ca7881f89149e8c4f8f6e708212d88803e6b13a0a0966",
+              "range_digest": "1a44666069ca74ce16b298573e4c697e4f7c303ae061761693d63cba6b011baa"
+            }
+          ]
+        },
+        {
+          "transition": "Terminal Timeout for ScheduleToStart: preserve activity ScheduleToStart timeout and ScheduleToStart type, with source Server.",
+          "citations": [
+            {
+              "function": "NewTimeoutFailure",
+              "path": "common/failure/failure.go",
+              "start": 11,
+              "end": 12,
+              "tag": "v1.31.0",
+              "source_digest": "c4cc259329dd6cacf86ca7881f89149e8c4f8f6e708212d88803e6b13a0a0966",
+              "range_digest": "d335477650d18f8bf7d88f566022bc0054b505829c08a1aa0a2ddbfa2dfbeddc"
+            },
+            {
+              "function": "NewTimeoutFailure",
+              "path": "common/failure/failure.go",
+              "start": 36,
+              "end": 46,
+              "tag": "v1.31.0",
+              "source_digest": "c4cc259329dd6cacf86ca7881f89149e8c4f8f6e708212d88803e6b13a0a0966",
+              "range_digest": "1a44666069ca74ce16b298573e4c697e4f7c303ae061761693d63cba6b011baa"
+            },
+            {
+              "function": "FailureReasonActivityTimeout",
+              "path": "common/util.go",
+              "start": 94,
+              "end": 95,
+              "tag": "v1.31.0",
+              "source_digest": "19dae1c2229b6787467997770088f15faefcffdd5cdec90c39b6127631ddb14b",
+              "range_digest": "4c7b0609c75d6ad71ece1ffdf22cebdc127afad46dd59d22a6c79f5e9aa17ec5"
+            },
+            {
+              "function": "processSingleActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 300,
+              "end": 302,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "87e727a94d37339ac7be6da3dfd515823f410ca4e866bd6c8c5b9fa8842420d6"
+            },
+            {
+              "function": "processSingleActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 307,
+              "end": 316,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "5c03858720669ac506034a89bf400c3603c892082d4b2166fc2d1bc5b85292ec"
+            }
+          ]
+        },
+        {
+          "transition": "Every terminal failure carries the last heartbeat details and the recorded RetryLastFailure as cause, or no cause when absent.",
+          "citations": [
+            {
+              "function": "processSingleActivityTimeoutTask",
+              "path": "service/history/timer_queue_active_task_executor.go",
+              "start": 341,
+              "end": 355,
+              "tag": "v1.31.0",
+              "source_digest": "b8e9c9f3d259193a757616f9dc7822d25e33a64219ee686fb8facd6626cd4152",
+              "range_digest": "6acc1f98396f39825ed29a21503481487d34ce7c9731bfdb9068fb9d00148131"
+            },
+            {
+              "function": "AddActivityTaskTimedOutEvent",
+              "path": "service/history/workflow/mutable_state_impl.go",
+              "start": 4327,
+              "end": 4338,
+              "tag": "v1.31.0",
+              "source_digest": "bd06d0b11f5ca74f1250cdbac1841a43ad98f408bbc996ddba54e1512fd12d83",
+              "range_digest": "266bf3c0df99ff74f785581cecfd34eeb24fc9a66530719e1bbec74480d5575d"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "awaiting-calibration"
+      }
+    },
+    {
+      "key": "activity.cancel-command",
+      "area": "workflow-activities",
+      "input_domain": "Pending activity, started status, cancel-requested bit, buffered finish.",
+      "precondition": "Running workflow; successful state access; effective policy values after admission.",
+      "observable_outputs": "Invalid command or ordered request/canceled events.",
+      "rows": [
+        {
+          "transition": "Missing pending activity is valid only with a buffered finish.",
+          "citations": [
+            {
+              "function": "AddActivityTaskCancelRequestedEvent",
+              "path": "service/history/workflow/mutable_state_impl.go",
+              "start": 4364,
+              "end": 4376,
+              "tag": "v1.31.0",
+              "source_digest": "bd06d0b11f5ca74f1250cdbac1841a43ad98f408bbc996ddba54e1512fd12d83",
+              "range_digest": "4112b620ac15d7ee699da3491ebea1854082afb84812d2a336fe89112f597059"
+            }
+          ]
+        },
+        {
+          "transition": "Duplicate cancellation is invalid.",
+          "citations": [
+            {
+              "function": "AddActivityTaskCancelRequestedEvent",
+              "path": "service/history/workflow/mutable_state_impl.go",
+              "start": 4378,
+              "end": 4387,
+              "tag": "v1.31.0",
+              "source_digest": "bd06d0b11f5ca74f1250cdbac1841a43ad98f408bbc996ddba54e1512fd12d83",
+              "range_digest": "7550ceec0371b28b9a637ab28676e7dea5a94c2b88cb838e96788a417cdb53c8"
+            }
+          ]
+        },
+        {
+          "transition": "Valid requests record ActivityTaskCancelRequested.",
+          "citations": [
+            {
+              "function": "AddActivityTaskCancelRequestedEvent",
+              "path": "service/history/workflow/mutable_state_impl.go",
+              "start": 4389,
+              "end": 4396,
+              "tag": "v1.31.0",
+              "source_digest": "bd06d0b11f5ca74f1250cdbac1841a43ad98f408bbc996ddba54e1512fd12d83",
+              "range_digest": "1023521bd50136a71797b60ea697bd45592868489613387836362dc1e6696311"
+            }
+          ]
+        },
+        {
+          "transition": "Buffered finish: request only; unstarted: cancel immediately; started: wait for worker.",
+          "citations": [
+            {
+              "function": "handleCommandRequestCancelActivity",
+              "path": "service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go",
+              "start": 647,
+              "end": 667,
+              "tag": "v1.31.0",
+              "source_digest": "5b0f8a00788283beb5ad6b178b49cfe8a9ff0436e238448fa23e6dce992141f9",
+              "range_digest": "c4cd1ea9653e1eff5c2f2d736f7a4e6290fb47c03d4f07f33d0cf3f429e8b026"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "awaiting-calibration"
+      }
+    },
+    {
+      "key": "activity.heartbeat-cancel",
+      "area": "workflow-activities",
+      "input_domain": "Durable cancellation bit for a valid held token.",
+      "precondition": "Running workflow; valid current started activity token; no concurrent state change.",
+      "observable_outputs": "Heartbeat cancel_requested is the durable cancellation bit.",
+      "rows": [
+        {
+          "transition": "Valid token heartbeat snapshots cancel, pause and reset flags before saving progress.",
+          "citations": [
+            {
+              "function": "Invoke",
+              "path": "service/history/api/recordactivitytaskheartbeat/api.go",
+              "start": 73,
+              "end": 92,
+              "tag": "v1.31.0",
+              "source_digest": "f0b0fe557f5c5089b389efaa7516cb54f7144246ecd98eb81300240b82fdc108",
+              "range_digest": "501aa6e140c47bbce1da011a1f63257593082950abffa53c4a3e63abb82fc03c"
+            }
+          ]
+        },
+        {
+          "transition": "Return captured flags to worker.",
+          "citations": [
+            {
+              "function": "Invoke",
+              "path": "service/history/api/recordactivitytaskheartbeat/api.go",
+              "start": 102,
+              "end": 106,
+              "tag": "v1.31.0",
+              "source_digest": "f0b0fe557f5c5089b389efaa7516cb54f7144246ecd98eb81300240b82fdc108",
+              "range_digest": "c0495362762786d8076da5a325bcff0c715181e8d6549b005357138adf0ec0a8"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "awaiting-calibration"
+      }
+    },
+    {
+      "key": "activity.cancel-response",
+      "area": "workflow-activities",
+      "input_domain": "Durable cancellation bit for a valid held token.",
+      "precondition": "Running workflow; valid current started activity token; no concurrent state change.",
+      "observable_outputs": "Reject unrequested cancellation; otherwise cancel and schedule workflow task.",
+      "rows": [
+        {
+          "transition": "Valid token required, then reject when cancellation was not requested.",
+          "citations": [
+            {
+              "function": "Invoke",
+              "path": "service/history/api/respondactivitytaskcanceled/api.go",
+              "start": 81,
+              "end": 88,
+              "tag": "v1.31.0",
+              "source_digest": "9f2de83ae772ceab10dacf728f4632ef769f8c2845ab3666043e61720f6e1b77",
+              "range_digest": "3df9924990eda52dbf78d16b80344a7843217c08fc2cb3db782352f4ae6fafa3"
+            }
+          ]
+        },
+        {
+          "transition": "Accepted response emits canceled event and schedules workflow task.",
+          "citations": [
+            {
+              "function": "Invoke",
+              "path": "service/history/api/respondactivitytaskcanceled/api.go",
+              "start": 90,
+              "end": 107,
+              "tag": "v1.31.0",
+              "source_digest": "9f2de83ae772ceab10dacf728f4632ef769f8c2845ab3666043e61720f6e1b77",
+              "range_digest": "3a182a41d4e07ba6a9412677b5344caafc1dfb8b1b18d9ea1ab8a6445babcae7"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "awaiting-calibration"
+      }
+    },
+    {
+      "key": "atomicity.start-replacement",
+      "area": "public-atomicity",
+      "input_domain": "StartWorkflowExecution; upstream conflict and reuse policies; existing current run and running status.",
+      "precondition": "A running current execution; terminate-existing with a compatible reuse policy, or terminate-if-running with unspecified conflict policy. Nonduplicate admitted request.",
+      "observable_outputs": "Current run terminated and new current run created at one point; OK requires all changes; error admits no change or an unknown all-or-none outcome.",
+      "rows": [
+        {
+          "transition": "Reject incompatible policy pairs before any change. Terminate-if-running with unspecified conflict policy migrates to terminate-existing and allow-duplicate.",
+          "citations": [
+            {
+              "function": "validateWorkflowIdReusePolicy",
+              "path": "service/frontend/workflow_handler.go",
+              "start": 6184,
+              "end": 6197,
+              "tag": "v1.31.0",
+              "source_digest": "9e171741b02a844af661eb480af7d5411344533a2ee9178bdcd52e09f5d350c2",
+              "range_digest": "66b75838b930bccb28189b678df3b7eb115c81fa5632754fdc995bea7aee9b61"
+            },
+            {
+              "function": "MigrateWorkflowIDReusePolicyForRunningWorkflow",
+              "path": "service/history/api/workflow_id_dedup.go",
+              "start": 251,
+              "end": 263,
+              "tag": "v1.31.0",
+              "source_digest": "f04a25ac1cbc065171e9c141a87540072853718e77c8cd11d29e0fcf7121fe74",
+              "range_digest": "9dfc59fcfb3fca2c6938f74b591ab44663cdbbf02b46d3bd98c9e7ddfe45dcf3"
+            }
+          ]
+        },
+        {
+          "transition": "Only an existing running execution selects replacement. Closed executions use the reuse policy without changing the old run.",
+          "citations": [
+            {
+              "function": "ResolveDuplicateWorkflowID",
+              "path": "service/history/api/workflow_id_dedup.go",
+              "start": 47,
+              "end": 73,
+              "tag": "v1.31.0",
+              "source_digest": "f04a25ac1cbc065171e9c141a87540072853718e77c8cd11d29e0fcf7121fe74",
+              "range_digest": "eb763ae6d4fedf5b0455960a162e659e0a4624f59a7aecc270c5b1b0d3fc6d42"
+            },
+            {
+              "function": "ResolveWorkflowIDConflictPolicy",
+              "path": "service/history/api/workflow_id_dedup.go",
+              "start": 94,
+              "end": 105,
+              "tag": "v1.31.0",
+              "source_digest": "f04a25ac1cbc065171e9c141a87540072853718e77c8cd11d29e0fcf7121fe74",
+              "range_digest": "5fdb11050de560af07360a68e3071728d9318d8ee3027dcfdac23d8bc0febda6"
+            }
+          ]
+        },
+        {
+          "transition": "Terminate the current execution and create its successor as current at one transaction point; signal-with-start includes the signal in the successor. Refusal before persistence changes nothing. An unknown transaction outcome admits all or none, never partial termination or creation.",
+          "citations": [
+            {
+              "function": "resolveDuplicateWorkflowID",
+              "path": "service/history/api/startworkflow/api.go",
+              "start": 464,
+              "end": 530,
+              "tag": "v1.31.0",
+              "source_digest": "54858b7e512766e72037262e55a887ac7a0bfae00f6212b719f10e8fc1acfba3",
+              "range_digest": "4d906c49993a78e71ad97bdf941e2208772d2936fc3ced3d862c272984b1e67c"
+            },
+            {
+              "function": "UpdateWorkflowWithNew",
+              "path": "service/history/api/update_workflow_util.go",
+              "start": 62,
+              "end": 118,
+              "tag": "v1.31.0",
+              "source_digest": "fd103c75c212cacf7ad1e8a616215035694cf8ab078e4ae07b2938d463ad88f2",
+              "range_digest": "b49f689629e773626eddfc23da069cd3c6938dac00fcbb99f974e48c97f687de"
+            },
+            {
+              "function": "terminateWorkflowAction",
+              "path": "service/history/api/workflow_id_dedup.go",
+              "start": 207,
+              "end": 230,
+              "tag": "v1.31.0",
+              "source_digest": "f04a25ac1cbc065171e9c141a87540072853718e77c8cd11d29e0fcf7121fe74",
+              "range_digest": "70ca7fabfb9a8483b4853e8a55a3c332455baa99da36a00e9692aece7d0b9372"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "source-only",
+        "reason": "A recording cannot place an observation between the parts of one server transaction."
+      }
+    },
+    {
+      "key": "atomicity.signal-with-start-replacement",
+      "area": "public-atomicity",
+      "input_domain": "SignalWithStartWorkflowExecution; upstream conflict and reuse policies; existing current run and running status.",
+      "precondition": "A running current execution; terminate-existing with a compatible reuse policy, or terminate-if-running with unspecified conflict policy. Nonduplicate admitted request.",
+      "observable_outputs": "Current run terminated and new current run created at one point; OK requires all changes; error admits no change or an unknown all-or-none outcome.",
+      "rows": [
+        {
+          "transition": "Reject incompatible policy pairs before any change. Terminate-if-running with unspecified conflict policy migrates to terminate-existing and allow-duplicate.",
+          "citations": [
+            {
+              "function": "validateWorkflowIdReusePolicy",
+              "path": "service/frontend/workflow_handler.go",
+              "start": 6184,
+              "end": 6197,
+              "tag": "v1.31.0",
+              "source_digest": "9e171741b02a844af661eb480af7d5411344533a2ee9178bdcd52e09f5d350c2",
+              "range_digest": "66b75838b930bccb28189b678df3b7eb115c81fa5632754fdc995bea7aee9b61"
+            },
+            {
+              "function": "MigrateWorkflowIDReusePolicyForRunningWorkflow",
+              "path": "service/history/api/workflow_id_dedup.go",
+              "start": 251,
+              "end": 263,
+              "tag": "v1.31.0",
+              "source_digest": "f04a25ac1cbc065171e9c141a87540072853718e77c8cd11d29e0fcf7121fe74",
+              "range_digest": "9dfc59fcfb3fca2c6938f74b591ab44663cdbbf02b46d3bd98c9e7ddfe45dcf3"
+            }
+          ]
+        },
+        {
+          "transition": "Only an existing running execution selects replacement. Closed executions use the reuse policy without changing the old run.",
+          "citations": [
+            {
+              "function": "ResolveDuplicateWorkflowID",
+              "path": "service/history/api/workflow_id_dedup.go",
+              "start": 47,
+              "end": 73,
+              "tag": "v1.31.0",
+              "source_digest": "f04a25ac1cbc065171e9c141a87540072853718e77c8cd11d29e0fcf7121fe74",
+              "range_digest": "eb763ae6d4fedf5b0455960a162e659e0a4624f59a7aecc270c5b1b0d3fc6d42"
+            },
+            {
+              "function": "ResolveWorkflowIDConflictPolicy",
+              "path": "service/history/api/workflow_id_dedup.go",
+              "start": 94,
+              "end": 105,
+              "tag": "v1.31.0",
+              "source_digest": "f04a25ac1cbc065171e9c141a87540072853718e77c8cd11d29e0fcf7121fe74",
+              "range_digest": "5fdb11050de560af07360a68e3071728d9318d8ee3027dcfdac23d8bc0febda6"
+            }
+          ]
+        },
+        {
+          "transition": "Terminate the current execution and create its successor as current at one transaction point; signal-with-start includes the signal in the successor. Refusal before persistence changes nothing. An unknown transaction outcome admits all or none, never partial termination or creation.",
+          "citations": [
+            {
+              "function": "startAndSignalWithCurrentWorkflow",
+              "path": "service/history/api/signalwithstartworkflow/signal_with_start_workflow.go",
+              "start": 193,
+              "end": 214,
+              "tag": "v1.31.0",
+              "source_digest": "7e0bb15a17af80d2f8bce8e95c206c62186bc4d18bab6edf4335c3dc9952cd79",
+              "range_digest": "2a4ad79bcde76ca52bba876e4b99a4c443c8d68d22b95c9800703a1fb0fdbff0"
+            },
+            {
+              "function": "UpdateWorkflowWithNew",
+              "path": "service/history/api/update_workflow_util.go",
+              "start": 62,
+              "end": 118,
+              "tag": "v1.31.0",
+              "source_digest": "fd103c75c212cacf7ad1e8a616215035694cf8ab078e4ae07b2938d463ad88f2",
+              "range_digest": "b49f689629e773626eddfc23da069cd3c6938dac00fcbb99f974e48c97f687de"
+            },
+            {
+              "function": "terminateWorkflowAction",
+              "path": "service/history/api/workflow_id_dedup.go",
+              "start": 207,
+              "end": 230,
+              "tag": "v1.31.0",
+              "source_digest": "f04a25ac1cbc065171e9c141a87540072853718e77c8cd11d29e0fcf7121fe74",
+              "range_digest": "70ca7fabfb9a8483b4853e8a55a3c332455baa99da36a00e9692aece7d0b9372"
+            }
+          ]
+        },
+        {
+          "transition": "The new execution includes the signal; validation and policy refusal precede the transaction.",
+          "citations": [
+            {
+              "function": "startAndSignalWorkflow",
+              "path": "service/history/api/signalwithstartworkflow/signal_with_start_workflow.go",
+              "start": 65,
+              "end": 118,
+              "tag": "v1.31.0",
+              "source_digest": "7e0bb15a17af80d2f8bce8e95c206c62186bc4d18bab6edf4335c3dc9952cd79",
+              "range_digest": "6b33effcdc77adcef3e522cdc76cfc85c554d4c65aa4257962eb164a28dca58f"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "source-only",
+        "reason": "A recording cannot place an observation between the parts of one server transaction."
+      }
+    },
+    {
+      "key": "atomicity.reset",
+      "area": "public-atomicity",
+      "input_domain": "ResetWorkflowExecution; base and current run identities; whether current is running.",
+      "precondition": "A valid reset fork point and an existing current execution; nonduplicate admitted request.",
+      "observable_outputs": "Base links to the new reset run; running current is terminated; new run is created and made current at one point. OK requires all changes; error admits none or an unknown all-or-none outcome.",
+      "rows": [
+        {
+          "transition": "Base is current: link the base to the reset run and terminate it if running; create the new current run in one UpdateWorkflowExecution transaction.",
+          "citations": [
+            {
+              "function": "ResetWorkflow",
+              "path": "service/history/ndc/workflow_resetter.go",
+              "start": 131,
+              "end": 156,
+              "tag": "v1.31.0",
+              "source_digest": "755383bc17e1dcf17940590ef80c30534f9afd3ee542c39a4f7b1b740da4cf0a",
+              "range_digest": "ba9ecbf6abb831d961e36672d0922b0b6001764c4117b491d3b8e4055200bcbd"
+            },
+            {
+              "function": "persistToDB",
+              "path": "service/history/ndc/workflow_resetter.go",
+              "start": 340,
+              "end": 387,
+              "tag": "v1.31.0",
+              "source_digest": "755383bc17e1dcf17940590ef80c30534f9afd3ee542c39a4f7b1b740da4cf0a",
+              "range_digest": "58cdf215990d8d1d066a2367993eb7feae1703d0cc551675690bb510e79f8657"
+            }
+          ]
+        },
+        {
+          "transition": "Base differs from current: link the base, terminate current only if running, and create the new current run in one ConflictResolveWorkflowExecution transaction. A closed current participates without public changes.",
+          "citations": [
+            {
+              "function": "ResetWorkflow",
+              "path": "service/history/ndc/workflow_resetter.go",
+              "start": 131,
+              "end": 156,
+              "tag": "v1.31.0",
+              "source_digest": "755383bc17e1dcf17940590ef80c30534f9afd3ee542c39a4f7b1b740da4cf0a",
+              "range_digest": "ba9ecbf6abb831d961e36672d0922b0b6001764c4117b491d3b8e4055200bcbd"
+            },
+            {
+              "function": "persistToDB",
+              "path": "service/history/ndc/workflow_resetter.go",
+              "start": 391,
+              "end": 432,
+              "tag": "v1.31.0",
+              "source_digest": "755383bc17e1dcf17940590ef80c30534f9afd3ee542c39a4f7b1b740da4cf0a",
+              "range_digest": "b075ef2ad30cbcc258bb166f847260bbc2502389bb6bd126d67b8cf8e13c9efb"
+            }
+          ]
+        },
+        {
+          "transition": "Preparation failures before persistToDB make no public change. A failed transaction admits all or none, never a proper subset of the role changes.",
+          "citations": [
+            {
+              "function": "ResetWorkflow",
+              "path": "service/history/ndc/workflow_resetter.go",
+              "start": 212,
+              "end": 260,
+              "tag": "v1.31.0",
+              "source_digest": "755383bc17e1dcf17940590ef80c30534f9afd3ee542c39a4f7b1b740da4cf0a",
+              "range_digest": "3686157188cdc50fbe9473e29e23095ef4dcdab5dea3641bf10f723d992631cc"
+            },
+            {
+              "function": "persistToDB",
+              "path": "service/history/ndc/workflow_resetter.go",
+              "start": 340,
+              "end": 432,
+              "tag": "v1.31.0",
+              "source_digest": "755383bc17e1dcf17940590ef80c30534f9afd3ee542c39a4f7b1b740da4cf0a",
+              "range_digest": "e1a78a4dba20dfc4dbc593c9e7718643313cb1b78f7fd3e414e9acfa55f93417"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "source-only",
+        "reason": "A recording cannot place an observation between the parts of one server transaction."
+      }
+    },
+    {
+      "key": "atomicity.activity-completion-by-id",
+      "area": "public-atomicity",
+      "input_domain": "RespondActivityTaskCompletedById; the addressed workflow activity is scheduled and not started.",
+      "precondition": "Admitted completion of an existing scheduled, unstarted activity on a running workflow; result fits the frontend size limit.",
+      "observable_outputs": "On the addressed run, fabricate the activity start, complete it and schedule a workflow task when none is pending and the workflow is not paused, at one update point. Refusal before update changes nothing; unknown update outcome admits all or none, never a part.",
+      "rows": [
+        {
+          "transition": "The frontend encodes the workflow and activity IDs in a token with an empty scheduled event ID and forwards an admitted result to the completion handler.",
+          "citations": [
+            {
+              "function": "RespondActivityTaskCompletedById",
+              "path": "service/frontend/workflow_handler.go",
+              "start": 1691,
+              "end": 1707,
+              "tag": "v1.31.0",
+              "source_digest": "9e171741b02a844af661eb480af7d5411344533a2ee9178bdcd52e09f5d350c2",
+              "range_digest": "26d4a47a8e909e9fc5896c6627ff0d7c1b32ed5766334067e5183ebef122725d"
+            },
+            {
+              "function": "RespondActivityTaskCompletedById",
+              "path": "service/frontend/workflow_handler.go",
+              "start": 1717,
+              "end": 1754,
+              "tag": "v1.31.0",
+              "source_digest": "9e171741b02a844af661eb480af7d5411344533a2ee9178bdcd52e09f5d350c2",
+              "range_digest": "886af0e434986cc6152d9d392aecbdd1e7dea9bb61d33d1d50664216dfe4de15"
+            }
+          ]
+        },
+        {
+          "transition": "Resolve the activity by ID; refuse a closed workflow or missing activity before the update. For an unstarted activity fabricate its start and complete it inside the same update, requesting a workflow task.",
+          "citations": [
+            {
+              "function": "Invoke",
+              "path": "service/history/api/respondactivitytaskcompleted/api.go",
+              "start": 49,
+              "end": 128,
+              "tag": "v1.31.0",
+              "source_digest": "9d333f3ea4323108213968fcfbb88e4d15d74cd2ff5d7816cf8602a5c2fe1915",
+              "range_digest": "65b61eacb021c1e6d772fbcd13fc912fbf2b74ee9049c1907e9096b900681473"
+            }
+          ]
+        },
+        {
+          "transition": "Create a workflow task only if none is pending and the workflow is not paused. Persist the start, completion and any new workflow task in one update. Errors before persistence leave no effect; an unknown persistence outcome allows all or none.",
+          "citations": [
+            {
+              "function": "UpdateWorkflowWithNew",
+              "path": "service/history/api/update_workflow_util.go",
+              "start": 62,
+              "end": 118,
+              "tag": "v1.31.0",
+              "source_digest": "fd103c75c212cacf7ad1e8a616215035694cf8ab078e4ae07b2938d463ad88f2",
+              "range_digest": "b49f689629e773626eddfc23da069cd3c6938dac00fcbb99f974e48c97f687de"
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "kind": "source-only",
+        "reason": "A recording cannot place an observation between the fabricated start, completion and workflow-task scheduling within one server update."
+      }
+    }
+  ]
+}

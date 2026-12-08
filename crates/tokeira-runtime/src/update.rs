@@ -12,12 +12,40 @@
 //! to all waiting callers so they don't hang indefinitely.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
+use tokeira_kernel::limits::{self, UpdateLimits};
 use tokeira_types::{ExecutionRef, Payload, Payloads, RunKey};
 use tokio::sync::oneshot;
+
+/// An update limit: v1.31.0's value, which only the Temporal functional
+/// harness's build overrides (`signal-update-limits` criterion 2.14;
+/// `conformance-config-override`).
+#[cfg(not(feature = "conformance"))]
+fn update_limit(_key: &str, default: usize) -> usize {
+    default
+}
+
+#[cfg(feature = "conformance")]
+fn update_limit(key: &str, default: usize) -> usize {
+    crate::conformance::reads()
+        .get_i64(key)
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or(default)
+}
+
+/// The update limits the runtime puts on each update command, and whose total
+/// it puts on a workflow task's completion. The in-flight payload limit has no
+/// override: no corpus test lowers it.
+pub(crate) fn update_limits() -> UpdateLimits {
+    UpdateLimits {
+        in_flight: update_limit("history.maxInFlightUpdates", limits::MAX_IN_FLIGHT_UPDATES),
+        in_flight_payloads: limits::MAX_IN_FLIGHT_UPDATE_PAYLOADS,
+        total: update_limit("history.maxTotalUpdates", limits::MAX_TOTAL_UPDATES),
+    }
+}
 
 /// Lifecycle position reported by the public update APIs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -157,10 +185,6 @@ pub(crate) enum UpdateResolution {
     /// and errors_failures.go:14 @ v1.31.0). Surfaces as a FAILED_PRECONDITION
     /// RPC error, with `response` nil.
     AbortedByWftFailure,
-    /// Every waiter for the same new id observes the same admission failure.
-    AdmissionLimitExceeded {
-        limit: i64,
-    },
     /// The update was delivered but the completing worker ignored it — the
     /// server auto-rejects it with the `unprocessedUpdateFailure` server
     /// outcome (RejectUnprocessed, Req 9). The caller receives a COMPLETED
@@ -200,6 +224,10 @@ pub(crate) struct UpdateRegistryEntry {
     /// guard, which is exactly the failure seen running the OpenAI sandbox agent's
     /// blocking `pause` update.
     pub accepted: bool,
+    /// The request's protobuf-encoded size as a `temporal.api.update.v1.Request`,
+    /// which the edge measured. The in-flight payload limit sums it over a
+    /// run's held updates (`signal-update-limits` criterion 2.11).
+    pub request_bytes: u64,
     /// Monotonic admission order within the registry. v1.31.0 sends updates to
     /// the worker sorted by admitted time (`registry.Send` orders by
     /// `admittedTime`, update/registry.go:341-348 @ v1.31.0), which the corpus
@@ -231,6 +259,7 @@ impl UpdateRegistry {
     /// in-flight update — v1.31.0's `FindOrCreate` dedupe: every caller
     /// sharing an update id shares one update and one outcome
     /// (registry.go:398-452 @ v1.31.0).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn register(
         &self,
         run_key: RunKey,
@@ -238,6 +267,7 @@ impl UpdateRegistry {
         update_name: String,
         input: Payloads,
         identity: String,
+        request_bytes: u64,
         wait_policy: UpdateWaitPolicy,
         tx: oneshot::Sender<UpdateResolution>,
     ) -> bool {
@@ -261,11 +291,33 @@ impl UpdateRegistry {
                     waiters: vec![UpdateWaiter { wait_policy, tx }],
                     accepted: false,
                     sent: false,
+                    request_bytes,
                     admitted_seq,
                 });
                 true
             }
         }
+    }
+
+    /// The request sizes of the updates of `admitted`, a run's admitted and
+    /// unaccepted update ids, that this registry holds requests for, `except`
+    /// aside: the in-flight payload limit's operand. An update its history
+    /// event delivers has no request here and adds nothing, as v1.31.0 rebuilds
+    /// it without one (`update/registry.go:189-204 @ v1.31.0`).
+    pub(crate) fn held_request_bytes(
+        &self,
+        run_key: RunKey,
+        admitted: &HashSet<String>,
+        except: &str,
+    ) -> u64 {
+        let inner = self.inner.lock().expect("inner lock poisoned");
+        admitted
+            .iter()
+            .filter(|update_id| update_id.as_str() != except)
+            .filter_map(|update_id| inner.get(&(run_key, update_id.clone())))
+            .fold(0, |bytes: u64, entry| {
+                bytes.saturating_add(entry.request_bytes)
+            })
     }
 
     /// Drop waiters whose callers have gone away (their receiver was
@@ -338,6 +390,54 @@ impl UpdateRegistry {
             .into_iter()
             .map(|(_, update_id, update_name, input, identity)| {
                 (update_id, update_name, input, identity)
+            })
+            .collect()
+    }
+
+    /// Snapshot sendable payloads without consuming delivery state. A transport
+    /// can validate its complete envelope before committing a task start.
+    pub fn snapshot_pending_updates(&self, run_key: RunKey) -> Vec<PendingUpdateTransport> {
+        let inner = self.inner.lock().expect("inner lock poisoned");
+        let mut entries: Vec<_> = inner
+            .iter()
+            .filter(|((run, _), entry)| *run == run_key && !entry.accepted)
+            .collect();
+        entries.sort_by_key(|(_, entry)| entry.admitted_seq);
+        entries
+            .into_iter()
+            .map(|((_, id), entry)| PendingUpdateTransport {
+                update_id: id.clone(),
+                update_name: entry.update_name.clone(),
+                input: entry.input.clone(),
+                identity: entry.identity.clone(),
+            })
+            .collect()
+    }
+
+    /// Mark only the preflighted selection as sent. Concurrent admissions stay
+    /// unsent for a later task; accepting/closing a selected update can only
+    /// shrink the response. Payloads for an existing update ID are immutable.
+    pub fn mark_prepared_updates_sent(
+        &self,
+        run_key: RunKey,
+        selected: &[PendingUpdateTransport],
+        include_sent: bool,
+    ) -> Vec<String> {
+        let mut inner = self.inner.lock().expect("inner lock poisoned");
+        selected
+            .iter()
+            .filter_map(|selected| {
+                let entry = inner.get_mut(&(run_key, selected.update_id.clone()))?;
+                if entry.accepted
+                    || (entry.sent && !include_sent)
+                    || entry.update_name != selected.update_name
+                    || entry.input != selected.input
+                    || entry.identity != selected.identity
+                {
+                    return None;
+                }
+                entry.sent = true;
+                Some(selected.update_id.clone())
             })
             .collect()
     }
@@ -645,6 +745,49 @@ mod tests {
 
     // ── Existing unit tests ─────────────────────────
 
+    #[test]
+    fn prepared_updates_do_not_consume_concurrent_admissions_or_changed_payloads() {
+        let registry = UpdateRegistry::new();
+        let run = RunKey::new();
+        let (tx, _rx) = oneshot::channel();
+        registry.register(
+            run,
+            "first".into(),
+            "handler".into(),
+            Payloads::default(),
+            "worker".into(),
+            0,
+            UpdateWaitPolicy::Admitted,
+            tx,
+        );
+        let prepared = registry.snapshot_pending_updates(run);
+        let (tx, _rx) = oneshot::channel();
+        registry.register(
+            run,
+            "second".into(),
+            "handler".into(),
+            Payloads::default(),
+            "worker".into(),
+            0,
+            UpdateWaitPolicy::Admitted,
+            tx,
+        );
+        let mut wrong = prepared.clone();
+        wrong[0].update_name = "changed".into();
+        assert!(
+            registry
+                .mark_prepared_updates_sent(run, &wrong, false)
+                .is_empty()
+        );
+        assert_eq!(
+            registry.mark_prepared_updates_sent(run, &prepared, false),
+            vec!["first"]
+        );
+        let remaining = registry.drain_pending_updates(run, false);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].0, "second");
+    }
+
     #[tokio::test]
     async fn register_and_notify_delivers_resolution() {
         let registry = UpdateRegistry::new();
@@ -657,6 +800,7 @@ mod tests {
             "name".into(),
             Payloads::default(),
             "worker".into(),
+            0,
             UpdateWaitPolicy::Completed,
             tx,
         );
@@ -694,6 +838,7 @@ mod tests {
             "pause".into(),
             Payloads::default(),
             "worker".into(),
+            0,
             UpdateWaitPolicy::Completed,
             tx,
         );
@@ -737,6 +882,7 @@ mod tests {
             "name-1".into(),
             Payloads::default(),
             "worker".into(),
+            0,
             UpdateWaitPolicy::Completed,
             tx1,
         );
@@ -746,6 +892,7 @@ mod tests {
             "name-2".into(),
             Payloads::default(),
             "worker".into(),
+            0,
             UpdateWaitPolicy::Completed,
             tx2,
         );
@@ -807,6 +954,7 @@ mod tests {
                         req_ctx(&update_id),
                         Duration::milliseconds(500),
                         UpdateWaitPolicy::Accepted,
+                        0,
                     )
                     .await
                     .unwrap();
@@ -919,6 +1067,7 @@ mod tests {
                         req_ctx(&update_id),
                         Duration::milliseconds(200),
                         UpdateWaitPolicy::Completed,
+                        0,
                     )
                     .await;
                 prop_assert!(err.is_err());
@@ -965,6 +1114,7 @@ mod tests {
                         req_ctx(&update_id),
                         Duration::milliseconds(500),
                         UpdateWaitPolicy::Accepted,
+                        0,
                     )
                     .await
                     .unwrap();
@@ -1034,6 +1184,7 @@ mod tests {
                         format!("name-{i}"),
                         Payloads::default(),
                         format!("worker-{i}"),
+                        0,
                         UpdateWaitPolicy::Completed,
                         tx,
                     );
@@ -1178,6 +1329,7 @@ mod tests {
                         req_ctx(&update_id),
                         Duration::milliseconds(20),
                         UpdateWaitPolicy::Completed,
+                        0,
                     )
                     .await
                     .unwrap();
@@ -1246,6 +1398,7 @@ mod tests {
                         format!("name-{i}"),
                         Payloads::default(),
                         format!("worker-{i}"),
+                        0,
                         UpdateWaitPolicy::Completed,
                         tx,
                     );
@@ -1316,6 +1469,7 @@ mod tests {
                         format!("name-{i}"),
                         Payloads::default(),
                         format!("worker-{i}"),
+                        0,
                         UpdateWaitPolicy::Completed,
                         tx,
                     );
@@ -1372,6 +1526,7 @@ mod tests {
                 "name".into(),
                 Payloads::default(),
                 "worker".into(),
+                0,
                 UpdateWaitPolicy::Completed,
                 tx,
             );
@@ -1508,9 +1663,7 @@ mod tests {
         TaskQueueName, WorkflowId, WorkflowType,
     };
 
-    use crate::{
-        BacklogConfig, LaneConfig, TimerScannerConfig, TokeiraRuntime, WorkflowTimeoutScannerConfig,
-    };
+    use crate::{LaneConfig, TimerScannerConfig, TokeiraRuntime, WorkflowTimeoutScannerConfig};
 
     fn make_runtime(store: Arc<InMemoryStore>) -> TokeiraRuntime<InMemoryStore> {
         TokeiraRuntime::new(
@@ -1519,7 +1672,6 @@ mod tests {
             LaneConfig::default(),
             TimerScannerConfig::default(),
             WorkflowTimeoutScannerConfig::default(),
-            BacklogConfig::default(),
         )
     }
 

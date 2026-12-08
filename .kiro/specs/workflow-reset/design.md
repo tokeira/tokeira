@@ -1,5 +1,12 @@
 # Design: Workflow Reset
 
+The [outbound-recovery refinement](../outbound-dispatch-recovery/design.md) replaces
+the storage/orchestration sequence below with complete preparation before atomic
+publication. The fork task outcome, reapply events, ordered options and fresh task
+already exist when the current pointer and participating runs publish together.
+Child reconnection uses verified original-parent lineage; no post-success detached
+step is required. This document's public reset semantics remain binding.
+
 This design realizes the reset model of `requirements.md` across edge → kernel → runtime → storage.
 It reworks tokeira's current **structural fork-and-replay** (which terminates the reset run and
 copies only the prefix) into v1.31.0's **base/current fork + terminal-WFT + reapply + relink** model.
@@ -84,6 +91,13 @@ base (kernel.rs:1333-1345), then re-emits the successor WFTFailed off-lane via `
 The `WorkflowTaskFailed` event variant already carries `base_run_id/new_run_id/fork_event_id/
 fork_event_version` (kernel.rs:1340-1343) — no new event fields, but `fork_event_version` must be
 populated (CM2) and the event must now be authored on the successor, not the base.
+
+The successor transition's timer operations name every timer still pending in its rebuilt
+state, including timers from the copied prefix, so each has a durable row and fires at its
+preserved time. DSQL's preparation stages a row for every timer in the new run's state; the
+in-memory store writes rows from the transition's timer operations, so it needs them all
+(Requirement 2.6; `service/history/ndc/state_rebuilder.go:141` and
+`service/history/workflow/task_refresher.go:433-464 @ v1.31.0`).
 
 ## CM4 — Closed-run reset (M) — Slice 1
 

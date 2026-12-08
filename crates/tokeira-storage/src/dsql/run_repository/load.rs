@@ -1,4 +1,177 @@
-use super::*;
+//! Authoritative run and history loads, including consistent legacy accumulator seeding.
+//! Migration loads reread state and statistics with the seed in one DSQL snapshot;
+//! readiness stays local until a later fenced transition persists it.
+
+use crate::{ProjectionImageKey, dsql::projection_image_parts};
+use sqlx::PgConnection;
+
+use super::{
+    run_value_parts::{self, StoredBatchRow, WholeBatch},
+    *,
+};
+
+/// A run's state, whole or as its first part with its count (`large-value-parts`).
+const READ_HOT_STATE: &str =
+    "SELECT state_data, history_size_bytes, state_parts FROM workflow_hot WHERE run_key = $1";
+
+const READ_LEGACY_PROJECTION: &str =
+    "SELECT partition_id, fanout, run_key, transition_seq, context_data, context_parts
+    FROM projection_log WHERE run_key = $1 ORDER BY transition_seq DESC LIMIT 1";
+
+/// A workflow run's applied `TemporalUsedWorkerDeploymentVersions` value: the one the
+/// visibility store keeps for the attribute at the row's version
+/// (`projection-passes` criterion 2.4, `bounded-visibility-apply`).
+const READ_APPLIED_PROJECTION_SEED: &str = "SELECT v.authority_epoch, v.source_transition_seq, \
+    v.business_id, v.run_id, a.value_data \
+    FROM execution_visibility_current v \
+    LEFT JOIN sa_registry r ON r.namespace_id = v.namespace_id \
+        AND r.attr_name = 'TemporalUsedWorkerDeploymentVersions' \
+    LEFT JOIN execution_visibility_attr_value a ON a.namespace_id = v.namespace_id \
+        AND a.run_key = v.run_key AND a.authority_epoch = v.authority_epoch \
+        AND a.source_transition_seq = v.source_transition_seq AND a.attr_id = r.attr_id \
+    WHERE v.namespace_id = $1 AND v.archetype_id = $3 AND v.run_key = $2 \
+    LIMIT 1";
+
+fn decode_hot_state(
+    run_key: RunKey,
+    row: Option<(Vec<u8>, Option<i64>)>,
+) -> Result<(LoadedRun, RunHistoryStats)> {
+    match row {
+        Some((state_data, history_size_bytes)) => Ok((
+            LoadedRun::Existing(codec::decode_workflow_state(run_key, &state_data)?),
+            RunHistoryStats {
+                history_size_bytes: history_size_bytes.unwrap_or(0),
+            },
+        )),
+        None => Ok((LoadedRun::Absent, RunHistoryStats::default())),
+    }
+}
+
+/// History batches after a cursor, in order, a page at a time, so a history
+/// read fetches only the batches it returns (`history-pagination` criterion 2.3).
+/// Each row is a [`StoredBatchRow`].
+///
+/// Each history read hides a run that an unpublished preparation is still
+/// staging (`outbound-dispatch-recovery`). The check names the bound run key,
+/// not `history_batch.run_key`: the two are equal on every row the read can
+/// return, but only the bound key lets the planner test it once, before the
+/// scan, as a one-time filter. Correlated on the row, it plans as an anti-join
+/// above the primary-key scan, which keeps the `LIMIT` from reaching storage,
+/// and storage then returns up to 100 rows for each one the read keeps.
+pub(super) const READ_HISTORY_BATCHES_SQL: &str = "
+    SELECT first_event_id, last_event_id, transition_seq, events_data, events_parts,
+        principals_data, principals_parts
+    FROM history_batch
+    WHERE run_key = $1 AND NOT EXISTS (SELECT 1 FROM run_preparation WHERE target_run_key = $1 AND phase < 4) AND last_event_id > $2
+    ORDER BY first_event_id ASC
+    LIMIT $3";
+
+/// History batches each statement of a history read fetches.
+const HISTORY_BATCH_PAGE: usize = 64;
+
+/// The one history batch that can hold an event: the batch with the greatest first
+/// event id not after the event's.
+///
+/// A run's batches cover its event ids from 1 without gaps or overlaps, a reset
+/// successor's copied batches included (`bounded-bulk-writes`), so this is the
+/// batch that holds the event when the history does. The primary key
+/// `(run_key, first_event_id)` serves it as a backward scan that starts at the
+/// event's id and stops at the first row (`activity-inputs-from-history` criterion
+/// 2.3). [`READ_HISTORY_BATCHES_SQL`] can't stand in: no index covers its
+/// `last_event_id` filter, so it walks the run's batches from the first. The
+/// preparation check names the bound run key so that the limit reaches storage,
+/// as [`READ_HISTORY_BATCHES_SQL`] explains.
+pub(super) const READ_HISTORY_EVENT_BATCH_SQL: &str = "
+    SELECT first_event_id, last_event_id, transition_seq, events_data, events_parts,
+        principals_data, principals_parts
+    FROM history_batch
+    WHERE run_key = $1 AND NOT EXISTS (SELECT 1 FROM run_preparation WHERE target_run_key = $1 AND phase < 4) AND first_event_id <= $2
+    ORDER BY first_event_id DESC
+    LIMIT 1";
+
+/// Every history batch of a run, in order, each a [`StoredBatchRow`]. Its
+/// preparation check names the bound run key, as the bounded reads' must.
+pub(super) const READ_ALL_HISTORY_BATCHES_SQL: &str = "
+    SELECT first_event_id, last_event_id, transition_seq, events_data, events_parts,
+        principals_data, principals_parts
+    FROM history_batch
+    WHERE run_key = $1 AND NOT EXISTS (SELECT 1 FROM run_preparation WHERE target_run_key = $1 AND phase < 4)
+    ORDER BY first_event_id ASC";
+
+/// One of the reads of a run's history batches.
+#[derive(Clone, Copy, Debug)]
+enum BatchRead {
+    /// [`READ_HISTORY_BATCHES_SQL`]: the batches after a cursor, a page at a time.
+    Page { after_event_id: i64, limit: i64 },
+    /// [`READ_HISTORY_EVENT_BATCH_SQL`]: the one batch that can hold an event.
+    Event(i64),
+    /// [`READ_ALL_HISTORY_BATCHES_SQL`]: every batch.
+    All,
+}
+
+impl BatchRead {
+    async fn rows(
+        self,
+        connection: &mut PgConnection,
+        run_key: RunKey,
+    ) -> Result<Vec<StoredBatchRow>> {
+        Ok(match self {
+            Self::Page {
+                after_event_id,
+                limit,
+            } => {
+                sqlx::query_as(READ_HISTORY_BATCHES_SQL)
+                    .bind(run_key.0)
+                    .bind(after_event_id)
+                    .bind(limit)
+                    .fetch_all(connection)
+                    .await?
+            }
+            Self::Event(event_id) => {
+                sqlx::query_as(READ_HISTORY_EVENT_BATCH_SQL)
+                    .bind(run_key.0)
+                    .bind(event_id)
+                    .fetch_all(connection)
+                    .await?
+            }
+            Self::All => {
+                sqlx::query_as(READ_ALL_HISTORY_BATCHES_SQL)
+                    .bind(run_key.0)
+                    .fetch_all(connection)
+                    .await?
+            }
+        })
+    }
+
+    /// The batches this read finds, whole, with the number of rows it read.
+    ///
+    /// Batches are read outside a transaction, and a read that finds a split one
+    /// reads again with the parts in one read-only snapshot
+    /// (`large-value-parts`). A purge removes a batch's parts only after every
+    /// batch row of the run, so a batch in the snapshot has its parts there too.
+    async fn whole(
+        self,
+        permit: &mut DsqlPermit,
+        run_key: RunKey,
+    ) -> Result<(usize, Vec<WholeBatch>)> {
+        let rows = self.rows(permit.connection()?, run_key).await?;
+        if !run_value_parts::any_split(&rows) {
+            let read = rows.len();
+            return Ok((
+                read,
+                run_value_parts::join_batches(permit.connection()?, run_key, rows).await?,
+            ));
+        }
+        #[cfg(all(test, feature = "dsql-integration"))]
+        super::pause_point::reached(super::pause_point::PauseKey::HistoryParts(run_key)).await;
+        let mut tx = permit.begin_read_only().await?;
+        let rows = self.rows(&mut tx, run_key).await?;
+        let read = rows.len();
+        let batches = run_value_parts::join_batches(&mut tx, run_key, rows).await?;
+        tx.commit().await?;
+        Ok((read, batches))
+    }
+}
 
 impl DsqlRunRepository {
     #[instrument(name = "dsql.resolve_execution", skip(self), fields(namespace_id = %execution.namespace_id.0, workflow_id = %execution.workflow_id.0))]
@@ -94,26 +267,168 @@ impl DsqlRunRepository {
         &self,
         run_key: RunKey,
     ) -> Result<(LoadedRun, crate::RunHistoryStats)> {
+        crate::read_probe::logical(run_key);
         record_dsql_operation!(self, "load_run", Some(self.shard_for_run_key(run_key)), {
             let mut permit = self.director.acquire(DbClass::Read).await?;
-            // One read returns the state and the statistic the same commit
-            // maintained (Requirement 1.8). A NULL column is a row from before
-            // V068 and reads as zero.
-            let row = sqlx::query_as::<_, (Vec<u8>, Option<i64>)>(
-                "SELECT state_data, history_size_bytes FROM workflow_hot WHERE run_key = $1",
-            )
-            .bind(run_key.0)
-            .fetch_optional(permit.connection()?)
-            .await?;
-            match row {
-                Some((state_data, history_size_bytes)) => Ok((
-                    LoadedRun::Existing(codec::decode_workflow_state(run_key, &state_data)?),
-                    crate::RunHistoryStats {
-                        history_size_bytes: history_size_bytes.unwrap_or(0),
-                    },
-                )),
-                None => Ok((LoadedRun::Absent, crate::RunHistoryStats::default())),
+            let connection = permit.connection()?;
+            crate::read_probe::sql(run_key, "sql/hot-state-fast");
+            let row = sqlx::query_as::<_, (Vec<u8>, Option<i64>, Option<i32>)>(READ_HOT_STATE)
+                .bind(run_key.0)
+                .fetch_optional(&mut *connection)
+                .await?;
+            // Both canonical parts and prepared-state pages must come from the
+            // snapshot that read their pointer. TKUP stores a NULL parts count,
+            // so that count alone cannot authorize the inline fast path.
+            let split = row.as_ref().is_some_and(|(first, _, parts)| {
+                run_value_parts::state_needs_snapshot(first, *parts)
+            });
+            if split {
+                #[cfg(all(test, feature = "dsql-integration"))]
+                super::pause_point::reached(super::pause_point::PauseKey::StateParts(run_key))
+                    .await;
+            } else {
+                let (loaded, stats) = decode_hot_state(
+                    run_key,
+                    row.map(|(state_data, history_size_bytes, _)| (state_data, history_size_bytes)),
+                )?;
+                if !matches!(&loaded, LoadedRun::Existing(state)
+                    if state.used_worker_deployment_versions.is_none()
+                        || crate::codec::completed_updates_missing(state))
+                {
+                    return Ok((loaded, stats));
+                }
             }
+
+            // Discard the fast read: beginning a transaction only for the image
+            // would combine snapshots if a concurrent writer committed meanwhile,
+            // and a split state's first part could join another version's parts.
+            // Reuse the read permit and never persist readiness from this path.
+            #[cfg(all(test, feature = "dsql-integration"))]
+            super::projection_accumulator_tests::pause(
+                run_key,
+                super::projection_accumulator_tests::LoadStage::BeforeSnapshot,
+            )
+            .await;
+            crate::read_probe::sql(run_key, "sql/begin-read-snapshot");
+            let mut tx = permit.begin_read_only().await?;
+            crate::read_probe::sql(run_key, "sql/hot-state-snapshot");
+            let row = sqlx::query_as::<_, (Vec<u8>, Option<i64>, Option<i32>)>(READ_HOT_STATE)
+                .bind(run_key.0)
+                .fetch_optional(&mut *tx)
+                .await?;
+            let row = match row {
+                Some((state_data, history_size_bytes, parts)) => Some((
+                    run_value_parts::join_state(&mut tx, run_key, state_data, parts).await?,
+                    history_size_bytes,
+                )),
+                None => None,
+            };
+            let (mut loaded, stats) = decode_hot_state(run_key, row)?;
+            #[cfg(all(test, feature = "dsql-integration"))]
+            super::projection_accumulator_tests::pause(
+                run_key,
+                super::projection_accumulator_tests::LoadStage::AfterHotRead,
+            )
+            .await;
+            if let LoadedRun::Existing(state) = &mut loaded
+                && state.used_worker_deployment_versions.is_none()
+            {
+                // Historical rows can belong to a different partition count. Do
+                // not hide newer-than-state rows: the seed validator must see them.
+                crate::read_probe::sql(run_key, "sql/projection-seed");
+                let row = sqlx::query_as::<_, (i32, i16, Uuid, i64, Vec<u8>, Option<i32>)>(
+                    READ_LEGACY_PROJECTION,
+                )
+                .bind(run_key.0)
+                .fetch_optional(&mut *tx)
+                .await
+                .with_context(|| {
+                    format!("read projection accumulator seed for run {}", run_key.0)
+                })?;
+                let previous = if let Some((partition, fanout, key, seq, data, count)) = row {
+                    let image_key = ProjectionImageKey {
+                        run_key: RunKey(key),
+                        transition_seq: TransitionSeq(convert::u64_from_i64(
+                            seq,
+                            "projection transition_seq",
+                        )?),
+                    };
+                    let data = projection_image_parts::join(
+                        &mut tx, partition, fanout, image_key, data, count,
+                    )
+                    .await?;
+                    Some(ProjectionRecord {
+                        partition_id: convert::u32_from_i32(partition, "projection partition_id")?,
+                        fanout: u16::try_from(fanout)?,
+                        run_key: image_key.run_key,
+                        transition_seq: image_key.transition_seq,
+                        context: codec::decode_projection_context(&data).with_context(|| {
+                            format!("decode projection accumulator seed for run {}", run_key.0)
+                        })?,
+                    })
+                } else {
+                    None
+                };
+                // Once the projector deletes a run's applied images, its visibility row,
+                // read in this snapshot, holds the newest one's list.
+                crate::read_probe::sql(run_key, "sql/applied-projection-seed");
+                let applied = sqlx::query_as::<_, (i64, i64, String, Uuid, Option<Vec<u8>>)>(
+                    READ_APPLIED_PROJECTION_SEED,
+                )
+                .bind(state.namespace_id.0)
+                .bind(run_key.0)
+                .bind(i64::from(tokeira_types::ArchetypeId::WORKFLOW.0))
+                .fetch_optional(&mut *tx)
+                .await
+                .with_context(|| {
+                    format!("read applied projection accumulator for run {}", run_key.0)
+                })?
+                .map(
+                    |(epoch, seq, business_id, run_id, value)| -> Result<AppliedProjectionSeed> {
+                        Ok(AppliedProjectionSeed {
+                            workflow_id: WorkflowId(business_id),
+                            run_id: RunId(run_id),
+                            authority_epoch: epoch,
+                            transition_seq: TransitionSeq(convert::u64_from_i64(
+                                seq,
+                                "visibility source_transition_seq",
+                            )?),
+                            versions: value.map(|bytes| codec::decode(&bytes)).transpose()?,
+                        })
+                    },
+                )
+                .transpose()
+                .with_context(|| {
+                    format!(
+                        "decode applied projection accumulator for run {}",
+                        run_key.0
+                    )
+                })?;
+                seed_workflow_projection_accumulator_from_newer(
+                    state,
+                    previous.as_ref(),
+                    applied.as_ref(),
+                )?;
+            }
+            if let LoadedRun::Existing(state) = &mut loaded
+                && crate::codec::completed_updates_missing(state)
+            {
+                // An earlier release wrote this state without its completed
+                // updates. Recover them from the history in this snapshot, which
+                // the state belongs to, each batch whole (`update-refusals`
+                // criterion 2.8). The next commit writes them.
+                crate::read_probe::sql(run_key, "sql/completed-update-recovery");
+                let rows = BatchRead::All.rows(&mut tx, run_key).await?;
+                let mut completed = std::collections::BTreeSet::new();
+                for batch in run_value_parts::join_batches(&mut tx, run_key, rows).await? {
+                    let events = codec::decode_history_events(run_key, &batch.events_data)?;
+                    completed.extend(tokeira_kernel::completed_update_ids(&events));
+                }
+                state.completed_updates = completed;
+            }
+            crate::read_probe::sql(run_key, "sql/commit-read-snapshot");
+            tx.commit().await?;
+            Ok((loaded, stats))
         })
     }
 
@@ -132,6 +447,36 @@ impl DsqlRunRepository {
             .collect())
     }
 
+    #[instrument(name = "dsql.read_history_event", skip(self), fields(run_key = %run_key.0, event_id))]
+    pub(super) async fn do_read_history_event(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<HistoryEvent>> {
+        record_dsql_operation!(
+            self,
+            "read_history_event",
+            Some(self.shard_for_run_key(run_key)),
+            {
+                let mut permit = self.director.acquire(DbClass::Read).await?;
+                let (read, batches) = BatchRead::Event(event_id)
+                    .whole(&mut permit, run_key)
+                    .await?;
+                metrics::record_dsql_rows_read("read_history_event", read);
+                let Some(batch) = batches.into_iter().next() else {
+                    return Ok(None);
+                };
+                // An id past the end of the history finds the last batch.
+                if event_id > batch.last_event_id {
+                    return Ok(None);
+                }
+                Ok(codec::decode_history_events(run_key, &batch.events_data)?
+                    .into_iter()
+                    .find(|event| event.event_id == event_id))
+            }
+        )
+    }
+
     #[instrument(name = "dsql.read_attributed_history", skip(self), fields(run_key = %run_key.0, after_event_id, limit))]
     pub(super) async fn do_read_attributed_history(
         &self,
@@ -144,8 +489,7 @@ impl DsqlRunRepository {
             "read_history",
             Some(self.shard_for_run_key(run_key)),
             {
-                let effective_limit = effective_history_limit(limit);
-                if effective_limit == 0 {
+                if limit == 0 {
                     metrics::record_dsql_rows_read("read_history", 0);
                     return Ok(Vec::new());
                 }
@@ -153,34 +497,44 @@ impl DsqlRunRepository {
                 let mut permit = self.director.acquire(DbClass::Read).await?;
                 // History is stored in transition batches. A batch may straddle
                 // `after_event_id`, so decoding and per-event filtering remain in Rust.
-                let rows = sqlx::query_as::<_, (i64, i64, Vec<u8>, Option<Vec<u8>>)>(
-                    "SELECT first_event_id, last_event_id, events_data, principals_data
-             FROM history_batch
-             WHERE run_key = $1 AND last_event_id > $2
-             ORDER BY first_event_id ASC",
-                )
-                .bind(run_key.0)
-                .bind(after_event_id)
-                .fetch_all(permit.connection()?)
-                .await?;
-                metrics::record_dsql_rows_read("read_history", rows.len());
-
+                // Batches come a page at a time, each statement continuing after the
+                // last batch read, until the read holds `limit` events or no batches
+                // remain.
+                let batch_page = i64::try_from(HISTORY_BATCH_PAGE)?;
                 let mut events = Vec::new();
-                for (_first_event_id, _last_event_id, events_data, principals_data) in rows {
-                    for attributed in decode_attributed_history_batch(
-                        run_key,
-                        &events_data,
-                        principals_data.as_deref(),
-                    )? {
-                        if attributed.event.event_id <= after_event_id {
-                            continue;
-                        }
-                        events.push(attributed);
-                        if events.len() == effective_limit {
-                            return Ok(events);
+                let mut batch_cursor = after_event_id;
+                let mut rows_read = 0;
+                loop {
+                    let (read, batches) = BatchRead::Page {
+                        after_event_id: batch_cursor,
+                        limit: batch_page,
+                    }
+                    .whole(&mut permit, run_key)
+                    .await?;
+                    rows_read += read;
+                    let more_batches = read == HISTORY_BATCH_PAGE;
+                    for batch in batches {
+                        batch_cursor = batch.last_event_id;
+                        for attributed in decode_attributed_history_batch(
+                            run_key,
+                            &batch.events_data,
+                            batch.principals_data.as_deref(),
+                        )? {
+                            if attributed.event.event_id <= after_event_id {
+                                continue;
+                            }
+                            events.push(attributed);
+                            if events.len() == limit {
+                                metrics::record_dsql_rows_read("read_history", rows_read);
+                                return Ok(events);
+                            }
                         }
                     }
+                    if !more_batches {
+                        break;
+                    }
                 }
+                metrics::record_dsql_rows_read("read_history", rows_read);
                 Ok(events)
             }
         );
@@ -203,8 +557,9 @@ impl DsqlRunRepository {
                 &execution.workflow_id,
                 request_id,
             );
-            let row = sqlx::query_as::<_, (Uuid, String, i64, Uuid)>(
-                "SELECT run_key, request_id, first_seen_transition_seq, run_id
+            let row = sqlx::query_as::<_, (Uuid, String, i64, Uuid, Option<Uuid>, Option<i16>, Option<i64>, Option<i64>, Option<i64>)>(
+                "SELECT run_key, request_id, first_seen_transition_seq, run_id, outbound_source_run_key,
+                 outbound_kind, outbound_initiating_event_id, outbound_requested_event_id, outbound_attempt
              FROM request_dedupe
              WHERE key = $1",
             )
@@ -212,7 +567,18 @@ impl DsqlRunRepository {
             .fetch_optional(permit.connection()?)
             .await?;
 
-            let Some((run_key, stored_request_id, transition_seq, stored_run_id)) = row else {
+            let Some((
+                run_key,
+                stored_request_id,
+                transition_seq,
+                stored_run_id,
+                source,
+                kind,
+                initiation,
+                requested,
+                attempt,
+            )) = row
+            else {
                 return Ok(None);
             };
             let run_id = RunId(stored_run_id);
@@ -227,6 +593,27 @@ impl DsqlRunRepository {
             }
 
             Ok(Some(RequestRecord {
+                outbound_origin: match (source, kind, initiation, requested, attempt) {
+                    (None, None, None, None, None) => None,
+                    (
+                        Some(source),
+                        Some(kind),
+                        Some(initiation),
+                        Some(requested),
+                        Some(attempt),
+                    ) => Some(tokeira_kernel::OutboundOrigin {
+                        incarnation: tokeira_kernel::OperationIncarnation {
+                            key: tokeira_kernel::OperationKey {
+                                source_run: RunKey(source),
+                                kind: super::outbound::operation_kind(kind)?,
+                                initiating_event: initiation,
+                            },
+                            requested_event: requested,
+                            attempt: u32::try_from(attempt)?,
+                        },
+                    }),
+                    _ => bail!("partial outbound dedupe provenance"),
+                },
                 namespace_id: execution.namespace_id,
                 workflow_id: execution.workflow_id.clone(),
                 run_id,
@@ -251,23 +638,21 @@ impl DsqlRunRepository {
             Some(self.shard_for_run_key(run_key)),
             {
                 let mut permit = self.director.acquire(DbClass::Read).await?;
-                let rows = sqlx::query_as::<_, (i64, Vec<u8>)>(
-                    "SELECT transition_seq, events_data FROM history_batch
-             WHERE run_key = $1 ORDER BY first_event_id ASC",
-                )
-                .bind(run_key.0)
-                .fetch_all(permit.connection()?)
-                .await?;
+                let (_, batches) = BatchRead::All.whole(&mut permit, run_key).await?;
 
-                rows.into_iter()
-                    .map(|(transition_seq, events_data)| {
+                batches
+                    .into_iter()
+                    .map(|batch| {
                         Ok(TransitionAuditRecord {
                             run_key,
                             transition_seq: TransitionSeq(convert::u64_from_i64(
-                                transition_seq,
+                                batch.transition_seq,
                                 "history_batch.transition_seq",
                             )?),
-                            history_events: codec::decode_history_events(run_key, &events_data)?,
+                            history_events: codec::decode_history_events(
+                                run_key,
+                                &batch.events_data,
+                            )?,
                             activity_ops: Vec::new(),
                             timer_ops: Vec::new(),
                             dispatch_ops: Vec::new(),
@@ -277,166 +662,9 @@ impl DsqlRunRepository {
             }
         )
     }
-
-    #[instrument(name = "dsql.materialize_reset_successor", skip(self), fields(base_run_key = %base_run_key.0, fork_event_id, successor_run_id = %successor_run_id.0))]
-    pub(super) async fn do_materialize_reset_successor(
-        &self,
-        base_run_key: RunKey,
-        fork_event_id: i64,
-        successor_run_id: RunId,
-    ) -> Result<()> {
-        record_dsql_operation!(
-            self,
-            "materialize_reset_successor",
-            Some(self.shard_for_run_key(base_run_key)),
-            {
-                let mut permit = self.director.acquire(DbClass::Commit).await?;
-                let mut tx = permit.connection()?.begin().await?;
-
-                let base_row = sqlx::query_as::<_, (Vec<u8>,)>(
-                    "SELECT state_data FROM workflow_hot WHERE run_key = $1",
-                )
-                .bind(base_run_key.0)
-                .fetch_optional(&mut *tx)
-                .await?;
-                let Some((base_state_data,)) = base_row else {
-                    tx.rollback().await?;
-                    bail!("base run not found: {:?}", base_run_key);
-                };
-                let base_state = codec::decode_workflow_state(base_run_key, &base_state_data)?;
-                let successor_run_key = RunKey::derive(
-                    base_state.namespace_id,
-                    &base_state.workflow_id,
-                    successor_run_id,
-                );
-
-                let history_rows =
-                    sqlx::query_as::<_, (Vec<u8>, Option<Vec<u8>>, i64, i64)>(
-                    "SELECT events_data, principals_data, first_event_id, last_event_id FROM history_batch
-             WHERE run_key = $1 ORDER BY first_event_id ASC",
-                )
-                .bind(base_run_key.0)
-                .fetch_all(&mut *tx)
-                .await?;
-                let mut copied_events = Vec::new();
-                let mut copied_principals = Vec::new();
-                let mut found_fork = false;
-                // Reset materialization copies only the committed prefix BEFORE the
-                // fork event: the fork is the WFT-FINISH event being reset, and
-                // v1.31.0 rebuilds mutable state to `WorkflowTaskFinishEventId - 1`
-                // (`baseRebuildLastEventID`, resetworkflow/api.go:119 @ v1.31.0).
-                // Replay then derives the successor state — ending with the reset
-                // WFT still started, ready for the ResetWorkflow failure — avoiding
-                // a second source of truth for reset snapshots.
-                for (events_data, principals_data, _first_event_id, _last_event_id) in history_rows
-                {
-                    for attributed in decode_attributed_history_batch(
-                        base_run_key,
-                        &events_data,
-                        principals_data.as_deref(),
-                    )? {
-                        if attributed.event.event_id == fork_event_id {
-                            found_fork = true;
-                            break;
-                        }
-                        copied_events.push(attributed.event);
-                        copied_principals.push(attributed.principal);
-                    }
-                    if found_fork {
-                        break;
-                    }
-                }
-                if !found_fork {
-                    tx.rollback().await?;
-                    bail!(
-                        "fork_event_id {} outside committed history for {:?}",
-                        fork_event_id,
-                        base_run_key
-                    );
-                }
-
-                let replay_ctx = ReplayContext {
-                    run_key: successor_run_key,
-                    namespace_id: base_state.namespace_id,
-                    workflow_id: base_state.workflow_id.clone(),
-                    run_id: successor_run_id,
-                    deployment: base_state.deployment.clone(),
-                    build_id: base_state.build_id.clone(),
-                    parent_run_key: base_state.parent_run_key,
-                    parent_workflow_id: base_state.parent_workflow_id.clone(),
-                    first_run_started_at: base_state.first_run_started_at,
-                };
-                let mut successor_state = BasicKernel
-                    .replay_history_prefix(replay_ctx, &copied_events)
-                    .map_err(anyhow::Error::from)?;
-                // Parity with the memory store's materialization: the reset run
-                // inherits the chain origin, and its run/execution-timeout
-                // windows restart at reset time (v1.31.0
-                // `RefreshExpirationTimeoutTask`, mutable_state_impl.go:8417 —
-                // the replayed prefix's original timestamps must not leave the
-                // successor born expired).
-                successor_state.original_execution_run_id = base_state
-                    .original_execution_run_id
-                    .or(Some(base_state.run_id));
-                let materialized_at = time::OffsetDateTime::now_utc();
-                successor_state.started_at = materialized_at;
-                successor_state.first_run_started_at = Some(materialized_at);
-                let successor_shard = self.shard_for_run_key(successor_run_key);
-                // The copied prefix is persisted as one batch, and its encoded
-                // size seeds the successor's History Size (Requirement 1.6);
-                // the in-memory store computes the same number.
-                let prefix_data = codec::encode_history_events(&copied_events)?;
-                let prefix_size = i64::try_from(prefix_data.len()).unwrap_or(i64::MAX);
-                crate::dsql::run_repository::commit::insert_workflow_hot(
-                    &mut tx,
-                    successor_run_key,
-                    successor_shard,
-                    &successor_state,
-                    prefix_size,
-                )
-                .await?;
-                crate::dsql::run_repository::commit::insert_history_batch(
-                    &mut tx,
-                    successor_run_key,
-                    successor_state.transition_seq,
-                    &copied_events,
-                    prefix_data,
-                    &copied_principals,
-                )
-                .await?;
-                crate::dsql::run_repository::commit::upsert_current_execution_start(
-                    &mut tx,
-                    successor_run_key,
-                    &successor_state,
-                )
-                .await?;
-                for activity in successor_state.activities.values() {
-                    crate::dsql::run_repository::commit::upsert_activity(
-                        &mut tx,
-                        successor_run_key,
-                        successor_shard,
-                        successor_state.namespace_id,
-                        activity,
-                    )
-                    .await?;
-                }
-                for timer in successor_state.timers.values() {
-                    crate::dsql::run_repository::commit::upsert_timer(
-                        &mut tx,
-                        successor_run_key,
-                        successor_shard,
-                        timer,
-                    )
-                    .await?;
-                }
-                tx.commit().await?;
-                Ok(())
-            }
-        )
-    }
 }
 
-fn decode_attributed_history_batch(
+pub(super) fn decode_attributed_history_batch(
     run_key: RunKey,
     events_data: &[u8],
     principals_data: Option<&[u8]>,

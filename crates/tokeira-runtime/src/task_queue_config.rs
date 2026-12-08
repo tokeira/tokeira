@@ -12,6 +12,9 @@
 //! activity policy cannot overwrite a same-named workflow or Nexus queue and
 //! one namespace's overrides never leak into another's dispatch.
 
+#[cfg(any(test, feature = "test-support"))]
+use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
+
 use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
@@ -332,6 +335,8 @@ struct CachedTaskQueueConfig {
 /// happen only after a successful CAS; startup hydration and bounded refresh
 /// make the cache reconstructible across process replacement and remote writes.
 pub struct RepositoryBackedTaskQueueConfigStore {
+    #[cfg(any(test, feature = "test-support"))]
+    hint_gate: Option<Arc<dyn HintGate>>,
     repository: Arc<dyn TaskQueueConfigRepository>,
     entries: DashMap<TaskQueueConfigKey, CachedTaskQueueConfig>,
     changes: DashMap<TaskQueueConfigKey, Arc<Notify>>,
@@ -346,10 +351,19 @@ impl std::fmt::Debug for RepositoryBackedTaskQueueConfigStore {
 }
 
 impl RepositoryBackedTaskQueueConfigStore {
+    /// Attach before hydration so initial policy publications use the stack gate.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_hint_gate(mut self, gate: Option<Arc<dyn HintGate>>) -> Self {
+        self.hint_gate = gate;
+        self
+    }
+
     /// Construct an empty cache over a durable repository.
     #[must_use]
     pub fn new(repository: Arc<dyn TaskQueueConfigRepository>) -> Self {
         Self {
+            #[cfg(any(test, feature = "test-support"))]
+            hint_gate: None,
             repository,
             entries: DashMap::new(),
             changes: DashMap::new(),
@@ -420,7 +434,15 @@ impl RepositoryBackedTaskQueueConfigStore {
             .collect::<Vec<_>>();
         for key in stale {
             self.entries.remove(&key);
-            self.changed(&key).notify_waiters();
+            tokeira_storage::notify_hint!(
+                self.hint_gate.as_ref(),
+                self.changed(&key),
+                notify_waiters,
+                "task_queue_configuration",
+                config_hint_resource(&key),
+                vec![config_hint_resource(&key)],
+                Rediscovery::Recheck("TaskQueueConfigStore::get (next poll)".into()),
+            );
         }
         for (key, cached) in incoming {
             let changed = self
@@ -429,7 +451,15 @@ impl RepositoryBackedTaskQueueConfigStore {
                 .is_none_or(|current| *current != cached);
             if changed {
                 self.entries.insert(key.clone(), cached);
-                self.changed(&key).notify_waiters();
+                tokeira_storage::notify_hint!(
+                    self.hint_gate.as_ref(),
+                    self.changed(&key),
+                    notify_waiters,
+                    "task_queue_configuration",
+                    config_hint_resource(&key),
+                    vec![config_hint_resource(&key)],
+                    Rediscovery::Recheck("TaskQueueConfigStore::get (next poll)".into()),
+                );
             }
         }
     }
@@ -469,7 +499,15 @@ impl RepositoryBackedTaskQueueConfigStore {
                             entry: candidate.clone(),
                         },
                     );
-                    self.changed(&key).notify_waiters();
+                    tokeira_storage::notify_hint!(
+                        self.hint_gate.as_ref(),
+                        self.changed(&key),
+                        notify_waiters,
+                        "task_queue_configuration",
+                        config_hint_resource(&key),
+                        vec![config_hint_resource(&key)],
+                        Rediscovery::Recheck("TaskQueueConfigStore::get (next poll)".into()),
+                    );
                     return Ok(candidate);
                 }
                 TaskQueueConfigCasResult::Conflict => {}
@@ -569,6 +607,20 @@ fn from_stored_kind(kind: StoredTaskQueueConfigKind) -> TaskQueueConfigKind {
         StoredTaskQueueConfigKind::Workflow => TaskQueueConfigKind::Workflow,
         StoredTaskQueueConfigKind::Activity => TaskQueueConfigKind::Activity,
         StoredTaskQueueConfigKind::Nexus => TaskQueueConfigKind::Nexus,
+    }
+}
+
+// Hints name the same durable row the configuration repository stores.
+#[cfg(any(test, feature = "test-support"))]
+fn config_hint_resource(key: &TaskQueueConfigKey) -> ResourceKey {
+    ResourceKey::Named {
+        domain: "task-queue-config".into(),
+        key: format!(
+            "{}/{}/{:?}",
+            key.namespace_id.0,
+            key.task_queue.0,
+            to_stored_key(key).kind
+        ),
     }
 }
 
@@ -1112,5 +1164,54 @@ mod tests {
                 Ok(())
             })?;
         }
+    }
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::*;
+    use tokeira_storage::test_hooks::{Hint, HintDelivery, TaskKey, in_task};
+
+    #[derive(Debug, Default)]
+    struct Gate(std::sync::Mutex<Vec<(Hint, HintDelivery)>>);
+    impl HintGate for Gate {
+        fn send(&self, hint: Hint, delivery: HintDelivery) {
+            self.0.lock().unwrap().push((hint, delivery));
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_hint_names_the_persisted_config_key() {
+        let gate = Arc::new(Gate::default());
+        let store = RepositoryBackedTaskQueueConfigStore::new(Arc::new(
+            tokeira_storage::InMemoryStore::default(),
+        ))
+        .with_hint_gate(Some(gate.clone()));
+        let key = TaskQueueConfigKey {
+            namespace_id: NamespaceId(uuid::Uuid::from_u128(1)),
+            task_queue: TaskQueueName("queue".into()),
+            kind: TaskQueueConfigKind::Activity,
+        };
+        in_task(
+            TaskKey::root("policy"),
+            store.apply_durable(key.clone(), TaskQueueConfigPatch::default(), 10),
+        )
+        .await
+        .unwrap();
+        let (hint, _) = gate.0.lock().unwrap().pop().unwrap();
+        assert_eq!(hint.kind, "task_queue_configuration");
+        assert_eq!(
+            hint.work,
+            vec![ResourceKey::Named {
+                domain: "task-queue-config".into(),
+                key: format!(
+                    "{}/{}/{:?}",
+                    key.namespace_id.0,
+                    key.task_queue.0,
+                    to_stored_key(&key).kind
+                )
+            }]
+        );
+        assert!(store.get(&key).await.unwrap().is_some());
     }
 }

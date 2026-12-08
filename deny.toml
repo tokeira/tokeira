@@ -1,6 +1,8 @@
 # cargo-deny — Tokeira supply-chain and license posture.
 #
-# Run locally with `cargo deny check`; enforced in CI (.github/workflows/ci.yml).
+# Run locally with `cargo deny check`. `dagger check` runs bans, licenses and
+# sources as one check, which gates merges, and advisories as another, which
+# doesn't: a new RustSec entry can fail a tree that hasn't changed.
 # Schema reference: https://embarkstudios.github.io/cargo-deny/
 #
 # Tokeira is a from-scratch durable-execution engine specialised for Aurora DSQL.
@@ -10,10 +12,9 @@
 
 [advisories]
 # RustSec advisory DB (default source). An active vulnerability fails the check.
-# The entries below are transitive advisories with no upstream fix available; each
-# is a non-vulnerability (unmaintained crate, or a niche unsoundness Tokeira's code
-# does not exercise) pulled in deep in the tree. Revisit when the upstream
-# dependency updates.
+# The entries below are advisories with no fix Tokeira can take yet; each is a
+# non-vulnerability (unmaintained crate, or a defect in code Tokeira does not
+# exercise). Revisit when the dependency updates or Tokeira moves off it.
 ignore = [
     # `atomic-polyfill` reaches the all-target graph only through heapless 0.7,
     # which only Postcard's `heapless-cas` default enables. Every workspace
@@ -22,6 +23,31 @@ ignore = [
     # to a revision without the default.
     "RUSTSEC-2023-0089", # `atomic-polyfill` unmaintained (transitive, via monty -> postcard)
     "RUSTSEC-2026-0097", # `rand` unsoundness in a custom-logger pattern Tokeira does not use
+    # `crypto-bigint` 0.5.5 reaches the graph only through the AWS SDK: `aws-sigv4`'s
+    # SigV4a signer, and `p256` 0.13 under `aws-config`'s sign-in credentials
+    # provider, which `aurora-dsql-sqlx-connector` turns on. The fix is crypto-bigint
+    # 0.7.6, and no SDK release has moved off 0.5: `aws-sigv4` 1.6.3 still requires
+    # it, and `aws-config` 1.13.0 still requires p256 0.13. S3's endpoint rules ask
+    # for SigV4a only for multi-region access points and S3 on Outposts, and Tokeira
+    # addresses its regional buckets by name; the sign-in provider runs only for an
+    # AWS profile with `login_session`. Drop this entry when the SDK moves to
+    # crypto-bigint 0.7.6.
+    "RUSTSEC-2026-0387", # `crypto-bigint` timing variability in constant-time operations
+    # `pin-utils` is unmaintained: its repository was archived after 0.1.1, and no
+    # release is safe to move to. It reaches the graph only through the AWS SDK's
+    # smithy crates: `aws-smithy-http` 0.63.6 and 0.64.0, `aws-smithy-runtime`
+    # 1.12.1 and `aws-smithy-types` 1.6.1. Their latest releases (0.64.3, 1.16.2 and
+    # 1.9.1) no longer use it, but `aws-config` and every `aws-sdk-*` crate in the
+    # lockfile still take `aws-smithy-http` 0.63, whose last release, 0.63.6, does.
+    # Drop this entry when an SDK update takes the smithy crates off it.
+    "RUSTSEC-2026-0441", # `pin-utils` unmaintained (transitive, via the AWS SDK)
+    # `chrono` and `chrono-tz` are unmaintained, and no release of either is safe
+    # to move to. Eleven workspace crates use chrono directly and tokeira-runtime
+    # uses chrono-tz; chrono also reaches the graph through the AWS SDK, the Monty
+    # fork, prost-wkt and Temporal's temporalio-common-wasm. Drop these entries
+    # when nothing in the graph uses them.
+    "RUSTSEC-2026-0543", # `chrono` unmaintained
+    "RUSTSEC-2026-0555", # `chrono-tz` unmaintained
 ]
 
 [licenses]

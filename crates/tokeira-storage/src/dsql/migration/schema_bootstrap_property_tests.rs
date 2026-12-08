@@ -243,6 +243,96 @@ fn selected_metadata_version(current: u32, seed: u32) -> Option<u32> {
     }
 }
 
+#[test]
+fn startup_schema_contract_migrates_and_accepts_required_tables() {
+    let recognized = recognized_migrations();
+    let contract = MigrationRunner::compatibility_contract();
+    // Default-gate startup reads CHASM pointers and the placement progress marker,
+    // and fenced writes need the lease's epoch index (`bundle-lease-fence`). The
+    // target also drops `activity_state` (`activity-state-drop`), adds the
+    // parts of a run's values over the part size (`large-value-parts`), adds
+    // the versioned visibility attribute cells and values and their copy's
+    // progress (`bounded-visibility-apply`), and adds the parts of CHASM nodes'
+    // data, worker invocation requests, visibility images and memos (`large-value-parts`). A
+    // self-consistent digest of an older prefix cannot make that schema usable.
+    for (version, name) in [
+        (69, "chasm_current_execution"),
+        (70, "idx_chasm_current_execution_status"),
+        (71, "chasm_backfill_marker"),
+        (81, "workflow_placement_upgrade"),
+        (82, "idx_shard_lease_epoch"),
+        (83, "drop_activity_state"),
+        (84, "run_value_part"),
+        (85, "workflow_hot_state_parts"),
+        (86, "history_batch_events_parts"),
+        (87, "history_batch_principals_parts"),
+        (88, "execution_visibility_attr_cell"),
+        (89, "idx_execution_visibility_attr_cell_lookup"),
+        (90, "execution_visibility_attr_value"),
+        (91, "execution_visibility_attr_copy"),
+        (92, "chasm_node_part"),
+        (93, "chasm_node_data_parts"),
+        (94, "worker_compute_action_part"),
+        (95, "worker_compute_action_request_parts"),
+        (96, "workflow_dispatch_sticky_home_index"),
+        (97, "projection_image_part"),
+        (98, "projection_log_context_parts"),
+        (99, "visibility_memo_part"),
+        (100, "execution_visibility_memo_parts"),
+        (101, "run_operation"),
+        (103, "run_intent"),
+        (107, "run_preparation"),
+        (110, "outbound_recovery_upgrade"),
+        (120, "outbound_retained_run"),
+        (127, "outbound_upgrade_state_part"),
+        (128, "activity_dispatch_queue_key"),
+        (129, "activity_dispatch_queue_due"),
+        (130, "activity_dispatch_home_key"),
+        (133, "workflow_hot_derived_kinds"),
+        (134, "workflow_hot_derived_kinds_seq"),
+        (135, "namespace"),
+        (136, "namespace_name"),
+    ] {
+        assert!(
+            recognized
+                .iter()
+                .any(|migration| { migration.version == version && migration.name == name })
+        );
+    }
+    for current in [
+        0, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+        90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 110, 119, 120, 126, 127, 128, 129, 130,
+        131, 132, 133, 134, 135, 136,
+    ] {
+        let observed = observation(&recognized, current, (current > 0).then_some(current));
+        for policy in [
+            SchemaMigrationPolicy::Automatic,
+            SchemaMigrationPolicy::ValidateOnly,
+        ] {
+            let expected = match (current, policy) {
+                (136, _) => SchemaDecision::Compatible {
+                    current: 136,
+                    legacy_backfill: false,
+                },
+                (0, SchemaMigrationPolicy::Automatic) => SchemaDecision::Initialize { target: 136 },
+                (_, SchemaMigrationPolicy::Automatic) => SchemaDecision::Migrate {
+                    from: current,
+                    to: 136,
+                },
+                (_, SchemaMigrationPolicy::ValidateOnly) => SchemaDecision::MigrationRequired {
+                    current,
+                    target: 136,
+                },
+            };
+            assert_eq!(
+                assess_schema_compatibility(&contract, &recognized, &observed, policy),
+                expected,
+                "Unconditional startup requires V136: current={current}, policy={policy:?}",
+            );
+        }
+    }
+}
+
 // Feature: managed-embedded-dsql-schema-bootstrap, Property 1: bug condition is eliminated
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
@@ -452,11 +542,12 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
 
     #[test]
-    fn property_bootstrap_sources_and_schema_contract_are_preserved(
+    fn property_bootstrap_sources_and_v68_prefix_are_preserved(
         pre_claim in any::<bool>(),
         statement_seed in any::<usize>(),
     ) {
-        let initialize = SchemaDecision::Initialize { target: 68 };
+        let contract = MigrationRunner::embedded_schema_contract();
+        let initialize = SchemaDecision::Initialize { target: contract.target_version };
         let statements = if pre_claim {
             bootstrap_statements_for_decision(&initialize)
                 .expect("initialize has a coordination bootstrap")
@@ -479,12 +570,11 @@ proptest! {
         prop_assert_eq!(statements[selected].matches(';').count(), 1);
         prop_assert!(DdlValidator::validate(statements[selected], "bootstrap").is_empty());
 
-        let contract = MigrationRunner::embedded_schema_contract();
-        prop_assert_eq!(contract.target_version, 68);
-        prop_assert_eq!(contract.maximum_readable_version, 68);
-        prop_assert_eq!(contract.immutable_through_version, 68);
+        // Extending the release target must preserve the already-published prefix
+        // and bootstrap SQL; pinning the target itself hid required CHASM migrations.
+        prop_assert!(contract.immutable_through_version >= 68);
         prop_assert_eq!(
-            contract.migration_set_digest.as_str(),
+            prefix_digest(68),
             "sha256:270ceac8abf12e8926d1039b9a8e71ae1ff8656f29873e2397f9a7a7513d8953"
         );
         prop_assert_eq!(

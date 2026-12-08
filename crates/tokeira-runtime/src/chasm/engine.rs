@@ -10,17 +10,21 @@
 //! decides *what*; the engine performs the I/O *when* and *under what fence*
 //! (`crates/tokeira-runtime/AGENTS.md`).
 
+#[cfg(any(test, feature = "test-support"))]
+use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
+
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use async_trait::async_trait;
 use tokeira_chasm::{
-    BusinessIdConflictPolicy, BusinessIdReusePolicy, ChasmError, Context, DispatchableTask,
-    ExecutionInfo, ExecutionKey, LifecycleState, MutableContext, NodeTree, Registry,
-    RetainAllValidator, Staleness, TransitionResult, VersionedTransition, VisibilitySnapshot,
+    BusinessIdConflictPolicy, BusinessIdReusePolicy, ChasmError, ComponentRef, Context,
+    DispatchableTask, ExecutionInfo, ExecutionKey, LifecycleState, MutableContext, NodeTree,
+    Registry, RegistryOutboxValidator, ScheduledTask, Staleness, TaskId, TaskOutcome, TaskValidity,
+    TransitionResult, VersionedTransition, VisibilitySnapshot,
 };
 use tokeira_storage::{
     ChasmNodeRepository, CurrentRun, ExpectedVersion, NodePersistOutcome, NodeWrite,
@@ -142,6 +146,17 @@ impl VisibilitySink for NoopVisibilitySink {
     }
 }
 
+/// Whether an external delivery committed its transition or was already obsolete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutcomeApplied {
+    /// The outcome and task removal committed under the same fence.
+    Applied(UpdateOutcome),
+    /// The exact side-effect task is no longer held; state was not changed.
+    NotHeld,
+    /// The execution has no root node.
+    ExecutionMissing,
+}
+
 /// Engine tuning, characterized by behaviour, not deployment (`AGENTS`
 /// Configuration). `long_poll_buffer` is subtracted from `long_poll_timeout` so a
 /// poll returns [`PollOutcome::Empty`] slightly before the client's deadline,
@@ -181,6 +196,7 @@ pub(super) struct TransitionContext {
     info: ExecutionInfo,
     now: i64,
     staged_tasks: Vec<StagedTask>,
+    resolved: Vec<TaskId>,
     dirtied: bool,
 }
 
@@ -196,6 +212,7 @@ impl TransitionContext {
             },
             now,
             staged_tasks: Vec::new(),
+            resolved: Vec::new(),
             dirtied: false,
         }
     }
@@ -204,6 +221,11 @@ impl TransitionContext {
     /// [`UpdateRequest`].
     pub(crate) fn take_staged_tasks(&mut self) -> Vec<StagedTask> {
         std::mem::take(&mut self.staged_tasks)
+    }
+
+    /// Consume task resolutions for the same fenced transition as the mutation.
+    pub(crate) fn take_resolved_tasks(&mut self) -> Vec<TaskId> {
+        std::mem::take(&mut self.resolved)
     }
 }
 
@@ -222,6 +244,9 @@ impl Context for TransitionContext {
 }
 
 impl MutableContext for TransitionContext {
+    fn resolve_task(&mut self, id: TaskId) {
+        self.resolved.push(id);
+    }
     fn add_task(
         &mut self,
         kind: tokeira_chasm::TaskKind,
@@ -247,12 +272,20 @@ impl MutableContext for TransitionContext {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ArmedTimer {
+    deadline: Option<i64>,
+    attempted: bool,
+}
+
 /// The concrete CHASM engine (Requirement 6).
 ///
 /// Holds the node repository, the immutable component [`Registry`], the dispatch
 /// and visibility sinks, and the per-execution long-poll/timer registries. It is
 /// cheap to clone-share behind an `Arc`.
 pub struct ChasmEngine {
+    #[cfg(any(test, feature = "test-support"))]
+    hint_gate: Option<Arc<dyn HintGate>>,
     repo: Arc<dyn ChasmNodeRepository>,
     registry: Arc<Registry>,
     dispatch: Arc<dyn DispatchSink>,
@@ -264,7 +297,8 @@ pub struct ChasmEngine {
     /// At most one armed physical-timer deadline per execution (Requirement 7.6).
     /// Engine-local, non-replicated state that never bumps the VT (Requirement
     /// 7.7).
-    timers: Mutex<HashMap<ExecutionKey, Option<i64>>>,
+    timers: Mutex<HashMap<ExecutionKey, ArmedTimer>>,
+    pub(crate) timer_wake: crate::deadline_wake::DeadlineWake,
 }
 
 // Manual impl: composed of trait objects with no `Debug` bound.
@@ -276,7 +310,25 @@ impl std::fmt::Debug for ChasmEngine {
     }
 }
 
+/// Deadline and poller hints name an execution the same way.
+#[cfg(any(test, feature = "test-support"))]
+fn execution_hint_resource(key: &ExecutionKey) -> ResourceKey {
+    ResourceKey::Named {
+        domain: "chasm-execution".into(),
+        key: format!("{}/{}/{}", key.namespace_id, key.business_id, key.run_id),
+    }
+}
+
 impl ChasmEngine {
+    /// Attach before sharing the engine; timer indexes retain the same stack gate.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_hint_gate(mut self, gate: Option<Arc<dyn HintGate>>) -> Self {
+        self.timer_wake
+            .set_hint_gate(gate.clone(), "chasm_deadline", "ChasmSweepPass::run_once");
+        self.hint_gate = gate;
+        self
+    }
+
     /// Construct an engine with default tuning and a system-time logical clock.
     pub fn new(
         repo: Arc<dyn ChasmNodeRepository>,
@@ -293,6 +345,9 @@ impl ChasmEngine {
             clock: Arc::new(default_now_unix_nanos),
             pollers: Mutex::new(HashMap::new()),
             timers: Mutex::new(HashMap::new()),
+            timer_wake: crate::deadline_wake::DeadlineWake::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            hint_gate: None,
         }
     }
 
@@ -329,23 +384,88 @@ impl ChasmEngine {
         self.timers
             .lock()
             .ok()
-            .and_then(|timers| timers.get(key).copied().flatten())
+            .and_then(|timers| timers.get(key).and_then(|entry| entry.deadline))
     }
 
     /// Snapshot every execution that currently has an armed timer deadline, as
-    /// `(key, deadline)` pairs. The CHASM timer sweeper scans this each tick to find
-    /// due executions; it is a point-in-time copy so the sweeper never holds the
-    /// lock across an `await`. Engine-local, non-replicated state (Requirement 7.7).
+    /// `(key, deadline)` pairs, for inspection. The sweeper selects only due entries
+    /// under the lock. Engine-local, non-replicated state (Requirement 7.7).
     pub fn armed_timers_snapshot(&self) -> Vec<(ExecutionKey, i64)> {
-        self.timers
+        let mut snapshot: Vec<_> = self
+            .timers
             .lock()
             .map(|timers| {
                 timers
                     .iter()
-                    .filter_map(|(key, deadline)| deadline.map(|d| (key.clone(), d)))
+                    .filter_map(|(key, deadline)| deadline.deadline.map(|d| (key.clone(), d)))
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        snapshot.sort_by(|(a, _), (b, _)| {
+            (&a.namespace_id, &a.business_id, &a.run_id).cmp(&(
+                &b.namespace_id,
+                &b.business_id,
+                &b.run_id,
+            ))
+        });
+        snapshot
+    }
+
+    /// Plan under the index lock without copying executions. An attempted past
+    /// deadline is left to reconciliation, so a failed evaluator cannot spin.
+    pub(crate) fn timer_delay(
+        &self,
+        now: i64,
+        interval: std::time::Duration,
+    ) -> std::time::Duration {
+        self.timers
+            .lock()
+            .expect("timer registry not poisoned")
+            .values()
+            .filter_map(|entry| {
+                entry.deadline.and_then(|due| {
+                    if due > now {
+                        Some(std::time::Duration::from_nanos(
+                            u64::try_from(i128::from(due) - i128::from(now))
+                                .expect("i64 timestamp distance fits u64"),
+                        ))
+                    } else if !entry.attempted {
+                        Some(std::time::Duration::ZERO)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .fold(interval, std::cmp::min)
+    }
+
+    /// Claim only due executions for this pass, copying no future entries. The
+    /// caller must evaluate each selection; only a full pass releases failures.
+    pub(crate) fn due_timers(&self, now: i64, full: bool) -> Vec<(ExecutionKey, i64)> {
+        let mut timers = self.timers.lock().expect("timer registry not poisoned");
+        let mut due = Vec::new();
+        for (key, entry) in timers.iter_mut() {
+            if full {
+                entry.attempted = false;
+            }
+            if !entry.attempted
+                && let Some(deadline) = entry.deadline.filter(|deadline| *deadline <= now)
+            {
+                // Failed evaluations remain armed but are not retried by unrelated
+                // deadline wakes. Periodic reconciliation releases this suppression.
+                entry.attempted = true;
+                due.push((key.clone(), deadline));
+            }
+        }
+        due.sort_by(|(a, da), (b, db)| {
+            (da, &a.namespace_id, &a.business_id, &a.run_id).cmp(&(
+                db,
+                &b.namespace_id,
+                &b.business_id,
+                &b.run_id,
+            ))
+        });
+        due
     }
 
     /// Re-arm (or clear, with `None`) an execution's physical timer to `deadline`.
@@ -361,19 +481,282 @@ impl ChasmEngine {
     /// next commit. The execution clock is reconstructed as the maximum node VT
     /// (every committed transition stamps at least one node with the committing
     /// VT, so the max equals the execution clock).
-    /// Resolve the current run for `(namespace_id, business_id)` — the run a bare-id
+    /// Resolve the current run for `(namespace_id, archetype_id, business_id)` — the run a bare-id
     /// (empty `run_id`) request addresses (`activity-executions-first-class` Req 1).
     /// Authoritative: delegates to the node store's current-run pointer, never the
     /// visibility projection.
     pub async fn current_run(
         &self,
         namespace_id: &str,
+        archetype_id: u32,
         business_id: &str,
     ) -> Result<Option<CurrentRun>, ChasmError> {
         self.repo
-            .current_run(namespace_id, business_id)
+            .current_run(namespace_id, archetype_id, business_id)
             .await
             .map_err(|e| ChasmError::Internal(format!("resolve current run: {e}")))
+    }
+
+    /// Resolve the current run for `(namespace_id, archetype_id, business_id)` into
+    /// a root [`ComponentRef`]. The pointer names the run; the run's root supplies
+    /// the execution clock and its creation stamp, so the reference equals the one
+    /// the latest commit minted rather than carrying placeholder stamps. The current
+    /// run may already be closed — the pointer follows the latest run whatever its
+    /// lifecycle. `None` when no run is current for the id, or when the current
+    /// run's nodes are gone (a delete that landed after the pointer read; the store
+    /// removes both together). Authoritative: the node store, never the projection.
+    pub async fn current_reference(
+        &self,
+        namespace_id: &str,
+        archetype_id: u32,
+        business_id: &str,
+    ) -> Result<Option<ComponentRef>, ChasmError> {
+        let Some(current) = self
+            .current_run(namespace_id, archetype_id, business_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let key = ExecutionKey::new(namespace_id, business_id, current.run_id);
+        let (tree, _) = self.load_tree(&key).await?;
+        Ok(tree.node(ROOT_PATH).map(|root| {
+            self.root_ref(
+                &key,
+                root.metadata.component_type_id,
+                tree.execution_vt(),
+                root.metadata.initial_versioned_transition,
+            )
+        }))
+    }
+
+    /// Apply an external outcome only while the exact side-effect task is held.
+    /// Component bytes and removal commit under one fence, so duplicates and late
+    /// deliveries are inert. Conflicts reload and rerun the pure handler up to the
+    /// configured bound; handler errors persist nothing.
+    pub async fn apply_side_effect_outcome(
+        &self,
+        target: &ExecutionKey,
+        task_type_id: u32,
+        task_id: TaskId,
+        outcome: TaskOutcome,
+    ) -> Result<OutcomeApplied, ChasmError> {
+        let attempts = self.config.max_commit_retries.max(1);
+        for _ in 0..attempts {
+            let (mut tree, baseline) = self.load_tree(target).await?;
+            let Some(root) = tree.node(ROOT_PATH) else {
+                return Ok(OutcomeApplied::ExecutionMissing);
+            };
+            let Some(task) = root
+                .metadata
+                .outbox
+                .side_effect_tasks
+                .iter()
+                .find(|task| task.id == task_id && task.task_type_id == task_type_id)
+                .cloned()
+            else {
+                return Ok(OutcomeApplied::NotHeld);
+            };
+            // Closed lifecycle means every callback has settled. A held task on
+            // such a root is anomalous; expose it rather than mutate closed state.
+            // Completed activities with pending callbacks remain lifecycle Running.
+            if root
+                .metadata
+                .lifecycle_state
+                .is_some_and(LifecycleState::is_closed)
+            {
+                return Err(ChasmError::ExecutionClosed);
+            }
+            let archetype_id = root.metadata.component_type_id;
+            let initial_vt = root.metadata.initial_versioned_transition;
+            let data = root.data.as_deref().ok_or_else(|| {
+                ChasmError::Validation("CHASM root has no component data".to_owned())
+            })?;
+            let mut ctx = TransitionContext::new(target.clone(), tree.execution_vt(), self.now());
+            let data =
+                self.registry
+                    .apply_outcome(archetype_id, data, &task, &outcome, &mut ctx)?;
+            tree.set_data(ROOT_PATH, Some(data))?;
+            self.apply_context(&mut tree, &mut ctx)?;
+            // This engine-owned drop is the delivery fence even if a handler
+            // forgets to request resolution itself.
+            tree.resolve_task(ROOT_PATH, task_id)?;
+            let (lifecycle, visibility) = self.derive_root(&mut tree, &ctx)?;
+            let vt = next_vt(tree.execution_vt());
+            let result = self.close_root(&mut tree, vt, &ctx)?;
+            if matches!(
+                self.commit(target, &baseline, &result).await?,
+                NodePersistOutcome::Conflict { .. }
+            ) {
+                continue;
+            }
+            self.post_commit(target, result, archetype_id, vt, visibility)
+                .await?;
+            return Ok(OutcomeApplied::Applied(UpdateOutcome {
+                reference: self.root_ref(target, archetype_id, vt, initial_vt),
+                execution_vt: vt,
+                closed: lifecycle.is_closed(),
+            }));
+        }
+        Err(ChasmError::RetriesExhausted { attempts })
+    }
+
+    /// Execute the currently held due pure tasks in `(deadline, id)` order under
+    /// one fenced transition. Validation is repeated against each preceding
+    /// handler's result, and tasks resolved by an earlier handler are skipped.
+    /// Newly staged tasks wait for a later pass, bounding each transition's work.
+    pub async fn execute_due_pure_tasks(
+        &self,
+        key: &ExecutionKey,
+        now: i64,
+    ) -> Result<Option<i64>, ChasmError> {
+        let attempts = self.config.max_commit_retries.max(1);
+        for _ in 0..attempts {
+            let (mut tree, baseline) = self.load_tree(key).await?;
+            let Some(root) = tree.node(ROOT_PATH) else {
+                return Ok(None);
+            };
+            let archetype_id = root.metadata.component_type_id;
+            let mut due: Vec<ScheduledTask> = root
+                .metadata
+                .outbox
+                .pure_tasks
+                .iter()
+                .filter(|task| task.fire_at_unix_nanos.is_some_and(|at| at <= now))
+                .cloned()
+                .collect();
+            due.sort_by_key(|task| {
+                (
+                    task.fire_at_unix_nanos,
+                    task.id.versioned_transition.namespace_failover_version,
+                    task.id.versioned_transition.transition_count,
+                    task.id.offset,
+                )
+            });
+            if due.is_empty() {
+                return Ok(root.metadata.outbox.earliest_pure_deadline());
+            }
+            // A closed root cannot legitimately hold work. Preserve an empty
+            // stale wake as a no-op, but surface a held-task lifecycle anomaly.
+            if root
+                .metadata
+                .lifecycle_state
+                .is_some_and(LifecycleState::is_closed)
+            {
+                return Err(ChasmError::ExecutionClosed);
+            }
+            let mut ctx = TransitionContext::new(key.clone(), tree.execution_vt(), now);
+            for task in due {
+                let root = tree.node(ROOT_PATH).ok_or(ChasmError::ExecutionNotFound)?;
+                if !root
+                    .metadata
+                    .outbox
+                    .pure_tasks
+                    .iter()
+                    .any(|held| held.id == task.id)
+                {
+                    continue;
+                }
+                let data = root.data.as_deref().ok_or_else(|| {
+                    ChasmError::Validation("CHASM root has no component data".to_owned())
+                })?;
+                if self
+                    .registry
+                    .validate_task(archetype_id, data, &task, &ctx)?
+                    == TaskValidity::Valid
+                {
+                    let data = self
+                        .registry
+                        .execute_pure(archetype_id, data, &task, &mut ctx)?;
+                    tree.set_data(ROOT_PATH, Some(data))?;
+                    self.apply_context(&mut tree, &mut ctx)?;
+                }
+                tree.resolve_task(ROOT_PATH, task.id)?;
+            }
+            let (_, visibility) = self.derive_root(&mut tree, &ctx)?;
+            let vt = next_vt(tree.execution_vt());
+            let result = self.close_root(&mut tree, vt, &ctx)?;
+            let next = result.earliest_pure_deadline_unix_nanos;
+            if matches!(
+                self.commit(key, &baseline, &result).await?,
+                NodePersistOutcome::Conflict { .. }
+            ) {
+                continue;
+            }
+            self.post_commit(key, result, archetype_id, vt, visibility)
+                .await?;
+            return Ok(next);
+        }
+        Err(ChasmError::RetriesExhausted { attempts })
+    }
+
+    fn derive_root(
+        &self,
+        tree: &mut NodeTree,
+        ctx: &dyn Context,
+    ) -> Result<(LifecycleState, Option<VisibilitySnapshot>), ChasmError> {
+        let root = tree.node(ROOT_PATH).ok_or(ChasmError::ExecutionNotFound)?;
+        let id = root.metadata.component_type_id;
+        let data = root
+            .data
+            .as_deref()
+            .ok_or_else(|| ChasmError::Validation("CHASM root has no component data".to_owned()))?;
+        let lifecycle = self.registry.lifecycle_state(id, data, ctx)?;
+        let visibility = self.registry.visibility_snapshot(id, data)?;
+        tree.set_lifecycle(ROOT_PATH, lifecycle)?;
+        Ok((lifecycle, visibility))
+    }
+
+    /// Snapshot a root for archetype routing; callers must still fence any writes
+    /// because this read is only a derived scheduling hint.
+    pub async fn root_node(
+        &self,
+        key: &ExecutionKey,
+    ) -> Result<Option<tokeira_chasm::ChasmNode>, ChasmError> {
+        let (tree, _) = self.load_tree(key).await?;
+        Ok(tree.node(ROOT_PATH).cloned())
+    }
+
+    fn close_root(
+        &self,
+        tree: &mut NodeTree,
+        vt: VersionedTransition,
+        ctx: &dyn Context,
+    ) -> Result<TransitionResult, ChasmError> {
+        let root = tree.node(ROOT_PATH).ok_or(ChasmError::ExecutionNotFound)?;
+        let component_type_id = root.metadata.component_type_id;
+        let data = root
+            .data
+            .clone()
+            .ok_or_else(|| ChasmError::Validation("CHASM root has no component data".to_owned()))?;
+        tree.close_transaction(
+            vt,
+            &RegistryOutboxValidator {
+                registry: &self.registry,
+                component_type_id,
+                data: &data,
+                ctx,
+            },
+        )
+    }
+
+    fn apply_context(
+        &self,
+        tree: &mut NodeTree,
+        ctx: &mut TransitionContext,
+    ) -> Result<(), ChasmError> {
+        for id in ctx.take_resolved_tasks() {
+            tree.resolve_task(ROOT_PATH, id)?;
+        }
+        for task in ctx.take_staged_tasks() {
+            tree.add_task(
+                ROOT_PATH,
+                task.kind,
+                task.task_type_id,
+                task.payload,
+                task.fire_at_unix_nanos,
+            )?;
+        }
+        Ok(())
     }
 
     async fn load_tree(
@@ -437,13 +820,21 @@ impl ChasmEngine {
         version: VersionedTransition,
         visibility: Option<VisibilitySnapshot>,
     ) -> Result<(), ChasmError> {
-        if !result.side_effect_tasks.is_empty() {
-            self.dispatch
-                .dispatch(key, result.side_effect_tasks)
-                .await
-                .map_err(|e| ChasmError::Internal(format!("dispatch side-effect tasks: {e}")))?;
-        }
+        // Executors can synchronously commit an outcome on this same execution.
+        // Publish our timer hint first, so a nested transition's newer retry timer
+        // is not replaced by this transition's already-obsolete deadline.
         self.arm_timer(key, result.earliest_pure_deadline_unix_nanos);
+        if !result.side_effect_tasks.is_empty()
+            && let Err(error) = self.dispatch.dispatch(key, result.side_effect_tasks).await
+        {
+            // The commit stands. Returning an error could invite replay of an
+            // already-applied command; the rebuild scanner retries delivery.
+            tracing::warn!(
+                ?error,
+                ?key,
+                "CHASM dispatch failed; committed tasks remain pending"
+            );
+        }
         if let Some(snapshot) = visibility {
             // The snapshot carries the close time from the component's persisted state
             // (recorded on the terminal transition), so the runtime no longer stamps
@@ -472,7 +863,23 @@ impl ChasmEngine {
     /// 7.6). Replacing the entry is what enforces "at most one armed timer".
     fn arm_timer(&self, key: &ExecutionKey, deadline: Option<i64>) {
         if let Ok(mut timers) = self.timers.lock() {
-            timers.insert(key.clone(), deadline);
+            timers.insert(
+                key.clone(),
+                ArmedTimer {
+                    deadline,
+                    attempted: false,
+                },
+            );
+            // Mutation precedes the wake lock, as in the other deadline indexes.
+            // Every i64 Unix-nanosecond timestamp fits OffsetDateTime's range.
+            self.timer_wake.changed(
+                deadline.map(|at| {
+                    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(at))
+                        .expect("i64 nanoseconds are representable")
+                }),
+                #[cfg(any(test, feature = "test-support"))]
+                || vec![execution_hint_resource(key)],
+            );
         }
     }
 
@@ -487,7 +894,15 @@ impl ChasmEngine {
         if let Ok(pollers) = self.pollers.lock()
             && let Some(notify) = pollers.get(key)
         {
-            notify.notify_waiters();
+            tokeira_storage::notify_hint!(
+                self.hint_gate.as_ref(),
+                notify,
+                notify_waiters,
+                "chasm_execution_wait",
+                execution_hint_resource(key),
+                vec![execution_hint_resource(key)],
+                Rediscovery::Recheck("ChasmEngine::poll_component (next poll)".into()),
+            );
         }
     }
 
@@ -499,14 +914,8 @@ impl ChasmEngine {
         archetype_id: u32,
         execution_vt: VersionedTransition,
         initial_vt: VersionedTransition,
-    ) -> tokeira_chasm::ComponentRef {
-        tokeira_chasm::ComponentRef::new(
-            key.clone(),
-            archetype_id,
-            execution_vt,
-            vec![],
-            initial_vt,
-        )
+    ) -> ComponentRef {
+        ComponentRef::new(key.clone(), archetype_id, execution_vt, vec![], initial_vt)
     }
 
     /// Read the root component's snapshot, or `None` if the execution does not
@@ -522,6 +931,197 @@ impl ChasmEngine {
             })),
             None => Ok(None),
         }
+    }
+}
+
+impl ChasmEngine {
+    async fn check_current_run_collision(&self, req: &StartRequest) -> Result<(), ChasmError> {
+        // Creation may have won after admission but before the node load. Only a
+        // current run can resolve on policy reload; an older run id cannot become
+        // fresh through retries and must report the original business-id conflict.
+        if self
+            .current_run(
+                &req.key.namespace_id,
+                req.archetype_id,
+                &req.key.business_id,
+            )
+            .await?
+            .is_some_and(|current| current.run_id == req.key.run_id)
+        {
+            return Ok(());
+        }
+        Err(ChasmError::BusinessIdConflict(format!(
+            "run id `{}` already exists for business id `{}` and is not current",
+            req.key.run_id, req.key.business_id,
+        )))
+    }
+
+    pub(super) async fn start_with_initializer(
+        &self,
+        req: StartRequest,
+        mut initialize: impl FnMut(
+            &mut StartRequest,
+            &mut TransitionContext,
+        ) -> Result<LifecycleState, ChasmError>
+        + Send,
+    ) -> Result<StartOutcome, ChasmError> {
+        let attempts = self.config.max_commit_retries.max(1);
+        for _ in 0..attempts {
+            // A failed pointer fence invalidates policy admission as well as the
+            // create. Reload both the pointer and live root; the winner may have
+            // our request id, or require an entirely different policy verdict.
+            let mut req = req.clone();
+            // Business-id reuse/conflict enforcement against the current run for this id
+            // (`service/history/chasm_engine.go:1014-1090 @ v1.31.0`). The current-run
+            // pointer is the authority; the run's *live* root lifecycle — not the
+            // advisory pointer status — decides live-vs-terminal, so a just-closed run is
+            // governed by the reuse policy rather than the conflict policy.
+            let expected_current = self
+                .current_run(
+                    &req.key.namespace_id,
+                    req.archetype_id,
+                    &req.key.business_id,
+                )
+                .await?;
+            if let Some(current) = expected_current.as_ref() {
+                let current_key = ExecutionKey::new(
+                    req.key.namespace_id.clone(),
+                    req.key.business_id.clone(),
+                    current.run_id.clone(),
+                );
+                let current_root = self.read_root(&current_key).await?;
+                let current_lifecycle = current_root.as_ref().and_then(|r| r.lifecycle);
+                let current_vt = current_root
+                    .as_ref()
+                    .map(|r| r.execution_vt)
+                    .unwrap_or_default();
+                let live = matches!(current_lifecycle, Some(LifecycleState::Running));
+                // Idempotent retry: a Start carrying the same request id as the run that
+                // created the current run returns that run unchanged, ahead of any policy
+                // branch (`Fail/SecondStartWithSameRequestIdReturnsExistingRun @ v1.31.0`).
+                let same_request_id = req
+                    .request_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty() && id == current.request_id);
+
+                let mut return_existing = same_request_id;
+                if !same_request_id {
+                    if live {
+                        match req.policy.conflict {
+                            BusinessIdConflictPolicy::Fail => {
+                                return Err(already_started(current));
+                            }
+                            BusinessIdConflictPolicy::UseExisting => return_existing = true,
+                            BusinessIdConflictPolicy::TerminateExisting => {
+                                // The targeted release also answers Unimplemented here
+                                // (`chasm_engine.go:1041 @ v1.31.0`); the activity edge never
+                                // maps a request to this variant, so it is unreachable in
+                                // practice but kept faithful.
+                                return Err(ChasmError::Unsupported(
+                                    "ID Conflict Policy Terminate Existing is not yet supported"
+                                        .to_owned(),
+                                ));
+                            }
+                        }
+                    } else {
+                        match req.policy.reuse {
+                            // Terminal current run: a fresh run is admitted (fall through).
+                            BusinessIdReusePolicy::AllowDuplicate => {}
+                            BusinessIdReusePolicy::AllowDuplicateFailedOnly => {
+                                // Reject only if the terminal run completed *successfully*;
+                                // a failed/canceled/terminated/timed-out run (mapped to
+                                // `Failed`) may be retried (`chasm_engine.go:1070 @ v1.31.0`).
+                                if matches!(current_lifecycle, Some(LifecycleState::Completed)) {
+                                    return Err(already_started(current));
+                                }
+                            }
+                            BusinessIdReusePolicy::RejectDuplicate => {
+                                return Err(already_started(current));
+                            }
+                        }
+                    }
+                }
+
+                if return_existing {
+                    return Ok(StartOutcome {
+                        reference: self.root_ref(
+                            &current_key,
+                            req.archetype_id,
+                            current_vt,
+                            current_vt,
+                        ),
+                        created: false,
+                    });
+                }
+            }
+
+            let (mut tree, baseline) = self.load_tree(&req.key).await?;
+            if tree.node(ROOT_PATH).is_some() {
+                self.check_current_run_collision(&req).await?;
+                continue;
+            }
+            // A fresh run_id means the node tree is empty, so the Absent node fences
+            // below also reject a same-(namespace, business, run) collision. The pointer
+            // advance is co-transactional with the root-node create
+            // (`activity-executions-first-class` Req 1, 2).
+            // The initializer runs only after policy/idempotency admission and before
+            // any write. Its state and tasks share the atomic root/pointer create, so
+            // rejection or failed persistence cannot leave a half-initialized run.
+            let mut ctx = TransitionContext::new(req.key.clone(), tree.execution_vt(), self.now());
+            let lifecycle = initialize(&mut req, &mut ctx)?;
+            tree.create_node(
+                ROOT_PATH.to_vec(),
+                req.archetype_id,
+                Some(lifecycle),
+                Some(req.data),
+            )?;
+            self.apply_context(&mut tree, &mut ctx)?;
+            let committed_vt = next_vt(tree.execution_vt());
+            let result = self.close_root(&mut tree, committed_vt, &ctx)?;
+            let batch: Vec<NodeWrite> = result
+                .dirty_nodes
+                .iter()
+                .map(|(path, node)| NodeWrite {
+                    encoded_path: path.clone(),
+                    node: node.clone(),
+                    expected: match baseline.get(path) {
+                        Some(vt) => ExpectedVersion::Vt(*vt),
+                        None => ExpectedVersion::Absent,
+                    },
+                })
+                .collect();
+            let current = CurrentRun {
+                run_id: req.key.run_id.clone(),
+                // The create request id pins id-reuse idempotency and the AlreadyStarted
+                // `StartRequestId`; an absent originating id records as empty (no idempotency key).
+                request_id: req.request_id.clone().unwrap_or_default(),
+                status: lifecycle,
+                vt_epoch: committed_vt,
+            };
+            match self
+                .repo
+                .persist_new_execution(&req.key, req.archetype_id, batch, current, expected_current)
+                .await
+                .map_err(|e| ChasmError::Internal(format!("persist new execution: {e}")))?
+            {
+                NodePersistOutcome::Applied => {}
+                NodePersistOutcome::Conflict { .. } => continue,
+            }
+
+            self.post_commit(
+                &req.key,
+                result,
+                req.archetype_id,
+                committed_vt,
+                req.visibility,
+            )
+            .await?;
+            return Ok(StartOutcome {
+                reference: self.root_ref(&req.key, req.archetype_id, committed_vt, committed_vt),
+                created: true,
+            });
+        }
+        Err(ChasmError::RetriesExhausted { attempts })
     }
 }
 
@@ -560,142 +1160,8 @@ fn default_now_unix_nanos() -> i64 {
 #[async_trait]
 impl Engine for ChasmEngine {
     async fn start_execution(&self, req: StartRequest) -> Result<StartOutcome, ChasmError> {
-        // Business-id reuse/conflict enforcement against the current run for this id
-        // (`service/history/chasm_engine.go:1014-1090 @ v1.31.0`). The current-run
-        // pointer is the authority; the run's *live* root lifecycle — not the
-        // advisory pointer status — decides live-vs-terminal, so a just-closed run is
-        // governed by the reuse policy rather than the conflict policy.
-        if let Some(current) = self
-            .current_run(&req.key.namespace_id, &req.key.business_id)
-            .await?
-        {
-            let current_key = ExecutionKey::new(
-                req.key.namespace_id.clone(),
-                req.key.business_id.clone(),
-                current.run_id.clone(),
-            );
-            let current_root = self.read_root(&current_key).await?;
-            let current_lifecycle = current_root.as_ref().and_then(|r| r.lifecycle);
-            let current_vt = current_root
-                .as_ref()
-                .map(|r| r.execution_vt)
-                .unwrap_or_default();
-            let live = matches!(current_lifecycle, Some(LifecycleState::Running));
-            // Idempotent retry: a Start carrying the same request id as the run that
-            // created the current run returns that run unchanged, ahead of any policy
-            // branch (`Fail/SecondStartWithSameRequestIdReturnsExistingRun @ v1.31.0`).
-            let same_request_id = req
-                .request_id
-                .as_deref()
-                .is_some_and(|id| !id.is_empty() && id == current.request_id);
-
-            let mut return_existing = same_request_id;
-            if !same_request_id {
-                if live {
-                    match req.policy.conflict {
-                        BusinessIdConflictPolicy::Fail => {
-                            return Err(already_started(&current));
-                        }
-                        BusinessIdConflictPolicy::UseExisting => return_existing = true,
-                        BusinessIdConflictPolicy::TerminateExisting => {
-                            // The targeted release also answers Unimplemented here
-                            // (`chasm_engine.go:1041 @ v1.31.0`); the activity edge never
-                            // maps a request to this variant, so it is unreachable in
-                            // practice but kept faithful.
-                            return Err(ChasmError::Unsupported(
-                                "ID Conflict Policy Terminate Existing is not yet supported"
-                                    .to_owned(),
-                            ));
-                        }
-                    }
-                } else {
-                    match req.policy.reuse {
-                        // Terminal current run: a fresh run is admitted (fall through).
-                        BusinessIdReusePolicy::AllowDuplicate => {}
-                        BusinessIdReusePolicy::AllowDuplicateFailedOnly => {
-                            // Reject only if the terminal run completed *successfully*;
-                            // a failed/canceled/terminated/timed-out run (mapped to
-                            // `Failed`) may be retried (`chasm_engine.go:1070 @ v1.31.0`).
-                            if matches!(current_lifecycle, Some(LifecycleState::Completed)) {
-                                return Err(already_started(&current));
-                            }
-                        }
-                        BusinessIdReusePolicy::RejectDuplicate => {
-                            return Err(already_started(&current));
-                        }
-                    }
-                }
-            }
-
-            if return_existing {
-                return Ok(StartOutcome {
-                    reference: self.root_ref(
-                        &current_key,
-                        req.archetype_id,
-                        current_vt,
-                        current_vt,
-                    ),
-                    created: false,
-                });
-            }
-        }
-
-        let (mut tree, baseline) = self.load_tree(&req.key).await?;
-        // A fresh run_id means the node tree is empty, so the Absent node fences
-        // below also reject a same-(namespace, business, run) collision. The pointer
-        // advance is co-transactional with the root-node create
-        // (`activity-executions-first-class` Req 1, 2).
-        tree.create_node(
-            ROOT_PATH.to_vec(),
-            req.archetype_id,
-            Some(LifecycleState::Running),
-            Some(req.data),
-        )?;
-        let committed_vt = next_vt(tree.execution_vt());
-        let result = tree.close_transaction(committed_vt, &RetainAllValidator)?;
-        let batch: Vec<NodeWrite> = result
-            .dirty_nodes
-            .iter()
-            .map(|(path, node)| NodeWrite {
-                encoded_path: path.clone(),
-                node: node.clone(),
-                expected: match baseline.get(path) {
-                    Some(vt) => ExpectedVersion::Vt(*vt),
-                    None => ExpectedVersion::Absent,
-                },
-            })
-            .collect();
-        let current = CurrentRun {
-            run_id: req.key.run_id.clone(),
-            // The create request id pins id-reuse idempotency and the AlreadyStarted
-            // `StartRequestId`; an absent originating id records as empty (no idempotency key).
-            request_id: req.request_id.clone().unwrap_or_default(),
-            status: LifecycleState::Running,
-            vt_epoch: committed_vt,
-        };
-        match self
-            .repo
-            .persist_new_execution(&req.key, batch, current)
+        self.start_with_initializer(req, |_, _| Ok(LifecycleState::Running))
             .await
-            .map_err(|e| ChasmError::Internal(format!("persist new execution: {e}")))?
-        {
-            NodePersistOutcome::Applied => {}
-            NodePersistOutcome::Conflict { reason } => {
-                return Err(ChasmError::BusinessIdConflict(reason));
-            }
-        }
-        self.post_commit(
-            &req.key,
-            result,
-            req.archetype_id,
-            committed_vt,
-            req.visibility,
-        )
-        .await?;
-        Ok(StartOutcome {
-            reference: self.root_ref(&req.key, req.archetype_id, committed_vt, committed_vt),
-            created: true,
-        })
     }
 
     async fn update_component(&self, req: UpdateRequest) -> Result<CommitOutcome, ChasmError> {
@@ -730,8 +1196,13 @@ impl Engine for ChasmEngine {
             )?;
         }
 
+        for id in req.resolved {
+            tree.resolve_task(ROOT_PATH, id)?;
+        }
+
         let committed_vt = next_vt(tree.execution_vt());
-        let result = tree.close_transaction(committed_vt, &RetainAllValidator)?;
+        let ctx = TransitionContext::new(req.key.clone(), tree.execution_vt(), self.now());
+        let result = self.close_root(&mut tree, committed_vt, &ctx)?;
         match self.commit(&req.key, &baseline, &result).await? {
             NodePersistOutcome::Applied => {}
             NodePersistOutcome::Conflict { .. } => return Ok(CommitOutcome::Conflict),
@@ -754,7 +1225,9 @@ impl Engine for ChasmEngine {
 
     async fn poll_component(&self, req: PollRequest) -> Result<PollOutcome, ChasmError> {
         let notify = self.poller_notify(&req.key);
-        let deadline = Instant::now()
+        // tokio's clock, not std's: a simulation pauses and advances tokio time,
+        // and a std deadline judged against it would never arrive.
+        let deadline = tokio::time::Instant::now()
             + self
                 .config
                 .long_poll_timeout
@@ -770,11 +1243,10 @@ impl Engine for ChasmEngine {
                 return Ok(PollOutcome::Advanced(outcome));
             }
 
-            let now = Instant::now();
-            if now >= deadline {
+            if tokio::time::Instant::now() >= deadline {
                 return Ok(PollOutcome::Empty);
             }
-            let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+            let sleep = tokio::time::sleep_until(deadline);
             tokio::select! {
                 _ = notified => {}
                 _ = sleep => return Ok(PollOutcome::Empty),
@@ -799,5 +1271,435 @@ impl Engine for ChasmEngine {
     ) -> Result<(), ChasmError> {
         self.wake_pollers(key);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chasm::{
+        TypedEngine,
+        test_support::{self as ts, ConflictingStore, Root, Work},
+    };
+    use proptest::prelude::*;
+    use prost::Message;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    };
+    use tokeira_chasm::{BusinessIdPolicy, Task, TaskKind, task_type_id_for_fqn};
+
+    #[tokio::test]
+    async fn generic_paths_reject_closed_roots_with_held_work_but_ignore_stale_delivery() {
+        let repo = Arc::new(ConflictingStore::default());
+        let engine = ts::engine(repo.clone(), Arc::new(AtomicI64::new(0)), ts::sink());
+        let key = ts::key(0);
+        let reference = ts::start(&engine, key.clone()).await;
+        ts::stage(&engine, &reference, &[Work::<true>::default()]).await;
+        ts::stage(
+            &engine,
+            &reference,
+            &[Work::<false> {
+                deadline: 1,
+                ..Default::default()
+            }],
+        )
+        .await;
+        let mut root = engine.root_node(&key).await.unwrap().unwrap();
+        let task = root.metadata.outbox.side_effect_tasks[0].clone();
+        let expected = ExpectedVersion::Vt(root.metadata.versioned_transition);
+        root.metadata.lifecycle_state = Some(LifecycleState::Completed);
+        assert_eq!(
+            repo.persist_dirty(
+                &key,
+                vec![NodeWrite {
+                    encoded_path: ROOT_PATH.to_vec(),
+                    node: root.clone(),
+                    expected
+                }]
+            )
+            .await
+            .unwrap(),
+            NodePersistOutcome::Applied
+        );
+        let outcome = TaskOutcome::Completed {
+            payload: Vec::new(),
+        };
+        assert!(matches!(
+            engine
+                .apply_side_effect_outcome(&key, task.task_type_id, task.id, outcome.clone())
+                .await,
+            Err(ChasmError::ExecutionClosed)
+        ));
+        assert!(matches!(
+            engine.execute_due_pure_tasks(&key, 1).await,
+            Err(ChasmError::ExecutionClosed)
+        ));
+        let mut stale = task.id;
+        stale.offset += 100;
+        assert_eq!(
+            engine
+                .apply_side_effect_outcome(&key, task.task_type_id, stale, outcome)
+                .await
+                .unwrap(),
+            OutcomeApplied::NotHeld
+        );
+        assert_eq!(engine.root_node(&key).await.unwrap().unwrap(), root);
+    }
+
+    #[tokio::test]
+    async fn reused_run_id_conflicts_but_a_current_collision_reloads() {
+        let repo = Arc::new(ConflictingStore::default());
+        let engine = ts::engine(repo, Arc::new(AtomicI64::new(0)), ts::sink());
+        let key = ts::key(0);
+        let first = ts::start(&engine, key.clone()).await;
+        TypedEngine::<Root>::new(engine.clone())
+            .update(&first, |root, _| {
+                root.data.closed = true;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let next = ExecutionKey::new(&key.namespace_id, &key.business_id, "next");
+        let winner = TypedEngine::<Root>::new(engine.clone())
+            .start(
+                next.clone(),
+                ts::Data::default(),
+                Some("winner".into()),
+                BusinessIdPolicy::default(),
+            )
+            .await
+            .unwrap();
+        TypedEngine::<Root>::new(engine.clone())
+            .update(&winner.reference, |root, _| {
+                root.data.closed = true;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let error = TypedEngine::<Root>::new(engine.clone())
+            .start(
+                key.clone(),
+                ts::Data::default(),
+                Some("new-request".into()),
+                BusinessIdPolicy::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ChasmError::BusinessIdConflict(message) if message.contains(&key.run_id) && message.contains(&key.business_id))
+        );
+        let request = StartRequest {
+            key: next.clone(),
+            archetype_id: winner.reference.archetype_id,
+            data: Vec::new(),
+            request_id: Some("winner".into()),
+            policy: BusinessIdPolicy::default(),
+            visibility: None,
+        };
+        engine.check_current_run_collision(&request).await.unwrap();
+        let repeated = engine.start_execution(request).await.unwrap();
+        assert!(!repeated.created);
+        assert_eq!(repeated.reference.execution_key, next);
+    }
+
+    #[tokio::test]
+    async fn atomic_start_retries_pristine_input_and_stops_at_bound() {
+        for conflicts in [1, 3] {
+            let repo = Arc::new(ConflictingStore::default());
+            repo.create_conflicts.store(conflicts, Ordering::SeqCst);
+            let dispatch = Arc::new(CollectingDispatchSink::default());
+            let engine = Arc::new(
+                ChasmEngine::new(
+                    repo.clone(),
+                    ts::registry(),
+                    dispatch.clone(),
+                    Arc::new(NoopVisibilitySink),
+                )
+                .with_config(ChasmEngineConfig {
+                    max_commit_retries: 3,
+                    ..Default::default()
+                }),
+            );
+            let mut calls = 0;
+            let outcome = TypedEngine::<Root>::new(engine.clone())
+                .start_with(
+                    ts::key(0),
+                    ts::Data::default(),
+                    Some("request".into()),
+                    BusinessIdPolicy::default(),
+                    |component, ctx| {
+                        calls += 1;
+                        assert!(component.data.pure.is_empty());
+                        component.data.pure.push(7);
+                        ctx.add_task(
+                            TaskKind::SideEffect,
+                            task_type_id_for_fqn(Work::<true>::FQN),
+                            Work::<true> {
+                                token: 7,
+                                ..Default::default()
+                            }
+                            .encode_to_vec(),
+                            None,
+                        )
+                    },
+                )
+                .await;
+            if conflicts == 1 {
+                assert!(outcome.unwrap().created);
+                assert_eq!(calls, 2);
+                assert_eq!(dispatch.dispatched.lock().unwrap().len(), 1);
+            } else {
+                assert!(matches!(
+                    outcome,
+                    Err(ChasmError::RetriesExhausted { attempts: 3 })
+                ));
+                assert_eq!(calls, 3);
+                assert!(repo.load_execution(&ts::key(0)).await.unwrap().is_empty());
+                assert!(dispatch.dispatched.lock().unwrap().is_empty());
+            }
+        }
+    }
+
+    // Feature: chasm-extension-archetypes, Property 6: outcome application fence
+    // Only a held task can apply; conflicts, repeats and after-drop deliveries are inert.
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+        #[test]
+        fn outcomes_apply_once_under_conflicts(count in 1usize..8, deliveries in prop::collection::vec((0u8..6, any::<u8>(), 0usize..20), 1..40)) {
+            ts::runtime().block_on(async {
+                let repo = Arc::new(ConflictingStore::default());
+                let engine = ts::engine(repo.clone(), Arc::new(AtomicI64::new(0)), ts::sink());
+                let key = ts::key(0);
+                let reference = ts::start(&engine, key.clone()).await;
+                let tasks: Vec<_> = (0..count).map(|i| Work::<true> { token: i as u32, ..Default::default() }).collect();
+                ts::stage(&engine, &reference, &tasks).await;
+                let root = engine.root_node(&key).await.unwrap().unwrap();
+                let ids: Vec<_> = root.metadata.outbox.side_effect_tasks.iter().map(|t| t.id).collect();
+                let mut held = vec![true; count];
+                let mut expected = Vec::new();
+                let task_type = task_type_id_for_fqn(Work::<true>::FQN);
+                for (action, index, conflicts) in deliveries {
+                    let index = usize::from(index) % count;
+                    if action == 3 {
+                        repo.conflicts.store(0, Ordering::SeqCst);
+                        TypedEngine::<Root>::new(engine.clone()).update(&reference, |_, ctx| { ctx.resolve_task(ids[index]); Ok(()) }).await.unwrap();
+                        held[index] = false;
+                        continue;
+                    }
+                    let before = repo.load_execution(&key).await.unwrap();
+                    repo.conflicts.store(conflicts, Ordering::SeqCst);
+                    let target = if action == 4 { ts::key(999) } else { key.clone() };
+                    let kind = if action == 5 { 999 } else { task_type };
+                    let result = engine.apply_side_effect_outcome(&target, kind, ids[index], TaskOutcome::Completed { payload: vec![1] }).await;
+                    let applied = action < 3 && held[index] && conflicts < 16;
+                    if applied {
+                        prop_assert!(matches!(result, Ok(OutcomeApplied::Applied(_))));
+                        held[index] = false;
+                        expected.push(index as u32);
+                    } else {
+                        if action == 4 { prop_assert_eq!(result.unwrap(), OutcomeApplied::ExecutionMissing); }
+                        else if action == 5 || !held[index] { prop_assert_eq!(result.unwrap(), OutcomeApplied::NotHeld); }
+                        else { prop_assert!(matches!(result, Err(ChasmError::RetriesExhausted { .. })), "retry bound"); }
+                        prop_assert_eq!(repo.load_execution(&key).await.unwrap(), before);
+                    }
+                    prop_assert_eq!(ts::data(&engine, &key).await.outcomes, expected.clone());
+                }
+                Ok(())
+            })?;
+        }
+    }
+
+    #[tokio::test]
+    async fn unregistered_task_aborts_root_change_and_resolution() {
+        let repo = Arc::new(ConflictingStore::default());
+        let engine = ts::engine(repo.clone(), Arc::new(AtomicI64::new(0)), ts::sink());
+        let key = ts::key(0);
+        let reference = ts::start(&engine, key.clone()).await;
+        ts::stage(&engine, &reference, &[Work::<true>::default()]).await;
+        let before = repo.load_execution(&key).await.unwrap();
+        let id = before[0].1.metadata.outbox.side_effect_tasks[0].id;
+        let result = TypedEngine::<Root>::new(engine.clone())
+            .update(&reference, |root, ctx| {
+                root.data.outcomes.push(100);
+                ctx.resolve_task(id);
+                ctx.add_task(tokeira_chasm::TaskKind::SideEffect, 999, vec![], None)
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(ChasmError::UnknownTaskType {
+                task_type_id: 999,
+                ..
+            })
+        ));
+        assert_eq!(repo.load_execution(&key).await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn generic_handlers_close_roots_without_visibility() {
+        for effect in [false, true] {
+            let repo = Arc::new(ConflictingStore::default());
+            let engine = ts::engine(repo.clone(), Arc::new(AtomicI64::new(0)), ts::sink());
+            let key = ts::key(0);
+            let reference = ts::start(&engine, key.clone()).await;
+            TypedEngine::<Root>::new(engine.clone())
+                .update(&reference, |root, _| {
+                    root.data.hidden = true;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            if effect {
+                ts::stage(
+                    &engine,
+                    &reference,
+                    &[Work::<true> {
+                        close: true,
+                        ..Default::default()
+                    }],
+                )
+                .await;
+                let task = engine
+                    .root_node(&key)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .metadata
+                    .outbox
+                    .side_effect_tasks[0]
+                    .clone();
+                let result = engine
+                    .apply_side_effect_outcome(
+                        &key,
+                        task.task_type_id,
+                        task.id,
+                        TaskOutcome::Terminated,
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    result,
+                    OutcomeApplied::Applied(UpdateOutcome { closed: true, .. })
+                ));
+            } else {
+                ts::stage(
+                    &engine,
+                    &reference,
+                    &[Work::<false> {
+                        deadline: 1,
+                        close: true,
+                        ..Default::default()
+                    }],
+                )
+                .await;
+                assert_eq!(engine.execute_due_pure_tasks(&key, 1).await.unwrap(), None);
+            }
+            let root = engine.root_node(&key).await.unwrap().unwrap();
+            assert_eq!(
+                root.metadata.lifecycle_state,
+                Some(LifecycleState::Completed)
+            );
+            assert!(root.metadata.outbox.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn handler_errors_roll_back_the_whole_batch() {
+        let repo = Arc::new(ConflictingStore::default());
+        let engine = ts::engine(repo.clone(), Arc::new(AtomicI64::new(0)), ts::sink());
+        let key = ts::key(0);
+        let reference = ts::start(&engine, key.clone()).await;
+        ts::stage(
+            &engine,
+            &reference,
+            &[
+                Work::<false> {
+                    token: 1,
+                    deadline: 1,
+                    ..Default::default()
+                },
+                Work::<false> {
+                    token: 2,
+                    deadline: 2,
+                    fail: true,
+                    ..Default::default()
+                },
+            ],
+        )
+        .await;
+        ts::stage(
+            &engine,
+            &reference,
+            &[Work::<true> {
+                fail: true,
+                ..Default::default()
+            }],
+        )
+        .await;
+        let before = repo.load_execution(&key).await.unwrap();
+        assert!(engine.execute_due_pure_tasks(&key, 2).await.is_err());
+        assert_eq!(repo.load_execution(&key).await.unwrap(), before);
+        let task = &before[0].1.metadata.outbox.side_effect_tasks[0];
+        assert!(
+            engine
+                .apply_side_effect_outcome(
+                    &key,
+                    task.task_type_id,
+                    task.id,
+                    TaskOutcome::Terminated
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(repo.load_execution(&key).await.unwrap(), before);
+    }
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::*;
+    use crate::chasm::test_support as ts;
+    use std::sync::atomic::AtomicI64;
+    use tokeira_storage::test_hooks::{Hint, HintDelivery, TaskKey, in_task};
+
+    #[derive(Debug, Default)]
+    struct Gate(std::sync::Mutex<Vec<(Hint, HintDelivery)>>);
+    impl HintGate for Gate {
+        fn send(&self, hint: Hint, delivery: HintDelivery) {
+            self.0.lock().unwrap().push((hint, delivery));
+        }
+    }
+
+    #[tokio::test]
+    async fn chasm_hints_name_the_execution_for_deadlines_and_pollers() {
+        let engine = ts::engine(
+            Arc::new(ts::ConflictingStore::default()),
+            Arc::new(AtomicI64::new(0)),
+            ts::sink(),
+        );
+        let gate = Arc::new(Gate::default());
+        let engine = Arc::try_unwrap(engine)
+            .unwrap()
+            .with_hint_gate(Some(gate.clone()));
+        let key = ts::key(0);
+        let _wake = engine.poller_notify(&key);
+        in_task(TaskKey::root("commit"), async {
+            engine.arm_timer(&key, Some(1));
+            engine.wake_pollers(&key);
+        })
+        .await;
+        let hints = gate.0.lock().unwrap();
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[0].0.kind, "chasm_deadline");
+        assert_eq!(hints[1].0.kind, "chasm_execution_wait");
+        assert_eq!(hints[0].0.work, hints[1].0.work);
+        assert_eq!(
+            hints[0].0.work,
+            vec![ResourceKey::Named {
+                domain: "chasm-execution".into(),
+                key: format!("{}/{}/{}", key.namespace_id, key.business_id, key.run_id)
+            }]
+        );
     }
 }

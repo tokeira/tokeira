@@ -292,6 +292,13 @@ driving an external `tokeirad` over the public wire, per
 
 - `TestEagerWorkflowTestSuite/TestEagerWorkflowStart_TerminateDuplicate` — requires OverrideDynamicConfig(WorkflowIdReuseMinimalInterval=0) to allow an immediate TerminateIfRunning restart; v1.31.0 migrates that reuse policy to TERMINATE_EXISTING and applies the default 1s minimal-reuse gate, while tokeira cannot receive dynamic-config injection over the wire (tests/eager_workflow_start_test.go, common/dynamicconfig/constants.go, service/history/api/workflow_id_dedup.go @ v1.31.0; established OverrideDynamicConfig-class skip)
 
+  Correction: this recorded reason is wrong. v1.31.0 applies
+  `WorkflowIdReuseMinimalInterval` to a restart only when
+  `history.enableWorkflowIdReuseStartTimeValidation` is on, and that is off by default, so
+  the leaf restarts at once without the override. It was excluded when this evidence was
+  measured. Since fork commit `a1efa3557` it runs without the refused override, labelled,
+  and passes.
+
 #### `TestSizeLimitFunctionalSuite`
 
 - `TestSizeLimitFunctionalSuite/TestTerminateWorkflowCausedByHistoryCountLimit` — requires HistoryCountLimitError=20 (and warn=10) vs the v1.31.0 default 50*1024 events so a short activity/signal history force-terminates; the corpus delivers those values only through WithDynamicConfig, which cannot reach an out-of-process tokeirad (tests/sizelimit_test.go:43-51 and common/dynamicconfig/constants.go:376-384 @ v1.31.0; established OverrideDynamicConfig-class skip)
@@ -385,12 +392,18 @@ flag's forward direction, not the shipped default)
 (`common/dynamicconfig/constants.go:2870-2874 @ v1.31.0`). The suite opts in with
 `EnableChasm` and `EnableCHASMCallbacks`. This is a callbacks-mode gate, and Tokeira's
 CHASM boundary is explicit: of the five CHASM components at v1.31.0 (`chasm/lib/
-{activity, callback, nexusoperation, scheduler, workflow}`), Tokeira supports
-**standalone activities only** — `chasm/lib/activity @ v1.31.0`, answered by Tokeira's
-own implementation, whose suite ran actively in this report. The other CHASM
-components are not supported; where the corpus exercises them it does so behind
-non-default flags (the scheduler and callback gates cited above), and the
-corresponding entrypoints are excluded by name. The HSM
+{activity, callback, nexusoperation, scheduler, workflow}`), Tokeira answers
+**standalone activities** — `chasm/lib/activity @ v1.31.0`, by Tokeira's own
+implementation, whose suite ran actively in this report. The other four are not
+supported; where the corpus exercises them it does so behind non-default flags (the
+scheduler and callback gates cited above), and the corresponding entrypoints are
+excluded by name.
+
+Tokeira's CHASM plane is not limited to that one component — an embedding host can
+register a component library of its own — but registered components are Tokeira-native
+surface with no upstream counterpart, so they are outside the v1.31.0 compatibility
+claim and change nothing this report measures. The corpus exercises the public
+Temporal contract, and a registered component adds no public RPC to it. The HSM
 sibling remains active and produced 14 pass outcomes. Invoking the CHASM name through
 the runner produced “no tests to run” and zero outcomes; it is not counted among the 64
 test-bearing entrypoints or the 106 exclusions beneath them.

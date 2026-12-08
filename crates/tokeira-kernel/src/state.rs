@@ -1,4 +1,11 @@
-use std::collections::BTreeMap;
+//! Durable run summaries consumed by pure transitions.
+//! Positional state fields are frozen; required extensions are protected by
+//! storage envelope versions and never inferred from volatile delivery state.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    marker::PhantomData,
+};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -54,6 +61,16 @@ pub struct WorkflowState {
     #[serde(default)]
     pub worker_deployment_name: Option<String>,
 
+    /// The run's `TemporalUsedWorkerDeploymentVersions` list: each worker deployment
+    /// version a recorded workflow task completion reported, oldest first, without
+    /// duplicates ([`WorkflowState::add_used_deployment_version`]).
+    ///
+    /// `None` requires repository seeding; `Some(empty)` is ready and deliberately
+    /// empty. Storage persists it as extension tag 3 and copies it into each image,
+    /// so compaction and routing inheritance cannot discard or copy this run's list.
+    #[serde(skip)]
+    pub used_worker_deployment_versions: Option<Vec<String>>,
+
     /// Current lifecycle status (Running, Paused, or a
     /// terminal state).
     pub status: ExecutionStatus,
@@ -74,6 +91,28 @@ pub struct WorkflowState {
     /// `service/history/workflow/update/registry.go:92, 220, 382 @ v1.31.0`).
     #[serde(default)]
     pub completed_update_count: u32,
+    /// The WorkflowExecutionSignaled events this run has recorded, a buffered
+    /// signal counted once, when it was admitted (`SignalCount`,
+    /// `ApplyWorkflowExecutionSignaled`, `mutable_state_impl.go:5662-5668 @
+    /// v1.31.0`). The kernel refuses a signal once it reaches
+    /// [`crate::limits::MAXIMUM_SIGNALS_PER_EXECUTION`] (`signal-update-limits`).
+    ///
+    /// Not part of the positional layout: `#[serde(skip)]` leaves every
+    /// postcard encoding of `WorkflowState` unchanged, and the storage codec
+    /// persists the value in the state extension's signal count section. A
+    /// state stored before the count existed reads it as zero.
+    #[serde(skip)]
+    pub signal_count: u64,
+    /// Required outbound identities persisted outside the positional state layout.
+    /// `None` identifies legacy state requiring checked preparation, never an empty
+    /// set of outstanding obligations. Old writers must reject the new envelope.
+    #[serde(skip)]
+    pub outbound: Option<crate::OutboundState>,
+    /// Identity consumed by the current started activity attempt, keyed by activity
+    /// ID. Persisted in a required versioned extension, outside positional state.
+    /// A legacy start without a receipt remains valid but cannot replay a new ID.
+    #[serde(skip)]
+    pub activity_start_receipts: BTreeMap<String, ActivityStartReceipt>,
     /// Next logical task sequence to assign when scheduling a
     /// workflow task.
     pub next_workflow_task_seq: LogicalTaskSeq,
@@ -187,6 +226,39 @@ pub struct WorkflowState {
     /// but not yet accepted by the worker. Tracked to reject
     /// duplicate update IDs.
     pub admitted_updates: std::collections::HashSet<String>,
+    /// The admitted updates a WorkflowExecutionUpdateAdmitted event records:
+    /// those a reset reapplied, or that the replay of a copied history
+    /// admitted. Each reaches the worker in history rather than as a protocol
+    /// message, and stays in flight across a reload, as v1.31.0 rebuilds it
+    /// from mutable state without its request (`NewRegistry`,
+    /// `service/history/workflow/update/registry.go:189-204 @ v1.31.0`). Always
+    /// a subset of [`Self::admitted_updates`]: every transition ends by
+    /// keeping only the ids still admitted.
+    ///
+    /// Not part of the positional layout: `#[serde(skip)]` leaves every
+    /// postcard encoding of `WorkflowState` unchanged, and the storage codec
+    /// persists the set in the state extension's history-admitted updates
+    /// section. A state stored before the set existed reads it as empty.
+    #[serde(skip)]
+    pub history_admitted_updates: BTreeSet<String>,
+    /// The id of each update that has completed in this run: the updates whose
+    /// WorkflowExecutionUpdateCompleted event, in either form, is in its
+    /// history. v1.31.0's mutable state keeps every completed update's record,
+    /// so its registry finds a completed update, and a message for one fails the
+    /// workflow task (`ExecutionInfo.UpdateInfos`; `GetUpdateOutcome`,
+    /// `mutable_state_impl.go:1412-1442`; `update/update.go:648-656 @
+    /// v1.31.0`). Bounded by the total update limit, as those records are. A
+    /// continue-as-new run starts with none; a reset's new run holds those of the
+    /// history it copies.
+    ///
+    /// Not part of the positional layout: `#[serde(skip)]` leaves every
+    /// postcard encoding of `WorkflowState` unchanged, and the storage codec
+    /// persists the set in the state extension's completed updates section. A
+    /// state stored before the set existed reads it as empty, and the stores
+    /// recover it from history when such a run is open and has completed an
+    /// update ([`crate::completed_update_ids`]).
+    #[serde(skip)]
+    pub completed_updates: BTreeSet<String>,
     /// Pending Nexus operations keyed by operation ID.
     pub pending_nexus_operations: BTreeMap<String, PendingNexusOperation>,
     /// Completion callbacks attached to this execution.
@@ -325,10 +397,34 @@ pub struct RequestIdInfo {
 }
 
 impl WorkflowState {
+    /// Queue named in workflow-task history: the current sticky queue while
+    /// affinity is set, otherwise the execution's normal queue. Virtual events
+    /// and their later materialization must use the same routing rule
+    /// (`service/history/workflow/workflow_task_state_machine.go:768-770,941-943 @ v1.31.0`).
+    pub fn current_workflow_task_queue(&self) -> &TaskQueueName {
+        self.sticky
+            .as_ref()
+            .filter(|sticky| !sticky.sticky_queue.0.is_empty())
+            .map_or(&self.task_queue, |sticky| &sticky.sticky_queue)
+    }
+
     /// Returns `true` when the execution is still in progress
     /// (`Running` or `Paused`).
     pub fn is_open(&self) -> bool {
         self.status.is_open()
+    }
+
+    /// Whether an admitted update remains that a workflow task must carry as a
+    /// protocol message: one outside [`Self::history_admitted_updates`], whose
+    /// updates reach the worker in history. v1.31.0 sends a message only for an
+    /// update with a request (`needToSend`, `Send`,
+    /// `service/history/workflow/update/update.go:404-437 @ v1.31.0`), and once
+    /// the runtime has forgotten the run's lost updates
+    /// ([`crate::forget_lost_updates`]), every other admitted update has one.
+    pub fn has_admitted_update_to_send(&self) -> bool {
+        self.admitted_updates
+            .iter()
+            .any(|update_id| !self.history_admitted_updates.contains(update_id))
     }
 
     /// Return the execution-scoped versioning override, if one is set.
@@ -499,6 +595,54 @@ impl WorkflowState {
         self.compact_versioning_info();
     }
 
+    /// Add the version a recorded workflow task completion reported to the run's
+    /// used-versions list, whatever the run's versioning behaviour, unless the list
+    /// holds it. When that appends and `limit` is given, remove the oldest versions
+    /// until the list's JSON encoding fits it or the list is empty.
+    ///
+    /// The live completion passes its search-attribute value limit, and replay
+    /// passes none, as v1.31.0's rebuild doesn't trim
+    /// (`addUsedDeploymentVersionToLoadedSearchAttribute` and
+    /// `saveUsedDeploymentVersions`, `mutable_state_impl.go:3637-3662, 3696-3722`;
+    /// `workflow_task_state_machine.go:250-257 @ v1.31.0`). An unseeded list is left
+    /// alone: the repository refuses a commit from an unseeded run.
+    pub fn add_used_deployment_version(
+        &mut self,
+        version: Option<&WorkerDeploymentVersionRef>,
+        limit: Option<usize>,
+    ) {
+        let (Some(version), Some(versions)) =
+            (version, self.used_worker_deployment_versions.as_mut())
+        else {
+            return;
+        };
+        let entry = format!("{}:{}", version.deployment_name, version.build_id);
+        if versions.contains(&entry) {
+            return;
+        }
+        versions.push(entry);
+        if let Some(limit) = limit {
+            let fits = (0..versions.len())
+                .find(|&oldest| {
+                    crate::payload_size::used_deployment_versions_len(&versions[oldest..]) <= limit
+                })
+                .unwrap_or(versions.len());
+            versions.drain(..fits);
+        }
+    }
+
+    /// Legacy assigned build, excluding the deployment/build routing pair.
+    ///
+    /// Start translation also stores deployment versions in `build_id`; those
+    /// carry `deployment` and are not Temporal's AssignedBuildId. Completion
+    /// version updates live in `versioning_info` and never assign this value
+    /// (`workflow_task_completed_handler.go:489-502 @ v1.31.0`).
+    pub fn assigned_build_id(&self) -> Option<&BuildId> {
+        self.build_id
+            .as_ref()
+            .filter(|id| self.deployment.is_none() && !id.0.is_empty())
+    }
+
     /// Record the legacy worker stamp and its visibility-index values from a
     /// successful workflow-task completion.
     ///
@@ -610,6 +754,11 @@ pub enum VersionTransitionError {
 /// task model.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingWorkflowTask {
+    /// Origin of this heartbeat-only chain. Persisted in an optional state-extension
+    /// section, never in the frozen positional layout. Legacy absence disables
+    /// the heartbeat check until a fresh task is scheduled.
+    #[serde(skip)]
+    pub original_scheduled_at: Option<OffsetDateTime>,
     /// Logical task sequence assigned at schedule time.
     pub logical_seq: LogicalTaskSeq,
     /// Event ID of the `WorkflowTaskScheduled` event.
@@ -696,12 +845,65 @@ pub enum WorkflowTaskType {
     Speculative,
 }
 
+/// A field's position in a stored layout, kept after its data has moved elsewhere.
+///
+/// Kernel state is stored with postcard, which is positional, so removing a field
+/// would shift every field after it. A retired field keeps the position and holds no
+/// data, so no code can put the moved data back by mistake. It writes
+/// `T::default()`. It reads a `T` in full, so the fields after it decode from the
+/// right offset, and drops it. So a value that an earlier release wrote, with data
+/// in the position, still decodes, and its next write stores the default
+/// (`activity-inputs-from-history`).
+///
+/// Every retired field equals every other.
+pub struct RetiredField<T>(PhantomData<fn() -> T>);
+
+impl<T> Default for RetiredField<T> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<T> Clone for RetiredField<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for RetiredField<T> {}
+
+impl<T> PartialEq for RetiredField<T> {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl<T> Eq for RetiredField<T> {}
+
+impl<T> std::fmt::Debug for RetiredField<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("RetiredField")
+    }
+}
+
+impl<T: Default + Serialize> Serialize for RetiredField<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        T::default().serialize(serializer)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for RetiredField<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        T::deserialize(deserializer).map(|_dropped| Self::default())
+    }
+}
+
 /// Durable state for a single open activity.
 ///
-/// Carries the full set of parameters needed to re-dispatch
-/// the activity after pause/unpause or retry. The `stamp`
-/// field is a monotonic invalidation counter used to detect
-/// stale deliveries.
+/// Carries what a re-dispatch after a pause, an unpause or a retry needs, except
+/// the activity's input and header: those live only in its ActivityTaskScheduled
+/// event, which a start reads. The `stamp` field is a monotonic invalidation
+/// counter used to detect stale deliveries.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActivityState {
     /// User-assigned activity identifier.
@@ -716,10 +918,14 @@ pub struct ActivityState {
     pub deployment: Option<DeploymentId>,
     /// Optional build identifier override for this activity.
     pub build_id: Option<BuildId>,
-    /// Arguments passed to the activity function.
-    pub input: Payloads,
-    /// Transport headers carried with the activity task.
-    pub header: Option<Headers>,
+    /// The position of the input, which lives only in the ActivityTaskScheduled
+    /// event. v1.31.0's activity info likewise holds no input or header, and keeps
+    /// the id of the batch that holds the event to read them from
+    /// (`proto/internal/temporal/server/api/persistence/v1/executions.proto:523-525 @ v1.31.0`).
+    pub retired_input: RetiredField<Payloads>,
+    /// The position of the header, which lives only in the ActivityTaskScheduled
+    /// event, as the input does.
+    pub retired_header: RetiredField<Option<Headers>>,
     /// Current attempt number (1-based, incremented on retry).
     pub attempt: u32,
     /// Retry policy for this activity.
@@ -810,16 +1016,17 @@ pub struct ActivityState {
     /// (`service/history/api/updateactivityoptions/api.go @ v1.31.0`).
     #[serde(default)]
     pub priority: Option<Priority>,
-    /// When the previous attempt reached its retryable completion (failure or
-    /// retryable timeout), stamped by the runtime's retry commit.
+    /// When a worker most recently reported failure, recorded by the runtime's
+    /// retry commit. Timeouts retain this value, including absence before any
+    /// worker failure (`service/history/api/respondactivitytaskfailed/api.go:104`,
+    /// `service/history/workflow/mutable_state_impl.go:6336-6341`,
+    /// `service/history/timer_queue_active_task_executor.go:302 @ v1.31.0`).
     ///
     /// Together with `current_attempt_scheduled_at` this makes the attempt's
-    /// backoff derivable from durable state alone —
-    /// `ScheduledTime - LastAttemptCompleteTime`, exactly how v1.31.0 evaluates
-    /// `BackoffInterval` workflow rules from mutable state
-    /// (`RetryActivity` stamps it, mutable_state_impl.go:6338;
-    /// `matcher/activity_evaluator.go:245-253 @ v1.31.0`). `None` for the
-    /// first attempt.
+    /// `BackoffInterval` rule value derivable from durable state alone —
+    /// `ScheduledTime - LastAttemptCompleteTime`, with the Unix epoch for an
+    /// absent completion time. The first attempt never matches that predicate
+    /// (`service/history/workflow/matcher/activity_evaluator.go:245-253 @ v1.31.0`).
     ///
     /// Positional-postcard note: `state_data` rows written before this field
     /// do NOT decode — postcard cannot default missing trailing data (see the
@@ -828,6 +1035,20 @@ pub struct ActivityState {
     /// self-describing formats only.
     #[serde(default)]
     pub last_attempt_complete_time: Option<OffsetDateTime>,
+    /// When this activity's progress was last recorded
+    /// (`LastHeartbeatUpdateTime` @ v1.31.0). The runtime sets it on every
+    /// heartbeat and on a failure that carries heartbeat details
+    /// (`UpdateActivityProgress`, mutable_state_impl.go:1956-1966); a
+    /// heartbeat reset clears it together with `heartbeat_details`
+    /// (activity.go:86-90, 361-365, 401-404). Retries and attempt starts keep
+    /// it. The kernel only ever clears it, so it reads no clock.
+    ///
+    /// Not part of the positional layout: `#[serde(skip)]` leaves every
+    /// postcard encoding of `ActivityState` unchanged, and the storage codec
+    /// persists the value in the state extension's heartbeat section
+    /// (activity-heartbeat-time Requirement 3).
+    #[serde(skip)]
+    pub last_heartbeat_at: Option<OffsetDateTime>,
 }
 
 /// Metadata recorded when a workflow is paused.
@@ -856,6 +1077,44 @@ pub struct ActivityPauseInfo {
     /// Namespace workflow rule that caused the pause, or `None` for a manual request.
     #[serde(default)]
     pub rule_id: Option<String>,
+}
+
+/// Durable identity and binding of one accepted activity start request.
+///
+/// This records no response payload or credentials. Control stamp changes after
+/// start do not erase it; resolution, retry, replacement and reset forks do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivityStartReceipt {
+    /// Queue owner's stable request identity across transport/OCC retries.
+    pub request_id: tokeira_types::Uuid,
+    /// Schedule identity distinguishing activity-ID reuse.
+    pub schedule_event_id: i64,
+    /// Attempt originally started by this request.
+    pub attempt: u32,
+    /// Consumed offer stamp, before start advanced the current control stamp.
+    pub offered_stamp: u64,
+    /// Admitted worker identity, including the legitimate empty identity.
+    pub worker_identity: WorkerIdentity,
+    /// Selected target after live deployment resolution.
+    pub selected_queue: tokeira_types::QueueKey,
+    /// Routing revision accepted with the selected target.
+    pub dispatch_revision: i64,
+}
+
+impl WorkflowState {
+    /// Remove receipts whose started incarnation no longer exists. Deliberately
+    /// ignore the current stamp: pause/options edits cannot invalidate the
+    /// identity of a still-started attempt's original request.
+    pub fn retain_activity_start_receipts(&mut self) {
+        self.activity_start_receipts.retain(|id, receipt| {
+            self.activities.get(id).is_some_and(|activity| {
+                activity.schedule_event_id == receipt.schedule_event_id
+                    && activity.attempt == receipt.attempt
+                    && activity.started_event_id.is_some()
+                    && activity.started_at.is_some()
+            })
+        });
+    }
 }
 
 /// Durable state for a single open timer.
@@ -1397,7 +1656,7 @@ pub enum LoadedRun {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::{BTreeMap, HashSet};
 
     use serde::Serialize;
@@ -1417,9 +1676,13 @@ mod tests {
         }
     }
 
-    fn open_state() -> WorkflowState {
+    pub(crate) fn open_state() -> WorkflowState {
         WorkflowState {
+            activity_start_receipts: std::collections::BTreeMap::new(),
+            used_worker_deployment_versions: Some(Vec::new()),
             completed_update_count: 0,
+            signal_count: 0,
+            outbound: Some(Default::default()),
             run_key: RunKey::new(),
             namespace_id: NamespaceId::new(),
             workflow_id: WorkflowId("workflow".into()),
@@ -1471,6 +1734,8 @@ mod tests {
             pending_external_cancels: BTreeMap::new(),
             pending_updates: BTreeMap::new(),
             admitted_updates: HashSet::new(),
+            history_admitted_updates: BTreeSet::new(),
+            completed_updates: BTreeSet::new(),
             pending_nexus_operations: BTreeMap::new(),
             completion_callbacks: Vec::new(),
             user_metadata: None,
@@ -1611,6 +1876,7 @@ mod tests {
             schedule_to_start_timeout: Duration::seconds(5),
         });
         state.pending_workflow_task = Some(PendingWorkflowTask {
+            original_scheduled_at: None,
             advice: Default::default(),
             task_type: WorkflowTaskType::Normal,
             schedule_to_start_deadline: None,
@@ -1647,6 +1913,7 @@ mod tests {
         let target_version = version("deployment", "target");
         let mut state = open_state();
         state.pending_workflow_task = Some(PendingWorkflowTask {
+            original_scheduled_at: None,
             advice: Default::default(),
             task_type: WorkflowTaskType::Normal,
             schedule_to_start_deadline: None,
@@ -1800,8 +2067,8 @@ mod tests {
     #[test]
     fn legacy_activity_state_postcard_documents_pre_baseline_decode_failure() {
         // Same pre-baseline posture as the buffered-event test above, pinned
-        // for `last_attempt_complete_time`: an `activity_state.state_data` row
-        // written before the field is exactly today's encoding minus the
+        // for `last_attempt_complete_time`: an `ActivityState` encoded
+        // before the field is exactly today's encoding minus the
         // trailing one-byte `None` tag, and positional postcard rejects that
         // prefix rather than defaulting it. A fresh database is the stated
         // requirement; no migration guarantee is claimed.
@@ -1818,8 +2085,8 @@ mod tests {
             task_queue: TaskQueueName("activity-q".into()),
             deployment: None,
             build_id: None,
-            input: Payloads::default(),
-            header: None,
+            retired_input: Default::default(),
+            retired_header: Default::default(),
             last_failure: None,
             heartbeat_details: None,
             attempt: 2,
@@ -1835,6 +2102,7 @@ mod tests {
             pause_info: None,
             stamp: 1,
             priority: None,
+            last_heartbeat_at: None,
         };
         let encoded = postcard::to_allocvec(&activity).expect("encode activity state");
         let legacy = &encoded[..encoded.len() - 1];

@@ -1,4 +1,4 @@
-//! Build, source-assembly, publish, and mirror pipelines.
+//! Build and source-assembly pipelines.
 //!
 //! The crate is intentionally platform-independent. Platform crates decide
 //! which images exist and what remote references they should use.
@@ -11,6 +11,8 @@ mod composition;
 mod dagger_release;
 mod discovery;
 mod error;
+mod github_cli_release;
+mod images;
 mod snapshot;
 mod toolchain;
 
@@ -34,9 +36,7 @@ pub use composition::{
     GENERATED_ROOT_RELATIVE_PATH, SCOPED_WORKSPACE_RELATIVE_PATH, TKP_PACKAGE,
     assemble_bound_provisioner,
 };
-pub use dagger_release::{
-    CI_FMT_NIGHTLY, DAGGER_ENGINE_BOOTSTRAP_COMMAND, DAGGER_RELEASE, DaggerRelease,
-};
+pub use dagger_release::{CI_FMT_NIGHTLY, DAGGER_VERSION};
 pub use discovery::{
     DefinitionFrontendPackageDescriptor, DiscoveryError, PackageCoordinates,
     PlatformPackageDescriptor, WorkspaceDescriptors, discover_workspace_descriptors,
@@ -44,14 +44,8 @@ pub use discovery::{
 pub use error::BuildError;
 pub use pipelines::{
     build::{TokeiradBuildRequest, TokeiradBuildResult, build_tokeirad_image},
-    ci::{
-        CiBuildMode, CiBuildReport, CiBuildRequest, CiCheck, CiCheckReport, CiCheckRequest,
-        CiCheckResult, DaggerClient, run_ci_build, run_ci_checks, workspace_bar_commands,
-    },
-    mirror::{MirrorRequest, MirroredReference, mirror_image},
     obtain::{ObtainedProvisioner, obtain_provisioner},
     provisioner::{ProvisionerBuildRequest, build_provisioner, engine_identity_for},
-    publish::{PublishRequest, PublishResult, PublishedReference, RegistryPassword, publish_image},
     release::{
         AdmittedFragment, CANONICAL_CHANGELOG_CONFIG_SHA256, ChangieIdentity, ExternalTkrPin,
         ExtraVersionField, FragmentIdentity, GitObservation, ObservedGitRef, ObservedReleaseInputs,

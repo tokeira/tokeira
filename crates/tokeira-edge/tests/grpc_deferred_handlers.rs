@@ -15,7 +15,7 @@ use tokeira_proto::{
     workflowservice::{self, workflow_service_server::WorkflowService as _},
 };
 use tokeira_runtime::{
-    BacklogConfig, LaneConfig, TimerScannerConfig, TokeiraRuntime, WorkflowTimeoutScannerConfig,
+    LaneConfig, TimerScannerConfig, TokeiraRuntime, WorkflowTimeoutScannerConfig,
 };
 use tokeira_storage::InMemoryStore;
 use tonic::{Code, Request, Status};
@@ -28,7 +28,6 @@ fn service() -> WorkflowServiceGrpc {
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     ));
     let broker = runtime.broker();
     let namespaces = Arc::new(InMemoryNamespaceCache::new());

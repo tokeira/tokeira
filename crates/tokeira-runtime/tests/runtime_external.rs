@@ -6,7 +6,7 @@ use tokeira_kernel::{
     HistoryEvent, HistoryEventKind, StartRequest, WorkflowCommand, WorkflowTaskCompletedRequest,
 };
 use tokeira_runtime::{
-    BacklogConfig, LaneConfig, TimerScannerConfig, TokeiraRuntime, WorkflowTimeoutScannerConfig,
+    LaneConfig, TimerScannerConfig, TokeiraRuntime, WorkflowTimeoutScannerConfig,
 };
 use tokeira_storage::{CommitResult, InMemoryStore, RunRepository};
 use tokeira_types::{
@@ -62,11 +62,15 @@ async fn external_signal_delivery_signals_target_and_resolves_originator() -> Re
                 header: None,
                 control: "ctl".into(),
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -82,7 +86,7 @@ async fn external_signal_delivery_signals_target_and_resolves_originator() -> Re
         history.iter().any(|event| {
             matches!(
                 &event.kind,
-                HistoryEventKind::ExternalWorkflowExecutionSignaled { target_workflow_id, .. }
+                HistoryEventKind::ExternalWorkflowExecutionSignaledV2 { target_workflow_id, .. }
                     if target_workflow_id == &target_id
             )
         })
@@ -138,11 +142,15 @@ async fn external_cancel_delivery_requests_cancel_on_target_and_resolves_origina
                 target_run_id: None,
                 control: "ctl".into(),
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -220,11 +228,15 @@ async fn external_signal_cross_namespace_uses_target_namespace() -> Result<()> {
                 header: None,
                 control: "ctl".into(),
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -239,7 +251,7 @@ async fn external_signal_cross_namespace_uses_target_namespace() -> Result<()> {
         history.iter().any(|event| {
             matches!(
                 &event.kind,
-                HistoryEventKind::ExternalWorkflowExecutionSignaled { target_workflow_id, .. }
+                HistoryEventKind::ExternalWorkflowExecutionSignaledV2 { target_workflow_id, .. }
                     if target_workflow_id == &target_id
             )
         })
@@ -289,11 +301,15 @@ async fn external_signal_not_found_delivers_failed_resolution() -> Result<()> {
                 header: None,
                 control: "ctl".into(),
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -301,11 +317,12 @@ async fn external_signal_not_found_delivers_failed_resolution() -> Result<()> {
         history.iter().any(|event| {
             matches!(
                 &event.kind,
-                HistoryEventKind::SignalExternalWorkflowExecutionFailed {
+                HistoryEventKind::SignalExternalWorkflowExecutionFailedV2 {
                     target_workflow_id,
                     cause,
                     ..
-                } if target_workflow_id == &missing_target && cause.contains("not found")
+                } if target_workflow_id == &missing_target
+                    && cause == "EXTERNAL_WORKFLOW_EXECUTION_NOT_FOUND"
             )
         })
     })
@@ -321,7 +338,6 @@ fn runtime(store: Arc<InMemoryStore>) -> TokeiraRuntime<InMemoryStore> {
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     )
 }
 

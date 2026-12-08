@@ -3275,7 +3275,7 @@ impl FastPath {
     /// The poller-scaling decision for a poll on `queue` that returned a task
     /// or query, made from what its match recorded: the decision v1.31.0
     /// attaches to its response (`PollerScalingDecision`). See
-    /// [`Matching::scaling_decision`]. A worker's `sticky` queue never takes
+    /// `Matching::scaling_decision`. A worker's `sticky` queue never takes
     /// the root's rate rule; the fast path does not partition a normal queue,
     /// so its one queue holds the root's view.
     pub fn poller_scaling_decision(
@@ -3476,7 +3476,7 @@ impl FastPath {
     /// (`service/history/api/activity_util.go:58-79 @ v1.31.0`). The token
     /// resolved here only carries it there; when a retry moves the attempt on
     /// first, it resolves again. An attempt no worker started is completed with
-    /// a start fabricated for it ([`Self::complete_unstarted_activity_by_id`]).
+    /// a start fabricated for it (`complete_unstarted_activity_by_id`).
     /// The same steps as the existing runtime's `complete_activity_task_by_id`
     /// (`runtime/activity.rs`).
     pub async fn complete_activity_by_id(

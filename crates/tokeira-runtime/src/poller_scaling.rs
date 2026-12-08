@@ -318,8 +318,8 @@ impl QueueScaling {
 }
 
 /// Every physical queue's [`QueueScaling`] in one matching plane, keyed by
-/// queue. A queue idle for [`QUEUE_IDLE_UNLOAD`] is forgotten, so a queue used
-/// again starts afresh as a reloaded v1.31.0 physical queue does.
+/// queue. A queue idle for five minutes (`QUEUE_IDLE_UNLOAD`) is forgotten, so a
+/// queue used again starts afresh as a reloaded v1.31.0 physical queue does.
 #[derive(Debug)]
 pub struct ScalingBook<K> {
     queues: HashMap<K, QueueScaling>,

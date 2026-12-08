@@ -252,14 +252,15 @@ where
     async fn workflow_poller_scaling_decision(
         &self,
         queue: &tokeira_types::QueueKey,
-        _poll_started: tokio::time::Instant,
-        _recent_pollers: usize,
+        matched: &tokeira_runtime::PollMatch,
+        poll_started: tokio::time::Instant,
+        recent_pollers: usize,
+        sticky: bool,
     ) -> Option<i32> {
         self.runtime
             .broker()
-            .has_runnable_backlog(queue)
+            .poller_scaling_decision(queue, matched, poll_started, recent_pollers, sticky)
             .await
-            .then_some(1)
     }
 
     async fn workflow_poll_cancelled(
@@ -375,14 +376,14 @@ where
     async fn activity_poller_scaling_decision(
         &self,
         queue: &tokeira_types::QueueKey,
-        _poll_started: tokio::time::Instant,
-        _recent_pollers: usize,
+        matched: &tokeira_runtime::PollMatch,
+        poll_started: tokio::time::Instant,
+        recent_pollers: usize,
     ) -> Option<i32> {
         self.runtime
             .activity_broker()
-            .has_runnable_backlog(queue)
+            .poller_scaling_decision(queue, matched, poll_started, recent_pollers)
             .await
-            .then_some(1)
     }
 
     async fn task_queue_backlog_stats(

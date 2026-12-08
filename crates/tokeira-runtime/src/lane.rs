@@ -2997,7 +2997,7 @@ async fn hand_over_start_poller<P>(
         // timeout is tracked, or rebuilt from committed state by a new
         // owner's sweep, so a poll gone by now costs that timeout.
         Ok(task) => {
-            if !reserved.deliver(task) {
+            if !reserved.deliver(task, new_state.priority.as_ref()) {
                 tracing::warn!(
                     run_key = %new_state.run_key.0,
                     "reserved workflow task poller disappeared after durable start commit; timeout scanner will recover"

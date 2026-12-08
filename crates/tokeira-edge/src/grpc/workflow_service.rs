@@ -2961,8 +2961,10 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::PollNexusTaskQueueRequest>,
     ) -> Result<Response<workflowservice::PollNexusTaskQueueResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = nexus::poll_request_to_edge(request.into_inner())
+        let caller_deadline = parse_grpc_deadline(request.metadata());
+        let mut edge_req = nexus::poll_request_to_edge(request.into_inner())
             .map_err(nexus_translate_error_status)?;
+        edge_req.caller_deadline = caller_deadline;
         let edge_resp = self.inner.poll_nexus_task_queue(&headers, edge_req).await?;
         Ok(Response::new(match edge_resp {
             Some(resp) => nexus::poll_response_to_proto(resp, self.inner.clock().now())
@@ -7363,6 +7365,13 @@ mod tests {
     }
 
     fn blocking_poll_grpc(cache: Arc<InMemoryNamespaceCache>) -> WorkflowServiceGrpc {
+        blocking_poll_grpc_with_router(cache, Arc::new(LocalOnlyRouter))
+    }
+
+    fn blocking_poll_grpc_with_router(
+        cache: Arc<InMemoryNamespaceCache>,
+        router: Arc<dyn crate::routing::EdgeRouter>,
+    ) -> WorkflowServiceGrpc {
         let service = WorkflowService::new(
             Arc::new(BlockingPollRuntime {
                 ready: Arc::new(Notify::new()),
@@ -7378,9 +7387,41 @@ mod tests {
             crate::PendingQueryStore::default(),
             tokeira_runtime::InMemoryBroker::default(),
             LongPollGate::new(LongPollConfig::default()),
-            Arc::new(LocalOnlyRouter),
+            router,
         );
         WorkflowServiceGrpc::new(service)
+    }
+
+    /// Routes everything locally, each task queue after `delay`, so a poll's deadline
+    /// runs down between its admission and its wait.
+    #[derive(Debug)]
+    struct SlowTaskQueueRouter {
+        delay: std::time::Duration,
+    }
+
+    #[async_trait]
+    impl crate::routing::EdgeRouter for SlowTaskQueueRouter {
+        fn routes_locally(&self) -> bool {
+            true
+        }
+
+        async fn route_workflow(
+            &self,
+            _namespace_id: tokeira_types::NamespaceId,
+            _workflow_id: &str,
+        ) -> crate::errors::EdgeResult<crate::routing::RouteTarget> {
+            Ok(crate::routing::RouteTarget::Local)
+        }
+
+        async fn route_task_queue(
+            &self,
+            _namespace_id: tokeira_types::NamespaceId,
+            _task_queue: &str,
+            _task_kind: TaskKind,
+        ) -> crate::errors::EdgeResult<crate::routing::RouteTarget> {
+            tokio::time::sleep(self.delay).await;
+            Ok(crate::routing::RouteTarget::Local)
+        }
     }
 
     fn with_grpc_timeout<T>(message: T, timeout: &str) -> Request<T> {
@@ -7391,10 +7432,11 @@ mod tests {
         request
     }
 
-    // A caller deadline within the one-second tail room answers both task polls empty
-    // without reaching the runtime, whose polls here block or panic.
+    // A caller deadline under two seconds refuses both task polls before they record
+    // a poller (`common/util.go:612-633 @ v1.31.0`), so neither reaches the runtime,
+    // whose polls here block or panic, and the queue lists no poller afterwards.
     #[tokio::test(start_paused = true)]
-    async fn task_polls_near_the_caller_deadline_answer_empty_at_once() {
+    async fn task_polls_with_under_two_seconds_left_are_refused() {
         let cache = Arc::new(InMemoryNamespaceCache::new());
         cache.insert(ResolvedNamespace::default()).await.unwrap();
         let grpc = blocking_poll_grpc(cache);
@@ -7404,10 +7446,9 @@ mod tests {
                 ..Default::default()
             },
         );
-        for timeout in ["999m", "1S", "250000u"] {
-            let workflow = tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                grpc.poll_workflow_task_queue(with_grpc_timeout(
+        for timeout in ["1999m", "1S", "250000u", "0n"] {
+            let workflow = grpc
+                .poll_workflow_task_queue(with_grpc_timeout(
                     workflowservice::PollWorkflowTaskQueueRequest {
                         namespace: "default".to_string(),
                         task_queue: task_queue.clone(),
@@ -7415,19 +7456,21 @@ mod tests {
                         ..Default::default()
                     },
                     timeout,
-                )),
-            )
-            .await
-            .expect("a workflow poll near its deadline answers at once")
-            .expect("an empty answer is a success, not a deadline error");
+                ))
+                .await
+                .expect_err("a workflow poll with under two seconds left is refused");
             assert_eq!(
-                workflow.into_inner(),
-                workflowservice::PollWorkflowTaskQueueResponse::default(),
+                workflow.code(),
+                tonic::Code::FailedPrecondition,
                 "{timeout}"
             );
-            let activity = tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                grpc.poll_activity_task_queue(with_grpc_timeout(
+            assert_eq!(
+                workflow.message(),
+                "Context timeout is too short.",
+                "{timeout}"
+            );
+            let activity = grpc
+                .poll_activity_task_queue(with_grpc_timeout(
                     workflowservice::PollActivityTaskQueueRequest {
                         namespace: "default".to_string(),
                         task_queue: task_queue.clone(),
@@ -7435,27 +7478,53 @@ mod tests {
                         ..Default::default()
                     },
                     timeout,
-                )),
-            )
-            .await
-            .expect("an activity poll near its deadline answers at once")
-            .expect("an empty answer is a success, not a deadline error");
+                ))
+                .await
+                .expect_err("an activity poll with under two seconds left is refused");
             assert_eq!(
-                activity.into_inner(),
-                workflowservice::PollActivityTaskQueueResponse::default(),
+                activity.code(),
+                tonic::Code::FailedPrecondition,
+                "{timeout}"
+            );
+            assert_eq!(
+                activity.message(),
+                "Context timeout is too short.",
                 "{timeout}"
             );
         }
+        for task_queue_type in [
+            tokeira_proto::enums::TaskQueueType::Workflow,
+            tokeira_proto::enums::TaskQueueType::Activity,
+        ] {
+            let describe = grpc
+                .describe_task_queue(Request::new(workflowservice::DescribeTaskQueueRequest {
+                    namespace: "default".to_string(),
+                    task_queue: task_queue.clone(),
+                    task_queue_type: task_queue_type as i32,
+                    ..Default::default()
+                }))
+                .await
+                .expect("describe should succeed")
+                .into_inner();
+            assert!(describe.pollers.is_empty(), "{task_queue_type:?}");
+        }
     }
 
-    // With more than the tail room left, the poll does wait for work.
+    // A poll admitted with two seconds or more can still near its deadline before it
+    // waits. With no more than the one-second tail room left it answers empty at once
+    // rather than reaching the runtime, whose poll here blocks until released.
     #[tokio::test(start_paused = true)]
-    async fn workflow_poll_with_time_to_spare_waits_for_work() {
+    async fn workflow_poll_near_its_deadline_after_admission_answers_empty_at_once() {
         let cache = Arc::new(InMemoryNamespaceCache::new());
         cache.insert(ResolvedNamespace::default()).await.unwrap();
-        let grpc = blocking_poll_grpc(cache);
-        let waiting = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
+        let grpc = blocking_poll_grpc_with_router(
+            cache,
+            Arc::new(SlowTaskQueueRouter {
+                delay: std::time::Duration::from_secs(2),
+            }),
+        );
+        let response = tokio::time::timeout(
+            std::time::Duration::from_millis(2_500),
             grpc.poll_workflow_task_queue(with_grpc_timeout(
                 workflowservice::PollWorkflowTaskQueueRequest {
                     namespace: "default".to_string(),
@@ -7468,11 +7537,48 @@ mod tests {
                     identity: "worker-1".to_string(),
                     ..Default::default()
                 },
-                "5S",
+                "3S",
             )),
         )
-        .await;
-        assert!(waiting.is_err(), "the poll reached the runtime and waited");
+        .await
+        .expect("the poll answers as soon as routing leaves it the tail room")
+        .expect("an empty answer is a success, not a deadline error");
+        assert_eq!(
+            response.into_inner(),
+            workflowservice::PollWorkflowTaskQueueResponse::default()
+        );
+    }
+
+    // Two seconds left is enough: the poll is admitted and waits for work.
+    #[tokio::test(start_paused = true)]
+    async fn workflow_poll_with_time_to_spare_waits_for_work() {
+        let cache = Arc::new(InMemoryNamespaceCache::new());
+        cache.insert(ResolvedNamespace::default()).await.unwrap();
+        let grpc = blocking_poll_grpc(cache);
+        for timeout in ["2S", "5S"] {
+            let waiting = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                grpc.poll_workflow_task_queue(with_grpc_timeout(
+                    workflowservice::PollWorkflowTaskQueueRequest {
+                        namespace: "default".to_string(),
+                        task_queue: Some(
+                            tokeira_proto::public::temporal::api::taskqueue::v1::TaskQueue {
+                                name: "queue".to_string(),
+                                ..Default::default()
+                            },
+                        ),
+                        identity: "worker-1".to_string(),
+                        ..Default::default()
+                    },
+                    timeout,
+                )),
+            )
+            .await;
+            assert!(
+                waiting.is_err(),
+                "the poll reached the runtime and waited: {timeout}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -8448,6 +8554,43 @@ mod tests {
         let response = task.await.expect("join");
         assert!(response.task_token.is_empty());
         assert!(response.request.is_none());
+    }
+
+    // A Nexus poll with under two seconds left is refused before it records the worker
+    // heartbeats it carries (`service/frontend/workflow_handler.go:5943 @ v1.31.0`).
+    #[tokio::test(start_paused = true)]
+    async fn poll_nexus_task_queue_with_under_two_seconds_left_is_refused() {
+        let (grpc, _broker) = nexus_test_service(Arc::new(PollNoneRuntime));
+
+        let error = grpc
+            .poll_nexus_task_queue(with_grpc_timeout(
+                workflowservice::PollNexusTaskQueueRequest {
+                    namespace: "default".to_owned(),
+                    task_queue: Some(
+                        tokeira_proto::public::temporal::api::taskqueue::v1::TaskQueue {
+                            name: "nexus-q".to_owned(),
+                            ..Default::default()
+                        },
+                    ),
+                    identity: "worker".to_owned(),
+                    worker_heartbeat: vec![test_worker_heartbeat("nexus-worker")],
+                    ..Default::default()
+                },
+                "1999m",
+            ))
+            .await
+            .expect_err("a Nexus poll with under two seconds left is refused");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(error.message(), "Context timeout is too short.");
+        let stored = grpc
+            .inner
+            .heartbeat_store()
+            .get_worker(
+                &tokeira_types::DEFAULT_NAMESPACE_ID,
+                &WorkerInstanceKey("nexus-worker".to_owned()),
+            )
+            .expect("heartbeat store read should succeed");
+        assert!(stored.is_none(), "a refused poll records no heartbeat");
     }
 
     #[tokio::test(start_paused = true)]

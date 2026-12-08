@@ -2682,6 +2682,10 @@ impl WorkflowService {
                         ),
                     )
                     .await?;
+                crate::long_poll::validate_task_poll_timeout(
+                    req.caller_deadline,
+                    tokio::time::Instant::now(),
+                )?;
                 validate_versioned_sticky_normal_name_after_auth(
                     req.is_sticky,
                     req.normal_task_queue.as_deref(),
@@ -4976,6 +4980,10 @@ impl WorkflowService {
                         ),
                     )
                     .await?;
+                crate::long_poll::validate_task_poll_timeout(
+                    req.caller_deadline,
+                    tokio::time::Instant::now(),
+                )?;
                 validate_versioned_sticky_normal_name_after_auth(
                     req.is_sticky,
                     req.normal_task_queue.as_deref(),
@@ -7121,6 +7129,10 @@ impl WorkflowService {
                 ),
             )
             .await?;
+        crate::long_poll::validate_task_poll_timeout(
+            req.caller_deadline,
+            tokio::time::Instant::now(),
+        )?;
         validate_versioned_sticky_normal_name_after_auth(
             req.is_sticky,
             req.normal_task_queue.as_deref(),

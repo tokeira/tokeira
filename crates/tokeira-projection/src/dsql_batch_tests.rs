@@ -169,6 +169,15 @@ async fn dsql_shared_applies_match_one_at_a_time() -> Result<()> {
     Ok(())
 }
 
+/// `EXPLAIN` of one of the shared transaction's fixed statements, to bind and plan.
+fn explain(
+    sql: &'static str,
+) -> sqlx::query::Query<'static, sqlx::Postgres, sqlx::postgres::PgArguments> {
+    // SQL safety: `sql` is one of `batch`'s constant statements, prefixed with
+    // `EXPLAIN`, which plans it without running it; only this live test sends it.
+    sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN {sql}")))
+}
+
 /// `EXPLAIN` lines for `query`.
 async fn plan(
     live: &Live,
@@ -191,10 +200,6 @@ async fn dsql_shared_statements_use_their_keys() -> Result<()> {
     };
     let namespace = live.namespace_id.0;
     let runs = vec![Uuid::new_v4(), Uuid::new_v4()];
-    let explain = |sql: &str| format!("EXPLAIN {sql}");
-    let rows_sql = explain(super::batch::READ_ROWS_OF_RUNS);
-    let versions_sql = explain(super::batch::VERSIONS_OF_RUNS);
-    let registry_sql = explain(super::batch::REGISTRY_OF_NAMES);
     let older: Vec<(Uuid, super::Version)> = runs
         .iter()
         .map(|run| (*run, super::Version { epoch: 1, seq: 5 }))
@@ -204,7 +209,7 @@ async fn dsql_shared_statements_use_their_keys() -> Result<()> {
             "stored rows",
             plan(
                 &live,
-                sqlx::query(sqlx::AssertSqlSafe(rows_sql))
+                explain(super::batch::READ_ROWS_OF_RUNS)
                     .bind(namespace)
                     .bind(1i64)
                     .bind(runs.clone()),
@@ -216,7 +221,7 @@ async fn dsql_shared_statements_use_their_keys() -> Result<()> {
             "stored versions",
             plan(
                 &live,
-                sqlx::query(sqlx::AssertSqlSafe(versions_sql))
+                explain(super::batch::VERSIONS_OF_RUNS)
                     .bind(namespace)
                     .bind(runs.clone()),
             )
@@ -227,7 +232,7 @@ async fn dsql_shared_statements_use_their_keys() -> Result<()> {
             "registry",
             plan(
                 &live,
-                sqlx::query(sqlx::AssertSqlSafe(registry_sql))
+                explain(super::batch::REGISTRY_OF_NAMES)
                     .bind(namespace)
                     .bind(vec!["Shared1".to_owned(), "Shared2".to_owned()]),
             )

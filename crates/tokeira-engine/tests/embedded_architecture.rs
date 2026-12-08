@@ -270,7 +270,7 @@ fn dynamic_sql_attestations_are_counted_and_explained() {
         }
     }
     assert_eq!(
-        attestations, 10,
+        attestations, 11,
         "new dynamic SQL requires an explicit audit"
     );
 }

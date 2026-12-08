@@ -4357,8 +4357,8 @@ async fn record_bytes_by_run_length() {
 
 // DescribeTaskQueue reads the fast path's backlog: a task no poll was waiting
 // for is backlog until a poll has started it (`completeTask`,
-// `pri_task_reader.go:140` @ v1.31.0). The poll's scaling decision is made
-// from its match, and found from the task that ran the poll, as the edge asks.
+// `pri_task_reader.go:111` @ v1.31.0). The poll's scaling decision is made
+// from the match its take recorded, as the edge asks for it.
 #[tokio::test]
 async fn a_task_no_poll_waited_for_is_backlog_until_started() {
     let fast = open_with(BufferedQueryRegistry::default()).await;
@@ -4380,15 +4380,17 @@ async fn a_task_no_poll_waited_for_is_backlog_until_started() {
     );
 
     let poll_started = tokio::time::Instant::now() - StdDuration::from_secs(1);
-    let polling = fast.clone();
-    let decision = tokio::spawn(async move {
-        workflow_task(poll(&polling).await);
-        FastPathRuntime::new(polling)
-            .workflow_poller_scaling_decision(&workflow_queue(), poll_started, 1)
-            .await
-    })
-    .await
-    .unwrap();
+    let (task, matched) = tokeira_runtime::scope_poll_match(None, poll(&fast)).await;
+    workflow_task(task);
+    let decision = runtime
+        .workflow_poller_scaling_decision(
+            &queue,
+            &matched.expect("the poll's take records its match"),
+            poll_started,
+            1,
+            false,
+        )
+        .await;
     assert_eq!(decision, Some(-1));
     assert_eq!(runtime.task_queue_backlog_stats(&queue).await.count, 0);
 }

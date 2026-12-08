@@ -74,17 +74,18 @@ use tokeira_kernel::{
 use tokeira_runtime::{
     ActivityHeartbeatOutcome, ActivityTaskNotFound, ActivityTaskNotFoundCause,
     ActivityTokenResolutionError, BufferedQuery, BufferedQueryRegistry,
-    ConsistentQueryBufferExceeded, InvalidWorkflowCommand, KernelRejected, MultiOperationError,
-    MultiOperationResult, MutationMetadata, NexusNamespaceResolver, QueryResult, QueryTask,
-    QueryTimedOut, StartRejectReason, StartWorkflowResult, StartedActivityTask,
-    StartedWorkflowTask, UPDATE_WORKFLOW_TASK_FAILING, UpdateAbortedByClosingWorkflow,
-    UpdateLifecycleError, UpdateLifecycleSnapshot, UpdateLifecycleStage, UpdateMessageNotFound,
-    UpdateOutcome, UpdatePaused, UpdateWaitPolicy, WorkflowActivation, WorkflowClosing,
-    WorkflowNotReady,
+    ConsistentQueryBufferExceeded, DEFAULT_PRIORITY_KEY, InvalidWorkflowCommand, KernelRejected,
+    MultiOperationError, MultiOperationResult, MutationMetadata, NexusNamespaceResolver,
+    QueryResult, QueryTask, QueryTimedOut, StartRejectReason, StartWorkflowResult,
+    StartedActivityTask, StartedWorkflowTask, UPDATE_WORKFLOW_TASK_FAILING,
+    UpdateAbortedByClosingWorkflow, UpdateLifecycleError, UpdateLifecycleSnapshot,
+    UpdateLifecycleStage, UpdateMessageNotFound, UpdateOutcome, UpdatePaused, UpdateWaitPolicy,
+    WorkflowActivation, WorkflowClosing, WorkflowNotReady,
     chasm::{
         ChasmEngine, ChasmTimerSweeper, DispatchMultiplexer, NoopVisibilitySink,
         OutboxRebuildScanner, SideEffectExecutor, TimeoutEvaluator, TypedEngine, VisibilitySink,
     },
+    poller_scaling::{self, PollMatch, QueueScaling, TaskRates},
     retry::ActivityFailure,
 };
 use tokeira_storage::ChasmNodeRepository;
@@ -276,178 +277,33 @@ struct DirectQuery {
 /// `stickyPollerUnavailableWindow` (`matching_engine.go:72` @ v1.31.0).
 const STICKY_POLLER_WINDOW: Duration = Duration::from_secs(10);
 
-/// A poll that waited at least this long is told to drop a poller
-/// (`matching.pollerScalingWaitTime`, `common/dynamicconfig/constants.go` @
-/// v1.31.0).
-const SCALING_WAIT_TIME: Duration = Duration::from_secs(1);
-
-/// A backlog older than this asks for another poller
-/// (`matching.pollerScalingMinimumBacklog`, same file).
-const SCALING_BACKLOG_AGE: Duration = Duration::from_millis(200);
-
-/// Decisions a queue may give each second with one recent poller
-/// (`matching.pollerScalingDecisionsPerSecond`, same file).
-const SCALING_DECISIONS_PER_SECOND: f64 = 10.0;
-
-/// v1.31.0 scales the limiter's rate and depth by this and charges a decision
-/// this over the poller count, so more pollers buy more decisions
-/// (`physical_task_queue_manager.go:144-147, 857-866` @ v1.31.0).
-const SCALING_TOKENS_PER_DECISION: u64 = 1_000_000;
-
-/// A match the edge has not asked about after this long belongs to a poll that
-/// never will (it failed after matching, or its caller is not the edge), so it
-/// is forgotten.
-const SCALING_DECISION_ABANDONED: Duration = Duration::from_secs(60);
-
-/// The add and dispatch rates' window and bucket: tasks counted over the last
-/// 30 seconds in 5-second buckets, the newest one partial (`newTaskTracker`,
-/// `matching_engine.go:3580`, and `task_tracker.go` @ v1.31.0).
-const RATE_WINDOW: Duration = Duration::from_secs(30);
-const RATE_BUCKET: Duration = Duration::from_secs(5);
-const RATE_BUCKETS: usize = 7;
-
-/// Tasks a queue added or dispatched recently, as a rate.
-///
-/// The rate divides the window's count by the window's length, or by the
-/// queue's age while it is younger than that, so a new queue's first tasks
-/// read as their true rate rather than a thirtieth of it.
-#[derive(Debug)]
-struct TaskRate {
-    created: tokio::time::Instant,
-    bucket_started: tokio::time::Instant,
-    buckets: [u32; RATE_BUCKETS],
-    current: usize,
-}
-
-impl TaskRate {
-    fn new(now: tokio::time::Instant) -> Self {
-        Self {
-            created: now,
-            bucket_started: now,
-            buckets: [0; RATE_BUCKETS],
-            current: 0,
-        }
-    }
-
-    /// Move to the bucket `now` falls in, clearing every bucket passed over.
-    fn advance(&mut self, now: tokio::time::Instant) {
-        let elapsed = now.saturating_duration_since(self.bucket_started);
-        let passed = elapsed.as_nanos() / RATE_BUCKET.as_nanos();
-        if passed == 0 {
-            return;
-        }
-        for _ in 0..passed.min(RATE_BUCKETS as u128) {
-            self.current = (self.current + 1) % RATE_BUCKETS;
-            self.buckets[self.current] = 0;
-        }
-        let passed = u32::try_from(passed).unwrap_or(u32::MAX);
-        self.bucket_started += RATE_BUCKET.saturating_mul(passed);
-    }
-
-    fn count(&mut self, now: tokio::time::Instant) {
-        self.advance(now);
-        self.buckets[self.current] = self.buckets[self.current].saturating_add(1);
-    }
-
-    /// Tasks a second. `f32`, as v1.31.0's `TaskQueueStats` rates are, so the
-    /// decision's ratio rounds as it does there.
-    fn per_second(&mut self, now: tokio::time::Instant) -> f32 {
-        self.advance(now);
-        let total: u32 = self.buckets.iter().sum();
-        let span = (now.saturating_duration_since(self.bucket_started) + RATE_WINDOW)
-            .min(now.saturating_duration_since(self.created));
-        if span.is_zero() {
-            return 0.0;
-        }
-        total as f32 / span.as_secs_f32()
-    }
-}
-
-/// A queue's poller-scaling state: v1.31.0's per-physical-queue rate limiter,
-/// add and dispatch rates, and the backlog tasks polls are starting.
+/// A queue's poller-scaling state: the shared limiter and add/dispatch rates
+/// ([`QueueScaling`]), and the backlog tasks polls are starting.
 #[derive(Debug)]
 struct Scaling {
-    /// Tokens in the decision limiter's bucket, and when it last filled.
-    tokens: f64,
-    filled: tokio::time::Instant,
-    added: TaskRate,
-    dispatched: TaskRate,
+    queue: QueueScaling,
     /// When each backlog task a poll took and is still starting was queued.
     /// v1.31.0's backlog holds a task until its start ends (`completeTask`
-    /// releases it, `pri_task_reader.go:140` @ v1.31.0), so a decision made at
-    /// a match, and `DescribeTaskQueue`, still count it.
+    /// releases it, `pri_task_reader.go:111` @ v1.31.0), so
+    /// `DescribeTaskQueue` still counts it.
     starting: Vec<tokio::time::Instant>,
 }
 
 impl Default for Scaling {
     fn default() -> Self {
-        let now = tokio::time::Instant::now();
         Self {
-            // The bucket starts full, as a fresh `rate.Limiter` does.
-            tokens: SCALING_DECISIONS_PER_SECOND * SCALING_TOKENS_PER_DECISION as f64,
-            filled: now,
-            added: TaskRate::new(now),
-            dispatched: TaskRate::new(now),
+            queue: QueueScaling::new(tokio::time::Instant::now()),
             starting: Vec::new(),
         }
     }
 }
 
 impl Scaling {
-    /// Spend `cost` tokens if the bucket holds them. The bucket refills at its
-    /// depth each second: v1.31.0's outgoing limiter's burst ratio is one
-    /// (`quotas.NewDefaultOutgoingRateLimiter` @ v1.31.0).
-    fn allow(&mut self, now: tokio::time::Instant, cost: u64) -> bool {
-        let depth = SCALING_DECISIONS_PER_SECOND * SCALING_TOKENS_PER_DECISION as f64;
-        let refill = now.saturating_duration_since(self.filled).as_secs_f64() * depth;
-        self.tokens = (self.tokens + refill).min(depth);
-        self.filled = self.filled.max(now);
-        let cost = cost as f64;
-        if cost > self.tokens {
-            return false;
-        }
-        self.tokens -= cost;
-        true
-    }
-
     /// A backlog task queued at `added` has finished starting.
     fn started(&mut self, added: tokio::time::Instant) {
         if let Some(at) = self.starting.iter().position(|&other| other == added) {
             self.starting.swap_remove(at);
         }
-    }
-
-    /// v1.31.0's decision for a poll, from what its match saw
-    /// (`makePollerScalingDecisionImpl`, `physical_task_queue_manager.go:848-895`
-    /// @ v1.31.0):
-    ///
-    /// - a poll that waited at least [`SCALING_WAIT_TIME`] is told to drop a
-    ///   poller, always;
-    /// - otherwise the limiter must grant a decision, at a cost that falls as
-    ///   `pollers` rises;
-    /// - then a backlog older than [`SCALING_BACKLOG_AGE`] adds a poller, and so
-    ///   do tasks added more than 1.2 times as fast as they are dispatched;
-    ///   anything else is no decision.
-    ///
-    /// v1.31.0 applies the rate rule on a task queue's root partition only. A
-    /// fast-path queue is its task queue's only partition, so it is the root.
-    fn decide(&mut self, matched: &Matched, waited: Duration, pollers: usize) -> Option<i32> {
-        if waited >= SCALING_WAIT_TIME {
-            return Some(-1);
-        }
-        let cost = SCALING_TOKENS_PER_DECISION / pollers.max(1) as u64;
-        if !self.allow(matched.at, cost) {
-            return None;
-        }
-        let aged = matched
-            .oldest
-            .is_some_and(|added| matched.at.saturating_duration_since(added) > SCALING_BACKLOG_AGE);
-        if matched.backlog > 0 && aged {
-            return Some(1);
-        }
-        // Go's float division: more added than none dispatched is infinite,
-        // and none of either is NaN, which is not above 1.2.
-        (matched.added_rate / matched.dispatched_rate > 1.2).then_some(1)
     }
 }
 
@@ -467,44 +323,6 @@ impl Drop for Starting {
             .lock()
             .expect("scaling lock poisoned")
             .started(self.added);
-    }
-}
-
-/// What a poll's match saw, kept for the scaling decision the edge asks for
-/// when the poll returns ([`Matching::scaling_decision`]). v1.31.0 decides at
-/// the match, before the start (`PollTask`,
-/// `task_queue_partition_manager.go:616-619` @ v1.31.0); the fast path is asked
-/// after the start, so it records the match's view and decides from that.
-#[derive(Debug)]
-struct Matched {
-    id: QueueId,
-    queue: Arc<Queue>,
-    at: tokio::time::Instant,
-    /// When this take began, if the poll took a stale task before it: v1.31.0
-    /// times each try afresh (`localPollStartTime` is set on each `pollTask`,
-    /// `matching_engine.go:2816` @ v1.31.0).
-    retried_at: Option<tokio::time::Instant>,
-    /// The backlog at the match, the task taken included when it was backlog:
-    /// how many tasks, and when the oldest was queued.
-    backlog: usize,
-    oldest: Option<tokio::time::Instant>,
-    added_rate: f32,
-    dispatched_rate: f32,
-}
-
-/// Matches waiting for the edge's question, by the task that ran the poll.
-#[derive(Debug)]
-struct MatchedPolls {
-    polls: HashMap<tokio::task::Id, Matched>,
-    pruned: tokio::time::Instant,
-}
-
-impl Default for MatchedPolls {
-    fn default() -> Self {
-        Self {
-            polls: HashMap::new(),
-            pruned: tokio::time::Instant::now(),
-        }
     }
 }
 
@@ -643,7 +461,6 @@ impl Drop for PollWaiting<'_> {
 #[derive(Debug, Default)]
 struct Matching {
     queues: Mutex<HashMap<QueueId, Arc<Queue>>>,
-    matched: Mutex<MatchedPolls>,
 }
 
 impl Matching {
@@ -680,12 +497,13 @@ impl Matching {
                 },
             );
         }
+        let now = tokio::time::Instant::now();
         queue
             .scaling
             .lock()
             .expect("scaling lock poisoned")
-            .added
-            .count(tokio::time::Instant::now());
+            .queue
+            .added(DEFAULT_PRIORITY_KEY, now);
         queue.ready.notify_one();
     }
 
@@ -749,12 +567,13 @@ impl Matching {
             .lock()
             .expect("queue lock poisoned")
             .push_back(task);
+        let now = tokio::time::Instant::now();
         queue
             .scaling
             .lock()
             .expect("scaling lock poisoned")
-            .added
-            .count(tokio::time::Instant::now());
+            .queue
+            .added(DEFAULT_PRIORITY_KEY, now);
         queue.ready.notify_one();
     }
 
@@ -779,67 +598,59 @@ impl Matching {
         queue.ready.notify_one();
     }
 
-    /// The poller-scaling decision for the poll this task ran on queue `id`,
-    /// which returned what it matched: [`Scaling::decide`] over what the match
-    /// saw. `poll_started` is when the edge began the poll; the wait runs from
-    /// there to the match, or from the last try after a stale task.
-    ///
-    /// The edge asks from the task that ran the poll, as soon as the poll
-    /// returns, so the match is found by that task's id. A match for another
-    /// queue, or none, is no decision.
+    /// The poller-scaling decision for a poll on queue `id` that matched as
+    /// `matched` says, made now ([`QueueScaling::decide`]). The backlog is
+    /// queue `id`'s backlog entries and the backlog tasks polls are still
+    /// starting; `matched` carries the task this poll took, whose start has
+    /// ended. A queue unloaded since the match gives no decision.
     fn scaling_decision(
         &self,
         id: &QueueId,
+        matched: &PollMatch,
         poll_started: tokio::time::Instant,
         recent_pollers: usize,
+        root: bool,
     ) -> Option<i32> {
-        let task = tokio::task::try_id()?;
-        let matched = self
-            .matched
-            .lock()
-            .expect("matched lock poisoned")
-            .polls
-            .remove(&task)?;
-        if matched.id != *id {
-            return None;
+        if let Some(decision) = poller_scaling::decide_by_wait(matched.waited(poll_started)) {
+            return Some(decision);
         }
-        let waited = matched
-            .at
-            .saturating_duration_since(matched.retried_at.unwrap_or(poll_started));
-        matched
-            .queue
+        let queue = self
+            .queues
+            .lock()
+            .expect("matching lock poisoned")
+            .get(id)
+            .cloned()?;
+        let now = tokio::time::Instant::now();
+        // Lock order: entries, then scaling, as in `Self::pop`.
+        let entries = queue.entries.lock().expect("queue lock poisoned");
+        let mut scaling = queue.scaling.lock().expect("scaling lock poisoned");
+        let (count, oldest) = backlog_of(&entries, &scaling);
+        let aged = count > 0
+            && oldest.is_some_and(|added| {
+                now.saturating_duration_since(added) > poller_scaling::SCALING_BACKLOG_AGE
+            });
+        scaling.queue.decide(now, recent_pollers, root, || {
+            aged || matched.took_aged_backlog(now)
+        })
+    }
+
+    /// Queue `id`'s add and dispatch rates now, for `DescribeTaskQueue`.
+    fn rates(&self, id: &QueueId) -> TaskRates {
+        let Some(queue) = self
+            .queues
+            .lock()
+            .expect("matching lock poisoned")
+            .get(id)
+            .cloned()
+        else {
+            return TaskRates::default();
+        };
+        queue
             .scaling
             .lock()
             .expect("scaling lock poisoned")
-            .decide(&matched, waited, recent_pollers)
-    }
-
-    /// Keep what this task's poll matched for the edge's question, in place of
-    /// what an earlier try of the same poll matched.
-    fn file_match(&self, matched: Matched) {
-        let Some(task) = tokio::task::try_id() else {
-            return;
-        };
-        let mut matched_polls = self.matched.lock().expect("matched lock poisoned");
-        let now = matched.at;
-        if now.saturating_duration_since(matched_polls.pruned) >= SCALING_DECISION_ABANDONED {
-            matched_polls.polls.retain(|_, other| {
-                now.saturating_duration_since(other.at) < SCALING_DECISION_ABANDONED
-            });
-            matched_polls.pruned = now;
-        }
-        matched_polls.polls.insert(task, matched);
-    }
-
-    /// Forget this task's match: its poll ends without a task to decide on.
-    fn forget_match(&self) {
-        if let Some(task) = tokio::task::try_id() {
-            self.matched
-                .lock()
-                .expect("matched lock poisoned")
-                .polls
-                .remove(&task);
-        }
+            .queue
+            .rates(tokio::time::Instant::now())
     }
 
     /// Queue `id`'s backlog for `DescribeTaskQueue`: its backlog entries, and
@@ -869,15 +680,14 @@ impl Matching {
     /// when no entry is ready: workflow tasks go first, as in the existing
     /// broker, so read-only work never delays progress.
     ///
-    /// A take records what its match saw for the poll's scaling decision
-    /// ([`Self::scaling_decision`]); `retry` says the poll took a stale task
-    /// before this take.
+    /// A take records its match in the poll's slot
+    /// ([`poller_scaling::record_poll_match`]) for the poll's scaling decision
+    /// ([`Self::scaling_decision`]).
     async fn pop(
         &self,
         id: &QueueId,
         deadline: tokio::time::Instant,
         include_queries: bool,
-        retry: bool,
     ) -> Option<Popped> {
         let queue = self.queue(id);
         let began = tokio::time::Instant::now();
@@ -886,9 +696,8 @@ impl Matching {
             if queue.unloaded.load(Ordering::Relaxed) {
                 return None;
             }
-            // One critical section for the take, the emptiness check and the
-            // match's view of the backlog. Lock order: entries, queries,
-            // scaling.
+            // One critical section for the take and the emptiness check.
+            // Lock order: entries, queries, scaling.
             let taken = {
                 let mut entries = queue.entries.lock().expect("queue lock poisoned");
                 let task = entries.take();
@@ -922,30 +731,22 @@ impl Matching {
                     // Whatever a poll takes counts as dispatched, before it
                     // starts (`PollTask`, `physical_task_queue_manager.go:505`
                     // @ v1.31.0).
-                    scaling.dispatched.count(now);
-                    let starting = task.as_ref().filter(|queued| queued.spooled).map(|queued| {
+                    scaling.queue.dispatched(DEFAULT_PRIORITY_KEY, now);
+                    let spooled = task.as_ref().filter(|queued| queued.spooled);
+                    let taken_age =
+                        spooled.map(|queued| now.saturating_duration_since(queued.added));
+                    let starting = spooled.map(|queued| {
                         scaling.starting.push(queued.added);
                         Starting {
                             queue: Arc::clone(&queue),
                             added: queued.added,
                         }
                     });
-                    let (backlog, oldest) = backlog_of(&entries, &scaling);
-                    let matched = Matched {
-                        id: id.clone(),
-                        queue: Arc::clone(&queue),
-                        at: now,
-                        retried_at: retry.then_some(began),
-                        backlog,
-                        oldest,
-                        added_rate: scaling.added.per_second(now),
-                        dispatched_rate: scaling.dispatched.per_second(now),
-                    };
-                    Some((task, query, starting, matched))
+                    Some((task, query, starting, now, taken_age))
                 }
             };
-            if let Some((task, query, starting, matched)) = taken {
-                self.file_match(matched);
+            if let Some((task, query, starting, at, taken_age)) = taken {
+                poller_scaling::record_poll_match(began, at, taken_age);
                 return match (task, query) {
                     (Some(queued), _) => Some(Popped::Task(queued, starting)),
                     (None, query) => query.map(Popped::Query),
@@ -2031,19 +1832,11 @@ impl FastPath {
             queue.task_queue.0.clone(),
             TaskKind::Workflow,
         );
-        let mut retry = false;
         loop {
-            let popped = self
-                .matching
-                .pop(&id, deadline, include_queries, retry)
-                .await;
-            retry = true;
+            let popped = self.matching.pop(&id, deadline, include_queries).await;
             // Held until the start ends: the task is backlog until then.
             let (queued, _starting) = match popped {
-                None => {
-                    self.matching.forget_match();
-                    return Ok(None);
-                }
+                None => return Ok(None),
                 Some(Popped::Query(task)) => {
                     return Ok(Some(WorkflowActivation::QueryTask(*task)));
                 }
@@ -2066,10 +1859,7 @@ impl FastPath {
             match started {
                 Ok(Some(task)) => return Ok(Some(WorkflowActivation::WorkflowTask(task))),
                 Ok(None) => {}
-                Err(error) => {
-                    self.matching.forget_match();
-                    return Err(error);
-                }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -3292,13 +3082,10 @@ impl FastPath {
             queue.task_queue.0.clone(),
             TaskKind::Activity,
         );
-        let mut retry = false;
         loop {
-            let popped = self.matching.pop(&id, deadline, false, retry).await;
-            retry = true;
+            let popped = self.matching.pop(&id, deadline, false).await;
             // Held until the start ends: the task is backlog until then.
             let Some(Popped::Task(queued, _starting)) = popped else {
-                self.matching.forget_match();
                 return Ok(None);
             };
             let (fast, id, queue, identity) = (
@@ -3318,10 +3105,7 @@ impl FastPath {
             match started {
                 Ok(Some(task)) => return Ok(Some(task)),
                 Ok(None) => {}
-                Err(error) => {
-                    self.matching.forget_match();
-                    return Err(error);
-                }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -3487,15 +3271,18 @@ impl FastPath {
     }
 
     /// The poller-scaling decision for a poll on `queue` that returned a task
-    /// or query: the decision v1.31.0 attaches to its response
-    /// (`PollerScalingDecision`), made from what the poll's match saw. See
-    /// [`Matching::scaling_decision`]. Asked from any task but the one that ran
-    /// the poll, it is no decision.
+    /// or query, made from what its match recorded: the decision v1.31.0
+    /// attaches to its response (`PollerScalingDecision`). See
+    /// [`Matching::scaling_decision`]. A worker's `sticky` queue never takes
+    /// the root's rate rule; the fast path does not partition a normal queue,
+    /// so its one queue holds the root's view.
     pub fn poller_scaling_decision(
         &self,
         queue: &QueueKey,
+        matched: &PollMatch,
         poll_started: tokio::time::Instant,
         recent_pollers: usize,
+        sticky: bool,
     ) -> Option<i32> {
         self.matching.scaling_decision(
             &(
@@ -3503,9 +3290,20 @@ impl FastPath {
                 queue.task_queue.0.clone(),
                 queue.task_kind,
             ),
+            matched,
             poll_started,
             recent_pollers,
+            !sticky,
         )
+    }
+
+    /// `queue`'s add and dispatch rates now, for `DescribeTaskQueue`.
+    pub fn task_queue_rates(&self, queue: &QueueKey) -> TaskRates {
+        self.matching.rates(&(
+            queue.namespace_id,
+            queue.task_queue.0.clone(),
+            queue.task_kind,
+        ))
     }
 
     /// `queue`'s backlog for `DescribeTaskQueue`.
@@ -4771,6 +4569,9 @@ fn started_activity_task(
 }
 #[cfg(test)]
 mod scaling_tests {
+    use poller_scaling::{SCALING_BACKLOG_AGE, SCALING_WAIT_TIME};
+    use tokeira_runtime::scope_poll_match;
+
     use super::*;
 
     fn queue_id() -> QueueId {
@@ -4788,32 +4589,32 @@ mod scaling_tests {
         tokio::time::Instant::now() + Duration::from_secs(60)
     }
 
-    /// Run `poll` on a task of its own, as the edge runs each poll.
-    async fn on_task<T: Send + 'static>(poll: impl Future<Output = T> + Send + 'static) -> T {
-        tokio::spawn(poll).await.expect("poll task failed")
-    }
-
     async fn polls_waiting(matching: &Matching, id: &QueueId, polls: usize) {
         while matching.queue(id).waiting.load(Ordering::Relaxed) < polls {
             tokio::task::yield_now().await;
         }
     }
 
+    /// Take from queue `id` as a poll does, returning the match it recorded.
+    async fn take(matching: &Matching, id: &QueueId) -> PollMatch {
+        let (popped, matched) = scope_poll_match(None, matching.pop(id, far(), false)).await;
+        assert!(popped.is_some(), "expected a take");
+        matched.expect("a take records its match")
+    }
+
     // A poll that waited a second or more is told to drop a poller.
     #[tokio::test(start_paused = true)]
     async fn a_poll_that_waited_a_second_drops_a_poller() {
-        let matching = Arc::new(Matching::default());
+        let matching = Matching::default();
         let id = queue_id();
         let poll_started = tokio::time::Instant::now();
         tokio::time::advance(SCALING_WAIT_TIME).await;
         matching.push(&id, entry(1));
-        let (m, i) = (Arc::clone(&matching), id.clone());
-        let decision = on_task(async move {
-            m.pop(&i, far(), false, false).await;
-            m.scaling_decision(&i, poll_started, 1)
-        })
-        .await;
-        assert_eq!(decision, Some(-1));
+        let matched = take(&matching, &id).await;
+        assert_eq!(
+            matching.scaling_decision(&id, &matched, poll_started, 1, true),
+            Some(-1)
+        );
     }
 
     // v1.31.0 hands a task to a poll already waiting, and such a task is never
@@ -4825,102 +4626,120 @@ mod scaling_tests {
         let poll_started = tokio::time::Instant::now();
         let (m, i) = (Arc::clone(&matching), id.clone());
         let poll = tokio::spawn(async move {
-            let popped = m.pop(&i, far(), false, false).await;
+            let (popped, matched) = scope_poll_match(None, m.pop(&i, far(), false)).await;
             let starting = match popped {
                 Some(Popped::Task(_, starting)) => starting.is_some(),
                 other => panic!("expected a task, got {other:?}"),
             };
-            (starting, m.scaling_decision(&i, poll_started, 1))
+            let matched = matched.expect("a take records its match");
+            (
+                starting,
+                matched,
+                m.scaling_decision(&i, &matched, poll_started, 1, true),
+            )
         });
         polls_waiting(&matching, &id, 1).await;
         tokio::time::advance(Duration::from_millis(10)).await;
         matching.push(&id, entry(1));
         assert_eq!(matching.backlog(&id).count, 0);
-        let (starting, decision) = poll.await.expect("poll task failed");
+        let (starting, matched, decision) = poll.await.expect("poll task failed");
         assert!(!starting);
+        assert_eq!(matched.taken_age, None);
         assert_eq!(decision, None);
     }
 
-    // A task no poll was waiting for is backlog until its start ends, so the
-    // match that takes it still sees it, as v1.31.0's does.
+    // A task no poll was waiting for is backlog until its start ends, and the
+    // poll that took it still counts it when it is decided, as v1.31.0's match
+    // does.
     #[tokio::test(start_paused = true)]
     async fn a_backlog_task_counts_until_its_start_ends() {
-        let matching = Arc::new(Matching::default());
+        let matching = Matching::default();
         let id = queue_id();
+        let poll_started = tokio::time::Instant::now();
         matching.push(&id, entry(1));
         tokio::time::advance(SCALING_BACKLOG_AGE + Duration::from_millis(50)).await;
-        let (m, i) = (Arc::clone(&matching), id.clone());
-        let (while_starting, after, decision) = on_task(async move {
-            let starting = match m.pop(&i, far(), false, false).await {
-                Some(Popped::Task(_, starting)) => starting,
-                other => panic!("expected a task, got {other:?}"),
-            };
-            assert!(starting.is_some());
-            let while_starting = m.backlog(&i);
-            drop(starting);
-            let after = m.backlog(&i).count;
-            let decision = m.scaling_decision(&i, tokio::time::Instant::now(), 1);
-            (while_starting, after, decision)
-        })
-        .await;
+        let (popped, matched) = scope_poll_match(None, matching.pop(&id, far(), false)).await;
+        let starting = match popped {
+            Some(Popped::Task(_, starting)) => starting,
+            other => panic!("expected a task, got {other:?}"),
+        };
+        assert!(starting.is_some());
+        let while_starting = matching.backlog(&id);
+        drop(starting);
         assert_eq!(while_starting.count, 1);
         assert!(while_starting.oldest_age > SCALING_BACKLOG_AGE);
-        assert_eq!(after, 0);
-        assert_eq!(decision, Some(1));
+        assert_eq!(matching.backlog(&id).count, 0);
+        let matched = matched.expect("a take records its match");
+        // Not the root: the aged task alone adds the poller.
+        assert_eq!(
+            matching.scaling_decision(&id, &matched, poll_started, 1, false),
+            Some(1)
+        );
     }
 
     // Tasks added more than 1.2 times as fast as they are dispatched add a
-    // poller, however young the backlog.
+    // poller to the root, however young the backlog.
     #[tokio::test(start_paused = true)]
     async fn tasks_added_faster_than_dispatched_add_a_poller() {
-        let matching = Arc::new(Matching::default());
+        let matching = Matching::default();
         let id = queue_id();
         for n in 0..3 {
             matching.push(&id, entry(n));
         }
         tokio::time::advance(Duration::from_millis(10)).await;
-        let (m, i) = (Arc::clone(&matching), id.clone());
-        let decision = on_task(async move {
-            m.pop(&i, far(), false, false).await;
-            m.scaling_decision(&i, tokio::time::Instant::now(), 1)
-        })
-        .await;
-        assert_eq!(decision, Some(1));
+        let poll_started = tokio::time::Instant::now();
+        let matched = take(&matching, &id).await;
+        assert_eq!(
+            matching.scaling_decision(&id, &matched, poll_started, 1, true),
+            Some(1)
+        );
+    }
+
+    // A worker's sticky queue is never the root, so its rates add no poller.
+    #[tokio::test(start_paused = true)]
+    async fn a_sticky_queue_never_scales_on_its_rates() {
+        let matching = Matching::default();
+        let id = queue_id();
+        for n in 0..3 {
+            matching.push(&id, entry(n));
+        }
+        tokio::time::advance(Duration::from_millis(10)).await;
+        let poll_started = tokio::time::Instant::now();
+        let matched = take(&matching, &id).await;
+        assert_eq!(
+            matching.scaling_decision(&id, &matched, poll_started, 1, false),
+            None
+        );
     }
 
     // The limiter grants ten decisions a second at one poller, a decision
     // costs less as pollers rise, and a long wait is never limited.
     #[tokio::test(start_paused = true)]
     async fn the_limiter_spaces_decisions_by_pollers() {
-        let matching = Arc::new(Matching::default());
+        let matching = Matching::default();
         let id = queue_id();
         for n in 0..24 {
             matching.push(&id, entry(n));
         }
         tokio::time::advance(SCALING_BACKLOG_AGE * 2).await;
-        let (m, i) = (Arc::clone(&matching), id.clone());
-        let decisions = on_task(async move {
-            let decide = async |pollers: usize, poll_started: tokio::time::Instant| {
-                m.pop(&i, far(), false, false).await;
-                m.scaling_decision(&i, poll_started, pollers)
-            };
-            let now = tokio::time::Instant::now;
-            let mut decisions = Vec::new();
-            for _ in 0..11 {
-                decisions.push(decide(1, now()).await);
-            }
-            decisions.push(decide(1, now() - SCALING_WAIT_TIME).await);
-            // 155 ms refills 1.55 decisions at one poller: one, then none;
-            // the rest pays for five at ten pollers.
-            tokio::time::advance(Duration::from_millis(155)).await;
+        let decide = async |pollers: usize, poll_started: tokio::time::Instant| {
+            let matched = take(&matching, &id).await;
+            matching.scaling_decision(&id, &matched, poll_started, pollers, true)
+        };
+        let now = tokio::time::Instant::now;
+        let mut decisions = Vec::new();
+        for _ in 0..11 {
             decisions.push(decide(1, now()).await);
-            decisions.push(decide(1, now()).await);
-            for _ in 0..6 {
-                decisions.push(decide(10, now()).await);
-            }
-            decisions
-        })
-        .await;
+        }
+        decisions.push(decide(1, now() - SCALING_WAIT_TIME).await);
+        // 155 ms refills 1.55 decisions at one poller: one, then none; the rest
+        // pays for five at ten pollers.
+        tokio::time::advance(Duration::from_millis(155)).await;
+        decisions.push(decide(1, now()).await);
+        decisions.push(decide(1, now()).await);
+        for _ in 0..6 {
+            decisions.push(decide(10, now()).await);
+        }
         let mut expected = vec![Some(1); 10];
         expected.extend([None, Some(-1), Some(1), None]);
         expected.extend([Some(1); 5]);
@@ -4932,21 +4751,34 @@ mod scaling_tests {
     // stale task does not count.
     #[tokio::test(start_paused = true)]
     async fn a_stale_task_restarts_the_wait() {
-        let matching = Arc::new(Matching::default());
+        let matching = Matching::default();
         let id = queue_id();
         let poll_started = tokio::time::Instant::now();
         tokio::time::advance(Duration::from_millis(900)).await;
         matching.push(&id, entry(1));
         matching.push(&id, entry(2));
-        let (m, i) = (Arc::clone(&matching), id.clone());
-        let decision = on_task(async move {
-            m.pop(&i, far(), false, false).await;
-            tokio::time::advance(Duration::from_millis(200)).await;
-            m.pop(&i, far(), false, true).await;
-            m.scaling_decision(&i, poll_started, 1)
+        let ((), matched) = scope_poll_match(None, async {
+            matching.pop(&id, far(), false).await;
+            tokio::time::advance(Duration::from_millis(150)).await;
+            matching.pop(&id, far(), false).await;
         })
         .await;
-        assert_eq!(decision, None);
+        let matched = matched.expect("a take records its match");
+        assert_eq!(
+            matching.scaling_decision(&id, &matched, poll_started, 1, true),
+            None
+        );
+    }
+
+    // A poll that takes nothing records no match, so it has nothing to decide.
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_that_takes_nothing_records_no_match() {
+        let matching = Matching::default();
+        let id = queue_id();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
+        let (popped, matched) = scope_poll_match(None, matching.pop(&id, deadline, false)).await;
+        assert!(popped.is_none());
+        assert!(matched.is_none());
     }
 
     // A poll that leaves before taking the task it was woken for leaves it
@@ -4957,7 +4789,7 @@ mod scaling_tests {
         let id = queue_id();
         let (m, i) = (Arc::clone(&matching), id.clone());
         let poll = tokio::spawn(async move {
-            m.pop(&i, far(), false, false).await;
+            m.pop(&i, far(), false).await;
         });
         polls_waiting(&matching, &id, 1).await;
         matching.push(&id, entry(1));
@@ -4975,7 +4807,7 @@ mod scaling_tests {
         let id = queue_id();
         let (m, i) = (Arc::clone(&matching), id.clone());
         let poll = tokio::spawn(async move {
-            let queued = match m.pop(&i, far(), false, false).await {
+            let queued = match m.pop(&i, far(), false).await {
                 Some(Popped::Task(queued, None)) => queued,
                 other => panic!("expected a task handed over, got {other:?}"),
             };
@@ -4990,28 +4822,19 @@ mod scaling_tests {
         assert_eq!(backlog.oldest_age, Duration::from_millis(300));
     }
 
-    // A match is decided only for the task that ran its poll, and only for its
-    // queue.
+    // A queue's rates count what was added and what polls took.
     #[tokio::test(start_paused = true)]
-    async fn a_match_is_decided_only_for_its_own_poll() {
-        let matching = Arc::new(Matching::default());
-        let (id, other) = (queue_id(), queue_id());
-        let started = tokio::time::Instant::now() - SCALING_WAIT_TIME;
-        matching.push(&id, entry(1));
-        matching.push(&id, entry(2));
-        let (m, i) = (Arc::clone(&matching), id.clone());
-        on_task(async move { m.pop(&i, far(), false, false).await }).await;
-        let (m, i) = (Arc::clone(&matching), id.clone());
-        assert_eq!(
-            on_task(async move { m.scaling_decision(&i, started, 1) }).await,
-            None
-        );
-        let (m, i) = (Arc::clone(&matching), id.clone());
-        let decision = on_task(async move {
-            m.pop(&i, far(), false, false).await;
-            m.scaling_decision(&other, started, 1)
-        })
-        .await;
-        assert_eq!(decision, None);
+    async fn rates_count_adds_and_takes() {
+        let matching = Matching::default();
+        let id = queue_id();
+        assert_eq!(matching.rates(&id), TaskRates::default());
+        for n in 0..3 {
+            matching.push(&id, entry(n));
+        }
+        take(&matching, &id).await;
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let rates = matching.rates(&id);
+        assert!(rates.add > rates.dispatch);
+        assert!(rates.dispatch > 0.0);
     }
 }

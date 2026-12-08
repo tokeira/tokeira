@@ -314,21 +314,24 @@ impl WorkflowRuntimeApi for FastPathRuntime {
     async fn workflow_poller_scaling_decision(
         &self,
         queue: &QueueKey,
+        matched: &tokeira_runtime::PollMatch,
         poll_started: tokio::time::Instant,
         recent_pollers: usize,
+        sticky: bool,
     ) -> Option<i32> {
         self.backend
-            .poller_scaling_decision(queue, poll_started, recent_pollers)
+            .poller_scaling_decision(queue, matched, poll_started, recent_pollers, sticky)
     }
 
     async fn activity_poller_scaling_decision(
         &self,
         queue: &QueueKey,
+        matched: &tokeira_runtime::PollMatch,
         poll_started: tokio::time::Instant,
         recent_pollers: usize,
     ) -> Option<i32> {
         self.backend
-            .poller_scaling_decision(queue, poll_started, recent_pollers)
+            .poller_scaling_decision(queue, matched, poll_started, recent_pollers, false)
     }
 
     async fn task_queue_backlog_stats(
@@ -975,16 +978,30 @@ impl WorkflowRuntimeApi for RoutedRuntime {
     async fn workflow_poller_scaling_decision(
         &self,
         queue: &tokeira_types::QueueKey,
+        matched: &tokeira_runtime::PollMatch,
         poll_started: tokio::time::Instant,
         recent_pollers: usize,
+        sticky: bool,
     ) -> Option<i32> {
         if self.namespace(queue.namespace_id) {
             self.fast
-                .workflow_poller_scaling_decision(queue, poll_started, recent_pollers)
+                .workflow_poller_scaling_decision(
+                    queue,
+                    matched,
+                    poll_started,
+                    recent_pollers,
+                    sticky,
+                )
                 .await
         } else {
             self.existing
-                .workflow_poller_scaling_decision(queue, poll_started, recent_pollers)
+                .workflow_poller_scaling_decision(
+                    queue,
+                    matched,
+                    poll_started,
+                    recent_pollers,
+                    sticky,
+                )
                 .await
         }
     }
@@ -1146,16 +1163,17 @@ impl WorkflowRuntimeApi for RoutedRuntime {
     async fn activity_poller_scaling_decision(
         &self,
         queue: &tokeira_types::QueueKey,
+        matched: &tokeira_runtime::PollMatch,
         poll_started: tokio::time::Instant,
         recent_pollers: usize,
     ) -> Option<i32> {
         if self.namespace(queue.namespace_id) {
             self.fast
-                .activity_poller_scaling_decision(queue, poll_started, recent_pollers)
+                .activity_poller_scaling_decision(queue, matched, poll_started, recent_pollers)
                 .await
         } else {
             self.existing
-                .activity_poller_scaling_decision(queue, poll_started, recent_pollers)
+                .activity_poller_scaling_decision(queue, matched, poll_started, recent_pollers)
                 .await
         }
     }

@@ -236,17 +236,19 @@ impl WorkflowRuntimeApi for FastPathRuntime {
         req: WorkflowTaskCompletedRequest,
     ) -> Result<WorkflowMutationOutcome> {
         let started_event_id = req.token.started_event_id;
-        let state = self
+        let (state, workflow_task) = self
             .detached(move |fast| async move { fast.complete_workflow_task(req).await })
             .await?;
         let mut result = outcome(&state);
         // What the existing adapter derives from the committed image, with no
-        // inline successor and no eager activities (both stripped). No quiescent
-        // state either: given one, the edge releases held queries to the
-        // existing runtime's matching, which fast-path workers never poll. The
-        // fast path has released them already (`FastPath::complete_workflow_task`).
+        // eager activities (stripped). The inline task, when the completion
+        // started one, goes back as the existing runtime returns it; the edge
+        // renders it and attaches its updates and held queries. No quiescent
+        // state: given one, the edge releases held queries to the existing
+        // runtime's matching, which fast-path workers never poll. The fast path
+        // has released them already (`FastPath::complete_workflow_task`).
         result.completion = Some(Box::new(WorkflowCompletionDetails {
-            workflow_task: None,
+            workflow_task,
             activity_tasks: Vec::new(),
             quiescent_state: None,
             reset_history_event_id: if state.previous_started_event_id < started_event_id {

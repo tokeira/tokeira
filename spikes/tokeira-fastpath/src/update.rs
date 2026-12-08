@@ -21,7 +21,21 @@
 //! another sequence, on which the entry counts as unsent again, so nothing has to
 //! clear a flag when a task ends (the existing runtime clears its flags from the
 //! lane's post-commit hook, which pure CHASM tasks such as a workflow-task
-//! timeout do not pass through here).
+//! timeout do not pass through here). Every such follow-up is a retried attempt,
+//! which v1.31.0 sends its updates again on anyway (`includeAlreadySent`).
+//!
+//! **A heartbeat keeps an update sent.** A heartbeat completion leaves the
+//! updates the worker neither accepted nor rejected with that worker, and in
+//! v1.31.0 a sent update never goes back to admitted, so the heartbeat's next
+//! task does not carry it again (`update.go:411-430` @ v1.31.0); the worker
+//! answers it on a later task. [`UpdateRegistry::keep_across_heartbeat`] marks
+//! such an entry as sent on every task from its own on, until a retried attempt
+//! sends it again.
+//!
+//! Per task, not one flag per run, because a completion settles its updates
+//! after its commit, and by then the next task may already be started with new
+//! updates on it: a run-wide flag would let one task's settlement take the
+//! next task's updates with it.
 
 use std::{
     collections::HashMap,
@@ -105,8 +119,22 @@ struct Entry {
     admitted_seq: u64,
     /// The workflow task (its logical sequence) the request was last sent on.
     sent_on: Option<u64>,
+    /// Whether a heartbeat left the request with the worker, so it counts as
+    /// sent on every task from `sent_on` on (module documentation).
+    kept: bool,
     accepted: bool,
     waiters: Vec<Waiter>,
+}
+
+impl Entry {
+    /// Whether the worker holding workflow task `logical_seq` holds this
+    /// request, unanswered.
+    fn sent_for(&self, logical_seq: u64) -> bool {
+        !self.accepted
+            && self
+                .sent_on
+                .is_some_and(|sent| sent == logical_seq || (self.kept && sent < logical_seq))
+    }
 }
 
 /// See the module documentation.
@@ -150,6 +178,7 @@ impl UpdateRegistry {
                 request_bytes,
                 admitted_seq: self.next_seq.fetch_add(1, Ordering::Relaxed),
                 sent_on: None,
+                kept: false,
                 accepted: false,
                 waiters: vec![Waiter { policy, tx }],
             },
@@ -216,9 +245,9 @@ impl UpdateRegistry {
     }
 
     /// The requests to send on workflow task `logical_seq`, in admission order,
-    /// marked as sent on it: those not accepted and not yet sent on this task,
-    /// or with `include_sent` those already sent on it too (a retried attempt
-    /// resends, `update.go:404-540` @ v1.31.0).
+    /// marked as sent on it: those not accepted and not yet sent for this task
+    /// (on it, or kept across a heartbeat before it), or with `include_sent`
+    /// those too (a retried attempt resends, `update.go:404-540` @ v1.31.0).
     pub fn take_to_send(
         &self,
         run_key: RunKey,
@@ -229,12 +258,11 @@ impl UpdateRegistry {
         let mut chosen: Vec<_> = entries
             .iter_mut()
             .filter(|((run, _), entry)| {
-                *run == run_key
-                    && !entry.accepted
-                    && (include_sent || entry.sent_on != Some(logical_seq))
+                *run == run_key && !entry.accepted && (include_sent || !entry.sent_for(logical_seq))
             })
             .map(|((_, id), entry)| {
                 entry.sent_on = Some(logical_seq);
+                entry.kept = false;
                 (
                     entry.admitted_seq,
                     PendingUpdateTransport {
@@ -250,15 +278,31 @@ impl UpdateRegistry {
         chosen.into_iter().map(|(_, transport)| transport).collect()
     }
 
+    /// Keep the updates sent on workflow task `logical_seq` and not answered
+    /// with the worker across that task's heartbeat completion, so the tasks
+    /// that follow count them as sent (module documentation).
+    ///
+    /// Called before the heartbeat commits: once it commits, its next task can
+    /// be polled and decorated at once, and a mark made after that would come
+    /// too late. Marking early is safe either way. If the server fails the
+    /// completion, [`Self::abort_sent`] clears the mark with the rest; if the
+    /// completion is refused for a task that ended, the task that replaces it
+    /// is a retried attempt, which sends everything again.
+    pub fn keep_across_heartbeat(&self, run_key: RunKey, logical_seq: u64) {
+        for ((run, _), entry) in self.entries().iter_mut() {
+            if *run == run_key && entry.sent_for(logical_seq) {
+                entry.kept = true;
+            }
+        }
+    }
+
     /// The updates sent on workflow task `logical_seq` and not accepted: what a
     /// completion of that task delivered, which the kernel prunes from the run's
     /// admitted set (`WorkflowTaskCompletedRequest::delivered_update_ids`).
     pub fn delivered_on(&self, run_key: RunKey, logical_seq: u64) -> Vec<String> {
         self.entries()
             .iter()
-            .filter(|((run, _), entry)| {
-                *run == run_key && !entry.accepted && entry.sent_on == Some(logical_seq)
-            })
+            .filter(|((run, _), entry)| *run == run_key && entry.sent_for(logical_seq))
             .map(|((_, id), _)| id.clone())
             .collect()
     }
@@ -293,11 +337,10 @@ impl UpdateRegistry {
             let mut entries = self.entries();
             entries
                 .iter_mut()
-                .filter(|((run, _), entry)| {
-                    *run == run_key && !entry.accepted && entry.sent_on == Some(logical_seq)
-                })
+                .filter(|((run, _), entry)| *run == run_key && entry.sent_for(logical_seq))
                 .flat_map(|(_, entry)| {
                     entry.sent_on = None;
+                    entry.kept = false;
                     entry.waiters.drain(..)
                 })
                 .collect()
@@ -312,9 +355,7 @@ impl UpdateRegistry {
             let mut entries = self.entries();
             let ids: Vec<_> = entries
                 .iter()
-                .filter(|((run, _), entry)| {
-                    *run == run_key && !entry.accepted && entry.sent_on == Some(logical_seq)
-                })
+                .filter(|((run, _), entry)| *run == run_key && entry.sent_for(logical_seq))
                 .map(|(key, _)| key.clone())
                 .collect();
             ids.into_iter()
@@ -452,4 +493,64 @@ fn continues_into_successor(events: &[HistoryEvent]) -> bool {
         } => new_execution_run_id.is_some(),
         _ => false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use tokeira_types::{NamespaceId, RunId, Uuid, WorkflowId};
+
+    use super::*;
+
+    fn run() -> RunKey {
+        RunKey::derive(
+            NamespaceId(Uuid::from_u128(1)),
+            &WorkflowId("w".into()),
+            RunId(Uuid::from_u128(2)),
+        )
+    }
+
+    fn registry_with_one_update() -> UpdateRegistry {
+        let registry = UpdateRegistry::default();
+        let (tx, _rx) = oneshot::channel();
+        registry.register(
+            run(),
+            "u1",
+            "set".into(),
+            Payloads::default(),
+            "client".into(),
+            0,
+            UpdateWaitPolicy::Completed,
+            tx,
+        );
+        registry
+    }
+
+    fn ids(sent: Vec<PendingUpdateTransport>) -> Vec<String> {
+        sent.into_iter().map(|update| update.update_id).collect()
+    }
+
+    // An update a heartbeat left with the worker is sent on none of the tasks
+    // that follow, yet counts as delivered on them, until a retried attempt
+    // sends it again (`update.go:411-430` @ v1.31.0).
+    #[test]
+    fn a_heartbeat_keeps_an_update_sent_until_a_retry() {
+        let registry = registry_with_one_update();
+        assert_eq!(ids(registry.take_to_send(run(), 1, false)), ["u1"]);
+        registry.keep_across_heartbeat(run(), 1);
+        assert!(registry.take_to_send(run(), 2, false).is_empty());
+        assert_eq!(registry.delivered_on(run(), 2), ["u1"]);
+        assert!(registry.take_to_send(run(), 3, false).is_empty());
+        assert_eq!(ids(registry.take_to_send(run(), 3, true)), ["u1"]);
+        assert_eq!(registry.delivered_on(run(), 3), ["u1"]);
+        assert!(registry.delivered_on(run(), 4).is_empty());
+    }
+
+    // Without a heartbeat an update counts on the task it was sent on only.
+    #[test]
+    fn without_a_heartbeat_an_update_counts_on_its_own_task_only() {
+        let registry = registry_with_one_update();
+        assert_eq!(ids(registry.take_to_send(run(), 1, false)), ["u1"]);
+        assert!(registry.delivered_on(run(), 2).is_empty());
+        assert_eq!(ids(registry.take_to_send(run(), 2, false)), ["u1"]);
+    }
 }

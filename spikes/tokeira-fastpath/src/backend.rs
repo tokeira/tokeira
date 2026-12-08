@@ -14,14 +14,19 @@
 //! entry that is stale (its task already started, or superseded); starting it is
 //! a fenced transition the kernel refuses, and the poll moves on.
 //!
-//! **What the fast path strips.** A completion's sticky attributes, its eager
-//! activity starts and its inline successor request, and a start's eager
-//! execution, are dropped before the kernel sees them, so every workflow task and
-//! activity goes through dispatch and the worker always gets full history. Eager
-//! activity execution is off by default in v1.31.0
+//! **What the fast path strips.** A completion's sticky attributes and its eager
+//! activity starts, and a start's eager execution, are dropped before the kernel
+//! sees them, so every activity, and every workflow task but an inline one, goes
+//! through dispatch, and a polled workflow task always carries full history.
+//! Eager activity execution is off by default in v1.31.0
 //! (`system.enableActivityEagerExecution`); stripping sticky affinity is a
 //! deliberate deviation, recorded in the crate README. With nothing ever on a
 //! sticky queue, a sticky poll is served from its normal queue (see the route).
+//!
+//! **The inline workflow task is kept.** A completion that asks for its
+//! successor (`ReturnNewWorkflowTask`) gets it started in the same transition
+//! and returned in the completion's response, never through matching
+//! ([`FastPath::complete_workflow_task`]).
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -42,14 +47,15 @@ use tokeira_chasm::{
 use tokeira_edge::HistoryWaitRegistry;
 use tokeira_kernel::{
     ActivityResolution, ActivityResolvedRequest, ActivityStartMode, ActivityStartRequest,
-    CallbackSpec, CancelRequest, Command, ContinueAsNewAdvicePolicy, CronContinuation, DispatchOp,
-    FieldChange, HistoryEvent, HistoryEventKind, Reject, RetryContinuation, SignalRequest,
-    StartAndUpdateRequest, StartRequest, StartWorkflowTaskRequest,
-    TerminateOnWorkflowTaskFailedRequest, TerminateRequest, UpdateEventOutcome,
-    UpdateExecutionOptionsRequest, UpdateProtocolBody, UpdateRequest, VersioningOverrideChange,
-    WORKFLOW_START_DELAY_TIMER_ID, WorkflowCommand, WorkflowIdConflictPolicy,
-    WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest, WorkflowTaskFailedCause,
-    WorkflowTaskFailedRequest, limits::FAIL_UPDATE_WORKFLOW_TASK_ATTEMPT, merge_priority,
+    CallbackSpec, CancelRequest, Command, CompletionWorkflowTaskStart, ContinueAsNewAdvicePolicy,
+    CronContinuation, DispatchOp, FieldChange, HistoryEvent, HistoryEventKind, Reject,
+    RetryContinuation, SignalRequest, StartAndUpdateRequest, StartRequest,
+    StartWorkflowTaskRequest, TerminateOnWorkflowTaskFailedRequest, TerminateRequest,
+    UpdateEventOutcome, UpdateExecutionOptionsRequest, UpdateProtocolBody, UpdateRequest,
+    VersioningOverrideChange, WORKFLOW_START_DELAY_TIMER_ID, WorkflowCommand,
+    WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest,
+    WorkflowTaskFailedCause, WorkflowTaskFailedRequest, limits::FAIL_UPDATE_WORKFLOW_TASK_ATTEMPT,
+    merge_priority,
 };
 use tokeira_runtime::{
     ActivityHeartbeatOutcome, ActivityTaskNotFound, ActivityTokenResolutionError, BufferedQuery,
@@ -68,9 +74,10 @@ use tokeira_runtime::{
 };
 use tokeira_storage::ChasmNodeRepository;
 use tokeira_types::{
-    ActivityTaskToken, EventPrincipal, ExecutionRef, ExecutionStatus, LogicalTaskSeq, NamespaceId,
-    Payload, Payloads, QueueKey, RequestContext, RunId, RunKey, ShardEpoch, TaskKind, Uuid,
-    WorkerIdentity, WorkerTaskClass, WorkerTaskOrigin, WorkflowId, WorkflowTaskToken,
+    ActivityTaskToken, BuildId, DeploymentId, EventPrincipal, ExecutionRef, ExecutionStatus,
+    LogicalTaskSeq, NamespaceId, Payload, Payloads, QueueKey, RequestContext, RunId, RunKey,
+    ShardEpoch, TaskKind, Uuid, WorkerIdentity, WorkerTaskClass, WorkerTaskOrigin, WorkflowId,
+    WorkflowTaskToken,
 };
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -962,6 +969,15 @@ impl FastPath {
                             &update.update_id,
                         );
                     }
+                    // An inline task's continue-as-new advice reads the history
+                    // size before this completion, as a polled start's does
+                    // (`start_polled_workflow_task`): read under the same lock
+                    // as the commit, so no event can land in between.
+                    if let Some(inline) = inline_start(&mut command) {
+                        inline.history_size_bytes =
+                            i64::try_from(c.history_bytes().map_err(WorkflowError::Chasm)?)
+                                .unwrap_or(i64::MAX);
+                    }
                     // The closure may run again on a retry, so it only reads the
                     // registry; what changes it waits for the commit below.
                     // Boxed: a `Transition` is about 17 KiB, and debug builds
@@ -1423,18 +1439,32 @@ impl FastPath {
         }
     }
 
-    /// Complete a started workflow task.
+    /// Complete a started workflow task: the committed state, and the workflow
+    /// task the completion started inline when it asked for one.
+    ///
+    /// The kernel decides whether the successor starts inline, as v1.31.0 does
+    /// (`bypassTaskGeneration`, `respondworkflowtaskcompleted/api.go:512-604` @
+    /// v1.31.0): only when the completion asked, failed no command, and its
+    /// worker may take the task. An inline task is started in the completion's
+    /// own transition with no dispatch, so no poller can also take it; the
+    /// worker that asked holds it from the response on.
     pub async fn complete_workflow_task(
         &self,
         mut req: WorkflowTaskCompletedRequest,
-    ) -> Result<WorkflowState> {
+    ) -> Result<(WorkflowState, Option<StartedWorkflowTask>)> {
         let run_key = req.token.run_key;
         let key = self.key_of(run_key)?;
         refuse_terminate_if_running(&req.commands)?;
         self.refuse_foreign_targets(&req.commands)?;
         req.sticky = None;
         req.eager_activities = Default::default();
-        req.inline_workflow_task = None;
+        if let Some(inline) = &mut req.inline_workflow_task {
+            // The policy every start on the fast path uses
+            // (`start_polled_workflow_task`). The history size is read inside
+            // the transition (`apply_unless`).
+            inline.advice_policy = ContinueAsNewAdvicePolicy::V1_31_0;
+        }
+        let inline_requested = req.inline_workflow_task.is_some();
         let token = req.token.clone();
         let identity = req.identity.clone();
         let failure_request = req.request.clone();
@@ -1445,6 +1475,12 @@ impl FastPath {
         // neither accepted nor rejected from the run's admitted set, so the next
         // task does not carry them again.
         req.delivered_update_ids = self.updates.delivered_on(run_key, task);
+        // A heartbeat leaves the updates it was sent with the worker: its next
+        // task must not carry them again. Marked before the commit, which can
+        // make that task pollable (`UpdateRegistry::keep_across_heartbeat`).
+        if heartbeat {
+            self.updates.keep_across_heartbeat(run_key, task);
+        }
         // A rejection writes no event, so nothing after the commit can find its
         // waiters. Claim them now, so that a close in this same completion
         // cannot abort them first, and tell them once the completion is durable
@@ -1514,8 +1550,17 @@ impl FastPath {
         if !heartbeat && state.closed_at.is_none() {
             self.updates.reject_unprocessed(run_key, task);
         }
+        // With an inline task the run is not quiescent, so this releases
+        // nothing: its held queries ride the inline task's response, which the
+        // edge decorates from the same buffer (`handleBufferedQueries`,
+        // `respondworkflowtaskcompleted/api.go:936-1010` @ v1.31.0).
         self.release_queries(&state);
-        Ok(state)
+        let workflow_task = if inline_requested {
+            inline_workflow_task(&state, LogicalTaskSeq(task), identity)?
+        } else {
+            None
+        };
+        Ok((state, workflow_task))
     }
 
     /// The kernel command for a workflow task completion: plain, or carrying
@@ -3385,8 +3430,63 @@ fn scheduled_event(
         })
 }
 
-/// The runtime's `started_workflow_task` (`runtime/workflow_task.rs`), never a
-/// sticky match: the fast path strips sticky affinity.
+/// The inline successor request a workflow-task completion carries, whatever
+/// continuation it is wrapped in.
+fn inline_start(command: &mut Command) -> Option<&mut CompletionWorkflowTaskStart> {
+    match command {
+        Command::WorkflowTaskCompleted(request)
+        | Command::WorkflowTaskCompletedWithRetry { request, .. }
+        | Command::WorkflowTaskCompletedWithCron { request, .. } => {
+            request.inline_workflow_task.as_mut()
+        }
+        _ => None,
+    }
+}
+
+/// The workflow task a completion started inline, as the existing runtime's
+/// `complete_workflow_task_with_result` (`runtime/workflow_task.rs`) returns
+/// it: only a task the completion itself started, never the one it completed.
+///
+/// It counts as a sticky match, so the edge sends history from the previous
+/// started event on: v1.31.0 marks every inline task sticky ("sticky is always
+/// enabled when worker request for new workflow task from
+/// RespondWorkflowTaskCompleted") and builds its history window from that
+/// (`respondworkflowtaskcompleted/api.go:752-760,817-821` @ v1.31.0). The
+/// worker's cache already holds the earlier events, since it just completed the
+/// task before.
+fn inline_workflow_task(
+    state: &WorkflowState,
+    completed: LogicalTaskSeq,
+    worker_identity: WorkerIdentity,
+) -> Result<Option<StartedWorkflowTask>> {
+    let Some(pending) = &state.pending_workflow_task else {
+        return Ok(None);
+    };
+    if pending.logical_seq == completed || pending.started_event_id.is_none() {
+        return Ok(None);
+    }
+    // The queue the task belongs to, on the deployment the completion left the
+    // run on, as the existing runtime stamps its inline task's origin.
+    let effective = state.effective_deployment();
+    let queue = QueueKey {
+        namespace_id: state.namespace_id,
+        task_queue: state.task_queue.clone(),
+        task_kind: TaskKind::Workflow,
+        deployment: effective
+            .map(|version| DeploymentId(version.deployment_name.clone()))
+            .or_else(|| state.deployment.clone()),
+        build_id: effective
+            .map(|version| BuildId(version.build_id.clone()))
+            .or_else(|| state.build_id.clone()),
+    };
+    let mut started = started_workflow_task(state, worker_identity, &queue)?;
+    started.is_sticky_match = true;
+    Ok(Some(started))
+}
+
+/// The runtime's `started_workflow_task` (`runtime/workflow_task.rs`), not a
+/// sticky match: the fast path strips sticky affinity, so only an inline task
+/// ([`inline_workflow_task`]) is one.
 fn started_workflow_task(
     state: &WorkflowState,
     worker_identity: WorkerIdentity,

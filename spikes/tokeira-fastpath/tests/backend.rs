@@ -24,13 +24,13 @@ use tokeira_fastpath::{
     workflow::WorkflowData,
 };
 use tokeira_kernel::{
-    CallbackSpec, CallbackState, CancelRequest, CompletionCallback, ContinueAsNewAdvicePolicy,
-    ContinueAsNewInitiator, HistoryEventKind, Link, LoadedRun, NexusCancellationAttemptOutcome,
-    NexusCompletionOutcome, NexusResolution, OnConflictOptions, ParentClosePolicy,
-    PendingNexusOperation, Reject, RetryState, SignalRequest, StartRequest, TerminateRequest,
-    UpdateProtocolBody, WorkflowCommand, WorkflowIdConflictPolicy, WorkflowIdReusePolicy,
-    WorkflowState, WorkflowTaskCompletedRequest, WorkflowTaskCompletionLimits,
-    WorkflowTaskFailedCause, WorkflowTaskType, WorkflowTimeoutType,
+    CallbackSpec, CallbackState, CancelRequest, CompletionCallback, CompletionWorkflowTaskStart,
+    ContinueAsNewAdvicePolicy, ContinueAsNewInitiator, HistoryEventKind, Link, LoadedRun,
+    NexusCancellationAttemptOutcome, NexusCompletionOutcome, NexusResolution, OnConflictOptions,
+    ParentClosePolicy, PendingNexusOperation, Reject, RetryState, SignalRequest, StartRequest,
+    TerminateRequest, UpdateProtocolBody, WorkflowCommand, WorkflowIdConflictPolicy,
+    WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest,
+    WorkflowTaskCompletionLimits, WorkflowTaskFailedCause, WorkflowTaskType, WorkflowTimeoutType,
 };
 use tokeira_projection::{
     CountWorkflowExecutionsRequest, InMemoryVisibilityStore, ListWorkflowExecutionsRequest,
@@ -453,6 +453,197 @@ async fn a_query_held_behind_a_workflow_task_goes_out_when_the_task_completes() 
         }
     );
 }
+/// [`completion`], asking for the successor inline (`ReturnNewWorkflowTask`).
+fn inline_completion(
+    state: &WorkflowState,
+    commands: Vec<WorkflowCommand>,
+) -> WorkflowTaskCompletedRequest {
+    WorkflowTaskCompletedRequest {
+        inline_workflow_task: Some(CompletionWorkflowTaskStart {
+            scope: None,
+            history_size_bytes: 0,
+            advice_policy: ContinueAsNewAdvicePolicy::V1_31_0,
+        }),
+        ..completion(state, commands)
+    }
+}
+
+/// A started run whose first task is running, with a signal buffered behind it.
+async fn signaled_mid_task(queries: BufferedQueryRegistry) -> Arc<FastPath> {
+    let fast = open_with(queries).await;
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        poll(&fast).await,
+        Some(WorkflowActivation::WorkflowTask(_))
+    ));
+    fast.signal(ids().3, signal_request("signal"))
+        .await
+        .unwrap();
+    fast
+}
+
+// A signal that lands while a task runs needs a new task. A completion that
+// asks for it gets it started in the same transition and returned, with the
+// history window of a sticky task, and completes it like any other; a query
+// held behind the first task stays held for it, for the edge to attach
+// (`respondworkflowtaskcompleted/api.go:533,703-764,936-1010` @ v1.31.0).
+#[tokio::test]
+async fn a_completion_that_asks_gets_its_successor_inline() {
+    let queries = BufferedQueryRegistry::default();
+    let fast = signaled_mid_task(queries.clone()).await;
+    let held = {
+        let fast = fast.clone();
+        tokio::spawn(async move {
+            fast.query(
+                ids().3,
+                "state".into(),
+                payloads("args"),
+                StdDuration::from_secs(5),
+            )
+            .await
+        })
+    };
+    while !queries.has_buffered(ids().3) {
+        tokio::task::yield_now().await;
+    }
+    let state = fast.load_run(ids().3).await.unwrap().unwrap();
+    let completed = state.pending_workflow_task.as_ref().unwrap().logical_seq;
+
+    let (state, task) = fast
+        .complete_workflow_task(inline_completion(&state, Vec::new()))
+        .await
+        .unwrap();
+    let task = task.expect("the completion started its successor inline");
+    let pending = state.pending_workflow_task.as_ref().unwrap();
+    assert_ne!(task.token.logical_seq, completed);
+    assert_eq!(task.token.logical_seq, pending.logical_seq);
+    assert_eq!(Some(task.token.started_event_id), pending.started_event_id);
+    assert!(task.is_sticky_match);
+    assert_eq!(task.previous_started_event_id, 3);
+    assert_eq!(
+        kinds(&fast).await[3..],
+        [
+            "WorkflowTaskCompleted",
+            "WorkflowExecutionSignaled",
+            "WorkflowTaskScheduled",
+            "WorkflowTaskStarted",
+        ]
+    );
+    assert!(queries.has_buffered(ids().3), "the held query was released");
+
+    complete(&fast, vec![complete_workflow()]).await;
+    assert_eq!(status(&fast).await, ExecutionStatus::Completed);
+    answer(poll(&fast).await, "closed");
+    assert_eq!(
+        held.await.unwrap().unwrap(),
+        QueryResult::Completed {
+            result: payloads("closed")
+        }
+    );
+}
+
+// Without the request the successor goes through matching, as v1.31.0's
+// transfer task hands it to a poll.
+#[tokio::test]
+async fn a_completion_that_does_not_ask_leaves_its_successor_to_a_poll() {
+    let fast = signaled_mid_task(BufferedQueryRegistry::default()).await;
+    let state = fast.load_run(ids().3).await.unwrap().unwrap();
+    let (_, task) = fast
+        .complete_workflow_task(completion(&state, Vec::new()))
+        .await
+        .unwrap();
+    assert!(task.is_none());
+    assert!(matches!(
+        poll(&fast).await,
+        Some(WorkflowActivation::WorkflowTask(_))
+    ));
+}
+
+// An update admitted while a task runs rides the next one. Asked for inline,
+// that task is speculative and started with the completion, and the edge takes
+// the update to put on it as it does for a polled task.
+#[tokio::test]
+async fn an_update_admitted_mid_task_rides_the_inline_successor() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        poll(&fast).await,
+        Some(WorkflowActivation::WorkflowTask(_))
+    ));
+    let update = send_update(&fast, "u1");
+    while !fast
+        .load_run(ids().3)
+        .await
+        .unwrap()
+        .unwrap()
+        .admitted_updates
+        .contains("u1")
+    {
+        tokio::task::yield_now().await;
+    }
+    let state = fast.load_run(ids().3).await.unwrap().unwrap();
+    let (state, task) = fast
+        .complete_workflow_task(inline_completion(&state, Vec::new()))
+        .await
+        .unwrap();
+    assert!(task.is_some());
+    assert_eq!(
+        state.pending_workflow_task.as_ref().unwrap().task_type,
+        WorkflowTaskType::Speculative
+    );
+    let sent: Vec<_> = fast
+        .updates_to_send(ids().3, false)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|transport| transport.update_id)
+        .collect();
+    assert_eq!(sent, ["u1"]);
+    complete(
+        &fast,
+        vec![accept("u1", state.last_event_id), respond("u1", "done")],
+    )
+    .await;
+    let snapshot = update.await.unwrap().unwrap();
+    assert_eq!(snapshot.stage, UpdateLifecycleStage::Completed);
+}
+
+// A heartbeat on a task that carried an update leaves the update with the
+// worker: the heartbeat's inline task does not carry it again, and the worker
+// answers it there (`TestSpeculativeWorkflowTask_Heartbeat`; `update.go:411-430`
+// @ v1.31.0).
+#[tokio::test]
+async fn a_heartbeat_s_inline_task_does_not_resend_its_update() {
+    let fast = waiting_run().await;
+    let update = send_update(&fast, "u1");
+    assert_eq!(deliver(&fast).await, vec!["u1".to_owned()]);
+    let state = fast.load_run(ids().3).await.unwrap().unwrap();
+    let (_, task) = fast
+        .complete_workflow_task(WorkflowTaskCompletedRequest {
+            force_new_workflow_task: true,
+            ..inline_completion(&state, Vec::new())
+        })
+        .await
+        .unwrap();
+    assert!(task.is_some());
+    assert!(
+        fast.updates_to_send(ids().3, false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    complete(&fast, vec![reject("u1")]).await;
+    let snapshot = update.await.unwrap().unwrap();
+    assert!(
+        matches!(snapshot.outcome, Some(UpdateOutcome::Rejected { .. })),
+        "{snapshot:?}"
+    );
+}
+
 fn accept(update_id: &str, sequencing_event_id: i64) -> WorkflowCommand {
     WorkflowCommand::ProtocolMessage {
         message_id: format!("{update_id}/accept"),

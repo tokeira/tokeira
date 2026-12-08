@@ -27,9 +27,10 @@ use tokeira_fastpath::{
 };
 use tokeira_kernel::{
     ActivityResolution, ActivityResolvedRequest, ActivityStartMode, ActivityStartRequest,
-    ActivityState, Command, ContinueAsNewAdvicePolicy, HistoryEventKind, RetryState, StartRequest,
-    StartWorkflowTaskRequest, UpdateRequest, WorkflowCommand, WorkflowTaskCompletedRequest,
-    WorkflowTaskCompletionLimits, WorkflowTaskType,
+    ActivityState, Command, CompletionWorkflowTaskStart, ContinueAsNewAdvicePolicy,
+    HistoryEventKind, RetryState, SignalRequest, StartRequest, StartWorkflowTaskRequest,
+    UpdateRequest, WorkflowCommand, WorkflowTaskCompletedRequest, WorkflowTaskCompletionLimits,
+    WorkflowTaskType,
 };
 use tokeira_runtime::{
     ActivityHeartbeatOutcome,
@@ -617,6 +618,52 @@ async fn a_workflow_task_times_out_and_is_scheduled_again() {
         })
         .await;
     assert_eq!(attempt, 2);
+    assert_eq!(stack.workflow_tasks(), 2);
+}
+
+// A completion that asks for its successor inline starts it in the same
+// transition and dispatches nothing, so no poller can take it too; the task
+// still times out like a polled one (`respondworkflowtaskcompleted/api.go:533,
+// 703-728` @ v1.31.0, whose task generator adds the start-to-close timer for
+// every started task).
+#[tokio::test]
+async fn an_inline_task_is_not_dispatched_and_times_out() {
+    let log = Arc::new(MemoryLog::new());
+    let stack = Stack::open(&log, T0).await;
+    start(&stack).await;
+    start_workflow_task(&stack).await;
+    let now = stack.now();
+    stack
+        .apply(Command::Signal(SignalRequest {
+            signal_name: "nudge".into(),
+            input: payloads("signal"),
+            header: None,
+            links: Vec::new(),
+            request: request("signal", now),
+            now,
+        }))
+        .await;
+    let mut command = stack.read(|c| complete_request(now, c, Vec::new())).await;
+    if let Command::WorkflowTaskCompleted(request) = &mut command {
+        request.inline_workflow_task = Some(CompletionWorkflowTaskStart {
+            scope: None,
+            history_size_bytes: 0,
+            advice_policy: ContinueAsNewAdvicePolicy::V1_31_0,
+        });
+    }
+    stack.apply(command).await;
+    assert_eq!(stack.workflow_tasks(), 1, "the inline task was dispatched");
+    let started = pending(&stack).await.unwrap().started_event_id;
+    assert!(started.is_some());
+
+    stack.advance(Duration::seconds(10));
+    stack.sweeper.sweep_once().await;
+    let kinds = kinds(&stack).await;
+    assert_eq!(
+        kinds[kinds.len() - 2..],
+        ["WorkflowTaskStarted", "WorkflowTaskTimedOut"]
+    );
+    assert_eq!(pending(&stack).await.unwrap().attempt, 2);
     assert_eq!(stack.workflow_tasks(), 2);
 }
 

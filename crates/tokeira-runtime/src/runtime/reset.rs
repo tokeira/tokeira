@@ -229,6 +229,9 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         let mut principals = prefix_principals;
         principals.extend(successor.event_principals);
         successor.event_principals = principals;
+        // The transition now holds every event of the new run, so its signal
+        // backlinks are recorded from it and commit with the reset itself.
+        crate::signal_backlinks::record_new_run(&mut successor);
         self.outbound_publisher
             .prepare_reset_child_releases(&mut successor.next_state)
             .await?;

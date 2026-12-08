@@ -113,6 +113,124 @@ async fn complete_commands(
     .await
 }
 
+fn signal(id: &str, now: OffsetDateTime) -> Command {
+    Command::Signal(SignalRequest {
+        signal_name: "signal".into(),
+        input: Payloads::default(),
+        header: None,
+        links: Vec::new(),
+        request: RequestContext {
+            request_id: RequestId(id.into()),
+            ..RequestContext::unattributed(now)
+        },
+        now,
+    })
+}
+
+async fn reset_run_signal_backlinks(enabled: bool) {
+    let repo = Arc::new(InMemoryStore::default());
+    let runtime = deletion_runtime(repo.clone());
+    let mut start = deletion_start_request();
+    start.run_key = RunKey::derive(start.namespace_id, &start.workflow_id, start.run_id);
+    let now = start.now;
+    // The base run records nothing, so every entry asserted below comes from
+    // the reset run's own events.
+    let mut state = commit_command(&repo, LoadedRun::Absent, Command::Start(start), false).await;
+    state = commit_command(&repo, LoadedRun::Existing(state), signal("R1", now), false).await;
+    state = complete_commands(&repo, state, Vec::new(), false).await;
+    state = commit_command(&repo, LoadedRun::Existing(state), signal("R2", now), false).await;
+    let base = repo.read_history(state.run_key, 0, 100).await.unwrap();
+    let event_id = |wanted: fn(&HistoryEventKind) -> bool| {
+        base.iter()
+            .find(|event| wanted(&event.kind))
+            .map(|event| event.event_id)
+            .unwrap()
+    };
+    let fork = event_id(|kind| matches!(kind, HistoryEventKind::WorkflowTaskCompleted { .. }));
+    let signaled = |id: &'static str| {
+        base.iter()
+            .find(|event| {
+                matches!(&event.kind, HistoryEventKind::WorkflowExecutionSignaled { request_id, .. } if request_id == id)
+            })
+            .map(|event| event.event_id)
+            .unwrap()
+    };
+    assert!(signaled("R1") < fork && fork < signaled("R2"));
+
+    let new_run_id = RunId::new();
+    crate::signal_backlinks::force(Some(enabled));
+    runtime
+        .reset_workflow(
+            ExecutionRef {
+                namespace_id: state.namespace_id,
+                workflow_id: state.workflow_id.clone(),
+                run_id: Some(state.run_id),
+            },
+            tokeira_kernel::ResetRequest {
+                fork_event_id: fork,
+                new_run_id,
+                reapply_exclude_signal: false,
+                reapply_exclude_update: false,
+                post_reset_versioning_overrides: Vec::new(),
+                expected_current_run_key: None,
+                reason: "reset".into(),
+                request: RequestContext::unattributed(now),
+                now,
+            },
+        )
+        .await
+        .unwrap();
+    crate::signal_backlinks::force(None);
+
+    let key = RunKey::derive(state.namespace_id, &state.workflow_id, new_run_id);
+    let LoadedRun::Existing(reset) = repo.load_run(key).await.unwrap() else {
+        panic!("the reset run exists")
+    };
+    let signals: Vec<_> = repo
+        .read_history(key, 0, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            HistoryEventKind::WorkflowExecutionSignaled { request_id, .. } => {
+                Some((request_id, event.event_id))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        signals
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        ["R1", "R2"]
+    );
+    let recorded: Vec<_> = reset
+        .request_id_infos
+        .iter()
+        .filter(|(_, info)| {
+            info.event_type == tokeira_proto::enums::EventType::WorkflowExecutionSignaled as i32
+        })
+        .map(|(id, info)| {
+            assert!(!info.buffered);
+            (id.clone(), info.event_id)
+        })
+        .collect();
+    assert_eq!(recorded, if enabled { signals } else { Vec::new() });
+}
+
+// Feature: v132-lifecycle-fidelity, Property 9: a reset run records the signals in its own events
+// (service/history/workflow/mutable_state_impl.go:6156-6190 @ v1.32.0).
+#[tokio::test]
+async fn reset_run_records_copied_and_reapplied_signals() {
+    reset_run_signal_backlinks(true).await;
+}
+
+#[tokio::test]
+async fn reset_run_records_no_signals_with_backlinks_off() {
+    reset_run_signal_backlinks(false).await;
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 

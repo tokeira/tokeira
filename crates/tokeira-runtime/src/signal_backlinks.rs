@@ -2,7 +2,7 @@
 //!
 //! The conformance override controls recording, never response links. Buffered
 //! signals retain the admission decision until their real event ids are assigned.
-//! Reset reconstructs the copied prefix before recording its reapplied tail.
+//! A reset run records every signal in its own events, copied and reapplied.
 
 use anyhow::Result;
 use tokeira_kernel::{
@@ -13,12 +13,28 @@ use tokeira_storage::RunRepository;
 /// Whether new signal backlinks are recorded: only the Temporal functional
 /// harness's build can turn this on.
 pub(crate) fn enabled() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = FORCED.get() {
+        return forced;
+    }
     #[cfg(feature = "conformance")]
     return crate::conformance::reads()
         .get_bool("history.enableCHASMSignalBacklinks")
         .unwrap_or(false);
     #[cfg(not(feature = "conformance"))]
     false
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Fix [`enabled`] for the calling thread, so a test on a current-thread
+/// runtime can drive a production path in either mode.
+#[cfg(test)]
+pub(crate) fn force(enabled: Option<bool>) {
+    FORCED.set(enabled);
 }
 
 fn signal_request_id(kind: &HistoryEventKind) -> Option<&str> {
@@ -60,8 +76,12 @@ pub(crate) async fn record<R: RunRepository + ?Sized>(
     }
 }
 
-/// Record the signals of a run created in the same commit as its
-/// predecessor's close: it has no earlier image and no buffer.
+/// Record the signals of a run created by the commit that carries all its
+/// events: it has no earlier image and no buffer. A successor started at its
+/// predecessor's close is one; a reset run is the other, whose transition
+/// holds the copied prefix and the reapplied signals with the run's own event
+/// ids. v1.32.0 records each as it applies the event while rebuilding
+/// (service/history/workflow/mutable_state_impl.go:6156-6190 @ v1.32.0).
 pub(crate) fn record_new_run(transition: &mut Transition) {
     record_transition(&LoadedRun::Absent, transition, enabled());
 }

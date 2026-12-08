@@ -395,6 +395,79 @@ proptest! {
         });
     }
 
+    // Feature: v132-lifecycle-fidelity, Property 9: the first signal event keeps a request id's backlink
+    // A signal applied with a recorded request id changes nothing; only a
+    // flush replaces an entry, with the flushed event id
+    // (chasm/lib/workflow/workflow.go:270-304;
+    // service/history/workflow/mutable_state_impl.go:8604-8644 @ v1.32.0).
+    #[test]
+    fn repeated_signal_request_ids_keep_the_first_event(steps in proptest::collection::vec((0u8..3, 0u8..3), 1..24)) {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let repo = InMemoryStore::default();
+            let start = deletion_start_request();
+            let now = start.now;
+            let base = commit_command(&repo, LoadedRun::Absent, Command::Start(start), false).await;
+            let command = signal("template", now);
+            let template = BasicKernel.apply(LoadedRun::Existing(base.clone()), command.clone()).unwrap();
+            let started = start_task(&repo, base.clone(), false).await;
+            let buffering = BasicKernel.apply(LoadedRun::Existing(started), command.clone()).unwrap();
+            let applied = template.history_events.iter()
+                .find(|event| matches!(event.kind, HistoryEventKind::WorkflowExecutionSignaled { .. })).unwrap().clone();
+            let held = buffering.next_state.buffered_events.iter()
+                .find(|event| matches!(event.kind, HistoryEventKind::WorkflowExecutionSignaled { .. })).unwrap().clone();
+            let named = |kind: &mut HistoryEventKind, id: u8| {
+                if let HistoryEventKind::WorkflowExecutionSignaled { request_id, .. } = kind { *request_id = format!("id-{id}"); }
+            };
+
+            let mut state = base;
+            let mut next_event_id = 100;
+            let mut model = std::collections::BTreeMap::<String, (i64, bool)>::new();
+            for (id, step) in steps {
+                let mut transition = template.clone();
+                transition.history_events.clear();
+                transition.next_state = state.clone();
+                let key = format!("id-{id}");
+                match step {
+                    // A signal applied with nothing buffered.
+                    0 if state.buffered_events.is_empty() => {
+                        let mut event = applied.clone();
+                        event.event_id = next_event_id;
+                        named(&mut event.kind, id);
+                        transition.history_events.push(event);
+                        model.entry(key).or_insert((next_event_id, false));
+                        next_event_id += 1;
+                    }
+                    // A flush of every buffered signal, in order.
+                    2 => {
+                        for buffered in transition.next_state.buffered_events.drain(..) {
+                            let mut event = applied.clone();
+                            event.event_id = next_event_id;
+                            event.kind = buffered.kind;
+                            if let HistoryEventKind::WorkflowExecutionSignaled { request_id, .. } = &event.kind
+                                && let Some(entry) = model.get_mut(request_id) {
+                                *entry = (next_event_id, false);
+                            }
+                            transition.history_events.push(event);
+                            next_event_id += 1;
+                        }
+                    }
+                    // A signal held while a task is started.
+                    _ => {
+                        let mut event = held.clone();
+                        named(&mut event.kind, id);
+                        transition.next_state.buffered_events.push(event);
+                        model.entry(key).or_insert((0, true));
+                    }
+                }
+                crate::signal_backlinks::record_with_mode(&repo, &LoadedRun::Existing(state), &command, &mut transition, true).await.unwrap();
+                state = transition.next_state;
+                let recorded: std::collections::BTreeMap<_, _> = signaled_infos(&state).into_iter()
+                    .map(|(id, event_id, buffered)| (id, (event_id, buffered))).collect();
+                assert_eq!(recorded, model);
+            }
+        });
+    }
+
     // Feature: v132-lifecycle-fidelity, Property 1: chain head propagates to every start-path outcome
     // The oracle is event 1 of an independently resolved run, including inherited
     // and reset-shaped starts (service/history/api/startworkflow/api.go:333-359, 736-762 @ v1.32.0).

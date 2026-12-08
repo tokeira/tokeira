@@ -6,7 +6,8 @@
 
 use anyhow::Result;
 use tokeira_kernel::{
-    Command, HistoryEventKind, LoadedRun, RequestIdInfo, Transition, WorkflowTaskFailedCause,
+    Command, HistoryEventKind, LoadedRun, RequestIdInfo, Transition, WorkflowState,
+    WorkflowTaskFailedCause,
 };
 use tokeira_storage::RunRepository;
 
@@ -46,6 +47,15 @@ fn signal_request_id(kind: &HistoryEventKind) -> Option<&str> {
         }
         _ => None,
     }
+}
+
+/// Whether `id` already has a signal backlink. A signal applied with a request
+/// id that has one changes nothing: the first event keeps the entry
+/// (`AddIncomingSignalEvent`, chasm/lib/workflow/workflow.go:270-288 @ v1.32.0).
+fn has_backlink(state: &WorkflowState, id: &str) -> bool {
+    state.request_id_infos.get(id).is_some_and(|info| {
+        info.event_type == tokeira_proto::enums::EventType::WorkflowExecutionSignaled as i32
+    })
 }
 
 fn signal_info(event_id: i64, buffered: bool) -> RequestIdInfo {
@@ -123,7 +133,9 @@ pub(crate) async fn record_with_mode<R: RunRepository + ?Sized>(
                 .iter()
                 .take_while(|event| event.event_id <= state.last_event_id)
             {
-                if let Some(id) = signal_request_id(&event.kind) {
+                if let Some(id) = signal_request_id(&event.kind)
+                    && !has_backlink(&transition.next_state, id)
+                {
                     transition
                         .next_state
                         .request_id_infos
@@ -150,18 +162,19 @@ fn record_transition(previous: &LoadedRun, transition: &mut Transition, enabled:
     };
     for event in &transition.history_events {
         if let Some(id) = signal_request_id(&event.kind) {
-            let tracked = transition
-                .next_state
-                .request_id_infos
-                .get(id)
-                .is_some_and(|info| {
-                    info.event_type
-                        == tokeira_proto::enums::EventType::WorkflowExecutionSignaled as i32
-                });
-            // A flush resolves an already-recorded backlink even if the override
-            // is now off; turning it on cannot retroactively record an old buffer
-            // (service/history/workflow/mutable_state_impl.go:6174-6186 @ v1.32.0).
-            if tracked || (enabled && !was_buffered(id)) {
+            let tracked = has_backlink(&transition.next_state, id);
+            let record = if was_buffered(id) {
+                // A flush gives an already-recorded backlink its flushed event
+                // id, even if the override is now off; turning it on cannot
+                // retroactively record an old buffer. The flush is the only
+                // step that replaces an entry
+                // (service/history/workflow/mutable_state_impl.go:6174-6186,
+                // 8604-8644 @ v1.32.0).
+                tracked
+            } else {
+                enabled && !tracked
+            };
+            if record {
                 transition
                     .next_state
                     .request_id_infos
@@ -173,6 +186,7 @@ fn record_transition(previous: &LoadedRun, transition: &mut Transition, enabled:
         for event in &transition.next_state.buffered_events {
             if let Some(id) = signal_request_id(&event.kind)
                 && !was_buffered(id)
+                && !has_backlink(&transition.next_state, id)
             {
                 transition
                     .next_state

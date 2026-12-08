@@ -8781,8 +8781,9 @@ mod tests {
         #[test]
         fn property_malformed_snapshot_extensions_are_rejected(
             malformed in arb_malformed_snapshot_extension(),
-            // Tags 1–4 hold run state, bulk writes, physical placement and namespaces.
-            unknown_tag in (NAMESPACE_SECTION + 1)..64,
+            // Tags 1–5 hold run state, bulk writes, physical placement, the earlier
+            // namespace records and the namespace documents.
+            unknown_tag in (NAMESPACE_DOCUMENT_SECTION + 1)..64,
         ) {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

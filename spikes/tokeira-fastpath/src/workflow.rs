@@ -567,12 +567,20 @@ impl WorkflowRun {
         held: &dyn Fn(&str) -> bool,
         ctx: &mut dyn MutableContext,
     ) -> Result<Transition, WorkflowError> {
-        let started_task = matches!(command, Command::WorkflowTaskStarted(_));
         let mut loaded = self.loaded()?;
         let starting = matches!(loaded, LoadedRun::Absent);
         if let LoadedRun::Existing(state) = &mut loaded {
             forget_lost_updates(state, held);
         }
+        // The task started before this transition, if one was: any transition
+        // that leaves a different started task started it, whether a poll's
+        // start or a completion's inline successor, and each started task gets
+        // its start-to-close timeout (v1.31.0's task generator adds the timer
+        // for every `AddWorkflowTaskStartedEvent`, the inline one included).
+        let started_before = match &loaded {
+            LoadedRun::Existing(state) => started_task(state),
+            _ => None,
+        };
         let close_attempt = close_attempt_after(&command);
         let transition = BasicKernel
             .apply(loaded, command)
@@ -584,7 +592,9 @@ impl WorkflowRun {
         } else if transition.next_state.closed_at.is_some() {
             self.data_mut()?.close_attempted = false;
         }
-        if started_task {
+        if let Some(started) = started_task(&transition.next_state)
+            && Some(started) != started_before
+        {
             self.stage_workflow_task_timeout(&transition.next_state, ctx)?;
         }
         if starting {
@@ -1161,6 +1171,13 @@ impl WorkflowRun {
         }
         Ok(())
     }
+}
+
+/// The run's started workflow task, by the incarnation and started event its
+/// timeout is fenced on.
+fn started_task(state: &WorkflowState) -> Option<(LogicalTaskSeq, i64)> {
+    let task = state.pending_workflow_task.as_ref()?;
+    Some((task.logical_seq, task.started_event_id?))
 }
 
 /// How `command` leaves the run's close-attempt record, if it closes a started

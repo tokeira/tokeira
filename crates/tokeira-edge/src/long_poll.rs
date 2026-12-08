@@ -10,7 +10,8 @@
 //! [`EdgeError::LongPollAdmissionTimeout`]
 //! rather than queueing unboundedly. The complementary "return empty just before
 //! the caller's deadline" budget is computed here (`long_poll_budget`,
-//! `task_poll_deadline`) and applied at each poll call site.
+//! `task_poll_deadline`) and applied at each poll call site, as is the shortest caller
+//! deadline a task poll admits (`validate_task_poll_timeout`).
 
 use std::{sync::Arc, time::Duration};
 
@@ -34,6 +35,37 @@ pub(crate) const TASK_POLL_TIMEOUT: Duration = Duration::from_secs(60);
 /// before the deadline (`returnEmptyTaskTimeBudget`,
 /// `service/matching/physical_task_queue_manager.go @ v1.31.0`).
 pub(crate) const TASK_POLL_TAIL_ROOM: Duration = Duration::from_secs(1);
+
+/// Least time a task poll's caller deadline may leave when the poll is admitted:
+/// v1.31.0's `MinLongPollTimeout` (`common/constants.go:36 @ v1.31.0`).
+pub(crate) const MIN_TASK_POLL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Refuse a task poll whose caller deadline leaves less than [`MIN_TASK_POLL_TIMEOUT`]
+/// with v1.31.0's `FailedPrecondition` "Context timeout is too short."
+/// (`ValidateLongPollContextTimeout`, `common/util.go:612-633 @ v1.31.0`).
+///
+/// v1.31.0's workflow, activity and Nexus poll handlers make this check first
+/// (`service/frontend/workflow_handler.go:1017,1287,5943 @ v1.31.0`), once interceptors
+/// such as namespace validation and authorization have run. Callers therefore make it
+/// straight after authorization, before the poll records its worker, heartbeats or
+/// poller. The refusal is an error rather than [`task_poll_deadline`]'s empty answer,
+/// so a worker whose timeout is set too short hears about it.
+///
+/// A poll without a deadline is admitted and waits [`TASK_POLL_TIMEOUT`], as
+/// grpc-edge-transport Requirement 7.6 specifies. v1.31.0 instead refuses such a poll
+/// with `InvalidArgument` "Context timeout is not set."
+/// (`ValidateLongPollContextTimeoutIsSet`, `common/util.go:637-651 @ v1.31.0`).
+pub(crate) fn validate_task_poll_timeout(
+    caller_deadline: Option<Instant>,
+    now: Instant,
+) -> EdgeResult<()> {
+    match caller_deadline {
+        Some(deadline) if deadline.saturating_duration_since(now) < MIN_TASK_POLL_TIMEOUT => Err(
+            EdgeError::FailedPrecondition("Context timeout is too short.".to_owned()),
+        ),
+        _ => Ok(()),
+    }
+}
 
 /// A long poll's wait: `Min(caller_remaining - buffer, timeout)`, floored at zero, or the
 /// full `timeout` when the caller sent no deadline. This is v1.31.0's
@@ -171,6 +203,37 @@ mod tests {
         }
         let passed = now.checked_sub(Duration::from_secs(1));
         assert_eq!(task_poll_deadline(passed, now, TASK_POLL_TIMEOUT), None);
+    }
+
+    #[test]
+    fn caller_deadline_under_two_seconds_is_too_short() {
+        let now = Instant::now();
+        for millis in [0, 1, 1_000, 1_999] {
+            let error = validate_task_poll_timeout(deadline_after(now, millis), now)
+                .expect_err("less than two seconds is refused");
+            assert!(
+                matches!(
+                    &error,
+                    EdgeError::FailedPrecondition(message)
+                        if message == "Context timeout is too short."
+                ),
+                "{millis} ms left: {error:?}"
+            );
+        }
+        let passed = now.checked_sub(Duration::from_secs(1));
+        assert!(validate_task_poll_timeout(passed, now).is_err());
+    }
+
+    #[test]
+    fn caller_deadline_of_two_seconds_or_more_or_none_is_admitted() {
+        let now = Instant::now();
+        for millis in [2_000, 2_001, 60_000, 600_000] {
+            assert!(
+                validate_task_poll_timeout(deadline_after(now, millis), now).is_ok(),
+                "{millis} ms left"
+            );
+        }
+        assert!(validate_task_poll_timeout(None, now).is_ok());
     }
 
     #[test]

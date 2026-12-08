@@ -1,0 +1,5 @@
+kind: fixed
+body: HTTP API error responses now always carry the error's typed details, and binary request headers may omit their base64 padding, as in v1.31.0.
+time: 2026-12-08T22:00:00+00:00
+custom:
+    Slice: acad8677-47d6-4fb6-8c8f-9eee8c305cf8

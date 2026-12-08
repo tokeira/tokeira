@@ -498,7 +498,7 @@ TokeiraRuntime::shutdown (or Drop):
 
 ### Property 11: Timeout selection follows deadline and enum order
 
-*For any* activity with multiple due deadlines, `evaluate_activity_timeout` SHALL return the earliest exact deadline, breaking ties by timeout enum order: start-to-close, schedule-to-start, schedule-to-close, heartbeat (`service/history/workflow/timer_sequence.go:394-425 @ v1.31.0`). An unpolled schedule-to-start/schedule-to-close tie SHALL select schedule-to-start; equal start-to-close/heartbeat deadlines SHALL select start-to-close. The fenced recheck SHALL select the same timer from its authoritative state.
+*For any* activity with multiple due deadlines, `evaluate_activity_timeout` SHALL return the earliest exact deadline, breaking ties by timeout enum order: start-to-close, schedule-to-start, schedule-to-close, heartbeat (`service/history/workflow/timer_sequence.go:394-425 @ v1.31.0`). An unpolled schedule-to-start/schedule-to-close tie SHALL select schedule-to-start; equal start-to-close/heartbeat deadlines SHALL select start-to-close. A deadline anchored on an eager start, whose `started_at` equals `scheduled_at`, SHALL follow any deadline at the same instant that is anchored elsewhere, because v1.31.0 stamps that start with a later clock read (`service/history/workflow/mutable_state_impl.go:4147 @ v1.31.0`): an eager schedule-to-close/start-to-close tie SHALL select schedule-to-close. The fenced recheck SHALL select the same timer from its authoritative state.
 
 **Validates: Requirements 6.2**
 

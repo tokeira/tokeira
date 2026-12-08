@@ -50,6 +50,9 @@ pub struct PollNexusTaskQueueRequest {
     /// They remain public protos until namespace admission because the edge
     /// must retain their complete wire image for worker-inventory responses.
     pub worker_heartbeats: Vec<tokeira_proto::public::temporal::api::worker::v1::WorkerHeartbeat>,
+    /// The caller's gRPC deadline, when it sent one. Admission refuses a poll it leaves
+    /// less than two seconds; the wait itself does not read it.
+    pub caller_deadline: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -149,6 +152,7 @@ pub fn poll_request_to_edge(
         versioning_metadata_present,
         deployment,
         worker_heartbeats: req.worker_heartbeat,
+        caller_deadline: None,
     })
 }
 

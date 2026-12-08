@@ -1247,12 +1247,16 @@ pub struct DescribeTaskQueueRequest {
 }
 
 /// Live matching backlog values projected by `DescribeTaskQueue`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TaskQueueStatsDto {
     /// Current runnable broker depth; approximate because the broker is live.
     pub approximate_backlog_count: i64,
     /// Age of the oldest runnable task, or zero when the queue is empty.
     pub approximate_backlog_age: Duration,
+    /// Tasks added a second, over the last 30 seconds.
+    pub tasks_add_rate: f32,
+    /// Tasks dispatched to polls a second, over the last 30 seconds.
+    pub tasks_dispatch_rate: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

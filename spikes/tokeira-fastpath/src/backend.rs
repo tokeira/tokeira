@@ -634,8 +634,10 @@ impl Matching {
         })
     }
 
-    /// Queue `id`'s add and dispatch rates now, for `DescribeTaskQueue`.
-    fn rates(&self, id: &QueueId) -> TaskRates {
+    /// Queue `id`'s add and dispatch rates now by priority key, for
+    /// `DescribeTaskQueue`. The fast path carries no task priority, so every
+    /// task counts under the default key.
+    fn rates_by_priority(&self, id: &QueueId) -> BTreeMap<i32, TaskRates> {
         let Some(queue) = self
             .queues
             .lock()
@@ -643,14 +645,14 @@ impl Matching {
             .get(id)
             .cloned()
         else {
-            return TaskRates::default();
+            return BTreeMap::new();
         };
         queue
             .scaling
             .lock()
             .expect("scaling lock poisoned")
             .queue
-            .rates(tokio::time::Instant::now())
+            .rates_by_priority(tokio::time::Instant::now())
     }
 
     /// Queue `id`'s backlog for `DescribeTaskQueue`: its backlog entries, and
@@ -3297,9 +3299,10 @@ impl FastPath {
         )
     }
 
-    /// `queue`'s add and dispatch rates now, for `DescribeTaskQueue`.
-    pub fn task_queue_rates(&self, queue: &QueueKey) -> TaskRates {
-        self.matching.rates(&(
+    /// `queue`'s add and dispatch rates now by priority key, for
+    /// `DescribeTaskQueue`.
+    pub fn task_queue_rates(&self, queue: &QueueKey) -> BTreeMap<i32, TaskRates> {
+        self.matching.rates_by_priority(&(
             queue.namespace_id,
             queue.task_queue.0.clone(),
             queue.task_kind,
@@ -4827,13 +4830,13 @@ mod scaling_tests {
     async fn rates_count_adds_and_takes() {
         let matching = Matching::default();
         let id = queue_id();
-        assert_eq!(matching.rates(&id), TaskRates::default());
+        assert!(matching.rates_by_priority(&id).is_empty());
         for n in 0..3 {
             matching.push(&id, entry(n));
         }
         take(&matching, &id).await;
         tokio::time::advance(Duration::from_millis(100)).await;
-        let rates = matching.rates(&id);
+        let rates = matching.rates_by_priority(&id)[&DEFAULT_PRIORITY_KEY];
         assert!(rates.add > rates.dispatch);
         assert!(rates.dispatch > 0.0);
     }

@@ -2677,34 +2677,50 @@ fn compute_config_summary_from_edge(config: &ComputeConfig) -> compute_proto::Co
 fn version_task_queue_from_edge(
     view: &tokeira_runtime::VersionTaskQueueView,
 ) -> workflowservice::describe_worker_deployment_version_response::VersionTaskQueue {
+    let rates = view.rates_by_priority_key.as_ref();
     let stats_by_priority_key = view
         .stats_by_priority_key
         .as_ref()
         .map(|stats| {
             stats
                 .iter()
-                .map(|(priority_key, stats)| (*priority_key, broker_backlog_stats_to_proto(*stats)))
+                .map(|(priority_key, stats)| {
+                    let rates = rates
+                        .and_then(|rates| rates.get(priority_key))
+                        .copied()
+                        .unwrap_or_default();
+                    (*priority_key, broker_backlog_stats_to_proto(*stats, rates))
+                })
                 .collect()
         })
         .unwrap_or_default();
+    let total_rates = rates.map_or_else(tokeira_runtime::TaskRates::default, |rates| {
+        tokeira_runtime::TaskRates {
+            add: rates.values().map(|rates| rates.add).sum(),
+            dispatch: rates.values().map(|rates| rates.dispatch).sum(),
+        }
+    });
     workflowservice::describe_worker_deployment_version_response::VersionTaskQueue {
         name: view.task_queue.name.clone(),
         r#type: deployment_task_queue_type_to_proto(view.task_queue.task_queue_type),
-        stats: view.stats.map(broker_backlog_stats_to_proto),
+        stats: view
+            .stats
+            .map(|stats| broker_backlog_stats_to_proto(stats, total_rates)),
         stats_by_priority_key,
     }
 }
 
 fn broker_backlog_stats_to_proto(
     stats: tokeira_runtime::BrokerBacklogStats,
+    rates: tokeira_runtime::TaskRates,
 ) -> taskqueue_proto::TaskQueueStats {
     taskqueue_proto::TaskQueueStats {
         approximate_backlog_count: stats.count as i64,
         approximate_backlog_age: time::Duration::try_from(stats.oldest_age)
             .ok()
             .map(to_proto_duration),
-        tasks_add_rate: 0.0,
-        tasks_dispatch_rate: 0.0,
+        tasks_add_rate: rates.add,
+        tasks_dispatch_rate: rates.dispatch,
     }
 }
 
@@ -4804,8 +4820,8 @@ fn task_queue_stats_to_proto(
         approximate_backlog_age: time::Duration::try_from(stats.approximate_backlog_age)
             .ok()
             .map(to_proto_duration),
-        tasks_add_rate: 0.0,
-        tasks_dispatch_rate: 0.0,
+        tasks_add_rate: stats.tasks_add_rate,
+        tasks_dispatch_rate: stats.tasks_dispatch_rate,
     }
 }
 
@@ -7997,12 +8013,16 @@ mod tests {
             stats: Some(crate::translate::TaskQueueStatsDto {
                 approximate_backlog_count: 7,
                 approximate_backlog_age: std::time::Duration::from_secs(2),
+                tasks_add_rate: 1.5,
+                tasks_dispatch_rate: 0.5,
             }),
             stats_by_priority_key: BTreeMap::from([(
                 3,
                 crate::translate::TaskQueueStatsDto {
                     approximate_backlog_count: 7,
                     approximate_backlog_age: std::time::Duration::from_secs(2),
+                    tasks_add_rate: 1.5,
+                    tasks_dispatch_rate: 0.5,
                 },
             )]),
             workflow_stats: None,
@@ -8017,13 +8037,11 @@ mod tests {
                 .approximate_backlog_count,
             7
         );
-        assert_eq!(
-            response
-                .stats
-                .expect("aggregate stats")
-                .approximate_backlog_count,
-            7
-        );
+        let stats = response.stats.expect("aggregate stats");
+        assert_eq!(stats.approximate_backlog_count, 7);
+        assert_eq!(stats.tasks_add_rate, 1.5);
+        assert_eq!(stats.tasks_dispatch_rate, 0.5);
+        assert_eq!(response.stats_by_priority_key[&3].tasks_add_rate, 1.5);
     }
 
     #[test]

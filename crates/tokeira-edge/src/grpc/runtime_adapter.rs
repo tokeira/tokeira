@@ -416,6 +416,23 @@ where
             .await
     }
 
+    async fn task_queue_rates_by_priority(
+        &self,
+        queue: &tokeira_types::QueueKey,
+    ) -> crate::workflow_service::PriorityRates {
+        match queue.task_kind {
+            tokeira_types::TaskKind::Activity => {
+                self.runtime
+                    .activity_broker()
+                    .task_rates_by_priority(queue)
+                    .await
+            }
+            tokeira_types::TaskKind::Workflow => {
+                self.runtime.broker().task_rates_by_priority(queue).await
+            }
+        }
+    }
+
     async fn absorb_unversioned_backlog(&self, queue: &tokeira_types::QueueKey) {
         if queue.task_kind == TaskKind::Activity {
             if let Err(error) = self
@@ -955,6 +972,7 @@ where
                     .runtime
                     .task_queue_backlog_stats_by_priority(&queue)
                     .await;
+                let mut rates_by_priority_key = self.task_queue_rates_by_priority(&queue).await;
                 if matches!(
                     view.record.status,
                     WorkerDeploymentVersionStatus::Current | WorkerDeploymentVersionStatus::Ramping
@@ -977,6 +995,20 @@ where
                             })
                             .or_insert(band);
                     }
+                    for (priority_key, rates) in
+                        self.task_queue_rates_by_priority(&unversioned).await
+                    {
+                        let current = rates_by_priority_key.entry(priority_key).or_default();
+                        current.add += rates.add;
+                        current.dispatch += rates.dispatch;
+                    }
+                }
+                // A key with rates but no backlog is still a band, as v1.31.0
+                // adds one for every key it has counted tasks under
+                // (`GetStatsByPriority`, `physical_task_queue_manager.go:656-663`
+                // @ v1.31.0).
+                for priority_key in rates_by_priority_key.keys() {
+                    stats_by_priority_key.entry(*priority_key).or_default();
                 }
                 let stats = stats_by_priority_key.values().fold(
                     tokeira_runtime::BrokerBacklogStats::default(),
@@ -988,6 +1020,7 @@ where
                 );
                 membership.stats = Some(stats);
                 membership.stats_by_priority_key = Some(stats_by_priority_key);
+                membership.rates_by_priority_key = Some(rates_by_priority_key);
             }
         }
         Ok(view)

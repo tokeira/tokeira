@@ -871,6 +871,17 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         }
     }
 
+    /// One physical queue's add and dispatch rates now, by priority key: what
+    /// v1.31.0 reports as `tasks_add_rate` and `tasks_dispatch_rate`
+    /// (`GetStatsByPriority`, `physical_task_queue_manager.go:646-666` @
+    /// v1.31.0). A queue that has counted nothing has no keys.
+    async fn task_queue_rates_by_priority(
+        &self,
+        _queue: &tokeira_types::QueueKey,
+    ) -> PriorityRates {
+        BTreeMap::new()
+    }
+
     /// Snapshot a directly addressed sticky workflow queue by priority band.
     async fn sticky_task_queue_backlog_stats_by_priority(
         &self,
@@ -2881,12 +2892,7 @@ impl WorkflowService {
                         let poller_scaling_decision = match matched {
                             Some(matched) => {
                                 self.nexus_broker
-                                    .poller_scaling_decision(
-                                        &queue_key,
-                                        &matched,
-                                        poll_started,
-                                        1,
-                                    )
+                                    .poller_scaling_decision(&queue_key, &matched, poll_started, 1)
                                     .await
                             }
                             None => None,
@@ -6445,6 +6451,28 @@ impl WorkflowService {
                     stats_build_id,
                 );
                 let (workflow_stats, activity_stats, stats_by_priority_key) = if req.report_stats {
+                    let unversioned_workflow_queue = queue_key_for_poll(
+                        namespace_id,
+                        &req.task_queue,
+                        TaskKind::Workflow,
+                        None,
+                        None,
+                    );
+                    let unversioned_activity_queue = queue_key_for_poll(
+                        namespace_id,
+                        &req.task_queue,
+                        TaskKind::Activity,
+                        None,
+                        None,
+                    );
+                    let mut workflow_rates = self
+                        .runtime
+                        .task_queue_rates_by_priority(&workflow_queue)
+                        .await;
+                    let mut activity_rates = self
+                        .runtime
+                        .task_queue_rates_by_priority(&activity_queue)
+                        .await;
                     let mut workflow = if req.sticky {
                         self.runtime
                             .sticky_task_queue_backlog_stats_by_priority(&workflow_queue)
@@ -6466,35 +6494,35 @@ impl WorkflowService {
                     if stats_version.is_some() {
                         let unversioned_workflow = self
                             .runtime
-                            .task_queue_backlog_stats_by_priority(&queue_key_for_poll(
-                                namespace_id,
-                                &req.task_queue,
-                                TaskKind::Workflow,
-                                None,
-                                None,
-                            ))
+                            .task_queue_backlog_stats_by_priority(&unversioned_workflow_queue)
                             .await;
                         merge_priority_backlog_stats(&mut workflow, unversioned_workflow);
                         let unversioned_activity = self
                             .runtime
-                            .task_queue_backlog_stats_by_priority(&queue_key_for_poll(
-                                namespace_id,
-                                &req.task_queue,
-                                TaskKind::Activity,
-                                None,
-                                None,
-                            ))
+                            .task_queue_backlog_stats_by_priority(&unversioned_activity_queue)
                             .await;
                         merge_priority_backlog_stats(&mut activity, unversioned_activity);
+                        merge_priority_rates(
+                            &mut workflow_rates,
+                            self.runtime
+                                .task_queue_rates_by_priority(&unversioned_workflow_queue)
+                                .await,
+                        );
+                        merge_priority_rates(
+                            &mut activity_rates,
+                            self.runtime
+                                .task_queue_rates_by_priority(&unversioned_activity_queue)
+                                .await,
+                        );
                     }
-                    let selected = match req.task_kind {
-                        TaskKind::Activity => &activity,
-                        TaskKind::Workflow => &workflow,
+                    let (selected, selected_rates) = match req.task_kind {
+                        TaskKind::Activity => (&activity, &activity_rates),
+                        TaskKind::Workflow => (&workflow, &workflow_rates),
                     };
                     (
-                        Some(aggregate_priority_backlog_stats(&workflow)),
-                        Some(aggregate_priority_backlog_stats(&activity)),
-                        priority_backlog_stats_to_edge(selected),
+                        Some(aggregate_priority_backlog_stats(&workflow, &workflow_rates)),
+                        Some(aggregate_priority_backlog_stats(&activity, &activity_rates)),
+                        priority_backlog_stats_to_edge(selected, selected_rates),
                     )
                 } else {
                     (None, None, BTreeMap::new())
@@ -10400,8 +10428,26 @@ fn merge_priority_backlog_stats(
     }
 }
 
+/// Add and dispatch rates by priority key.
+pub type PriorityRates = BTreeMap<i32, tokeira_runtime::TaskRates>;
+
+/// Sum `source`'s rates into `target`, key by key, as v1.31.0 merges the
+/// stats of the physical queues it describes (`MergeStats`,
+/// `common/taskqueue/stats.go` @ v1.31.0).
+fn merge_priority_rates(target: &mut PriorityRates, source: PriorityRates) {
+    for (priority_key, rates) in source {
+        let current = target.entry(priority_key).or_default();
+        current.add += rates.add;
+        current.dispatch += rates.dispatch;
+    }
+}
+
+/// The task queue's stats across its priority bands: backlog counts and rates
+/// sum, and the backlog age is the oldest band's (`MergeStats`,
+/// `common/taskqueue/stats.go` @ v1.31.0).
 fn aggregate_priority_backlog_stats(
     stats: &tokeira_runtime::PriorityBacklogStats,
+    rates: &PriorityRates,
 ) -> crate::translate::TaskQueueStatsDto {
     let aggregate = stats.values().fold(
         tokeira_runtime::BrokerBacklogStats::default(),
@@ -10414,13 +10460,19 @@ fn aggregate_priority_backlog_stats(
     crate::translate::TaskQueueStatsDto {
         approximate_backlog_count: aggregate.count as i64,
         approximate_backlog_age: aggregate.oldest_age,
+        tasks_add_rate: rates.values().map(|rates| rates.add).sum(),
+        tasks_dispatch_rate: rates.values().map(|rates| rates.dispatch).sum(),
     }
 }
 
+/// Each priority band's stats. A key with rates but no backlog band is still
+/// a band, as v1.31.0 adds one for every key it has counted tasks under
+/// (`GetStatsByPriority`, `physical_task_queue_manager.go:656-663` @ v1.31.0).
 fn priority_backlog_stats_to_edge(
     stats: &tokeira_runtime::PriorityBacklogStats,
+    rates: &PriorityRates,
 ) -> BTreeMap<i32, crate::translate::TaskQueueStatsDto> {
-    stats
+    let mut bands: BTreeMap<i32, crate::translate::TaskQueueStatsDto> = stats
         .iter()
         .map(|(priority_key, band)| {
             (
@@ -10428,10 +10480,17 @@ fn priority_backlog_stats_to_edge(
                 crate::translate::TaskQueueStatsDto {
                     approximate_backlog_count: band.count as i64,
                     approximate_backlog_age: band.oldest_age,
+                    ..Default::default()
                 },
             )
         })
-        .collect()
+        .collect();
+    for (priority_key, rates) in rates {
+        let band = bands.entry(*priority_key).or_default();
+        band.tasks_add_rate = rates.add;
+        band.tasks_dispatch_rate = rates.dispatch;
+    }
+    bands
 }
 
 pub(crate) fn task_queue_config_to_edge(entry: TaskQueueConfigEntry) -> TaskQueueConfig {
@@ -10519,6 +10578,62 @@ pub fn not_wired_runtime() -> anyhow::Error {
 
 #[cfg(test)]
 mod tests {
+    // Rates join the backlog bands key by key; a key with rates and no backlog
+    // is still a band, and the task queue's stats sum both across bands.
+    #[test]
+    fn describe_stats_carry_rates_by_priority() {
+        let backlog = tokeira_runtime::PriorityBacklogStats::from([(
+            3,
+            tokeira_runtime::BrokerBacklogStats {
+                count: 4,
+                oldest_age: std::time::Duration::from_secs(2),
+            },
+        )]);
+        let mut rates = super::PriorityRates::from([(
+            3,
+            tokeira_runtime::TaskRates {
+                add: 1.0,
+                dispatch: 0.25,
+            },
+        )]);
+        super::merge_priority_rates(
+            &mut rates,
+            super::PriorityRates::from([
+                (
+                    3,
+                    tokeira_runtime::TaskRates {
+                        add: 0.5,
+                        dispatch: 0.25,
+                    },
+                ),
+                (
+                    1,
+                    tokeira_runtime::TaskRates {
+                        add: 2.0,
+                        dispatch: 0.0,
+                    },
+                ),
+            ]),
+        );
+
+        let bands = super::priority_backlog_stats_to_edge(&backlog, &rates);
+        assert_eq!(bands.keys().copied().collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(bands[&1].approximate_backlog_count, 0);
+        assert_eq!(bands[&1].tasks_add_rate, 2.0);
+        assert_eq!(bands[&3].approximate_backlog_count, 4);
+        assert_eq!(bands[&3].tasks_add_rate, 1.5);
+        assert_eq!(bands[&3].tasks_dispatch_rate, 0.5);
+
+        let total = super::aggregate_priority_backlog_stats(&backlog, &rates);
+        assert_eq!(total.approximate_backlog_count, 4);
+        assert_eq!(
+            total.approximate_backlog_age,
+            std::time::Duration::from_secs(2)
+        );
+        assert_eq!(total.tasks_add_rate, 3.5);
+        assert_eq!(total.tasks_dispatch_rate, 0.5);
+    }
+
     #[test]
     fn start_internal_errors_hide_storage_identifiers_without_changing_status() {
         let original = "run-key=private bundle=17 shard=4 store-reason";

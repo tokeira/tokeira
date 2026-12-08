@@ -2797,6 +2797,20 @@ impl WorkflowService {
                         .await?,
                 )?;
 
+                // Answer empty at once when the caller's deadline leaves no more than the
+                // tail room, before the poll registers anywhere; otherwise wait until a
+                // second before that deadline, capped at the minute. v1.31.0's frontend
+                // checks here (`contextNearDeadline`, `service/frontend/workflow_handler.go:
+                // 5989 @ v1.31.0`) and matching buffers the Nexus wait like every task
+                // poll's (`pollTask`, `service/matching/matching_engine.go:2833 @ v1.31.0`).
+                let Some(poll_deadline) = crate::long_poll::task_poll_deadline(
+                    req.caller_deadline,
+                    tokio::time::Instant::now(),
+                    crate::long_poll::TASK_POLL_TIMEOUT,
+                ) else {
+                    return Ok(None);
+                };
+
                 // Nexus polls participate in the same Deployment-Version membership
                 // contract as workflow/activity polls. Registration precedes the long
                 // wait, so even an empty timeout records Nexus queue membership
@@ -2826,7 +2840,7 @@ impl WorkflowService {
                     .poll_versioned_for_worker(
                         queue_key.clone(),
                         &WorkerIdentity(req.worker_identity.clone()),
-                        std::time::Duration::from_secs(60),
+                        poll_deadline.saturating_duration_since(tokio::time::Instant::now()),
                     )
                     .await;
 

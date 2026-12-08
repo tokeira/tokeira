@@ -348,6 +348,12 @@ Wire the existing `tokeira-edge` service layer and `tokeira-proto` generated bin
     - DONE. `long_poll::tests` pins the two-second boundary; `task_polls_with_under_two_seconds_left_are_refused` and `poll_nexus_task_queue_with_under_two_seconds_left_is_refused` pin the status, the message, and that no poller or heartbeat is recorded; `workflow_poll_with_time_to_spare_waits_for_work` pins that two seconds is admitted.
     - _Requirements: 7.8_
 
+- [x] 29. Nexus polls honour the caller's deadline
+  - [x] 29.1 Wait until one second before the caller's deadline, at most 60 seconds, and answer empty at once when one second or less remains
+    - Decide the Nexus wait after routing with `crate::long_poll::task_poll_deadline`, before the poll registers its deployment or reaches the broker.
+    - DONE. `poll_nexus_task_queue_answers_empty_a_second_before_the_callers_deadline` pins the wait; `poll_nexus_task_queue_near_its_deadline_after_admission_answers_empty_at_once` pins the empty answer, and that queued work stays for the next poll.
+    - _Requirements: 7.4, 7.5_
+
 ## Notes
 
 - Tasks marked with `*` are optional and can be skipped for faster MVP

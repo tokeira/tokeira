@@ -6384,6 +6384,14 @@ mod tests {
         runtime: Arc<dyn WorkflowRuntimeApi>,
         nexus_http_waiters: crate::nexus_http::NexusHttpWaiterRegistry,
     ) -> (WorkflowServiceGrpc, NexusTaskBroker) {
+        nexus_test_service_with_router(runtime, nexus_http_waiters, Arc::new(LocalOnlyRouter))
+    }
+
+    fn nexus_test_service_with_router(
+        runtime: Arc<dyn WorkflowRuntimeApi>,
+        nexus_http_waiters: crate::nexus_http::NexusHttpWaiterRegistry,
+        router: Arc<dyn crate::routing::EdgeRouter>,
+    ) -> (WorkflowServiceGrpc, NexusTaskBroker) {
         let cache = Arc::new(StaticNamespaceCache);
         let operator_api = Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001"));
         let broker = tokeira_runtime::InMemoryBroker::default();
@@ -6403,7 +6411,7 @@ mod tests {
                 broker,
                 nexus_broker.clone(),
                 LongPollGate::new(LongPollConfig::default()),
-                Arc::new(LocalOnlyRouter),
+                router,
                 HistoryWaitRegistry::default(),
                 WorkerRegistry::default(),
                 Arc::new(tokeira_runtime::InMemoryHeartbeatStore::default()),
@@ -8591,6 +8599,102 @@ mod tests {
             )
             .expect("heartbeat store read should succeed");
         assert!(stored.is_none(), "a refused poll records no heartbeat");
+    }
+
+    fn nexus_poll_request(timeout: &str) -> Request<workflowservice::PollNexusTaskQueueRequest> {
+        with_grpc_timeout(
+            workflowservice::PollNexusTaskQueueRequest {
+                namespace: "default".to_owned(),
+                task_queue: Some(
+                    tokeira_proto::public::temporal::api::taskqueue::v1::TaskQueue {
+                        name: "nexus-q".to_owned(),
+                        ..Default::default()
+                    },
+                ),
+                identity: "worker".to_owned(),
+                ..Default::default()
+            },
+            timeout,
+        )
+    }
+
+    // A Nexus poll waits until a second before its caller's deadline, like every task
+    // poll (`pollTask`, `service/matching/matching_engine.go:2833 @ v1.31.0`), so an
+    // idle queue answers it empty before the caller gives up on it.
+    #[tokio::test(start_paused = true)]
+    async fn poll_nexus_task_queue_answers_empty_a_second_before_the_callers_deadline() {
+        let (grpc, _broker) = nexus_test_service(Arc::new(PollNoneRuntime));
+        let started = tokio::time::Instant::now();
+
+        let response = grpc
+            .poll_nexus_task_queue(nexus_poll_request("5S"))
+            .await
+            .expect("an idle queue answers empty")
+            .into_inner();
+
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(4));
+        assert_eq!(
+            response,
+            workflowservice::PollNexusTaskQueueResponse::default()
+        );
+    }
+
+    // Routing can leave an admitted Nexus poll with no more than the tail room. It then
+    // answers empty without taking queued work (`contextNearDeadline`,
+    // `service/frontend/workflow_handler.go:5989 @ v1.31.0`), and the task waits for a
+    // poll with time to spare.
+    #[tokio::test(start_paused = true)]
+    async fn poll_nexus_task_queue_near_its_deadline_after_admission_answers_empty_at_once() {
+        let (grpc, broker) = nexus_test_service_with_router(
+            Arc::new(PollNoneRuntime),
+            crate::nexus_http::NexusHttpWaiterRegistry::default(),
+            Arc::new(SlowTaskQueueRouter {
+                delay: std::time::Duration::from_secs(2),
+            }),
+        );
+        broker
+            .publish(
+                tokeira_types::DEFAULT_NAMESPACE_ID,
+                TaskQueueName("nexus-q".to_owned()),
+                NexusTask {
+                    token: NexusTaskToken {
+                        namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID.0.to_string(),
+                        task_queue: "nexus-q".to_owned(),
+                        task_id: Uuid::from_u128(11).to_string(),
+                    },
+                    request: NexusTaskRequest::StartOperation {
+                        service: "svc".to_owned(),
+                        operation: "op".to_owned(),
+                        request_id: "req-1".to_owned(),
+                        payload: None,
+                        scheduled_time: Some(OffsetDateTime::UNIX_EPOCH),
+                        callback_url: None,
+                        callback_token: None,
+                    },
+                    origin: tokeira_runtime::NexusQueueKey::unversioned(
+                        tokeira_types::DEFAULT_NAMESPACE_ID,
+                        TaskQueueName("nexus-q".to_owned()),
+                    )
+                    .worker_task_origin(),
+                },
+            )
+            .await;
+        let started = tokio::time::Instant::now();
+
+        let near = grpc
+            .poll_nexus_task_queue(nexus_poll_request("3S"))
+            .await
+            .expect("an empty answer is a success, not a deadline error")
+            .into_inner();
+
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(2));
+        assert_eq!(near, workflowservice::PollNexusTaskQueueResponse::default());
+        let spare = grpc
+            .poll_nexus_task_queue(nexus_poll_request("10S"))
+            .await
+            .expect("a poll with time to spare takes the queued task")
+            .into_inner();
+        assert!(!spare.task_token.is_empty());
     }
 
     #[tokio::test(start_paused = true)]

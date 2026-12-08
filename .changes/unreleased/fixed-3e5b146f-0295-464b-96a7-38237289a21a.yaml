@@ -1,0 +1,3 @@
+kind: fixed
+body: Nexus task polls now wait until a second before the caller's deadline, and answer empty at once when a second or less remains, as in v1.31.0.
+time: 2026-12-08T23:55:25+00:00

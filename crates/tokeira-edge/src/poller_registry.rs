@@ -80,6 +80,23 @@ impl PollerRegistryState {
             );
     }
 
+    /// Identities recorded on exactly `queue` (one physical queue, not the
+    /// family) within `history_ttl`. A read lock and no pruning: callers ask on
+    /// every matched poll, and [`Self::pollers_at`] prunes on Describe.
+    fn count_at(&self, queue: &QueueKey, now: OffsetDateTime, history_ttl: Duration) -> usize {
+        let cutoff = now - history_ttl;
+        self.pollers
+            .read()
+            .expect("poller registry poisoned")
+            .get(queue)
+            .map_or(0, |entries| {
+                entries
+                    .values()
+                    .filter(|poller| poller.last_accessed_at > cutoff)
+                    .count()
+            })
+    }
+
     fn pollers_at(
         &self,
         queue: &QueueKey,
@@ -208,6 +225,15 @@ impl PollerRegistry {
     /// window, deduplicated by worker identity.
     pub fn pollers(&self, queue: &QueueKey, now: OffsetDateTime) -> Vec<ActivePoller> {
         self.state.pollers_at(queue, now, poller_history_ttl())
+    }
+
+    /// How many identities polled exactly this physical queue during the
+    /// history window: the poller count v1.31.0's scaling decision scales its
+    /// rate limit by (`pollerHistory.history.Size()` on the poll's physical
+    /// queue, `physical_task_queue_manager.go:861` @ v1.31.0). Unlike
+    /// [`Self::pollers`] it neither aggregates versions nor takes the write lock.
+    pub fn recent_count(&self, queue: &QueueKey, now: OffsetDateTime) -> usize {
+        self.state.count_at(queue, now, poller_history_ttl())
     }
 
     /// Eagerly remove one worker identity from every physical version and task

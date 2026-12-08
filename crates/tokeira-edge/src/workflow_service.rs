@@ -708,9 +708,18 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
 
     /// Return a poller-count delta after a successful workflow poll, if the
     /// matching plane currently observes pressure on that physical queue.
+    ///
+    /// `poll_started` is when the poll reached matching, the start v1.31.0
+    /// measures a poll's wait from (`localPollStartTime`,
+    /// `matching_engine.go:2816` @ v1.31.0); `recent_pollers` is how many worker
+    /// identities polled this physical queue within the poller history window
+    /// (`pollerHistory.history.Size()`, `physical_task_queue_manager.go:861`
+    /// @ v1.31.0).
     async fn workflow_poller_scaling_decision(
         &self,
         _queue: &tokeira_types::QueueKey,
+        _poll_started: tokio::time::Instant,
+        _recent_pollers: usize,
     ) -> Option<i32> {
         None
     }
@@ -826,9 +835,13 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
 
     /// Return a poller-count delta after a successful activity poll, if the
     /// matching plane currently observes pressure on that physical queue.
+    /// `poll_started` and `recent_pollers` are as for
+    /// [`Self::workflow_poller_scaling_decision`].
     async fn activity_poller_scaling_decision(
         &self,
         _queue: &tokeira_types::QueueKey,
+        _poll_started: tokio::time::Instant,
+        _recent_pollers: usize,
     ) -> Option<i32> {
         None
     }
@@ -5043,14 +5056,15 @@ impl WorkflowService {
                     return Ok(None);
                 };
                 let _permit = self.long_polls.acquire().await?;
+                let poller_queue = queue_key_for_poll(
+                    namespace_id,
+                    &req.task_queue,
+                    TaskKind::Workflow,
+                    req.deployment.clone(),
+                    req.build_id.clone(),
+                );
                 let poller = self.poller_registry.register(
-                    queue_key_for_poll(
-                        namespace_id,
-                        &req.task_queue,
-                        TaskKind::Workflow,
-                        req.deployment.clone(),
-                        req.build_id.clone(),
-                    ),
+                    poller_queue.clone(),
                     WorkerIdentity(req.worker_identity.clone()),
                     self.clock().now(),
                 );
@@ -5096,6 +5110,9 @@ impl WorkflowService {
                 let caller_deadline = req.caller_deadline;
                 let internal = to_internal::poll_request(req, &ctx)?;
                 let scaling_queue = internal.queue.clone();
+                // The poll reaches matching here, admitted and registered: the
+                // point v1.31.0 dates a poll's wait from for its scaling decision.
+                let poll_started = tokio::time::Instant::now();
                 if internal.queue.deployment.is_some() {
                     // A start can publish before this version's first poll has
                     // registered task-queue membership. Re-key that disposable
@@ -5136,8 +5153,15 @@ impl WorkflowService {
                     poller.completed(self.clock().now());
                 }
                 let scaling_decision = if activation.is_some() {
+                    let recent_pollers = self
+                        .poller_registry
+                        .recent_count(&poller_queue, self.clock().now());
                     self.runtime
-                        .workflow_poller_scaling_decision(&scaling_queue)
+                        .workflow_poller_scaling_decision(
+                            &scaling_queue,
+                            poll_started,
+                            recent_pollers,
+                        )
                         .await
                 } else {
                     None
@@ -7260,14 +7284,15 @@ impl WorkflowService {
                     return Ok(ActivityPollResult::Workflow(None));
                 };
                 let _permit = self.long_polls.acquire().await?;
+                let poller_queue = queue_key_for_poll(
+                    namespace_id,
+                    &req.task_queue,
+                    TaskKind::Activity,
+                    req.deployment.clone(),
+                    req.build_id.clone(),
+                );
                 let poller = self.poller_registry.register(
-                    queue_key_for_poll(
-                        namespace_id,
-                        &req.task_queue,
-                        TaskKind::Activity,
-                        req.deployment.clone(),
-                        req.build_id.clone(),
-                    ),
+                    poller_queue.clone(),
                     WorkerIdentity(req.worker_identity.clone()),
                     self.clock().now(),
                 );
@@ -7312,6 +7337,9 @@ impl WorkflowService {
                 let caller_deadline = req.caller_deadline;
                 let internal = to_internal::poll_activity_request(req, &ctx)?;
                 let scaling_queue = internal.queue.clone();
+                // As for a workflow poll; the worker's dispatch rate limit below
+                // waits inside v1.31.0's matching too, so it counts as waiting.
+                let poll_started = tokio::time::Instant::now();
                 if internal.queue.deployment.is_some() {
                     self.runtime
                         .absorb_unversioned_backlog(&internal.queue)
@@ -7432,8 +7460,15 @@ impl WorkflowService {
                 poller.completed(self.clock().now());
                 let started = started.map_err(EdgeError::from)?;
                 let scaling_decision = if started.is_some() {
+                    let recent_pollers = self
+                        .poller_registry
+                        .recent_count(&poller_queue, self.clock().now());
                     self.runtime
-                        .activity_poller_scaling_decision(&scaling_queue)
+                        .activity_poller_scaling_decision(
+                            &scaling_queue,
+                            poll_started,
+                            recent_pollers,
+                        )
                         .await
                 } else {
                     None

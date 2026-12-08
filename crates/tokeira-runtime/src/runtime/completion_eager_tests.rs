@@ -468,6 +468,56 @@ proptest! {
     }
 }
 
+// An eager start takes its scheduling transition's instant, and its schedule-to-close
+// deadline still fires before an equal start-to-close deadline, as v1.31.0's later start
+// stamp orders them (service/history/workflow/mutable_state_impl.go:4147 @ v1.31.0).
+#[tokio::test]
+async fn eager_start_with_equal_close_timeouts_times_out_schedule_to_close() {
+    let (store, runtime, first, _) = fixture().await;
+    let runtime = runtime.with_activity_eager_execution(true);
+    let mut req = completion(&first, false);
+    let mut command = schedule("a", false);
+    if let WorkflowCommand::ScheduleActivity {
+        schedule_to_close_timeout,
+        start_to_close_timeout,
+        heartbeat_timeout,
+        ..
+    } = &mut command
+    {
+        *schedule_to_close_timeout = Some(Duration::seconds(2));
+        *start_to_close_timeout = Some(Duration::seconds(2));
+        *heartbeat_timeout = None;
+    }
+    req.commands = vec![command];
+    let outcome = runtime
+        .complete_workflow_task_with_result(req)
+        .await
+        .unwrap();
+    let task = outcome.activity_tasks[0].clone();
+    assert_eq!(task.started_time, task.scheduled_time);
+    crate::activity_timeout::scan_activity_timeouts_at(
+        &runtime.activity_retry_deps(),
+        None,
+        &runtime.lanes,
+        runtime.lanes.len(),
+        &ActivityTimeoutScannerConfig::default(),
+        task.started_time + Duration::seconds(2),
+    )
+    .await;
+    let history = store.read_history_to_end(first.run_key, 0).await.unwrap();
+    let timeouts: Vec<_> = history
+        .iter()
+        .filter_map(|event| match &event.kind {
+            HistoryEventKind::ActivityTaskTimedOut { timeout_type, .. } => {
+                Some(timeout_type.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(timeouts, ["schedule_to_close"]);
+    stop(&runtime).await;
+}
+
 #[tokio::test]
 async fn failed_completion_never_starts_eager_activity() {
     let (store, runtime, first, _) = fixture().await;

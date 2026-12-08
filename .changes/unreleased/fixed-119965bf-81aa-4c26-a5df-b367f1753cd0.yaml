@@ -1,0 +1,5 @@
+kind: fixed
+body: An eagerly started activity whose schedule-to-close and start-to-close timeouts are equal now times out schedule-to-close, as in v1.31.0.
+time: 2026-12-08T22:30:00+00:00
+custom:
+    Slice: 119965bf-81aa-4c26-a5df-b367f1753cd0

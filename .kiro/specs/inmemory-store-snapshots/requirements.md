@@ -71,7 +71,11 @@ Explicitly out of scope:
   daemon.
 - **Format stability.** The snapshot format is NOT a compatibility surface. It is the
   dev/embedded tier; the version stamp exists to *refuse* old snapshots, not to
-  migrate them. No cross-version decode is ever attempted.
+  migrate them. No cross-version decode is ever attempted. Data carried in a
+  Snapshot_Extension after the payload
+  ([activity-heartbeat-time](../activity-heartbeat-time/requirements.md) Requirement 7)
+  leaves the document and its version unchanged; releases without it refuse such a
+  snapshot as trailing bytes.
 - **Hot restore.** No `&self` method ever replaces a live store's state — a live swap
   would violate the lease/fencing assumptions of every runtime component holding the
   store.
@@ -137,7 +141,7 @@ serialized; restored store gets the default).
 | `dispatch_backlog` | persisted | Ordered durable backlog; restart must not lose undelivered tasks. |
 | `conflict_injections` | **reset** | Test-only OCC conflict hook. |
 | `conflict_policy` | **reset** | Test-only injected conflict policy; restored store gets the default policy. |
-| `activity_state_table` | persisted | Activity timeout/sweep materialization read by sweeps. |
+| `activity_state_table` | slot kept, written empty | The store keeps no activity state table ([activity-state-writes](../activity-state-writes/bugfix.md)). The document keeps the slot so its layout and version don't change; restore discards entries that earlier releases wrote. |
 | `timer_bucket` | persisted | Timer sweep materialization; fire times are absolute `OffsetDateTime`. |
 | `run_shard_map` | persisted | Deterministic run→shard assignment must survive restart or runs change shards. |
 | `shard_count` | persisted | Shard-count configuration participates in shard assignment; a restored store must shard identically. |
@@ -178,8 +182,10 @@ corrupting state.
    current version, THEN THE store SHALL return a version-mismatch error naming both
    the found and supported versions, and SHALL NOT construct a store.
 3. IF `from_snapshot` is given bytes that fail to decode (truncated, corrupt, or
-   trailing garbage after the payload), THEN THE store SHALL return a decode error and
-   SHALL NOT construct a store or panic.
+   bytes after the payload that are not a well-formed Snapshot_Extension,
+   [activity-heartbeat-time](../activity-heartbeat-time/requirements.md) Requirement
+   7.6), THEN THE store SHALL return a decode error and SHALL NOT construct a store or
+   panic.
 4. THE crate documentation for the snapshot API SHALL state that the format is
    unstable across Tokeira versions and exists for the dev/embedded tier only.
 

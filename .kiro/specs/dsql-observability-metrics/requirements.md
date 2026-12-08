@@ -26,7 +26,7 @@ Key constraints:
 - **Connection_Director**: The `DsqlConnectionDirector` in `tokeira-storage::dsql::connection` that manages class-based admission control and delegates physical connection management to the Reservoir.
 - **Reservoir**: The warm connection pool in `tokeira-storage::dsql::reservoir` that pre-creates DSQL connections, retires expired ones, and validates returned connections.
 - **Run_Repository**: The `DsqlRunRepository` in `tokeira-storage::dsql::run_repository` that implements the semantic `RunRepository` contract over DSQL tables.
-- **Projection_Log**: The `DsqlProjectionLog` in `tokeira-storage::dsql::projection_log` that reads projection records for projection workers.
+- **Projection_Log**: The `DsqlProjectionLog` in `tokeira-storage::dsql::projection_log`, from which projectors read projection images and delete the ones they have finished with.
 - **OCC_Conflict**: An optimistic concurrency control conflict (SQLSTATE 40001) returned by DSQL when a transaction's read set was modified by a concurrent commit.
 - **Reservoir_Entry**: A single warmed DSQL connection held in the reservoir's ready channel, with creation time and jittered lifetime.
 - **Class_Budget**: A per-operation-class semaphore in the Connection_Director that prevents one workload type from starving another.
@@ -382,12 +382,7 @@ Key constraints:
 
 ### Requirement 32: Projection Checkpoint Write Latency
 
-**User Story:** As a Tokeira operator, I want a histogram measuring the time to persist the projection worker's cursor checkpoint, so that I can detect when checkpoint writes become a bottleneck for projection throughput.
-
-#### Acceptance Criteria
-
-1. WHEN a projection worker persists its cursor checkpoint, THE Projection_Worker SHALL record `tokeira_projection_checkpoint_write_duration_seconds` as a histogram with label `partition_id`.
-2. THE Projection_Worker SHALL measure duration from the start of the checkpoint write through confirmation of persistence.
+Retired by [projection-passes](../projection-passes/bugfix.md) criterion 2.12: nothing writes a checkpoint. Each pass reports its duration as `tokeira_projection_pass_duration_seconds`, with label `partition_id`.
 
 ---
 
@@ -522,13 +517,31 @@ Key constraints:
 
 ### Requirement 44: Projection Deep Metrics Dashboard Row
 
-**User Story:** As a Tokeira operator, I want a "Projection Deep Metrics" dashboard row showing record-count lag, visibility query latency, search-attribute-attributed query latency, and checkpoint write latency, so that I can diagnose projection pipeline bottlenecks.
+**User Story:** As a Tokeira operator, I want a "Projection Deep Metrics" dashboard row showing the images projection passes read, visibility query latency, search-attribute-attributed query latency, and pass duration, so that I can diagnose projection pipeline bottlenecks.
 
 #### Acceptance Criteria
 
-1. THE Dashboard SHALL include a "Projection Deep Metrics" row with panels for: existing record-count lag per partition, visibility query latency (p50, p95 by query type), search-attribute-attributed query latency (p95 by index table), and checkpoint write latency (p95 by partition).
-2. THE Dashboard record-lag panel SHALL use the existing `tokeira_projection_worker_lag_records` gauge grouped by `partition_id`.
+1. THE Dashboard SHALL include a "Projection Deep Metrics" row with panels for: images read per partition, visibility query latency (p50, p95 by query type), search-attribute-attributed query latency (p95 by index table), and pass duration (p95 by partition).
+2. THE Dashboard images-read panel SHALL use the rate of `tokeira_projection_images_read_total` grouped by `partition_id`. It replaces the worker's record-count lag, which [projection-passes](../projection-passes/bugfix.md) retired with the cursor.
 3. THE Dashboard visibility query panel SHALL use `tokeira_projection_visibility_query_duration_seconds{quantile="0.5"}` and `tokeira_projection_visibility_query_duration_seconds{quantile="0.95"}` grouped by `query_type`.
 4. THE Dashboard search-attribute attribution panel SHALL use `tokeira_projection_sa_index_scan_duration_seconds{quantile="0.95"}` grouped by `index_table`.
-5. THE Dashboard checkpoint panel SHALL use `tokeira_projection_checkpoint_write_duration_seconds{quantile="0.95"}` grouped by `partition_id`.
+5. THE Dashboard pass panel SHALL use `tokeira_projection_pass_duration_seconds{quantile="0.95"}` grouped by `partition_id`.
 6. THE Dashboard panels SHALL use datasource UID `mimir`.
+
+## Phase 13: Round Trips per Operation
+
+### Requirement 45: DSQL Round Trips per Operation
+
+**User Story:** As a Tokeira operator, I want to see how many round trips each DSQL operation makes and which transition or request caused it, so that I can see where a commit's latency comes from, catch a change that adds a statement, and find the transitions and background loops that cost the most.
+
+#### Acceptance Criteria
+
+1. THE process tracing subscriber SHALL see every statement SQLx reports (its `sqlx::query` events), whatever the operator's log filter.
+2. WHEN a transaction inside a DSQL operation ends with COMMIT or ROLLBACK, THE subscriber SHALL record `tokeira_dsql_operation_round_trips` with the round trips the operation made since its previous transaction ended, the transaction's BEGIN included, labelled `transaction` = `committed` or `rolled_back`.
+3. WHEN a DSQL operation's span closes after statements outside any transaction, THE subscriber SHALL record them as one sample labelled `transaction` = `none`.
+4. THE subscriber SHALL charge a statement to the outermost span named `dsql.<operation>` around it, and label the sample `operation` with that name less its `dsql.` prefix.
+5. THE subscriber SHALL label the sample `command_type` with the `tokeira.command_type` field of the nearest span around the operation that has one, or `none` when no span has one.
+6. WHEN a statement runs outside every DSQL operation span, THE subscriber SHALL increment `tokeira_dsql_unattributed_statements_total`.
+7. THE Run_Repository, every other DSQL repository, the Projection_Log and the Dsql_Visibility_Store SHALL run each trait method in a span named `dsql.<operation>` (`dsql.<store>.<method>` outside the Run_Repository).
+8. THE runtime SHALL name the cause of each transition it commits: the lane's command, or the Temporal request on the activity paths that load and commit outside the lane.
+9. THE live statement-budget suite SHALL check the metric against its own count of each committed commit attempt.

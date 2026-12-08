@@ -10,12 +10,9 @@ use tokeira_edge::{
     LongPollGate, NamespaceCache, PendingQueryStore, PollerRegistry, RequestId, ResolvedNamespace,
     VisibilityApi, WorkflowExecutionSummary, WorkflowMutationOutcome, WorkflowRuntimeApi,
     WorkflowService, batch_engine,
-    translate::{
-        batch::{
-            DescribeBatchOperationRequest, ListBatchOperationsRequest, StartBatchOperationRequest,
-            StopBatchOperationRequest,
-        },
-        to_internal::namespace_id_for,
+    translate::batch::{
+        DescribeBatchOperationRequest, ListBatchOperationsRequest, StartBatchOperationRequest,
+        StopBatchOperationRequest,
     },
 };
 use tokeira_kernel::{
@@ -23,13 +20,13 @@ use tokeira_kernel::{
     WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowTaskCompletedRequest,
 };
 use tokeira_runtime::{
-    BacklogConfig, BatchOperationEntry, BatchOperationParams, BatchOperationState,
-    BatchOperationStore, BatchOperationType, BatchProgressCounters, BatchResetTarget,
-    BufferedQueryRegistry, DeleteWorkflowRequest, InMemoryBroker, JobId, LaneConfig,
-    PendingUpdateTransport, QueryResult, ResetWorkflowResult, ScheduleStore, SignalWithStartResult,
-    StartWorkflowResult, TimerScannerConfig, TokeiraRuntime, UpdateLifecycleSnapshot,
-    UpdateTransportResolution, UpdateWaitPolicy, WorkerRegistry, WorkflowDeletion,
-    WorkflowExecutionRef, WorkflowTimeoutScannerConfig,
+    BatchOperationEntry, BatchOperationParams, BatchOperationState, BatchOperationStore,
+    BatchOperationType, BatchProgressCounters, BatchResetTarget, BufferedQueryRegistry,
+    DeleteWorkflowRequest, InMemoryBroker, JobId, LaneConfig, PendingUpdateTransport, QueryResult,
+    ResetWorkflowResult, ScheduleStore, SignalWithStartResult, StartWorkflowResult,
+    TimerScannerConfig, TokeiraRuntime, UpdateLifecycleSnapshot, UpdateTransportResolution,
+    UpdateWaitPolicy, WorkerRegistry, WorkflowDeletion, WorkflowExecutionRef,
+    WorkflowTimeoutScannerConfig,
 };
 use tokeira_storage::{InMemoryStore, ProjectionContext, ProjectionRecord};
 use tokeira_types::{
@@ -174,8 +171,8 @@ impl WorkflowRuntimeApi for RecordingRuntime {
         &self,
         _token: ActivityTaskToken,
         _failure: Payload,
-        _failure_error_type: Option<String>,
-        _is_non_retryable: bool,
+        _failure_classification: tokeira_runtime::retry::ActivityFailure,
+        _last_heartbeat_details: Option<Payloads>,
         _worker_identity: Option<WorkerIdentity>,
         _request: RequestContext,
     ) -> Result<()> {
@@ -223,7 +220,7 @@ impl WorkflowRuntimeApi for RecordingRuntime {
                 transition_seq: TransitionSeq(2),
                 context: ProjectionContext {
                     archetype_id: ArchetypeId::WORKFLOW,
-                    namespace_id: namespace_id_for("default"),
+                    namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
                     business_id: "deleted".to_string(),
                     authority_epoch: 0,
                     status_keyword: "Terminated".to_string(),
@@ -315,6 +312,7 @@ impl WorkflowRuntimeApi for RecordingRuntime {
         _request: RequestContext,
         _timeout: Duration,
         _wait_policy: UpdateWaitPolicy,
+        _request_bytes: u64,
     ) -> Result<UpdateLifecycleSnapshot> {
         unreachable!()
     }
@@ -349,6 +347,7 @@ impl WorkflowRuntimeApi for RecordingRuntime {
         _run_key: RunKey,
         _operation_id: String,
         _scheduled_event_id: i64,
+        _expected_attempt: Option<u32>,
         _resolution: NexusResolution,
     ) -> Result<bool> {
         Ok(false)
@@ -360,6 +359,7 @@ impl WorkflowRuntimeApi for RecordingRuntime {
         _operation_id: String,
         _scheduled_event_id: i64,
         _requested_event_id: i64,
+        _expected_attempt: u32,
         _outcome: tokeira_kernel::NexusCancellationAttemptOutcome,
     ) -> Result<bool> {
         Ok(false)
@@ -434,6 +434,7 @@ impl VisibilityApi for ScriptedVisibility {
 
 fn outcome() -> WorkflowMutationOutcome {
     WorkflowMutationOutcome {
+        completion: None,
         transition_seq: 1,
         last_event_id: 1,
         was_duplicate: false,
@@ -447,7 +448,7 @@ fn edge_context() -> EdgeContext {
         request_id: RequestId::new("req-batch"),
         claims: None,
         auth_principal: None,
-        namespace: Some(ResolvedNamespace::active("default")),
+        namespace: Some(ResolvedNamespace::default()),
         received_at: time::OffsetDateTime::UNIX_EPOCH,
         is_long_poll: false,
     }
@@ -460,7 +461,7 @@ async fn build_service(
 ) -> WorkflowService {
     let namespaces = Arc::new(InMemoryNamespaceCache::new());
     namespaces
-        .insert(ResolvedNamespace::active("default"))
+        .insert(ResolvedNamespace::default())
         .await
         .expect("namespace insert");
     WorkflowService::new_with_stores_and_buffered_queries_and_history_wait_registry(
@@ -499,9 +500,8 @@ async fn seed_workflow(
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     ));
-    let namespace_id = namespace_id_for("default");
+    let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
     let run_key = RunKey::new();
     let run_id = RunId::new();
     let now = time::OffsetDateTime::now_utc();
@@ -679,7 +679,7 @@ async fn start_batch_operation_creates_running_entry_and_duplicate_rejected() {
     runtime.release();
     wait_for_state(
         service.batch_store(),
-        namespace_id_for("default"),
+        tokeira_types::DEFAULT_NAMESPACE_ID,
         &JobId("job-running".to_string()),
         BatchOperationState::Completed,
     )
@@ -758,7 +758,7 @@ async fn stop_describe_and_list_handlers_work() {
     runtime.release();
     wait_for_state(
         service.batch_store(),
-        namespace_id_for("default"),
+        tokeira_types::DEFAULT_NAMESPACE_ID,
         &job_id,
         BatchOperationState::Completed,
     )
@@ -773,7 +773,7 @@ async fn run_batch_operation_processes_explicit_executions_and_counts_progress()
     let runtime = Arc::new(RecordingRuntime::default());
     let service = build_service(runtime.clone(), Arc::new(EmptyVisibilityApi), repo).await;
     let store = service.batch_store();
-    let namespace_id = namespace_id_for("default");
+    let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
     let job_id = JobId("job-explicit".to_string());
     let cancellation = tokio_util::sync::CancellationToken::new();
 
@@ -832,7 +832,7 @@ async fn run_batch_operation_fails_on_visibility_error() {
     let runtime = Arc::new(RecordingRuntime::default());
     let service = build_service(runtime, visibility, repo).await;
     let store = service.batch_store();
-    let namespace_id = namespace_id_for("default");
+    let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
     let job_id = JobId("job-fail".to_string());
     let cancellation = tokio_util::sync::CancellationToken::new();
 
@@ -888,7 +888,7 @@ async fn run_batch_operation_stops_on_cancellation_without_rollback() {
     let runtime = Arc::new(RecordingRuntime::blocking());
     let service = build_service(runtime.clone(), Arc::new(EmptyVisibilityApi), repo).await;
     let store = service.batch_store();
-    let namespace_id = namespace_id_for("default");
+    let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
     let job_id = JobId("job-cancel".to_string());
     let cancellation = tokio_util::sync::CancellationToken::new();
 
@@ -994,7 +994,7 @@ async fn run_batch_operation_uses_visibility_pagination() {
     let runtime = Arc::new(RecordingRuntime::default());
     let service = build_service(runtime.clone(), visibility, repo).await;
     let store = service.batch_store();
-    let namespace_id = namespace_id_for("default");
+    let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
     let job_id = JobId("job-pages".to_string());
     let cancellation = tokio_util::sync::CancellationToken::new();
 
@@ -1051,7 +1051,7 @@ async fn run_batch_operation_dispatches_delete_and_reset() {
     let visibility = Arc::new(EmptyVisibilityApi);
     let runtime = Arc::new(RecordingRuntime::default());
     let service = build_service(runtime.clone(), visibility, repo).await;
-    let namespace_id = namespace_id_for("default");
+    let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
 
     let delete_job = JobId("job-delete".to_string());
     let delete_store = service.batch_store();

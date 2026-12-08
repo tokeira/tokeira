@@ -4,16 +4,15 @@
 //! delivery and timeout state that lives only in memory — republished workflow
 //! and activity tasks, due timers, and the workflow/WFT/activity/Nexus timeout
 //! tracking sets — from the durable transition log, which is the sole authority.
-//! `sweep_shard` performs that rebuild; [`run_lease_renewer`] keeps the shard's
+//! `sweep_shard_inner` performs that rebuild; [`run_lease_renewer`] keeps the shard's
 //! durable lease alive for as long as this node owns it.
 //!
-//! Crash-safety and idempotency. The sweep reads durable state and reconstructs
-//! in-memory derived state; it commits nothing new. Re-running it (after a crash,
-//! a failover, or a re-acquire) therefore reproduces the same in-memory state and
-//! cannot corrupt anything — republishing a task the previous owner already
-//! delivered is harmless because delivery is at-least-once and the kernel fences
-//! duplicates by sequence. This is why the sweep is allowed to run unconditionally
-//! on every takeover.
+//! Crash-safety and idempotency. Recovery reconstructs volatile indexes from
+//! authoritative state. One-run repair transactions replace derived rows; both
+//! walks finish behind the local writer barrier before activation. Due timer
+//! firing and activity preparation then belong to Active-only scanners.
+//! Duplicate delivery remains harmless
+//! because the start transition checks the task incarnation.
 //!
 //! Ordering. The sweep must complete before the shard is marked `Active` and
 //! starts admitting commands (see the `runtime::membership` client); admitting work
@@ -22,20 +21,21 @@
 //! its `on_lost` channel, so a shard whose lease is fenced mid-sweep can be torn
 //! down rather than activated.
 //!
-//! Epoch / lease interaction. Lease acquisition yields a `ShardEpoch` that every
-//! subsequent commit for the shard carries; an older epoch is rejected at commit
-//! time. The renewer does not touch the epoch — it only refreshes the lease's
-//! expiry — so a `Rejected` outcome means another node fenced this one and the
-//! local shard must be relinquished. The sweep deliberately does not consult the
-//! epoch: it reconstructs derived state regardless, because correctness rests on
-//! commit-time fencing, not on the sweep.
+//! Acquisition lifetime. Membership cancels a superseded or failed sweep and
+//! only activates the same local acquisition that began it. Workflow-task
+//! deadline installation and every other recovery tracker check that acquisition
+//! under the owner lock, so an old sweep cannot overwrite successor tracking. These local checks do
+//! not establish a durable fence: every repair transaction separately validates
+//! the original acquisition's owner and epoch, including across OCC retries.
 
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
+#[cfg(test)]
 use time::OffsetDateTime;
-use tokeira_kernel::Command;
-use tokeira_storage::{LeaseOutcome, LeaseRepository, RunRepository};
+use tokeira_storage::{
+    LeaseOutcome, LeaseRepository, RecoveryCursor, RunRepository, WriteFence, recovery_entries,
+};
 use tokeira_types::{ShardEpoch, ShardId};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -43,16 +43,22 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     activity_timeout::{ActivityTrackingEntry, ActivityTrackingState},
     broker::InMemoryBroker,
-    lane::LaneHandle,
     nexus::{
         CompletionCallbackTrackingEntry, CompletionCallbackTrackingState, NexusTimeoutEntry,
         NexusTimeoutTrackingState,
     },
-    runtime::{ActivityRetryDeps, reconcile_activity_dispatch_candidates},
-    scanner::pick_lane_for_run_key,
     timeout::{WorkflowTimeoutEntry, WorkflowTimeoutTrackingState},
     wft_timeout::{WftTimeoutEntry, WftTimeoutKind, WftTimeoutTrackingState},
 };
+
+#[cfg(test)]
+use crate::{
+    lane::LaneHandle,
+    runtime::ActivityRetryDeps,
+    scanner::{command_for_due_timer, pick_lane_for_run_key, settle_failed_due_timer},
+};
+#[cfg(test)]
+use tokeira_storage::DueTimer;
 
 /// Observability summary produced by a shard sweep.
 ///
@@ -63,6 +69,7 @@ pub struct SweepResult {
     pub workflow_tasks_republished: usize,
     pub activity_tasks_republished: usize,
     pub due_timers_injected: usize,
+    pub stale_timer_rows_deleted: usize,
     pub workflow_timeout_entries_reconstructed: usize,
     pub wft_timeout_entries_reconstructed: usize,
     pub activity_tracking_entries_reconstructed: usize,
@@ -71,19 +78,19 @@ pub struct SweepResult {
     pub expired_sticky_claims_cleared: usize,
 }
 
-/// Reconstruct volatile delivery and timeout state for a newly-owned shard.
-///
-/// Reads the durable transition log for `shard_id` and rebuilds the in-memory
-/// derived state the runtime needs to dispatch: republishes dispatchable workflow
-/// and activity tasks to the brokers, injects timers that are already due, and
-/// repopulates the workflow/WFT/activity/Nexus timeout tracking sets. Returns a
-/// [`SweepResult`] tallying the work.
-///
-/// Idempotent and crash-safe: it commits nothing and only mirrors durable state
-/// into memory, so it is safe to run on every shard takeover and to re-run after
-/// a crash (see module docs). Must finish before the shard is marked `Active`, so
-/// no command is admitted against a partially-rebuilt view.
-pub(crate) async fn sweep_shard<R, S>(
+/// Runs the sweep decodes per page of recovery candidates; it holds one page
+/// of states at a time.
+pub(crate) const RECOVERY_PAGE: usize = 100;
+
+/// Rows the sweep reads per page of due timers. A timer row is a few dozen
+/// bytes.
+#[cfg(test)]
+const DUE_TIMER_PAGE: usize = 500;
+
+/// Test lifecycle driver: reconstruct while non-serving, activate, then give
+/// the ordinary activity and timer processing paths their first opportunity.
+#[cfg(test)]
+async fn recover_fixture<R, S>(
     shard_id: ShardId,
     repo: &R,
     broker: &InMemoryBroker,
@@ -100,137 +107,413 @@ where
     R: RunRepository + ?Sized,
     S: RunRepository + 'static,
 {
-    let mut result = SweepResult::default();
+    let owner = retry_deps.shard_owner.clone();
+    let acquisition = {
+        let mut owner = owner.write().unwrap();
+        let epoch = owner.epoch_of(shard_id).unwrap_or(ShardEpoch::ZERO);
+        owner.record_acquired(shard_id, epoch);
+        owner.acquisition(shard_id).unwrap()
+    };
+    let repair = RepairAcquisition {
+        fence: owner.read().unwrap().fence_at(shard_id, acquisition.epoch),
+        owner: owner.clone(),
+        acquisition: acquisition.clone(),
+        max_retries: 3,
+    };
+    let mut result = sweep_shard_inner(
+        shard_id,
+        repo,
+        broker,
+        workflow_timeout_tracking,
+        wft_timeout_tracking,
+        activity_tracking,
+        nexus_timeout_tracking,
+        completion_callback_tracking,
+        &repair,
+        retry_deps.clock.as_ref(),
+    )
+    .await?;
+    assert!(owner.write().unwrap().activate_acquisition(&acquisition));
     let now = OffsetDateTime::now_utc();
-
-    for task in repo
-        .list_dispatchable_workflow_tasks_for_shard(shard_id, usize::MAX)
-        .await?
-    {
-        // Recovery republishes the same derived envelope as the hot path. The
-        // fresh broker has no poller observations, so it safely selects the
-        // supplied normal fallback without mutating durable affinity.
-        broker.publish_workflow_task(task, None).await;
-        result.workflow_tasks_republished += 1;
-    }
-
-    // Only rows due at the sweep's `now` republish — a retry inside its
-    // backoff window stays durable and is picked up by the scanner's
-    // continuous reconciliation once due (v1.31.0 dispatches retries when
-    // their durable retry timer fires, never early). Each due row passes the
-    // same authoritative preparation/rule/routing gate as every other
-    // publication path (via `retry_deps`: the runtime's activity broker,
-    // deployment registry, and tracking), and permanently stale rows are
-    // conditionally pruned while transient failures stay retriable.
-    let due_activity_dispatches = repo
-        .list_due_dispatchable_activity_tasks_for_shard(shard_id, now, usize::MAX)
-        .await?;
-    result.activity_tasks_republished +=
-        reconcile_activity_dispatch_candidates(retry_deps, due_activity_dispatches, now).await;
-
-    for due in repo
-        .list_due_timers_for_shard(shard_id, now, usize::MAX)
-        .await?
-    {
-        let lane = pick_lane_for_run_key(lanes, lane_count, due.run_key).clone();
-        lane.submit(
-            due.run_key,
-            Command::TimerDue(tokeira_kernel::TimerDueRequest {
-                timer_id: due.timer_id,
-                fired_at: now,
-            }),
-        )
-        .await?;
-        result.due_timers_injected += 1;
-    }
-
-    for entry in repo
-        .list_runs_with_workflow_timeouts_for_shard(shard_id, usize::MAX)
-        .await?
-    {
-        workflow_timeout_tracking.insert(WorkflowTimeoutEntry {
-            run_key: entry.run_key,
-            shard_id,
-            workflow_execution_timeout: entry.workflow_execution_timeout,
-            workflow_run_timeout: entry.workflow_run_timeout,
-            started_at: entry.started_at,
-            workflow_start_delay: entry.workflow_start_delay,
-            first_run_started_at: entry.first_run_started_at,
-            has_retry_policy: entry.has_retry_policy,
-        });
-        result.workflow_timeout_entries_reconstructed += 1;
-    }
-
-    for entry in repo
-        .list_started_workflow_tasks_for_shard(shard_id, usize::MAX)
-        .await?
-    {
-        wft_timeout_tracking.insert(WftTimeoutEntry {
-            kind: WftTimeoutKind::StartToClose,
-            run_key: entry.run_key,
-            shard_id,
-            logical_seq: entry.logical_seq,
-            started_event_id: entry.started_event_id,
-            started_at: entry.started_at,
-            workflow_task_timeout: entry.workflow_task_timeout,
-        });
-        result.wft_timeout_entries_reconstructed += 1;
-    }
-
-    for entry in repo
-        .list_open_activities_for_shard(shard_id, usize::MAX)
-        .await?
-    {
-        // Heartbeat history is volatile and not durable: on rebuild the heartbeat
-        // clock restarts (`last_heartbeat_at: None`). Restarting the heartbeat
-        // clock from takeover avoids spuriously timing out an activity whose last
-        // heartbeat predated the failover. Schedule-to-start re-anchors at the
-        // CURRENT attempt's durable dispatch time — a retry's s2s clock runs
-        // from its own dispatch, not from the original schedule, which stays
-        // the schedule-to-close anchor spanning the whole retry chain
-        // (retry.go:108-110 @ v1.31.0).
-        activity_tracking.insert(ActivityTrackingEntry {
-            run_key: entry.run_key,
-            shard_id,
-            activity_id: entry.activity_id,
-            original_scheduled_at: entry.original_scheduled_at,
-            last_dispatched_at: entry
-                .current_attempt_scheduled_at
-                .unwrap_or(entry.original_scheduled_at),
-            started_at: entry.started_at,
-            last_heartbeat_at: None,
-            cancel_requested: false,
-        });
-        result.activity_tracking_entries_reconstructed += 1;
-    }
-
-    for entry in repo
-        .list_pending_nexus_operations_for_shard(shard_id, usize::MAX)
-        .await?
-    {
-        nexus_timeout_tracking.insert(NexusTimeoutEntry {
-            run_key: entry.run_key,
-            shard_id,
-            operation_id: entry.operation_id,
-            scheduled_event_id: entry.scheduled_event_id,
-            scheduled_at: entry.scheduled_at,
-        });
-        result.nexus_timeout_entries_reconstructed += 1;
-    }
-
-    for entry in repo
-        .list_runs_with_pending_completion_callbacks_for_shard(shard_id, usize::MAX)
-        .await?
-    {
-        completion_callback_tracking.insert(CompletionCallbackTrackingEntry {
-            run_key: entry.run_key,
-            shard_id,
-            callback_index: entry.callback_index,
-        });
-        result.completion_callback_entries_reconstructed += 1;
-    }
-
+    let timers = fire_due_timers(shard_id, repo, lanes, lane_count, now, DUE_TIMER_PAGE).await?;
+    result.due_timers_injected = timers.submitted;
+    result.stale_timer_rows_deleted = timers.deleted;
     Ok(result)
+}
+
+/// Acquisition identity and captured durable fence retained across every retry.
+#[derive(Debug)]
+pub(crate) struct RepairAcquisition {
+    pub(crate) owner: Arc<std::sync::RwLock<crate::shard::ShardOwner>>,
+    pub(crate) acquisition: crate::shard::ShardAcquisition,
+    pub(crate) max_retries: u32,
+    // Never read the current owner's fence on retry: a replacement may already
+    // hold this home, while this work still belongs to the old acquisition.
+    pub(crate) fence: WriteFence,
+}
+
+impl RepairAcquisition {
+    pub(crate) fn validate(&self) -> Result<()> {
+        crate::serving_gate::validate(&self.owner, &self.acquisition)
+    }
+
+    async fn repair_activity<R: RunRepository + ?Sized>(
+        &self,
+        repo: &R,
+        run_key: tokeira_types::RunKey,
+    ) -> Result<()> {
+        let mut after = None::<tokeira_storage::ActivityRepairCursor>;
+        let mut restarts = 0u32;
+        loop {
+            self.validate()?;
+            let result = repo
+                .reconcile_activity_dispatch_page(
+                    self.acquisition.shard_id,
+                    run_key,
+                    after,
+                    self.fence.clone(),
+                )
+                .await;
+            // A completed old-generation page may have repaired durable rows,
+            // but cannot grant serving rights or install replacement tracking.
+            self.validate()?;
+            match result {
+                Err(error)
+                    if error.is::<tokeira_storage::ActivityDispatchRepairConflict>()
+                        && restarts < self.max_retries =>
+                {
+                    restarts += 1;
+                    after = None;
+                }
+                result => {
+                    let page = result
+                        .with_context(|| format!("repair activity dispatch for {run_key:?}"))?;
+                    let Some(next) = page.continuation else {
+                        return Ok(());
+                    };
+                    if let Some(previous) = after {
+                        if previous.observed_seq != next.observed_seq {
+                            restarts += 1;
+                            anyhow::ensure!(
+                                restarts <= self.max_retries,
+                                "activity repair state kept changing for {run_key:?}"
+                            );
+                        } else {
+                            anyhow::ensure!(
+                                previous != next,
+                                "activity repair made no progress for {run_key:?}"
+                            );
+                        }
+                    }
+                    after = Some(next);
+                }
+            }
+        }
+    }
+
+    async fn repair<R: RunRepository + ?Sized>(
+        &self,
+        repo: &R,
+        run_key: tokeira_types::RunKey,
+    ) -> Result<()> {
+        for attempt in 0..=self.max_retries {
+            self.validate()?;
+            match repo
+                .reconcile_workflow_dispatch_run(
+                    self.acquisition.shard_id,
+                    run_key,
+                    self.fence.clone(),
+                )
+                .await
+            {
+                Err(error)
+                    if error.is::<tokeira_storage::WorkflowDispatchRepairConflict>()
+                        && attempt < self.max_retries =>
+                {
+                    continue;
+                }
+                result => {
+                    result.with_context(|| format!("repair workflow dispatch for {run_key:?}"))?
+                }
+            }
+            metrics::counter!(crate::metrics::WORKFLOW_DISPATCH_REPAIRS_TOTAL).increment(1);
+            self.validate()?;
+            repo.reconcile_outbound_run(self.acquisition.shard_id, run_key, self.fence.clone())
+                .await
+                .with_context(|| format!("repair outbound operations for {run_key:?}"))?;
+            self.validate()?;
+            return self.repair_activity(repo, run_key).await;
+        }
+        unreachable!("last repair attempt returns")
+    }
+}
+
+pub(crate) async fn sweep_shard_inner<R>(
+    shard_id: ShardId,
+    repo: &R,
+    broker: &InMemoryBroker,
+    workflow_timeout_tracking: &WorkflowTimeoutTrackingState,
+    wft_timeout_tracking: &WftTimeoutTrackingState,
+    activity_tracking: &ActivityTrackingState,
+    nexus_timeout_tracking: &NexusTimeoutTrackingState,
+    completion_callback_tracking: &CompletionCallbackTrackingState,
+    repair: &RepairAcquisition,
+    clock: &dyn tokeira_clock::Clock,
+) -> Result<SweepResult>
+where
+    R: RunRepository + ?Sized,
+{
+    let mut result = SweepResult::default();
+
+    // Every run whose stored state holds work to rebuild, a page at a time:
+    // its speculative task is republished, and its normal intent, timeouts and
+    // callbacks are tracked again, all from one decode of its state
+    // (recovery-index Requirement 4). Runs with nothing to rebuild are never
+    // read.
+    let mut cursor: Option<RecoveryCursor> = None;
+    loop {
+        repair.validate()?;
+        let page = repo
+            .list_recovery_candidates_for_shard(shard_id, cursor.as_ref(), RECOVERY_PAGE)
+            .await?;
+        repair.validate()?;
+        for state in &page.states {
+            repair.repair(repo, state.run_key).await?;
+            let entries = recovery_entries(state);
+            if let Some(task) = entries.dispatchable_workflow_task {
+                // Recovery republishes the same derived envelope as the hot
+                // path. The fresh broker has no poller observations, so it
+                // safely selects the supplied normal fallback without mutating
+                // durable affinity.
+                if state.pending_workflow_task.as_ref().is_some_and(|pending| {
+                    pending.task_type == tokeira_kernel::WorkflowTaskType::Speculative
+                }) {
+                    broker.publish_speculative_workflow_task(task, None).await;
+                    result.workflow_tasks_republished += 1;
+                }
+            }
+            if let Some(entry) = entries.workflow_timeout {
+                workflow_timeout_tracking.insert(WorkflowTimeoutEntry {
+                    run_key: entry.run_key,
+                    shard_id,
+                    workflow_execution_timeout: entry.workflow_execution_timeout,
+                    workflow_run_timeout: entry.workflow_run_timeout,
+                    started_at: entry.started_at,
+                    workflow_start_delay: entry.workflow_start_delay,
+                    first_run_started_at: entry.first_run_started_at,
+                    has_retry_policy: entry.has_retry_policy,
+                });
+                result.workflow_timeout_entries_reconstructed += 1;
+            }
+            if let Some(entry) = entries.started_workflow_task {
+                wft_timeout_tracking.insert(WftTimeoutEntry {
+                    kind: WftTimeoutKind::StartToClose,
+                    run_key: entry.run_key,
+                    shard_id,
+                    logical_seq: entry.logical_seq,
+                    started_event_id: entry.started_event_id,
+                    started_at: entry.started_at,
+                    workflow_task_timeout: entry.workflow_task_timeout,
+                });
+                result.wft_timeout_entries_reconstructed += 1;
+            }
+            if let Some(entry) = entries.sticky_deadline {
+                // Durable sticky timers survive affinity reset and restart
+                // (workflow/task_generator.go:GenerateScheduleWorkflowTaskTasks
+                // @ v1.31.0). Anchor directly at the stored deadline, including
+                // overdue entries; reconstruction never grants another window.
+                wft_timeout_tracking.insert(WftTimeoutEntry {
+                    kind: WftTimeoutKind::ScheduleToStart,
+                    run_key: entry.run_key,
+                    shard_id,
+                    logical_seq: entry.logical_seq,
+                    started_event_id: 0,
+                    started_at: entry.deadline,
+                    workflow_task_timeout: time::Duration::ZERO,
+                });
+                result.wft_timeout_entries_reconstructed += 1;
+            }
+            #[cfg(test)]
+            wft_timeout_tracking.pause_recovery().await?;
+            repair.validate()?;
+            for entry in entries.activities {
+                // The last heartbeat time comes from the run's state, so the
+                // heartbeat deadline is the one the previous owner would have
+                // evaluated (runtime-sweeper-recovery Requirement 8.6;
+                // timer_sequence.go:341-351 @ v1.31.0). Schedule-to-start
+                // re-anchors at the CURRENT attempt's durable dispatch time: a
+                // retry's s2s clock runs from its own dispatch, not from the
+                // original schedule, which stays the schedule-to-close anchor
+                // spanning the whole retry chain (retry.go:108-110 @ v1.31.0).
+                activity_tracking.insert(ActivityTrackingEntry {
+                    timeouts: state
+                        .activities
+                        .get(&entry.activity_id)
+                        .map(crate::activity_timeout::ActivityTimeouts::from),
+                    run_key: entry.run_key,
+                    shard_id,
+                    activity_id: entry.activity_id,
+                    original_scheduled_at: entry.original_scheduled_at,
+                    last_dispatched_at: entry
+                        .current_attempt_scheduled_at
+                        .unwrap_or(entry.original_scheduled_at),
+                    started_at: entry.started_at,
+                    last_heartbeat_at: entry.last_heartbeat_at,
+                    cancel_requested: false,
+                });
+                result.activity_tracking_entries_reconstructed += 1;
+            }
+            let mut recovered = activity_tracking.clone();
+            recovered.eligibility = recovered.eligibility.recovery();
+            recovered.refresh_eligibility(state, shard_id, clock.now());
+            for entry in entries.nexus_timeouts {
+                nexus_timeout_tracking.insert(NexusTimeoutEntry {
+                    timeouts: state
+                        .pending_nexus_operations
+                        .get(&entry.operation_id)
+                        .map(crate::nexus::NexusTimeouts::from),
+                    run_key: entry.run_key,
+                    shard_id,
+                    operation_id: entry.operation_id,
+                    scheduled_event_id: entry.scheduled_event_id,
+                    scheduled_at: entry.scheduled_at,
+                });
+                result.nexus_timeout_entries_reconstructed += 1;
+            }
+            for entry in entries.completion_callbacks {
+                completion_callback_tracking.insert(CompletionCallbackTrackingEntry {
+                    timing: state
+                        .completion_callbacks
+                        .get(entry.callback_index)
+                        // Recovery may have lost the Scheduled invocation. Unknown
+                        // timing requests an immediate authoritative reload.
+                        .filter(|callback| {
+                            callback.state != tokeira_kernel::CallbackState::Scheduled
+                        })
+                        .map(crate::nexus::CompletionCallbackTiming::from),
+                    run_key: entry.run_key,
+                    shard_id,
+                    callback_index: entry.callback_index,
+                });
+                result.completion_callback_entries_reconstructed += 1;
+            }
+        }
+        match page.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+
+    {
+        // Recovery flags establish missing wanted rows. The complete home index
+        // supplies the complementary walk: closed/excluded runs and orphans can
+        // still own stale rows, including sticky rows outside the queue index.
+        let limit = std::num::NonZeroU32::new(64).expect("nonzero repair page");
+        let mut after = None;
+        loop {
+            repair.validate()?;
+            let keys = repo
+                .list_workflow_dispatch_for_home(shard_id, after, limit)
+                .await?;
+            repair.validate()?;
+            let exhausted = keys.len() < limit.get() as usize;
+            after = keys.last().copied();
+            for key in keys {
+                repair.repair(repo, key).await?;
+            }
+            if exhausted {
+                break;
+            }
+        }
+        repair.validate()?;
+    }
+    {
+        // The queue index omits pre-upgrade NULL digests. The complete home
+        // walk also finds stale rows for closed/non-candidate runs and orphans.
+        // Positions advance independently of repairs that delete those rows.
+        let limit = std::num::NonZeroU32::new(64).expect("nonzero activity repair page");
+        let mut after = None;
+        let mut last_run = None;
+        loop {
+            repair.validate()?;
+            let page = repo
+                .list_activity_dispatch_home_page(shard_id, after, limit)
+                .await?;
+            repair.validate()?;
+            for position in page.candidates {
+                if last_run != Some(position.run_key) {
+                    repair.repair_activity(repo, position.run_key).await?;
+                    last_run = Some(position.run_key);
+                }
+            }
+            after = page.last_examined.or(after);
+            if page.exhausted {
+                break;
+            }
+        }
+        repair.validate()?;
+    }
+    Ok(result)
+}
+
+/// What firing a shard's due timers did.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct DueTimerPass {
+    /// Timers handed to their run's lane and committed.
+    submitted: usize,
+    /// Rows of runs that have closed or gone, deleted.
+    deleted: usize,
+}
+
+/// Fire a shard's due timers a page at a time, exactly as the timer scanner
+/// does.
+///
+/// Each timer is submitted with the scanner's command, so the workflow start
+/// delay elapses rather than firing as a user timer. A row the kernel rejects
+/// because its run is gone is deleted, and any other rejection or failure is
+/// left for the scanner, so one stale or failing row never aborts the sweep
+/// (the kernel rejects a stale `TimerDue` as a harmless no-op). The cursor
+/// advances past every row it reads, so the pass ends even when rows stay.
+#[cfg(test)]
+async fn fire_due_timers<R>(
+    shard_id: ShardId,
+    repo: &R,
+    lanes: &[LaneHandle],
+    lane_count: usize,
+    now: OffsetDateTime,
+    page_size: usize,
+) -> Result<DueTimerPass>
+where
+    R: RunRepository + ?Sized,
+{
+    let page_size = page_size.max(1);
+    let mut pass = DueTimerPass::default();
+    let mut after: Option<DueTimer> = None;
+    loop {
+        let page = repo
+            .list_due_timers_for_shard(shard_id, now, after.as_ref(), page_size)
+            .await?;
+        let more = page.len() == page_size;
+        after = page.last().cloned();
+        for due in page {
+            let lane = pick_lane_for_run_key(lanes, lane_count, due.run_key).clone();
+            match lane
+                .submit(due.run_key, command_for_due_timer(due.clone(), now))
+                .await
+            {
+                Ok(_) => pass.submitted += 1,
+                Err(error) => {
+                    pass.deleted += usize::from(
+                        settle_failed_due_timer(repo, Some(shard_id), &due, &error).await,
+                    );
+                }
+            }
+        }
+        if !more {
+            return Ok(pass);
+        }
+    }
 }
 
 /// Periodically renew a shard lease until cancelled or fenced.
@@ -256,6 +539,35 @@ pub async fn run_lease_renewer<R>(
 ) where
     R: LeaseRepository + 'static,
 {
+    run_lease_renewer_scoped(
+        repo,
+        shard_id,
+        owner,
+        node_endpoint,
+        epoch,
+        interval,
+        max_retries,
+        cancel,
+        on_lost,
+        None,
+    )
+    .await;
+}
+
+pub(crate) async fn run_lease_renewer_scoped<R>(
+    repo: Arc<R>,
+    shard_id: ShardId,
+    owner: String,
+    node_endpoint: String,
+    epoch: ShardEpoch,
+    interval: tokio::time::Duration,
+    max_retries: u32,
+    cancel: CancellationToken,
+    on_lost: oneshot::Sender<()>,
+    acquisition: Option<crate::shard::ShardAcquisition>,
+) where
+    R: LeaseRepository + 'static,
+{
     let mut failures = 0u32;
     let mut on_lost = Some(on_lost);
 
@@ -265,14 +577,51 @@ pub async fn run_lease_renewer<R>(
             _ = tokio::time::sleep(interval) => {}
         }
 
-        match repo
-            .renew_bundle(shard_id, owner.clone(), epoch, node_endpoint.clone())
-            .await
+        let started = tokio::time::Instant::now();
+        let deadline = acquisition.as_ref().and_then(|acquisition| {
+            *acquisition
+                .deadline
+                .lock()
+                .expect("acquisition deadline lock poisoned")
+        });
+        let renewal = repo.renew_bundle(shard_id, owner.clone(), epoch, node_endpoint.clone());
+        let outcome = if let Some(deadline) = deadline {
+            match tokio::time::timeout_at(deadline, renewal).await {
+                Ok(outcome) if started < deadline && tokio::time::Instant::now() < deadline => {
+                    outcome
+                }
+                _ => {
+                    cancel.cancel();
+                    if let Some(tx) = on_lost.take() {
+                        let _ = tx.send(());
+                    }
+                    break;
+                }
+            }
+        } else {
+            renewal.await
+        };
+        if matches!(
+            outcome,
+            Ok(LeaseOutcome::Renewed { .. } | LeaseOutcome::Acquired { .. })
+        ) && let Some(acquisition) = &acquisition
+            && let Some(duration) = repo.bundle_lease_duration()
         {
+            let duration = std::time::Duration::try_from(duration)
+                .expect("repository grants positive lease duration");
+            // Request start is no later than the repository's timestamp, so this
+            // deadline never extends admission beyond the granted durable lease.
+            *acquisition
+                .deadline
+                .lock()
+                .expect("acquisition deadline lock poisoned") = Some(started + duration);
+        }
+        match outcome {
             Ok(LeaseOutcome::Renewed { .. }) => {
                 failures = 0;
             }
             Ok(LeaseOutcome::Rejected { .. }) => {
+                cancel.cancel();
                 if let Some(tx) = on_lost.take() {
                     let _ = tx.send(());
                 }
@@ -290,6 +639,7 @@ pub async fn run_lease_renewer<R>(
                     "lease renewer failed to renew shard lease"
                 );
                 if failures > max_retries {
+                    cancel.cancel();
                     if let Some(tx) = on_lost.take() {
                         let _ = tx.send(());
                     }
@@ -306,6 +656,7 @@ pub(crate) fn lease_rejected_error(shard_id: ShardId) -> anyhow::Error {
 
 #[cfg(test)]
 mod tests {
+    use tokeira_storage::WriteFence;
     // These tests use `ShardEpoch::ZERO` intentionally: they exercise recovery
     // sweep logic against an InMemoryStore with no placement controller. Fencing
     // is not relevant here — the tests validate timeout reconstruction, not
@@ -325,7 +676,7 @@ mod tests {
     };
     use tokeira_storage::{CommitResult, InMemoryStore};
     use tokeira_types::{
-        ExecutionStatus, LogicalTaskSeq, Memo, NamespaceId, Payloads, QueueKey, RunId, RunKey,
+        ExecutionStatus, LogicalTaskSeq, Memo, NamespaceId, QueueKey, RunId, RunKey,
         SearchAttributes, ShardEpoch, ShardId, TaskKind, TaskQueueName, TransitionSeq,
         WorkerIdentity, WorkflowId, WorkflowType,
     };
@@ -336,16 +687,20 @@ mod tests {
     fn sweep_retry_deps(
         store: &InMemoryStore,
         activity_broker: &InMemoryActivityBroker,
+        shard_count: u32,
     ) -> ActivityRetryDeps<InMemoryStore> {
         ActivityRetryDeps {
             repo: Arc::new(store.clone()),
-            shard_owner: Arc::new(RwLock::new(ShardOwner::new(4))),
+            shard_owner: Arc::new(RwLock::new(ShardOwner::new(shard_count))),
             controller_managed_placement: false,
             max_occ_retries: 3,
             broker: activity_broker.clone(),
+            delivery: None,
             delivery_metrics: crate::DeliveryMetrics::new(),
             tracking: ActivityTrackingState::default(),
             worker_deployment_registry: Arc::new(RwLock::new(None)),
+            lanes: Vec::new(),
+            clock: tokeira_clock::system_clock(),
         }
     }
 
@@ -354,7 +709,12 @@ mod tests {
 
     #[async_trait::async_trait]
     impl DispatchPublisher for NoopPublisher {
-        async fn publish(&self, _run_key: RunKey, _ops: &[DispatchOp]) -> anyhow::Result<()> {
+        async fn publish(
+            &self,
+            _run_key: RunKey,
+            _execution_home: ShardId,
+            _ops: &[DispatchOp],
+        ) -> anyhow::Result<()> {
             Ok(())
         }
         async fn submit_to_run(
@@ -374,7 +734,11 @@ mod tests {
 
     fn sample_state(run_key: RunKey) -> WorkflowState {
         WorkflowState {
+            activity_start_receipts: std::collections::BTreeMap::new(),
+            used_worker_deployment_versions: Some(Vec::new()),
             completed_update_count: 0,
+            signal_count: 0,
+            outbound: Some(Default::default()),
             run_key,
             namespace_id: NamespaceId::new(),
             workflow_id: WorkflowId("wf".into()),
@@ -390,6 +754,7 @@ mod tests {
             external_payload_size_bytes: 0,
             next_workflow_task_seq: LogicalTaskSeq(1),
             pending_workflow_task: Some(PendingWorkflowTask {
+                original_scheduled_at: None,
                 advice: Default::default(),
                 task_type: tokeira_kernel::WorkflowTaskType::Normal,
                 schedule_to_start_deadline: None,
@@ -437,6 +802,8 @@ mod tests {
             pending_external_cancels: Default::default(),
             pending_updates: Default::default(),
             admitted_updates: Default::default(),
+            history_admitted_updates: Default::default(),
+            completed_updates: Default::default(),
             pending_nexus_operations: Default::default(),
             versioning_info: None,
             worker_deployment_name: None,
@@ -466,6 +833,9 @@ mod tests {
             activity_ops: Default::default(),
             timer_ops: Default::default(),
             dispatch_ops: Default::default(),
+            events_numbered_at_close: 0,
+            workflow_task_heartbeat_timed_out: false,
+            growth_limits: None,
         }
     }
 
@@ -492,6 +862,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workflow_dispatch_recovery_preserves_stored_speculative_delivery() {
+        let store = InMemoryStore::default();
+        let run_key = RunKey::new();
+        let mut transition = start_transition(run_key);
+        transition.next_state.next_workflow_task_seq = LogicalTaskSeq(2);
+        transition
+            .next_state
+            .pending_workflow_task
+            .as_mut()
+            .unwrap()
+            .task_type = tokeira_kernel::WorkflowTaskType::Speculative;
+        let namespace_id = transition.next_state.namespace_id;
+        assert!(matches!(
+            store
+                .commit_transition(run_key, transition, WriteFence::Unfenced)
+                .await
+                .unwrap(),
+            CommitResult::Applied { .. }
+        ));
+        let broker = InMemoryBroker::default();
+        let activity_broker = InMemoryActivityBroker::default();
+        let (lanes, lane_count) = make_lanes(&store);
+        let result = recover_fixture(
+            ShardId(0),
+            &store,
+            &broker,
+            &lanes,
+            lane_count,
+            &WorkflowTimeoutTrackingState::default(),
+            &WftTimeoutTrackingState::default(),
+            &ActivityTrackingState::default(),
+            &NexusTimeoutTrackingState::default(),
+            &CompletionCallbackTrackingState::default(),
+            &sweep_retry_deps(&store, &activity_broker, 1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.workflow_tasks_republished, 1);
+        let queue = QueueKey {
+            namespace_id,
+            task_queue: TaskQueueName("q".into()),
+            task_kind: TaskKind::Workflow,
+            deployment: None,
+            build_id: None,
+        };
+        let (task, _) = broker
+            .poll_workflow_task(
+                &queue,
+                &WorkerIdentity("worker".into()),
+                std::time::Duration::ZERO,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .into_queued()
+            .unwrap();
+        assert_eq!(task.run_key, run_key);
+        assert_eq!(task.logical_seq, LogicalTaskSeq(1));
+        assert!(
+            store
+                .list_workflow_dispatch_for_home(
+                    ShardId(0),
+                    None,
+                    std::num::NonZeroU32::new(1).unwrap(),
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn sweep_shard_reconstructs_started_workflow_task_timeouts() {
         let shard_count = 1u32;
         let store = InMemoryStore::with_shard_count(shard_count);
@@ -500,6 +942,7 @@ mod tests {
         let mut transition = start_transition(run_key);
         transition.next_state.workflow_task_timeout = Duration::seconds(15);
         transition.next_state.pending_workflow_task = Some(PendingWorkflowTask {
+            original_scheduled_at: None,
             advice: Default::default(),
             task_type: tokeira_kernel::WorkflowTaskType::Normal,
             schedule_to_start_deadline: None,
@@ -514,7 +957,7 @@ mod tests {
             attempt: 2,
         });
         let result = store
-            .commit_transition(run_key, transition, ShardEpoch::ZERO)
+            .commit_transition(run_key, transition, WriteFence::Unfenced)
             .await
             .unwrap();
         assert!(matches!(result, CommitResult::Applied { .. }));
@@ -527,7 +970,7 @@ mod tests {
         let ats = ActivityTrackingState::default();
         let nts = NexusTimeoutTrackingState::default();
 
-        let result = sweep_shard(
+        let result = recover_fixture(
             shard_id,
             &store,
             &broker,
@@ -538,7 +981,7 @@ mod tests {
             &ats,
             &nts,
             &CompletionCallbackTrackingState::default(),
-            &sweep_retry_deps(&store, &activity_broker),
+            &sweep_retry_deps(&store, &activity_broker, shard_count),
         )
         .await
         .unwrap();
@@ -576,19 +1019,17 @@ mod tests {
 
                 for idx in 0..run_count {
                     let run_key = RunKey::new();
-                    let computed_shard = ShardId(
-                        (run_key.0.as_u128() as u32)
-                            % shard_count,
-                    );
                     let mut t = start_transition(run_key);
                     t.next_state.namespace_id = ns;
                     t.next_state.workflow_id =
                         WorkflowId(format!("wf-{idx}"));
+                    let computed_shard = tokeira_types::execution_home_bundle(
+                        t.next_state.namespace_id.0.as_bytes(), t.next_state.workflow_id.0.as_bytes(), shard_count);
                     let result = store
                         .commit_transition(
                             run_key,
                             t,
-                            ShardEpoch::ZERO,
+                            WriteFence::Unfenced,
                         )
                         .await
                         .unwrap();
@@ -614,7 +1055,7 @@ mod tests {
                 let nts =
                     NexusTimeoutTrackingState::default();
 
-                let result = sweep_shard(
+                let result = recover_fixture(
                     shard_id,
                     &store,
                     &broker,
@@ -625,36 +1066,13 @@ mod tests {
                     &ats,
                     &nts,
                     &CompletionCallbackTrackingState::default(),
-                    &sweep_retry_deps(&store, &activity_broker),
+                    &sweep_retry_deps(&store, &activity_broker, shard_count),
                 )
                 .await
                 .unwrap();
 
-                prop_assert_eq!(
-                    result.workflow_tasks_republished,
-                    expected_runs.len(),
-                );
-
-                let queue = QueueKey {
-                    namespace_id: ns,
-                    task_queue: TaskQueueName("q".into()),
-                    task_kind: TaskKind::Workflow,
-                    deployment: None,
-                    build_id: None,
-                };
-                let worker =
-                    WorkerIdentity("w".into());
-                let mut polled = Vec::new();
-                while let Some(polled_task) = broker
-                    .poll_workflow_task(&queue, &worker, std::time::Duration::from_millis(1))
-                    .await
-                    .unwrap()
-                {
-                    let Some((task, _)) = polled_task.into_queued() else {
-                        continue;
-                    };
-                    polled.push(task.run_key)
-                }
+                prop_assert_eq!(result.workflow_tasks_republished, 0);
+                let mut polled = store.list_workflow_dispatch_for_home(shard_id, None, std::num::NonZeroU32::new(64).unwrap()).await.unwrap();
                 polled.sort_by_key(|rk| rk.0);
                 let mut expected_sorted =
                     expected_runs.clone();
@@ -686,14 +1104,12 @@ mod tests {
 
                 for idx in 0..run_count {
                     let run_key = RunKey::new();
-                    let computed_shard = ShardId(
-                        (run_key.0.as_u128() as u32)
-                            % shard_count,
-                    );
                     let mut t = start_transition(run_key);
                     t.next_state.namespace_id = ns;
                     t.next_state.workflow_id =
                         WorkflowId(format!("wf-{idx}"));
+                    let computed_shard = tokeira_types::execution_home_bundle(
+                        t.next_state.namespace_id.0.as_bytes(), t.next_state.workflow_id.0.as_bytes(), shard_count);
                     let act_id = format!("act-{idx}");
                     let queue = QueueKey {
                         namespace_id: ns,
@@ -716,12 +1132,12 @@ mod tests {
                         retry_last_worker_identity: None,
                         activity_id: act_id.clone(),
                         activity_type: "activity-type".into(),
-                        schedule_event_id: idx as i64,
+                        schedule_event_id: idx as i64 + 1,
                         task_queue: TaskQueueName("q".into()),
                         deployment: None,
                         build_id: None,
-                        input: Payloads::default(),
-                        header: None,
+                        retired_input: Default::default(),
+                        retired_header: Default::default(),
                         last_failure: None,
                         heartbeat_details: None,
                         attempt: 1,
@@ -738,6 +1154,7 @@ mod tests {
                         pause_info: None,
                         stamp: 0,
                         priority: None,
+                        last_heartbeat_at: None,
                     };
                     t.activity_ops
                         .push(ActivityOp::Upsert(act.clone()));
@@ -748,8 +1165,7 @@ mod tests {
                         DispatchOp::EnqueueActivityTask {
                             queue,
                             activity_id: act_id.clone(),
-                            input: Payloads::default(),
-                            schedule_event_id: idx as i64,
+                            schedule_event_id: idx as i64 + 1,
                             attempt: 1,
                             dispatch_revision: 0,
                             stamp: 0,
@@ -765,7 +1181,7 @@ mod tests {
                         .commit_transition(
                             run_key,
                             t,
-                            ShardEpoch::ZERO,
+                            WriteFence::Unfenced,
                         )
                         .await
                         .unwrap();
@@ -791,7 +1207,7 @@ mod tests {
                 let nts =
                     NexusTimeoutTrackingState::default();
 
-                let result = sweep_shard(
+                let result = recover_fixture(
                     shard_id,
                     &store,
                     &broker,
@@ -802,31 +1218,18 @@ mod tests {
                     &ats,
                     &nts,
                     &CompletionCallbackTrackingState::default(),
-                    &sweep_retry_deps(&store, &activity_broker),
+                    &sweep_retry_deps(&store, &activity_broker, shard_count),
                 )
                 .await
                 .unwrap();
 
                 prop_assert_eq!(
                     result.activity_tasks_republished,
-                    expected_runs.len(),
+                    0,
                 );
 
-                let queue = QueueKey {
-                    namespace_id: ns,
-                    task_queue: TaskQueueName("q".into()),
-                    task_kind: TaskKind::Activity,
-                    deployment: None,
-                    build_id: None,
-                };
-                let mut polled = Vec::new();
-                while let Some((task, _)) = activity_broker
-                    .poll_activity_task(&queue, std::time::Duration::from_millis(1))
-                    .await
-                    .unwrap()
-                {
-                    polled.push(task.run_key)
-                }
+                let page = store.list_activity_dispatch_home_page(shard_id, None, std::num::NonZeroU32::new(64).unwrap()).await.unwrap();
+                let mut polled: Vec<_> = page.candidates.into_iter().map(|position| position.run_key).collect();
                 polled.sort_by_key(|rk| rk.0);
                 let mut expected_sorted =
                     expected_runs.clone();
@@ -898,8 +1301,8 @@ mod tests {
                     task_queue: TaskQueueName("q".into()),
                     deployment: None,
                     build_id: None,
-                    input: Payloads::default(),
-                    header: None,
+                    retired_input: Default::default(),
+                    retired_header: Default::default(),
                     last_failure: None,
                     heartbeat_details: None,
                     attempt: 2,
@@ -915,6 +1318,7 @@ mod tests {
                     pause_info: None,
                     stamp: activity_stamp,
                     priority: activity_priority.clone(),
+                    last_heartbeat_at: None,
                 };
                 transition.activity_ops.push(ActivityOp::Upsert(act.clone()));
                 transition
@@ -930,7 +1334,6 @@ mod tests {
                         build_id: None,
                     },
                     activity_id: "activity".into(),
-                    input: Payloads::default(),
                     schedule_event_id: 7,
                     attempt: 2,
                     dispatch_revision: 11,
@@ -943,7 +1346,7 @@ mod tests {
                     priority: activity_priority.clone(),
                 });
                 store
-                    .commit_transition(run_key, transition, ShardEpoch::ZERO)
+                    .commit_transition(run_key, transition, WriteFence::Unfenced)
                     .await
                     .unwrap();
 
@@ -951,7 +1354,7 @@ mod tests {
                     let workflow_broker = InMemoryBroker::default();
                     let activity_broker = InMemoryActivityBroker::default();
                     let (lanes, lane_count) = make_lanes(&store);
-                    sweep_shard(
+                    recover_fixture(
                         shard_id,
                         &store,
                         &workflow_broker,
@@ -962,41 +1365,19 @@ mod tests {
                         &ActivityTrackingState::default(),
                         &NexusTimeoutTrackingState::default(),
                         &CompletionCallbackTrackingState::default(),
-                        &sweep_retry_deps(&store, &activity_broker),
+                        &sweep_retry_deps(&store, &activity_broker, 1),
                     )
                     .await
                     .unwrap();
-                    let workflow = workflow_broker
-                        .poll_workflow_task(
-                            &QueueKey {
-                                namespace_id,
-                                task_queue: TaskQueueName("q".into()),
-                                task_kind: TaskKind::Workflow,
-                                deployment: None,
-                                build_id: None,
-                            },
-                            &WorkerIdentity("worker".into()),
-                            std::time::Duration::ZERO,
-                        )
-                        .await
-                        .unwrap()
-                        .and_then(|result| result.into_queued().map(|queued| queued.0))
-                        .expect("recovered workflow task");
-                    let activity = activity_broker
-                        .poll_activity_task(
-                            &QueueKey {
-                                namespace_id,
-                                task_queue: TaskQueueName("q".into()),
-                                task_kind: TaskKind::Activity,
-                                deployment: None,
-                                build_id: None,
-                            },
-                            std::time::Duration::ZERO,
-                        )
-                        .await
-                        .unwrap()
-                        .expect("recovered activity task")
-                        .0;
+                    let page = store.list_workflow_dispatch_page(&tokeira_storage::WorkflowDiscoveryRange {
+                        namespace_id, queue_name: TaskQueueName("q".into()), routing: tokeira_storage::WorkflowDispatchRouting::Live,
+                    }, None, std::num::NonZeroU32::new(64).unwrap()).await.unwrap();
+                    let source = crate::discovery::WorkflowSource { repo: Arc::new(store.clone()), registry: Arc::new(RwLock::new(None)) };
+                    let workflow = source.resolve(&page.candidates[0]).await.unwrap().unwrap();
+                    let page = store.list_activity_dispatch_page(&tokeira_storage::ActivityDiscoveryRange {
+                        namespace_id, queue_name: TaskQueueName("q".into()),
+                    }, OffsetDateTime::now_utc(), None, std::num::NonZeroU32::new(64).unwrap()).await.unwrap();
+                    let activity = page.candidates.into_iter().next().unwrap().row.unwrap().task();
                     (workflow, activity)
                 };
 
@@ -1005,7 +1386,20 @@ mod tests {
                 prop_assert_eq!(first_workflow.logical_seq, LogicalTaskSeq(logical_seq));
                 prop_assert_eq!(&first_workflow.priority, &workflow_priority);
                 prop_assert_eq!(first_activity.stamp, activity_stamp);
-                prop_assert_eq!(&first_activity.priority, &activity_priority);
+                let expected_activity_priority = match (&workflow_priority, &activity_priority) {
+                    (None, None) => None,
+                    (parent, child) => {
+                        let empty = Priority { priority_key: 0, fairness_key: String::new(), fairness_weight: 0.0 };
+                        let parent = parent.clone().unwrap_or_else(|| empty.clone());
+                        let child = child.clone().unwrap_or(empty);
+                        Some(Priority {
+                            priority_key: if child.priority_key != 0 { child.priority_key } else { parent.priority_key },
+                            fairness_key: if !child.fairness_key.is_empty() { child.fairness_key } else { parent.fairness_key },
+                            fairness_weight: if child.fairness_weight != 0.0 { child.fairness_weight } else { parent.fairness_weight },
+                        })
+                    }
+                };
+                prop_assert_eq!(&first_activity.priority, &expected_activity_priority);
                 prop_assert_eq!(second_workflow.logical_seq, first_workflow.logical_seq);
                 prop_assert_eq!(second_workflow.priority, first_workflow.priority);
                 prop_assert_eq!(second_activity.activity_id, first_activity.activity_id);
@@ -1037,13 +1431,11 @@ mod tests {
 
                 for idx in 0..run_count {
                     let run_key = RunKey::new();
-                    let computed_shard = ShardId(
-                        (run_key.0.as_u128() as u32)
-                            % shard_count,
-                    );
                     let mut t = start_transition(run_key);
                     t.next_state.workflow_id =
                         WorkflowId(format!("wf-{idx}"));
+                    let computed_shard = tokeira_types::execution_home_bundle(
+                        t.next_state.namespace_id.0.as_bytes(), t.next_state.workflow_id.0.as_bytes(), shard_count);
                     let timer_id = format!("tmr-{idx}");
                     let tmr = TimerState {
                         timer_id: timer_id.clone(),
@@ -1060,7 +1452,7 @@ mod tests {
                         .commit_transition(
                             run_key,
                             t,
-                            ShardEpoch::ZERO,
+                            WriteFence::Unfenced,
                         )
                         .await
                         .unwrap();
@@ -1086,7 +1478,7 @@ mod tests {
                 let nts =
                     NexusTimeoutTrackingState::default();
 
-                let result = sweep_shard(
+                let result = recover_fixture(
                     shard_id,
                     &store,
                     &broker,
@@ -1097,7 +1489,7 @@ mod tests {
                     &ats,
                     &nts,
                     &CompletionCallbackTrackingState::default(),
-                    &sweep_retry_deps(&store, &activity_broker),
+                    &sweep_retry_deps(&store, &activity_broker, shard_count),
                 )
                 .await
                 .unwrap();
@@ -1119,7 +1511,7 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(100))]
 
         #[test]
-        fn cold_recovery_republishes_sticky_work_on_normal_queue(
+        fn cold_recovery_retains_overdue_sticky_intent_until_timeout(
             _seed in 0u32..100,
         ) {
             let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1153,7 +1545,7 @@ mod tests {
                     .commit_transition(
                         run_key,
                         t,
-                        ShardEpoch::ZERO,
+                        WriteFence::Unfenced,
                     )
                     .await
                     .unwrap();
@@ -1175,7 +1567,7 @@ mod tests {
                 let nts =
                     NexusTimeoutTrackingState::default();
 
-                let result = sweep_shard(
+                let result = recover_fixture(
                     shard_id,
                     &store,
                     &broker,
@@ -1186,48 +1578,17 @@ mod tests {
                     &ats,
                     &nts,
                     &CompletionCallbackTrackingState::default(),
-                    &sweep_retry_deps(&store, &activity_broker),
+                    &sweep_retry_deps(&store, &activity_broker, shard_count),
                 )
                 .await
                 .unwrap();
 
-                // The task was republished (1 workflow task
-                // in the shard).
-                prop_assert_eq!(
-                    result.workflow_tasks_republished,
-                    1,
-                );
-
-                // A new broker has no recent/active sticky poller, so
-                // publication atomically selects the normal fallback.
-                let queue = QueueKey {
-                    namespace_id: ns,
-                    task_queue: TaskQueueName("q".into()),
-                    task_kind: TaskKind::Workflow,
-                    deployment: None,
-                    build_id: None,
-                };
-                let worker =
-                    WorkerIdentity("any-worker".into());
-                let polled = broker
-                    .poll_workflow_task(
-                        &queue,
-                        &worker,
-                        std::time::Duration::from_millis(
-                            10,
-                        ),
-                    )
-                    .await
-                    .unwrap();
-                prop_assert!(polled.is_some());
-                let (task, _) = polled
-                    .unwrap()
-                    .into_queued()
-                    .expect("queued workflow task");
-                prop_assert_eq!(
-                    task.sticky_preferred,
-                    None,
-                );
+                prop_assert_eq!(result.workflow_tasks_republished, 0);
+                let entries = wfts.snapshot();
+                prop_assert_eq!(entries.len(), 1);
+                prop_assert_eq!(entries[0].started_at, far_past);
+                prop_assert_eq!(entries[0].kind, WftTimeoutKind::ScheduleToStart);
+                prop_assert_eq!(store.list_workflow_dispatch_for_home(shard_id, None, std::num::NonZeroU32::new(64).unwrap()).await.unwrap(), vec![run_key]);
                 let LoadedRun::Existing(stored) = store.load_run(run_key).await.unwrap() else {
                     unreachable!("committed run exists");
                 };
@@ -1240,13 +1601,14 @@ mod tests {
     // ── Property 9: Activity tracking reconstruction
     //    fidelity ────────────────────────────────────
     // Feature: runtime-sweeper-recovery
-    // **Validates: Requirements 8.1, 8.2, 8.3**
+    // **Validates: Requirements 8.1, 8.2, 8.3, 8.6**
+    // Feature: activity-heartbeat-time, Property 8: The Sweep restores the time
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(100))]
 
         #[test]
         fn activity_tracking_reconstruction_fidelity(
-            _seed in 0u32..100,
+            heartbeat_offset in proptest::option::of(-10_000_000_000i64..10_000_000_000),
         ) {
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(async {
@@ -1270,8 +1632,8 @@ mod tests {
                     task_queue: TaskQueueName("q".into()),
                     deployment: None,
                     build_id: None,
-                    input: Payloads::default(),
-                    header: None,
+                    retired_input: Default::default(),
+                    retired_header: Default::default(),
                     last_failure: None,
                     heartbeat_details: None,
                     attempt: 2,
@@ -1294,10 +1656,14 @@ mod tests {
                         fixed_now()
                             + Duration::seconds(2),
                     ),
-                    started_event_id: None,
+                    started_event_id: Some(8),
                     pause_info: None,
                     stamp: 0,
                     priority: None,
+                    // Any stored time, before or after the attempt's start.
+                    last_heartbeat_at: heartbeat_offset.map(|offset| {
+                        fixed_now() + Duration::nanoseconds(offset)
+                    }),
                 };
                 t.activity_ops.push(ActivityOp::Upsert(
                     act.clone(),
@@ -1310,7 +1676,7 @@ mod tests {
                     .commit_transition(
                         run_key,
                         t,
-                        ShardEpoch::ZERO,
+                        WriteFence::Unfenced,
                     )
                     .await
                     .unwrap();
@@ -1332,7 +1698,7 @@ mod tests {
                 let nts =
                     NexusTimeoutTrackingState::default();
 
-                let _ = sweep_shard(
+                let _ = recover_fixture(
                     shard_id,
                     &store,
                     &broker,
@@ -1343,7 +1709,7 @@ mod tests {
                     &ats,
                     &nts,
                     &CompletionCallbackTrackingState::default(),
-                    &sweep_retry_deps(&store, &activity_broker),
+                    &sweep_retry_deps(&store, &activity_broker, shard_count),
                 )
                 .await
                 .unwrap();
@@ -1367,7 +1733,7 @@ mod tests {
                 );
                 prop_assert_eq!(
                     entry.last_heartbeat_at,
-                    None,
+                    act.last_heartbeat_at,
                 );
                 prop_assert_eq!(
                     entry.cancel_requested,
@@ -1380,6 +1746,110 @@ mod tests {
                 Ok::<(), proptest::test_runner::TestCaseError>(())
             })?;
         }
+    }
+
+    #[tokio::test]
+    async fn takeover_times_out_only_activities_that_stopped_heartbeating() {
+        // After a takeover the heartbeat deadline runs from the stored last
+        // heartbeat (activity-heartbeat-time, Requirements 5.1 and 5.3). Each
+        // attempt started an hour ago with a 10s heartbeat timeout: the one
+        // that heartbeated 2s ago keeps running, while the one silent for a
+        // minute and the one that never heartbeated time out and retry.
+        let store = InMemoryStore::with_shard_count(1);
+        let shard_id = ShardId(0);
+        let now = OffsetDateTime::now_utc();
+        let started_at = now - Duration::hours(1);
+        let mut runs = Vec::new();
+        for last_heartbeat_at in [
+            Some(now - Duration::seconds(2)),
+            Some(now - Duration::seconds(60)),
+            None,
+        ] {
+            let run_key = RunKey::new();
+            let mut t = start_transition(run_key);
+            let act = ActivityState {
+                last_attempt_complete_time: None,
+                cancel_requested: false,
+                activity_reset: false,
+                reset_heartbeats: false,
+                started_identity: None,
+                retry_last_worker_identity: None,
+                activity_id: "act-1".into(),
+                activity_type: "activity-type".into(),
+                schedule_event_id: 7,
+                task_queue: TaskQueueName("q".into()),
+                deployment: None,
+                build_id: None,
+                retired_input: Default::default(),
+                retired_header: Default::default(),
+                last_failure: None,
+                heartbeat_details: None,
+                attempt: 1,
+                retry_policy: Some(tokeira_types::RetryPolicy {
+                    initial_interval: Duration::seconds(1),
+                    backoff_coefficient: 2.0,
+                    maximum_interval: None,
+                    maximum_attempts: 0,
+                    non_retryable_error_types: Vec::new(),
+                }),
+                schedule_to_close_timeout: None,
+                schedule_to_start_timeout: None,
+                start_to_close_timeout: Some(Duration::hours(2)),
+                heartbeat_timeout: Some(Duration::seconds(10)),
+                scheduled_at: started_at - Duration::seconds(1),
+                current_attempt_scheduled_at: Some(started_at - Duration::seconds(1)),
+                started_at: Some(started_at),
+                started_event_id: Some(8),
+                pause_info: None,
+                stamp: 0,
+                priority: None,
+                last_heartbeat_at,
+            };
+            t.activity_ops.push(ActivityOp::Upsert(act.clone()));
+            t.next_state.activities.insert("act-1".into(), act);
+            store
+                .commit_transition(run_key, t, WriteFence::Unfenced)
+                .await
+                .unwrap();
+            runs.push(run_key);
+        }
+
+        let broker = InMemoryBroker::default();
+        let activity_broker = InMemoryActivityBroker::default();
+        let (lanes, lane_count) = make_lanes(&store);
+        let deps = sweep_retry_deps(&store, &activity_broker, 1);
+        recover_fixture(
+            shard_id,
+            &store,
+            &broker,
+            &lanes,
+            lane_count,
+            &WorkflowTimeoutTrackingState::default(),
+            &WftTimeoutTrackingState::default(),
+            &deps.tracking,
+            &NexusTimeoutTrackingState::default(),
+            &CompletionCallbackTrackingState::default(),
+            &deps,
+        )
+        .await
+        .unwrap();
+        crate::activity_timeout::scan_activity_timeouts_once(
+            &deps,
+            None,
+            &lanes,
+            lane_count,
+            &crate::activity_timeout::ActivityTimeoutScannerConfig::default(),
+        )
+        .await;
+
+        let mut attempts = Vec::new();
+        for run_key in runs {
+            let LoadedRun::Existing(state) = store.load_run(run_key).await.unwrap() else {
+                panic!("seeded run should exist");
+            };
+            attempts.push(state.activities["act-1"].attempt);
+        }
+        assert_eq!(attempts, vec![1, 2, 2]);
     }
 
     #[tokio::test]
@@ -1406,8 +1876,8 @@ mod tests {
             task_queue: TaskQueueName("q".into()),
             deployment: None,
             build_id: None,
-            input: Payloads::default(),
-            header: None,
+            retired_input: Default::default(),
+            retired_header: Default::default(),
             last_failure: None,
             heartbeat_details: None,
             attempt: 2,
@@ -1423,13 +1893,14 @@ mod tests {
             pause_info: None,
             stamp: 1,
             priority: None,
+            last_heartbeat_at: None,
         };
         t.activity_ops.push(ActivityOp::Upsert(act.clone()));
         t.next_state
             .activities
             .insert(act.activity_id.clone(), act.clone());
         store
-            .commit_transition(run_key, t, ShardEpoch::ZERO)
+            .commit_transition(run_key, t, WriteFence::Unfenced)
             .await
             .unwrap();
 
@@ -1437,7 +1908,7 @@ mod tests {
         let activity_broker = InMemoryActivityBroker::default();
         let (lanes, lane_count) = make_lanes(&store);
         let ats = ActivityTrackingState::default();
-        let _ = sweep_shard(
+        let _ = recover_fixture(
             shard_id,
             &store,
             &broker,
@@ -1448,7 +1919,7 @@ mod tests {
             &ats,
             &NexusTimeoutTrackingState::default(),
             &CompletionCallbackTrackingState::default(),
-            &sweep_retry_deps(&store, &activity_broker),
+            &sweep_retry_deps(&store, &activity_broker, 1),
         )
         .await
         .unwrap();
@@ -1493,7 +1964,7 @@ mod tests {
                     .commit_transition(
                         run_key,
                         t,
-                        ShardEpoch::ZERO,
+                        WriteFence::Unfenced,
                     )
                     .await
                     .unwrap();
@@ -1515,7 +1986,7 @@ mod tests {
                 let nts =
                     NexusTimeoutTrackingState::default();
 
-                let _ = sweep_shard(
+                let _ = recover_fixture(
                     shard_id,
                     &store,
                     &broker,
@@ -1526,7 +1997,7 @@ mod tests {
                     &ats,
                     &nts,
                     &CompletionCallbackTrackingState::default(),
-                    &sweep_retry_deps(&store, &activity_broker),
+                    &sweep_retry_deps(&store, &activity_broker, shard_count),
                 )
                 .await
                 .unwrap();
@@ -1613,7 +2084,7 @@ mod tests {
                     .commit_transition(
                         run_key,
                         t,
-                        ShardEpoch::ZERO,
+                        WriteFence::Unfenced,
                     )
                     .await
                     .unwrap();
@@ -1635,7 +2106,7 @@ mod tests {
                 let nts =
                     NexusTimeoutTrackingState::default();
 
-                let _ = sweep_shard(
+                let _ = recover_fixture(
                     shard_id,
                     &store,
                     &broker,
@@ -1646,7 +2117,7 @@ mod tests {
                     &ats,
                     &nts,
                     &CompletionCallbackTrackingState::default(),
-                    &sweep_retry_deps(&store, &activity_broker),
+                    &sweep_retry_deps(&store, &activity_broker, shard_count),
                 )
                 .await
                 .unwrap();
@@ -1697,13 +2168,11 @@ mod tests {
 
                 for idx in 0..run_count {
                     let run_key = RunKey::new();
-                    let computed_shard = ShardId(
-                        (run_key.0.as_u128() as u32)
-                            % shard_count,
-                    );
                     let mut t = start_transition(run_key);
                     t.next_state.workflow_id =
                         WorkflowId(format!("wf-{idx}"));
+                    let computed_shard = tokeira_types::execution_home_bundle(
+                        t.next_state.namespace_id.0.as_bytes(), t.next_state.workflow_id.0.as_bytes(), shard_count);
                     let timer_id =
                         format!("tmr-{idx}");
                     let tmr = TimerState {
@@ -1721,7 +2190,7 @@ mod tests {
                         .commit_transition(
                             run_key,
                             t,
-                            ShardEpoch::ZERO,
+                            WriteFence::Unfenced,
                         )
                         .await
                         .unwrap();
@@ -1751,6 +2220,7 @@ mod tests {
                     &store,
                     target_shard,
                     &config,
+                    OffsetDateTime::now_utc(),
                     |due, _fired_at| {
                         let submitted =
                             submitted_clone.clone();
@@ -1774,5 +2244,275 @@ mod tests {
                 Ok::<(), proptest::test_runner::TestCaseError>(())
             })?;
         }
+    }
+
+    async fn commit(store: &InMemoryStore, run_key: RunKey, transition: Transition) {
+        let result = store
+            .commit_transition(run_key, transition, WriteFence::Unfenced)
+            .await
+            .unwrap();
+        assert!(matches!(result, CommitResult::Applied { .. }));
+    }
+
+    /// Commit a running run whose state and timer row both hold `timer_id`,
+    /// due at `fixed_now()`.
+    async fn commit_run_with_due_timer(store: &InMemoryStore, timer_id: &str) -> RunKey {
+        let run_key = RunKey::new();
+        let mut transition = start_transition(run_key);
+        let timer = TimerState {
+            timer_id: timer_id.to_string(),
+            started_event_id: 11,
+            fire_at: fixed_now(),
+        };
+        transition.timer_ops.push(TimerOp::Upsert(timer.clone()));
+        transition
+            .next_state
+            .timers
+            .insert(timer_id.to_string(), timer);
+        commit(store, run_key, transition).await;
+        run_key
+    }
+
+    /// Commit a running run with one unstarted activity whose dispatch row is
+    /// due, on queue `q` of namespace `ns`.
+    async fn commit_run_with_due_activity(store: &InMemoryStore, ns: NamespaceId) -> RunKey {
+        let run_key = RunKey::new();
+        let mut transition = start_transition(run_key);
+        transition.next_state.namespace_id = ns;
+        transition.next_state.workflow_id = WorkflowId(format!("wf-{}", run_key.0));
+        let activity = ActivityState {
+            last_attempt_complete_time: None,
+            cancel_requested: false,
+            activity_reset: false,
+            reset_heartbeats: false,
+            started_identity: None,
+            retry_last_worker_identity: None,
+            activity_id: "act".into(),
+            activity_type: "activity-type".into(),
+            schedule_event_id: 5,
+            task_queue: TaskQueueName("q".into()),
+            deployment: None,
+            build_id: None,
+            retired_input: Default::default(),
+            retired_header: Default::default(),
+            last_failure: None,
+            heartbeat_details: None,
+            attempt: 1,
+            retry_policy: None,
+            schedule_to_close_timeout: None,
+            schedule_to_start_timeout: None,
+            start_to_close_timeout: None,
+            heartbeat_timeout: None,
+            scheduled_at: fixed_now(),
+            current_attempt_scheduled_at: Some(OffsetDateTime::UNIX_EPOCH),
+            started_at: None,
+            started_event_id: None,
+            pause_info: None,
+            stamp: 0,
+            priority: None,
+            last_heartbeat_at: None,
+        };
+        transition
+            .activity_ops
+            .push(ActivityOp::Upsert(activity.clone()));
+        transition
+            .next_state
+            .activities
+            .insert("act".into(), activity);
+        transition
+            .dispatch_ops
+            .push(DispatchOp::EnqueueActivityTask {
+                queue: QueueKey {
+                    namespace_id: ns,
+                    task_queue: TaskQueueName("q".into()),
+                    task_kind: TaskKind::Activity,
+                    deployment: None,
+                    build_id: None,
+                },
+                activity_id: "act".into(),
+                schedule_event_id: 5,
+                attempt: 1,
+                dispatch_revision: 0,
+                stamp: 0,
+                dispatch_at: OffsetDateTime::UNIX_EPOCH,
+                schedule_to_close_timeout: None,
+                schedule_to_start_timeout: None,
+                start_to_close_timeout: None,
+                heartbeat_timeout: None,
+                priority: None,
+            });
+        commit(store, run_key, transition).await;
+        run_key
+    }
+
+    /// The sweep elapses a due workflow start delay. Fired as a user timer it
+    /// would record a `TimerFired` for a timer the workflow never started.
+    #[tokio::test]
+    async fn sweep_elapses_a_due_start_delay() {
+        let store = InMemoryStore::with_shard_count(1);
+        let run_key = RunKey::new();
+        let mut transition = start_transition(run_key);
+        // A delayed start schedules no workflow task until the delay elapses.
+        transition.next_state.pending_workflow_task = None;
+        let delay = TimerState {
+            timer_id: tokeira_kernel::WORKFLOW_START_DELAY_TIMER_ID.to_string(),
+            started_event_id: 0,
+            fire_at: fixed_now(),
+        };
+        transition.timer_ops.push(TimerOp::Upsert(delay.clone()));
+        transition
+            .next_state
+            .timers
+            .insert(delay.timer_id.clone(), delay);
+        commit(&store, run_key, transition).await;
+        let (lanes, lane_count) = make_lanes(&store);
+
+        let pass = fire_due_timers(
+            ShardId(0),
+            &store,
+            &lanes,
+            lane_count,
+            fixed_now(),
+            DUE_TIMER_PAGE,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(pass.submitted, 1);
+        let LoadedRun::Existing(state) = store.load_run(run_key).await.unwrap() else {
+            panic!("run should exist");
+        };
+        assert!(state.timers.is_empty());
+        assert!(state.pending_workflow_task.is_some());
+        let history = store.read_history_to_end(run_key, 0).await.unwrap();
+        assert!(!history.is_empty());
+        assert!(!history.iter().any(|event| matches!(
+            event.kind,
+            tokeira_kernel::HistoryEventKind::TimerFired { .. }
+        )));
+    }
+
+    /// One rejected row never stops the sweep: the row of a closed run is
+    /// deleted, a row the kernel rejects for another reason is left for the
+    /// timer scanner, and the other due timers still fire.
+    #[tokio::test]
+    async fn sweep_survives_timer_rows_the_kernel_rejects() {
+        let store = InMemoryStore::with_shard_count(1);
+        let live = commit_run_with_due_timer(&store, "live").await;
+
+        // A closed run whose timer row an earlier release left behind.
+        let closed = commit_run_with_due_timer(&store, "left-behind").await;
+        let mut close = start_transition(closed);
+        close.expected_seq = TransitionSeq(1);
+        close.next_state.transition_seq = TransitionSeq(2);
+        close.next_state.status = ExecutionStatus::Completed;
+        close.next_state.closed_at = Some(fixed_now());
+        close.next_state.pending_workflow_task = None;
+        commit(&store, closed, close).await;
+
+        // An open run whose state no longer holds the timer its row names.
+        let unknown = RunKey::new();
+        let mut transition = start_transition(unknown);
+        transition.timer_ops.push(TimerOp::Upsert(TimerState {
+            timer_id: "unknown".into(),
+            started_event_id: 11,
+            fire_at: fixed_now(),
+        }));
+        commit(&store, unknown, transition).await;
+
+        let broker = InMemoryBroker::default();
+        let activity_broker = InMemoryActivityBroker::default();
+        let (lanes, lane_count) = make_lanes(&store);
+        let result = recover_fixture(
+            ShardId(0),
+            &store,
+            &broker,
+            &lanes,
+            lane_count,
+            &WorkflowTimeoutTrackingState::default(),
+            &WftTimeoutTrackingState::default(),
+            &ActivityTrackingState::default(),
+            &NexusTimeoutTrackingState::default(),
+            &CompletionCallbackTrackingState::default(),
+            &sweep_retry_deps(&store, &activity_broker, 1),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.due_timers_injected, 1);
+        assert_eq!(result.stale_timer_rows_deleted, 1);
+        let LoadedRun::Existing(state) = store.load_run(live).await.unwrap() else {
+            panic!("run should exist");
+        };
+        assert!(state.timers.is_empty());
+        let remaining = store
+            .list_due_timers_for_shard(ShardId(0), fixed_now(), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].run_key, unknown);
+    }
+
+    /// The sweep reads due timers a page at a time and fires every one.
+    #[tokio::test]
+    async fn sweep_pages_through_due_timers() {
+        let store = InMemoryStore::with_shard_count(1);
+        for index in 0..5 {
+            commit_run_with_due_timer(&store, &format!("timer-{index}")).await;
+        }
+        let (lanes, lane_count) = make_lanes(&store);
+
+        let pass = fire_due_timers(ShardId(0), &store, &lanes, lane_count, fixed_now(), 2)
+            .await
+            .unwrap();
+
+        assert_eq!(pass.submitted, 5);
+        assert!(
+            store
+                .list_due_timers_for_shard(ShardId(0), fixed_now(), None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// Canonical queue traversal remains complete after recovery no longer publishes.
+    #[tokio::test]
+    async fn activity_discovery_pages_after_recovery() {
+        let store = InMemoryStore::with_shard_count(1);
+        let ns = NamespaceId::new();
+        let mut runs = Vec::new();
+        for _ in 0..5 {
+            runs.push(commit_run_with_due_activity(&store, ns).await);
+        }
+        let range = tokeira_storage::ActivityDiscoveryRange {
+            namespace_id: ns,
+            queue_name: TaskQueueName("q".into()),
+        };
+        let mut after = None;
+        let mut found = Vec::new();
+        loop {
+            let page = store
+                .list_activity_dispatch_page(
+                    &range,
+                    fixed_now(),
+                    after,
+                    std::num::NonZeroU32::new(2).unwrap(),
+                )
+                .await
+                .unwrap();
+            found.extend(
+                page.candidates
+                    .into_iter()
+                    .map(|candidate| candidate.row.unwrap().incarnation.run_key),
+            );
+            if page.exhausted {
+                break;
+            }
+            after = page.last_examined;
+        }
+        found.sort();
+        runs.sort();
+        assert_eq!(found, runs);
     }
 }

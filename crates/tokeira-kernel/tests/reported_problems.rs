@@ -35,7 +35,11 @@ fn kernel() -> BasicKernel {
 
 fn open_state() -> WorkflowState {
     WorkflowState {
+        activity_start_receipts: std::collections::BTreeMap::new(),
+        used_worker_deployment_versions: Some(Vec::new()),
         completed_update_count: 0,
+        signal_count: 0,
+        outbound: Some(Default::default()),
         run_key: RunKey::new(),
         namespace_id: NamespaceId::new(),
         workflow_id: WorkflowId("workflow".into()),
@@ -87,6 +91,8 @@ fn open_state() -> WorkflowState {
         pending_external_cancels: BTreeMap::new(),
         pending_updates: BTreeMap::new(),
         admitted_updates: std::collections::HashSet::new(),
+        history_admitted_updates: Default::default(),
+        completed_updates: Default::default(),
         pending_nexus_operations: BTreeMap::new(),
         completion_callbacks: Vec::new(),
         user_metadata: None,
@@ -107,6 +113,7 @@ fn open_state() -> WorkflowState {
 /// Attempt-1 task with persisted Scheduled(8)/Started(9) events.
 fn with_started_attempt1(mut state: WorkflowState) -> WorkflowState {
     state.pending_workflow_task = Some(PendingWorkflowTask {
+        original_scheduled_at: None,
         advice: Default::default(),
         task_type: tokeira_kernel::WorkflowTaskType::Normal,
         schedule_to_start_deadline: None,
@@ -127,6 +134,7 @@ fn with_started_attempt1(mut state: WorkflowState) -> WorkflowState {
 fn with_started_attempt2_virtual(mut state: WorkflowState) -> WorkflowState {
     state.workflow_task_attempt = 2;
     state.pending_workflow_task = Some(PendingWorkflowTask {
+        original_scheduled_at: None,
         advice: Default::default(),
         task_type: tokeira_kernel::WorkflowTaskType::Normal,
         schedule_to_start_deadline: None,
@@ -163,6 +171,7 @@ fn fail_request(started_event_id: i64) -> WorkflowTaskFailedRequest {
         request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
         now: now(),
         reset_reapply: Vec::new(),
+        terminate_reason: None,
     }
 }
 
@@ -209,6 +218,7 @@ fn transient_failure_counts_without_touching_recorded_cause() {
             LoadedRun::Existing(state),
             Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
                 failure_cause: WorkflowTaskFailedCause::NonDeterminismError,
+                terminate_reason: None,
                 ..fail_request(11)
             }),
         )
@@ -383,6 +393,7 @@ fn schedule_to_start_timeout_never_counts() {
     let mut state = open_state();
     state.sticky = Some(real_sticky());
     state.pending_workflow_task = Some(PendingWorkflowTask {
+        original_scheduled_at: None,
         advice: Default::default(),
         task_type: tokeira_kernel::WorkflowTaskType::Normal,
         schedule_to_start_deadline: Some(now()),
@@ -446,6 +457,9 @@ fn completion_clears_count_and_recorded_problem() {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -453,6 +467,7 @@ fn completion_clears_count_and_recorded_problem() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -474,6 +489,7 @@ fn sticky_queue_start_preserves_real_sticky_affinity() {
     let mut state = open_state();
     state.sticky = Some(real_sticky());
     state.pending_workflow_task = Some(PendingWorkflowTask {
+        original_scheduled_at: None,
         advice: Default::default(),
         task_type: tokeira_kernel::WorkflowTaskType::Normal,
         schedule_to_start_deadline: None,

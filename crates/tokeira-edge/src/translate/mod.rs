@@ -11,7 +11,7 @@
 //! - [`history_serializer`] — kernel `HistoryEvent` → proto history event
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     time::Duration,
 };
 
@@ -289,7 +289,11 @@ pub struct PollWorkflowTaskQueueRequest {
     pub deployment: Option<DeploymentId>,
     pub build_id: Option<BuildId>,
     pub sticky_run: Option<RunKey>,
+    /// Longest the poll waits for a task when the caller's deadline allows it.
     pub timeout: Duration,
+    /// The caller's gRPC deadline, when it sent one. The poll answers empty a second
+    /// before it, and a matched task's start never runs past it.
+    pub caller_deadline: Option<tokio::time::Instant>,
     pub sticky_ttl: Duration,
 }
 
@@ -349,16 +353,18 @@ pub struct RespondWorkflowTaskCompletedRequest {
     pub worker_instance_key: String,
     pub worker_control_task_queue: String,
     pub commands: Vec<WorkflowCommand>,
-    /// Activity commands opting into the completing workflow's compatible build.
-    /// This controls inline delivery only and does not enter kernel history.
-    pub eager_use_workflow_build_id: HashSet<String>,
+    /// What was measured on each command's proto, by index
+    /// (`workflow-task-command-limits`).
+    pub command_sizes: Vec<tokeira_kernel::CommandPayloadSizes>,
     pub return_new_workflow_task: bool,
     pub force_create_new_workflow_task: bool,
+    /// Original wire emptiness, retained even if translation drops a message.
+    pub wire_completion_empty: bool,
     pub query_results: HashMap<String, QueryResultDto>,
     pub messages: Vec<ProtocolMessageDto>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorkflowQueryDto {
     pub query_type: String,
     pub query_args: Payloads,
@@ -375,9 +381,12 @@ pub enum QueryResultDto {
         /// typed `QueryFailed` serviceerror.
         failure: Option<Payload>,
     },
+    /// The answer was over the blob size limit, so the query fails with
+    /// `InvalidArgument` (`workflow-task-command-limits` criterion 2.11).
+    ResultTooLarge,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProtocolMessageDto {
     pub id: String,
     pub protocol_instance_id: String,
@@ -510,6 +519,9 @@ pub struct PendingActivityDescription {
     /// recorded heartbeat, `service/history/workflow/activity.go:147-150 @
     /// v1.31.0`).
     pub heartbeat_details: Option<Payloads>,
+    /// `LastHeartbeatTime`: when the activity's progress was last recorded
+    /// (`GetPendingActivityInfo`, activity.go:147-150 @ v1.31.0).
+    pub last_heartbeat_at: Option<OffsetDateTime>,
     /// `LastWorkerIdentity`: the starting worker's identity, falling back —
     /// only under a retry policy — to the retry bookkeeping identity written
     /// by heartbeats/retries (`GetPendingActivityInfo`,
@@ -532,6 +544,8 @@ pub struct PendingChildDescription {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingWorkflowTaskDescription {
+    /// Heartbeat-chain origin, absent for legacy state.
+    pub original_scheduled_at: Option<OffsetDateTime>,
     pub is_started: bool,
     pub scheduled_at: OffsetDateTime,
     pub started_at: Option<OffsetDateTime>,
@@ -690,6 +704,9 @@ pub struct NamespaceDescription {
     pub deleted: bool,
     pub description: String,
     pub owner_email: String,
+    /// Stored caller metadata returned unchanged by Describe, List, and Update
+    /// (`service/frontend/namespace_handler.go:853-858 @ v1.31.0`).
+    pub data: BTreeMap<String, String>,
     pub cluster_name: String,
     pub custom_search_attribute_aliases: BTreeMap<String, String>,
     pub capabilities: NamespaceCapabilities,
@@ -701,6 +718,12 @@ pub struct NamespaceDescription {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegisterNamespaceRequest {
     pub namespace: String,
+    /// Caller description to store verbatim.
+    pub description: String,
+    /// Caller owner email to store without validation.
+    pub owner_email: String,
+    /// Caller metadata to store verbatim.
+    pub data: BTreeMap<String, String>,
     /// Requested workflow-execution retention period (defaulted by the gRPC
     /// translator when the request omits a positive value).
     pub retention: time::Duration,
@@ -725,7 +748,7 @@ pub enum NamespaceStateUpdate {
 /// Edge representation of `UpdateNamespaceRequest`.
 ///
 /// Only the fields Tokeira's scoped namespace model can honour are carried: the
-/// target name, an optional state transition, and an optional description update.
+/// target name, an optional state transition, and caller metadata updates.
 /// Replication, config, and security-token fields are accepted at the wire layer
 /// but not modelled here — Tokeira runs a single non-global cluster.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -733,8 +756,16 @@ pub struct UpdateNamespaceRequest {
     pub namespace: String,
     /// Requested new lifecycle state. `Unspecified` leaves the state unchanged.
     pub state: NamespaceStateUpdate,
-    /// Optional new description; `None` leaves it unchanged.
+    /// Non-empty descriptions replace the stored value; `None` or empty leaves it
+    /// unchanged (`service/frontend/namespace_handler.go:418-421 @ v1.31.0`).
     pub description: Option<String>,
+    /// Non-empty owner emails replace the stored value; `None` or empty leaves it
+    /// unchanged (`service/frontend/namespace_handler.go:422-425 @ v1.31.0`).
+    pub owner_email: Option<String>,
+    /// Merge by key, overwriting sent values and retaining every other key. An empty
+    /// map changes nothing (`service/frontend/namespace_handler.go:426-430, 930-942
+    /// @ v1.31.0`).
+    pub data: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -768,11 +799,19 @@ pub struct PollActivityTaskQueueRequest {
     pub build_id: Option<BuildId>,
     /// Worker-advertised dispatch ceiling in tasks per second.
     pub worker_rate_limit: Option<f64>,
+    /// Longest the poll waits for a task when the caller's deadline allows it.
     pub timeout: Duration,
+    /// The caller's gRPC deadline, when it sent one. The poll answers empty a second
+    /// before it, and a matched task's start never runs past it.
+    pub caller_deadline: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PollActivityTaskQueueResponse {
+    /// Preserve the narrower same-request branch when projecting optional fields.
+    pub replayed: bool,
+    /// Effective workflow/activity priority from the owner observation.
+    pub priority: Option<tokeira_kernel::Priority>,
     pub task_token: Vec<u8>,
     pub activity_id: String,
     /// User-visible run id of the owning run (distinct from `run_key`).
@@ -826,8 +865,11 @@ pub struct RespondActivityTaskFailedRequest {
     pub namespace: String,
     pub task_token: Vec<u8>,
     pub failure: Payload,
-    pub failure_error_type: Option<String>,
-    pub is_non_retryable: bool,
+    /// Outer failure fields consumed by the runtime retry decision.
+    pub failure_classification: tokeira_runtime::retry::ActivityFailure,
+    /// Progress the worker reports with the failure; a retry records it as a
+    /// heartbeat (respondactivitytaskfailed/api.go:87-94 @ v1.31.0).
+    pub last_heartbeat_details: Option<Payloads>,
     pub identity: String,
 }
 
@@ -841,8 +883,8 @@ pub struct RespondActivityTaskFailedByIdRequest {
     pub run_id: Option<String>,
     pub activity_id: String,
     pub failure: Payload,
-    pub failure_error_type: Option<String>,
-    pub is_non_retryable: bool,
+    /// Outer failure fields consumed by the runtime retry decision.
+    pub failure_classification: tokeira_runtime::retry::ActivityFailure,
     pub identity: String,
 }
 
@@ -989,6 +1031,11 @@ pub struct UpdateWorkflowExecutionRequest {
     pub input: Payloads,
     pub wait_policy: UpdateWaitPolicyDto,
     pub timeout: Duration,
+    /// The update's `temporal.api.update.v1.Request` as received, measured by
+    /// its protobuf-encoded size, which is what v1.31.0's `req.Size()` returns.
+    /// The runtime sums it over a run's held updates for the in-flight payload
+    /// limit (`signal-update-limits` criterion 2.11).
+    pub request_bytes: u64,
     /// Caller-supplied update request identity for response links.
     pub request_id: String,
 }
@@ -1054,6 +1101,9 @@ pub struct GetWorkflowExecutionHistoryRequest {
     pub wait_new_event: bool,
     pub history_event_filter_type: i32,
     pub next_page_token: Vec<u8>,
+    /// The caller's gRPC deadline, captured at handler entry. A waiting history
+    /// read answers empty one second before it, or immediately if less remains.
+    pub caller_deadline: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1418,8 +1468,9 @@ pub struct UpdateActivityOptionsRequest {
 
 /// Edge DTO for `temporal.api.activity.v1.ActivityOptions`.
 ///
-/// Mirrors the v1.62 shape field-for-field; the runtime wiring and
-/// translator coverage for every field lands in task 9.2.
+/// Optional fields preserve presence so the update mask can distinguish an
+/// omitted setting from a requested change; translation validates selected
+/// values before the runtime applies the patch.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ActivityOptions {
     pub task_queue: Option<String>,

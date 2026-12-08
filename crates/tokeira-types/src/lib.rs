@@ -30,6 +30,8 @@
 
 /// Execution lifecycle types: status, refs, and summaries.
 pub mod execution;
+/// Explicit allocation source shared by a stack, outside kernel evaluation.
+pub mod identity;
 /// Core identity newtypes: `RunKey`, `RunId`, `ShardEpoch`, etc.
 pub mod ids;
 /// Shared observability naming and metric conventions.
@@ -62,6 +64,7 @@ pub mod worker_heartbeat;
 pub mod workflow_rules;
 
 pub use execution::*;
+pub use identity::*;
 pub use ids::*;
 pub use observability::*;
 pub use payload::*;
@@ -77,3 +80,6 @@ pub use worker_authorization::*;
 pub use worker_compute::*;
 pub use worker_heartbeat::*;
 pub use workflow_rules::*;
+
+/// UUID representation shared by durable identity types and start-request receipts.
+pub use uuid::Uuid;

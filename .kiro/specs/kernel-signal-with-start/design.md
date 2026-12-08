@@ -9,6 +9,8 @@ The work spans three layers:
 - **Runtime** — new conflict resolution logic that inspects the existing run's state and applies the appropriate policy before calling the kernel
 - **Edge** — extract policies from proto requests, migrate deprecated enum values, delegate to runtime
 
+The started event records its request ID in `request_id_infos`, including its event ID and type with `buffered = false`, as `service/history/workflow/mutable_state_impl.go:2795-2796 @ v1.31.0` does. This gives Describe and later starts the same request metadata as an ordinary start; previously stored runs are unchanged. Signal-with-start only deduplicates resubmission of the same run key. A new call with the same request ID still applies the conflict policy (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:57-174,260-266 @ v1.31.0`).
+
 ## Architecture
 
 ### Conflict Resolution Flow
@@ -40,11 +42,11 @@ This matches the Temporal server's `ResolveDuplicateWorkflowID` function which b
 
 1. **Conflict resolution lives in the runtime, not the kernel.** The kernel is pure — it doesn't know about "existing runs" or "policies." The runtime resolves the execution, inspects the state, applies the policy, and then calls the appropriate kernel command. This matches Temporal's architecture where the history engine handles resolution before calling mutable state methods.
 
-2. **`apply_signal_with_start` only handles `LoadedRun::Absent`.** When the workflow exists and is running with `UseExisting`, the runtime routes through `apply_signal`. When `TerminateExisting`, the runtime terminates first, then starts fresh. The kernel method is focused on the novel case: absent → 3-event transition.
+2. **`apply_signal_with_start` only handles `LoadedRun::Absent`.** When the workflow exists and is running with `UseExisting`, the runtime routes through `apply_signal`. When `TerminateExisting`, the runtime builds the terminate and signal-with-start transitions before committing them together. The kernel method is focused on the novel case: absent → 3-event transition.
 
 3. **Policy migration at the edge.** The deprecated `WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING` is migrated to `ConflictPolicy::TerminateExisting` + `ReusePolicy::AllowDuplicate` at the edge layer, matching Temporal's `MigrateWorkflowIdReusePolicyForRunningWorkflow`.
 
-4. **TerminateExisting is sequential orchestration, not atomic.** The runtime terminates the existing workflow (first commit, clears current-execution mapping), then starts the new workflow (second commit, recreates current-execution mapping). There is a real intermediate state where the workflow ID has no current run. The runtime does not return success until both commits complete. If the second commit fails, the termination stands and the caller receives an error. This matches the strongest guarantee the current storage surface can provide without a cross-run atomic primitive.
+4. **TerminateExisting commits both runs atomically.** The incumbent's lane builds both transitions before `commit_transition_pair` closes the incumbent, creates the new run with its signal and moves the current pointer together (`service/history/api/startworkflow/api.go:464-530` and `service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:193-214 @ v1.31.0`). A moved pointer causes bounded policy re-resolution. Only a pair refused for transaction size falls back to separate termination and start commits; that exception can expose a terminated incumbent before its replacement is current, and a failed start leaves the termination committed. Both paths use reason `TerminateIfRunning WorkflowIdReusePolicy`, identity `history-service` and a JSON-string payload containing `terminated by new runID: ` followed by the new run ID (`service/history/api/workflow_id_dedup.go:202-231`, `common/payloads/payloads.go:15-19 @ v1.31.0`).
 
 ## Components and Interfaces
 
@@ -120,7 +122,7 @@ enum ConflictResolution {
     Absent,
     /// Existing run is running — use it (for UseExisting policy).
     UseExisting { run_key: RunKey, run_id: RunId },
-    /// Existing run is running — terminate it first, then start new.
+    /// Existing run is running — atomically replace it with the new run.
     TerminateAndStart { run_key: RunKey },
     /// Existing run is closed — allowed to start new run.
     ClosedAllowReuse,
@@ -216,10 +218,10 @@ pub async fn signal_with_start_workflow(&self, req: SignalWithStartRequest) -> R
             Ok(SignalWithStartResult::Signaled { run_id })
         }
         ConflictResolution::TerminateAndStart { run_key } => {
-            // Two sequential commits:
-            // 1. Terminate existing (clears current-execution mapping)
-            // 2. Start new with signal (recreates current-execution mapping)
-            // Return success only after both commits complete.
+            // Both runs and the pointer move share one pair commit, matching
+            // service/history/api/signalwithstartworkflow/
+            // signal_with_start_workflow.go:193-214 @ v1.31.0.
+            // Only a transaction-size refusal uses separate close/start commits.
             self.terminate_and_start_with_signal(run_key, req).await
         }
         ConflictResolution::Rejected { message } => {

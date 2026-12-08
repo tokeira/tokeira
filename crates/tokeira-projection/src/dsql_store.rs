@@ -1,34 +1,35 @@
 //! DSQL-backed visibility store and projection sink.
 //!
-//! This implementation lives in the projection crate because the live worker
+//! This implementation lives in the projection crate because the projection crate
 //! owns the `ProjectionSink` and `VisibilityStore` traits. Storage provides the
 //! DSQL connection foundation and codecs; projection owns how semantic projection
 //! ops become visibility rows.
 
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
+use tokeira_storage::dsql::in_operation;
 
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use sqlx::{
-    AssertSqlSafe, Connection, PgConnection, Postgres, Row,
+    AssertSqlSafe, PgConnection, Postgres, Row,
     postgres::{PgArguments, PgRow},
     query::Query,
 };
 use tokeira_storage::{
     ConnectionDirector, DbClass, ProjectionRecord,
-    dsql::{DsqlConnectionDirector, codec},
+    dsql::{DsqlConnectionDirector, DsqlPermit, codec, value_parts},
     metrics as storage_metrics,
 };
 use tokeira_types::{
-    ArchetypeId, ExecutionStatus, Memo, NamespaceId, ProjectionCursor, RunKey, SearchAttrValue,
-    SearchAttributes, TransitionSeq, VisibilityLifecycleState, dsql_spread_uuid,
+    ArchetypeId, ExecutionStatus, Memo, NamespaceId, RunKey, SearchAttrValue, SearchAttributes,
+    TransitionSeq, VisibilityLifecycleState, dsql_spread_uuid,
 };
 use tracing::{instrument, warn};
 use uuid::Uuid;
 
 use crate::{
-    ProjectionSink, VisibilityStore, metrics as projection_metrics,
-    rollup::compute_rollup_deltas,
+    ApplyOutcome, ProjectionSink, VisibilityStore, metrics as projection_metrics,
+    rollup::{ROLLUP_STRIPES, compute_rollup_deltas, stripe_for},
     types::{
         AttrDescriptor, AttrId, CompareOp, CompiledFilter, CountResult, ExecutionRow, FieldRef,
         FilterExpr, FilterValue, GroupByField, ListResult, PageBounds, PageToken, RollupCounter,
@@ -38,14 +39,90 @@ use crate::{
     },
 };
 
+/// Faults the live tests inject into an apply. Each is armed for one namespace or
+/// run, and fires once.
+#[cfg(all(test, feature = "dsql-integration"))]
+mod apply_faults {
+    use std::sync::Mutex;
+
+    use anyhow::{Result, bail};
+    use tokeira_types::{NamespaceId, RunKey};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Fault {
+        /// A rollup counter upsert fails, as when its write conflicts outlast the retries.
+        RollupUpsert(NamespaceId),
+        /// The read of a run's stored visibility row fails.
+        StoredRowRead(RunKey),
+        /// A batch of a staged apply's cells fails, as when the node stops mid-apply.
+        CellBatch(RunKey),
+    }
+
+    static ARMED: Mutex<Vec<Fault>> = Mutex::new(Vec::new());
+
+    pub(super) fn arm(fault: Fault) {
+        ARMED.lock().expect("fault lock poisoned").push(fault);
+    }
+
+    pub(super) fn fire(fault: Fault) -> Result<()> {
+        let mut armed = ARMED.lock().expect("fault lock poisoned");
+        if let Some(index) = armed.iter().position(|candidate| *candidate == fault) {
+            armed.remove(index);
+            bail!("injected fault: {fault:?}");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "dsql-integration"))]
+#[path = "dsql_passes_tests.rs"]
+mod passes_tests;
+
+#[cfg(all(test, feature = "dsql-integration"))]
+#[path = "dsql_bounded_apply_tests.rs"]
+mod bounded_apply_tests;
+
+#[cfg(all(test, feature = "dsql-integration"))]
+#[path = "dsql_memo_read_pause.rs"]
+mod memo_read_pause;
+
+#[cfg(all(test, feature = "dsql-integration"))]
+#[path = "dsql_large_value_tests.rs"]
+mod large_value_tests;
+
+#[cfg(all(test, feature = "dsql-integration"))]
+#[path = "dsql_transaction_start_tests.rs"]
+mod transaction_start_tests;
+
+#[path = "dsql_memo_parts.rs"]
+mod memo_parts;
+
+#[path = "dsql_attributes.rs"]
+mod attributes;
+
+use attributes::{
+    ATTR_CELL_TABLE, ApplyPlan, ApplyRows, ImageAttributes, ImageCell, TRANSACTION_ROW_BUDGET,
+    Version, cell_batches, count_below, delete_cells_below, delete_values_below, insert_cells,
+    insert_values,
+};
+pub use attributes::{CopyPosition, CopyReport, LegacyCellKey};
+
 #[derive(Clone, Debug)]
 pub struct DsqlVisibilityStore {
     director: Arc<DsqlConnectionDirector>,
+    /// One lock per rollup stripe, shared by every clone. An apply holds its run's
+    /// stripe for its whole transaction, retries included, so no two applies in this
+    /// process write the same counter row at once: the projector's and CHASM's direct
+    /// applies never fail each other with a write conflict on a counter.
+    stripes: Arc<[tokio::sync::Mutex<()>; ROLLUP_STRIPES as usize]>,
 }
 
 impl DsqlVisibilityStore {
     pub fn new(director: Arc<DsqlConnectionDirector>) -> Self {
-        Self { director }
+        Self {
+            director,
+            stripes: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
+        }
     }
 
     fn is_occ_conflict(error: &anyhow::Error) -> bool {
@@ -71,31 +148,10 @@ impl DsqlVisibilityStore {
             let mut attempts = 0u32;
             loop {
                 let mut permit = self.director.acquire(DbClass::Projection).await?;
-                let started = Instant::now();
-                let result = sqlx::query(
-                    r#"
-                    INSERT INTO execution_visibility_rollup
-                        (namespace_id, archetype_id, dimension, value, stripe, counter)
-                    VALUES ($1, $2, $3, $4, $5, $6)
-                    ON CONFLICT (namespace_id, archetype_id, dimension, value, stripe) DO UPDATE
-                    SET counter = execution_visibility_rollup.counter + EXCLUDED.counter
-                    "#,
-                )
-                .bind(entry.namespace_id.0)
-                .bind(i64::from(entry.archetype_id.0))
-                .bind(entry.dimension.to_db_smallint())
-                .bind(&entry.value)
-                .bind(entry.stripe)
-                .bind(entry.delta)
-                .execute(permit.connection()?)
-                .await
-                .map(|_| ())
-                .map_err(anyhow::Error::from);
-                storage_metrics::record_dsql_statement_duration(
-                    "projection_apply",
-                    "upsert_rollup",
-                    started.elapsed(),
-                );
+                let result = match permit.connection() {
+                    Ok(connection) => upsert_rollup_row(connection, entry).await,
+                    Err(error) => Err(error),
+                };
                 drop(permit);
 
                 match result {
@@ -128,61 +184,99 @@ impl DsqlVisibilityStore {
         }
         Ok(())
     }
-}
 
-#[async_trait]
-impl VisibilityStore for DsqlVisibilityStore {
-    #[instrument(skip_all, fields(run_key = %row.run_key.0))]
-    async fn upsert_execution(&self, row: &ExecutionRow) -> Result<()> {
-        let memo = codec::encode(&row.memo)?;
-        let mut permit = self.director.acquire(DbClass::Projection).await?;
-        upsert_execution_row(permit.connection()?, row, Some(memo))
-            .await
-            .map(|_| ())
-    }
-
-    #[instrument(skip_all, fields(run_key = %tombstone.run_key.0))]
-    async fn apply_deletion(&self, tombstone: &ProjectionRecord) -> Result<()> {
+    /// Apply a deletion tombstone. It keeps only its version fence: the deleted
+    /// context carries no search attributes, so the apply clears the run's index rows,
+    /// and filtered queries stop seeing the deleted execution.
+    async fn apply_tombstone(
+        &self,
+        tombstone: &ProjectionRecord,
+        partition_id: u32,
+    ) -> Result<ApplyOutcome> {
         if tombstone.context.lifecycle_state != VisibilityLifecycleState::Deleted {
             bail!("visibility deletion requires a Deleted projection record");
         }
-        let previous = self.get_row(tombstone.run_key).await;
-        if !visibility_version_is_newer(
-            previous.as_ref(),
-            tombstone.context.authority_epoch,
-            tombstone.transition_seq,
-        ) {
-            return Ok(());
-        }
-
         let row = ExecutionRow::from_projection_record(tombstone);
-        let memo = codec::encode(&row.memo)?;
-        let mut attempts = 0u32;
-        let applied = loop {
-            let mut permit = self.director.acquire(DbClass::Projection).await?;
-            let result = async {
-                let mut tx = permit.connection()?.begin().await?;
-                let applied = upsert_execution_row(&mut tx, &row, Some(memo.clone())).await?;
-                // Tombstones retain only their version fence. User-provided search
-                // attributes are deliberately absent from the deleted context, and
-                // clearing the index in the same transaction prevents filtered
-                // queries from observing the deleted execution.
-                if applied {
-                    clear_search_attr_index_rows(
-                        &mut tx,
-                        tombstone.run_key,
-                        tombstone.context.namespace_id,
-                    )
-                    .await?;
-                }
-                tx.commit().await?;
-                Ok::<bool, anyhow::Error>(applied)
-            }
-            .await;
-            drop(permit);
+        self.apply_row(tombstone, &row, &[], partition_id).await
+    }
 
-            match result {
-                Ok(applied) => break applied,
+    /// Apply one image (`projection-passes` criterion 2.8, `bounded-visibility-apply`).
+    ///
+    /// The image's cells and values are written at its version, and advancing the run's
+    /// row to that version under the guard makes them the run's attributes. When
+    /// everything fits in [`TRANSACTION_ROW_BUDGET`] rows, one transaction reads the
+    /// stored row by its whole primary key, writes the image, deletes the run's rows
+    /// below its version and adds its rollup deltas. Otherwise the cells go first, in
+    /// transactions of their own, then the flip writes the row, the values and the
+    /// deltas, and cleanup deletes the rows below the version. The read and the writes
+    /// of the row's transaction commit together, so the deltas start from the row it
+    /// replaced, and a failed read fails the apply rather than reading as no row.
+    async fn apply_row(
+        &self,
+        record: &ProjectionRecord,
+        row: &ExecutionRow,
+        search_attrs: &[(AttrDescriptor, SearchAttrValue)],
+        partition_id: u32,
+    ) -> Result<ApplyOutcome> {
+        let memo = codec::encode(&row.memo)?;
+        let image =
+            ImageAttributes::build(search_attrs, row.archetype_id != ArchetypeId::WORKFLOW)?;
+        let version = Version::of_row(row);
+        let stripe = usize::try_from(stripe_for(row.run_key))?;
+        let first = {
+            let _stripe = self.stripes[stripe].lock().await;
+            self.retry_apply(partition_id, || {
+                self.apply_single(record, row, &memo, &image, version)
+            })
+            .await?
+        };
+        let Some(staged) = first else {
+            return Ok(ApplyOutcome::Advanced);
+        };
+        if let SingleAttempt::Current = staged {
+            return Ok(ApplyOutcome::Current);
+        }
+        for batch in cell_batches(image.cells.len()) {
+            let cells = &image.cells[batch];
+            self.retry_apply(partition_id, || self.write_cells(row, version, cells))
+                .await?;
+        }
+        let outcome = {
+            let _stripe = self.stripes[stripe].lock().await;
+            self.retry_apply(partition_id, || {
+                self.flip(record, row, &memo, &image, version)
+            })
+            .await?
+        };
+        if outcome == ApplyOutcome::Advanced
+            && let Err(error) = self
+                .cleanup_below(row.namespace_id, row.run_key, version)
+                .await
+        {
+            attributes::warn_cleanup_failed(row.run_key, &error);
+        }
+        Ok(outcome)
+    }
+
+    /// Run one transaction of an apply, again on a write conflict, up to five retries,
+    /// recording the conflicts and the outcome as the apply always has.
+    async fn retry_apply<T, F, Fut>(&self, partition_id: u32, mut transaction: F) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let mut attempts = 0u32;
+        loop {
+            match transaction().await {
+                Ok(value) => {
+                    if attempts > 0 {
+                        storage_metrics::record_dsql_retry(
+                            tokeira_observability::StorageOperationLabel::ProjectionApplyTx,
+                            tokeira_observability::RetryOutcomeLabel::Success,
+                        );
+                    }
+                    return Ok(value);
+                }
                 Err(error) if Self::is_occ_conflict(&error) && attempts < 5 => {
                     attempts += 1;
                     storage_metrics::record_dsql_occ_conflict(
@@ -190,31 +284,276 @@ impl VisibilityStore for DsqlVisibilityStore {
                     );
                     tokio::time::sleep(Self::retry_delay(attempts)).await;
                 }
-                Err(error) if Self::is_occ_conflict(&error) => {
-                    storage_metrics::record_dsql_retry(
-                        tokeira_observability::StorageOperationLabel::ProjectionApplyTx,
-                        tokeira_observability::RetryOutcomeLabel::Exhausted,
+                Err(error) => {
+                    if Self::is_occ_conflict(&error) {
+                        storage_metrics::record_dsql_retry(
+                            tokeira_observability::StorageOperationLabel::ProjectionApplyTx,
+                            tokeira_observability::RetryOutcomeLabel::Exhausted,
+                        );
+                    }
+                    projection_metrics::record_sink_error_with_kind(
+                        partition_id,
+                        tokeira_observability::ProjectionErrorKindLabel::Storage,
                     );
                     return Err(error);
                 }
-                Err(error) => return Err(error),
             }
-        };
-        if attempts > 0 {
-            storage_metrics::record_dsql_retry(
-                tokeira_observability::StorageOperationLabel::ProjectionApplyTx,
-                tokeira_observability::RetryOutcomeLabel::Success,
-            );
         }
-        if !applied {
-            return Ok(());
-        }
+    }
 
-        self.accumulate_rollup_striped(&compute_rollup_deltas(previous.as_ref(), &row))
-            .await?;
+    /// Read the run's stored row by its whole primary key, in `tx`.
+    async fn read_stored_row(
+        tx: &mut PgConnection,
+        row: &ExecutionRow,
+    ) -> Result<(Option<ExecutionRow>, Option<i32>)> {
+        let started = Instant::now();
+        let previous =
+            read_execution_row(tx, row.namespace_id, row.archetype_id, row.run_key).await?;
+        storage_metrics::record_dsql_statement_duration(
+            "projection_apply",
+            "read_execution",
+            started.elapsed(),
+        );
+        Ok(previous)
+    }
+
+    /// Write the row under the guard, in `tx`. False when a newer row won.
+    async fn write_guarded_row(
+        tx: &mut PgConnection,
+        row: &ExecutionRow,
+        memo: &[u8],
+        previous_parts: Option<i32>,
+    ) -> Result<bool> {
+        let started = Instant::now();
+        let applied =
+            upsert_execution_row(tx, row, Some(memo.to_vec()), previous_parts, false).await?;
+        storage_metrics::record_dsql_statement_duration(
+            "projection_apply",
+            "upsert_execution",
+            started.elapsed(),
+        );
+        Ok(applied)
+    }
+
+    /// The single transaction, when the image fits in it. Answers `None` when it
+    /// committed, `Current` when the image isn't newer, and `TooLarge` when the image
+    /// needs the staged apply, having written nothing.
+    async fn apply_single(
+        &self,
+        record: &ProjectionRecord,
+        row: &ExecutionRow,
+        memo: &[u8],
+        image: &ImageAttributes,
+        version: Version,
+    ) -> Result<Option<SingleAttempt>> {
+        let mut permit = self.director.acquire(DbClass::Projection).await?;
+        let mut tx = permit.begin().await?;
+        let (previous, previous_parts) = Self::read_stored_row(&mut tx, row).await?;
+        if !visibility_version_is_newer(
+            previous.as_ref(),
+            record.context.authority_epoch,
+            record.transition_seq,
+        ) {
+            tx.rollback().await?;
+            return Ok(Some(SingleAttempt::Current));
+        }
+        let deltas = compute_rollup_deltas(previous.as_ref(), row);
+        let below = count_below(&mut tx, row.namespace_id, row.run_key, version).await?;
+        let rows = ApplyRows {
+            new_cells: image.cells.len(),
+            new_values: image.values.len(),
+            older_cells: below.cells,
+            older_values: below.values,
+            deltas: deltas.len(),
+            memo_parts: memo_parts::replacement_rows(
+                value_parts::parts_of(memo.len()),
+                previous_parts,
+            )?,
+        };
+        if rows.plan() == ApplyPlan::Staged {
+            tx.rollback().await?;
+            return Ok(Some(SingleAttempt::TooLarge));
+        }
+        // The guard sees the snapshot the read saw. Only an apply that wrote the row
+        // may write its attributes or move its counters.
+        if !Self::write_guarded_row(&mut tx, row, memo, previous_parts).await? {
+            tx.rollback().await?;
+            return Ok(Some(SingleAttempt::Current));
+        }
+        let started = Instant::now();
+        insert_cells(
+            &mut tx,
+            row.namespace_id,
+            row.run_key,
+            version,
+            &image.cells,
+        )
+        .await?;
+        insert_values(
+            &mut tx,
+            row.namespace_id,
+            row.run_key,
+            version,
+            &image.values,
+        )
+        .await?;
+        delete_cells_below(&mut tx, row.namespace_id, row.run_key, version).await?;
+        delete_values_below(&mut tx, row.namespace_id, row.run_key, version).await?;
+        storage_metrics::record_dsql_statement_duration(
+            "projection_apply",
+            "upsert_search_attr",
+            started.elapsed(),
+        );
+        for delta in deltas {
+            upsert_rollup_row(&mut tx, &delta).await?;
+        }
+        tx.commit().await?;
+        Ok(None)
+    }
+
+    /// One batch of a staged apply's cells, in a transaction of its own. Cells at a
+    /// version the run's row hasn't reached match no query.
+    async fn write_cells(
+        &self,
+        row: &ExecutionRow,
+        version: Version,
+        cells: &[ImageCell],
+    ) -> Result<()> {
+        #[cfg(all(test, feature = "dsql-integration"))]
+        apply_faults::fire(apply_faults::Fault::CellBatch(row.run_key))?;
+        let mut permit = self.director.acquire(DbClass::Projection).await?;
+        let mut tx = permit.begin().await?;
+        let started = Instant::now();
+        insert_cells(&mut tx, row.namespace_id, row.run_key, version, cells).await?;
+        storage_metrics::record_dsql_statement_duration(
+            "projection_apply",
+            "upsert_search_attr",
+            started.elapsed(),
+        );
+        tx.commit().await?;
         Ok(())
     }
 
+    /// The flip of a staged apply: the guarded row, the values at the version and the
+    /// rollup deltas, and the values below the version when they fit.
+    async fn flip(
+        &self,
+        record: &ProjectionRecord,
+        row: &ExecutionRow,
+        memo: &[u8],
+        image: &ImageAttributes,
+        version: Version,
+    ) -> Result<ApplyOutcome> {
+        let mut permit = self.director.acquire(DbClass::Projection).await?;
+        let mut tx = permit.begin().await?;
+        let (previous, previous_parts) = Self::read_stored_row(&mut tx, row).await?;
+        if !visibility_version_is_newer(
+            previous.as_ref(),
+            record.context.authority_epoch,
+            record.transition_seq,
+        ) {
+            tx.rollback().await?;
+            return Ok(ApplyOutcome::Current);
+        }
+        let deltas = compute_rollup_deltas(previous.as_ref(), row);
+        let below = count_below(&mut tx, row.namespace_id, row.run_key, version).await?;
+        let rows = ApplyRows {
+            new_cells: image.cells.len(),
+            new_values: image.values.len(),
+            older_cells: below.cells,
+            older_values: below.values,
+            deltas: deltas.len(),
+            memo_parts: memo_parts::replacement_rows(
+                value_parts::parts_of(memo.len()),
+                previous_parts,
+            )?,
+        };
+        anyhow::ensure!(
+            rows.flip_fits(),
+            "an image's {} values, {} rollup deltas and {} memo parts pass one transaction's {} rows",
+            rows.new_values,
+            rows.deltas,
+            rows.memo_parts,
+            TRANSACTION_ROW_BUDGET
+        );
+        if !Self::write_guarded_row(&mut tx, row, memo, previous_parts).await? {
+            tx.rollback().await?;
+            return Ok(ApplyOutcome::Current);
+        }
+        insert_values(
+            &mut tx,
+            row.namespace_id,
+            row.run_key,
+            version,
+            &image.values,
+        )
+        .await?;
+        if rows.flip_deletes_older_values() {
+            delete_values_below(&mut tx, row.namespace_id, row.run_key, version).await?;
+        }
+        for delta in deltas {
+            upsert_rollup_row(&mut tx, &delta).await?;
+        }
+        tx.commit().await?;
+        Ok(ApplyOutcome::Advanced)
+    }
+}
+
+/// The first transaction's answer when it didn't commit the image.
+enum SingleAttempt {
+    /// The stored row is as new as the image, or newer.
+    Current,
+    /// The image needs the staged apply.
+    TooLarge,
+}
+
+// Every method runs in a span named `dsql.<store>.<method>`, the operation
+// the process's statement accounting charges its round trips to
+// (`tokeira_observability::statement_accounting`); a span added only for that
+// is DEBUG, out of logs and traces at the default filter.
+#[async_trait]
+impl VisibilityStore for DsqlVisibilityStore {
+    #[instrument(name = "dsql.visibility.upsert_execution", skip_all, fields(run_key = %row.run_key.0))]
+    async fn upsert_execution(&self, row: &ExecutionRow) -> Result<()> {
+        let memo = codec::encode(&row.memo)?;
+        let mut permit = self.director.acquire(DbClass::Projection).await?;
+        // Preserve the one-statement whole-value write. The extra guard refuses to
+        // overwrite a split row here; that case must read its count and remove its
+        // old tail in one transaction. A stale image never writes any parts.
+        if memo.len() <= value_parts::PART_BYTES
+            && upsert_execution_row(permit.connection()?, row, Some(memo.clone()), None, true)
+                .await?
+        {
+            return Ok(());
+        }
+        let mut tx = permit.begin().await?;
+        let (previous, count) = Self::read_stored_row(&mut tx, row).await?;
+        if visibility_version_is_newer(
+            previous.as_ref(),
+            row.authority_epoch,
+            row.source_transition_seq,
+        ) {
+            let cost = memo_parts::replacement_rows(value_parts::parts_of(memo.len()), count)?;
+            anyhow::ensure!(
+                cost < TRANSACTION_ROW_BUDGET,
+                "memo replacement exceeds the row budget"
+            );
+            upsert_execution_row(&mut tx, row, Some(memo), count, false).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    #[instrument(name = "dsql.visibility.apply_deletion", skip_all, fields(run_key = %tombstone.run_key.0))]
+    async fn apply_deletion(&self, tombstone: &ProjectionRecord) -> Result<()> {
+        self.apply_tombstone(tombstone, tombstone.partition_id)
+            .await
+            .map(|_| ())
+    }
+
+    /// Replace one attribute's cells and value at the run's current version, in one
+    /// transaction. Nothing on DSQL calls this outside tests: the apply writes a run's
+    /// attributes with its row.
     async fn upsert_search_attr_index(
         &self,
         run_key: RunKey,
@@ -223,20 +562,28 @@ impl VisibilityStore for DsqlVisibilityStore {
         attr_type: SearchAttrType,
         value: &SearchAttrValue,
     ) -> Result<()> {
-        let mut permit = self.director.acquire(DbClass::Projection).await?;
-        let connection = permit.connection()?;
-        upsert_search_attr_index_row(
-            connection,
-            run_key,
-            namespace_id,
-            attr_id,
-            attr_type,
-            value,
-            false,
+        in_operation(
+            tracing::debug_span!("dsql.visibility.upsert_search_attr_index"),
+            async move {
+                let image = ImageAttributes::build(
+                    &[(AttrDescriptor { attr_id, attr_type }, value.clone())],
+                    false,
+                )?;
+                let mut permit = self.director.acquire(DbClass::Projection).await?;
+                let mut tx = permit.begin().await?;
+                let version = current_version_of(&mut tx, namespace_id, run_key).await?;
+                delete_attribute_at(&mut tx, namespace_id, run_key, version, attr_id, attr_type)
+                    .await?;
+                insert_cells(&mut tx, namespace_id, run_key, version, &image.cells).await?;
+                insert_values(&mut tx, namespace_id, run_key, version, &image.values).await?;
+                tx.commit().await?;
+                Ok(())
+            },
         )
         .await
     }
 
+    /// Delete one attribute's cells and value at the run's current version.
     async fn remove_search_attr_index(
         &self,
         run_key: RunKey,
@@ -244,13 +591,31 @@ impl VisibilityStore for DsqlVisibilityStore {
         attr_id: AttrId,
         attr_type: SearchAttrType,
     ) -> Result<()> {
-        let mut permit = self.director.acquire(DbClass::Projection).await?;
-        let connection = permit.connection()?;
-        remove_search_attr_index_row(connection, run_key, namespace_id, attr_id, attr_type).await
+        in_operation(
+            tracing::debug_span!("dsql.visibility.remove_search_attr_index"),
+            async move {
+                let mut permit = self.director.acquire(DbClass::Projection).await?;
+                let mut tx = permit.begin().await?;
+                let version = current_version_of(&mut tx, namespace_id, run_key).await?;
+                delete_attribute_at(&mut tx, namespace_id, run_key, version, attr_id, attr_type)
+                    .await?;
+                tx.commit().await?;
+                Ok(())
+            },
+        )
+        .await
     }
 
+    /// Autocommit, one counter row at a time, so not atomic with any row's apply.
+    /// DSQL applies go through `ProjectionSink::apply`, which commits the counters
+    /// with the row (`projection-passes` criterion 2.8), and nothing on DSQL calls
+    /// this. A sink composed from it would bring back counters after the commit.
     async fn accumulate_rollup(&self, entries: &[RollupDelta]) -> Result<()> {
-        self.accumulate_rollup_striped(entries).await
+        in_operation(
+            tracing::debug_span!("dsql.visibility.accumulate_rollup"),
+            async move { self.accumulate_rollup_striped(entries).await },
+        )
+        .await
     }
 
     async fn list_executions(
@@ -260,14 +625,49 @@ impl VisibilityStore for DsqlVisibilityStore {
         sort: SortOrder,
         page: &PageBounds,
     ) -> Result<ListResult> {
-        let mut permit = self.director.acquire(DbClass::Projection).await?;
-        list_rows(
-            permit.connection()?,
-            namespace_id,
-            filter,
-            sort,
-            page,
-            false,
+        in_operation(
+            tracing::debug_span!("dsql.visibility.list_executions"),
+            async move {
+                let mut permit = self.director.acquire(DbClass::Projection).await?;
+                let (query, rows) =
+                    list_rows(permit.connection()?, namespace_id, filter, sort, page).await?;
+                if memo_page_needs_snapshot(
+                    rows.iter()
+                        .map(|row| row.try_get("memo_parts"))
+                        .collect::<Result<Vec<Option<i32>>, _>>()?
+                        .iter()
+                        .copied(),
+                ) {
+                    // The autocommit page is only a probe. Reread its rows and parts in
+                    // one guarded snapshot; a flip may replace parts between reads.
+                    let mut tx = permit.begin_read_only().await?;
+                    let rows = fetch_list_rows(
+                        &mut tx,
+                        &query.sql,
+                        namespace_id,
+                        &query.values,
+                        query.limit,
+                    )
+                    .await?;
+                    #[cfg(all(test, feature = "dsql-integration"))]
+                    memo_read_pause::reached(namespace_id).await;
+                    let result =
+                        decode_list_page(&mut tx, rows, namespace_id, sort, query.limit, false)
+                            .await?;
+                    tx.commit().await?;
+                    Ok(result)
+                } else {
+                    decode_list_page(
+                        permit.connection()?,
+                        rows,
+                        namespace_id,
+                        sort,
+                        query.limit,
+                        false,
+                    )
+                    .await
+                }
+            },
         )
         .await
     }
@@ -279,14 +679,23 @@ impl VisibilityStore for DsqlVisibilityStore {
         sort: SortOrder,
         page: &PageBounds,
     ) -> Result<ListResult> {
-        let mut permit = self.director.acquire(DbClass::Projection).await?;
-        // Both SELECTs must share DSQL's transaction snapshot: a projection apply
-        // atomically replaces the row and attributes, so separate reads could
-        // otherwise label new values with an older transition version.
-        let mut tx = permit.connection()?.begin().await?;
-        let result = list_rows(&mut tx, namespace_id, filter, sort, page, true).await?;
-        tx.commit().await?;
-        Ok(result)
+        in_operation(
+            tracing::debug_span!("dsql.visibility.list_component_executions"),
+            async move {
+                let mut permit = self.director.acquire(DbClass::Projection).await?;
+                // Both SELECTs must share DSQL's transaction snapshot: the hydration keeps
+                // only the values at each listed row's version, and a flip and its cleanup
+                // between two separate reads would delete them, so the row would list
+                // without its attributes.
+                let mut tx = permit.begin_read_only().await?;
+                let (query, rows) = list_rows(&mut tx, namespace_id, filter, sort, page).await?;
+                let result =
+                    decode_list_page(&mut tx, rows, namespace_id, sort, query.limit, true).await?;
+                tx.commit().await?;
+                Ok(result)
+            },
+        )
+        .await
     }
 
     async fn count_executions(
@@ -295,36 +704,44 @@ impl VisibilityStore for DsqlVisibilityStore {
         filter: &CompiledFilter,
         group_by: Option<GroupByField>,
     ) -> Result<CountResult> {
-        let group_attr_type = match group_by.as_ref() {
-            Some(GroupByField::Custom { attr_type, .. }) => Some(*attr_type),
-            _ => None,
-        };
-        let referenced_tables = referenced_search_attr_index_tables(filter, group_attr_type)?;
-        let started = Instant::now();
-        let result = match group_by {
-            Some(GroupByField::Custom {
-                attr_id, attr_type, ..
-            }) => {
-                count_custom_group(
-                    self.director.as_ref(),
-                    namespace_id,
-                    filter,
-                    attr_id,
-                    attr_type,
-                )
-                .await
-            }
-            Some(GroupByField::System(field)) => {
-                count_system_group(self.director.as_ref(), namespace_id, filter, field).await
-            }
-            None => count_without_group(self.director.as_ref(), namespace_id, filter).await,
-        };
-        let duration = started.elapsed();
-        projection_metrics::record_visibility_query_duration("count", duration);
-        for table in referenced_tables {
-            projection_metrics::record_sa_index_scan_duration(table, duration);
-        }
-        result
+        in_operation(
+            tracing::debug_span!("dsql.visibility.count_executions"),
+            async move {
+                let group_attr_type = match group_by.as_ref() {
+                    Some(GroupByField::Custom { attr_type, .. }) => Some(*attr_type),
+                    _ => None,
+                };
+                let referenced_tables =
+                    referenced_search_attr_index_tables(filter, group_attr_type)?;
+                let started = Instant::now();
+                let result = match group_by {
+                    Some(GroupByField::Custom {
+                        attr_id, attr_type, ..
+                    }) => {
+                        count_custom_group(
+                            self.director.as_ref(),
+                            namespace_id,
+                            filter,
+                            attr_id,
+                            attr_type,
+                        )
+                        .await
+                    }
+                    Some(GroupByField::System(field)) => {
+                        count_system_group(self.director.as_ref(), namespace_id, filter, field)
+                            .await
+                    }
+                    None => count_without_group(self.director.as_ref(), namespace_id, filter).await,
+                };
+                let duration = started.elapsed();
+                projection_metrics::record_visibility_query_duration("count", duration);
+                for table in referenced_tables {
+                    projection_metrics::record_sa_index_scan_duration(table, duration);
+                }
+                result
+            },
+        )
+        .await
     }
 
     async fn count_from_rollup(
@@ -333,80 +750,30 @@ impl VisibilityStore for DsqlVisibilityStore {
         archetype_id: ArchetypeId,
         dimension: RollupDimension,
     ) -> Result<CountResult> {
-        let mut permit = self.director.acquire(DbClass::Projection).await?;
-        // Fan in the stripes for each value (`stripe = hash(run_key) % 16`).
-        let rows = sqlx::query(
-            r#"
-            SELECT value, SUM(counter) AS counter
-            FROM execution_visibility_rollup
-            WHERE namespace_id = $1 AND archetype_id = $2 AND dimension = $3
-            GROUP BY value
-            HAVING SUM(counter) <> 0
-            "#,
+        in_operation(
+            tracing::debug_span!("dsql.visibility.count_from_rollup"),
+            async move {
+                let mut permit = self.director.acquire(DbClass::Projection).await?;
+                // Fan in the stripes for each value (`stripe = hash(run_key) % 16`). `SUM`
+                // over a BIGINT column is NUMERIC, so cast it back to decode as `i64`.
+                let rows = sqlx::query(
+                    r#"
+                SELECT value, SUM(counter)::BIGINT AS counter
+                FROM execution_visibility_rollup
+                WHERE namespace_id = $1 AND archetype_id = $2 AND dimension = $3
+                GROUP BY value
+                HAVING SUM(counter) <> 0
+                "#,
+                )
+                .bind(namespace_id.0)
+                .bind(i64::from(archetype_id.0))
+                .bind(dimension.to_db_smallint())
+                .fetch_all(permit.connection()?)
+                .await?;
+                rows_to_count_result(rows)
+            },
         )
-        .bind(namespace_id.0)
-        .bind(i64::from(archetype_id.0))
-        .bind(dimension.to_db_smallint())
-        .fetch_all(permit.connection()?)
-        .await?;
-        rows_to_count_result(rows)
-    }
-
-    // Checkpoints are keyed by `partition_id` alone (V055 `projection_checkpoint`,
-    // Req 10.9). The serialized cursor in `last_applied_version` still carries
-    // `fanout`, so a re-partitioning is detected by the worker on resume; see
-    // reference/DECISION-visibility-checkpoint-partition.md.
-    #[instrument(skip_all, fields(partition_id))]
-    async fn load_checkpoint(&self, partition_id: u32) -> Result<Option<ProjectionCursor>> {
-        let partition_id = i32_from_u32(partition_id, "projection cursor partition_id")?;
-        let mut permit = self.director.acquire(DbClass::Projection).await?;
-        let row = sqlx::query(
-            r#"
-            SELECT last_applied_version
-            FROM projection_checkpoint
-            WHERE partition_id = $1
-            "#,
-        )
-        .bind(partition_id)
-        .fetch_optional(permit.connection()?)
-        .await?;
-
-        row.map(|row| {
-            let data: Vec<u8> = row.try_get("last_applied_version")?;
-            codec::decode_projection_cursor(&data)
-        })
-        .transpose()
-    }
-
-    #[instrument(skip_all, fields(partition_id = cursor.partition_id, fanout = cursor.fanout))]
-    async fn save_checkpoint(&self, cursor: &ProjectionCursor) -> Result<()> {
-        let partition_id = i32_from_u32(cursor.partition_id, "projection cursor partition_id")?;
-        let data = codec::encode_projection_cursor(cursor)?;
-        let mut permit = self.director.acquire(DbClass::Projection).await?;
-        let started = Instant::now();
-        let result = sqlx::query(
-            r#"
-            INSERT INTO projection_checkpoint (
-                partition_id,
-                last_applied_version,
-                updated_at
-            )
-            VALUES ($1, $2, now())
-            ON CONFLICT (partition_id) DO UPDATE
-            SET last_applied_version = EXCLUDED.last_applied_version,
-                updated_at = now()
-            "#,
-        )
-        .bind(partition_id)
-        .bind(data)
-        .execute(permit.connection()?)
-        .await;
-        projection_metrics::record_checkpoint_write_duration(
-            cursor.partition_id,
-            started.elapsed(),
-        );
-        result?;
-        Ok(())
+        .await
     }
 
     async fn resolve_attr(
@@ -414,19 +781,25 @@ impl VisibilityStore for DsqlVisibilityStore {
         namespace_id: NamespaceId,
         name: &str,
     ) -> Result<Option<AttrDescriptor>> {
-        let mut permit = self.director.acquire(DbClass::Projection).await?;
-        let row = sqlx::query(
-            r#"
-            SELECT attr_id, attr_type
-            FROM sa_registry
-            WHERE namespace_id = $1 AND attr_name = $2
-            "#,
+        in_operation(
+            tracing::debug_span!("dsql.visibility.resolve_attr"),
+            async move {
+                let mut permit = self.director.acquire(DbClass::Projection).await?;
+                let row = sqlx::query(
+                    r#"
+                SELECT attr_id, attr_type
+                FROM sa_registry
+                WHERE namespace_id = $1 AND attr_name = $2
+                "#,
+                )
+                .bind(namespace_id.0)
+                .bind(name)
+                .fetch_optional(permit.connection()?)
+                .await?;
+                row.map(row_to_attr_descriptor).transpose()
+            },
         )
-        .bind(namespace_id.0)
-        .bind(name)
-        .fetch_optional(permit.connection()?)
-        .await?;
-        row.map(row_to_attr_descriptor).transpose()
+        .await
     }
 
     async fn register_attr(
@@ -435,105 +808,113 @@ impl VisibilityStore for DsqlVisibilityStore {
         name: String,
         attr_type: SearchAttrType,
     ) -> Result<AttrId> {
-        let attr_id = deterministic_attr_id(namespace_id, &name);
-        let attr_id_i64 = i64_from_u64(attr_id.0, "search attribute id")?;
-        let mut permit = self.director.acquire(DbClass::Projection).await?;
-        let insert = sqlx::query(
-            r#"
-            INSERT INTO sa_registry (attr_id, namespace_id, attr_name, attr_type)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (namespace_id, attr_name) DO NOTHING
-            RETURNING attr_id
-            "#,
-        )
-        .bind(attr_id_i64)
-        .bind(namespace_id.0)
-        .bind(&name)
-        .bind(attr_type.to_db_smallint())
-        .fetch_optional(permit.connection()?)
-        .await;
+        in_operation(
+            tracing::debug_span!("dsql.visibility.register_attr"),
+            async move {
+                let attr_id = deterministic_attr_id(namespace_id, &name);
+                let attr_id_i64 = i64_from_u64(attr_id.0, "search attribute id")?;
+                let mut permit = self.director.acquire(DbClass::Projection).await?;
+                let insert = sqlx::query(
+                    r#"
+                INSERT INTO sa_registry (attr_id, namespace_id, attr_name, attr_type)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (namespace_id, attr_name) DO NOTHING
+                RETURNING attr_id
+                "#,
+                )
+                .bind(attr_id_i64)
+                .bind(namespace_id.0)
+                .bind(&name)
+                .bind(attr_type.to_db_smallint())
+                .fetch_optional(permit.connection()?)
+                .await;
 
-        match insert {
-            Ok(Some(row)) => return attr_id_from_i64(row.try_get("attr_id")?),
-            Ok(None) => {}
-            Err(sqlx::Error::Database(error)) if error.constraint() == Some("sa_registry_pkey") => {
-                bail!(
-                    "search attribute id hash collision for namespace {} attribute {name}",
-                    namespace_id.0
-                );
-            }
-            Err(error) => return Err(error.into()),
-        }
+                match insert {
+                    Ok(Some(row)) => return attr_id_from_i64(row.try_get("attr_id")?),
+                    Ok(None) => {}
+                    Err(sqlx::Error::Database(error))
+                        if error.constraint() == Some("sa_registry_pkey") =>
+                    {
+                        bail!(
+                            "search attribute id hash collision for namespace {} attribute {name}",
+                            namespace_id.0
+                        );
+                    }
+                    Err(error) => return Err(error.into()),
+                }
 
-        let row = sqlx::query(
-            r#"
-            SELECT attr_id, attr_type
-            FROM sa_registry
-            WHERE namespace_id = $1 AND attr_name = $2
-            "#,
+                let row = sqlx::query(
+                    r#"
+                SELECT attr_id, attr_type
+                FROM sa_registry
+                WHERE namespace_id = $1 AND attr_name = $2
+                "#,
+                )
+                .bind(namespace_id.0)
+                .bind(&name)
+                .fetch_one(permit.connection()?)
+                .await?;
+                let existing_type: i16 = row.try_get("attr_type")?;
+                let existing_type = SearchAttrType::try_from(existing_type)?;
+                if existing_type != attr_type {
+                    bail!(
+                        "search attribute {name} already registered as {:?}, not {:?}",
+                        existing_type,
+                        attr_type
+                    );
+                }
+                attr_id_from_i64(row.try_get("attr_id")?)
+            },
         )
-        .bind(namespace_id.0)
-        .bind(&name)
-        .fetch_one(permit.connection()?)
-        .await?;
-        let existing_type: i16 = row.try_get("attr_type")?;
-        let existing_type = SearchAttrType::try_from(existing_type)?;
-        if existing_type != attr_type {
-            bail!(
-                "search attribute {name} already registered as {:?}, not {:?}",
-                existing_type,
-                attr_type
-            );
-        }
-        attr_id_from_i64(row.try_get("attr_id")?)
+        .await
     }
 
     // The trait returns Option, not Result, so transient DSQL errors
     // (connection timeout, OCC) are indistinguishable from "row not found."
     // This is a trait-level limitation — the warn! log is the best we can do.
     async fn get_row(&self, run_key: RunKey) -> Option<ExecutionRow> {
-        match self.director.acquire(DbClass::Projection).await {
-            Ok(mut permit) => match get_execution_row(permit.connection().ok()?, run_key).await {
-                Ok(row) => row,
+        in_operation(tracing::debug_span!("dsql.visibility.get_row"), async move {
+            match self.director.acquire(DbClass::Projection).await {
+                Ok(mut permit) => match get_execution_row(&mut permit, run_key).await {
+                    Ok(row) => row,
+                    Err(error) => {
+                        warn!(%error, run_key = %run_key.0, "failed to read DSQL visibility row");
+                        None
+                    }
+                },
                 Err(error) => {
-                    warn!(%error, run_key = %run_key.0, "failed to read DSQL visibility row");
+                    warn!(%error, run_key = %run_key.0, "failed to acquire DSQL projection permit");
                     None
                 }
-            },
-            Err(error) => {
-                warn!(%error, run_key = %run_key.0, "failed to acquire DSQL projection permit");
-                None
             }
-        }
+        })
+        .await
     }
 }
 
+// Every method runs in a span named `dsql.<store>.<method>`, the operation
+// the process's statement accounting charges its round trips to
+// (`tokeira_observability::statement_accounting`); a span added only for that
+// is DEBUG, out of logs and traces at the default filter.
 #[async_trait]
 impl ProjectionSink for DsqlVisibilityStore {
-    #[instrument(skip_all, fields(run_key = %record.run_key.0, transition_seq = record.transition_seq.0))]
-    async fn apply(&self, record: &ProjectionRecord, partition_id: u32) -> Result<()> {
+    #[instrument(name = "dsql.projection_sink.apply", skip_all, fields(run_key = %record.run_key.0, transition_seq = record.transition_seq.0))]
+    async fn apply(&self, record: &ProjectionRecord, partition_id: u32) -> Result<ApplyOutcome> {
         let sink_started = Instant::now();
         if record.context.lifecycle_state == VisibilityLifecycleState::Deleted {
-            VisibilityStore::apply_deletion(self, record).await?;
+            let outcome = self.apply_tombstone(record, partition_id).await?;
             projection_metrics::record_sink_write_duration(partition_id, sink_started.elapsed());
-            return Ok(());
-        }
-        let previous = self.get_row(record.run_key).await;
-        if !visibility_version_is_newer(
-            previous.as_ref(),
-            record.context.authority_epoch,
-            record.transition_seq,
-        ) {
-            return Ok(());
+            return Ok(outcome);
         }
         // Visibility rows are full post-transition snapshots, not deltas: every
         // column is taken from the context image, so the row is built directly
-        // from `record.context` rather than cloned from `previous` and patched
+        // from `record.context` rather than cloned from the stored row and patched
         // field-by-field. Constructing from context makes it structurally
         // impossible to leave a column (e.g. the typed `status`, `close_time`)
         // frozen at its prior value across a superseding transition — the omission
-        // failure mode Property 12 exercises. `previous` is still used below to
-        // retire dropped search-attribute index rows and to compute rollup deltas.
+        // failure mode Property 12 exercises. The stored row, read inside the
+        // apply's transaction, decides only whether the image is newer and what the
+        // rollup deltas are.
         let mut row = ExecutionRow::from_projection_record(record);
         let search_patch = record.context.search_attributes.clone();
 
@@ -561,109 +942,19 @@ impl ProjectionSink for DsqlVisibilityStore {
             row.search_attr_version += 1;
         }
 
-        let memo = codec::encode(&row.memo)?;
-        let mut attempts = 0u32;
-        let applied = loop {
-            let mut permit = self.director.acquire(DbClass::Projection).await?;
-            let result = async {
-                let mut tx = permit.connection()?.begin().await?;
-
-                let started = Instant::now();
-                let applied = upsert_execution_row(&mut tx, &row, Some(memo.clone())).await?;
-                storage_metrics::record_dsql_statement_duration(
-                    "projection_apply",
-                    "upsert_execution",
-                    started.elapsed(),
-                );
-
-                // The SQL version guard can lose a race after the optimistic
-                // pre-read. Only the transaction that actually advanced the row
-                // may replace its indexes; otherwise a stale record could erase
-                // attributes belonging to a newer visible version.
-                if applied {
-                    clear_search_attr_index_rows(
-                        &mut tx,
-                        record.run_key,
-                        record.context.namespace_id,
-                    )
-                    .await?;
-                    for (attr, value) in &resolved_search_attrs {
-                        let started = Instant::now();
-                        upsert_search_attr_index_row(
-                            &mut tx,
-                            record.run_key,
-                            record.context.namespace_id,
-                            attr.attr_id,
-                            attr.attr_type,
-                            value,
-                            row.archetype_id != ArchetypeId::WORKFLOW,
-                        )
-                        .await?;
-                        storage_metrics::record_dsql_statement_duration(
-                            "projection_apply",
-                            "upsert_search_attr",
-                            started.elapsed(),
-                        );
-                    }
-                }
-
-                tx.commit().await?;
-                Ok::<bool, anyhow::Error>(applied)
-            }
-            .await;
-            drop(permit);
-
-            match result {
-                Ok(applied) => break applied,
-                Err(error) if Self::is_occ_conflict(&error) && attempts < 5 => {
-                    attempts += 1;
-                    storage_metrics::record_dsql_occ_conflict(
-                        tokeira_observability::StorageOperationLabel::ProjectionApplyTx,
-                    );
-                    tokio::time::sleep(Self::retry_delay(attempts)).await;
-                }
-                Err(error) if Self::is_occ_conflict(&error) => {
-                    storage_metrics::record_dsql_retry(
-                        tokeira_observability::StorageOperationLabel::ProjectionApplyTx,
-                        tokeira_observability::RetryOutcomeLabel::Exhausted,
-                    );
-                    projection_metrics::record_sink_error_with_kind(
-                        partition_id,
-                        tokeira_observability::ProjectionErrorKindLabel::Storage,
-                    );
-                    return Err(error);
-                }
-                Err(error) => {
-                    projection_metrics::record_sink_error_with_kind(
-                        partition_id,
-                        tokeira_observability::ProjectionErrorKindLabel::Storage,
-                    );
-                    return Err(error);
-                }
-            }
-        };
-        if attempts > 0 {
-            storage_metrics::record_dsql_retry(
-                tokeira_observability::StorageOperationLabel::ProjectionApplyTx,
-                tokeira_observability::RetryOutcomeLabel::Success,
-            );
-        }
-        if !applied {
-            projection_metrics::record_sink_write_duration(partition_id, sink_started.elapsed());
-            return Ok(());
-        }
-
-        let deltas = compute_rollup_deltas(previous.as_ref(), &row);
-        if let Err(error) = self.accumulate_rollup_striped(&deltas).await {
-            projection_metrics::record_sink_error_with_kind(
-                partition_id,
-                tokeira_observability::ProjectionErrorKindLabel::Storage,
-            );
-            return Err(error);
-        }
+        let outcome = self
+            .apply_row(record, &row, &resolved_search_attrs, partition_id)
+            .await?;
         projection_metrics::record_sink_write_duration(partition_id, sink_started.elapsed());
-        Ok(())
+        Ok(outcome)
     }
+}
+
+/// Retain the probe's exact statement and binds for a snapshot reread.
+struct ListQuery {
+    sql: String,
+    values: Vec<SqlValue>,
+    limit: usize,
 }
 
 async fn list_rows(
@@ -672,8 +963,7 @@ async fn list_rows(
     filter: &CompiledFilter,
     sort: SortOrder,
     page: &PageBounds,
-    hydrate_attributes: bool,
-) -> Result<ListResult> {
+) -> Result<(ListQuery, Vec<PgRow>)> {
     let (filter_sql, mut values, next_param) = compile_filter(filter, 2)?;
     let (cursor_sql, cursor_values, next_param) =
         cursor_predicate(sort, page.after.as_ref(), next_param)?;
@@ -699,6 +989,7 @@ async fn list_rows(
                 task_queue,
                 transition_count,
                 memo_blob,
+                memo_parts,
                 execution_time,
                 execution_duration,
                 history_length,
@@ -719,25 +1010,49 @@ async fn list_rows(
         sort_clause(sort),
         next_param
     );
-    // SQL safety: `sql` is the SQL compiler's output. Request values reach it
-    // only as `$n` placeholders (Property 2) and are bound below; interpolated
-    // identifiers come from the compiler's own tables.
-    let mut query = sqlx::query(AssertSqlSafe(sql)).bind(namespace_id.0);
-    query = bind_sql_values(query, &values);
-    query = query.bind(i64::try_from(limit + 1)?);
     let referenced_tables = referenced_search_attr_index_tables(filter, None)?;
     let started = Instant::now();
-    let rows = query.fetch_all(&mut *connection).await;
+    let rows = fetch_list_rows(connection, &sql, namespace_id, &values, limit).await?;
     let duration = started.elapsed();
     projection_metrics::record_visibility_query_duration("list", duration);
     for table in referenced_tables {
         projection_metrics::record_sa_index_scan_duration(table, duration);
     }
-    let rows = rows?;
-    let mut executions = rows
-        .into_iter()
-        .map(row_to_execution)
-        .collect::<Result<Vec<_>>>()?;
+    Ok((ListQuery { sql, values, limit }, rows))
+}
+
+fn memo_page_needs_snapshot(counts: impl Iterator<Item = Option<i32>>) -> bool {
+    counts.into_iter().any(|count| count.is_some())
+}
+
+async fn fetch_list_rows(
+    connection: &mut PgConnection,
+    sql: &str,
+    namespace_id: NamespaceId,
+    values: &[SqlValue],
+    limit: usize,
+) -> Result<Vec<PgRow>> {
+    // SQL safety: only the compiler's identifiers are interpolated; all request
+    // values stay bound parameters, including the page's cursor and limit.
+    let query = sqlx::query(AssertSqlSafe(sql.to_owned())).bind(namespace_id.0);
+    Ok(bind_sql_values(query, values)
+        .bind(i64::try_from(limit + 1)?)
+        .fetch_all(connection)
+        .await?)
+}
+
+async fn decode_list_page(
+    connection: &mut PgConnection,
+    rows: Vec<PgRow>,
+    namespace_id: NamespaceId,
+    sort: SortOrder,
+    limit: usize,
+    hydrate_attributes: bool,
+) -> Result<ListResult> {
+    let mut executions = Vec::with_capacity(rows.len());
+    for row in rows {
+        executions.push(row_to_execution(connection, row).await?);
+    }
     let next_page_token = if executions.len() > limit {
         let last = executions[limit - 1].clone();
         executions.truncate(limit);
@@ -768,14 +1083,16 @@ async fn hydrate_component_attributes(
         return Ok(());
     }
     let run_keys: Vec<Uuid> = executions.iter().map(|row| row.run_key.0).collect();
-    // Index cells repeat the full value for each element/token. DISTINCT returns
-    // one typed image per attribute without an N+1 query or cross-namespace join.
+    // One value per attribute per image (`bounded-visibility-apply`). Rows of other
+    // versions, awaiting cleanup, are skipped below: only the listed row's version
+    // is the run's attributes.
     let values = sqlx::query(
-        "SELECT DISTINCT idx.run_key, registry.attr_name, idx.value_data
-         FROM execution_visibility_attr_index idx
-         JOIN sa_registry registry ON registry.namespace_id = idx.namespace_id
-             AND registry.attr_id = idx.attr_id
-         WHERE idx.namespace_id = $1 AND idx.run_key = ANY($2)",
+        "SELECT value.run_key, value.authority_epoch, value.source_transition_seq,
+                registry.attr_name, value.value_data
+         FROM execution_visibility_attr_value value
+         JOIN sa_registry registry ON registry.namespace_id = value.namespace_id
+             AND registry.attr_id = value.attr_id
+         WHERE value.namespace_id = $1 AND value.run_key = ANY($2)",
     )
     .bind(namespace_id.0)
     .bind(&run_keys)
@@ -783,15 +1100,21 @@ async fn hydrate_component_attributes(
     .await?;
     for value in values {
         let key: Uuid = value.try_get("run_key")?;
+        let epoch: i64 = value.try_get("authority_epoch")?;
+        let seq: i64 = value.try_get("source_transition_seq")?;
         let name: String = value.try_get("attr_name")?;
         let data: Vec<u8> = value.try_get("value_data")?;
+        let Some(row) = executions
+            .iter_mut()
+            .find(|row| row.run_key.0 == key && Version::of_row(row) == Version { epoch, seq })
+        else {
+            continue;
+        };
         let decoded: SearchAttrValue = codec::decode(&data)?;
-        if let Some(row) = executions.iter_mut().find(|row| row.run_key.0 == key) {
-            anyhow::ensure!(
-                row.search_attributes.0.insert(name, decoded).is_none(),
-                "conflicting component visibility attribute images for run {key}"
-            );
-        }
+        anyhow::ensure!(
+            row.search_attributes.0.insert(name, decoded).is_none(),
+            "conflicting component visibility attribute images for run {key}"
+        );
     }
     Ok(())
 }
@@ -800,6 +1123,8 @@ async fn upsert_execution_row(
     connection: &mut PgConnection,
     row: &ExecutionRow,
     memo: Option<Vec<u8>>,
+    previous_parts: Option<i32>,
+    whole_only: bool,
 ) -> Result<bool> {
     // Apply-iff-newer at the SQL level: the `ON CONFLICT ... DO UPDATE ... WHERE`
     // guard makes the upsert a no-op unless the incoming `(authority_epoch,
@@ -807,6 +1132,7 @@ async fn upsert_execution_row(
     // or out-of-order snapshot can neither regress the row nor double-apply
     // (reference/DECISION-visibility-dsql-schema.md). The row's version columns are
     // also the search-attribute generation pointer.
+    let value = memo.as_deref().map(value_parts::split);
     let result = sqlx::query(
         r#"
         INSERT INTO execution_visibility_current (
@@ -833,9 +1159,10 @@ async fn upsert_execution_row(
             parent_workflow_id,
             parent_run_id,
             root_workflow_id,
-            root_run_id
+            root_run_id,
+            memo_parts
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
         ON CONFLICT (namespace_id, archetype_id, run_key) DO UPDATE
         SET business_id = EXCLUDED.business_id,
             run_id = EXCLUDED.run_id,
@@ -850,6 +1177,8 @@ async fn upsert_execution_row(
             task_queue = EXCLUDED.task_queue,
             transition_count = EXCLUDED.transition_count,
             memo_blob = COALESCE(EXCLUDED.memo_blob, execution_visibility_current.memo_blob),
+            memo_parts = CASE WHEN EXCLUDED.memo_blob IS NULL
+                THEN execution_visibility_current.memo_parts ELSE EXCLUDED.memo_parts END,
             execution_time = EXCLUDED.execution_time,
             execution_duration = EXCLUDED.execution_duration,
             history_length = EXCLUDED.history_length,
@@ -858,10 +1187,11 @@ async fn upsert_execution_row(
             parent_run_id = EXCLUDED.parent_run_id,
             root_workflow_id = EXCLUDED.root_workflow_id,
             root_run_id = EXCLUDED.root_run_id
-        WHERE execution_visibility_current.authority_epoch < EXCLUDED.authority_epoch
+        WHERE (NOT $26 OR execution_visibility_current.memo_parts IS NULL)
+          AND (execution_visibility_current.authority_epoch < EXCLUDED.authority_epoch
            OR (execution_visibility_current.authority_epoch = EXCLUDED.authority_epoch
                AND execution_visibility_current.source_transition_seq
-                   < EXCLUDED.source_transition_seq)
+                   < EXCLUDED.source_transition_seq))
         "#,
     )
     .bind(row.namespace_id.0)
@@ -879,7 +1209,7 @@ async fn upsert_execution_row(
     .bind(&row.workflow_type.0)
     .bind(&row.task_queue.0)
     .bind(row.transition_count)
-    .bind(memo)
+    .bind(value.as_ref().map(|value| value.first))
     .bind(row.execution_time)
     .bind(row.execution_duration)
     .bind(row.history_length)
@@ -888,29 +1218,15 @@ async fn upsert_execution_row(
     .bind(row.parent_run_id.map(|value| value.0))
     .bind(&row.root_workflow_id.0)
     .bind(row.root_run_id.0)
-    .execute(connection)
+    .bind(value.as_ref().and_then(|value| value.count))
+    .bind(whole_only)
+    .execute(&mut *connection)
     .await?;
-    Ok(result.rows_affected() > 0)
-}
-
-async fn clear_search_attr_index_rows(
-    connection: &mut PgConnection,
-    run_key: RunKey,
-    namespace_id: NamespaceId,
-) -> Result<()> {
-    // Snapshot application replaces a run's whole attribute set (the deliberate
-    // in-transaction-replace deviation; V052). Deleting all the run's rows first
-    // means a removed attribute does not stay queryable after a newer snapshot
-    // omits it, and only the current image is ever present (so queries need no
-    // generation join).
-    sqlx::query(
-        "DELETE FROM execution_visibility_attr_index WHERE namespace_id = $1 AND run_key = $2",
-    )
-    .bind(namespace_id.0)
-    .bind(run_key.0)
-    .execute(connection)
-    .await?;
-    Ok(())
+    let applied = result.rows_affected() > 0;
+    if applied && let Some(value) = value {
+        memo_parts::replace(connection, row, &value, previous_parts).await?;
+    }
+    Ok(applied)
 }
 
 /// One inverted-index row: a canonical `discriminator` (the PK component that makes
@@ -979,47 +1295,6 @@ fn attr_cells(attr_type: SearchAttrType, value: &SearchAttrValue) -> Result<Vec<
     })
 }
 
-async fn upsert_search_attr_index_row(
-    connection: &mut PgConnection,
-    run_key: RunKey,
-    namespace_id: NamespaceId,
-    attr_id: AttrId,
-    attr_type: SearchAttrType,
-    value: &SearchAttrValue,
-    preserve_empty: bool,
-) -> Result<()> {
-    let attr_id = i64_from_u64(attr_id.0, "search attribute id")?;
-    let value_data = codec::encode(value)?;
-    for cell in stored_attr_cells(attr_type, value, preserve_empty)? {
-        sqlx::query(
-            r#"
-            INSERT INTO execution_visibility_attr_index (
-                namespace_id, run_key, attr_id, attr_type, value_discriminator,
-                keyword_value, int_value, bool_value, double_value, datetime_value,
-                text_token, value_data
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-            ON CONFLICT DO NOTHING
-            "#,
-        )
-        .bind(namespace_id.0)
-        .bind(run_key.0)
-        .bind(attr_id)
-        .bind(attr_type.to_db_smallint())
-        .bind(&cell.discriminator)
-        .bind(cell.keyword_value.as_deref())
-        .bind(cell.int_value)
-        .bind(cell.bool_value)
-        .bind(cell.double_value)
-        .bind(cell.datetime_value)
-        .bind(cell.text_token.as_deref())
-        .bind(&value_data)
-        .execute(&mut *connection)
-        .await?;
-    }
-    Ok(())
-}
-
 fn stored_attr_cells(
     attr_type: SearchAttrType,
     value: &SearchAttrValue,
@@ -1035,26 +1310,51 @@ fn stored_attr_cells(
     Ok(cells)
 }
 
-async fn remove_search_attr_index_row(
+/// The run's current version, read by namespace and run key, for the trait's
+/// single-attribute writes, which aren't given the archetype.
+async fn current_version_of(
     connection: &mut PgConnection,
-    run_key: RunKey,
     namespace_id: NamespaceId,
+    run_key: RunKey,
+) -> Result<Version> {
+    let (epoch, seq): (i64, i64) = sqlx::query_as(
+        "SELECT authority_epoch, source_transition_seq FROM execution_visibility_current
+         WHERE namespace_id = $1 AND run_key = $2",
+    )
+    .bind(namespace_id.0)
+    .bind(run_key.0)
+    .fetch_optional(connection)
+    .await?
+    .ok_or_else(|| anyhow!("no visibility row for run {}", run_key.0))?;
+    Ok(Version { epoch, seq })
+}
+
+/// Delete one attribute's cells and value at `version`.
+async fn delete_attribute_at(
+    connection: &mut PgConnection,
+    namespace_id: NamespaceId,
+    run_key: RunKey,
+    version: Version,
     attr_id: AttrId,
     attr_type: SearchAttrType,
 ) -> Result<()> {
     let attr_id = i64_from_u64(attr_id.0, "search attribute id")?;
-    sqlx::query(
-        r#"
-        DELETE FROM execution_visibility_attr_index
-        WHERE namespace_id = $1 AND run_key = $2 AND attr_id = $3 AND attr_type = $4
-        "#,
-    )
-    .bind(namespace_id.0)
-    .bind(run_key.0)
-    .bind(attr_id)
-    .bind(attr_type.to_db_smallint())
-    .execute(connection)
-    .await?;
+    for statement in [
+        "DELETE FROM execution_visibility_attr_cell WHERE namespace_id = $1 AND run_key = $2
+         AND authority_epoch = $3 AND source_transition_seq = $4 AND attr_id = $5 AND attr_type = $6",
+        "DELETE FROM execution_visibility_attr_value WHERE namespace_id = $1 AND run_key = $2
+         AND authority_epoch = $3 AND source_transition_seq = $4 AND attr_id = $5 AND attr_type = $6",
+    ] {
+        sqlx::query(statement)
+            .bind(namespace_id.0)
+            .bind(run_key.0)
+            .bind(version.epoch)
+            .bind(version.seq)
+            .bind(attr_id)
+            .bind(attr_type.to_db_smallint())
+            .execute(&mut *connection)
+            .await?;
+    }
     Ok(())
 }
 
@@ -1170,7 +1470,7 @@ fn compile_is_null(field: &FieldRef, compiler: &mut SqlCompiler) -> Result<Strin
                 "search attribute id",
             )?));
             Ok(format!(
-                "NOT EXISTS (SELECT 1 FROM {ATTR_INDEX_TABLE} idx WHERE idx.namespace_id = execution_visibility_current.namespace_id AND idx.run_key = execution_visibility_current.run_key AND idx.attr_id = {attr})"
+                "NOT EXISTS (SELECT 1 FROM {ATTR_CELL_TABLE} idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = {attr})"
             ))
         }
     }
@@ -1273,7 +1573,7 @@ fn compile_multi_value_compare(
             )?));
             let value = compiler.push(value);
             Ok(format!(
-                "run_key IN (SELECT run_key FROM {ATTR_INDEX_TABLE} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} = {value})"
+                "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {ATTR_CELL_TABLE} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} = {value})"
             ))
         }
         CompareOp::Ne => {
@@ -1283,7 +1583,7 @@ fn compile_multi_value_compare(
             )?));
             let value = compiler.push(value);
             Ok(format!(
-                "NOT EXISTS (SELECT 1 FROM {ATTR_INDEX_TABLE} idx WHERE idx.namespace_id = execution_visibility_current.namespace_id AND idx.run_key = execution_visibility_current.run_key AND idx.attr_id = {attr} AND idx.attr_type = {type_id} AND idx.{column} = {value})"
+                "NOT EXISTS (SELECT 1 FROM {ATTR_CELL_TABLE} idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = {attr} AND idx.attr_type = {type_id} AND idx.{column} = {value})"
             ))
         }
         CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => {
@@ -1308,7 +1608,7 @@ fn compile_scalar_custom_compare(
     )?));
     let value = compiler.push(sql_value_for_attr(attr_type, value)?);
     Ok(format!(
-        "run_key IN (SELECT run_key FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} {} {value})",
+        "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} {} {value})",
         compare_operator(op)
     ))
 }
@@ -1376,7 +1676,7 @@ fn compile_custom_in(
         .map(|value| compiler.push(value))
         .collect::<Vec<_>>();
     Ok(format!(
-        "run_key IN (SELECT run_key FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} IN ({}))",
+        "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} IN ({}))",
         placeholders.join(", ")
     ))
 }
@@ -1418,7 +1718,7 @@ fn compile_between(
             let low = compiler.push(sql_value_for_attr(*attr_type, low)?);
             let high = compiler.push(sql_value_for_attr(*attr_type, high)?);
             Ok(format!(
-                "run_key IN (SELECT run_key FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} BETWEEN {low} AND {high})"
+                "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} BETWEEN {low} AND {high})"
             ))
         }
     }
@@ -1460,7 +1760,7 @@ fn compile_starts_with(
             };
             let pattern = compiler.push(SqlValue::Text(like_prefix(&prefix)));
             Ok(format!(
-                "run_key IN (SELECT run_key FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} LIKE {pattern} ESCAPE '\\')"
+                "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} LIKE {pattern} ESCAPE '\\')"
             ))
         }
     }
@@ -1561,12 +1861,22 @@ fn system_column(field: SystemField) -> &'static str {
     }
 }
 
-/// The single generalized inverted-index table that replaces the per-type `sa_*`
-/// tables; `run_key` correlates each row to its execution.
-const ATTR_INDEX_TABLE: &str = "execution_visibility_attr_index";
+/// Correlates a cell subquery aliased `idx` with the outer visibility row at the row's
+/// version: only those cells are the run's attributes (`bounded-visibility-apply`).
+const CELL_AT_ROW_VERSION: &str = "idx.namespace_id = execution_visibility_current.namespace_id \
+    AND idx.run_key = execution_visibility_current.run_key \
+    AND idx.authority_epoch = execution_visibility_current.authority_epoch \
+    AND idx.source_transition_seq = execution_visibility_current.source_transition_seq";
+
+/// The outer row's key and version, matched against a cell subquery's
+/// [`CELL_VERSION_COLUMNS`].
+const ROW_AT_VERSION: &str = "(run_key, authority_epoch, source_transition_seq)";
+
+/// A cell's run and version.
+const CELL_VERSION_COLUMNS: &str = "run_key, authority_epoch, source_transition_seq";
 
 /// The typed value column an attribute type is queried through in
-/// [`ATTR_INDEX_TABLE`]. `Keyword`/`KeywordList` share the keyword column.
+/// [`ATTR_CELL_TABLE`]. `Keyword`/`KeywordList` share the keyword column.
 fn attr_value_column(attr_type: SearchAttrType) -> &'static str {
     match attr_type {
         SearchAttrType::Keyword | SearchAttrType::KeywordList => "keyword_value",
@@ -1581,7 +1891,7 @@ fn attr_value_column(attr_type: SearchAttrType) -> &'static str {
 /// The table a custom-attribute predicate scans (one shared table now); retained so
 /// the per-query scan metric still has a stable label.
 fn index_table(_attr_type: SearchAttrType) -> Result<&'static str> {
-    Ok(ATTR_INDEX_TABLE)
+    Ok(ATTR_CELL_TABLE)
 }
 
 fn sort_clause(sort: SortOrder) -> &'static str {
@@ -1739,6 +2049,37 @@ async fn count_custom_group(
     attr_id: AttrId,
     attr_type: SearchAttrType,
 ) -> Result<CountResult> {
+    let (sql, values) = custom_group_sql(filter, attr_id, attr_type)?;
+    // SQL safety: `sql` is the SQL compiler's output. Request values reach it
+    // only as `$n` placeholders (Property 2) and are bound below; interpolated
+    // identifiers come from the compiler's own tables.
+    let mut query = sqlx::query(AssertSqlSafe(sql)).bind(namespace_id.0);
+    query = bind_sql_values(query, &values);
+    let mut permit = director.acquire(DbClass::Projection).await?;
+    let rows = query.fetch_all(permit.connection()?).await?;
+    let mut total_count = 0;
+    let mut groups = Vec::new();
+    for row in rows {
+        let count = row.try_get("group_count")?;
+        total_count += count;
+        groups.push(RollupCounter {
+            value: custom_group_value(attr_type, &row)?,
+            count,
+        });
+    }
+    Ok(CountResult {
+        total_count,
+        groups,
+    })
+}
+
+/// The Count grouped by a custom attribute: each listed row joined with its attribute's
+/// cell at the row's version.
+fn custom_group_sql(
+    filter: &CompiledFilter,
+    attr_id: AttrId,
+    attr_type: SearchAttrType,
+) -> Result<(String, Vec<SqlValue>)> {
     if matches!(
         attr_type,
         SearchAttrType::KeywordList | SearchAttrType::Text
@@ -1768,32 +2109,14 @@ async fn count_custom_group(
         ) ve
         LEFT JOIN {table} idx ON idx.run_key = ve.run_key
             AND idx.namespace_id = ve.namespace_id
+            AND idx.authority_epoch = ve.authority_epoch
+            AND idx.source_transition_seq = ve.source_transition_seq
             AND idx.attr_id = {attr_placeholder}
             AND idx.attr_type = {type_id}
         GROUP BY idx.{column}
         "#
     );
-    // SQL safety: `sql` is the SQL compiler's output. Request values reach it
-    // only as `$n` placeholders (Property 2) and are bound below; interpolated
-    // identifiers come from the compiler's own tables.
-    let mut query = sqlx::query(AssertSqlSafe(sql)).bind(namespace_id.0);
-    query = bind_sql_values(query, &values);
-    let mut permit = director.acquire(DbClass::Projection).await?;
-    let rows = query.fetch_all(permit.connection()?).await?;
-    let mut total_count = 0;
-    let mut groups = Vec::new();
-    for row in rows {
-        let count = row.try_get("group_count")?;
-        total_count += count;
-        groups.push(RollupCounter {
-            value: custom_group_value(attr_type, &row)?,
-            count,
-        });
-    }
-    Ok(CountResult {
-        total_count,
-        groups,
-    })
+    Ok((sql, values))
 }
 
 fn system_group_value(field: SystemField, row: &PgRow) -> Result<String> {
@@ -1861,50 +2184,120 @@ fn rows_to_count_result(rows: Vec<PgRow>) -> Result<CountResult> {
     })
 }
 
-async fn get_execution_row(
-    connection: &mut PgConnection,
-    run_key: RunKey,
-) -> Result<Option<ExecutionRow>> {
-    let row = sqlx::query(
-        r#"
-        SELECT
-            run_key,
-            namespace_id,
-            archetype_id,
-            business_id,
-            run_id,
-            authority_epoch,
-            source_transition_seq,
-            status_keyword,
-            lifecycle_state,
-            start_time,
-            update_time,
-            close_time,
-            execution_type,
-            task_queue,
-            transition_count,
-            memo_blob,
-            execution_time,
-            execution_duration,
-            history_length,
-            history_size_bytes,
-            parent_workflow_id,
-            parent_run_id,
-            root_workflow_id,
-            root_run_id
-        FROM execution_visibility_current
-        WHERE run_key = $1
-        "#,
-    )
-    .bind(run_key.0)
-    .fetch_optional(connection)
-    .await?;
-
-    row.map(row_to_execution).transpose()
+/// Selects a stored visibility row, filtered by `$filter`.
+macro_rules! execution_row_select {
+    ($filter:literal) => {
+        concat!(
+            "SELECT run_key, namespace_id, archetype_id, business_id, run_id, authority_epoch, ",
+            "source_transition_seq, status_keyword, lifecycle_state, start_time, update_time, ",
+            "close_time, execution_type, task_queue, transition_count, memo_blob, memo_parts, ",
+            "execution_time, execution_duration, history_length, history_size_bytes, ",
+            "parent_workflow_id, parent_run_id, root_workflow_id, root_run_id ",
+            "FROM execution_visibility_current WHERE ",
+            $filter
+        )
+    };
 }
 
-fn row_to_execution(row: sqlx::postgres::PgRow) -> Result<ExecutionRow> {
-    let memo = decode_optional_memo(row.try_get("memo_blob")?)?.unwrap_or_default();
+/// The apply's read of a run's stored row, by the table's whole primary key (V050).
+const READ_EXECUTION_ROW_SQL: &str =
+    execution_row_select!("namespace_id = $1 AND archetype_id = $2 AND run_key = $3");
+
+async fn get_execution_row(
+    permit: &mut DsqlPermit,
+    run_key: RunKey,
+) -> Result<Option<ExecutionRow>> {
+    let sql = execution_row_select!("run_key = $1");
+    let row = sqlx::query(sql)
+        .bind(run_key.0)
+        .fetch_optional(permit.connection()?)
+        .await?;
+    if row
+        .as_ref()
+        .map(|row| row.try_get::<Option<i32>, _>("memo_parts"))
+        .transpose()?
+        .flatten()
+        .is_some()
+    {
+        // The probe cannot bind a split memo to its parts across autocommit reads.
+        let mut tx = permit.begin_read_only().await?;
+        let row = sqlx::query(sql)
+            .bind(run_key.0)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let result = match row {
+            Some(row) => Some(row_to_execution(&mut tx, row).await?),
+            None => None,
+        };
+        tx.commit().await?;
+        Ok(result)
+    } else {
+        match row {
+            Some(row) => Ok(Some(row_to_execution(permit.connection()?, row).await?)),
+            None => Ok(None),
+        }
+    }
+}
+
+async fn read_execution_row(
+    connection: &mut PgConnection,
+    namespace_id: NamespaceId,
+    archetype_id: ArchetypeId,
+    run_key: RunKey,
+) -> Result<(Option<ExecutionRow>, Option<i32>)> {
+    #[cfg(all(test, feature = "dsql-integration"))]
+    apply_faults::fire(apply_faults::Fault::StoredRowRead(run_key))?;
+    let row = sqlx::query(READ_EXECUTION_ROW_SQL)
+        .bind(namespace_id.0)
+        .bind(i64::from(archetype_id.0))
+        .bind(run_key.0)
+        .fetch_optional(&mut *connection)
+        .await?;
+    match row {
+        Some(row) => {
+            let parts = row.try_get("memo_parts")?;
+            Ok((Some(row_to_execution(connection, row).await?), parts))
+        }
+        None => Ok((None, None)),
+    }
+}
+
+/// Add one rollup delta to its striped counter row.
+async fn upsert_rollup_row(connection: &mut PgConnection, entry: &RollupDelta) -> Result<()> {
+    #[cfg(all(test, feature = "dsql-integration"))]
+    apply_faults::fire(apply_faults::Fault::RollupUpsert(entry.namespace_id))?;
+    let started = Instant::now();
+    let result = sqlx::query(
+        r#"
+        INSERT INTO execution_visibility_rollup
+            (namespace_id, archetype_id, dimension, value, stripe, counter)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        ON CONFLICT (namespace_id, archetype_id, dimension, value, stripe) DO UPDATE
+        SET counter = execution_visibility_rollup.counter + EXCLUDED.counter
+        "#,
+    )
+    .bind(entry.namespace_id.0)
+    .bind(i64::from(entry.archetype_id.0))
+    .bind(entry.dimension.to_db_smallint())
+    .bind(&entry.value)
+    .bind(entry.stripe)
+    .bind(entry.delta)
+    .execute(connection)
+    .await;
+    storage_metrics::record_dsql_statement_duration(
+        "projection_apply",
+        "upsert_rollup",
+        started.elapsed(),
+    );
+    result?;
+    Ok(())
+}
+
+async fn row_to_execution(
+    connection: &mut PgConnection,
+    row: sqlx::postgres::PgRow,
+) -> Result<ExecutionRow> {
+    let memo = memo_parts::read(connection, &row).await?;
     let business_id: String = row.try_get("business_id")?;
     let run_id_uuid = row.try_get::<Uuid, _>("run_id")?;
     let status_keyword: String = row.try_get("status_keyword")?;
@@ -2053,10 +2446,6 @@ fn archetype_clause(filter: &CompiledFilter) -> String {
         .unwrap_or_default()
 }
 
-fn i32_from_u32(value: u32, field: &str) -> Result<i32> {
-    i32::try_from(value).map_err(|_| anyhow::anyhow!("{field} {value} exceeds i32 range"))
-}
-
 fn i64_from_u64(value: u64, field: &str) -> Result<i64> {
     i64::try_from(value).map_err(|_| anyhow!("{field} {value} exceeds i64 range"))
 }
@@ -2068,6 +2457,8 @@ mod tests {
     use proptest::prelude::*;
     use time::OffsetDateTime;
     use tokeira_storage::ProjectionContext;
+    #[cfg(feature = "dsql-integration")]
+    use tokeira_storage::dsql::{DsqlPoolConfig, DsqlStore, MigrationConfig};
     use tokeira_types::{
         Payload, RunId, SearchAttrValue, TaskQueueName, VisibilityLifecycleState, WorkflowId,
         WorkflowType,
@@ -2075,6 +2466,15 @@ mod tests {
 
     use super::*;
     use crate::types::{workflow_lifecycle_state, workflow_status_keyword};
+
+    #[test]
+    fn only_memo_pages_with_counts_need_a_snapshot() {
+        assert!(!memo_page_needs_snapshot([].into_iter()));
+        assert!(!memo_page_needs_snapshot([None, None].into_iter()));
+        for count in [0, 2, 3] {
+            assert!(memo_page_needs_snapshot([None, Some(count)].into_iter()));
+        }
+    }
 
     #[test]
     fn empty_component_values_have_an_image_without_searchable_elements() {
@@ -2192,7 +2592,7 @@ mod tests {
         let (sql, values, _) = compile_filter(&filter, 2).unwrap();
 
         assert!(sql.contains("NOT EXISTS"));
-        assert!(sql.contains("execution_visibility_attr_index"));
+        assert!(sql.contains("execution_visibility_attr_cell"));
         assert!(sql.contains("keyword_value"));
         assert!(!sql.contains("value <>"));
         assert_eq!(
@@ -2226,7 +2626,7 @@ mod tests {
         };
 
         let (sql, values, _) = compile_filter(&single, 2).unwrap();
-        assert!(sql.contains("execution_visibility_attr_index"));
+        assert!(sql.contains("execution_visibility_attr_cell"));
         assert!(sql.contains("text_token"));
         assert_eq!(
             values,
@@ -2256,11 +2656,104 @@ mod tests {
 
         let (sql, values, _) = compile_filter(&filter, 2).unwrap();
 
-        assert!(sql.contains("execution_visibility_attr_index"));
+        assert!(sql.contains("execution_visibility_attr_cell"));
         assert!(sql.contains("text_token"));
         assert_eq!(
             values,
             vec![SqlValue::Int(9), SqlValue::Text("hello".to_owned())]
+        );
+    }
+
+    /// Every compiled shape over custom attributes, one filter each.
+    fn custom_attribute_filters() -> Vec<FilterExpr> {
+        let field = |attr_type| FieldRef::Custom {
+            name: "attribute".to_owned(),
+            attr_id: AttrId(7),
+            attr_type,
+        };
+        vec![
+            FilterExpr::IsNull {
+                field: field(SearchAttrType::Keyword),
+            },
+            FilterExpr::Compare {
+                field: field(SearchAttrType::KeywordList),
+                op: CompareOp::Eq,
+                value: FilterValue::String("a".to_owned()),
+            },
+            FilterExpr::Compare {
+                field: field(SearchAttrType::KeywordList),
+                op: CompareOp::Ne,
+                value: FilterValue::String("a".to_owned()),
+            },
+            FilterExpr::Compare {
+                field: field(SearchAttrType::Text),
+                op: CompareOp::Eq,
+                value: FilterValue::String("word".to_owned()),
+            },
+            FilterExpr::Compare {
+                field: field(SearchAttrType::Int),
+                op: CompareOp::Gt,
+                value: FilterValue::Int(3),
+            },
+            FilterExpr::In {
+                field: field(SearchAttrType::Keyword),
+                values: vec![
+                    FilterValue::String("a".to_owned()),
+                    FilterValue::String("b".to_owned()),
+                ],
+            },
+            FilterExpr::Between {
+                field: field(SearchAttrType::Int),
+                low: FilterValue::Int(1),
+                high: FilterValue::Int(9),
+            },
+            FilterExpr::StartsWith {
+                field: field(SearchAttrType::Keyword),
+                prefix: "pre".to_owned(),
+            },
+        ]
+    }
+
+    // `bounded-visibility-apply` criterion 2.2: a query matches only cells at the run's
+    // current version, so it never sees two images of a run, or part of one.
+    #[test]
+    fn every_custom_attribute_query_matches_the_rows_version() {
+        for expr in custom_attribute_filters() {
+            let filter = CompiledFilter {
+                archetype: None,
+                expr: Some(expr.clone()),
+            };
+            let (sql, _, _) = compile_filter(&filter, 2).unwrap();
+            assert!(
+                sql.contains("execution_visibility_attr_cell"),
+                "{expr:?}: {sql}"
+            );
+            assert!(
+                !sql.contains("execution_visibility_attr_index"),
+                "{expr:?}: {sql}"
+            );
+            let correlated = sql.contains(CELL_AT_ROW_VERSION);
+            let uncorrelated = sql.contains(&format!(
+                "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM execution_visibility_attr_cell"
+            ));
+            assert!(
+                correlated || uncorrelated,
+                "{expr:?} matches the row's version: {sql}"
+            );
+        }
+        let (sql, _) = custom_group_sql(
+            &CompiledFilter::default(),
+            AttrId(7),
+            SearchAttrType::Keyword,
+        )
+        .unwrap();
+        assert!(
+            sql.contains("idx.authority_epoch = ve.authority_epoch"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("idx.source_transition_seq = ve.source_transition_seq"),
+            "{sql}"
         );
     }
 
@@ -2393,7 +2886,7 @@ mod tests {
         uuid::Uuid::from_u128(value)
     }
 
-    fn test_projection_context(status: ExecutionStatus) -> ProjectionContext {
+    pub(super) fn test_projection_context(status: ExecutionStatus) -> ProjectionContext {
         ProjectionContext {
             archetype_id: ArchetypeId::WORKFLOW,
             namespace_id: NamespaceId(uuid_from_u128(1)),
@@ -2436,5 +2929,310 @@ mod tests {
             Just(ExecutionStatus::ContinuedAsNew),
             Just(ExecutionStatus::TimedOut),
         ]
+    }
+
+    // Feature: on-conflict-row-counts, Property 8: The visibility row follows the newest version
+    // Checked where it is decided: `upsert_execution_row`'s answer gates every
+    // replacement and clear of a run's search-attribute index rows, and the race
+    // that lets a stale record past its caller's version check can't be staged
+    // deterministically through the store's API.
+    #[cfg(feature = "dsql-integration")]
+    #[test]
+    fn dsql_a_visibility_row_applies_only_a_newer_version() -> Result<()> {
+        let Ok(url) = std::env::var("TOKEIRA_DSQL_TEST_DATABASE_URL") else {
+            return Ok(());
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (pool, store) = runtime.block_on(async {
+            let pool = sqlx::PgPool::connect(&url).await?;
+            let config = DsqlPoolConfig {
+                // nextest starts this test in its crate directory, not the workspace root.
+                migration: MigrationConfig {
+                    migrations_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../tokeira-storage/migrations"),
+                },
+                ..DsqlPoolConfig::default()
+            };
+            let store = DsqlStore::from_database_url_for_tests(url.clone(), config).await?;
+            store.migration_runner().apply(&pool).await?;
+            Ok::<_, anyhow::Error>((pool, store))
+        })?;
+        // Every pair of stored and incoming versions, each an (authority epoch,
+        // transition) pair, over two epochs and two transitions. The pairs include
+        // equal, older and newer versions, and a newer epoch with an earlier
+        // transition.
+        let versions = [(1i64, 1u64), (1, 2), (2, 1), (2, 2)];
+        let pairs = versions
+            .into_iter()
+            .flat_map(|stored| versions.into_iter().map(move |incoming| (stored, incoming)));
+        for (stored, incoming) in pairs {
+            runtime
+                .block_on(async {
+                    let run_key = RunKey(uuid::Uuid::new_v4());
+                    let mut row = resolve_final_vis_state(
+                        &test_projection_context(ExecutionStatus::Running),
+                        run_key,
+                    );
+                    row.authority_epoch = stored.0;
+                    row.source_transition_seq = TransitionSeq(stored.1);
+                    row.task_queue = TaskQueueName("stored".to_owned());
+                    let mut next = row.clone();
+                    next.authority_epoch = incoming.0;
+                    next.source_transition_seq = TransitionSeq(incoming.1);
+                    next.task_queue = TaskQueueName("incoming".to_owned());
+                    let mut connection = pool.acquire().await?;
+                    anyhow::ensure!(
+                        upsert_execution_row(&mut connection, &row, None, None, false).await?,
+                        "the fixture row wasn't applied"
+                    );
+                    let applied =
+                        upsert_execution_row(&mut connection, &next, None, None, false).await?;
+                    let mut permit = store
+                        .connection_director()
+                        .acquire(DbClass::Projection)
+                        .await?;
+                    let kept = get_execution_row(&mut permit, run_key)
+                        .await?
+                        .ok_or_else(|| anyhow!("the row is stored"))?;
+                    sqlx::query("DELETE FROM execution_visibility_current WHERE run_key = $1")
+                        .bind(run_key.0)
+                        .execute(&mut *connection)
+                        .await?;
+                    let newer = incoming > stored;
+                    let expected = if newer { "incoming" } else { "stored" };
+                    anyhow::ensure!(
+                        applied == newer && kept.task_queue.0 == expected,
+                        "answered applied {applied} and kept {}, expected {expected}",
+                        kept.task_queue.0
+                    );
+                    Ok::<_, anyhow::Error>(())
+                })
+                .map_err(|error| anyhow!("stored {stored:?}, incoming {incoming:?}: {error:#}"))?;
+        }
+        runtime.block_on(async {
+            pool.close().await;
+            store.shutdown().await
+        })
+    }
+
+    /// The live store over a migrated cluster, or none when no cluster is configured.
+    #[cfg(feature = "dsql-integration")]
+    async fn live_store() -> Result<Option<(DsqlStore, DsqlVisibilityStore)>> {
+        let Ok(url) = std::env::var("TOKEIRA_DSQL_TEST_DATABASE_URL") else {
+            return Ok(None);
+        };
+        let pool = sqlx::PgPool::connect(&url).await?;
+        let config = DsqlPoolConfig {
+            // nextest starts this test in its crate directory, not the workspace root.
+            migration: MigrationConfig {
+                migrations_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../tokeira-storage/migrations"),
+            },
+            ..DsqlPoolConfig::default()
+        };
+        let store = DsqlStore::from_database_url_for_tests(url, config).await?;
+        store.migration_runner().apply(&pool).await?;
+        pool.close().await;
+        let visibility = DsqlVisibilityStore::new(store.connection_director_arc());
+        Ok(Some((store, visibility)))
+    }
+
+    #[cfg(feature = "dsql-integration")]
+    pub(super) fn live_image(
+        run_key: RunKey,
+        namespace_id: NamespaceId,
+        transition_seq: u64,
+        status: ExecutionStatus,
+    ) -> ProjectionRecord {
+        let mut context = test_projection_context(status);
+        context.namespace_id = namespace_id;
+        ProjectionRecord {
+            partition_id: 0,
+            fanout: 1,
+            run_key,
+            transition_seq: TransitionSeq(transition_seq),
+            context,
+        }
+    }
+
+    #[cfg(feature = "dsql-integration")]
+    async fn status_counts(
+        store: &DsqlVisibilityStore,
+        namespace_id: NamespaceId,
+    ) -> Result<BTreeMap<String, i64>> {
+        Ok(store
+            .count_from_rollup(
+                namespace_id,
+                ArchetypeId::WORKFLOW,
+                RollupDimension::ExecutionStatus,
+            )
+            .await?
+            .groups
+            .into_iter()
+            .map(|group| (group.value, group.count))
+            .collect())
+    }
+
+    // `projection-passes` criterion 2.8: an apply's counters commit with its row, so a
+    // counter that fails leaves nothing applied, and the retry counts the run.
+    #[cfg(feature = "dsql-integration")]
+    #[tokio::test]
+    async fn dsql_counts_stay_exact_when_a_counter_upsert_fails() -> Result<()> {
+        let Some((dsql, store)) = live_store().await? else {
+            return Ok(());
+        };
+        let namespace_id = NamespaceId(uuid::Uuid::new_v4());
+        let run_key = RunKey(uuid::Uuid::new_v4());
+        let completed = live_image(run_key, namespace_id, 2, ExecutionStatus::Completed);
+        store
+            .apply(
+                &live_image(run_key, namespace_id, 1, ExecutionStatus::Running),
+                0,
+            )
+            .await?;
+        apply_faults::arm(apply_faults::Fault::RollupUpsert(namespace_id));
+        let failed = store.apply(&completed, 0).await.is_err();
+        store.apply(&completed, 0).await?;
+        let counts = status_counts(&store, namespace_id).await?;
+        dsql.shutdown().await?;
+        assert!(failed, "the injected counter failure fails the apply");
+        assert_eq!(
+            counts,
+            BTreeMap::from([(workflow_status_keyword(ExecutionStatus::Completed), 1)]),
+            "the retried apply counts the run in its new status only"
+        );
+        Ok(())
+    }
+
+    // `projection-passes` criterion 2.8: a failed read of the stored row fails the
+    // apply, instead of reading as no row and counting the run twice.
+    #[cfg(feature = "dsql-integration")]
+    #[tokio::test]
+    async fn dsql_a_failed_stored_row_read_fails_the_apply() -> Result<()> {
+        let Some((dsql, store)) = live_store().await? else {
+            return Ok(());
+        };
+        let namespace_id = NamespaceId(uuid::Uuid::new_v4());
+        let run_key = RunKey(uuid::Uuid::new_v4());
+        let completed = live_image(run_key, namespace_id, 2, ExecutionStatus::Completed);
+        store
+            .apply(
+                &live_image(run_key, namespace_id, 1, ExecutionStatus::Running),
+                0,
+            )
+            .await?;
+        apply_faults::arm(apply_faults::Fault::StoredRowRead(run_key));
+        let failed = store.apply(&completed, 0).await.is_err();
+        store.apply(&completed, 0).await?;
+        let counts = status_counts(&store, namespace_id).await?;
+        dsql.shutdown().await?;
+        assert_eq!(
+            counts,
+            BTreeMap::from([(workflow_status_keyword(ExecutionStatus::Completed), 1)]),
+            "the run is counted once, in its new status"
+        );
+        assert!(failed, "the failed read fails the apply");
+        Ok(())
+    }
+
+    // `projection-passes` criterion 2.8: the apply reads the stored row by the whole
+    // primary key of `execution_visibility_current`, not by its run key alone.
+    #[cfg(feature = "dsql-integration")]
+    #[tokio::test]
+    async fn dsql_the_apply_reads_its_row_by_the_primary_key() -> Result<()> {
+        let Some((dsql, _store)) = live_store().await? else {
+            return Ok(());
+        };
+        let url = std::env::var("TOKEIRA_DSQL_TEST_DATABASE_URL")?;
+        let pool = sqlx::PgPool::connect(&url).await?;
+        let mut explain = sqlx::QueryBuilder::<sqlx::Postgres>::new("EXPLAIN ");
+        explain.push(READ_EXECUTION_ROW_SQL);
+        let plan = explain
+            .build_query_as::<(String,)>()
+            .bind(uuid::Uuid::new_v4())
+            .bind(i64::from(ArchetypeId::WORKFLOW.0))
+            .bind(uuid::Uuid::new_v4())
+            .fetch_all(&pool)
+            .await?;
+        pool.close().await;
+        dsql.shutdown().await?;
+        let lines = plan.iter().map(|(line,)| line.as_str()).collect::<Vec<_>>();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("using execution_visibility_current_pkey")),
+            "a lookup through the primary key: {lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("Index Cond:")
+                && line.contains("namespace_id =")
+                && line.contains("archetype_id =")
+                && line.contains("run_key =")),
+            "every key column in the index condition: {lines:#?}"
+        );
+        Ok(())
+    }
+
+    // The store holds one lock per rollup stripe, so concurrent applies of runs in one
+    // stripe never fail each other with a write conflict on a counter row, and each run
+    // is counted once.
+    #[cfg(feature = "dsql-integration")]
+    #[tokio::test]
+    async fn dsql_concurrent_applies_in_one_stripe_never_conflict() -> Result<()> {
+        let Some((dsql, store)) = live_store().await? else {
+            return Ok(());
+        };
+        let namespace_id = NamespaceId(uuid::Uuid::new_v4());
+        let mut images = Vec::new();
+        while images.len() < 24 {
+            let run_key = RunKey(uuid::Uuid::new_v4());
+            if stripe_for(run_key) == 0 {
+                images.push(live_image(
+                    run_key,
+                    namespace_id,
+                    1,
+                    ExecutionStatus::Running,
+                ));
+            }
+        }
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let results = {
+            // This runtime has one thread, so the applies all record to `recorder`.
+            let _recorder = metrics::set_default_local_recorder(&recorder);
+            let mut applies = tokio::task::JoinSet::new();
+            for image in images {
+                let store = store.clone();
+                applies.spawn(async move { store.apply(&image, 0).await });
+            }
+            applies.join_all().await
+        };
+        let counts = status_counts(&store, namespace_id).await?;
+        dsql.shutdown().await?;
+        for result in results {
+            result?;
+        }
+        let conflicts: u64 = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, _, _, _)| key.key().name() == storage_metrics::DSQL_OCC_CONFLICT_TOTAL)
+            .map(|(_, _, _, value)| match value {
+                metrics_util::debugging::DebugValue::Counter(count) => count,
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(
+            counts,
+            BTreeMap::from([(workflow_status_keyword(ExecutionStatus::Running), 24)]),
+            "every run is counted once"
+        );
+        assert_eq!(
+            conflicts, 0,
+            "no apply failed another with a write conflict"
+        );
+        Ok(())
     }
 }

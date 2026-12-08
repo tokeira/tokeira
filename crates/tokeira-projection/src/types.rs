@@ -16,9 +16,9 @@ use thiserror::Error;
 use time::OffsetDateTime;
 use tokeira_storage::ProjectionRecord;
 use tokeira_types::{
-    ArchetypeId, ExecutionStatus, Memo, NamespaceId, ProjectionCursor, RunId, RunKey,
-    SearchAttrValue, SearchAttributes, TaskQueueName, TransitionSeq, VisibilityLifecycleState,
-    WorkflowId, WorkflowType,
+    ArchetypeId, ExecutionStatus, Memo, NamespaceId, RunId, RunKey, SearchAttrValue,
+    SearchAttributes, TaskQueueName, TransitionSeq, VisibilityLifecycleState, WorkflowId,
+    WorkflowType,
 };
 use uuid::Uuid;
 
@@ -283,10 +283,8 @@ impl ExecutionRow {
 
     /// Mirror a workflow visibility snapshot into the legacy workflow query row.
     ///
-    /// During task 23 the storage contract moves to archetype-neutral
-    /// snapshots before the workflow edge is fully generalized. This conversion
-    /// is intentionally workflow-only: activity snapshots stay in the generic
-    /// snapshot index until task 25 adds their dedicated list/count surface.
+    /// Activity snapshots use the dedicated activity list/count surface. Reject
+    /// them here so workflow queries cannot expose another archetype's rows.
     pub fn from_workflow_snapshot(snapshot: &VisibilitySnapshot) -> Option<Self> {
         if snapshot.archetype_id != ArchetypeId::WORKFLOW {
             return None;
@@ -364,7 +362,7 @@ impl ExecutionRow {
 
 /// Return true when an incoming visibility version can replace `current`.
 ///
-/// Projection workers may retry or observe records out of order. Comparing the
+/// Projectors may retry or observe records out of order. Comparing the
 /// authority epoch first and source transition second enforces the design rule
 /// that a retired producer cannot regress a row owned by a newer authority, and
 /// that duplicate records from the same authority are idempotent no-ops.
@@ -676,10 +674,6 @@ pub(crate) fn text_search_tokens(text: &str) -> Vec<String> {
         out.insert(token);
     }
     out.into_iter().collect()
-}
-
-pub fn beginning_cursor() -> ProjectionCursor {
-    ProjectionCursor::beginning(0, 1)
 }
 
 #[cfg(test)]

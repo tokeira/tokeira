@@ -18,8 +18,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use time::OffsetDateTime;
 use tokeira_kernel::{
-    ActivityOp, DispatchOp, HistoryEvent, LoadedRun, RequestIdInfo, TimerOp, Transition,
-    WorkflowState,
+    ActivityOp, DispatchOp, HistoryEvent, LoadedRun, RequestIdInfo, RetiredField, TimerOp,
+    Transition, WorkflowState,
     state::{
         NexusOperationCancellationState, Priority, VersioningBehavior, VersioningOverride,
         WorkerDeploymentVersionRef,
@@ -27,12 +27,17 @@ use tokeira_kernel::{
 };
 use tokeira_types::{
     ArchetypeId, BuildId as RuntimeBuildId, DeploymentId, EventPrincipal, ExecutionRef,
-    ExecutionStatus, GenerationCounter, Memo, NamespaceId, Payload, Payloads, ProjectionCursor,
-    QueueKey, RequestId, RunId, RunKey, SearchAttrValue, SearchAttributes, ShardEpoch, ShardId,
-    TaskKind, TaskQueueName, TransitionSeq, VisibilityLifecycleState, WorkerIdentity,
-    WorkerTaskOrigin, WorkflowId, WorkflowRuleRecord, WorkflowType,
+    ExecutionStatus, GenerationCounter, Memo, NamespaceId, Payload, Payloads, QueueKey, RequestId,
+    RunId, RunKey, SearchAttrValue, SearchAttributes, ShardEpoch, ShardId, TaskKind, TaskQueueName,
+    TransitionSeq, VisibilityLifecycleState, WorkerIdentity, WorkerTaskOrigin, WorkflowId,
+    WorkflowRuleRecord, WorkflowType,
 };
 use uuid::Uuid;
+
+use crate::{
+    recovery_index::{RecoveryCursor, RecoveryPage},
+    workflow_dispatch::{WorkflowDiscoveryRange, WorkflowDispatchPage, WorkflowDispatchPosition},
+};
 
 const WORKER_TASK_PROVENANCE_DIGEST_DOMAIN: &[u8] = b"tokeira-worker-task-provenance-v1\0";
 
@@ -158,6 +163,52 @@ pub enum CommitResult {
     Duplicate,
 }
 
+/// Outcome of committing a close and its successor in one transaction.
+/// Every outcome except `Applied` leaves both runs and the current pointer unchanged.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PairCommitResult {
+    /// Both write sets committed; these are the authoritative folded states.
+    Applied {
+        /// The closed predecessor.
+        closing_state: WorkflowState,
+        /// The newly started successor.
+        successor_state: WorkflowState,
+    },
+    /// A sequence, successor-absence, pointer, or serialization check failed.
+    Conflict { reason: String },
+    /// A request was already committed for its run.
+    Duplicate,
+    /// DSQL refused the transaction with a recognized size/row-count message
+    /// and SQLSTATE 54000, writing nothing. Other 54000 errors are not size refusals.
+    /// This is the only outcome that permits a separate close/start fallback.
+    SizeRefused,
+}
+
+/// Reject malformed pairs before a backend acquires its transaction.
+pub(crate) fn validate_transition_pair(
+    run_key: RunKey,
+    closing: &Transition,
+    successor_run_key: RunKey,
+    successor: &Transition,
+) -> Result<()> {
+    let old = &closing.next_state;
+    let new = &successor.next_state;
+    if run_key != old.run_key
+        || successor_run_key != new.run_key
+        || run_key == successor_run_key
+        || old.run_id == new.run_id
+        || old.namespace_id != new.namespace_id
+        || old.workflow_id != new.workflow_id
+        || old.status.is_open()
+        || !new.status.is_open()
+        || closing.expected_seq == TransitionSeq::ZERO
+        || successor.expected_seq != TransitionSeq::ZERO
+    {
+        return Err(anyhow!("invalid closing-run/successor transition pair"));
+    }
+    Ok(())
+}
+
 /// Inputs to one authoritative workflow-run deletion.
 ///
 /// Deletion is operational cleanup rather than a kernel transition, but it is
@@ -183,11 +234,161 @@ pub enum DeleteRunResult {
     },
     /// The target run did not exist when the fenced deletion was admitted.
     NotFound,
-    /// The sequence or shard-epoch fence no longer matched durable state.
+    /// The sequence fence no longer matched durable state.
     Conflict {
         /// Diagnostic reason; callers reload the same run and retry.
         reason: String,
     },
+}
+
+/// The lease that admitted a write of a run's authoritative state: the run's
+/// execution home, the node that owned it, and the epoch of that ownership
+/// (`bundle-lease-fence`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutionHomeFence {
+    /// The execution home whose lease admitted the write.
+    pub home: ShardId,
+    /// The owner the lease named when it admitted the write.
+    pub owner: String,
+    /// The lease's epoch when it admitted the write.
+    pub epoch: ShardEpoch,
+}
+
+/// How a write of a run's authoritative state is fenced (`bundle-lease-fence`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteFence {
+    /// No lease read, for a node that assigns itself every execution home.
+    Unfenced,
+    /// Commit only while the home's lease still names this owner at this
+    /// epoch, read in the write's own transaction.
+    Lease(ExecutionHomeFence),
+}
+
+impl WriteFence {
+    /// The fence's epoch, or zero when unfenced, for diagnostics.
+    pub fn epoch(&self) -> ShardEpoch {
+        match self {
+            Self::Unfenced => ShardEpoch::ZERO,
+            Self::Lease(fence) => fence.epoch,
+        }
+    }
+
+    /// Fail unless a lease fence is for `home`, the execution home of the run
+    /// it fences.
+    pub fn ensure_home(&self, home: ShardId) -> Result<()> {
+        match self {
+            Self::Lease(fence) if fence.home != home => Err(anyhow!(
+                "a fence for execution home {:?} can't fence a write at {home:?}",
+                fence.home
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A fenced write found that the execution home's lease no longer names its
+/// owner at its epoch. The write changed nothing, and no caller retries it: the
+/// node has lost the home (`bundle-lease-fence`).
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[error("lost the lease of execution home {home:?} at epoch {epoch:?}; the lease holds {found:?}")]
+pub struct LeaseFenceLost {
+    /// The execution home the write was fenced by.
+    pub home: ShardId,
+    /// The epoch the write was admitted under.
+    pub epoch: ShardEpoch,
+    /// The lease's owner (empty once released) and epoch, or `None` when the
+    /// home has no lease.
+    pub found: Option<(String, ShardEpoch)>,
+}
+
+/// Every database connection this node holds was in use when the operation
+/// asked for one, so the operation did not run and changed nothing. The caller
+/// may retry after a backoff.
+///
+/// Temporal v1.31.0 answers spent persistence capacity with RESOURCE_EXHAUSTED,
+/// cause PERSISTENCE_LIMIT, scope SYSTEM
+/// (`common/persistence/persistence_rate_limited_clients.go @ v1.31.0`), and its
+/// frontend passes that status through to the client; the edge maps this error
+/// to the same status.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("no database connection is free for this operation; retry after a backoff")]
+pub struct PersistenceCapacityExhausted;
+
+/// What a run's bulk-write record says is happening to the run's rows.
+///
+/// A record names a run whose rows are written or removed across several
+/// transactions (`bounded-bulk-writes`). A run has mutable state or a record,
+/// never both, so no lookup finds a run while it has a record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum BulkWritePhase {
+    /// A reset's successor is being written. Every transaction of the
+    /// materialization checks that the record still says this, and its final
+    /// transaction removes the record as it makes the successor visible.
+    Materializing,
+    /// The run's remaining rows are being removed, after a deletion's first
+    /// transaction or an abandoned materialization. The transaction that
+    /// removes the run's last history rows removes the record.
+    Purging,
+}
+
+impl BulkWritePhase {
+    /// The `run_bulk_write.phase` value DSQL stores.
+    #[must_use]
+    pub const fn to_db_smallint(self) -> i16 {
+        match self {
+            Self::Materializing => 1,
+            Self::Purging => 2,
+        }
+    }
+
+    /// Decode a stored phase. DSQL has no `CHECK` constraint, so the
+    /// application rejects any other value.
+    pub fn from_db_smallint(value: i16) -> Result<Self> {
+        match value {
+            1 => Ok(Self::Materializing),
+            2 => Ok(Self::Purging),
+            other => Err(anyhow!("unknown run_bulk_write phase {other}")),
+        }
+    }
+}
+
+/// One run's bulk-write record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunBulkWrite {
+    /// The run whose rows are being written or removed.
+    pub run_key: RunKey,
+    /// The run's execution home, whose owner runs the write and finds the
+    /// record again after a takeover.
+    pub shard_id: ShardId,
+    /// What is happening to the run's rows.
+    pub phase: BulkWritePhase,
+}
+
+/// A backlog spill that stopped at a transaction that failed.
+///
+/// A spill writes its entries in order, in transactions within the budgets of
+/// [`crate::write_budget`]. The entries of the transactions before the failed
+/// one are stored and the rest aren't, so the caller keeps only the rest
+/// (`runtime-durable-backlog` criterion 3.7).
+#[derive(Debug, Error)]
+#[error("stored {persisted} backlog entries, then a transaction failed")]
+pub struct BacklogPersistError {
+    /// How many of the entries, counted from the first, are stored.
+    pub persisted: usize,
+    /// Why the next transaction failed.
+    #[source]
+    pub source: anyhow::Error,
+}
+
+/// Why the kernel rejected a due timer, which decides whether its row may go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaleTimer {
+    /// The run has closed, so the timer can never fire.
+    RunClosed,
+    /// The run doesn't exist. Its row is kept while the run is being
+    /// materialized, or once it exists, since a reset's successor holds timer
+    /// rows before its final transaction makes it visible (`bounded-bulk-writes`).
+    RunMissing,
 }
 
 /// Encoded byte length for Worker Deployment conflict tokens.
@@ -661,11 +862,10 @@ pub trait WorkerDeploymentRepository: Send + Sync {
 
 /// Durable request-dedupe record.
 ///
-/// Insight: the request id is stored at workflow scope here because the minimal
-/// workspace has not yet implemented continue-as-new chains or reuse policies.
-/// That is intentionally conservative: it prevents ambiguous duplicate handling
-/// now, and leaves a clear TODO for future refinement when execution-chain
-/// semantics become richer.
+/// Lookup keys include namespace, workflow id, and request id, so a retry can
+/// find the run that first committed it after the current-run pointer advances.
+/// An explicitly supplied run id must also match the stored run; workflow scope
+/// does not allow deduplication against a different requested run.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RequestRecord {
     /// Namespace that owns this workflow.
@@ -680,13 +880,17 @@ pub struct RequestRecord {
     pub request_id: RequestId,
     /// Transition that first persisted this request.
     pub first_seen_transition_seq: TransitionSeq,
+    /// Internal source identity, persisted atomically with destination dedupe.
+    /// Retention keeps this evidence while that source operation remains owed.
+    pub outbound_origin: Option<tokeira_kernel::OutboundOrigin>,
 }
 
 /// Development/test view of one persisted transition.
 ///
-/// Production DSQL storage will likely materialize this information across
-/// multiple tables. The dev store keeps an audit-style record so semantic tests
-/// can verify that history and derived ops are all persisted together.
+/// The in-memory store retains history and derived operations together so
+/// semantic checks can inspect an entire transition. DSQL reconstructs history
+/// from persisted batches and returns empty derived-operation vectors; those
+/// vectors are not a production record of the work a transition produced.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TransitionAuditRecord {
     /// Durable storage key for the run.
@@ -730,6 +934,10 @@ pub struct RunHistoryStats {
     pub history_size_bytes: i64,
 }
 
+/// Events per page when [`RunRepository::read_history_to_end`] or
+/// [`RunRepository::read_attributed_history_to_end`] reads a run's history.
+pub const HISTORY_READ_PAGE: usize = 1024;
+
 /// Query surface the runtime needs from storage.
 ///
 /// The interface is intentionally shaped around semantics rather than a
@@ -738,6 +946,310 @@ pub struct RunHistoryStats {
 /// table X with join Y".
 #[async_trait]
 pub trait RunRepository: Send + Sync {
+    /// Resolve immutable metadata for a test-only write receipt without allocating
+    /// an operation key or invoking a scheduling hook. Unknown metadata stays
+    /// explicitly missing; instrumentation never substitutes a backend result.
+    #[cfg(feature = "test-support")]
+    async fn witness_participants(
+        &self,
+        _target: &crate::test_hooks::RunWriteTarget,
+    ) -> Option<Vec<RunKey>> {
+        None
+    }
+
+    /// The most commits this repository can ever run at once, or `None` when
+    /// it has no commit budget.
+    ///
+    /// For DSQL this is the `Commit` class allocation at the reservoir's
+    /// configured target. A controller budget can lower the live allocation
+    /// below it but never raise it above, so the value is fixed for the
+    /// repository's life. The runtime sizes its node-wide activation slots
+    /// from it; every commit still takes a live permit.
+    fn commit_concurrency_ceiling(&self) -> Option<usize> {
+        None
+    }
+
+    /// Discover published generations still owed local timeout reconstruction.
+    /// This durable handoff covers a lost publication reply after intent retirement.
+    async fn read_published_preparations(
+        &self,
+        home: tokeira_types::ShardId,
+        bound: crate::ScanBound<uuid::Uuid>,
+        after: Option<uuid::Uuid>,
+        limit: usize,
+    ) -> anyhow::Result<crate::OutboundPage<uuid::Uuid, crate::PreparationToken>> {
+        let _ = (home, bound, after, limit);
+        Err(anyhow!("published preparation discovery is unsupported"))
+    }
+
+    /// After reconstruction, reclaim manifest parts in bounded fenced pages.
+    /// Keep compact generation/request proof until the published run is purged.
+    async fn complete_run_preparation(
+        &self,
+        token: crate::PreparationToken,
+        fence: crate::WriteFence,
+    ) -> anyhow::Result<bool> {
+        let _ = (token, fence);
+        Err(anyhow!("publication completion is unsupported"))
+    }
+
+    /// After a recognized atomic-pair size refusal, close the predecessor and
+    /// atomically retain its complete frozen successor plus a workflow pointer
+    /// reservation. A failed smaller commit must expose none of these writes.
+    async fn commit_successor_fallback(
+        &self,
+        run: tokeira_types::RunKey,
+        closing: tokeira_kernel::Transition,
+        start: Box<tokeira_kernel::StartRequest>,
+        fence: crate::WriteFence,
+    ) -> anyhow::Result<crate::CommitResult> {
+        let _ = (run, closing, start, fence);
+        Err(anyhow!(
+            "successor fallback is unsupported by this repository"
+        ))
+    }
+
+    /// Load the selected identity before rebuilding an interrupted reset upload.
+    async fn find_run_preparation(
+        &self,
+        request_key: &str,
+    ) -> Result<Option<crate::PreparationToken>> {
+        let _ = request_key;
+        Err(anyhow!(
+            "run preparation lookup is unsupported by this repository"
+        ))
+    }
+
+    /// Stage an immutable complete publication in bounded invisible pages. A
+    /// repeated request selects its original manifest and target identity.
+    async fn prepare_run_publication(
+        &self,
+        preparation: Box<crate::RunPreparation>,
+        fence: WriteFence,
+    ) -> Result<crate::PreparationToken> {
+        let _ = (preparation, fence);
+        Err(anyhow!("run preparation is unsupported by this repository"))
+    }
+
+    /// Atomically publish all participants after checking the original fence,
+    /// sequences, pointer and preparation generation.
+    async fn publish_prepared_run(
+        &self,
+        token: crate::PreparationToken,
+        fence: WriteFence,
+    ) -> Result<crate::PublicationResult> {
+        let _ = (token, fence);
+        Err(anyhow!("run preparation is unsupported by this repository"))
+    }
+
+    /// Purge only this unpublished generation; a published or newer generation
+    /// is never deleted by an old cleanup attempt.
+    async fn abandon_prepared_run(
+        &self,
+        token: crate::PreparationToken,
+        fence: WriteFence,
+    ) -> Result<bool> {
+        let _ = (token, fence);
+        Err(anyhow!("run preparation is unsupported by this repository"))
+    }
+
+    /// Bounded source-operation discovery within one home and kind. `Capture`
+    /// fixes a finite upper key; subsequent pages retain it despite new inserts.
+    /// An absent implementation is an error, never an empty successful sweep.
+    async fn read_operation_page(
+        &self,
+        home: ShardId,
+        kind: tokeira_kernel::OperationKind,
+        bound: crate::ScanBound<tokeira_kernel::OperationKey>,
+        after: Option<tokeira_kernel::OperationKey>,
+        limit: usize,
+    ) -> Result<crate::OutboundPage<tokeira_kernel::OperationKey, crate::OperationRow>> {
+        let _ = (home, kind, bound, after, limit);
+        Err(anyhow!("outbound operation discovery is not implemented"))
+    }
+
+    /// Bounded immutable-intent discovery. Retired intents are never recreated.
+    async fn read_intent_page(
+        &self,
+        home: ShardId,
+        bound: crate::ScanBound<crate::IntentKey>,
+        after: Option<crate::IntentKey>,
+        limit: usize,
+    ) -> Result<crate::OutboundPage<crate::IntentKey, crate::IntentDescriptor>> {
+        let _ = (home, bound, after, limit);
+        Err(anyhow!("outbound intent discovery is not implemented"))
+    }
+
+    /// Read one immutable obligation for hydration or verified remote delivery.
+    async fn load_intent(&self, key: crate::IntentKey) -> Result<Option<crate::IntentRow>> {
+        let _ = key;
+        Err(anyhow!("outbound intent reads are not implemented"))
+    }
+
+    /// Replace a run's operation index under the captured home fence. Never
+    /// constructs close intents, including when a closed run is repaired.
+    async fn reconcile_outbound_run(
+        &self,
+        home: ShardId,
+        run: RunKey,
+        fence: WriteFence,
+    ) -> Result<()> {
+        let _ = (home, run, fence);
+        Err(anyhow!("outbound reconciliation is not implemented"))
+    }
+
+    /// Expand one close batch page atomically under the original source fence.
+    /// Returns false without writes if the exact batch key is already gone.
+    /// Rejects nested batches with `RecoveryError::InvalidIdentity`.
+    async fn expand_close_batch(&self, key: crate::IntentKey, fence: WriteFence) -> Result<bool>;
+
+    /// Retire only the exact verified obligation under its original source fence.
+    /// Returns false for an already-retired key; that is idempotent success.
+    async fn retire_intent(
+        &self,
+        proof: crate::IntentRetirement,
+        fence: WriteFence,
+    ) -> Result<bool> {
+        let _ = (proof, fence);
+        Err(anyhow!("outbound intent retirement is not implemented"))
+    }
+
+    /// Internal recovery read including a logically deleted source retained for
+    /// close obligations or lineage proof. Never use this for a public lookup.
+    async fn load_outbound_source(&self, run: RunKey) -> Result<LoadedRun> {
+        self.load_run(run).await
+    }
+
+    /// Destination commit with source-incarnation validation in the SAME storage
+    /// transaction as its effect/dedupe. A hydrate-before-submit check is insufficient.
+    async fn commit_outbound_transition(
+        &self,
+        run: RunKey,
+        transition: Transition,
+        guard: crate::DeliveryGuard,
+        source_fence: WriteFence,
+        fence: WriteFence,
+    ) -> Result<CommitResult> {
+        let _ = (run, transition, guard, source_fence, fence);
+        Err(anyhow!(
+            "guarded outbound destination commits are not implemented"
+        ))
+    }
+
+    /// Commit a closed run and its new successor with one execution-home fence.
+    ///
+    /// Both transitions must belong to the same workflow, with distinct keys.
+    /// The successor must be absent and its expected sequence zero. The current
+    /// pointer must still name `run_key`, whether open or closed. Backends check
+    /// the fence before run state and write both sets or neither. Implementations
+    /// must never emulate this by calling `commit_transition` twice.
+    async fn commit_transition_pair(
+        &self,
+        run_key: RunKey,
+        closing: Transition,
+        successor_run_key: RunKey,
+        successor: Transition,
+        fence: WriteFence,
+    ) -> Result<PairCommitResult> {
+        let _ = (run_key, closing, successor_run_key, successor, fence);
+        Err(anyhow!(
+            "atomic successor commits are not implemented by this repository"
+        ))
+    }
+    /// Atomically replace a destination while validating its outbound source.
+    ///
+    /// The pair has the same requirements as `commit_transition_pair`; source
+    /// authority and its fence are checked in the transaction publishing both runs.
+    /// Both dedupe records retain the operation provenance. An exact redelivery is
+    /// duplicate even after confirmation retires the source operation. A refused
+    /// guard, stale fence, moved pointer or size refusal publishes neither run.
+    async fn commit_outbound_transition_pair(
+        &self,
+        run_key: RunKey,
+        closing: Transition,
+        successor_run_key: RunKey,
+        successor: Transition,
+        guard: crate::DeliveryGuard,
+        source_fence: WriteFence,
+        fence: WriteFence,
+    ) -> Result<PairCommitResult> {
+        let _ = (
+            run_key,
+            closing,
+            successor_run_key,
+            successor,
+            guard,
+            source_fence,
+            fence,
+        );
+        Err(anyhow!(
+            "guarded atomic successor commits are not implemented by this repository"
+        ))
+    }
+    /// Required outbound-format gate, checked before runtime construction.
+    fn outbound_ready(&self) -> bool {
+        true
+    }
+
+    /// Accept a completed preparation, or initialize an empty database only.
+    /// Existing unprepared data requires explicit maintenance plan/apply.
+    async fn ensure_outbound_prepared(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Read the exclusive maintenance revision and live-lease count.
+    async fn outbound_upgrade_status(
+        &self,
+    ) -> Result<crate::outbound_upgrade::OutboundUpgradeStatus> {
+        Err(anyhow!("outbound upgrade status is not implemented"))
+    }
+
+    /// Read the next hot source in UUID order, including closed and legacy rows.
+    async fn read_outbound_upgrade_run(
+        &self,
+        after: Option<RunKey>,
+    ) -> Result<Option<WorkflowState>> {
+        let _ = after;
+        Err(anyhow!("outbound upgrade scan is not implemented"))
+    }
+
+    /// Commit one stopped-cluster metadata page and its exclusive continuation.
+    /// Validate marker, source fingerprint, live leases and sequential cursor in
+    /// the same transaction; never reconstruct old close intents here.
+    async fn commit_outbound_upgrade_page(
+        &self,
+        expected: Option<crate::outbound_upgrade::OutboundUpgradeProgress>,
+        next: crate::outbound_upgrade::OutboundUpgradeProgress,
+        write: Option<crate::outbound_upgrade::OutboundUpgradeWrite>,
+    ) -> Result<()> {
+        let _ = (expected, next, write);
+        Err(anyhow!("outbound upgrade apply is not implemented"))
+    }
+
+    /// Whether startup preparation has completed for this repository handle.
+    /// Runtime construction must check this before spawning any tasks. Defaults
+    /// serve test doubles; authoritative stores and wrappers implement it.
+    fn placement_ready(&self) -> bool {
+        true
+    }
+
+    /// Whether an empty repository can activate a seeded home without any
+    /// reconstruction. False is the conservative answer for persistent stores
+    /// and wrappers; true requires checking all recovery and dispatch state.
+    fn recovery_is_empty(&self) -> bool {
+        false
+    }
+
+    /// Commit one bounded placement-upgrade page before runtime construction.
+    /// Wrappers must forward this method. The default represents an already
+    /// prepared test double and performs no persistence.
+    async fn prepare_placement_page(&self) -> Result<crate::PlacementPage> {
+        Ok(crate::PlacementPage::Committed(crate::PlacementProgress {
+            phase: crate::PlacementPhase::Complete,
+            ..Default::default()
+        }))
+    }
+
     /// Resolve an execution reference to a concrete durable run key.
     ///
     /// Semantics:
@@ -767,26 +1279,105 @@ pub trait RunRepository: Send + Sync {
 
     /// Load the full durable state for a run, or
     /// [`LoadedRun::Absent`] if the key is unknown.
+    ///
+    /// Authoritative stores return an accumulator ready for a later commit. A
+    /// legacy run is seeded from its latest projection in the same snapshot;
+    /// invalid seed data fails the load. Seeding changes only the returned copy,
+    /// so the latest image remains necessary until readiness is persisted and
+    /// writers that discard the extension have been excluded.
+    ///
+    /// An open run written before completed-update ids were stored may also
+    /// require reading its whole history in the same snapshot to recover those
+    /// ids. Recovery changes only the returned state until its next commit.
     async fn load_run(&self, run_key: RunKey) -> Result<LoadedRun>;
 
-    /// Load the run and its persisted history statistics in one repository
-    /// round trip.
+    /// Validate a same-request activity start replay without another transition.
+    ///
+    /// The observed run lineage, sequence, activity and start receipt must still
+    /// match authority. The lease check and observation validation share one
+    /// serializable transaction (or memory-store lock). A missing or changed run
+    /// returns false, including an OCC conflict during validation; a fence already
+    /// lost when checked is an error. No history, row or sequence changes.
+    async fn validate_activity_start_observation(
+        &self,
+        observed: &WorkflowState,
+        activity_id: &str,
+        home: ShardId,
+        fence: WriteFence,
+    ) -> Result<bool>;
+
+    /// Load the run and its persisted history statistics from one snapshot.
     ///
     /// The authoritative stores read the statistic with the state so the value
     /// handed to a workflow-task start is the one the same commit path
-    /// maintains. Wrappers must forward this method explicitly; the default
+    /// maintains. Legacy accumulator seeding can require additional reads in a
+    /// read-only transaction and has the same guarantees as [`Self::load_run`].
+    /// Wrappers must forward this method explicitly; the default
     /// exists for test doubles and reports a zero statistic.
     async fn load_run_with_stats(&self, run_key: RunKey) -> Result<(LoadedRun, RunHistoryStats)> {
         Ok((self.load_run(run_key).await?, RunHistoryStats::default()))
     }
 
     /// Read the authoritative history stream after a known event id.
+    ///
+    /// Returns the events after `after_event_id` in order, at most `limit` of
+    /// them, and fewer than `limit` only when no more events exist: a short page
+    /// means the end. No implementation substitutes a smaller limit
+    /// (`history-pagination` criterion 2.1). A caller that needs every event
+    /// uses [`Self::read_history_to_end`].
     async fn read_history(
         &self,
         run_key: RunKey,
         after_event_id: i64,
         limit: usize,
     ) -> Result<Vec<HistoryEvent>>;
+
+    /// Read every event after `after_event_id`, in pages of
+    /// [`HISTORY_READ_PAGE`] events until a short page (`history-pagination`
+    /// criterion 2.2).
+    async fn read_history_to_end(
+        &self,
+        run_key: RunKey,
+        after_event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        let mut events = Vec::new();
+        let mut cursor = after_event_id;
+        loop {
+            let page = self
+                .read_history(run_key, cursor, HISTORY_READ_PAGE)
+                .await?;
+            let short = page.len() < HISTORY_READ_PAGE;
+            if let Some(last) = page.last() {
+                cursor = last.event_id;
+            }
+            events.extend(page);
+            if short {
+                return Ok(events);
+            }
+        }
+    }
+
+    /// Read the one event with id `event_id`, or none when the run's history
+    /// doesn't hold it.
+    ///
+    /// An activity start reads its ActivityTaskScheduled event with this, for the
+    /// input and header that live only there (`activity-inputs-from-history`
+    /// criterion 2.3). The default reads one event with [`Self::read_history`], so
+    /// it is correct on any store. The DSQL store overrides it with one lookup that
+    /// returns only the batch holding the event, and wrappers must forward it
+    /// explicitly so they don't fall back to the general read.
+    async fn read_history_event(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<HistoryEvent>> {
+        Ok(self
+            .read_history(run_key, event_id.saturating_sub(1), 1)
+            .await?
+            .into_iter()
+            .next()
+            .filter(|event| event.event_id == event_id))
+    }
 
     /// Read authoritative history with durable event attribution.
     ///
@@ -810,6 +1401,31 @@ pub trait RunRepository: Send + Sync {
             .collect())
     }
 
+    /// Read every attributed event after `after_event_id`, in pages of
+    /// [`HISTORY_READ_PAGE`] events until a short page (`history-pagination`
+    /// criterion 2.2).
+    async fn read_attributed_history_to_end(
+        &self,
+        run_key: RunKey,
+        after_event_id: i64,
+    ) -> Result<Vec<AttributedHistoryEvent>> {
+        let mut events = Vec::new();
+        let mut cursor = after_event_id;
+        loop {
+            let page = self
+                .read_attributed_history(run_key, cursor, HISTORY_READ_PAGE)
+                .await?;
+            let short = page.len() < HISTORY_READ_PAGE;
+            if let Some(last) = page.last() {
+                cursor = last.event.event_id;
+            }
+            events.extend(page);
+            if short {
+                return Ok(events);
+            }
+        }
+    }
+
     /// Lookup request dedupe state for a workflow execution reference.
     async fn lookup_request_dedupe(
         &self,
@@ -817,11 +1433,12 @@ pub trait RunRepository: Send + Sync {
         request_id: &RequestId,
     ) -> Result<Option<RequestRecord>>;
 
-    /// Read the persisted transition audit log for a run.
+    /// Read a run's persisted transitions for inspection.
     ///
-    /// TODO(storage): once a real DSQL backend lands, decide whether this stays
-    /// in the main trait, moves behind a test-only feature, or becomes an admin
-    /// API. It is extremely useful for semantic tests right now.
+    /// The in-memory store retains history and derived operations together for
+    /// semantic checks. DSQL reconstructs these records from history batches and
+    /// leaves the derived-operation vectors empty; callers must not treat those
+    /// empty vectors as proof that a transition produced no derived work.
     async fn read_transition_audit(&self, run_key: RunKey) -> Result<Vec<TransitionAuditRecord>>;
 
     /// Return whether any open execution is pinned to the given Worker
@@ -965,11 +1582,22 @@ pub trait RunRepository: Send + Sync {
     /// A successful implementation must persist the post-transition state
     /// together with history and derived side effects as one semantic unit, or
     /// fail without partially exposing the result.
+    ///
+    /// An otherwise applying transition must carry a ready projection
+    /// accumulator, initialized by a fresh constructor or [`Self::load_run`].
+    /// Commits never read a preceding image to repair unseeded input. The
+    /// [`CommitResult::Applied`] state includes the folded observations and is
+    /// the state callers must retain for subsequent transitions.
+    ///
+    /// With [`WriteFence::Lease`] the implementation reads the execution home's
+    /// lease in the commit's own transaction and, unless the lease still names
+    /// the fence's owner at its epoch, changes nothing and fails with
+    /// [`LeaseFenceLost`] (`bundle-lease-fence`).
     async fn commit_transition(
         &self,
         run_key: RunKey,
         transition: Transition,
-        epoch: ShardEpoch,
+        fence: WriteFence,
     ) -> Result<CommitResult>;
 
     /// Atomically persist a transition fenced by the caller-resolved
@@ -979,38 +1607,177 @@ pub trait RunRepository: Send + Sync {
     /// [`RunRepository::commit_transition`] entry point remains for tests and
     /// pre-placement callers, but production routing must carry the bundle that
     /// was resolved from `(namespace_id, workflow_id)`.
+    /// Accumulator admission, fencing and returned-state guarantees are
+    /// identical to [`Self::commit_transition`].
     async fn commit_transition_for_bundle(
         &self,
         run_key: RunKey,
         execution_home_bundle: ShardId,
         transition: Transition,
-        epoch: ShardEpoch,
+        fence: WriteFence,
     ) -> Result<CommitResult>;
 
-    /// Atomically purge one run under OCC and execution-home shard fencing.
+    /// Make one closed run unreachable, under OCC and execution-home shard
+    /// fencing, and record it for purging.
     ///
-    /// A successful implementation must append the returned deletion
-    /// tombstone and remove the run's mutable state, history, current pointer
-    /// (only when it still names this run), and run-owned dispatch/sweep rows as
-    /// one semantic write. A mismatch returns [`DeleteRunResult::Conflict`]
-    /// without exposing a partial purge.
+    /// In one transaction, a successful implementation appends the returned
+    /// deletion tombstone, removes the current pointer (only when it still names
+    /// this run), the run's mutable state and its workflow dispatch row, and
+    /// records the run with phase [`BulkWritePhase::Purging`]. From that commit
+    /// on no lookup finds the run. [`Self::purge_run`] removes its remaining
+    /// rows, which can outnumber what one transaction may change
+    /// (`bounded-bulk-writes`). A sequence mismatch returns
+    /// [`DeleteRunResult::Conflict`]. The transaction is fenced as
+    /// [`Self::commit_transition`] is, and a lost fence fails with
+    /// [`LeaseFenceLost`]. Neither changes anything.
     async fn delete_run_for_bundle(
         &self,
         run_key: RunKey,
         execution_home_bundle: ShardId,
         request: DeleteRunRequest,
-        epoch: ShardEpoch,
+        fence: WriteFence,
     ) -> Result<DeleteRunResult>;
 
     /// Materialize a reset successor by copying the base run's committed
-    /// history prefix through `fork_event_id` and deriving the successor state
-    /// by replaying that prefix.
+    /// history before `fork_event_id` and deriving the successor state by
+    /// replaying it.
+    ///
+    /// The copy is written in transactions within the budgets of
+    /// [`crate::write_budget`], behind a [`BulkWritePhase::Materializing`]
+    /// record, before a final transaction makes the successor visible and
+    /// current and removes the record (`bounded-bulk-writes`). That transaction
+    /// moves the current pointer only while it names `expected_current`, the
+    /// run it named when the reset was admitted, open or closed, or is absent
+    /// when that is `None`; otherwise the call fails. A failed call can leave
+    /// the record and the rows written so far: the caller hands the successor
+    /// to [`Self::purge_run`]. Every transaction that writes is fenced as
+    /// [`Self::commit_transition`] is (`bundle-lease-fence`).
     async fn materialize_reset_successor(
         &self,
         base_run_key: RunKey,
         fork_event_id: i64,
         successor_run_id: RunId,
+        expected_current: Option<RunKey>,
+        fence: WriteFence,
     ) -> Result<()>;
+
+    /// Switch a run's [`BulkWritePhase::Materializing`] record to
+    /// [`BulkWritePhase::Purging`], which every later transaction of the
+    /// materialization sees, so none of them changes anything.
+    ///
+    /// A record that is already purging, or none, is left as it is. Callers
+    /// pass only a materialization that will never finish: one whose attempt
+    /// failed, or one found when a shard is taken over. A takeover's recovery
+    /// passes its fence, so a node that has lost the home switches nothing; a
+    /// purge's own switch is unfenced (`bundle-lease-fence`).
+    async fn abandon_materialization(&self, run_key: RunKey, fence: WriteFence) -> Result<()>;
+
+    /// Remove the remaining rows of a run that has a bulk-write record.
+    ///
+    /// A `Materializing` record is first abandoned, as
+    /// [`Self::abandon_materialization`] does. The rows go table by table, in
+    /// transactions within the budgets of [`crate::write_budget`]: history after
+    /// every row derived from it, then any parts of the run's values a store
+    /// keeps apart, and the record with the last rows. A run without a record
+    /// is left untouched. Every transaction is safe to repeat and to run beside
+    /// another purge of the same run, so a purge that stops early is finished by
+    /// any later one.
+    async fn purge_run(&self, run_key: RunKey) -> Result<()>;
+
+    /// List up to `limit` bulk-write records of one execution home, in run-key
+    /// order, after `after`.
+    async fn list_run_bulk_writes(
+        &self,
+        shard_id: ShardId,
+        after: Option<RunKey>,
+        limit: usize,
+    ) -> Result<Vec<RunBulkWrite>>;
+
+    /// Read one fixed-cutoff queue-family page without claiming or mutating work.
+    /// Per-row payload errors retain their position; SQL/key errors fail the page.
+    async fn list_activity_dispatch_page(
+        &self,
+        range: &crate::ActivityDiscoveryRange,
+        cutoff: OffsetDateTime,
+        after: Option<crate::ActivityDispatchPosition>,
+        limit: std::num::NonZeroU32,
+    ) -> Result<crate::ActivityDispatchPage>;
+
+    /// Enumerate every physical activity slot for a home, including legacy/orphan rows.
+    async fn list_activity_dispatch_home_page(
+        &self,
+        home: ShardId,
+        after: Option<crate::ActivityHomePosition>,
+        limit: std::num::NonZeroU32,
+    ) -> Result<crate::ActivityHomePage>;
+
+    /// Read a bounded normal-queue range across every execution home.
+    ///
+    /// This never claims or deletes rows. The continuation is the last examined
+    /// position, including rows later rejected by raw-coordinate matching.
+    async fn list_workflow_dispatch_page(
+        &self,
+        range: &WorkflowDiscoveryRange,
+        after: Option<WorkflowDispatchPosition>,
+        limit: std::num::NonZeroU32,
+    ) -> Result<WorkflowDispatchPage>;
+
+    /// Read sticky intent for one execution home in strict run-key order.
+    ///
+    /// At most 64 keys and their payloads are read from one snapshot. This
+    /// neither claims rows nor changes ordinary non-sticky discovery. Advance
+    /// from `last_examined` even when all candidates are refused; restart from
+    /// the head after exhaustion to revisit inserts behind the cursor.
+    async fn list_sticky_workflow_dispatch(
+        &self,
+        _home: ShardId,
+        _after: Option<RunKey>,
+        _limit: std::num::NonZeroU32,
+    ) -> Result<crate::StickyWorkflowDispatchPage> {
+        anyhow::bail!("sticky workflow dispatch pages are not implemented by this repository")
+    }
+
+    /// Enumerate every derived key for one execution home, including sticky rows.
+    /// The caller owns this pass-local continuation; no database cursor survives.
+    async fn list_workflow_dispatch_for_home(
+        &self,
+        home: ShardId,
+        after: Option<RunKey>,
+        limit: std::num::NonZeroU32,
+    ) -> Result<Vec<RunKey>>;
+
+    /// Repair one derived row from an authoritative read in the same transaction.
+    ///
+    /// The caller must hold this execution home non-serving and exclude every
+    /// authoritative writer for the whole acquisition. The captured acquisition
+    /// fence is validated inside this transaction, including orphan removal.
+    /// Ownership loss is terminal; retries must retain the original fence.
+    /// A home mismatch or corrupt state fails without changing authoritative data.
+    /// A serialization error requires retrying the entire call with fresh local
+    /// acquisition validation; no decoded state may be reused across attempts.
+    async fn reconcile_workflow_dispatch_run(
+        &self,
+        _home: ShardId,
+        _run_key: RunKey,
+        _fence: WriteFence,
+    ) -> Result<()> {
+        anyhow::bail!("workflow dispatch repair is not implemented by this repository")
+    }
+
+    /// Repair at most 64 activity slots and 4 MiB from fresh transaction-local
+    /// authority, under the captured execution-home fence. The caller must hold
+    /// the home non-serving and exclude authoritative writers for the entire
+    /// acquisition. A changed run sequence restarts the wanted phase; an absent
+    /// run permits only observed-home cleanup. No history or sequence is changed.
+    async fn reconcile_activity_dispatch_page(
+        &self,
+        _home: ShardId,
+        _run_key: RunKey,
+        _after: Option<crate::ActivityRepairCursor>,
+        _fence: WriteFence,
+    ) -> Result<crate::ActivityRepairPage> {
+        anyhow::bail!("activity dispatch repair is not implemented by this repository")
+    }
 
     /// Return workflow tasks that are scheduled but not
     /// yet started for the given queue, up to `limit`.
@@ -1048,13 +1815,35 @@ pub trait RunRepository: Send + Sync {
         limit: usize,
     ) -> Result<Vec<DispatchableActivityTask>>;
 
-    /// Durably persist unmatched tasks to the dispatch
-    /// backlog for later retry.
-    async fn persist_to_backlog(&self, entries: Vec<BacklogEntry>) -> Result<()>;
+    /// Durably persist unmatched tasks to the dispatch backlog for later retry.
+    ///
+    /// The entries are written in order, in transactions within the budgets of
+    /// [`crate::write_budget`]. An entry whose backlog identity is stored keeps
+    /// the stored row. The call stops at the first transaction that fails and
+    /// reports how many entries the transactions before it stored.
+    async fn persist_to_backlog(
+        &self,
+        entries: Vec<BacklogEntry>,
+    ) -> std::result::Result<(), BacklogPersistError>;
 
     /// Remove and return up to `limit` backlog entries for the given queue in
     /// ascending [`DeliveryOrder`].
     async fn drain_backlog(&self, queue: &QueueKey, limit: usize) -> Result<Vec<BacklogEntry>>;
+
+    /// Dispose at most 64 physical legacy workflow/activity copies after checking
+    /// canonical coverage in the same transaction. Activity coverage is per slot.
+    /// Missing runs owe no activity work; corrupt/unknown copies defer and advance
+    /// the cursor. Query failures abort the page. The historical method name is
+    /// retained for repository adapters; neither task kind is delivered here.
+    async fn dispose_workflow_backlog_page(
+        &self,
+        _after: Option<Uuid>,
+    ) -> Result<crate::WorkflowBacklogDisposal> {
+        Ok(crate::WorkflowBacklogDisposal {
+            exhausted: true,
+            ..Default::default()
+        })
+    }
 
     /// Snapshot durable backlog counts and oldest schedule time by priority band.
     async fn backlog_stats_by_priority(
@@ -1079,19 +1868,31 @@ pub trait RunRepository: Send + Sync {
 
     // ── Shard-filtered sweep queries ────────────────────
 
-    /// List dispatchable workflow tasks for a specific
-    /// shard.
-    async fn list_dispatchable_workflow_tasks_for_shard(
+    /// List a page of `shard_id`'s recovery candidates: runs whose stored state
+    /// holds work the recovery sweep rebuilds
+    /// ([`recovery_needed`](crate::recovery_needed)), with their
+    /// decoded states, in run-key order within each phase of the listing.
+    ///
+    /// `cursor`, from a previous page, resumes strictly after that page; the
+    /// page's `next` is `None` once the listing is complete. A DSQL store also
+    /// returns rows written before the flag existed, first, so recovery stays
+    /// complete without a backfill (recovery-index Requirements 2 and 3).
+    async fn list_recovery_candidates_for_shard(
         &self,
         shard_id: ShardId,
+        cursor: Option<&RecoveryCursor>,
         limit: usize,
-    ) -> Result<Vec<DispatchableWorkflowTask>>;
+    ) -> Result<RecoveryPage>;
 
-    /// List activity dispatch rows due at `now` for a specific shard, in
-    /// `(dispatch_at, insertion)` order, carrying each row's durable
-    /// eligibility time so reconciliation can identify the exact row version
-    /// it observed (see
+    /// List activity dispatch rows due at `now` for a specific shard, ordered
+    /// by `dispatch_at` and then by a stable per-row key, carrying each row's
+    /// durable eligibility time so reconciliation can identify the exact row
+    /// version it observed (see
     /// [`RunRepository::delete_activity_dispatch_if_matches`]).
+    ///
+    /// `after`, a row an earlier call returned, resumes the listing strictly
+    /// after it, so a caller can page through every due row even while it
+    /// prunes some of them.
     ///
     /// Due-only for the same reason as the queue variant: recovery and
     /// reconciliation must not surface a retry before its backoff elapses.
@@ -1099,6 +1900,7 @@ pub trait RunRepository: Send + Sync {
         &self,
         shard_id: ShardId,
         now: OffsetDateTime,
+        after: Option<&DueActivityDispatch>,
         limit: usize,
     ) -> Result<Vec<DueActivityDispatch>>;
 
@@ -1117,76 +1919,39 @@ pub trait RunRepository: Send + Sync {
         candidate: &ActivityDispatchIdentity,
     ) -> Result<bool>;
 
-    /// List due timers for a specific shard.
+    /// List due timers for a specific shard, ordered by
+    /// `(fire_at, run_key, timer_id)`.
+    ///
+    /// `after`, a timer an earlier call returned, resumes the listing strictly
+    /// after it, so a caller can page through every due timer even while some
+    /// of them are fired or deleted.
     async fn list_due_timers_for_shard(
         &self,
         shard_id: ShardId,
         now: OffsetDateTime,
+        after: Option<&DueTimer>,
         limit: usize,
     ) -> Result<Vec<DueTimer>>;
 
-    /// List open runs with workflow timeout configuration
-    /// for a shard (for sweep reconstruction).
-    async fn list_runs_with_workflow_timeouts_for_shard(
-        &self,
-        shard_id: ShardId,
-        limit: usize,
-    ) -> Result<Vec<WorkflowTimeoutSweepEntry>>;
-
-    /// List started workflow tasks for a shard (for WFT timeout
-    /// tracking reconstruction).
-    async fn list_started_workflow_tasks_for_shard(
-        &self,
-        shard_id: ShardId,
-        limit: usize,
-    ) -> Result<Vec<WftTimeoutSweepEntry>>;
-
-    /// List open activities for a shard (for timeout
-    /// tracking reconstruction).
-    async fn list_open_activities_for_shard(
-        &self,
-        shard_id: ShardId,
-        limit: usize,
-    ) -> Result<Vec<ActivitySweepEntry>>;
-
-    /// List pending Nexus operations with timeouts for a
-    /// shard (for timeout tracking reconstruction).
-    async fn list_pending_nexus_operations_for_shard(
-        &self,
-        shard_id: ShardId,
-        limit: usize,
-    ) -> Result<Vec<NexusSweepEntry>>;
-
-    /// List currently eligible exact-version Nexus deliveries for advisory backlog
-    /// reconstruction after broker-memory loss.
+    /// Delete one due timer row, but only if the durable row is still the one
+    /// `timer` was read as: the same run, timer id and fire time.
     ///
-    /// Endpoint targets remain unresolved here; runtime owns that registry and
-    /// filters Worker targets without moving routing policy into storage.
-    async fn list_reconstructible_nexus_deliveries_for_shard(
+    /// This is the timer scanner's cleanup for a row the kernel rejected
+    /// because its run has closed or doesn't exist, so it can never fire.
+    /// Matching the fire time makes the delete a no-op when the row has been
+    /// replaced by a later timer that reuses the id. For
+    /// [`StaleTimer::RunMissing`] the row is kept when, in the delete's own
+    /// transaction, the run has mutable state or a
+    /// [`BulkWritePhase::Materializing`] record. Returns whether a row was
+    /// removed.
+    async fn delete_due_timer_if_matches(
         &self,
-        _shard_id: ShardId,
-        _now: OffsetDateTime,
-        _limit: usize,
-    ) -> Result<Vec<ReconstructibleNexusDelivery>> {
-        Ok(Vec::new())
-    }
+        timer: &DueTimer,
+        reason: StaleTimer,
+    ) -> Result<bool>;
 
-    /// List the *pending* (`Scheduled` or `BackingOff`) completion callbacks of runs homed
-    /// on `shard_id`, so the completion-callback retry scanner can rebuild its volatile
-    /// index after a shard takeover (mirrors `list_pending_nexus_operations_for_shard`).
-    /// Both non-terminal states are included so a `Scheduled` callback whose first delivery
-    /// was lost to a crash is re-driven (see [`CompletionCallbackSweepEntry`]). Completion
-    /// callbacks live in the run blob, so backends enumerate the shard's runs and filter;
-    /// losing the index only delays a retry until the rebuild, never changes the outcome.
-    async fn list_runs_with_pending_completion_callbacks_for_shard(
-        &self,
-        shard_id: ShardId,
-        limit: usize,
-    ) -> Result<Vec<CompletionCallbackSweepEntry>>;
-
-    // TODO(storage): add sweep methods for activity tasks, archival eligibility,
-    // namespace-scoped pagination, and explicit current-execution conflict
-    // policies (reuse, reject, allow-after-close, continue-as-new chains).
+    // TODO(storage): add archival-eligibility sweeps and namespace-scoped run
+    // pagination; list_runs_for_namespace still loads the whole namespace.
 }
 
 /// A workflow task that is ready for dispatch to a
@@ -1235,6 +2000,9 @@ impl PartialEq for DispatchableWorkflowTask {
 /// The preferred sticky queue and normal fallback are disposable delivery
 /// choices only. The pending task's own deadline is surfaced for timeout
 /// fencing; no read mutates or expires the run's durable sticky affinity.
+/// Recovery and legacy listings also deliver stored speculative tasks. Only
+/// `derive_workflow_dispatch` excludes them from the durable dispatch table;
+/// applying that exclusion here would strand work after losing the broker.
 pub(crate) fn dispatchable_workflow_task(
     state: &WorkflowState,
 ) -> Option<DispatchableWorkflowTask> {
@@ -1253,10 +2021,7 @@ pub(crate) fn dispatchable_workflow_task(
         deployment: state.deployment.clone(),
         build_id: state.build_id.clone(),
     };
-    let real_sticky = state
-        .sticky
-        .as_ref()
-        .filter(|sticky| !sticky.sticky_queue.0.is_empty());
+    let real_sticky = crate::workflow_dispatch::recoverable_sticky(state);
     let (queue, fallback, sticky_preferred, sticky_deadline) = if let Some(sticky) = real_sticky {
         (
             QueueKey {
@@ -1268,7 +2033,7 @@ pub(crate) fn dispatchable_workflow_task(
             pending.schedule_to_start_deadline,
         )
     } else {
-        (normal_queue, None, None, None)
+        (normal_queue, None, None, pending.schedule_to_start_deadline)
     };
 
     Some(DispatchableWorkflowTask {
@@ -1285,6 +2050,10 @@ pub(crate) fn dispatchable_workflow_task(
 
 /// An activity task that is ready for dispatch to a
 /// worker. Produced by [`RunRepository::list_due_dispatchable_activity_tasks`].
+///
+/// It carries no input or header. The start that delivers it reads them from the
+/// activity's ActivityTaskScheduled event, `schedule_event_id`
+/// (`activity-inputs-from-history`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DispatchableActivityTask {
     /// Durable storage key for the owning run.
@@ -1293,8 +2062,6 @@ pub struct DispatchableActivityTask {
     pub queue: QueueKey,
     /// Application-level activity identifier.
     pub activity_id: String,
-    /// Serialized input payloads for the activity.
-    pub input: Payloads,
     /// History event id that scheduled this activity.
     pub schedule_event_id: i64,
     /// Current retry attempt (starts at 1).
@@ -1374,7 +2141,6 @@ impl PartialEq for DispatchableActivityTask {
         self.run_key == other.run_key
             && self.queue == other.queue
             && self.activity_id == other.activity_id
-            && self.input == other.input
             && self.schedule_event_id == other.schedule_event_id
             && self.attempt == other.attempt
             && self.dispatch_revision == other.dispatch_revision
@@ -1392,12 +2158,15 @@ pub enum BacklogPayload {
         /// Monotonic workflow-task sequence.
         logical_seq: tokeira_types::LogicalTaskSeq,
     },
-    /// Activity backlog entry carrying the full dispatch payload.
+    /// Activity backlog entry carrying the activity's dispatch identity.
     Activity {
         /// Application-level activity identifier.
         activity_id: String,
-        /// Serialized input payloads for the activity.
-        input: Payloads,
+        /// The position of the input in the stored layout. A new entry writes it
+        /// empty, and an entry an earlier release wrote with an input still decodes:
+        /// the input is dropped, and the start reads it from the scheduled event
+        /// (`activity-inputs-from-history`).
+        retired_input: RetiredField<Payloads>,
         /// History event id that scheduled this activity.
         schedule_event_id: i64,
         /// Current retry attempt.
@@ -1444,9 +2213,8 @@ impl Default for DeliveryOrder {
 
 /// A single entry in the durable dispatch backlog.
 ///
-/// Tasks land here when no worker is immediately
-/// available. The runtime drains the backlog on the
-/// next sweep cycle.
+/// Retained for decoding and bounded disposal during the stopped-cluster cutover.
+/// Runtime delivery uses canonical dispatch discovery and never writes this table.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BacklogEntry {
     /// Durable storage key for the owning run.
@@ -1461,6 +2229,57 @@ pub struct BacklogEntry {
     pub scheduled_at: OffsetDateTime,
     /// Runtime-assigned delivery ordering retained by storage without reinterpretation.
     pub order: DeliveryOrder,
+}
+
+impl BacklogEntry {
+    /// This entry's backlog identity: see [`BacklogIdentity`].
+    pub(crate) fn identity(&self) -> BacklogIdentity {
+        let task = match &self.payload {
+            BacklogPayload::Workflow { logical_seq } => BacklogTask::Workflow(*logical_seq),
+            BacklogPayload::Activity {
+                activity_id,
+                attempt,
+                stamp,
+                ..
+            } => BacklogTask::Activity {
+                activity_id: activity_id.clone(),
+                attempt: *attempt,
+                stamp: *stamp,
+            },
+        };
+        BacklogIdentity {
+            queue: self.queue.clone(),
+            run_key: self.run_key,
+            task,
+        }
+    }
+}
+
+/// What makes two backlog entries the same task: the queue, the run, and the logical
+/// task. Delivery order, priority, timestamps and the rest of the payload are not part
+/// of it.
+///
+/// DSQL derives a row's `key` from the same fields, so both stores agree on duplicates:
+/// persisting an entry whose identity is already stored keeps the stored entry
+/// (`runtime-durable-backlog` criterion 3.8).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct BacklogIdentity {
+    queue: QueueKey,
+    run_key: RunKey,
+    task: BacklogTask,
+}
+
+/// The logical task inside a [`BacklogIdentity`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum BacklogTask {
+    /// A workflow task, by its sequence.
+    Workflow(tokeira_types::LogicalTaskSeq),
+    /// An activity task, by its id, attempt and stamp.
+    Activity {
+        activity_id: String,
+        attempt: u32,
+        stamp: u64,
+    },
 }
 
 /// Durable backlog observation for one effective priority band.
@@ -1493,6 +2312,9 @@ pub struct DueTimer {
     pub run_key: RunKey,
     /// Application-level timer identifier.
     pub timer_id: String,
+    /// The fire time the row was read with; with the run and timer id it
+    /// names the exact row, so a conditional delete spares a replacement.
+    pub fire_at: OffsetDateTime,
 }
 
 /// Sweep entry for reconstructing workflow timeout tracking
@@ -1556,6 +2378,10 @@ pub struct ActivitySweepEntry {
     /// When the activity was started (None if not yet
     /// started).
     pub started_at: Option<OffsetDateTime>,
+    /// When the activity's progress was last recorded, which the Sweep
+    /// restores into activity tracking (activity-heartbeat-time,
+    /// Requirement 5.3).
+    pub last_heartbeat_at: Option<OffsetDateTime>,
     /// Maximum time from schedule to completion.
     pub schedule_to_close_timeout: Option<time::Duration>,
     /// Maximum time from schedule to worker pickup.
@@ -1650,7 +2476,7 @@ pub fn reconstructible_nexus_deliveries(
 
 /// A *pending* (`Scheduled` or `BackingOff`) completion callback that the
 /// completion-callback retry scanner must re-watch after a shard takeover. Produced by
-/// [`RunRepository::list_runs_with_pending_completion_callbacks_for_shard`]. Like
+/// [`recovery_entries`](crate::recovery_entries). Like
 /// [`NexusSweepEntry`] this is only an index seed: the durable `CompletionCallback`
 /// remains the authority for the callback's current state and `next_attempt_at`, re-read
 /// at scan time. Both non-terminal states are included so a callback whose first attempt
@@ -1681,18 +2507,39 @@ pub fn workflow_is_open_and_pinned_to_version(
         })
 }
 
-/// Read-only interface for projection workers.
+/// The projection log as projectors see it (`projection-passes`).
 ///
-/// Projection sinks consume a partitioned log of complete post-transition
-/// visibility snapshots. The log remains partitioned by run so workers can
-/// checkpoint incrementally, but each record is self-contained and does not
-/// require replaying prior projection deltas.
+/// Every commit adds a complete post-transition visibility image of its run, and
+/// nothing rewrites one. A projector reads a partition a page at a time, in
+/// `(run_key, transition_seq)` order, and deletes exactly the images it read once
+/// their runs' visibility rows are at least as new. Run keys are hashes, so
+/// commits arrive in no key order: a reader holds its position for one pass only,
+/// and the next pass starts at the head again, where any late image waits.
 #[async_trait]
 pub trait ProjectionLog: Send + Sync {
-    /// Read projection records from `cursor` forward,
-    /// returning at most `limit` records and an
-    /// updated cursor for the next call.
-    async fn read_from(&self, cursor: &ProjectionCursor, limit: usize) -> Result<ProjectionBatch>;
+    /// Read at most `limit` images of the partition after `after`, or from its head
+    /// when `after` is `None`, in `(run_key, transition_seq)` order.
+    async fn read_page(
+        &self,
+        partition_id: u32,
+        fanout: u16,
+        after: Option<ProjectionImageKey>,
+        limit: usize,
+    ) -> Result<ProjectionPage>;
+
+    /// Delete exactly the named images of the partition, and return how many went.
+    /// A key that is already gone deletes nothing.
+    ///
+    /// The in-memory store keeps the latest image of a run whose stored state is
+    /// unseeded, whatever it is asked: that image seeds the run's accumulator at its
+    /// next load (`projection-passes` criterion 2.4). On DSQL the load seeds from the
+    /// newer of the image and the applied visibility value instead.
+    async fn delete_images(
+        &self,
+        partition_id: u32,
+        fanout: u16,
+        keys: &[ProjectionImageKey],
+    ) -> Result<u64>;
 }
 
 /// One row in the projection log, grouping all
@@ -1806,21 +2653,37 @@ fn unix_epoch() -> OffsetDateTime {
     OffsetDateTime::UNIX_EPOCH
 }
 
-/// Build a complete workflow visibility image while retaining projection-owned
-/// historical worker-deployment observations from the preceding image.
+/// Invalid projection readiness or inconsistent legacy seed data.
+#[derive(Debug, Error)]
+pub(crate) enum ProjectionAccumulatorError {
+    /// A commit bypassed the load boundary that seeds legacy state.
+    #[error("run {} has an unseeded projection accumulator; load it through the repository before committing", run_key.0)]
+    Unseeded { run_key: RunKey },
+    /// The image cannot belong to the same storage snapshot as this run.
+    #[error("invalid projection accumulator seed for run {}: {defect}", run_key.0)]
+    InvalidSeed {
+        run_key: RunKey,
+        defect: &'static str,
+    },
+}
+
+/// Prepare the complete image a commit writes, from its local state copy.
 ///
-/// `TemporalUsedWorkerDeploymentVersions` is a visibility-only accumulator:
-/// v1.31.0 appends a version only after a WFT completes and preserves every
-/// earlier version (`addUsedDeploymentVersionToLoadedSearchAttribute`,
-/// `service/history/workflow/mutable_state_impl.go @ v1.31.0`). Tokeira keeps
-/// that read-model concern outside the kernel. Storage commits merge the prior
-/// atomically-written projection image so every emitted record remains a full
-/// post-transition snapshot and projection replay stays self-contained.
-pub(crate) fn workflow_projection_context_with_previous(
+/// The kernel's workflow task completions keep the run's used-versions list, and
+/// the image only copies it: `TemporalUsedWorkerDeploymentVersions` is the list
+/// while it isn't empty, and nothing adds the attribute while it is
+/// (`used-deployment-versions` criterion 2.5). No client can set the attribute, so
+/// a run's own search attributes never hold it. An unseeded run is refused before
+/// anything is written.
+pub(crate) fn prepare_workflow_projection(
     state: &WorkflowState,
-    previous: Option<&ProjectionContext>,
     history_size_bytes: i64,
 ) -> Result<ProjectionContext> {
+    let used_versions = state.used_worker_deployment_versions.as_ref().ok_or(
+        ProjectionAccumulatorError::Unseeded {
+            run_key: state.run_key,
+        },
+    )?;
     let mut context = projection_context(
         state,
         if state.status.is_open() {
@@ -1832,38 +2695,123 @@ pub(crate) fn workflow_projection_context_with_previous(
         false,
         history_size_bytes,
     )?;
-
-    let mut used_versions = previous
-        .and_then(|previous| {
-            previous
-                .search_attributes
-                .0
-                .get("TemporalUsedWorkerDeploymentVersions")
-        })
-        .and_then(|value| match value {
-            SearchAttrValue::KeywordList(values) => Some(values.clone()),
-            _ => None,
-        })
-        .unwrap_or_default();
-    if let Some(SearchAttrValue::KeywordList(current)) = context
-        .search_attributes
-        .0
-        .get("TemporalUsedWorkerDeploymentVersions")
-    {
-        for version in current {
-            if !used_versions.contains(version) {
-                used_versions.push(version.clone());
-            }
-        }
-    }
     if !used_versions.is_empty() {
         context.search_attributes.0.insert(
             "TemporalUsedWorkerDeploymentVersions".to_owned(),
-            SearchAttrValue::KeywordList(used_versions),
+            SearchAttrValue::KeywordList(used_versions.clone()),
         );
     }
-
     Ok(context)
+}
+
+/// Seed only an unseeded local copy, validating the image before marking it ready.
+///
+/// Callers must read state and image in one snapshot. Older images are legitimate
+/// predecessors; an image ahead of the state indicates corruption, not an empty seed.
+pub(crate) fn seed_workflow_projection_accumulator(
+    state: &mut WorkflowState,
+    previous: Option<&ProjectionRecord>,
+) -> Result<()> {
+    if state.used_worker_deployment_versions.is_some() {
+        return Ok(());
+    }
+    let mut versions = Vec::new();
+    if let Some(record) = previous {
+        reject_seed_defect(state, seed_image_defect(state, record))?;
+        if let Some(SearchAttrValue::KeywordList(values)) = record
+            .context
+            .search_attributes
+            .0
+            .get("TemporalUsedWorkerDeploymentVersions")
+        {
+            versions.clone_from(values);
+        }
+    }
+    state.used_worker_deployment_versions = Some(versions);
+    Ok(())
+}
+
+/// A run's applied `TemporalUsedWorkerDeploymentVersions` value, from its visibility
+/// row, read in the same snapshot as its state.
+#[cfg(any(feature = "dsql", test))]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AppliedProjectionSeed {
+    pub(crate) workflow_id: WorkflowId,
+    pub(crate) run_id: RunId,
+    pub(crate) authority_epoch: i64,
+    pub(crate) transition_seq: TransitionSeq,
+    /// The applied attribute, or `None` when the row carries none.
+    pub(crate) versions: Option<SearchAttrValue>,
+}
+
+/// Seed only an unseeded local copy from the newer of its latest image and its
+/// applied value (`projection-passes` criterion 2.4).
+///
+/// Once the projector deletes a run's applied images, its visibility row is the
+/// durable copy of the newest one's list: an image goes only after the row is at
+/// least as new as it, and the visibility store keeps keyword lists verbatim. An
+/// image left under an earlier partition count is never deleted, so taking the
+/// newer of the two stops it seeding once the run's newest image is gone. Both are
+/// validated as an image always was.
+#[cfg(any(feature = "dsql", test))]
+pub(crate) fn seed_workflow_projection_accumulator_from_newer(
+    state: &mut WorkflowState,
+    image: Option<&ProjectionRecord>,
+    applied: Option<&AppliedProjectionSeed>,
+) -> Result<()> {
+    if state.used_worker_deployment_versions.is_some() {
+        return Ok(());
+    }
+    let Some(applied) = applied else {
+        return seed_workflow_projection_accumulator(state, image);
+    };
+    let defect = if applied.workflow_id != state.workflow_id || applied.run_id != state.run_id {
+        Some("visibility row belongs to another run")
+    } else if applied.transition_seq > state.transition_seq {
+        Some("visibility row sequence is newer than the loaded state")
+    } else {
+        None
+    };
+    reject_seed_defect(state, defect)?;
+    if let Some(record) = image {
+        reject_seed_defect(state, seed_image_defect(state, record))?;
+        if (record.context.authority_epoch, record.transition_seq)
+            >= (applied.authority_epoch, applied.transition_seq)
+        {
+            return seed_workflow_projection_accumulator(state, image);
+        }
+    }
+    let versions = match &applied.versions {
+        Some(SearchAttrValue::KeywordList(values)) => values.clone(),
+        _ => Vec::new(),
+    };
+    state.used_worker_deployment_versions = Some(versions);
+    Ok(())
+}
+
+fn seed_image_defect(state: &WorkflowState, record: &ProjectionRecord) -> Option<&'static str> {
+    if record.run_key != state.run_key
+        || record.context.namespace_id != state.namespace_id
+        || record.context.workflow_id != state.workflow_id
+        || record.context.run_id != state.run_id
+    {
+        Some("image belongs to another run")
+    } else if record.transition_seq > state.transition_seq {
+        Some("image sequence is newer than the loaded state")
+    } else {
+        None
+    }
+}
+
+fn reject_seed_defect(state: &WorkflowState, defect: Option<&'static str>) -> Result<()> {
+    match defect {
+        Some(defect) => Err(ProjectionAccumulatorError::InvalidSeed {
+            run_key: state.run_key,
+            defect,
+        }
+        .into()),
+        None => Ok(()),
+    }
 }
 
 /// Build the non-queryable high-water visibility image for a deleted run.
@@ -1989,22 +2937,6 @@ fn projection_context(
                     SearchAttrValue::Keyword(behavior.to_owned()),
                 );
             }
-            if let Some(version) = info.deployment_version.as_ref().filter(|version| {
-                !version.deployment_name.is_empty() && !version.build_id.is_empty()
-            }) {
-                // Only a successfully completed WFT populates
-                // `deployment_version`; a start-time pinned override therefore
-                // cannot appear in the used-version index prematurely. Storage
-                // folds this observation into the preceding projection image
-                // above, matching v1.31.0's completion-side update.
-                search_attributes.0.insert(
-                    "TemporalUsedWorkerDeploymentVersions".to_owned(),
-                    SearchAttrValue::KeywordList(vec![format!(
-                        "{}:{}",
-                        version.deployment_name, version.build_id
-                    )]),
-                );
-            }
         }
         let mut pause_entries = Vec::new();
         if let Some(pause) = state.pause_info.as_ref() {
@@ -2114,14 +3046,34 @@ pub struct ProjectionRecord {
     pub context: ProjectionContext,
 }
 
-/// A page of projection records returned by
-/// [`ProjectionLog::read_from`].
+impl ProjectionRecord {
+    /// The image's place in its partition of the projection log.
+    pub fn key(&self) -> ProjectionImageKey {
+        ProjectionImageKey {
+            run_key: self.run_key,
+            transition_seq: self.transition_seq,
+        }
+    }
+}
+
+/// An image's place in its partition of the projection log, which orders images by
+/// run key, then by transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProjectionImageKey {
+    /// The run the image belongs to.
+    pub run_key: RunKey,
+    /// The transition that produced the image.
+    pub transition_seq: tokeira_types::TransitionSeq,
+}
+
+/// A page of one partition's images, returned by [`ProjectionLog::read_page`].
 #[derive(Clone, Debug, PartialEq)]
-pub struct ProjectionBatch {
-    /// The projection records in this page.
-    pub records: Vec<ProjectionRecord>,
-    /// Cursor to pass into the next `read_from` call.
-    pub next_cursor: ProjectionCursor,
+pub struct ProjectionPage {
+    /// The images, in `(run_key, transition_seq)` order.
+    pub images: Vec<ProjectionRecord>,
+    /// When the page's oldest image was written, where the log records it: DSQL's
+    /// `created_at`. The in-memory log records no time.
+    pub oldest_written_at: Option<time::OffsetDateTime>,
 }
 
 /// Lease repository for shard or bundle ownership.
@@ -2133,6 +3085,19 @@ pub struct ProjectionBatch {
 /// the fenced-lease model.
 #[async_trait]
 pub trait LeaseRepository: Send + Sync {
+    /// Duration granted by a successful acquire or renewal. `None` denotes a
+    /// non-expiring local lease, as in the memory backend. Runtime admission may
+    /// use the request start plus this duration as a conservative local deadline.
+    ///
+    /// Required, with no default, because the runtime is usually built on a
+    /// wrapper around the backend rather than on the backend itself. A default
+    /// `None` let a wrapper that forgot to forward this silently turn an
+    /// expiring lease into a non-expiring one: the fence still refused the
+    /// lapsed owner's writes, but the owner kept starting commits past its
+    /// lease, and on DSQL each fenced commit that lands first aborts the
+    /// takeover's. Every implementer, wrapper or backend, states its answer.
+    fn bundle_lease_duration(&self) -> Option<time::Duration>;
+
     /// Attempt to acquire ownership of `bundle`.
     ///
     /// Returns [`LeaseOutcome::Acquired`] on success,
@@ -2230,8 +3195,8 @@ pub enum LeaseOutcome {
     },
 }
 
-/// Database work classes used by the future connection
-/// director.
+/// Database work classes used by the connection director to separate admission
+/// budgets, keeping maintenance from consuming control-plane capacity.
 ///
 /// Priority order (highest first): `Control` >
 /// `Commit` > `Read` > `Projection` > `Maintenance`.
@@ -2250,12 +3215,11 @@ pub enum DbClass {
     Maintenance,
 }
 
-/// Small abstraction for future DSQL connection-budget
-/// control.
+/// Connection admission shared by repository implementations.
 ///
-/// In the dev store this is a no-op. A production
-/// implementation will enforce per-class connection
-/// limits and open-rate budgets.
+/// The in-memory director returns a no-op permit. The DSQL director enforces
+/// class admission and checks out a reservoir connection; its associated permit
+/// owns that connection until drop.
 #[async_trait]
 pub trait ConnectionDirector: Send + Sync {
     /// Permit type returned by this director.
@@ -2266,22 +3230,286 @@ pub trait ConnectionDirector: Send + Sync {
     async fn acquire(&self, class: DbClass) -> Result<Self::Permit>;
 }
 
-/// A held connection permit, scoped to a [`DbClass`].
+/// No-op connection permit used by the in-memory director.
 ///
-/// TODO(storage): replace this trivial type with a
-/// real session/lease wrapper in the DSQL-backed
-/// implementation.
+/// It retains the work class for the shared repository interface but owns no
+/// connection. DSQL uses its own permit type to hold the checked-out session
+/// and release its admission budget on drop.
 #[derive(Debug)]
 pub struct DbPermit {
     /// The work class this permit was issued for.
     pub class: DbClass,
 }
 
+/// The future a forwarding commit method returns: the inner method's boxed
+/// future, not a future of its own that awaits it. A debug build gives every
+/// forwarding future a polling frame that copies the transitions, so each layer
+/// of `Arc` or of forwarding would add one such frame to every commit's stack.
+pub(crate) type ForwardedCommit<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>;
+
 #[async_trait]
 impl<T> RunRepository for std::sync::Arc<T>
 where
     T: RunRepository + ?Sized,
 {
+    #[cfg(feature = "test-support")]
+    async fn witness_participants(
+        &self,
+        target: &crate::test_hooks::RunWriteTarget,
+    ) -> Option<Vec<RunKey>> {
+        (**self).witness_participants(target).await
+    }
+
+    async fn read_history_to_end(
+        &self,
+        run_key: RunKey,
+        after_event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        (**self).read_history_to_end(run_key, after_event_id).await
+    }
+
+    async fn read_attributed_history_to_end(
+        &self,
+        run_key: RunKey,
+        after_event_id: i64,
+    ) -> Result<Vec<AttributedHistoryEvent>> {
+        (**self)
+            .read_attributed_history_to_end(run_key, after_event_id)
+            .await
+    }
+
+    async fn has_deployment_task_queue_pressure(
+        &self,
+        namespace_id: NamespaceId,
+        version: &WorkerDeploymentVersionKey,
+        task_queue: &VersionTaskQueue,
+        rate_window_start: OffsetDateTime,
+    ) -> Result<bool> {
+        (**self)
+            .has_deployment_task_queue_pressure(
+                namespace_id,
+                version,
+                task_queue,
+                rate_window_start,
+            )
+            .await
+    }
+
+    fn commit_concurrency_ceiling(&self) -> Option<usize> {
+        (**self).commit_concurrency_ceiling()
+    }
+
+    async fn read_published_preparations(
+        &self,
+        home: tokeira_types::ShardId,
+        bound: crate::ScanBound<uuid::Uuid>,
+        after: Option<uuid::Uuid>,
+        limit: usize,
+    ) -> anyhow::Result<crate::OutboundPage<uuid::Uuid, crate::PreparationToken>> {
+        (**self)
+            .read_published_preparations(home, bound, after, limit)
+            .await
+    }
+
+    async fn complete_run_preparation(
+        &self,
+        token: crate::PreparationToken,
+        fence: crate::WriteFence,
+    ) -> anyhow::Result<bool> {
+        (**self).complete_run_preparation(token, fence).await
+    }
+
+    fn commit_successor_fallback<'life0, 'async_trait>(
+        &'life0 self,
+        run: tokeira_types::RunKey,
+        closing: tokeira_kernel::Transition,
+        start: Box<tokeira_kernel::StartRequest>,
+        fence: crate::WriteFence,
+    ) -> ForwardedCommit<'async_trait, crate::CommitResult>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        (**self).commit_successor_fallback(run, closing, start, fence)
+    }
+
+    async fn find_run_preparation(
+        &self,
+        request_key: &str,
+    ) -> Result<Option<crate::PreparationToken>> {
+        (**self).find_run_preparation(request_key).await
+    }
+
+    async fn prepare_run_publication(
+        &self,
+        preparation: Box<crate::RunPreparation>,
+        fence: WriteFence,
+    ) -> Result<crate::PreparationToken> {
+        (**self).prepare_run_publication(preparation, fence).await
+    }
+
+    async fn publish_prepared_run(
+        &self,
+        token: crate::PreparationToken,
+        fence: WriteFence,
+    ) -> Result<crate::PublicationResult> {
+        (**self).publish_prepared_run(token, fence).await
+    }
+
+    async fn abandon_prepared_run(
+        &self,
+        token: crate::PreparationToken,
+        fence: WriteFence,
+    ) -> Result<bool> {
+        (**self).abandon_prepared_run(token, fence).await
+    }
+
+    async fn read_operation_page(
+        &self,
+        home: tokeira_types::ShardId,
+        kind: tokeira_kernel::OperationKind,
+        bound: crate::ScanBound<tokeira_kernel::OperationKey>,
+        after: Option<tokeira_kernel::OperationKey>,
+        limit: usize,
+    ) -> anyhow::Result<crate::OutboundPage<tokeira_kernel::OperationKey, crate::OperationRow>>
+    {
+        (**self)
+            .read_operation_page(home, kind, bound, after, limit)
+            .await
+    }
+    async fn read_intent_page(
+        &self,
+        home: tokeira_types::ShardId,
+        bound: crate::ScanBound<crate::IntentKey>,
+        after: Option<crate::IntentKey>,
+        limit: usize,
+    ) -> anyhow::Result<crate::OutboundPage<crate::IntentKey, crate::IntentDescriptor>> {
+        (**self).read_intent_page(home, bound, after, limit).await
+    }
+    async fn load_intent(&self, key: crate::IntentKey) -> anyhow::Result<Option<crate::IntentRow>> {
+        (**self).load_intent(key).await
+    }
+    async fn reconcile_outbound_run(
+        &self,
+        home: tokeira_types::ShardId,
+        run: tokeira_types::RunKey,
+        fence: crate::WriteFence,
+    ) -> anyhow::Result<()> {
+        (**self).reconcile_outbound_run(home, run, fence).await
+    }
+    async fn expand_close_batch(
+        &self,
+        key: crate::IntentKey,
+        fence: crate::WriteFence,
+    ) -> anyhow::Result<bool> {
+        (**self).expand_close_batch(key, fence).await
+    }
+    async fn retire_intent(
+        &self,
+        proof: crate::IntentRetirement,
+        fence: crate::WriteFence,
+    ) -> anyhow::Result<bool> {
+        (**self).retire_intent(proof, fence).await
+    }
+    async fn load_outbound_source(
+        &self,
+        run: tokeira_types::RunKey,
+    ) -> anyhow::Result<tokeira_kernel::LoadedRun> {
+        (**self).load_outbound_source(run).await
+    }
+
+    fn commit_outbound_transition<'life0, 'async_trait>(
+        &'life0 self,
+        run: tokeira_types::RunKey,
+        transition: tokeira_kernel::Transition,
+        guard: crate::DeliveryGuard,
+        source_fence: crate::WriteFence,
+        fence: crate::WriteFence,
+    ) -> ForwardedCommit<'async_trait, crate::CommitResult>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        (**self).commit_outbound_transition(run, transition, guard, source_fence, fence)
+    }
+
+    fn commit_transition_pair<'life0, 'async_trait>(
+        &'life0 self,
+        run_key: RunKey,
+        closing: Transition,
+        successor_run_key: RunKey,
+        successor: Transition,
+        fence: WriteFence,
+    ) -> ForwardedCommit<'async_trait, PairCommitResult>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        (**self).commit_transition_pair(run_key, closing, successor_run_key, successor, fence)
+    }
+    fn commit_outbound_transition_pair<'life0, 'async_trait>(
+        &'life0 self,
+        run_key: RunKey,
+        closing: Transition,
+        successor_run_key: RunKey,
+        successor: Transition,
+        guard: crate::DeliveryGuard,
+        source_fence: WriteFence,
+        fence: WriteFence,
+    ) -> ForwardedCommit<'async_trait, PairCommitResult>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        (**self).commit_outbound_transition_pair(
+            run_key,
+            closing,
+            successor_run_key,
+            successor,
+            guard,
+            source_fence,
+            fence,
+        )
+    }
+    fn placement_ready(&self) -> bool {
+        (**self).placement_ready()
+    }
+    fn recovery_is_empty(&self) -> bool {
+        (**self).recovery_is_empty()
+    }
+    fn outbound_ready(&self) -> bool {
+        (**self).outbound_ready()
+    }
+    async fn ensure_outbound_prepared(&self) -> Result<()> {
+        (**self).ensure_outbound_prepared().await
+    }
+    async fn outbound_upgrade_status(
+        &self,
+    ) -> Result<crate::outbound_upgrade::OutboundUpgradeStatus> {
+        (**self).outbound_upgrade_status().await
+    }
+    async fn read_outbound_upgrade_run(
+        &self,
+        after: Option<RunKey>,
+    ) -> Result<Option<WorkflowState>> {
+        (**self).read_outbound_upgrade_run(after).await
+    }
+    async fn commit_outbound_upgrade_page(
+        &self,
+        expected: Option<crate::outbound_upgrade::OutboundUpgradeProgress>,
+        next: crate::outbound_upgrade::OutboundUpgradeProgress,
+        write: Option<crate::outbound_upgrade::OutboundUpgradeWrite>,
+    ) -> Result<()> {
+        (**self)
+            .commit_outbound_upgrade_page(expected, next, write)
+            .await
+    }
+
+    async fn prepare_placement_page(&self) -> Result<crate::PlacementPage> {
+        (**self).prepare_placement_page().await
+    }
+
     async fn resolve_execution(&self, execution: &ExecutionRef) -> Result<Option<RunKey>> {
         (**self).resolve_execution(execution).await
     }
@@ -2302,6 +3530,18 @@ where
         (**self).load_run(run_key).await
     }
 
+    async fn validate_activity_start_observation(
+        &self,
+        observed: &WorkflowState,
+        activity_id: &str,
+        home: ShardId,
+        fence: WriteFence,
+    ) -> Result<bool> {
+        (**self)
+            .validate_activity_start_observation(observed, activity_id, home, fence)
+            .await
+    }
+
     async fn load_run_with_stats(&self, run_key: RunKey) -> Result<(LoadedRun, RunHistoryStats)> {
         (**self).load_run_with_stats(run_key).await
     }
@@ -2313,6 +3553,14 @@ where
         limit: usize,
     ) -> Result<Vec<HistoryEvent>> {
         (**self).read_history(run_key, after_event_id, limit).await
+    }
+
+    async fn read_history_event(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<HistoryEvent>> {
+        (**self).read_history_event(run_key, event_id).await
     }
 
     async fn read_attributed_history(
@@ -2386,21 +3634,23 @@ where
         &self,
         run_key: RunKey,
         transition: Transition,
-        epoch: ShardEpoch,
+        fence: WriteFence,
     ) -> Result<CommitResult> {
-        (**self).commit_transition(run_key, transition, epoch).await
+        (**self).commit_transition(run_key, transition, fence).await
     }
 
-    async fn commit_transition_for_bundle(
-        &self,
+    fn commit_transition_for_bundle<'life0, 'async_trait>(
+        &'life0 self,
         run_key: RunKey,
         execution_home_bundle: ShardId,
         transition: Transition,
-        epoch: ShardEpoch,
-    ) -> Result<CommitResult> {
-        (**self)
-            .commit_transition_for_bundle(run_key, execution_home_bundle, transition, epoch)
-            .await
+        fence: WriteFence,
+    ) -> ForwardedCommit<'async_trait, CommitResult>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        (**self).commit_transition_for_bundle(run_key, execution_home_bundle, transition, fence)
     }
 
     async fn delete_run_for_bundle(
@@ -2408,10 +3658,10 @@ where
         run_key: RunKey,
         execution_home_bundle: ShardId,
         request: DeleteRunRequest,
-        epoch: ShardEpoch,
+        fence: WriteFence,
     ) -> Result<DeleteRunResult> {
         (**self)
-            .delete_run_for_bundle(run_key, execution_home_bundle, request, epoch)
+            .delete_run_for_bundle(run_key, execution_home_bundle, request, fence)
             .await
     }
 
@@ -2420,10 +3670,35 @@ where
         base_run_key: RunKey,
         fork_event_id: i64,
         successor_run_id: RunId,
+        expected_current: Option<RunKey>,
+        fence: WriteFence,
     ) -> Result<()> {
         (**self)
-            .materialize_reset_successor(base_run_key, fork_event_id, successor_run_id)
+            .materialize_reset_successor(
+                base_run_key,
+                fork_event_id,
+                successor_run_id,
+                expected_current,
+                fence,
+            )
             .await
+    }
+
+    async fn abandon_materialization(&self, run_key: RunKey, fence: WriteFence) -> Result<()> {
+        (**self).abandon_materialization(run_key, fence).await
+    }
+
+    async fn purge_run(&self, run_key: RunKey) -> Result<()> {
+        (**self).purge_run(run_key).await
+    }
+
+    async fn list_run_bulk_writes(
+        &self,
+        shard_id: ShardId,
+        after: Option<RunKey>,
+        limit: usize,
+    ) -> Result<Vec<RunBulkWrite>> {
+        (**self).list_run_bulk_writes(shard_id, after, limit).await
     }
 
     async fn list_dispatchable_workflow_tasks(
@@ -2433,6 +3708,88 @@ where
     ) -> Result<Vec<DispatchableWorkflowTask>> {
         (**self)
             .list_dispatchable_workflow_tasks(queue, limit)
+            .await
+    }
+
+    async fn reconcile_workflow_dispatch_run(
+        &self,
+        home: ShardId,
+        run_key: RunKey,
+        fence: WriteFence,
+    ) -> Result<()> {
+        self.as_ref()
+            .reconcile_workflow_dispatch_run(home, run_key, fence)
+            .await
+    }
+
+    async fn reconcile_activity_dispatch_page(
+        &self,
+        home: ShardId,
+        run_key: RunKey,
+        after: Option<crate::ActivityRepairCursor>,
+        fence: WriteFence,
+    ) -> Result<crate::ActivityRepairPage> {
+        self.as_ref()
+            .reconcile_activity_dispatch_page(home, run_key, after, fence)
+            .await
+    }
+
+    /// Read one fixed-cutoff queue-family page without claiming or mutating work.
+    /// Per-row payload errors retain their position; SQL/key errors fail the page.
+    async fn list_activity_dispatch_page(
+        &self,
+        range: &crate::ActivityDiscoveryRange,
+        cutoff: time::OffsetDateTime,
+        after: Option<crate::ActivityDispatchPosition>,
+        limit: std::num::NonZeroU32,
+    ) -> Result<crate::ActivityDispatchPage> {
+        (**self)
+            .list_activity_dispatch_page(range, cutoff, after, limit)
+            .await
+    }
+
+    /// Enumerate every physical activity slot for a home, including legacy/orphan rows.
+    async fn list_activity_dispatch_home_page(
+        &self,
+        home: tokeira_types::ShardId,
+        after: Option<crate::ActivityHomePosition>,
+        limit: std::num::NonZeroU32,
+    ) -> Result<crate::ActivityHomePage> {
+        (**self)
+            .list_activity_dispatch_home_page(home, after, limit)
+            .await
+    }
+
+    async fn list_workflow_dispatch_page(
+        &self,
+        range: &WorkflowDiscoveryRange,
+        after: Option<WorkflowDispatchPosition>,
+        limit: std::num::NonZeroU32,
+    ) -> Result<WorkflowDispatchPage> {
+        (**self)
+            .list_workflow_dispatch_page(range, after, limit)
+            .await
+    }
+
+    async fn list_workflow_dispatch_for_home(
+        &self,
+        home: ShardId,
+        after: Option<RunKey>,
+        limit: std::num::NonZeroU32,
+    ) -> Result<Vec<RunKey>> {
+        (**self)
+            .list_workflow_dispatch_for_home(home, after, limit)
+            .await
+    }
+
+    async fn list_sticky_workflow_dispatch(
+        &self,
+        home: ShardId,
+        after: Option<RunKey>,
+        limit: std::num::NonZeroU32,
+    ) -> Result<crate::StickyWorkflowDispatchPage> {
+        (**self)
+            .list_sticky_workflow_dispatch(home, after, limit)
             .await
     }
 
@@ -2466,12 +3823,22 @@ where
             .await
     }
 
-    async fn persist_to_backlog(&self, entries: Vec<BacklogEntry>) -> Result<()> {
+    async fn persist_to_backlog(
+        &self,
+        entries: Vec<BacklogEntry>,
+    ) -> std::result::Result<(), BacklogPersistError> {
         (**self).persist_to_backlog(entries).await
     }
 
     async fn drain_backlog(&self, queue: &QueueKey, limit: usize) -> Result<Vec<BacklogEntry>> {
         (**self).drain_backlog(queue, limit).await
+    }
+
+    async fn dispose_workflow_backlog_page(
+        &self,
+        after: Option<Uuid>,
+    ) -> Result<crate::WorkflowBacklogDisposal> {
+        (**self).dispose_workflow_backlog_page(after).await
     }
 
     async fn backlog_stats_by_priority(
@@ -2489,13 +3856,14 @@ where
         (**self).list_due_timers(now, limit).await
     }
 
-    async fn list_dispatchable_workflow_tasks_for_shard(
+    async fn list_recovery_candidates_for_shard(
         &self,
         shard_id: ShardId,
+        cursor: Option<&RecoveryCursor>,
         limit: usize,
-    ) -> Result<Vec<DispatchableWorkflowTask>> {
+    ) -> Result<RecoveryPage> {
         (**self)
-            .list_dispatchable_workflow_tasks_for_shard(shard_id, limit)
+            .list_recovery_candidates_for_shard(shard_id, cursor, limit)
             .await
     }
 
@@ -2503,10 +3871,11 @@ where
         &self,
         shard_id: ShardId,
         now: OffsetDateTime,
+        after: Option<&DueActivityDispatch>,
         limit: usize,
     ) -> Result<Vec<DueActivityDispatch>> {
         (**self)
-            .list_due_dispatchable_activity_tasks_for_shard(shard_id, now, limit)
+            .list_due_dispatchable_activity_tasks_for_shard(shard_id, now, after, limit)
             .await
     }
 
@@ -2514,72 +3883,20 @@ where
         &self,
         shard_id: ShardId,
         now: OffsetDateTime,
+        after: Option<&DueTimer>,
         limit: usize,
     ) -> Result<Vec<DueTimer>> {
         (**self)
-            .list_due_timers_for_shard(shard_id, now, limit)
+            .list_due_timers_for_shard(shard_id, now, after, limit)
             .await
     }
 
-    async fn list_runs_with_workflow_timeouts_for_shard(
+    async fn delete_due_timer_if_matches(
         &self,
-        shard_id: ShardId,
-        limit: usize,
-    ) -> Result<Vec<WorkflowTimeoutSweepEntry>> {
-        (**self)
-            .list_runs_with_workflow_timeouts_for_shard(shard_id, limit)
-            .await
-    }
-
-    async fn list_started_workflow_tasks_for_shard(
-        &self,
-        shard_id: ShardId,
-        limit: usize,
-    ) -> Result<Vec<WftTimeoutSweepEntry>> {
-        (**self)
-            .list_started_workflow_tasks_for_shard(shard_id, limit)
-            .await
-    }
-
-    async fn list_open_activities_for_shard(
-        &self,
-        shard_id: ShardId,
-        limit: usize,
-    ) -> Result<Vec<ActivitySweepEntry>> {
-        (**self)
-            .list_open_activities_for_shard(shard_id, limit)
-            .await
-    }
-
-    async fn list_pending_nexus_operations_for_shard(
-        &self,
-        shard_id: ShardId,
-        limit: usize,
-    ) -> Result<Vec<NexusSweepEntry>> {
-        (**self)
-            .list_pending_nexus_operations_for_shard(shard_id, limit)
-            .await
-    }
-
-    async fn list_reconstructible_nexus_deliveries_for_shard(
-        &self,
-        shard_id: ShardId,
-        now: OffsetDateTime,
-        limit: usize,
-    ) -> Result<Vec<ReconstructibleNexusDelivery>> {
-        (**self)
-            .list_reconstructible_nexus_deliveries_for_shard(shard_id, now, limit)
-            .await
-    }
-
-    async fn list_runs_with_pending_completion_callbacks_for_shard(
-        &self,
-        shard_id: ShardId,
-        limit: usize,
-    ) -> Result<Vec<CompletionCallbackSweepEntry>> {
-        (**self)
-            .list_runs_with_pending_completion_callbacks_for_shard(shard_id, limit)
-            .await
+        timer: &DueTimer,
+        reason: StaleTimer,
+    ) -> Result<bool> {
+        (**self).delete_due_timer_if_matches(timer, reason).await
     }
 }
 
@@ -2630,8 +3947,23 @@ impl<T> ProjectionLog for std::sync::Arc<T>
 where
     T: ProjectionLog + ?Sized,
 {
-    async fn read_from(&self, cursor: &ProjectionCursor, limit: usize) -> Result<ProjectionBatch> {
-        (**self).read_from(cursor, limit).await
+    async fn read_page(
+        &self,
+        partition_id: u32,
+        fanout: u16,
+        after: Option<ProjectionImageKey>,
+        limit: usize,
+    ) -> Result<ProjectionPage> {
+        (**self).read_page(partition_id, fanout, after, limit).await
+    }
+
+    async fn delete_images(
+        &self,
+        partition_id: u32,
+        fanout: u16,
+        keys: &[ProjectionImageKey],
+    ) -> Result<u64> {
+        (**self).delete_images(partition_id, fanout, keys).await
     }
 }
 
@@ -2640,6 +3972,10 @@ impl<T> LeaseRepository for std::sync::Arc<T>
 where
     T: LeaseRepository + ?Sized,
 {
+    fn bundle_lease_duration(&self) -> Option<time::Duration> {
+        self.as_ref().bundle_lease_duration()
+    }
+
     async fn try_acquire_bundle(
         &self,
         bundle: ShardId,

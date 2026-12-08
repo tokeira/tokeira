@@ -6,14 +6,15 @@ use time::{Duration, OffsetDateTime};
 
 use tokeira_kernel::{
     CallbackSpec, CallbackState, Command, CompletionCallback, HistoryEventKind, LoadedRun,
-    SignalWithStartRequest, StartRequest, VersioningBehavior, VersioningOverride,
-    WORKFLOW_START_DELAY_TIMER_ID, WorkerDeploymentVersionRef, WorkflowCommand,
-    WorkflowStartDelayElapsedRequest, WorkflowTaskCompletedRequest,
+    PauseWorkflowRequest, SignalWithStartRequest, StartRequest, UnpauseWorkflowRequest,
+    VersioningBehavior, VersioningOverride, WORKFLOW_START_DELAY_TIMER_ID,
+    WorkerDeploymentVersionRef, WorkflowCommand, WorkflowStartDelayElapsedRequest,
+    WorkflowTaskCompletedRequest,
 };
 use tokeira_runtime::{
-    ActivityTimeoutScannerConfig, BacklogConfig, LaneConfig, NexusCompletionDeps,
-    NexusEndpointRegistry, NexusTimeoutScannerConfig, NoopNexusHttpClient, TimerScannerConfig,
-    TokeiraRuntime, WorkflowTimeoutScannerConfig,
+    ActivityTimeoutScannerConfig, LaneConfig, NexusCompletionDeps, NexusEndpointRegistry,
+    NexusTimeoutScannerConfig, NoopNexusHttpClient, TimerScannerConfig, TokeiraRuntime,
+    WorkflowTimeoutScannerConfig,
 };
 use tokeira_storage::{CommitResult, InMemoryStore, RunRepository};
 use tokeira_types::{
@@ -21,6 +22,9 @@ use tokeira_types::{
     Payloads, QueueKey, RequestContext, RequestId, RunKey, SearchAttributes, ShardId, TaskKind,
     TaskQueueName, WorkerIdentity, WorkerTaskClass, WorkflowId, WorkflowType,
 };
+
+#[path = "runtime_lane/atomic_successors_exploration.rs"]
+mod atomic_successors_exploration;
 
 #[tokio::test]
 async fn start_and_signal_publish_workflow_tasks() -> Result<()> {
@@ -31,7 +35,6 @@ async fn start_and_signal_publish_workflow_tasks() -> Result<()> {
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     );
     let namespace_id = NamespaceId::new();
     let workflow_id = WorkflowId("workflow-1".to_string());
@@ -73,11 +76,15 @@ async fn start_and_signal_publish_workflow_tasks() -> Result<()> {
             worker_deployment_name: None,
             sticky: None,
             commands: Vec::new(),
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -115,7 +122,6 @@ async fn signal_with_start_existing_run_preserves_signal_metadata() -> Result<()
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     );
     let namespace_id = NamespaceId::new();
     let workflow_id = WorkflowId("workflow-signal-with-start-existing".to_string());
@@ -160,6 +166,115 @@ async fn signal_with_start_existing_run_preserves_signal_metadata() -> Result<()
 }
 
 #[tokio::test]
+async fn workflow_dispatch_paused_poll_is_empty_then_resume_mints_renewed_sequence() -> Result<()> {
+    let store = Arc::new(InMemoryStore::default());
+    let runtime = TokeiraRuntime::new(
+        store.clone(),
+        1,
+        LaneConfig::default(),
+        TimerScannerConfig::default(),
+        WorkflowTimeoutScannerConfig::default(),
+    );
+    let namespace_id = NamespaceId::new();
+    let workflow_id = WorkflowId("resumed-generation".into());
+    let start = runtime
+        .start_workflow(start_request(namespace_id, workflow_id.clone(), "start"))
+        .await?;
+    let key = applied_state(&start).run_key;
+    let execution = ExecutionRef {
+        namespace_id,
+        workflow_id,
+        run_id: None,
+    };
+    runtime
+        .pause_workflow(
+            execution.clone(),
+            PauseWorkflowRequest {
+                identity: "operator".into(),
+                reason: "pause".into(),
+                request: RequestContext {
+                    request_id: RequestId("pause".into()),
+                    ..RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH)
+                },
+                now: OffsetDateTime::UNIX_EPOCH,
+            },
+        )
+        .await?;
+    assert!(
+        runtime
+            .poll_workflow_activation(
+                queue(namespace_id, "queue-a"),
+                None,
+                WorkerIdentity("worker".into()),
+                tokio::time::Duration::ZERO,
+            )
+            .await?
+            .is_none()
+    );
+    let LoadedRun::Existing(paused) = store.load_run(key).await? else {
+        panic!("paused run missing")
+    };
+    assert!(
+        paused
+            .pending_workflow_task
+            .as_ref()
+            .unwrap()
+            .started_event_id
+            .is_none()
+    );
+    let resumed = runtime
+        .unpause_workflow(
+            execution,
+            UnpauseWorkflowRequest {
+                identity: "operator".into(),
+                reason: "resume".into(),
+                request: RequestContext {
+                    request_id: RequestId("resume".into()),
+                    ..RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH)
+                },
+                now: OffsetDateTime::UNIX_EPOCH,
+            },
+        )
+        .await?;
+    let sequence = applied_state(&resumed)
+        .pending_workflow_task
+        .as_ref()
+        .unwrap()
+        .logical_seq;
+    assert!(sequence > LogicalTaskSeq::ONE);
+    store.inject_conflict(key, 2).await;
+    let Some(tokeira_runtime::WorkflowActivation::WorkflowTask(task)) = runtime
+        .poll_workflow_activation(
+            queue(namespace_id, "queue-a"),
+            None,
+            WorkerIdentity("worker".into()),
+            tokio::time::Duration::from_secs(1),
+        )
+        .await?
+    else {
+        panic!("resumed task must be delivered")
+    };
+    assert_eq!(task.token.logical_seq, sequence);
+    let LoadedRun::Existing(state) = store.load_run(key).await? else {
+        panic!("started run missing")
+    };
+    assert_eq!(
+        state.pending_workflow_task.as_ref().unwrap().logical_seq,
+        sequence
+    );
+    assert_eq!(
+        store
+            .read_history(key, 0, 100)
+            .await?
+            .iter()
+            .filter(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskStarted { .. }))
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn occ_conflicts_are_retried_for_signals() -> Result<()> {
     let store = Arc::new(InMemoryStore::default());
     let runtime = Arc::new(TokeiraRuntime::new(
@@ -172,7 +287,6 @@ async fn occ_conflicts_are_retried_for_signals() -> Result<()> {
         },
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     ));
     let namespace_id = NamespaceId::new();
     let workflow_id = WorkflowId("workflow-conflict".to_string());
@@ -222,7 +336,6 @@ async fn delayed_start_persists_due_timer_without_publishing_wft() -> Result<()>
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     );
     let namespace_id = NamespaceId::new();
     let workflow_id = WorkflowId("delayed-workflow".to_string());
@@ -266,7 +379,6 @@ async fn client_cron_start_uses_durable_first_wft_backoff() -> Result<()> {
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     );
     let namespace_id = NamespaceId::new();
     let workflow_id = WorkflowId("cron-workflow".to_string());
@@ -313,7 +425,6 @@ async fn cron_terminal_completion_authors_delayed_successor_run() -> Result<()> 
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     );
     let namespace_id = NamespaceId::new();
     let workflow_id = WorkflowId("cron-successor-workflow".to_string());
@@ -350,11 +461,15 @@ async fn cron_terminal_completion_authors_delayed_successor_run() -> Result<()> 
             commands: vec![WorkflowCommand::CompleteWorkflow {
                 result: Payloads::default(),
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: start_time,
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -511,11 +626,15 @@ async fn restart_preserves_delayed_start_callbacks_and_versioning_route() -> Res
             commands: vec![WorkflowCommand::CompleteWorkflow {
                 result: Payloads::default(),
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: start_time + Duration::seconds(31),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -548,11 +667,13 @@ async fn restart_preserves_cron_state_before_terminal_successor() -> Result<()> 
 
     let runtime_after_restart = recovering_runtime_with_store(store.clone());
     runtime_after_restart.acquire_shard(ShardId(0)).await?;
+    // The reloaded runtime republishes the task asynchronously, so the poll
+    // window must cover that.
     let first_task = runtime_after_restart
         .poll_workflow_task(
             queue.clone(),
             WorkerIdentity("worker-a".to_string()),
-            tokio::time::Duration::from_millis(5),
+            tokio::time::Duration::from_secs(5),
         )
         .await?
         .expect("cron run should still have its first WFT after runtime reload");
@@ -572,11 +693,15 @@ async fn restart_preserves_cron_state_before_terminal_successor() -> Result<()> 
             commands: vec![WorkflowCommand::CompleteWorkflow {
                 result: Payloads::default(),
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: start_time,
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -672,11 +797,15 @@ async fn restart_preserves_wft_completion_routing_metadata() -> Result<()> {
                 schedule_to_start_timeout: Duration::seconds(60),
             }),
             commands: Vec::new(),
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: true,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: start_time,
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -700,34 +829,48 @@ async fn restart_preserves_wft_completion_routing_metadata() -> Result<()> {
         })
     );
 
+    let shutdown = runtime_before_restart.shutdown_handle();
+    shutdown.begin_shutdown();
+    shutdown
+        .wait(std::time::Instant::now() + std::time::Duration::from_secs(2))
+        .await?;
     let runtime_after_restart = recovering_runtime_with_store(store.clone());
     runtime_after_restart.acquire_shard(ShardId(0)).await?;
 
-    let recovered_task = runtime_after_restart
-        .poll_workflow_task(
-            queue(namespace_id, queue_name),
-            WorkerIdentity("worker-b".to_string()),
-            tokio::time::Duration::ZERO,
-        )
-        .await?
-        .expect("recovered pending WFT should retain durable affinity and versioned routing");
+    // A cold sticky home has no recent poller. Recovery must offer the original
+    // incarnation on the normal queue before the authoritative timeout fires.
+    let Some(tokeira_runtime::WorkflowActivation::WorkflowTask(recovered_task)) =
+        runtime_after_restart
+            .poll_workflow_activation(
+                queue(namespace_id, queue_name),
+                None,
+                WorkerIdentity("worker-b".to_string()),
+                tokio::time::Duration::from_secs(3),
+            )
+            .await?
+    else {
+        panic!("sticky recovery must fall back before its original deadline");
+    };
     assert_eq!(recovered_task.run_key, started.run_key);
-    // Broker liveness is intentionally volatile. After restart there is no
-    // observation for the durable sticky queue, so recovery falls back to the
-    // normal versioned queue without clearing affinity. Partial-history attach
-    // requires actual sticky-queue dispatch (`setHistoryForRecordWfTaskStartedResp`,
-    // recordworkflowtaskstarted/api.go:272-278 @ v1.31.0).
+    assert_eq!(
+        recovered_task.token.logical_seq,
+        completed
+            .pending_workflow_task
+            .as_ref()
+            .unwrap()
+            .logical_seq
+    );
+    // Normal fallback sends full history even while the pending task's sticky
+    // origin is retained until start (recordworkflowtaskstarted/api.go @ v1.31.0).
     assert!(!recovered_task.is_sticky_match);
 
     Ok(())
 }
 
-// A WFT published with NO poller parked ages past the grace window into the
-// durable backlog; a poller arriving later must still receive it via the
-// demand-driven drain loop (TestGetWorkflowExecutionHistory_All starts the
-// workflow 8s before its first poll and hung forever on this path).
-#[tokio::test]
-async fn late_poller_receives_workflow_task_from_backlog() -> Result<()> {
+// A late poll still receives work whose initial publication preceded demand;
+// durable discovery also recovers it after its bounded offer expires.
+#[tokio::test(start_paused = true)]
+async fn late_poller_rediscovers_workflow_task_after_offer_expiry() -> Result<()> {
     let store = Arc::new(InMemoryStore::default());
     let runtime = TokeiraRuntime::new(
         store.clone(),
@@ -735,13 +878,6 @@ async fn late_poller_receives_workflow_task_from_backlog() -> Result<()> {
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig {
-            workflow_grace_window: tokio::time::Duration::from_millis(100),
-            activity_grace_window: tokio::time::Duration::from_millis(100),
-            grace_scan_interval: tokio::time::Duration::from_millis(25),
-            drain_interval: tokio::time::Duration::from_millis(50),
-            drain_batch_limit: 100,
-        },
     );
     let namespace_id = NamespaceId::new();
     let workflow_id = WorkflowId("workflow-late-poller".to_string());
@@ -751,9 +887,20 @@ async fn late_poller_receives_workflow_task_from_backlog() -> Result<()> {
         .await?;
     let started_state = applied_state(&start);
 
-    // Let the unclaimed task expire out of the in-memory broker into the
-    // durable backlog before the first poller ever shows up.
-    tokio::time::sleep(tokio::time::Duration::from_millis(400)).await;
+    let polled_queue = queue(namespace_id, "queue-a");
+    runtime.republish_queue(polled_queue.clone(), 64).await?;
+    assert!(runtime.broker().has_runnable_backlog(&polled_queue).await);
+    // Publication predates demand. Move beyond the five-second offer lifetime;
+    // polling must reconstruct the task from its durable dispatch row.
+    tokio::time::advance(tokio::time::Duration::from_secs(6)).await;
+    assert!(
+        runtime
+            .broker()
+            .try_claim_workflow_task(&polled_queue, started_state.run_key)
+            .await
+            .is_none(),
+        "the initial volatile offer must have expired before registering demand"
+    );
 
     let task = runtime
         .poll_workflow_task(
@@ -762,7 +909,7 @@ async fn late_poller_receives_workflow_task_from_backlog() -> Result<()> {
             tokio::time::Duration::from_secs(5),
         )
         .await?
-        .expect("late poller must receive the backlogged workflow task");
+        .expect("late poller must rediscover the workflow task");
     assert_eq!(task.run_key, started_state.run_key);
     assert_eq!(task.token.logical_seq, LogicalTaskSeq::ONE);
 
@@ -778,7 +925,6 @@ async fn burst_signals_produce_complete_history() -> Result<()> {
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     ));
     let namespace_id = NamespaceId::new();
     let workflow_id = WorkflowId("workflow-burst".to_string());
@@ -833,7 +979,6 @@ async fn retryable_failure_starts_attempt_two_successor() -> Result<()> {
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     );
     let namespace_id = NamespaceId::new();
     let workflow_id = WorkflowId("retry-successor-workflow".to_string());
@@ -875,11 +1020,15 @@ async fn retryable_failure_starts_attempt_two_successor() -> Result<()> {
             commands: vec![WorkflowCommand::FailWorkflow {
                 failure: retryable_app_failure("BoomError"),
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -932,7 +1081,6 @@ async fn non_retryable_failure_is_terminal_without_successor() -> Result<()> {
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     );
     let namespace_id = NamespaceId::new();
     let workflow_id = WorkflowId("retry-terminal-workflow".to_string());
@@ -973,11 +1121,15 @@ async fn non_retryable_failure_is_terminal_without_successor() -> Result<()> {
             commands: vec![WorkflowCommand::FailWorkflow {
                 failure: retryable_app_failure("FatalError"),
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -1034,7 +1186,6 @@ fn runtime_with_store(store: Arc<InMemoryStore>) -> TokeiraRuntime<InMemoryStore
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     )
 }
 
@@ -1045,7 +1196,6 @@ fn recovering_runtime_with_store(store: Arc<InMemoryStore>) -> TokeiraRuntime<In
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
         ActivityTimeoutScannerConfig::default(),
         NexusTimeoutScannerConfig::default(),
         NexusEndpointRegistry::default(),

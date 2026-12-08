@@ -148,3 +148,36 @@ Add a background timer scanner to `tokeira-runtime` that periodically discovers 
 - Property tests should run a minimum of 100 iterations (proptest default is 256)
 - Tag format for property tests: `// Feature: runtime-timer-scanner, Property N: <title>`
 - `tokio-util` must be in `[dependencies]` (not just `[dev-dependencies]`) because `CancellationToken` is used in production code
+
+## Duration validation and checked deadlines
+
+- [x] Verify Property 7 with the required property and regression tests: `stored_start_delay_deadlines_are_total`, `command_durations_preserve_failure_cause_and_message`.
+  _Requirements: 7._
+
+- [x] 9. Deliver durable timers and start delays at their deadlines
+  - Add look-ahead, shard-specific commit/acquisition wakes, immediate capped-page
+    continuation and failure deferral until the full pass.
+  - Verify sleeping-scanner delivery, preparation visibility, acquisition, cursor
+    rewinds, failure isolation and counted per-shard listings with the node clock.
+  - _Requirements: 1.1, 1.6, 5, 6._
+
+- [x] 10. Reject stale timer commands using millisecond deadline precision
+  - Verify an earlier observation in the same millisecond fires a timer with
+    sub-millisecond digits, including at its microsecond-truncated time and before
+    1970. Reject an observation in the preceding millisecond without a transition;
+    preserve firing at and after the exact deadline.
+  - Verify a scanner command built from a microsecond-truncated row fires the
+    nanosecond-state timer exactly once. Keep the captured-listing race test:
+    cancellation and replacement under the same id leave state, history and the
+    later replacement row unchanged on rejection, then fire at its own time.
+  - _Requirements: 2.5._
+
+- [x] 11. Submit a page's due timers lanes concurrently
+  - Group due rows by the run-to-lane routing; run the groups concurrently, each in page
+    order and waiting for each reply. Check the acquisition before every submission, settle
+    each failure once, and advance the cursor before submissions start.
+  - Verify Property 8: `due_timers_on_different_lanes_are_in_flight_together`,
+    `one_runs_due_timers_are_submitted_in_fire_order`,
+    `failed_submission_is_settled_once_per_pass`, `lost_acquisition_stops_every_lane`.
+  - DONE: `submit_due_page` in `scanner.rs` serves the scanner and the test-only helpers.
+  - _Requirements: 8._

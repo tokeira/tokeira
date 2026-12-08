@@ -29,19 +29,19 @@ This feature depends on Feature 1 (Lane OCC Retry and Mailbox Coalescing), which
 
 ---
 
-### Requirement 0: Extend ActivityState and DispatchableActivityTask with Input and Retry Policy
+### Requirement 0: Extend ActivityState with the Retry Policy
 
-**User Story:** As a Tokeira developer, I want `ActivityState` to carry the activity's input payload and retry policy, and `DispatchableActivityTask` to carry the input payload, so that the runtime can deliver input to workers and evaluate per-activity retry policy without requiring additional storage lookups.
+**User Story:** As a Tokeira developer, I want `ActivityState` to carry the activity's retry policy, so that the runtime can evaluate per-activity retry policy without requiring additional storage lookups. The activity's input and header live only in its ActivityTaskScheduled event, which a start reads ([activity-inputs-from-history](../activity-inputs-from-history/bugfix.md)).
 
 #### Acceptance Criteria
 
-1. THE `ActivityState` struct in `tokeira-kernel` SHALL be extended with an `input: Payloads` field that stores the activity's input payload from the `ScheduleActivity` workflow command.
+1. THE `ActivityState` struct in `tokeira-kernel` SHALL hold no copy of the activity's input or header. It SHALL keep their positions in its stored layout as retired fields, written empty ([activity-inputs-from-history](../activity-inputs-from-history/bugfix.md) criteria 2.1 and 2.7).
 2. THE `ActivityState` struct SHALL be extended with a `retry_policy: Option<RetryPolicy>` field that stores the per-activity retry policy from the `ScheduleActivity` workflow command.
 3. THE `ScheduleActivity` workflow command in `tokeira-kernel` SHALL be extended with a `retry_policy: Option<RetryPolicy>` field.
-4. THE kernel's `apply_workflow_command` handler for `ScheduleActivity` SHALL populate `ActivityState.input` and `ActivityState.retry_policy` from the command fields.
-5. THE `DispatchableActivityTask` struct in `tokeira-storage` SHALL be extended with an `input: Payloads` field.
-6. THE `DispatchOp::EnqueueActivityTask` variant SHALL be extended with an `input: Payloads` field.
-7. ALL existing code that constructs `ActivityState`, `DispatchableActivityTask`, or `DispatchOp::EnqueueActivityTask` SHALL be updated to populate the new fields.
+4. THE kernel's `apply_workflow_command` handler for `ScheduleActivity` SHALL populate `ActivityState.retry_policy` from the command, and SHALL write the command's input and header only into the ActivityTaskScheduled event.
+5. THE `DispatchableActivityTask` struct in `tokeira-storage` SHALL carry no input; the start that delivers the task reads it from the scheduled event.
+6. THE `DispatchOp::EnqueueActivityTask` variant SHALL carry no input.
+7. ALL existing code that constructs `ActivityState` SHALL populate `retry_policy`.
 
 ---
 
@@ -105,10 +105,12 @@ This feature depends on Feature 1 (Lane OCC Retry and Mailbox Coalescing), which
 
 1. THE Runtime SHALL expose a `fail_activity_task` method that accepts an Activity_Task_Token, a failure message (String), and an optional list of non-retryable error type names.
 2. WHEN the Activity_Task_Token is stale (mismatched attempt, unknown activity_id, or mismatched shard_epoch), THE Runtime SHALL reject the failure and return an error without mutating any state.
-3. WHEN the Activity_Task_Token is valid and the Retry_Policy permits retry (current attempt is less than maximum_attempts and the failure error type is not in non_retryable_error_types), THE Runtime SHALL re-dispatch the activity to the Activity_Broker with an incremented attempt count rather than submitting an ActivityResolved command.
-4. WHEN the Activity_Task_Token is valid and the Retry_Policy is exhausted (maximum_attempts reached or the failure error type is in non_retryable_error_types), THE Runtime SHALL submit an `ActivityResolved` command with a Failed resolution to the owning run via the Lane.
+3. WHEN the Activity_Task_Token is valid, the durable activity cancellation bit is unset, and the Retry_Policy permits retry, THE Runtime SHALL re-dispatch the activity to the Activity_Broker with an incremented attempt count rather than submitting an ActivityResolved command.
+4. WHEN the Activity_Task_Token is valid and retry processing ends without parking or retrying the attempt, THE Runtime SHALL submit an `ActivityResolved` command with a Failed resolution to the owning run via the Lane.
 5. THE Runtime SHALL evaluate retry policy logic (maximum_attempts check, non_retryable_error_types check, backoff interval computation) outside the kernel, as a runtime concern.
-6. WHEN the Retry_Policy has maximum_attempts set to 0, THE Runtime SHALL treat the activity as having unlimited retries (retry on every retryable failure).
+6. WHEN the Retry_Policy has maximum_attempts set to 0, THE Runtime SHALL impose no attempt limit; cancellation, non-retryable failures, a nonpositive interval with zero maximum, and retry expiration SHALL still stop retries (`service/history/workflow/retry.go:100-107 @ v1.31.0`). Retry expiration SHALL stop a retry only when its next start, after capping the backoff at the maximum interval, is strictly after expiration; equality SHALL permit retry (`service/history/workflow/retry.go:105-112 @ v1.31.0`).
+7. WHEN deciding a worker failure or activity timeout, THE Runtime SHALL check, in order: no retry policy (`RETRY_POLICY_NOT_SET`), the loaded activity's durable cancellation bit (`CANCEL_REQUESTED`), schedule-to-start or schedule-to-close timeout (`TIMEOUT`), failure retryability (`NON_RETRYABLE_FAILURE`), rules on the failed attempt if unpaused, pause (park with an incremented attempt and stamp and no eligibility time), maximum attempts, then retry expiration. A paused retryable attempt SHALL park even when its budget is spent (`service/history/workflow/mutable_state_impl.go:6243-6320`, `service/history/workflow/retry.go:96-111 @ v1.31.0`).
+8. WHEN a retry reloads the activity before its fenced commit, THE Runtime SHALL recheck the durable cancellation bit after validating the attempt and schedule event; if it is set, THE Runtime SHALL resolve the original attempt through the caller's existing fenced terminal path with `CANCEL_REQUESTED`, retaining the worker failure or original timeout failure and timeout type (`service/history/api/respondactivitytaskfailed/api.go:105-118`, `service/history/timer_queue_active_task_executor.go:302-316 @ v1.31.0`). The volatile tracking flag SHALL remain a heartbeat delivery aid.
 
 
 ### Requirement 6: Activity Retry Policy Evaluation
@@ -119,9 +121,9 @@ This feature depends on Feature 1 (Lane OCC Retry and Mailbox Coalescing), which
 
 1. THE Runtime SHALL obtain the Retry_Policy for an activity from the activity's `ActivityState.retry_policy` field. This requires `ActivityState` to be extended with `retry_policy: Option<RetryPolicy>` as a prerequisite to this feature. If no per-activity retry policy is set, THE Runtime SHALL fall back to the workflow-level `WorkflowState.retry_policy`.
 2. WHEN maximum_attempts is greater than 0 and the current attempt number is greater than or equal to maximum_attempts, THE Runtime SHALL consider the retry policy exhausted.
-3. WHEN the failure error type matches any entry in non_retryable_error_types, THE Runtime SHALL consider the retry policy exhausted regardless of the attempt count.
-4. WHEN the retry policy permits retry, THE Runtime SHALL compute the next retry backoff interval using initial_interval, backoff_coefficient, and maximum_interval from the Retry_Policy.
-5. THE computed backoff interval SHALL equal `initial_interval * backoff_coefficient^(attempt - 1)`, capped at maximum_interval when maximum_interval is configured.
+3. WHEN an activity failure is evaluated, THE Runtime SHALL classify only the outer failure: missing or unrecognized kinds retry; canceled and terminated failures do not; server failures honor their non-retryable flag; application failures honor that flag and exact type exclusions, including the empty string; timeout failures retry only for start-to-close and heartbeat, subject to `TemporalTimeout:<type>` exclusions (`service/history/workflow/retry.go:115-151 @ v1.31.0`). Schedule-to-start and schedule-to-close failures SHALL terminate with Timeout after the no-policy and cancellation checks, even when reported by a worker (`service/history/workflow/mutable_state_impl.go:6243-6269 @ v1.31.0`).
+4. WHEN computing the next retry, THE Runtime SHALL use the policy interval and maximum unless the outer application failure supplies `next_retry_delay`, which SHALL replace both while preserving zero and negative durations (`service/history/workflow/retry.go:56-68`; `service/history/workflow/mutable_state_impl.go:6300-6317 @ v1.31.0`).
+5. THE Runtime SHALL compute `initial_interval * backoff_coefficient^(attempt - 1)` in floating-point nanoseconds, taking the power by repeated squaring from the lowest bit as Go's `math.Pow` does for a whole exponent (`src/math/pow.go:131-156 @ go1.26.2`), truncate with saturation into `0..=i64::MAX` nanoseconds, and treat a missing or zero maximum as uncapped. A nonzero maximum SHALL replace a nonpositive interval or an interval above that maximum (`common/backoff/retry.go:183-185`; `service/history/workflow/retry.go:100-107 @ v1.31.0`). Saturating positive float overflow selects the architecture-dependent conversion used by the behaviour model. After the attempt limit check, a nonpositive interval with zero maximum SHALL end retry with Timeout (`service/history/workflow/retry.go:96-107 @ v1.31.0`).
 6. WHEN re-dispatching a retried activity, THE Runtime SHALL publish the activity task to the Activity_Broker with the same queue key, run_key, activity_id, schedule_event_id, and the incremented attempt count.
 
 ### Requirement 7: Activity Dispatch Op Handling

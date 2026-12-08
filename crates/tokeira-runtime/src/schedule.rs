@@ -6,11 +6,13 @@
 //! module deliberately stores codec-neutral domain values so the edge crate can
 //! translate protobufs without owning schedule behavior.
 
+use tokeira_kernel::deadline_after;
+
 use std::{
     collections::{HashMap, VecDeque},
     hash::{Hash, Hasher},
     sync::Arc,
-    time::{Duration as StdDuration, Instant},
+    time::Duration as StdDuration,
 };
 
 use chrono::{DateTime, Offset as _, Utc};
@@ -29,7 +31,6 @@ use tokeira_types::{
     WorkflowType,
 };
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 use crate::{StartWorkflowResult, TokeiraRuntime};
 
@@ -263,7 +264,7 @@ pub enum ScheduleError {
 #[derive(Default, Debug)]
 pub struct ScheduleStore {
     schedules: DashMap<(NamespaceId, ScheduleId), ScheduleEntry>,
-    next_start: tokio::sync::Mutex<HashMap<NamespaceId, Instant>>,
+    next_start: tokio::sync::Mutex<HashMap<NamespaceId, tokio::time::Instant>>,
 }
 
 #[derive(Debug, Error)]
@@ -438,7 +439,7 @@ impl ScheduleStore {
     pub async fn acquire_start_permit(&self, namespace_id: NamespaceId) {
         let requests_per_second = schedule_namespace_start_workflow_rps();
         let interval = StdDuration::from_secs_f64(1.0 / requests_per_second);
-        let now = Instant::now();
+        let now = tokio::time::Instant::now();
         let wait = {
             let mut next_start = self.next_start.lock().await;
             let next = next_start.entry(namespace_id).or_insert(now);
@@ -564,13 +565,13 @@ pub fn compute_next_times(
 ) -> Vec<OffsetDateTime> {
     let mut out = Vec::new();
     let mut cursor = now;
-    while out.len() < count && cursor < now + Duration::days(366) {
-        let end = cursor + Duration::hours(24);
+    while out.len() < count && cursor < deadline_after(now, Duration::days(366)) {
+        let end = deadline_after(cursor, Duration::hours(24));
         out.extend(compute_matching_times(spec, cursor, end, schedule_id));
         out.sort();
         out.dedup();
         out.retain(|time| *time >= now);
-        cursor = end + Duration::seconds(1);
+        cursor = deadline_after(end, Duration::seconds(1));
     }
     out.truncate(count);
     out
@@ -623,18 +624,21 @@ pub fn cron_backoff_for_next_schedule(
 fn cron_next(cron: &str, t: OffsetDateTime) -> Result<OffsetDateTime, ScheduleError> {
     if let Some(interval) = parse_every_descriptor(cron)? {
         let floored = t - Duration::nanoseconds(i64::from(t.nanosecond()));
-        return Ok(floored + interval);
+        return Ok(deadline_after(floored, interval));
     }
     let spec = compile_standard_cron(cron)?;
     let next_minute = t.unix_timestamp() - i64::from(t.second()) + 60;
     let mut candidate = OffsetDateTime::from_unix_timestamp(next_minute)
         .map_err(|_| ScheduleError::InvalidArgument("invalid CronSchedule.".to_string()))?;
-    let end = t + Duration::days(366);
+    let end = deadline_after(t, Duration::days(366));
     while candidate <= end {
         if calendar_matches(&spec, candidate) {
             return Ok(candidate);
         }
-        candidate += Duration::minutes(1);
+        let Some(next) = candidate.checked_add(Duration::minutes(1)) else {
+            break;
+        };
+        candidate = next;
     }
     Err(ScheduleError::InvalidArgument(
         "invalid CronSchedule, no time can be found to satisfy the schedule".to_string(),
@@ -856,7 +860,10 @@ pub fn compute_matching_times(
             {
                 times.push(cursor);
             }
-            cursor += Duration::seconds(1);
+            let Some(next) = cursor.checked_add(Duration::seconds(1)) else {
+                break;
+            };
+            cursor = next;
         }
     }
 
@@ -969,9 +976,11 @@ fn apply_jitter(
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     schedule_id.hash(&mut hasher);
     time.unix_timestamp_nanos().hash(&mut hasher);
-    let span = jitter.whole_nanoseconds().max(0) as u64;
+    // Keep the positive nanosecond range before narrowing; truncation could
+    // wrap span + 1 to zero or turn the chosen offset negative on legacy rows.
+    let span = jitter.whole_nanoseconds().clamp(0, i128::from(i64::MAX)) as u64;
     let offset = (hasher.finish() % (span + 1)) as i64;
-    time + Duration::nanoseconds(offset)
+    deadline_after(time, Duration::nanoseconds(offset))
 }
 
 fn truncate_to_second(time: OffsetDateTime) -> OffsetDateTime {
@@ -1019,13 +1028,13 @@ where
     R: RunRepository + 'static,
 {
     tokio::spawn(async move {
-        let mut last_tick = OffsetDateTime::now_utc();
+        let mut last_tick = runtime.clock().now();
         let mut ticker = tokio::time::interval(config.tick_interval);
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = ticker.tick() => {
-                    let now = OffsetDateTime::now_utc();
+                    let now = runtime.clock().now();
                     evaluate_all_schedules(&store, runtime.as_ref(), last_tick, now).await;
                     last_tick = now;
                 }
@@ -1152,7 +1161,12 @@ pub async fn handle_due_action<R>(
         OverlapDecision::CancelOther(workflows) => {
             // Cancel is best-effort and asynchronous: clear the running set and
             // let the next action start once those runs actually wind down.
-            cancel_workflows(runtime, &workflows, schedule_request_context(now)).await;
+            cancel_workflows(
+                runtime,
+                &workflows,
+                schedule_request_context(now, runtime.identities().as_ref()),
+            )
+            .await;
             let _ = store.update(namespace_id, schedule_id, &[], |current| {
                 current.info.running_workflows.clear();
             });
@@ -1160,7 +1174,12 @@ pub async fn handle_due_action<R>(
         OverlapDecision::TerminateOther(workflows) => {
             // Terminate is immediate, so unlike Cancel we start the new action
             // in the same pass once the prior runs are torn down.
-            terminate_workflows(runtime, &workflows, schedule_request_context(now)).await;
+            terminate_workflows(
+                runtime,
+                &workflows,
+                schedule_request_context(now, runtime.identities().as_ref()),
+            )
+            .await;
             let _ = store.update(namespace_id, schedule_id, &[], |current| {
                 current.info.running_workflows.clear();
             });
@@ -1271,7 +1290,7 @@ where
                 &entry.schedule_id,
                 buffered.nominal_time,
                 buffered.overlap_policy_override,
-                OffsetDateTime::now_utc(),
+                runtime.clock().now(),
             )
             .await;
         }
@@ -1314,7 +1333,7 @@ where
         nominal_time,
         entry.policies.keep_original_workflow_id,
     );
-    let run_id = RunId::new();
+    let run_id = RunId(runtime.identities().next_uuid());
     let run_key = RunKey::derive(namespace_id, &workflow_id, run_id);
     let request = StartRequest {
         advice_policy: crate::runtime::continue_as_new_advice_policy(),
@@ -1339,7 +1358,12 @@ where
             .start_workflow
             .workflow_task_timeout
             .unwrap_or(Duration::seconds(10)),
-        retry_policy: entry.action.start_workflow.retry_policy.clone(),
+        retry_policy: entry
+            .action
+            .start_workflow
+            .retry_policy
+            .clone()
+            .map(crate::retry::workflow_retry_policy_with_defaults),
         conflict_policy: WorkflowIdConflictPolicy::Fail,
         reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
         // A Schedule action starts a fresh execution (Initiator UNSPECIFIED).
@@ -1369,7 +1393,7 @@ where
         last_completion_result: entry.last_completion_result.clone(),
         first_run_started_at: None,
         request: RequestContext {
-            request_id: RequestId(Uuid::new_v4().to_string()),
+            request_id: RequestId(runtime.identities().next_uuid().to_string()),
             caller_identity: Some("schedule-engine".to_string()),
             principal: None,
             received_at: actual_time,
@@ -1482,7 +1506,7 @@ pub async fn cancel_workflows<R>(
                     external_initiated_event_id: 0,
                     links: Vec::new(),
                     request: request.clone(),
-                    now: OffsetDateTime::now_utc(),
+                    now: runtime.clock().now(),
                 },
             )
             .await;
@@ -1510,16 +1534,19 @@ pub async fn terminate_workflows<R>(
                     identity: request.caller_identity.clone().unwrap_or_default(),
                     links: Vec::new(),
                     request: request.clone(),
-                    now: OffsetDateTime::now_utc(),
+                    now: runtime.clock().now(),
                 },
             )
             .await;
     }
 }
 
-fn schedule_request_context(now: OffsetDateTime) -> RequestContext {
+fn schedule_request_context(
+    now: OffsetDateTime,
+    identities: &dyn tokeira_types::IdentitySource,
+) -> RequestContext {
     RequestContext {
-        request_id: RequestId(Uuid::new_v4().to_string()),
+        request_id: RequestId(identities.next_uuid().to_string()),
         caller_identity: Some("schedule-engine".to_string()),
         principal: None,
         received_at: now,
@@ -1559,7 +1586,6 @@ mod tests {
             crate::LaneConfig::default(),
             crate::TimerScannerConfig::default(),
             crate::WorkflowTimeoutScannerConfig::default(),
-            crate::BacklogConfig::default(),
         )
     }
 
@@ -1569,8 +1595,6 @@ mod tests {
         let _ = runtime.shutdown_wft_timeout_scanner().await;
         let _ = runtime.shutdown_activity_timeout_scanner().await;
         let _ = runtime.shutdown_nexus_timeout_scanner().await;
-        let _ = runtime.shutdown_grace_scanner().await;
-        let _ = runtime.shutdown_drain_loop().await;
         let _ = runtime.shutdown_control_loop().await;
     }
 

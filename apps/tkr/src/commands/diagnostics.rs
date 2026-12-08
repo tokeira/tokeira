@@ -59,9 +59,16 @@ async fn worker_compute(ctx: DeploymentRecordContext, namespace: &str, json: boo
         .create_connection()
         .await
         .context("connecting to DSQL for worker-compute diagnostics")?;
+    let namespace_id: Uuid =
+        sqlx::query_scalar("SELECT namespace_id FROM namespace WHERE name = $1")
+            .bind(namespace)
+            .fetch_optional(&mut connection)
+            .await
+            .with_context(|| format!("resolving namespace '{namespace}'"))?
+            .with_context(|| format!("namespace '{namespace}' does not exist"))?;
     let rows = DsqlWorkerComputeRepository::list_health_with_connection(
         &mut connection,
-        namespace_id_for(namespace),
+        NamespaceId(namespace_id),
         WorkerComputeHealthFilter::default(),
     )
     .await
@@ -133,20 +140,6 @@ fn render_worker_compute(rows: Vec<WorkerComputeControllerHealthView>, json: boo
     Ok(())
 }
 
-fn namespace_id_for(name: &str) -> NamespaceId {
-    // Keep this byte-for-byte aligned with edge namespace admission. The namespace
-    // registry currently derives IDs rather than persisting a separate name index,
-    // so diagnostics must use the same stable mapping.
-    let mut bytes = *b"tokeira-edge-ns!";
-    for (index, byte) in name.as_bytes().iter().enumerate() {
-        let slot = index % 16;
-        bytes[slot] = bytes[slot]
-            .wrapping_add(*byte)
-            .rotate_left((index % 8) as u32);
-    }
-    NamespaceId(Uuid::from_bytes(bytes))
-}
-
 fn fingerprint_hex(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -197,7 +190,7 @@ mod tests {
         let row = WorkerComputeControllerHealthView {
             namespace_name: "payments".to_owned(),
             controller_key: ControllerInstanceKey {
-                namespace_id: namespace_id_for("payments"),
+                namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
                 deployment_name: DeploymentId("worker".to_owned()),
                 build_id: BuildId("2026-07-27".to_owned()),
             },
@@ -229,7 +222,7 @@ mod tests {
     #[test]
     fn namespace_mapping_matches_the_edge_fixed_vector() {
         assert_eq!(
-            namespace_id_for("default").0,
+            tokeira_types::DEFAULT_NAMESPACE_ID.0,
             Uuid::from_bytes([
                 216, 169, 71, 54, 237, 219, 117, 45, 101, 100, 103, 101, 45, 110, 115, 33,
             ])

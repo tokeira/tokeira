@@ -1,0 +1,5 @@
+kind: security
+body: serde_json 1.0.157 closes RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+time: 2026-12-07T00:00:00Z
+custom:
+    Slice: a72f23b9-8aa2-4fd5-be0a-e40c99847e13

@@ -521,6 +521,7 @@ pub struct StartActivityTask {
     pub schedule_to_start_nanos: i64, pub schedule_to_close_nanos: i64,
     pub start_to_close_nanos: i64, pub heartbeat_nanos: i64,
     pub version_target: Option<DeploymentVersionTarget>,
+    pub search_attributes: Vec<u8>, pub user_metadata: Vec<u8>,
 }
 impl Task for StartActivityTask { const KIND: TaskKind = TaskKind::SideEffect; const FQN: &'static str = "chasm.start_activity"; fn fire_at(&self) -> Option<i64> { None } }
 pub struct DeploymentVersionTarget { pub deployment_name: String, pub build_id: String }
@@ -528,6 +529,10 @@ pub struct DeploymentVersionTarget { pub deployment_name: String, pub build_id: 
 
 A component that stages `StartActivityTask` registers a `SideEffectTaskHandler` for it;
 its `on_outcome` receives the activity's terminal `TaskOutcome`.
+The optional search attributes and user metadata are protobuf bytes (empty means absent),
+decoded and validated as for a public start, with validation rejections permanently
+resolving the parent's task (`chasm/lib/activity/validator.go:344-364 @ v1.31.0` and
+`common/searchattribute/validator.go:60-175 @ v1.31.0`).
 
 Executors hold `Weak<ChasmEngine>`; a stopped engine is a logged no-op. The multiplexer
 uses late-bound `register(&self, ...)` behind an `RwLock`, cloning the selected executor
@@ -799,6 +804,25 @@ start paths into `build_service_stack_with_storage`. The public
 The feature gates the builder, typed handle and re-exports; seeding, fail-closed checks and
 `Engine` fields `chasm_engine: Arc<ChasmEngine>` and `registry: Arc<Registry>` exist in
 every deployment.
+
+`NodeBuilder` is the same front for a `tokeirad` node (Requirement 11). It holds a
+`ChasmExtensions` without a clock, since a node's CHASM plane reads the node's clock as
+`tokeirad`'s does. Its `run_from_cli` hands the extensions to `run_from_cli_with_extensions`,
+the body the public `run_from_cli` delegates to, which passes them through
+`build_and_serve` to whichever stack that builds. `tokeirad` and
+`TokeiradHandle::start_in_memory_with_config` pass an empty value.
+
+```rust
+#[cfg(feature = "chasm-extensions")]
+pub struct NodeBuilder { extensions: ChasmExtensions }
+impl NodeBuilder {
+    pub fn new() -> Self;
+    pub fn library<L: Library>(self) -> Self;
+    pub fn side_effect_executor(self, executor: Arc<dyn SideEffectExecutor>) -> Self;
+    pub async fn run(self) -> anyhow::Result<()>;
+    pub async fn run_from_cli(self, cli: tokeira_config::Cli) -> anyhow::Result<()>;
+}
+```
 
 Within the shared bootstrap, register the activity library, `seal_built_ins`, register
 extensions and freeze. This pure registration precedes construction of the operator wrapper

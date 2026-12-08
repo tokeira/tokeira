@@ -37,11 +37,21 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct RuntimeAdapter<R> {
     runtime: Arc<TokeiraRuntime<R>>,
+    #[cfg(test)]
+    pub(crate) completion_barrier: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    #[cfg(test)]
+    pub(crate) completion_now: Option<time::OffsetDateTime>,
 }
 
 impl<R> RuntimeAdapter<R> {
     pub fn new(runtime: Arc<TokeiraRuntime<R>>) -> Self {
-        Self { runtime }
+        Self {
+            runtime,
+            #[cfg(test)]
+            completion_barrier: None,
+            #[cfg(test)]
+            completion_now: None,
+        }
     }
 
     fn worker_deployment_registry(&self) -> EdgeResult<DeploymentRegistry>
@@ -136,8 +146,16 @@ where
         run_key: tokeira_types::RunKey,
         req: SignalRequest,
     ) -> Result<WorkflowMutationOutcome> {
+        // Admission before reads: the claim is a pure in-memory check, so a
+        // signal to a lane or run at its bound is refused having read nothing
+        // past the run-key resolution its caller already made. An early return
+        // below drops the claim, which gives it back.
+        let reservation = self.runtime.reserve_submit(run_key)?;
         let execution = execution_for_run(self.runtime.as_ref(), run_key).await?;
-        let result = self.runtime.signal_workflow(execution, req).await?;
+        let result = self
+            .runtime
+            .signal_workflow_reserved(execution, req, reservation)
+            .await?;
         commit_result_to_outcome(result)
     }
 
@@ -192,6 +210,46 @@ where
             .await
     }
 
+    async fn poll_workflow_activation_with_kind(
+        &self,
+        queue: tokeira_types::QueueKey,
+        normal_queue: Option<tokeira_types::QueueKey>,
+        is_sticky: bool,
+        worker_identity: tokeira_types::WorkerIdentity,
+        timeout: std::time::Duration,
+    ) -> Result<Option<tokeira_runtime::WorkflowActivation>> {
+        self.runtime
+            .poll_workflow_activation_with_kind(
+                queue,
+                normal_queue,
+                is_sticky,
+                worker_identity,
+                timeout,
+            )
+            .await
+    }
+
+    async fn poll_workflow_activation_within(
+        &self,
+        queue: tokeira_types::QueueKey,
+        normal_queue: Option<tokeira_types::QueueKey>,
+        is_sticky: bool,
+        worker_identity: tokeira_types::WorkerIdentity,
+        timeout: std::time::Duration,
+        caller_deadline: Option<tokio::time::Instant>,
+    ) -> Result<Option<tokeira_runtime::WorkflowActivation>> {
+        self.runtime
+            .poll_workflow_activation_within(
+                queue,
+                normal_queue,
+                is_sticky,
+                worker_identity,
+                timeout,
+                caller_deadline,
+            )
+            .await
+    }
+
     async fn workflow_poller_scaling_decision(
         &self,
         queue: &tokeira_types::QueueKey,
@@ -211,24 +269,45 @@ where
         self.runtime.broker().is_worker_denied(queue, worker).await
     }
 
-    async fn try_claim_workflow_task(
-        &self,
-        queue: tokeira_types::QueueKey,
-        normal_queue: Option<tokeira_types::QueueKey>,
-        run_key: tokeira_types::RunKey,
-        worker_identity: tokeira_types::WorkerIdentity,
-    ) -> Result<Option<tokeira_runtime::StartedWorkflowTask>> {
-        self.runtime
-            .try_claim_workflow_task(queue, normal_queue, run_key, worker_identity)
-            .await
-    }
-
     async fn complete_workflow_task(
         &self,
         req: WorkflowTaskCompletedRequest,
     ) -> Result<WorkflowMutationOutcome> {
-        let result = self.runtime.complete_workflow_task(req).await?;
-        commit_result_to_outcome(result)
+        #[cfg(test)]
+        let req = WorkflowTaskCompletedRequest {
+            now: self.completion_now.unwrap_or(req.now),
+            ..req
+        };
+        let started_event_id = req.token.started_event_id;
+        let completed = self.runtime.complete_workflow_task_with_result(req).await?;
+        let result = completed.commit;
+        let details = match &result {
+            CommitResult::Applied { new_state } => Some(Box::new(
+                crate::workflow_service::WorkflowCompletionDetails {
+                    workflow_task: completed.workflow_task,
+                    activity_tasks: completed.activity_tasks,
+                    quiescent_state: (new_state.is_open()
+                        && new_state.pending_workflow_task.is_none())
+                    .then(|| new_state.clone()),
+                    reset_history_event_id: if new_state.previous_started_event_id
+                        < started_event_id
+                    {
+                        new_state.previous_started_event_id
+                    } else {
+                        0
+                    },
+                },
+            )),
+            _ => None,
+        };
+        let mut outcome = commit_result_to_outcome(result)?;
+        outcome.completion = details;
+        #[cfg(test)]
+        if let Some((committed, release)) = &self.completion_barrier {
+            committed.notify_one();
+            release.notified().await;
+        }
+        Ok(outcome)
     }
 
     async fn poll_activity_task(
@@ -239,6 +318,31 @@ where
     ) -> Result<Option<StartedActivityTask>> {
         self.runtime
             .poll_activity_task(queue, worker_identity, timeout)
+            .await
+    }
+
+    async fn poll_activity_task_within(
+        &self,
+        queue: tokeira_types::QueueKey,
+        worker_identity: tokeira_types::WorkerIdentity,
+        timeout: std::time::Duration,
+        caller_deadline: Option<tokio::time::Instant>,
+    ) -> Result<Option<StartedActivityTask>> {
+        self.runtime
+            .poll_activity_task_within(queue, worker_identity, timeout, caller_deadline)
+            .await
+    }
+
+    async fn poll_activity_task_until_woken<'a>(
+        &'a self,
+        queue: tokeira_types::QueueKey,
+        worker_identity: tokeira_types::WorkerIdentity,
+        timeout: std::time::Duration,
+        caller_deadline: Option<tokio::time::Instant>,
+        wake: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>,
+    ) -> Result<Option<StartedActivityTask>> {
+        self.runtime
+            .poll_activity_task_until_woken(queue, worker_identity, timeout, caller_deadline, wake)
             .await
     }
 
@@ -366,18 +470,6 @@ where
             .await
     }
 
-    async fn try_claim_activity_task(
-        &self,
-        queue: tokeira_types::QueueKey,
-        run_key: tokeira_types::RunKey,
-        activity_id: String,
-        worker_identity: tokeira_types::WorkerIdentity,
-    ) -> Result<Option<StartedActivityTask>> {
-        self.runtime
-            .try_claim_activity_task(queue, run_key, activity_id, worker_identity)
-            .await
-    }
-
     async fn complete_activity_task(
         &self,
         token: ActivityTaskToken,
@@ -396,8 +488,8 @@ where
         &self,
         token: ActivityTaskToken,
         failure: Payload,
-        failure_error_type: Option<String>,
-        is_non_retryable: bool,
+        failure_classification: tokeira_runtime::retry::ActivityFailure,
+        last_heartbeat_details: Option<Payloads>,
         worker_identity: Option<tokeira_types::WorkerIdentity>,
         request: RequestContext,
     ) -> Result<()> {
@@ -405,8 +497,8 @@ where
             .fail_activity_task(
                 token,
                 failure,
-                failure_error_type,
-                is_non_retryable,
+                failure_classification,
+                last_heartbeat_details,
                 worker_identity,
                 request,
             )
@@ -475,16 +567,19 @@ where
             .await
     }
 
-    async fn force_start_activity_for_completion(
+    async fn complete_unstarted_activity_by_id(
         &self,
         run_key: RunKey,
         activity_id: &str,
-        identity: tokeira_types::WorkerIdentity,
+        result: Payloads,
+        identity: Option<tokeira_types::WorkerIdentity>,
         request: RequestContext,
-    ) -> Result<ActivityTaskToken> {
-        self.runtime
-            .force_start_activity_for_completion(run_key, activity_id, identity, request)
-            .await
+    ) -> Result<WorkflowMutationOutcome> {
+        let commit = self
+            .runtime
+            .complete_unstarted_activity_by_id(run_key, activity_id, result, identity, request)
+            .await?;
+        commit_result_to_outcome(commit)
     }
 
     async fn update_activity_options(
@@ -590,6 +685,7 @@ where
         request: RequestContext,
         timeout: std::time::Duration,
         wait_policy: UpdateWaitPolicy,
+        request_bytes: u64,
     ) -> Result<UpdateLifecycleSnapshot> {
         let timeout: time::Duration =
             time::Duration::try_from(timeout).map_err(|_| anyhow!("invalid timeout"))?;
@@ -602,6 +698,7 @@ where
                 request,
                 timeout,
                 wait_policy,
+                request_bytes,
             )
             .await
     }
@@ -615,6 +712,7 @@ where
         request: RequestContext,
         timeout: std::time::Duration,
         wait_policy: UpdateWaitPolicy,
+        update_request_bytes: u64,
     ) -> Result<MultiOperationResult> {
         let timeout: time::Duration =
             time::Duration::try_from(timeout).map_err(|_| anyhow!("invalid timeout"))?;
@@ -627,6 +725,7 @@ where
                 request,
                 timeout,
                 wait_policy,
+                update_request_bytes,
             )
             .await
     }
@@ -677,15 +776,32 @@ where
             .peek_update_info(run_key, &update_id))
     }
 
+    async fn resolve_nexus_worker_result(
+        &self,
+        authority: tokeira_runtime::NexusDeliveryAuthority,
+        result: tokeira_runtime::NexusWorkerResult,
+    ) -> Result<bool> {
+        self.runtime
+            .resolve_nexus_worker_result(authority, result)
+            .await
+    }
+
     async fn resolve_nexus_operation(
         &self,
         run_key: tokeira_types::RunKey,
         operation_id: String,
         scheduled_event_id: i64,
+        expected_attempt: Option<u32>,
         resolution: NexusResolution,
     ) -> Result<bool> {
         self.runtime
-            .resolve_nexus_operation(run_key, operation_id, scheduled_event_id, resolution)
+            .resolve_nexus_operation(
+                run_key,
+                operation_id,
+                scheduled_event_id,
+                expected_attempt,
+                resolution,
+            )
             .await
     }
 
@@ -695,6 +811,7 @@ where
         operation_id: String,
         scheduled_event_id: i64,
         requested_event_id: i64,
+        expected_attempt: u32,
         outcome: tokeira_kernel::NexusCancellationAttemptOutcome,
     ) -> Result<bool> {
         self.runtime
@@ -703,6 +820,7 @@ where
                 operation_id,
                 scheduled_event_id,
                 requested_event_id,
+                expected_attempt,
                 outcome,
             )
             .await
@@ -1019,6 +1137,8 @@ pub fn commit_result_to_outcome(result: CommitResult) -> Result<WorkflowMutation
                 None
             };
             Ok(WorkflowMutationOutcome {
+                completion: None,
+
                 transition_seq: new_state.transition_seq.0,
                 last_event_id: new_state.last_event_id,
                 was_duplicate: false,
@@ -1027,6 +1147,8 @@ pub fn commit_result_to_outcome(result: CommitResult) -> Result<WorkflowMutation
             })
         }
         CommitResult::Duplicate => Ok(WorkflowMutationOutcome {
+            completion: None,
+
             transition_seq: 0,
             last_event_id: 0,
             was_duplicate: true,
@@ -1037,9 +1159,9 @@ pub fn commit_result_to_outcome(result: CommitResult) -> Result<WorkflowMutation
         CommitResult::CurrentExecutionConflict {
             existing_run_key, ..
         } => {
-            // Wave 2 maps this to a typed already-started EdgeError + the
-            // request-id detail; for now surface it as an error rather than
-            // silently dropping it.
+            // This generic mutation adapter preserves only the conflicting run
+            // key in an untyped error. Typed already-started details come from
+            // start_workflow_with_policy's separate conflict-resolution path.
             Err(anyhow!(
                 "current execution already exists: {existing_run_key:?}"
             ))

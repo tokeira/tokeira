@@ -342,13 +342,14 @@
       "temporal_key": "component.nexusoperations.limit.operation.concurrency",
       "temporal_default": "30",
       "temporal_scope": "Namespace",
-      "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern.",
-      "owner": "crates/tokeira-runtime",
-      "conformance_override": "none",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "No production raw-key control; a typed conformance consult site exercises the supported behavior.",
+      "owner": "crates/tokeira-conformance",
+      "conformance_override": "wired",
       "evidence": [
         "components/nexusoperations/config.go:36 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        ".kiro/specs/configuration-policy/requirements.md",
+        ".kiro/specs/workflow-task-command-limits/bugfix.md"
       ]
     },
     {
@@ -1469,39 +1470,45 @@
       "temporal_key": "frontend.searchAttributesNumberOfKeysLimit",
       "temporal_default": "100",
       "temporal_scope": "Namespace",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
-      "owner": ".kiro/specs/configuration-policy",
-      "conformance_override": "none",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "No production raw-key control; a typed conformance consult site exercises the supported behavior.",
+      "owner": "crates/tokeira-conformance",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:889 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        ".kiro/specs/configuration-policy/requirements.md",
+        ".kiro/specs/payload-admission-limits/bugfix.md",
+        ".kiro/specs/workflow-task-command-limits/bugfix.md"
       ]
     },
     {
       "temporal_key": "frontend.searchAttributesSizeOfValueLimit",
       "temporal_default": "2 * 1024",
       "temporal_scope": "Namespace",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
-      "owner": ".kiro/specs/configuration-policy",
-      "conformance_override": "none",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "No production raw-key control; a typed conformance consult site exercises the supported behavior.",
+      "owner": "crates/tokeira-conformance",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:894 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        ".kiro/specs/configuration-policy/requirements.md",
+        ".kiro/specs/payload-admission-limits/bugfix.md",
+        ".kiro/specs/workflow-task-command-limits/bugfix.md"
       ]
     },
     {
       "temporal_key": "frontend.searchAttributesTotalSizeLimit",
       "temporal_default": "40 * 1024",
       "temporal_scope": "Namespace",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
-      "owner": ".kiro/specs/configuration-policy",
-      "conformance_override": "none",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "No production raw-key control; a typed conformance consult site exercises the supported behavior.",
+      "owner": "crates/tokeira-conformance",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:899 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        ".kiro/specs/configuration-policy/requirements.md",
+        ".kiro/specs/payload-admission-limits/bugfix.md",
+        ".kiro/specs/workflow-task-command-limits/bugfix.md"
       ]
     },
     {
@@ -3494,26 +3501,28 @@
       "temporal_key": "history.maxInFlightUpdatePayloads",
       "temporal_default": "20 * 1024 * 1024",
       "temporal_scope": "Namespace",
-      "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern.",
-      "owner": "crates/tokeira-runtime",
+      "classification": "pinned-behavioral-constant",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:2556 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        ".kiro/specs/configuration-policy/requirements.md",
+        ".kiro/specs/signal-update-limits/bugfix.md"
       ]
     },
     {
       "temporal_key": "history.maxInFlightUpdates",
       "temporal_default": "10",
       "temporal_scope": "Namespace",
-      "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern.",
-      "owner": "crates/tokeira-runtime",
-      "conformance_override": "none",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "No production raw-key control; a typed conformance consult site exercises the supported behavior.",
+      "owner": "crates/tokeira-conformance",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:2551 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        ".kiro/specs/configuration-policy/requirements.md",
+        ".kiro/specs/signal-update-limits/bugfix.md"
       ]
     },
     {
@@ -3539,7 +3548,8 @@
       "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:2561 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        ".kiro/specs/configuration-policy/requirements.md",
+        ".kiro/specs/signal-update-limits/bugfix.md"
       ]
     },
     {
@@ -3572,13 +3582,14 @@
       "temporal_key": "history.maximumBufferedEventsSizeInBytes",
       "temporal_default": "2 * 1024 * 1024",
       "temporal_scope": "Global",
-      "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern.",
-      "owner": "crates/tokeira-runtime",
-      "conformance_override": "none",
+      "classification": "pinned-behavioral-constant",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "owner": ".kiro/specs/configuration-policy",
+      "conformance_override": "kernel-excluded",
       "evidence": [
         "common/dynamicconfig/constants.go:2607 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        ".kiro/specs/configuration-policy/requirements.md",
+        ".kiro/specs/run-growth-limits/bugfix.md"
       ]
     },
     {
@@ -3599,13 +3610,14 @@
       "temporal_key": "history.maximumSignalsPerExecution",
       "temporal_default": "10000",
       "temporal_scope": "Namespace",
-      "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern.",
-      "owner": "crates/tokeira-runtime",
-      "conformance_override": "none",
+      "classification": "pinned-behavioral-constant",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "owner": ".kiro/specs/configuration-policy",
+      "conformance_override": "kernel-excluded",
       "evidence": [
         "common/dynamicconfig/constants.go:2622 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        ".kiro/specs/configuration-policy/requirements.md",
+        ".kiro/specs/signal-update-limits/bugfix.md"
       ]
     },
     {
@@ -5255,12 +5267,17 @@
       "temporal_key": "history.workflowTaskHeartbeatTimeout",
       "temporal_default": "time.Minute * 30",
       "temporal_scope": "Namespace",
-      "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern.",
+      "classification": "pinned-behavioral-constant",
+      "tokeira_treatment": "Fixed 30-minute workflow-task heartbeat limit in production, with no TOML field. The conformance harness may override the duration per test; completion resolves it once before submission.",
       "owner": "crates/tokeira-runtime",
-      "conformance_override": "none",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:2698 @ v1.32.0",
+        "service/history/api/respondworkflowtaskcompleted/api.go:281-342,573-604,731-737 @ v1.31.0",
+        "crates/tokeira-runtime/src/conformance.rs",
+        "crates/tokeira-runtime/src/runtime/workflow_task.rs",
+        "crates/tokeira-kernel/src/command.rs",
+        ".kiro/specs/transient-wft/requirements.md",
         ".kiro/specs/configuration-policy/requirements.md"
       ]
     },
@@ -5320,26 +5337,30 @@
       "temporal_key": "limit.blobSize.error",
       "temporal_default": "2 * 1024 * 1024",
       "temporal_scope": "Namespace",
-      "classification": "architecturally-irrelevant-or-excluded",
-      "tokeira_treatment": "No production raw-key control; the Temporal topology or feature is collapsed, unavailable, or explicitly excluded in Tokeira.",
-      "owner": ".kiro/specs/configuration-policy",
-      "conformance_override": "not-enforced",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "No production raw-key control; a typed conformance consult site exercises the supported behavior.",
+      "owner": "crates/tokeira-conformance",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:387 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        ".kiro/specs/configuration-policy/requirements.md",
+        ".kiro/specs/payload-admission-limits/bugfix.md",
+        ".kiro/specs/workflow-task-command-limits/bugfix.md"
       ]
     },
     {
       "temporal_key": "limit.blobSize.warn",
       "temporal_default": "512 * 1024",
       "temporal_scope": "Namespace",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
-      "owner": ".kiro/specs/configuration-policy",
-      "conformance_override": "none",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "No production raw-key control; a typed conformance consult site exercises the supported behavior.",
+      "owner": "crates/tokeira-conformance",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:392 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        ".kiro/specs/configuration-policy/requirements.md",
+        ".kiro/specs/payload-admission-limits/bugfix.md",
+        ".kiro/specs/workflow-task-command-limits/bugfix.md"
       ]
     },
     {
@@ -5411,13 +5432,14 @@
       "temporal_key": "limit.historyCount.error",
       "temporal_default": "50 * 1024",
       "temporal_scope": "Namespace",
-      "classification": "architecturally-irrelevant-or-excluded",
-      "tokeira_treatment": "No production raw-key control; the Temporal topology or feature is collapsed, unavailable, or explicitly excluded in Tokeira.",
-      "owner": ".kiro/specs/configuration-policy",
-      "conformance_override": "not-enforced",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "No production raw-key control; a typed conformance consult site exercises the supported behavior.",
+      "owner": "crates/tokeira-conformance",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:447 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        ".kiro/specs/configuration-policy/requirements.md",
+        ".kiro/specs/run-growth-limits/bugfix.md"
       ]
     },
     {
@@ -5437,13 +5459,14 @@
       "temporal_key": "limit.historyCount.warn",
       "temporal_default": "10 * 1024",
       "temporal_scope": "Namespace",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
-      "owner": ".kiro/specs/configuration-policy",
-      "conformance_override": "none",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "No production raw-key control; a typed conformance consult site exercises the supported behavior.",
+      "owner": "crates/tokeira-conformance",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:452 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        ".kiro/specs/configuration-policy/requirements.md",
+        ".kiro/specs/run-growth-limits/bugfix.md"
       ]
     },
     {
@@ -5463,13 +5486,14 @@
       "temporal_key": "limit.historySize.error",
       "temporal_default": "50 * 1024 * 1024",
       "temporal_scope": "Namespace",
-      "classification": "architecturally-irrelevant-or-excluded",
-      "tokeira_treatment": "No production raw-key control; the Temporal topology or feature is collapsed, unavailable, or explicitly excluded in Tokeira.",
-      "owner": ".kiro/specs/configuration-policy",
-      "conformance_override": "not-enforced",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "No production raw-key control; a typed conformance consult site exercises the supported behavior.",
+      "owner": "crates/tokeira-conformance",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:431 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        ".kiro/specs/configuration-policy/requirements.md",
+        ".kiro/specs/run-growth-limits/bugfix.md"
       ]
     },
     {
@@ -5489,13 +5513,14 @@
       "temporal_key": "limit.historySize.warn",
       "temporal_default": "10 * 1024 * 1024",
       "temporal_scope": "Namespace",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
-      "owner": ".kiro/specs/configuration-policy",
-      "conformance_override": "none",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "No production raw-key control; a typed conformance consult site exercises the supported behavior.",
+      "owner": "crates/tokeira-conformance",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:436 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        ".kiro/specs/configuration-policy/requirements.md",
+        ".kiro/specs/run-growth-limits/bugfix.md"
       ]
     },
     {
@@ -5515,39 +5540,44 @@
       "temporal_key": "limit.memoSize.error",
       "temporal_default": "2 * 1024 * 1024",
       "temporal_scope": "Namespace",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
-      "owner": ".kiro/specs/configuration-policy",
-      "conformance_override": "none",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "No production raw-key control; a typed conformance consult site exercises the supported behavior.",
+      "owner": "crates/tokeira-conformance",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:397 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        ".kiro/specs/configuration-policy/requirements.md",
+        ".kiro/specs/payload-admission-limits/bugfix.md",
+        ".kiro/specs/workflow-task-command-limits/bugfix.md"
       ]
     },
     {
       "temporal_key": "limit.memoSize.warn",
       "temporal_default": "2 * 1024",
       "temporal_scope": "Namespace",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
-      "owner": ".kiro/specs/configuration-policy",
-      "conformance_override": "none",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "No production raw-key control; a typed conformance consult site exercises the supported behavior.",
+      "owner": "crates/tokeira-conformance",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:402 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        ".kiro/specs/configuration-policy/requirements.md",
+        ".kiro/specs/payload-admission-limits/bugfix.md",
+        ".kiro/specs/workflow-task-command-limits/bugfix.md"
       ]
     },
     {
       "temporal_key": "limit.mutableStateActivityFailureSize.error",
       "temporal_default": "4 * 1024",
       "temporal_scope": "Namespace",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
-      "owner": ".kiro/specs/configuration-policy",
-      "conformance_override": "none",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "No production raw-key control; a typed conformance consult site exercises the supported behavior.",
+      "owner": "crates/tokeira-conformance",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:457 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        ".kiro/specs/configuration-policy/requirements.md",
+        ".kiro/specs/run-growth-limits/bugfix.md"
       ]
     },
     {
@@ -5567,26 +5597,28 @@
       "temporal_key": "limit.mutableStateSize.error",
       "temporal_default": "8 * 1024 * 1024",
       "temporal_scope": "Global",
-      "classification": "architecturally-irrelevant-or-excluded",
-      "tokeira_treatment": "No production raw-key control; the Temporal topology or feature is collapsed, unavailable, or explicitly excluded in Tokeira.",
-      "owner": ".kiro/specs/configuration-policy",
-      "conformance_override": "not-enforced",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "No production raw-key control; a typed conformance consult site exercises the supported behavior.",
+      "owner": "crates/tokeira-conformance",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:468 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        ".kiro/specs/configuration-policy/requirements.md",
+        ".kiro/specs/run-growth-limits/bugfix.md"
       ]
     },
     {
       "temporal_key": "limit.mutableStateSize.warn",
       "temporal_default": "1 * 1024 * 1024",
       "temporal_scope": "Global",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
-      "owner": ".kiro/specs/configuration-policy",
-      "conformance_override": "none",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "No production raw-key control; a typed conformance consult site exercises the supported behavior.",
+      "owner": "crates/tokeira-conformance",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:473 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        ".kiro/specs/configuration-policy/requirements.md",
+        ".kiro/specs/run-growth-limits/bugfix.md"
       ]
     },
     {
@@ -7453,18 +7485,20 @@
       "temporal_key": "system.enableActivityEagerExecution",
       "temporal_default": "true",
       "temporal_scope": "Namespace",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "Target false -> true enables eager activity execution. The lifecycle delta owns stock-default response and dispatch behavior; this inventory does not change production execution. No production raw-key control is added.",
+      "classification": "deployment-policy",
+      "tokeira_treatment": "Target false -> true. Startup-static policy.compatibility.enable_activity_eager_execution, true by default as v1.32.0 ships it, applies to every namespace; setting it false turns eager activity execution off. A per-test bool override takes precedence. Eligible activities start in the completion response with no per-completion cap. No production raw-key control is added.",
       "owner": ".kiro/specs/v132-lifecycle-fidelity",
-      "conformance_override": "none",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:203 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md",
         "common/dynamicconfig/constants.go:193 @ v1.31.0",
+        "crates/tokeira-config/src/lib.rs",
+        "crates/tokeira-runtime/src/runtime/workflow_task.rs",
+        ".kiro/specs/activity-dispatch/requirements.md",
         ".kiro/specs/v132-lifecycle-fidelity"
       ],
       "default_changed_from": "false",
-      "change_notes": "Target false -> true enables eager activity execution. The lifecycle delta owns stock-default response and dispatch behavior; this inventory does not change production execution."
+      "change_notes": "Target false -> true enables eager activity execution by default; policy.compatibility.enable_activity_eager_execution = false restores the earlier default."
     },
     {
       "temporal_key": "system.enableActivityRetryStampIncrement",
@@ -8231,13 +8265,14 @@
       "temporal_key": "system.transactionSizeLimit",
       "temporal_default": "primitives.DefaultTransactionSizeLimit",
       "temporal_scope": "Global",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
-      "owner": ".kiro/specs/configuration-policy",
-      "conformance_override": "none",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "No production raw-key control; a typed conformance consult site exercises the supported behavior.",
+      "owner": "crates/tokeira-conformance",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:134 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        ".kiro/specs/configuration-policy/requirements.md",
+        ".kiro/specs/run-growth-limits/bugfix.md"
       ]
     },
     {

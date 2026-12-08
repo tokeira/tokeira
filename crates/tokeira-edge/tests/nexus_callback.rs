@@ -68,6 +68,7 @@ impl WorkflowRuntimeApi for FakeRuntime {
         run_key: RunKey,
         operation_id: String,
         scheduled_event_id: i64,
+        _expected_attempt: Option<u32>,
         resolution: NexusResolution,
     ) -> Result<bool> {
         self.calls
@@ -87,6 +88,7 @@ impl WorkflowRuntimeApi for FakeRuntime {
         _operation_id: String,
         _scheduled_event_id: i64,
         _requested_event_id: i64,
+        _expected_attempt: u32,
         _outcome: tokeira_kernel::NexusCancellationAttemptOutcome,
     ) -> Result<bool> {
         unreachable!("callback handler never records cancellation attempts")
@@ -162,8 +164,8 @@ impl WorkflowRuntimeApi for FakeRuntime {
         &self,
         _token: ActivityTaskToken,
         _failure: Payload,
-        _failure_error_type: Option<String>,
-        _is_non_retryable: bool,
+        _failure_classification: tokeira_runtime::retry::ActivityFailure,
+        _last_heartbeat_details: Option<Payloads>,
         _worker_identity: Option<WorkerIdentity>,
         _request: RequestContext,
     ) -> Result<()> {
@@ -222,6 +224,7 @@ impl WorkflowRuntimeApi for FakeRuntime {
         _request: RequestContext,
         _timeout: std::time::Duration,
         _wait_policy: UpdateWaitPolicy,
+        _request_bytes: u64,
     ) -> Result<UpdateLifecycleSnapshot> {
         unreachable!()
     }

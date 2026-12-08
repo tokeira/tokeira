@@ -100,6 +100,52 @@ impl EngineBuilder {
     }
 }
 
+/// A `tokeirad` node that also serves an application's own CHASM components.
+/// The application builds its own binary around it in place of `tokeirad`'s, and
+/// the node starts, serves and drains exactly as `tokeirad` does: in memory or on
+/// DSQL, under controller-managed placement too. Every node of a cluster registers
+/// the same libraries, since a node refuses a store holding a component it
+/// doesn't register, as an embedded engine does.
+#[cfg(feature = "chasm-extensions")]
+#[derive(Debug, Default)]
+pub struct NodeBuilder {
+    extensions: ChasmExtensions,
+}
+
+#[cfg(feature = "chasm-extensions")]
+impl NodeBuilder {
+    /// Start from the built-in libraries and executors that `tokeirad` serves.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add a library after built-in registration is sealed. Reserved names and
+    /// colliding component/task identities fail startup without replacing them.
+    pub fn library<L: tokeira_chasm::Library>(mut self) -> Self {
+        self.extensions.libraries.push(L::register);
+        self
+    }
+
+    /// Add an executor before startup rebuild. A duplicate task type fails
+    /// startup; the executor must tolerate delivery of the same durable task again.
+    pub fn side_effect_executor(mut self, executor: Arc<dyn SideEffectExecutor>) -> Self {
+        self.extensions.executors.push(executor);
+        self
+    }
+
+    /// Parse the process's arguments as `tokeirad` does, then serve until ctrl-C
+    /// or SIGTERM and drain.
+    pub async fn run(self) -> anyhow::Result<()> {
+        self.run_from_cli(crate::__cli_parse()).await
+    }
+
+    /// Serve `cli` as [`run_from_cli`](crate::run_from_cli) does, with this
+    /// builder's libraries and executors on the node.
+    pub async fn run_from_cli(self, cli: tokeira_config::Cli) -> anyhow::Result<()> {
+        crate::run_from_cli_with_extensions(cli, self.extensions).await
+    }
+}
+
 /// Preserve storage order and counts so the first missing library is actionable.
 pub(crate) fn check_registered_archetypes(
     stored: &[(u32, u64)],
@@ -247,14 +293,10 @@ pub(crate) fn registry_start_error(error: ChasmError) -> EmbeddedEngineStartErro
     }
 }
 
-/// Preserve only the deliberately public CHASM diagnostics. All other stack
-/// failures retain the embedded boundary's existing phase-only redaction.
+/// Preserve deliberately public diagnostics and log redacted fallback causes
+/// through the same boundary as the other embedded startup phases.
 pub(crate) fn embedded_stack_error(error: anyhow::Error) -> EmbeddedEngineStartError {
-    error
-        .downcast::<EmbeddedEngineStartError>()
-        .unwrap_or(EmbeddedEngineStartError::Phase {
-            phase: EmbeddedStartupPhase::RuntimeRestore,
-        })
+    crate::embedded_startup_error(EmbeddedStartupPhase::RuntimeRestore, error)
 }
 
 #[cfg(test)]
@@ -273,10 +315,7 @@ mod tests {
         ChasmNode, Component, ExecutionKey, Library, LifecycleState, NodeMetadata,
         archetype_id_for_fqn,
     };
-    use tokeira_edge::{
-        InMemoryOperatorApi, operator_service::OperatorApi,
-        translate::to_internal::namespace_id_for,
-    };
+    use tokeira_edge::{InMemoryOperatorApi, operator_service::OperatorApi};
     use tokeira_projection::InMemoryVisibilityStore;
     use tokeira_storage::{
         ChasmNodeRepository, CurrentRun, ExpectedVersion, InMemoryChasmNodeStore, NodeWrite,
@@ -341,7 +380,7 @@ mod tests {
                 let store = InMemoryVisibilityStore::default();
                 let declared: Vec<_> = entries.iter().enumerate().map(|(i, (kind, _))| (format!("Declared{i}"), attr_type(*kind))).collect();
                 for namespace_index in 0..3 {
-                    let namespace = namespace_id_for(&format!("property-{namespace_index}"));
+                    let namespace = tokeira_edge::ResolvedNamespace::active(format!("property-{namespace_index}")).namespace_id;
                     for (index, (kind, state)) in entries.iter().enumerate() {
                         if *state != 0 {
                             let kind = attr_type(kind + u8::from(*state == 2));
@@ -375,7 +414,7 @@ mod tests {
                         }
                     }
                 }
-                let fresh = namespace_id_for("created-after-start");
+                let fresh = tokeira_edge::ResolvedNamespace::active("created-after-start").namespace_id;
                 seed_declared_search_attributes(&store, fresh, &declared).await.unwrap();
                 for (key, kind) in &declared { prop_assert_eq!(store.resolve_attr(fresh, key).await.unwrap().unwrap().attr_type, *kind); }
                 Ok(())
@@ -433,7 +472,7 @@ mod tests {
     #[tokio::test]
     async fn startup_names_attribute_conflict() {
         let store = InMemoryVisibilityStore::default();
-        let namespace = namespace_id_for("default");
+        let namespace = tokeira_types::DEFAULT_NAMESPACE_ID;
         store
             .register_attr(namespace, "BuilderValue".into(), SearchAttrType::Keyword)
             .await
@@ -485,7 +524,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .resolve_attr(namespace_id_for("default"), "BuilderValue")
+                .resolve_attr(tokeira_types::DEFAULT_NAMESPACE_ID, "BuilderValue")
                 .await
                 .unwrap()
                 .unwrap()
@@ -495,15 +534,18 @@ mod tests {
         let operator = VisibilityRegistryOperatorApi::new(
             InMemoryOperatorApi::new("test", "test"),
             store.clone(),
+            Arc::new(tokeira_edge::InMemoryNamespaceCache::new()),
         )
         .with_declared_search_attributes(declarations);
+        let later = tokeira_edge::ResolvedNamespace::active("later").namespace_id;
+        let conflict = tokeira_edge::ResolvedNamespace::active("conflict").namespace_id;
         operator
-            .seed_predefined_search_attributes("later")
+            .seed_predefined_search_attributes(later)
             .await
             .unwrap();
         assert_eq!(
             store
-                .resolve_attr(namespace_id_for("later"), "BuilderValue")
+                .resolve_attr(later, "BuilderValue")
                 .await
                 .unwrap()
                 .unwrap()
@@ -511,19 +553,76 @@ mod tests {
             SearchAttrType::Int
         );
         store
-            .register_attr(
-                namespace_id_for("conflict"),
-                "BuilderValue".into(),
-                SearchAttrType::Bool,
-            )
+            .register_attr(conflict, "BuilderValue".into(), SearchAttrType::Bool)
             .await
             .unwrap();
         let error = operator
-            .seed_predefined_search_attributes("conflict")
+            .seed_predefined_search_attributes(conflict)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("BuilderValue"));
         assert!(error.to_string().contains("Bool"));
         engine.shutdown().await.unwrap();
+    }
+
+    // A node serves through the listener-backed in-memory facade, which shares
+    // `tokeirad`'s bootstrap; it refuses and admits stored components as the
+    // embedded engine does.
+    async fn start_node(extensions: ChasmExtensions) -> anyhow::Result<crate::TokeiradHandle> {
+        crate::TokeiradHandle::start_in_memory_with_extensions(
+            "127.0.0.1:0".parse().expect("loopback addr"),
+            tokeira_config::TokeiraConfig::default(),
+            extensions,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_node_refuses_a_component_it_does_not_register() {
+        let repo = Arc::new(InMemoryChasmNodeStore::new());
+        persisted_root(&repo, Some(Data::default().encode_to_vec())).await;
+        let extensions = ChasmExtensions {
+            test_storage: Some((repo, InMemoryVisibilityStore::default())),
+            ..Default::default()
+        };
+        let error = match start_node(extensions).await {
+            Ok(_) => panic!("a node without the library must refuse the store"),
+            Err(error) => error,
+        };
+        let refusal = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<EmbeddedEngineStartError>());
+        assert!(
+            matches!(
+                refusal,
+                Some(EmbeddedEngineStartError::UnregisteredArchetype { archetype_id, executions: 1 })
+                    if *archetype_id == archetype_id_for_fqn(Root::<0>::FQN)
+            ),
+            "the refusal names the unregistered component: {error:#}"
+        );
+    }
+
+    #[cfg(feature = "chasm-extensions")]
+    #[tokio::test]
+    async fn a_node_serves_a_store_holding_its_builders_components() {
+        let store = InMemoryVisibilityStore::default();
+        let repo = Arc::new(InMemoryChasmNodeStore::new());
+        persisted_root(&repo, Some(Data::default().encode_to_vec())).await;
+        let mut builder = NodeBuilder::new().library::<TestLibrary<0>>();
+        builder.extensions.test_storage = Some((repo, store.clone()));
+        let node = start_node(builder.extensions)
+            .await
+            .expect("a node with the library serves the store");
+        // Startup seeds the library's declared attribute, so finding it proves the
+        // node registered the library over the store it was given, not an empty one.
+        assert_eq!(
+            store
+                .resolve_attr(tokeira_types::DEFAULT_NAMESPACE_ID, "BuilderValue")
+                .await
+                .unwrap()
+                .map(|attr| attr.attr_type),
+            Some(SearchAttrType::Int)
+        );
+        node.shutdown().await.expect("the node drains");
     }
 }

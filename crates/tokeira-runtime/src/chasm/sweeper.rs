@@ -1,4 +1,4 @@
-//! Fires due CHASM timers in deterministic execution order. Each archetype may
+//! Fires due CHASM timers in deadline order with a stable execution tie-break. Each archetype may
 //! retain an existing timeout evaluator; other roots execute registered pure tasks
 //! under a fenced transition. The armed map is disposable and rebuilt from state.
 
@@ -56,6 +56,32 @@ impl ChasmTimerSweeper {
         self
     }
 
+    /// Evaluate armed timers at their deadlines; `interval` is the reconciliation
+    /// backstop for failed evaluations. Arming an earlier timer interrupts the wait.
+    /// Logical time comes only from the engine's clock, while Tokio owns the sleep.
+    pub async fn run(
+        &self,
+        interval: std::time::Duration,
+        cancel: tokio_util::sync::CancellationToken,
+    ) {
+        let mut pass = ChasmSweepPass::new(interval, self.engine.now());
+        loop {
+            let delay = pass.plan(self);
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = self.engine.timer_wake.notify.notified() => continue,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            pass.run_once(self).await;
+        }
+    }
+
+    /// Retain the same reconciliation deadline used by the autonomous driver.
+    #[cfg(feature = "test-support")]
+    pub fn manual_pass(&self, interval: std::time::Duration) -> ChasmSweepPass {
+        ChasmSweepPass::new(interval, self.engine.now())
+    }
+
     async fn evaluate(&self, key: &ExecutionKey, now: i64) -> anyhow::Result<Option<i64>> {
         let Some(root) = self.engine.root_node(key).await? else {
             return Ok(None);
@@ -72,13 +98,13 @@ impl ChasmTimerSweeper {
     /// evaluated (due this pass). A single evaluation error is logged and skipped so
     /// one stuck execution never stalls the others.
     pub async fn sweep_once(&self) -> usize {
-        let now = self.engine.now();
+        self.sweep_at(self.engine.now(), true).await
+    }
+
+    async fn sweep_at(&self, now: i64, full: bool) -> usize {
         let mut evaluated = 0usize;
-        // Snapshot the armed map so the lock is never held across an `await`.
-        for (key, deadline) in self.engine.armed_timers_snapshot() {
-            if deadline > now {
-                continue;
-            }
+        // Only selected executions are copied; no lock crosses an await.
+        for (key, _) in self.engine.due_timers(now, full) {
             match self.evaluate(&key, now).await {
                 Ok(next) => {
                     // Re-arm to the state-derived next deadline (or clear it). This
@@ -95,6 +121,52 @@ impl ChasmTimerSweeper {
             }
         }
         evaluated
+    }
+}
+
+/// Retained deadline bookkeeping shared by the driver and explicit passes.
+/// A full reconciliation occurs only when its original deadline is due.
+// The driver uses this state privately; only test-support re-exports its public handle.
+#[cfg_attr(not(feature = "test-support"), allow(unreachable_pub))]
+#[derive(Debug)]
+pub struct ChasmSweepPass {
+    full: crate::deadline_wake::FullPass,
+}
+
+fn wall(now: i64) -> time::OffsetDateTime {
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(now))
+        .expect("i64 nanoseconds are representable")
+}
+
+// Public methods are reachable externally only through the feature-gated re-export.
+#[cfg_attr(not(feature = "test-support"), allow(unreachable_pub))]
+impl ChasmSweepPass {
+    fn new(interval: std::time::Duration, now: i64) -> Self {
+        Self {
+            full: crate::deadline_wake::FullPass::new(interval, wall(now)),
+        }
+    }
+
+    /// Register the same planned wait as the loop, without waiting or scanning.
+    pub fn plan(&mut self, sweeper: &ChasmTimerSweeper) -> std::time::Duration {
+        let now = sweeper.engine.now();
+        let wake = &sweeper.engine.timer_wake;
+        let revision = wake.begin_plan();
+        // Bound monotonic waits without changing the logical reconciliation deadline.
+        let delay = sweeper.engine.timer_delay(
+            now,
+            self.full
+                .remaining(wall(now))
+                .min(std::time::Duration::from_secs(86_400)),
+        );
+        wake.plan(wall(now), revision, delay)
+    }
+
+    /// Mark scan start and evaluate exactly the driver's due/full selection.
+    pub async fn run_once(&mut self, sweeper: &ChasmTimerSweeper) -> usize {
+        let now = sweeper.engine.now();
+        sweeper.engine.timer_wake.start_scan(wall(now));
+        sweeper.sweep_at(now, self.full.start(wall(now))).await
     }
 }
 
@@ -167,6 +239,37 @@ mod tests {
         assert_eq!(engine.armed_timer(&future), Some(500));
     }
 
+    struct AlwaysFails(std::sync::atomic::AtomicUsize);
+    #[async_trait]
+    impl TimeoutEvaluator for AlwaysFails {
+        async fn evaluate_timeouts(&self, _: &ExecutionKey, _: i64) -> anyhow::Result<Option<i64>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            anyhow::bail!("evaluation unavailable")
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_pass_retries_failed_timers_only_at_full_deadline() {
+        let now = Arc::new(AtomicI64::new(100));
+        let engine = engine(now.clone());
+        let key = ExecutionKey::new("ns", "failed", "run");
+        test_support::start(&engine, key.clone()).await;
+        engine.set_armed_timer(&key, Some(100));
+        let evaluator = Arc::new(AlwaysFails(std::sync::atomic::AtomicUsize::new(0)));
+        let sweeper = ChasmTimerSweeper::new(engine)
+            .with_evaluator(archetype_id_for_fqn(Root::FQN), evaluator.clone());
+        let mut pass = ChasmSweepPass::new(std::time::Duration::from_nanos(200), 100);
+        pass.plan(&sweeper);
+        pass.run_once(&sweeper).await;
+        pass.plan(&sweeper);
+        pass.run_once(&sweeper).await;
+        assert_eq!(evaluator.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        now.store(300, std::sync::atomic::Ordering::SeqCst);
+        pass.plan(&sweeper);
+        pass.run_once(&sweeper).await;
+        assert_eq!(evaluator.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
     #[tokio::test]
     async fn clears_timer_when_evaluator_returns_none() {
         let now = Arc::new(AtomicI64::new(100));
@@ -230,3 +333,6 @@ mod properties {
         }
     }
 }
+
+#[cfg(test)]
+mod deadline_tests;

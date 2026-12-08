@@ -31,6 +31,9 @@
 //!   [`record_completed`](ActivityBridge::record_completed),
 //!   [`record_failed`](ActivityBridge::record_failed).
 
+#[cfg(any(test, feature = "test-support"))]
+use tokeira_storage::test_hooks::{Rediscovery, ResourceKey};
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
@@ -505,18 +508,38 @@ pub struct ActivityDispatchSnapshot {
 /// outboxes reconstruct them after loss; pickup still checks the committed attempt.
 #[derive(Debug, Default)]
 pub struct ActivityDispatchQueue {
+    #[cfg(any(test, feature = "test-support"))]
+    hint_gate: Option<Arc<dyn tokeira_storage::test_hooks::HintGate>>,
     state: Mutex<DispatchQueueState>,
-    dispatch_available: tokio::sync::Notify,
+    dispatch_available: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Debug, Default)]
 struct DispatchQueueState {
     queues: HashMap<String, VecDeque<DispatchEntry>>,
     seen: HashSet<(ExecutionKey, i64)>,
-    seen_targets: HashMap<String, Vec<Option<DeploymentVersionTarget>>>,
+}
+
+// Dispatch hints name an execution as the runtime's CHASM hints do.
+#[cfg(any(test, feature = "test-support"))]
+fn execution_hint_resource(key: &ExecutionKey) -> ResourceKey {
+    ResourceKey::Named {
+        domain: "chasm-execution".into(),
+        key: format!("{}/{}/{}", key.namespace_id, key.business_id, key.run_id),
+    }
 }
 
 impl ActivityDispatchQueue {
+    /// Attach the stack's notification gate before sharing this registry.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_hint_gate(
+        mut self,
+        gate: Option<Arc<dyn tokeira_storage::test_hooks::HintGate>>,
+    ) -> Self {
+        self.hint_gate = gate;
+        self
+    }
+
     /// Construct an empty queue.
     pub fn new() -> Self {
         Self::default()
@@ -553,14 +576,26 @@ impl ActivityDispatchQueue {
             if !state.seen.insert((entry.key.clone(), entry.stamp)) {
                 return;
             }
-            let targets = state.seen_targets.entry(task_queue.clone()).or_default();
-            if !targets.contains(&entry.target) {
-                targets.push(entry.target.clone());
-            }
+            #[cfg(any(test, feature = "test-support"))]
+            let hint_key = self
+                .hint_gate
+                .as_ref()
+                .map(|_| execution_hint_resource(&entry.key));
             state.queues.entry(task_queue).or_default().push_back(entry);
             // A single wake can select the wrong release and strand matching work.
             // All waiters recheck the version predicate under the queue lock.
-            self.dispatch_available.notify_waiters();
+            tokeira_storage::notify_hint!(
+                self.hint_gate.as_ref(),
+                self.dispatch_available,
+                notify_waiters,
+                "chasm_activity_dispatch",
+                ResourceKey::Named {
+                    domain: "component".into(),
+                    key: "chasm_activity_dispatch".into()
+                },
+                vec![hint_key.expect("gate retained execution")],
+                Rediscovery::Recheck("ActivityBridge::poll_activity_task (next poll)".into()),
+            );
         }
     }
 
@@ -583,12 +618,28 @@ impl ActivityDispatchQueue {
         if let Ok(mut state) = self.state.lock()
             && state.seen.contains(&(entry.key.clone(), entry.stamp))
         {
+            #[cfg(any(test, feature = "test-support"))]
+            let hint_key = self
+                .hint_gate
+                .as_ref()
+                .map(|_| execution_hint_resource(&entry.key));
             state
                 .queues
                 .entry(task_queue.to_owned())
                 .or_default()
                 .push_front(entry);
-            self.dispatch_available.notify_waiters();
+            tokeira_storage::notify_hint!(
+                self.hint_gate.as_ref(),
+                self.dispatch_available,
+                notify_waiters,
+                "chasm_activity_dispatch",
+                ResourceKey::Named {
+                    domain: "component".into(),
+                    key: "chasm_activity_dispatch".into()
+                },
+                vec![hint_key.expect("gate retained execution")],
+                Rediscovery::Recheck("ActivityBridge::poll_activity_task (next poll)".into()),
+            );
         }
     }
 
@@ -612,6 +663,21 @@ impl ActivityDispatchQueue {
         queue.remove(pos)
     }
 
+    fn has_pollable_activity(
+        &self,
+        task_queue: &str,
+        now: i64,
+        admitted: Option<&DeploymentVersionTarget>,
+    ) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state.queues.get(task_queue).is_some_and(|queue| {
+                queue.iter().any(|entry| {
+                    entry.target.as_ref() == admitted && entry.fire_at.is_none_or(|at| at <= now)
+                })
+            })
+        })
+    }
+
     /// Return the earliest delayed dispatch deadline on `task_queue`.
     fn next_due_at(
         &self,
@@ -626,15 +692,6 @@ impl ActivityDispatchQueue {
             .filter(|entry| entry.target.as_ref() == admitted)
             .filter_map(|entry| entry.fire_at)
             .min()
-    }
-
-    fn has_seen_queue(&self, task_queue: &str, admitted: Option<&DeploymentVersionTarget>) -> bool {
-        self.state.lock().is_ok_and(|state| {
-            state
-                .seen_targets
-                .get(task_queue)
-                .is_some_and(|targets| targets.iter().any(|target| target.as_ref() == admitted))
-        })
     }
 }
 
@@ -1055,9 +1112,9 @@ impl ActivityBridge {
     ///
     /// Stale entries are reaped, not dispatched: a queued dispatch whose attempt
     /// has advanced, that already left `Scheduled`, or whose execution was deleted
-    /// is skipped (validate-then-drop, Requirement 11.7). This MVP poll does not
-    /// long-poll — it drains what is already enqueued and returns; `start` enqueues
-    /// synchronously in its post-commit, so a poll after a start observes the task.
+    /// is skipped (validate-then-drop, Requirement 11.7). Pickup is awaited through
+    /// its durable start; callers must not race this future against another claim
+    /// or a wait deadline.
     pub async fn poll_activity_task(
         &self,
         task_queue: &str,
@@ -1153,16 +1210,16 @@ impl ActivityBridge {
         Ok(None)
     }
 
-    /// Poll a standalone activity, waiting when this queue has a delayed retry or a
-    /// started attempt whose timeout may produce one. A never-seen standalone queue
-    /// still returns immediately so the shared RPC can fall through to ordinary
-    /// workflow activities.
-    pub async fn poll_activity_task_waiting(
+    /// Wait for a due dispatch for this queue and admitted target without claiming it.
+    ///
+    /// The shared activity poll may cancel this wait, but never a pickup. Rechecking
+    /// after registration closes the empty-check/enqueue race, including a queue's
+    /// first dispatch. Delayed retries wake only at their CHASM release time.
+    pub(crate) async fn wait_for_pollable_activity(
         &self,
         task_queue: &str,
-        worker_identity: &str,
         admitted: Option<&DeploymentVersionTarget>,
-    ) -> EdgeResult<Option<PolledActivityTask>> {
+    ) -> EdgeResult<()> {
         let queue = self
             .dispatch_executor
             .as_ref()
@@ -1171,35 +1228,25 @@ impl ActivityBridge {
                 EdgeError::Internal("activity dispatch queue not attached".to_owned())
             })?;
         loop {
-            // Register before the empty check so a racing notify_waiters includes
-            // this poller; unlike notify_one it does not retain a permit.
             let dispatch_available = queue.dispatch_available.notified();
             tokio::pin!(dispatch_available);
             dispatch_available.as_mut().enable();
-            if let Some(task) = self
-                .poll_activity_task(task_queue, worker_identity, admitted)
-                .await?
-            {
-                return Ok(Some(task));
+            if queue.has_pollable_activity(task_queue, self.engine.now(), admitted) {
+                return Ok(());
             }
             if let Some(due_at) = queue.next_due_at(task_queue, admitted) {
                 let remaining = due_at.saturating_sub(self.engine.now());
                 if remaining <= 0 {
-                    continue;
+                    return Ok(());
                 }
-                // A retry is committed before it is advertised to matching. Waiting
-                // for its release instant prevents an early empty response.
                 tokio::select! {
                     _ = &mut dispatch_available => {},
                     _ = tokio::time::sleep(std::time::Duration::from_nanos(
                         u64::try_from(remaining).unwrap_or(u64::MAX),
                     )) => {},
                 }
-            } else if queue.has_seen_queue(task_queue, admitted) {
-                // A started attempt can time out and enqueue its retry later.
-                dispatch_available.await;
             } else {
-                return Ok(None);
+                dispatch_available.await;
             }
         }
     }
@@ -1660,6 +1707,19 @@ pub(crate) fn defaulted_retry_policy(
             nanos: (maximum % 1_000_000_000) as i32,
         });
     }
+    if normalized.maximum_attempts != 1 {
+        for duration in [
+            &mut normalized.initial_interval,
+            &mut normalized.maximum_interval,
+        ] {
+            if let Some(value) = duration.as_mut()
+                && let Ok(capped) =
+                    crate::grpc::translate::validate_and_cap_proto_duration(Some(value))
+            {
+                *value = tokeira_proto::conversions::common::to_proto_duration(capped);
+            }
+        }
+    }
     normalized
 }
 
@@ -2019,7 +2079,8 @@ mod tests {
 
     const SEC: i64 = 1_000_000_000;
     #[cfg(feature = "conformance")]
-    static CONFORMANCE_OVERRIDE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    static CONFORMANCE_OVERRIDE_TEST_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
 
     fn engine() -> Arc<ChasmEngine> {
         let mut builder = Registry::builder();
@@ -2031,6 +2092,48 @@ mod tests {
             Arc::new(CollectingDispatchSink::default()),
             Arc::new(CollectingVisibilitySink::default()),
         ))
+    }
+
+    #[tokio::test]
+    async fn standalone_deadline_preserves_earlier_schedule_to_start_type() {
+        let engine = engine();
+        let bridge = Arc::new(ActivityBridge::new(
+            engine.clone(),
+            ActivityConfig {
+                enable_standalone: true,
+                ..Default::default()
+            },
+            1000,
+        ));
+        let mut request = start_request();
+        request.schedule_to_start_nanos = 200_000_000;
+        request.schedule_to_close_nanos = 250_000_000;
+        let key = key_of(&request);
+        let reference = bridge.start(request).await.unwrap().reference;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let sweeper = tokeira_runtime::chasm::ChasmTimerSweeper::new(engine)
+            .with_evaluator(bridge.archetype_id, bridge.clone());
+        let wait = async {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                bridge.poll(key, reference.execution_versioned_transition),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            assert_eq!(result.status, ActivityStatus::TimedOut);
+            assert!(
+                result.failure.contains("ScheduleToStart"),
+                "{}",
+                result.failure
+            );
+            cancel.cancel();
+        };
+        tokio::join!(
+            sweeper.run(std::time::Duration::from_secs(3600), cancel.clone()),
+            wait
+        );
     }
 
     fn bridge(enabled: bool) -> ActivityBridge {
@@ -2243,9 +2346,7 @@ mod tests {
     #[tokio::test]
     async fn gate_off_returns_unimplemented() {
         #[cfg(feature = "conformance")]
-        let _override_guard = CONFORMANCE_OVERRIDE_TEST_LOCK
-            .lock()
-            .expect("conformance override test lock");
+        let _override_guard = CONFORMANCE_OVERRIDE_TEST_LOCK.lock().await;
         #[cfg(feature = "conformance")]
         {
             crate::conformance::overrides::install_registry_reads();
@@ -2259,11 +2360,9 @@ mod tests {
     }
 
     #[cfg(feature = "conformance")]
-    #[test]
-    fn conformance_overrides_control_activity_policy_live() {
-        let _override_guard = CONFORMANCE_OVERRIDE_TEST_LOCK
-            .lock()
-            .expect("conformance override test lock");
+    #[tokio::test]
+    async fn conformance_overrides_control_activity_policy_live() {
+        let _override_guard = CONFORMANCE_OVERRIDE_TEST_LOCK.lock().await;
         crate::conformance::overrides::install_registry_reads();
         let overrides = tokeira_conformance::overrides();
         overrides.clear(STANDALONE_ACTIVITIES_KEY);
@@ -3171,5 +3270,54 @@ mod tests {
             }
             other => panic!("expected BadRequest, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::*;
+    use tokeira_storage::test_hooks::{Hint, HintDelivery, HintGate, TaskKey, in_task};
+
+    #[derive(Debug, Default)]
+    struct Gate(std::sync::Mutex<Vec<(Hint, HintDelivery)>>);
+    impl HintGate for Gate {
+        fn send(&self, hint: Hint, delivery: HintDelivery) {
+            self.0.lock().unwrap().push((hint, delivery));
+        }
+    }
+
+    #[tokio::test]
+    async fn chasm_dispatch_hints_name_the_execution_on_enqueue_and_retry() {
+        let gate = Arc::new(Gate::default());
+        let queue = ActivityDispatchQueue::new().with_hint_gate(Some(gate.clone()));
+        let key = ExecutionKey::new("ns", "activity", "run");
+        in_task(TaskKey::root("dispatch"), async {
+            queue.enqueue(
+                "queue".into(),
+                DispatchEntry {
+                    key: key.clone(),
+                    stamp: 1,
+                    target: None,
+                    fire_at: None,
+                },
+            );
+            let entry = queue.dequeue_due("queue", 0, None).unwrap();
+            queue.retry_pickup("queue", entry);
+        })
+        .await;
+        let hints = gate.0.lock().unwrap();
+        assert_eq!(hints.len(), 2);
+        for (occurrence, (hint, _)) in hints.iter().enumerate() {
+            assert_eq!(hint.kind, "chasm_activity_dispatch");
+            assert_eq!(hint.occurrence, Some(occurrence as u64));
+            assert_eq!(
+                hint.work,
+                vec![ResourceKey::Named {
+                    domain: "chasm-execution".into(),
+                    key: "ns/activity/run".into()
+                }]
+            );
+        }
+        assert_eq!(queue.dequeue_due("queue", 0, None).unwrap().key, key);
     }
 }

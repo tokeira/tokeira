@@ -15,7 +15,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -28,8 +28,8 @@ use tokeira_config::{
     ExistingEmbeddedDsqlConfig, ManagedClusterIntent, ManagedEmbeddedDsqlConfig,
 };
 use tokeira_engine::{
-    EmbeddedEngineStartError, EmbeddedStartupPhase, Engine, InProcessGrpcRequest,
-    SchemaStartupOutcome, TemporalEndpoint, TokeiraConfig,
+    EmbeddedEngineStartError, Engine, InProcessGrpcRequest, SchemaStartupOutcome, TemporalEndpoint,
+    TokeiraConfig,
 };
 use tokeira_managed_dsql::{
     AdminDeadline, AwsDsqlControlPlane, ClusterDescriptorState, ClusterDescriptorStore,
@@ -262,9 +262,10 @@ async fn exercise_first_generation(
                 "a live embedded owner unexpectedly admitted a second engine"
             ))
         }
-        Err(EmbeddedEngineStartError::Phase {
-            phase: EmbeddedStartupPhase::Ownership,
-        }) => Ok(()),
+        Err(EmbeddedEngineStartError::OwnerLeaseHeld {
+            owner_id,
+            expires_at,
+        }) if !owner_id.is_empty() && expires_at > SystemTime::now() => Ok(()),
         Err(error) => Err(anyhow::anyhow!(
             "the competing engine must fail at ownership without mutating shared state: {error}"
         )),
@@ -451,9 +452,10 @@ fn verify_chasm_schema_report(engine: &Engine) -> Result<()> {
         .schema
         .as_ref()
         .context("DSQL startup must report its schema contract")?;
-    ensure!(schema.observed_version == 71);
-    ensure!(schema.target_version == 71);
-    ensure!(schema.maximum_readable_version == 71);
+    let contract = tokeira_storage::dsql::MigrationRunner::compatibility_contract();
+    ensure!(schema.observed_version == contract.target_version);
+    ensure!(schema.target_version == contract.target_version);
+    ensure!(schema.maximum_readable_version == contract.maximum_readable_version);
     Ok(())
 }
 
@@ -524,7 +526,7 @@ async fn exercise_ready_cluster(
     let restart_shutdown = restarted.shutdown().await;
     combine_generation_result(restart_result, restart_shutdown, "restarted")?;
 
-    // Existing-cluster validate-only admission must accept the same V071 schema
+    // Existing-cluster validate-only admission must accept the same target schema
     // that managed automatic startup installed, with both activity gates still off.
     let existing_config = EmbeddedEngineConfig {
         storage: EmbeddedStorageConfig::ExistingDsql(ExistingEmbeddedDsqlConfig {

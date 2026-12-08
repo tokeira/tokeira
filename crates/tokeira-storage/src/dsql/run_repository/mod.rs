@@ -6,52 +6,45 @@
 //! tables combine into workflow semantics; callers continue to use the storage
 //! trait in terms of runs, history, leases, dispatch, and sweep entries.
 
+use crate::dsql::in_operation;
 use std::{sync::Arc, time::Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use sqlx::Connection;
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
-    ActivityOp, BasicKernel, CallbackState, DispatchOp, HistoryEvent, LoadedRun, ReplayContext,
-    TimerOp, Transition, WorkflowState, merge_priority,
+    BasicKernel, HistoryEvent, LoadedRun, ReplayContext, TimerOp, Transition, WorkflowState,
 };
 use tokeira_types::{
-    BuildId, DeploymentId, ExecutionRef, ExecutionStatus, NamespaceId, Payloads, QueueKey,
-    RequestId, RunId, RunKey, ShardEpoch, ShardId, TaskKind, TaskQueueName, TransitionSeq,
-    WorkflowId, WorkflowRuleRecord, dsql_spread_uuid,
+    BuildId, DeploymentId, ExecutionRef, ExecutionStatus, NamespaceId, QueueKey, RequestId, RunId,
+    RunKey, ShardEpoch, ShardId, TaskKind, TaskQueueName, TransitionSeq, WorkflowId,
+    WorkflowRuleRecord, dsql_spread_uuid,
 };
 use tracing::{Instrument, instrument};
 use uuid::Uuid;
 
 use crate::{
-    ActivityDispatchIdentity, ActivitySweepEntry, AttributedHistoryEvent, BacklogEntry,
-    BacklogPayload, CommitResult, CompletionCallbackSweepEntry, CurrentExecutionConflictPolicy,
-    DbClass, DeleteRunRequest, DeleteRunResult, DeliveryOrder, DispatchableActivityTask,
-    DispatchableWorkflowTask, DueActivityDispatch, DueTimer, NexusSweepEntry, ProjectionRecord,
-    ReconstructibleNexusDelivery, RequestRecord, RunHistoryStats, RunRepository,
-    TransitionAuditRecord, WftTimeoutSweepEntry, WorkerDeploymentVersionKey,
-    WorkflowRuleCreateResult, WorkflowRuleDeleteResult, WorkflowTimeoutSweepEntry,
+    ActivityDispatchIdentity, AttributedHistoryEvent, BacklogEntry, BacklogPayload, CommitResult,
+    CurrentExecutionConflictPolicy, DbClass, DeleteRunRequest, DeleteRunResult, DeliveryOrder,
+    DispatchableActivityTask, DispatchableWorkflowTask, DueActivityDispatch, DueTimer,
+    LeaseFenceLost, ProjectionRecord, RequestRecord, RunHistoryStats, RunRepository,
+    TransitionAuditRecord, WorkerDeploymentVersionKey, WorkflowRuleCreateResult,
+    WorkflowRuleDeleteResult, WriteFence, api::AppliedProjectionSeed,
     deleted_workflow_projection_context, dispatchable_workflow_task, metrics,
-    workflow_is_open_and_pinned_to_version, workflow_projection_context_with_previous,
+    prepare_workflow_projection, seed_workflow_projection_accumulator_from_newer,
+    workflow_is_open_and_pinned_to_version,
 };
 
-use super::{DsqlConnectionAcquirer, DsqlConnectionDirector, codec, convert};
+use super::{DsqlConnectionAcquirer, DsqlConnectionDirector, DsqlPermit, codec, convert};
+use crate::recovery_index::{
+    RecoveryCursor, RecoveryPage, RecoveryPhase, read_candidate_page, recovery_needed,
+};
 
 /// Current projection fanout for records written by this repository.
 ///
 /// The schema supports partitioned projection scans; the MVP uses one logical
 /// fanout value while still assigning deterministic partitions.
 const PROJECTION_FANOUT: i16 = 1;
-const DEFAULT_HISTORY_PAGE_SIZE: usize = 1000;
-
-fn effective_history_limit(limit: usize) -> usize {
-    if limit == usize::MAX {
-        DEFAULT_HISTORY_PAGE_SIZE
-    } else {
-        limit
-    }
-}
 
 fn dsql_retry_operation_label(
     operation: &str,
@@ -87,26 +80,163 @@ macro_rules! record_dsql_commit_operation {
 }
 
 mod activity;
+mod activity_dispatch;
+#[cfg(all(test, feature = "dsql-integration"))]
+mod activity_dispatch_tests;
+mod activity_repair;
+#[cfg(all(test, feature = "dsql-integration"))]
+mod atomic_successors_live_tests;
+mod bulk_write;
+#[cfg(all(test, feature = "dsql-integration"))]
+mod bulk_write_tests;
 mod commit;
+#[cfg(all(test, feature = "dsql-integration"))]
+mod contract_tests;
 mod delete;
+mod derived_record;
+#[cfg(all(test, feature = "dsql-integration"))]
+mod derived_record_live_tests;
+#[cfg(test)]
+mod derived_record_tests;
 mod dispatch;
+#[cfg(all(test, feature = "dsql-integration"))]
+mod history_event_tests;
+#[cfg(all(test, feature = "dsql-integration"))]
+mod large_value_tests;
+#[cfg(all(test, feature = "dsql-integration"))]
+mod lease_fence_tests;
 mod leases;
 mod load;
+mod outbound;
+#[cfg(all(test, feature = "dsql-integration"))]
+mod outbound_live_tests;
+mod outbound_upgrade;
+mod outbound_upgrade_parts;
+mod pair;
+mod placement;
+#[cfg(all(test, feature = "dsql-integration"))]
+mod placement_tests;
+mod preparation;
+mod run_value_parts;
+mod successor;
 mod timers;
+#[cfg(all(test, feature = "dsql-integration"))]
+mod update_refusals_tests;
 mod visibility;
+mod workflow_dispatch;
+#[cfg(all(test, feature = "dsql-integration"))]
+mod workflow_dispatch_tests;
 mod workflow_rules;
 
 #[cfg(test)]
-use activity::{ActivityDispatchRow, activity_dispatch_from_row, collect_activity_sweep_entries};
+#[cfg(feature = "dsql-integration")]
+mod projection_accumulator_tests;
+
+/// Test-only pause points (`bundle-lease-fence`): a write held after its fence
+/// read and before its commit, or an acquisition held after its statements and
+/// before its commit, so a live test can let another transaction commit in
+/// between. They exist only in this crate's live tests.
+#[cfg(all(test, feature = "dsql-integration"))]
+pub(crate) mod pause_point {
+    use std::sync::Mutex;
+
+    use tokeira_types::{RunKey, ShardId};
+    use tokio::sync::oneshot;
+    use uuid::Uuid;
+
+    /// What a pause point holds.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum PauseKey {
+        /// A fenced write of this run, after its fence read.
+        Write(RunKey),
+        /// An acquisition of this home, before its commit.
+        Acquisition(ShardId),
+        /// A release of this home, before its commit.
+        Release(ShardId),
+        /// A copy page of this materialized run, before its transaction.
+        Page(RunKey),
+        /// Activity repair after all reads/writes, before its commit.
+        ActivityRepair(RunKey),
+        /// Receipt replay after validation, before its read transaction commits.
+        ActivityObservation(RunKey),
+        /// Legacy backlog deletes before the page commits.
+        Disposal,
+        /// A load of this run's split state, after its first read and before it
+        /// reads the state again with its parts (`large-value-parts`).
+        StateParts(RunKey),
+        /// A history read of this run that met a split batch, after its first read
+        /// of the page and before it reads the page again with its parts.
+        HistoryParts(RunKey),
+        /// A purge of this run, after each of its transactions.
+        Purge(RunKey),
+        /// A refused purge page, after rollback and before the attempt stops.
+        PurgeRefused(RunKey),
+        /// A load of the CHASM execution with this run id that met a node stored
+        /// in parts, after its first read and before it reads the nodes again
+        /// with their parts.
+        NodeParts(Uuid),
+    }
+
+    struct Armed {
+        key: PauseKey,
+        skip: usize,
+        reached: oneshot::Sender<()>,
+        resume: oneshot::Receiver<()>,
+    }
+
+    static ARMED: Mutex<Vec<Armed>> = Mutex::new(Vec::new());
+
+    /// Hold the next transaction of `key` that reaches its pause point. It
+    /// signals the returned receiver when it gets there, and waits until the
+    /// returned sender sends or drops. Other transactions pass.
+    pub(crate) fn arm(key: PauseKey) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        arm_after(key, 0)
+    }
+
+    /// As [`arm`], after `skip` transactions of `key` have passed.
+    pub(crate) fn arm_after(
+        key: PauseKey,
+        skip: usize,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached_tx, reached_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        let mut armed = ARMED.lock().expect("pause point lock poisoned");
+        armed.retain(|armed| armed.key != key);
+        armed.push(Armed {
+            key,
+            skip,
+            reached: reached_tx,
+            resume: resume_rx,
+        });
+        (reached_rx, resume_tx)
+    }
+
+    /// A transaction of `key` at its pause point.
+    pub(crate) async fn reached(key: PauseKey) {
+        let held = {
+            let mut armed = ARMED.lock().expect("pause point lock poisoned");
+            match armed.iter().position(|armed| armed.key == key) {
+                Some(index) if armed[index].skip == 0 => Some(armed.remove(index)),
+                Some(index) => {
+                    armed[index].skip -= 1;
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(held) = held {
+            let _ = held.reached.send(());
+            let _ = held.resume.await;
+        }
+    }
+}
+
+#[cfg(test)]
+use activity::{ActivityDispatchRow, activity_dispatch_from_row};
 #[cfg(test)]
 use dispatch::collect_dispatchable_workflow_tasks;
 #[cfg(test)]
 use leases::{RenewDecision, decide_renew, interpret_acquire};
-#[cfg(test)]
-use visibility::{
-    collect_nexus_sweep_entries, collect_reconstructible_nexus_deliveries,
-    collect_started_workflow_task_entries, collect_workflow_timeout_entries,
-};
 
 /// Production `RunRepository` backed by Aurora DSQL.
 #[derive(Debug)]
@@ -116,6 +246,8 @@ pub struct DsqlRunRepository {
     /// Production uses `DsqlConnectionDirector`; tests use a fake acquirer to
     /// prove routing and zero-limit behavior without opening SQL connections.
     director: Arc<dyn DsqlConnectionAcquirer>,
+    placement_ready: std::sync::atomic::AtomicBool,
+    outbound_ready: std::sync::atomic::AtomicBool,
     /// Non-zero runtime shard count used to map run keys to shard ownership.
     shard_count: u32,
     /// Non-zero projection partition count used when writing projection logs.
@@ -145,6 +277,8 @@ impl DsqlRunRepository {
             bail!("lease_duration must be positive");
         }
         Ok(Self {
+            placement_ready: std::sync::atomic::AtomicBool::new(false),
+            outbound_ready: std::sync::atomic::AtomicBool::new(false),
             director: director as Arc<dyn DsqlConnectionAcquirer>,
             shard_count,
             projection_partition_count,
@@ -171,6 +305,8 @@ impl DsqlRunRepository {
             bail!("lease_duration must be positive");
         }
         Ok(Self {
+            placement_ready: std::sync::atomic::AtomicBool::new(false),
+            outbound_ready: std::sync::atomic::AtomicBool::new(false),
             director,
             shard_count,
             projection_partition_count,
@@ -301,11 +437,7 @@ impl DsqlRunRepository {
     }
 
     pub(crate) fn activity_dispatch_key(run_key: RunKey, activity_id: &str) -> Uuid {
-        dsql_spread_uuid(&[
-            b"activity-dispatch",
-            run_key.0.as_bytes(),
-            activity_id.as_bytes(),
-        ])
+        crate::activity_dispatch_key(run_key, activity_id)
     }
 
     pub(crate) fn is_serialization_failure(err: &sqlx::Error) -> bool {
@@ -362,6 +494,7 @@ impl DsqlRunRepository {
             Ok(CommitResult::Conflict { .. }) => "conflict",
             Ok(_) => "success",
             Err(error) if is_serialization_failure_error(error) => "conflict",
+            Err(error) if is_lease_fence_lost(error) => "lease_lost",
             Err(_) => "error",
         };
         metrics::record_dsql_operation_duration(operation, outcome, duration);
@@ -401,6 +534,7 @@ fn classify_outcome<T>(result: &Result<T>) -> &'static str {
     match result {
         Ok(_) => "success",
         Err(error) if is_serialization_failure_error(error) => "conflict",
+        Err(error) if is_lease_fence_lost(error) => "lease_lost",
         Err(_) => "error",
     }
 }
@@ -443,10 +577,314 @@ fn classify_connection_error(error: &anyhow::Error) -> Option<&'static str> {
         })
 }
 
+// Every method runs in a DEBUG span `dsql.<method>`. The process's statement
+// accounting charges a statement's round trip to the outermost `dsql.*` span
+// around it (`tokeira_observability::statement_accounting`), so these spans
+// make a round trip's operation the repository call the engine made, and leave
+// no statement unattributed. The INFO spans inside some methods keep their
+// fields for logs and traces; DEBUG keeps these out of both at the default
+// filter.
 #[async_trait]
 impl RunRepository for DsqlRunRepository {
+    fn commit_concurrency_ceiling(&self) -> Option<usize> {
+        self.director.commit_concurrency_ceiling()
+    }
+
+    async fn read_published_preparations(
+        &self,
+        home: tokeira_types::ShardId,
+        bound: crate::ScanBound<uuid::Uuid>,
+        after: Option<uuid::Uuid>,
+        limit: usize,
+    ) -> anyhow::Result<crate::OutboundPage<uuid::Uuid, crate::PreparationToken>> {
+        in_operation(
+            tracing::debug_span!("dsql.read_published_preparations"),
+            async move {
+                self.do_published_preparations(home, bound, after, limit)
+                    .await
+            },
+        )
+        .await
+    }
+
+    async fn complete_run_preparation(
+        &self,
+        token: crate::PreparationToken,
+        fence: crate::WriteFence,
+    ) -> anyhow::Result<bool> {
+        in_operation(
+            tracing::debug_span!("dsql.complete_run_preparation"),
+            async move { self.do_complete_preparation(token, fence).await },
+        )
+        .await
+    }
+
+    async fn commit_successor_fallback(
+        &self,
+        run: tokeira_types::RunKey,
+        closing: tokeira_kernel::Transition,
+        start: Box<tokeira_kernel::StartRequest>,
+        fence: crate::WriteFence,
+    ) -> anyhow::Result<crate::CommitResult> {
+        in_operation(tracing::debug_span!("dsql.commit_successor_fallback"), async move {
+            Box::pin(self.do_commit_successor_fallback(run, closing, start, fence)).await
+        })
+        .await
+    }
+
+    async fn find_run_preparation(
+        &self,
+        request_key: &str,
+    ) -> Result<Option<crate::PreparationToken>> {
+        in_operation(
+            tracing::debug_span!("dsql.find_run_preparation"),
+            async move { self.do_find_run_preparation(request_key).await },
+        )
+        .await
+    }
+    async fn prepare_run_publication(
+        &self,
+        preparation: Box<crate::RunPreparation>,
+        fence: WriteFence,
+    ) -> Result<crate::PreparationToken> {
+        in_operation(
+            tracing::debug_span!("dsql.prepare_run_publication"),
+            async move { Box::pin(self.do_prepare_publication(preparation, fence)).await },
+        )
+        .await
+    }
+    async fn publish_prepared_run(
+        &self,
+        token: crate::PreparationToken,
+        fence: WriteFence,
+    ) -> Result<crate::PublicationResult> {
+        in_operation(
+            tracing::debug_span!("dsql.publish_prepared_run"),
+            async move { Box::pin(self.do_publish_preparation(token, fence)).await },
+        )
+        .await
+    }
+    async fn abandon_prepared_run(
+        &self,
+        token: crate::PreparationToken,
+        fence: WriteFence,
+    ) -> Result<bool> {
+        in_operation(
+            tracing::debug_span!("dsql.abandon_prepared_run"),
+            async move { self.do_abandon_preparation(token, fence).await },
+        )
+        .await
+    }
+
+    async fn read_operation_page(
+        &self,
+        home: ShardId,
+        kind: tokeira_kernel::OperationKind,
+        bound: crate::ScanBound<tokeira_kernel::OperationKey>,
+        after: Option<tokeira_kernel::OperationKey>,
+        limit: usize,
+    ) -> Result<crate::OutboundPage<tokeira_kernel::OperationKey, crate::OperationRow>> {
+        in_operation(
+            tracing::debug_span!("dsql.read_operation_page"),
+            async move {
+                self.do_read_operation_page(home, kind, bound, after, limit)
+                    .await
+            },
+        )
+        .await
+    }
+    async fn read_intent_page(
+        &self,
+        home: ShardId,
+        bound: crate::ScanBound<crate::IntentKey>,
+        after: Option<crate::IntentKey>,
+        limit: usize,
+    ) -> Result<crate::OutboundPage<crate::IntentKey, crate::IntentDescriptor>> {
+        in_operation(tracing::debug_span!("dsql.read_intent_page"), async move {
+            self.do_read_intent_page(home, bound, after, limit).await
+        })
+        .await
+    }
+    async fn load_intent(&self, key: crate::IntentKey) -> Result<Option<crate::IntentRow>> {
+        in_operation(tracing::debug_span!("dsql.load_intent"), async move {
+            self.do_load_intent(key).await
+        })
+        .await
+    }
+    async fn reconcile_outbound_run(
+        &self,
+        home: ShardId,
+        run: RunKey,
+        fence: WriteFence,
+    ) -> Result<()> {
+        in_operation(
+            tracing::debug_span!("dsql.reconcile_outbound_run"),
+            async move { self.do_reconcile_outbound_run(home, run, fence).await },
+        )
+        .await
+    }
+    async fn expand_close_batch(
+        &self,
+        key: crate::IntentKey,
+        fence: crate::WriteFence,
+    ) -> anyhow::Result<bool> {
+        in_operation(
+            tracing::debug_span!("dsql.expand_close_batch"),
+            async move { self.do_expand_close_batch(key, fence).await },
+        )
+        .await
+    }
+    async fn retire_intent(
+        &self,
+        proof: crate::IntentRetirement,
+        fence: WriteFence,
+    ) -> Result<bool> {
+        in_operation(tracing::debug_span!("dsql.retire_intent"), async move {
+            self.do_retire_intent(proof, fence).await
+        })
+        .await
+    }
+    async fn commit_outbound_transition(
+        &self,
+        run: RunKey,
+        transition: Transition,
+        guard: crate::DeliveryGuard,
+        source_fence: WriteFence,
+        fence: WriteFence,
+    ) -> Result<CommitResult> {
+        in_operation(
+            tracing::debug_span!("dsql.commit_outbound_transition"),
+            async move {
+                Box::pin(self.do_commit_guarded(
+                    run,
+                    transition,
+                    Some((guard, source_fence)),
+                    fence,
+                ))
+                .await
+            },
+        )
+        .await
+    }
+
+    // Allocate before constructing the erased future. An async-trait body would
+    // first capture two large inline transitions in its own outer allocation.
+    fn commit_transition_pair<'life0, 'async_trait>(
+        &'life0 self,
+        run_key: RunKey,
+        closing: Transition,
+        successor_run_key: RunKey,
+        successor: Transition,
+        fence: WriteFence,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<crate::PairCommitResult>> + Send + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(self.do_commit_transition_pair(
+            run_key,
+            closing,
+            successor_run_key,
+            successor,
+            None,
+            fence,
+        ))
+    }
+    fn commit_outbound_transition_pair<'life0, 'async_trait>(
+        &'life0 self,
+        run_key: RunKey,
+        closing: Transition,
+        successor_run_key: RunKey,
+        successor: Transition,
+        guard: crate::DeliveryGuard,
+        source_fence: WriteFence,
+        fence: WriteFence,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<crate::PairCommitResult>> + Send + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(self.do_commit_transition_pair(
+            run_key,
+            closing,
+            successor_run_key,
+            successor,
+            Some((guard, source_fence)),
+            fence,
+        ))
+    }
+    fn placement_ready(&self) -> bool {
+        self.placement_ready
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn outbound_ready(&self) -> bool {
+        self.outbound_ready
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+    async fn ensure_outbound_prepared(&self) -> Result<()> {
+        in_operation(
+            tracing::debug_span!("dsql.ensure_outbound_prepared"),
+            async move { self.do_ensure_outbound_prepared().await },
+        )
+        .await
+    }
+    async fn outbound_upgrade_status(
+        &self,
+    ) -> Result<crate::outbound_upgrade::OutboundUpgradeStatus> {
+        in_operation(
+            tracing::debug_span!("dsql.outbound_upgrade_status"),
+            async move { self.do_outbound_upgrade_status().await },
+        )
+        .await
+    }
+    async fn read_outbound_upgrade_run(
+        &self,
+        after: Option<RunKey>,
+    ) -> Result<Option<WorkflowState>> {
+        in_operation(
+            tracing::debug_span!("dsql.read_outbound_upgrade_run"),
+            async move { self.do_read_outbound_upgrade_run(after).await },
+        )
+        .await
+    }
+    async fn commit_outbound_upgrade_page(
+        &self,
+        expected: Option<crate::outbound_upgrade::OutboundUpgradeProgress>,
+        next: crate::outbound_upgrade::OutboundUpgradeProgress,
+        write: Option<crate::outbound_upgrade::OutboundUpgradeWrite>,
+    ) -> Result<()> {
+        in_operation(
+            tracing::debug_span!("dsql.commit_outbound_upgrade_page"),
+            async move {
+                self.do_commit_outbound_upgrade_page(expected, next, write)
+                    .await
+            },
+        )
+        .await
+    }
+
+    async fn prepare_placement_page(&self) -> Result<crate::PlacementPage> {
+        in_operation(
+            tracing::debug_span!("dsql.prepare_placement_page"),
+            async move { self.do_prepare_placement_page().await },
+        )
+        .await
+    }
+
     async fn resolve_execution(&self, execution: &ExecutionRef) -> Result<Option<RunKey>> {
-        self.do_resolve_execution(execution).await
+        in_operation(tracing::debug_span!("dsql.resolve_execution"), async move {
+            self.do_resolve_execution(execution).await
+        })
+        .await
     }
 
     async fn find_latest_run(
@@ -454,19 +892,97 @@ impl RunRepository for DsqlRunRepository {
         namespace_id: NamespaceId,
         workflow_id: &WorkflowId,
     ) -> Result<Option<RunKey>> {
-        self.do_find_latest_run(namespace_id, workflow_id).await
+        in_operation(tracing::debug_span!("dsql.find_latest_run"), async move {
+            self.do_find_latest_run(namespace_id, workflow_id).await
+        })
+        .await
     }
 
     async fn list_runs_for_namespace(&self, namespace_id: NamespaceId) -> Result<Vec<RunKey>> {
-        self.do_list_runs_for_namespace(namespace_id).await
+        in_operation(
+            tracing::debug_span!("dsql.list_runs_for_namespace"),
+            async move { self.do_list_runs_for_namespace(namespace_id).await },
+        )
+        .await
     }
 
     async fn load_run(&self, run_key: RunKey) -> Result<LoadedRun> {
-        self.do_load_run(run_key).await
+        in_operation(tracing::debug_span!("dsql.load_run"), async move {
+            self.do_load_run(run_key).await
+        })
+        .await
+    }
+
+    async fn validate_activity_start_observation(
+        &self,
+        observed: &WorkflowState,
+        activity_id: &str,
+        home: ShardId,
+        fence: WriteFence,
+    ) -> Result<bool> {
+        in_operation(
+            tracing::debug_span!("dsql.validate_activity_start_observation"),
+            async move {
+                match self
+                    .do_validate_activity_start_observation(observed, activity_id, home, &fence)
+                    .await
+                {
+                    // Resolution or takeover changed the read set: ask the bounded
+                    // owner loop to reread authority, never return an unvalidated replay.
+                    Err(error)
+                        if error
+                            .downcast_ref::<sqlx::Error>()
+                            .is_some_and(Self::is_serialization_failure) =>
+                    {
+                        Ok(false)
+                    }
+                    result => result,
+                }
+            },
+        )
+        .await
+    }
+
+    async fn load_outbound_source(&self, run: RunKey) -> Result<LoadedRun> {
+        in_operation(
+            tracing::debug_span!("dsql.load_outbound_source"),
+            async move {
+                match self.do_load_run(run).await? {
+                    LoadedRun::Existing(state) => Ok(LoadedRun::Existing(state)),
+                    LoadedRun::Absent => {
+                        let mut permit = self.director.acquire(DbClass::Read).await?;
+                        let mut tx = permit.begin_read_only().await?;
+                        let row = sqlx::query_as::<_, (Vec<u8>, Option<i32>)>(
+                        "SELECT state_data,state_parts FROM outbound_retained_run WHERE run_key=$1",
+                    )
+                    .bind(run.0)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                        let result = match row {
+                            Some((first, parts)) => {
+                                LoadedRun::Existing(codec::decode_workflow_state(
+                                    run,
+                                    &run_value_parts::join_state(&mut tx, run, first, parts)
+                                        .await?,
+                                )?)
+                            }
+                            None => LoadedRun::Absent,
+                        };
+                        tx.commit().await?;
+                        Ok(result)
+                    }
+                }
+            },
+        )
+        .await
     }
 
     async fn load_run_with_stats(&self, run_key: RunKey) -> Result<(LoadedRun, RunHistoryStats)> {
-        self.do_load_run_with_stats(run_key).await
+        in_operation(
+            tracing::debug_span!("dsql.load_run_with_stats"),
+            async move { self.do_load_run_with_stats(run_key).await },
+        )
+        .await
     }
 
     async fn read_history(
@@ -475,7 +991,22 @@ impl RunRepository for DsqlRunRepository {
         after_event_id: i64,
         limit: usize,
     ) -> Result<Vec<HistoryEvent>> {
-        self.do_read_history(run_key, after_event_id, limit).await
+        in_operation(tracing::debug_span!("dsql.read_history"), async move {
+            self.do_read_history(run_key, after_event_id, limit).await
+        })
+        .await
+    }
+
+    async fn read_history_event(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<HistoryEvent>> {
+        in_operation(
+            tracing::debug_span!("dsql.read_history_event"),
+            async move { self.do_read_history_event(run_key, event_id).await },
+        )
+        .await
     }
 
     async fn read_attributed_history(
@@ -484,8 +1015,14 @@ impl RunRepository for DsqlRunRepository {
         after_event_id: i64,
         limit: usize,
     ) -> Result<Vec<AttributedHistoryEvent>> {
-        self.do_read_attributed_history(run_key, after_event_id, limit)
-            .await
+        in_operation(
+            tracing::debug_span!("dsql.read_attributed_history"),
+            async move {
+                self.do_read_attributed_history(run_key, after_event_id, limit)
+                    .await
+            },
+        )
+        .await
     }
 
     async fn lookup_request_dedupe(
@@ -493,11 +1030,19 @@ impl RunRepository for DsqlRunRepository {
         execution: &ExecutionRef,
         request_id: &RequestId,
     ) -> Result<Option<RequestRecord>> {
-        self.do_lookup_request_dedupe(execution, request_id).await
+        in_operation(
+            tracing::debug_span!("dsql.lookup_request_dedupe"),
+            async move { self.do_lookup_request_dedupe(execution, request_id).await },
+        )
+        .await
     }
 
     async fn read_transition_audit(&self, run_key: RunKey) -> Result<Vec<TransitionAuditRecord>> {
-        self.do_read_transition_audit(run_key).await
+        in_operation(
+            tracing::debug_span!("dsql.read_transition_audit"),
+            async move { self.do_read_transition_audit(run_key).await },
+        )
+        .await
     }
 
     async fn has_open_pinned_workflows(
@@ -505,8 +1050,14 @@ impl RunRepository for DsqlRunRepository {
         namespace_id: NamespaceId,
         version: &WorkerDeploymentVersionKey,
     ) -> Result<bool> {
-        self.do_has_open_pinned_workflows(namespace_id, version)
-            .await
+        in_operation(
+            tracing::debug_span!("dsql.has_open_pinned_workflows"),
+            async move {
+                self.do_has_open_pinned_workflows(namespace_id, version)
+                    .await
+            },
+        )
+        .await
     }
 
     async fn create_workflow_rule(
@@ -515,8 +1066,14 @@ impl RunRepository for DsqlRunRepository {
         rule: WorkflowRuleRecord,
         max_rules: usize,
     ) -> Result<WorkflowRuleCreateResult> {
-        self.do_create_workflow_rule(namespace_id, rule, max_rules)
-            .await
+        in_operation(
+            tracing::debug_span!("dsql.create_workflow_rule"),
+            async move {
+                self.do_create_workflow_rule(namespace_id, rule, max_rules)
+                    .await
+            },
+        )
+        .await
     }
 
     async fn get_workflow_rule(
@@ -524,7 +1081,10 @@ impl RunRepository for DsqlRunRepository {
         namespace_id: NamespaceId,
         rule_id: &str,
     ) -> Result<Option<WorkflowRuleRecord>> {
-        self.do_get_workflow_rule(namespace_id, rule_id).await
+        in_operation(tracing::debug_span!("dsql.get_workflow_rule"), async move {
+            self.do_get_workflow_rule(namespace_id, rule_id).await
+        })
+        .await
     }
 
     async fn delete_workflow_rule(
@@ -532,23 +1092,39 @@ impl RunRepository for DsqlRunRepository {
         namespace_id: NamespaceId,
         rule_id: &str,
     ) -> Result<WorkflowRuleDeleteResult> {
-        self.do_delete_workflow_rule(namespace_id, rule_id).await
+        in_operation(
+            tracing::debug_span!("dsql.delete_workflow_rule"),
+            async move { self.do_delete_workflow_rule(namespace_id, rule_id).await },
+        )
+        .await
     }
 
     async fn list_workflow_rules(
         &self,
         namespace_id: NamespaceId,
     ) -> Result<Vec<WorkflowRuleRecord>> {
-        self.do_list_workflow_rules(namespace_id).await
+        in_operation(
+            tracing::debug_span!("dsql.list_workflow_rules"),
+            async move { self.do_list_workflow_rules(namespace_id).await },
+        )
+        .await
     }
 
     async fn commit_transition(
         &self,
         run_key: RunKey,
         transition: Transition,
-        epoch: ShardEpoch,
+        fence: WriteFence,
     ) -> Result<CommitResult> {
-        self.do_commit_transition(run_key, transition, epoch).await
+        in_operation(tracing::debug_span!("dsql.commit_transition"), async move {
+            if crate::read_probe::reject_commit(run_key) {
+                return Ok(CommitResult::Conflict {
+                    reason: "read-baseline injected OCC conflict".into(),
+                });
+            }
+            self.do_commit_transition(run_key, transition, fence).await
+        })
+        .await
     }
 
     async fn commit_transition_for_bundle(
@@ -556,10 +1132,26 @@ impl RunRepository for DsqlRunRepository {
         run_key: RunKey,
         execution_home_bundle: ShardId,
         transition: Transition,
-        epoch: ShardEpoch,
+        fence: WriteFence,
     ) -> Result<CommitResult> {
-        self.do_commit_transition_for_bundle(run_key, execution_home_bundle, transition, epoch)
-            .await
+        in_operation(
+            tracing::debug_span!("dsql.commit_transition_for_bundle"),
+            async move {
+                if crate::read_probe::reject_commit(run_key) {
+                    return Ok(CommitResult::Conflict {
+                        reason: "read-baseline injected OCC conflict".into(),
+                    });
+                }
+                self.do_commit_transition_for_bundle(
+                    run_key,
+                    execution_home_bundle,
+                    transition,
+                    fence,
+                )
+                .await
+            },
+        )
+        .await
     }
 
     async fn delete_run_for_bundle(
@@ -567,10 +1159,16 @@ impl RunRepository for DsqlRunRepository {
         run_key: RunKey,
         execution_home_bundle: ShardId,
         request: DeleteRunRequest,
-        epoch: ShardEpoch,
+        fence: WriteFence,
     ) -> Result<DeleteRunResult> {
-        self.do_delete_run_for_bundle(run_key, execution_home_bundle, request, epoch)
-            .await
+        in_operation(
+            tracing::debug_span!("dsql.delete_run_for_bundle"),
+            async move {
+                self.do_delete_run_for_bundle(run_key, execution_home_bundle, request, fence)
+                    .await
+            },
+        )
+        .await
     }
 
     async fn materialize_reset_successor(
@@ -578,9 +1176,188 @@ impl RunRepository for DsqlRunRepository {
         base_run_key: RunKey,
         fork_event_id: i64,
         successor_run_id: RunId,
+        expected_current: Option<RunKey>,
+        fence: WriteFence,
     ) -> Result<()> {
-        self.do_materialize_reset_successor(base_run_key, fork_event_id, successor_run_id)
-            .await
+        in_operation(
+            tracing::debug_span!("dsql.materialize_reset_successor"),
+            async move {
+                self.do_materialize_reset_successor(
+                    base_run_key,
+                    fork_event_id,
+                    successor_run_id,
+                    expected_current,
+                    fence,
+                )
+                .await
+            },
+        )
+        .await
+    }
+
+    async fn abandon_materialization(&self, run_key: RunKey, fence: WriteFence) -> Result<()> {
+        in_operation(
+            tracing::debug_span!("dsql.abandon_materialization"),
+            async move { self.do_abandon_materialization(run_key, &fence).await },
+        )
+        .await
+    }
+
+    async fn purge_run(&self, run_key: RunKey) -> Result<()> {
+        in_operation(tracing::debug_span!("dsql.purge_run"), async move {
+            self.do_purge_run(run_key).await
+        })
+        .await
+    }
+
+    async fn list_run_bulk_writes(
+        &self,
+        shard_id: ShardId,
+        after: Option<RunKey>,
+        limit: usize,
+    ) -> Result<Vec<crate::RunBulkWrite>> {
+        in_operation(
+            tracing::debug_span!("dsql.list_run_bulk_writes"),
+            async move { self.do_list_run_bulk_writes(shard_id, after, limit).await },
+        )
+        .await
+    }
+
+    async fn reconcile_workflow_dispatch_run(
+        &self,
+        home: ShardId,
+        run_key: RunKey,
+        fence: WriteFence,
+    ) -> Result<()> {
+        in_operation(
+            tracing::debug_span!("dsql.reconcile_workflow_dispatch_run"),
+            async move {
+                self.do_reconcile_workflow_dispatch_run(home, run_key, &fence)
+                    .await
+                    .map_err(|error| {
+                        if error
+                            .downcast_ref::<sqlx::Error>()
+                            .is_some_and(Self::is_serialization_failure)
+                        {
+                            crate::WorkflowDispatchRepairConflict.into()
+                        } else {
+                            error
+                        }
+                    })
+            },
+        )
+        .await
+    }
+
+    async fn reconcile_activity_dispatch_page(
+        &self,
+        home: ShardId,
+        run_key: RunKey,
+        after: Option<crate::ActivityRepairCursor>,
+        fence: WriteFence,
+    ) -> Result<crate::ActivityRepairPage> {
+        in_operation(
+            tracing::debug_span!("dsql.reconcile_activity_dispatch_page"),
+            async move {
+                self.do_reconcile_activity_dispatch_page(home, run_key, after, &fence)
+                    .await
+                    .map_err(|error| {
+                        if error
+                            .downcast_ref::<sqlx::Error>()
+                            .is_some_and(Self::is_serialization_failure)
+                        {
+                            crate::ActivityDispatchRepairConflict.into()
+                        } else {
+                            error
+                        }
+                    })
+            },
+        )
+        .await
+    }
+
+    /// Read one fixed-cutoff queue-family page without claiming or mutating work.
+    /// Per-row payload errors retain their position; SQL/key errors fail the page.
+    async fn list_activity_dispatch_page(
+        &self,
+        range: &crate::ActivityDiscoveryRange,
+        cutoff: time::OffsetDateTime,
+        after: Option<crate::ActivityDispatchPosition>,
+        limit: std::num::NonZeroU32,
+    ) -> Result<crate::ActivityDispatchPage> {
+        in_operation(
+            tracing::debug_span!("dsql.list_activity_dispatch_page"),
+            async move {
+                self.do_list_activity_dispatch_page(range, cutoff, after, limit)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Enumerate every physical activity slot for a home, including legacy/orphan rows.
+    async fn list_activity_dispatch_home_page(
+        &self,
+        home: tokeira_types::ShardId,
+        after: Option<crate::ActivityHomePosition>,
+        limit: std::num::NonZeroU32,
+    ) -> Result<crate::ActivityHomePage> {
+        in_operation(
+            tracing::debug_span!("dsql.list_activity_dispatch_home_page"),
+            async move {
+                self.do_list_activity_dispatch_home_page(home, after, limit)
+                    .await
+            },
+        )
+        .await
+    }
+
+    async fn list_workflow_dispatch_page(
+        &self,
+        range: &crate::WorkflowDiscoveryRange,
+        after: Option<crate::WorkflowDispatchPosition>,
+        limit: std::num::NonZeroU32,
+    ) -> Result<crate::WorkflowDispatchPage> {
+        in_operation(
+            tracing::debug_span!("dsql.list_workflow_dispatch_page"),
+            async move {
+                self.do_list_workflow_dispatch_page(range, after, limit)
+                    .await
+            },
+        )
+        .await
+    }
+
+    async fn list_workflow_dispatch_for_home(
+        &self,
+        home: ShardId,
+        after: Option<RunKey>,
+        limit: std::num::NonZeroU32,
+    ) -> Result<Vec<RunKey>> {
+        in_operation(
+            tracing::debug_span!("dsql.list_workflow_dispatch_for_home"),
+            async move {
+                self.do_list_workflow_dispatch_for_home(home, after, limit)
+                    .await
+            },
+        )
+        .await
+    }
+
+    async fn list_sticky_workflow_dispatch(
+        &self,
+        home: ShardId,
+        after: Option<RunKey>,
+        limit: std::num::NonZeroU32,
+    ) -> Result<crate::StickyWorkflowDispatchPage> {
+        in_operation(
+            tracing::debug_span!("dsql.list_sticky_workflow_dispatch"),
+            async move {
+                self.do_list_sticky_workflow_dispatch(home, after, limit)
+                    .await
+            },
+        )
+        .await
     }
 
     async fn list_dispatchable_workflow_tasks(
@@ -588,7 +1365,11 @@ impl RunRepository for DsqlRunRepository {
         queue: &QueueKey,
         limit: usize,
     ) -> Result<Vec<DispatchableWorkflowTask>> {
-        self.do_list_dispatchable_workflow_tasks(queue, limit).await
+        in_operation(
+            tracing::debug_span!("dsql.list_dispatchable_workflow_tasks"),
+            async move { self.do_list_dispatchable_workflow_tasks(queue, limit).await },
+        )
+        .await
     }
 
     async fn list_due_dispatchable_activity_tasks(
@@ -597,8 +1378,14 @@ impl RunRepository for DsqlRunRepository {
         now: OffsetDateTime,
         limit: usize,
     ) -> Result<Vec<DispatchableActivityTask>> {
-        self.do_list_due_dispatchable_activity_tasks(queue, now, limit)
-            .await
+        in_operation(
+            tracing::debug_span!("dsql.list_due_dispatchable_activity_tasks"),
+            async move {
+                self.do_list_due_dispatchable_activity_tasks(queue, now, limit)
+                    .await
+            },
+        )
+        .await
     }
 
     async fn list_all_dispatchable_activity_tasks(
@@ -606,122 +1393,142 @@ impl RunRepository for DsqlRunRepository {
         queue: &QueueKey,
         limit: usize,
     ) -> Result<Vec<DispatchableActivityTask>> {
-        self.do_list_all_dispatchable_activity_tasks(queue, limit)
-            .await
+        in_operation(
+            tracing::debug_span!("dsql.list_all_dispatchable_activity_tasks"),
+            async move {
+                self.do_list_all_dispatchable_activity_tasks(queue, limit)
+                    .await
+            },
+        )
+        .await
     }
 
     async fn delete_activity_dispatch_if_matches(
         &self,
         candidate: &ActivityDispatchIdentity,
     ) -> Result<bool> {
-        self.do_delete_activity_dispatch_if_matches(candidate).await
+        in_operation(
+            tracing::debug_span!("dsql.delete_activity_dispatch_if_matches"),
+            async move { self.do_delete_activity_dispatch_if_matches(candidate).await },
+        )
+        .await
     }
 
-    async fn persist_to_backlog(&self, entries: Vec<BacklogEntry>) -> Result<()> {
-        self.do_persist_to_backlog(entries).await
+    async fn persist_to_backlog(
+        &self,
+        entries: Vec<BacklogEntry>,
+    ) -> std::result::Result<(), crate::BacklogPersistError> {
+        in_operation(
+            tracing::debug_span!("dsql.persist_to_backlog"),
+            async move { self.do_persist_to_backlog(entries).await },
+        )
+        .await
     }
 
     async fn drain_backlog(&self, queue: &QueueKey, limit: usize) -> Result<Vec<BacklogEntry>> {
-        self.do_drain_backlog(queue, limit).await
+        in_operation(tracing::debug_span!("dsql.drain_backlog"), async move {
+            self.do_drain_backlog(queue, limit).await
+        })
+        .await
+    }
+
+    async fn dispose_workflow_backlog_page(
+        &self,
+        after: Option<Uuid>,
+    ) -> Result<crate::WorkflowBacklogDisposal> {
+        in_operation(
+            tracing::debug_span!("dsql.dispose_workflow_backlog_page"),
+            async move { self.do_dispose_workflow_backlog_page(after).await },
+        )
+        .await
     }
 
     async fn backlog_stats_by_priority(
         &self,
         queue: &QueueKey,
     ) -> Result<std::collections::BTreeMap<i16, crate::BacklogBandStats>> {
-        self.do_backlog_stats_by_priority(queue).await
+        in_operation(
+            tracing::debug_span!("dsql.backlog_stats_by_priority"),
+            async move { self.do_backlog_stats_by_priority(queue).await },
+        )
+        .await
     }
 
     async fn list_versioned_backlog_queue_keys(&self) -> Result<Vec<QueueKey>> {
-        self.do_list_versioned_backlog_queue_keys().await
+        in_operation(
+            tracing::debug_span!("dsql.list_versioned_backlog_queue_keys"),
+            async move { self.do_list_versioned_backlog_queue_keys().await },
+        )
+        .await
     }
 
     async fn list_due_timers(&self, now: OffsetDateTime, limit: usize) -> Result<Vec<DueTimer>> {
-        self.do_list_due_timers(now, limit).await
+        in_operation(tracing::debug_span!("dsql.list_due_timers"), async move {
+            self.do_list_due_timers(now, limit).await
+        })
+        .await
     }
 
-    async fn list_dispatchable_workflow_tasks_for_shard(
+    async fn list_recovery_candidates_for_shard(
         &self,
         shard_id: ShardId,
+        cursor: Option<&RecoveryCursor>,
         limit: usize,
-    ) -> Result<Vec<DispatchableWorkflowTask>> {
-        self.do_list_dispatchable_workflow_tasks_for_shard(shard_id, limit)
-            .await
+    ) -> Result<RecoveryPage> {
+        in_operation(
+            tracing::debug_span!("dsql.list_recovery_candidates_for_shard"),
+            async move {
+                self.do_list_recovery_candidates_for_shard(shard_id, cursor, limit)
+                    .await
+            },
+        )
+        .await
     }
 
     async fn list_due_dispatchable_activity_tasks_for_shard(
         &self,
         shard_id: ShardId,
         now: OffsetDateTime,
+        after: Option<&DueActivityDispatch>,
         limit: usize,
     ) -> Result<Vec<DueActivityDispatch>> {
-        self.do_list_due_dispatchable_activity_tasks_for_shard(shard_id, now, limit)
-            .await
+        in_operation(
+            tracing::debug_span!("dsql.list_due_dispatchable_activity_tasks_for_shard"),
+            async move {
+                self.do_list_due_dispatchable_activity_tasks_for_shard(shard_id, now, after, limit)
+                    .await
+            },
+        )
+        .await
     }
 
     async fn list_due_timers_for_shard(
         &self,
         shard_id: ShardId,
         now: OffsetDateTime,
+        after: Option<&DueTimer>,
         limit: usize,
     ) -> Result<Vec<DueTimer>> {
-        self.do_list_due_timers_for_shard(shard_id, now, limit)
-            .await
+        in_operation(
+            tracing::debug_span!("dsql.list_due_timers_for_shard"),
+            async move {
+                self.do_list_due_timers_for_shard(shard_id, now, after, limit)
+                    .await
+            },
+        )
+        .await
     }
 
-    async fn list_runs_with_workflow_timeouts_for_shard(
+    async fn delete_due_timer_if_matches(
         &self,
-        shard_id: ShardId,
-        limit: usize,
-    ) -> Result<Vec<WorkflowTimeoutSweepEntry>> {
-        self.do_list_runs_with_workflow_timeouts_for_shard(shard_id, limit)
-            .await
-    }
-
-    async fn list_started_workflow_tasks_for_shard(
-        &self,
-        shard_id: ShardId,
-        limit: usize,
-    ) -> Result<Vec<WftTimeoutSweepEntry>> {
-        self.do_list_started_workflow_tasks_for_shard(shard_id, limit)
-            .await
-    }
-
-    async fn list_open_activities_for_shard(
-        &self,
-        shard_id: ShardId,
-        limit: usize,
-    ) -> Result<Vec<ActivitySweepEntry>> {
-        self.do_list_open_activities_for_shard(shard_id, limit)
-            .await
-    }
-
-    async fn list_pending_nexus_operations_for_shard(
-        &self,
-        shard_id: ShardId,
-        limit: usize,
-    ) -> Result<Vec<NexusSweepEntry>> {
-        self.do_list_pending_nexus_operations_for_shard(shard_id, limit)
-            .await
-    }
-
-    async fn list_reconstructible_nexus_deliveries_for_shard(
-        &self,
-        shard_id: ShardId,
-        now: OffsetDateTime,
-        limit: usize,
-    ) -> Result<Vec<ReconstructibleNexusDelivery>> {
-        self.do_list_reconstructible_nexus_deliveries_for_shard(shard_id, now, limit)
-            .await
-    }
-
-    async fn list_runs_with_pending_completion_callbacks_for_shard(
-        &self,
-        shard_id: ShardId,
-        limit: usize,
-    ) -> Result<Vec<CompletionCallbackSweepEntry>> {
-        self.do_list_runs_with_pending_completion_callbacks_for_shard(shard_id, limit)
-            .await
+        timer: &DueTimer,
+        reason: crate::StaleTimer,
+    ) -> Result<bool> {
+        in_operation(
+            tracing::debug_span!("dsql.delete_due_timer_if_matches"),
+            async move { self.do_delete_due_timer_if_matches(timer, reason).await },
+        )
+        .await
     }
 }
 
@@ -764,14 +1571,60 @@ pub(crate) fn epoch_from_sql(value: i64) -> Result<ShardEpoch> {
     )?))
 }
 
-fn should_check_epoch(epoch: ShardEpoch) -> bool {
-    // `ShardEpoch::ZERO` is reserved for tests and unfenced local flows. Real
-    // DSQL commit paths should pass a lease epoch obtained from the controller.
-    epoch != ShardEpoch::ZERO
+/// The fence read (`bundle-lease-fence`): the execution home's lease, read
+/// `FOR KEY SHARE` as the first statement of a write's transaction. A takeover
+/// or a release writes the lease's epoch, a key column through
+/// `idx_shard_lease_epoch`, so DSQL commits at most one of the two
+/// transactions; a renewal or a refresh writes no key column and conflicts with
+/// neither.
+pub(super) const FENCE_READ: &str =
+    "SELECT owner, epoch FROM shard_lease WHERE shard_id = $1 FOR KEY SHARE";
+
+/// Whether the error is a lost fence, which no caller retries.
+fn is_lease_fence_lost(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<LeaseFenceLost>().is_some()
+}
+
+impl DsqlRunRepository {
+    /// Read the lease of a fenced write in `tx`, and return its loss when the
+    /// lease no longer names the fence's owner at its epoch; the caller then
+    /// rolls `tx` back and fails with it. An unfenced write reads nothing.
+    pub(super) async fn check_fence(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        fence: &WriteFence,
+        run_key: RunKey,
+    ) -> Result<Option<LeaseFenceLost>> {
+        let WriteFence::Lease(fence) = fence else {
+            return Ok(None);
+        };
+        let row = sqlx::query_as::<_, (Option<String>, i64)>(FENCE_READ)
+            .bind(Self::shard_id_to_uuid(fence.home))
+            .fetch_optional(&mut **tx)
+            .await?;
+        let found = row
+            .map(|(owner, epoch)| epoch_from_sql(epoch).map(|epoch| (owner, epoch)))
+            .transpose()?;
+        if let Some((Some(owner), epoch)) = &found
+            && *owner == fence.owner
+            && *epoch == fence.epoch
+        {
+            #[cfg(all(test, feature = "dsql-integration"))]
+            pause_point::reached(pause_point::PauseKey::Write(run_key)).await;
+            #[cfg(not(all(test, feature = "dsql-integration")))]
+            let _ = run_key;
+            return Ok(None);
+        }
+        Ok(Some(LeaseFenceLost {
+            home: fence.home,
+            epoch: fence.epoch,
+            found: found.map(|(owner, epoch)| (owner.unwrap_or_default(), epoch)),
+        }))
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::WriteFence;
     use std::{
         borrow::Cow,
         error::Error,
@@ -784,9 +1637,7 @@ mod tests {
     use proptest::prelude::*;
     use time::{Duration, OffsetDateTime};
     use tokeira_kernel::{
-        ActivityState, HistoryEvent, HistoryEventKind, PendingNexusOperation, PendingWorkflowTask,
-        TimerState, Transition, VersioningBehavior, WorkerDeploymentVersionRef, WorkflowState,
-        WorkflowVersioningInfo,
+        HistoryEvent, HistoryEventKind, PendingWorkflowTask, TimerState, Transition, WorkflowState,
     };
     use tokeira_types::{
         ArchetypeId, BuildId, DeploymentId, ExecutionRef, ExecutionStatus, LogicalTaskSeq, Memo,
@@ -796,13 +1647,10 @@ mod tests {
     };
 
     use super::{
-        ActivityDispatchRow, DEFAULT_HISTORY_PAGE_SIZE, DsqlConnectionAcquirer, DsqlRunRepository,
-        RenewDecision, activity_dispatch_from_row, classify_connection_error, classify_outcome,
-        collect_activity_sweep_entries, collect_dispatchable_workflow_tasks,
-        collect_nexus_sweep_entries, collect_reconstructible_nexus_deliveries,
-        collect_started_workflow_task_entries, collect_workflow_timeout_entries, decide_renew,
-        dispatchable_workflow_task, effective_history_limit, epoch_from_sql, epoch_to_sql,
-        extract_sqlstate, interpret_acquire, partition_for, should_check_epoch,
+        ActivityDispatchRow, DsqlConnectionAcquirer, DsqlRunRepository, RenewDecision,
+        activity_dispatch_from_row, classify_connection_error, classify_outcome,
+        collect_dispatchable_workflow_tasks, decide_renew, dispatchable_workflow_task,
+        epoch_from_sql, epoch_to_sql, extract_sqlstate, interpret_acquire, partition_for,
     };
     use crate::{
         BacklogPayload, CurrentExecutionConflictPolicy, DbClass, LeaseOutcome, LeaseRepository,
@@ -829,16 +1677,6 @@ mod tests {
             let partition_id = partition_for(run_key, partition_count);
 
             prop_assert!(partition_id < partition_count);
-        }
-
-        #[test]
-        fn read_history_effective_limit_preserves_finite_limits(limit in 0usize..10_000) {
-            prop_assert_eq!(effective_history_limit(limit), limit);
-        }
-
-        #[test]
-        fn read_history_legacy_unbounded_limit_uses_default_page_size(_seed in any::<u64>()) {
-            prop_assert_eq!(effective_history_limit(usize::MAX), DEFAULT_HISTORY_PAGE_SIZE);
         }
 
         #[test]
@@ -1020,7 +1858,6 @@ mod tests {
             let run_key = RunKey(uuid::Uuid::from_u128(seed as u128));
             let workflow_state = sample_state(run_key);
             let history_events = vec![sample_history_event(seed as i64)];
-            let activity_state = sample_activity_state(seed);
             let timer_state = sample_timer_state(seed);
             let projection_context = sample_projection_context(&workflow_state);
 
@@ -1040,10 +1877,6 @@ mod tests {
                 )
                 .unwrap(),
                 history_events
-            );
-            prop_assert_eq!(
-                codec::decode_activity_state(&codec::encode_activity_state(&activity_state).unwrap()).unwrap(),
-                activity_state
             );
             prop_assert_eq!(
                 codec::decode_timer_state(&codec::encode_timer_state(&timer_state).unwrap()).unwrap(),
@@ -1091,10 +1924,7 @@ mod tests {
                 encoded_workflow_row(sample_state(RunKey::new())),
                 encoded_workflow_row(sample_state(RunKey::new())),
             ];
-            prop_assert!(collect_dispatchable_workflow_tasks(rows.clone(), None, limit).unwrap().len() <= limit);
-            prop_assert!(collect_workflow_timeout_entries(rows.clone(), limit).unwrap().len() <= limit);
-            prop_assert!(collect_started_workflow_task_entries(rows.clone(), limit).unwrap().len() <= limit);
-            prop_assert!(collect_nexus_sweep_entries(rows, limit).unwrap().len() <= limit);
+            prop_assert!(collect_dispatchable_workflow_tasks(rows, None, limit).unwrap().len() <= limit);
         }
 
         #[test]
@@ -1257,9 +2087,11 @@ mod tests {
     #[test]
     fn serialization_failure_detection_matches_sqlstate_40001() {
         let retryable = sqlx::Error::Database(Box::new(TestDatabaseError {
+            message: "test database error",
             code: Some("40001"),
         }));
         let other = sqlx::Error::Database(Box::new(TestDatabaseError {
+            message: "test database error",
             code: Some("23505"),
         }));
 
@@ -1273,6 +2105,7 @@ mod tests {
         let generic_error: Result<()> = Err(anyhow!("boom"));
         let serialization_error: Result<()> =
             Err(sqlx::Error::Database(Box::new(TestDatabaseError {
+                message: "test database error",
                 code: Some("40001"),
             }))
             .into());
@@ -1285,6 +2118,7 @@ mod tests {
     #[test]
     fn sqlstate_extraction_returns_database_error_code() {
         let error = anyhow!(sqlx::Error::Database(Box::new(TestDatabaseError {
+            message: "test database error",
             code: Some("23505"),
         })));
 
@@ -1306,10 +2140,13 @@ mod tests {
         assert_eq!(classify_connection_error(&refused), Some("refused"));
     }
 
+    // Feature: bundle-lease-fence, Property 1: No stale owner commits
     #[test]
-    fn zero_epoch_bypasses_fence_check() {
-        assert!(!should_check_epoch(tokeira_types::ShardEpoch::ZERO));
-        assert!(should_check_epoch(tokeira_types::ShardEpoch(1)));
+    fn the_fence_read_is_a_key_share_read_of_the_lease() {
+        assert_eq!(
+            super::FENCE_READ,
+            "SELECT owner, epoch FROM shard_lease WHERE shard_id = $1 FOR KEY SHARE"
+        );
     }
 
     #[test]
@@ -1344,6 +2181,45 @@ mod tests {
         );
     }
 
+    /// The hot-state upsert stores the recovery flag on insert and on update, in
+    /// the one statement that writes the row (recovery-index Requirement 1).
+    #[test]
+    fn workflow_hot_upsert_writes_the_recovery_flag() {
+        let sql = super::commit::WORKFLOW_HOT_UPSERT_SQL;
+        let (insert, update) = sql.split_once("ON CONFLICT").expect("upsert");
+        assert!(insert.contains("recovery_needed"));
+        assert!(insert.contains("$8"));
+        assert!(update.contains("recovery_needed = EXCLUDED.recovery_needed"));
+        assert_eq!(sql.matches(';').count(), 0);
+    }
+
+    /// The hot-state upsert writes the state's count on insert and on update, so a
+    /// state that shrinks to the part size clears it (`large-value-parts`).
+    #[test]
+    fn workflow_hot_upsert_writes_the_state_count() {
+        let sql = super::commit::WORKFLOW_HOT_UPSERT_SQL;
+        let (insert, update) = sql.split_once("ON CONFLICT").expect("upsert");
+        assert!(insert.contains("state_parts"));
+        assert!(insert.contains("$9"));
+        assert!(update.contains("state_parts = EXCLUDED.state_parts"));
+    }
+
+    /// The hot-state upsert writes the derived-row record and its stamp on
+    /// insert and on update, so every commit's record replaces the last one and
+    /// costs no statement (`dsql-derived-row-record`).
+    #[test]
+    fn workflow_hot_upsert_writes_the_derived_record() {
+        let sql = super::commit::WORKFLOW_HOT_UPSERT_SQL;
+        let (insert, update) = sql.split_once("ON CONFLICT").expect("upsert");
+        assert!(insert.contains("derived_kinds, derived_kinds_seq"));
+        assert!(insert.contains("$10, $11"));
+        assert!(update.contains("derived_kinds = EXCLUDED.derived_kinds"));
+        assert!(update.contains("derived_kinds_seq = EXCLUDED.derived_kinds_seq"));
+        let lock = super::commit::LOCK_HOT_SQL;
+        assert!(lock.contains("derived_kinds, derived_kinds_seq"));
+        assert!(lock.ends_with("FOR UPDATE"));
+    }
+
     #[test]
     fn workflow_dispatch_collects_only_scheduled_unstarted_tasks() {
         let run_key = RunKey::new();
@@ -1372,121 +2248,9 @@ mod tests {
     }
 
     #[test]
-    fn workflow_timeout_collects_only_open_runs_with_timeouts() {
-        let run_key = RunKey::new();
-        let mut eligible = sample_state(run_key);
-        eligible.workflow_run_timeout = Some(Duration::seconds(60));
-        let mut no_timeout = sample_state(RunKey::new());
-        no_timeout.workflow_run_timeout = None;
-        no_timeout.workflow_execution_timeout = None;
-        let mut closed = sample_state(RunKey::new());
-        closed.status = ExecutionStatus::Completed;
-        closed.workflow_run_timeout = Some(Duration::seconds(60));
-
-        let entries = collect_workflow_timeout_entries(
-            vec![
-                encoded_workflow_row(no_timeout),
-                encoded_workflow_row(closed),
-                encoded_workflow_row(eligible.clone()),
-            ],
-            10,
-        )
-        .unwrap();
-
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].run_key, run_key);
-        assert_eq!(
-            entries[0].workflow_run_timeout,
-            eligible.workflow_run_timeout
-        );
-    }
-
-    #[test]
-    fn started_wft_collects_only_started_pending_tasks() {
-        let run_key = RunKey::new();
-        let mut started = sample_state(run_key);
-        if let Some(task) = started.pending_workflow_task.as_mut() {
-            task.started_event_id = Some(10);
-            task.started_at = Some(fixed_now());
-        }
-        let scheduled = sample_state(RunKey::new());
-
-        let entries = collect_started_workflow_task_entries(
-            vec![
-                encoded_workflow_row(scheduled),
-                encoded_workflow_row(started.clone()),
-            ],
-            10,
-        )
-        .unwrap();
-
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].run_key, run_key);
-        assert_eq!(entries[0].started_event_id, 10);
-    }
-
-    #[test]
-    fn nexus_collect_applies_total_limit_across_runs() {
-        let mut first = sample_state(RunKey::new());
-        first
-            .pending_nexus_operations
-            .insert("op-1".to_owned(), sample_nexus_operation("op-1", true));
-        first
-            .pending_nexus_operations
-            .insert("op-2".to_owned(), sample_nexus_operation("op-2", false));
-        let mut second = sample_state(RunKey::new());
-        second
-            .pending_nexus_operations
-            .insert("op-3".to_owned(), sample_nexus_operation("op-3", true));
-
-        let entries = collect_nexus_sweep_entries(
-            vec![encoded_workflow_row(first), encoded_workflow_row(second)],
-            1,
-        )
-        .unwrap();
-
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].operation_id, "op-1");
-    }
-
-    #[test]
-    fn nexus_compute_recovery_uses_committed_version_and_due_state() {
-        let mut state = sample_state(RunKey::new());
-        state.versioning_info = Some(WorkflowVersioningInfo {
-            behavior: VersioningBehavior::Pinned,
-            deployment_version: Some(WorkerDeploymentVersionRef {
-                deployment_name: "deployment".to_owned(),
-                build_id: "build".to_owned(),
-            }),
-            ..WorkflowVersioningInfo::default()
-        });
-        state
-            .pending_nexus_operations
-            .insert("ready".to_owned(), sample_nexus_operation("ready", false));
-        let mut backing_off = sample_nexus_operation("later", false);
-        backing_off.next_attempt_at = Some(fixed_now() + Duration::minutes(1));
-        state
-            .pending_nexus_operations
-            .insert("later".to_owned(), backing_off);
-
-        let entries = collect_reconstructible_nexus_deliveries(
-            vec![encoded_workflow_row(state)],
-            fixed_now(),
-            10,
-        )
-        .unwrap();
-
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].operation_id, "ready");
-        assert_eq!(entries[0].version.deployment_name, "deployment");
-        assert_eq!(entries[0].version.build_id, "build");
-    }
-
-    #[test]
     fn activity_dispatch_row_preserves_field_fidelity() {
         let run_key = RunKey::new();
         let namespace_id = NamespaceId::new();
-        let payloads = Payloads::default();
         let row: ActivityDispatchRow = (
             run_key.0,
             "activity".to_owned(),
@@ -1499,7 +2263,6 @@ mod tests {
             3,
             17,
             5,
-            codec::encode_payloads(&payloads).unwrap(),
             None,
             OffsetDateTime::from_unix_timestamp(1_700_000_777).unwrap(),
         );
@@ -1513,7 +2276,6 @@ mod tests {
 
         assert_eq!(task.run_key, run_key);
         assert_eq!(task.activity_id, "activity");
-        assert_eq!(task.input, payloads);
         assert_eq!(task.schedule_event_id, 42);
         assert_eq!(task.attempt, 3);
         assert_eq!(task.dispatch_revision, 17);
@@ -1525,39 +2287,6 @@ mod tests {
             Some(DeploymentId("deployment".to_owned()))
         );
         assert_eq!(task.queue.build_id, Some(BuildId("build".to_owned())));
-    }
-
-    #[test]
-    fn activity_sweep_mapping_preserves_state_fields() {
-        let run_key = RunKey::new();
-        let activity = sample_activity_state(7);
-
-        let entries = collect_activity_sweep_entries(vec![(
-            run_key.0,
-            codec::encode_activity_state(&activity).unwrap(),
-        )])
-        .unwrap();
-
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].run_key, run_key);
-        assert_eq!(entries[0].activity_id, activity.activity_id);
-        assert_eq!(entries[0].schedule_event_id, activity.schedule_event_id);
-        assert_eq!(entries[0].attempt, activity.attempt);
-        assert_eq!(entries[0].original_scheduled_at, activity.scheduled_at);
-        assert_eq!(entries[0].started_at, activity.started_at);
-        assert_eq!(
-            entries[0].schedule_to_close_timeout,
-            activity.schedule_to_close_timeout
-        );
-        assert_eq!(
-            entries[0].schedule_to_start_timeout,
-            activity.schedule_to_start_timeout
-        );
-        assert_eq!(
-            entries[0].start_to_close_timeout,
-            activity.start_to_close_timeout
-        );
-        assert_eq!(entries[0].heartbeat_timeout, activity.heartbeat_timeout);
     }
 
     #[tokio::test]
@@ -1602,14 +2331,10 @@ mod tests {
         let run_key = RunKey::new();
 
         let _ = repo
-            .commit_transition(
-                run_key,
-                sample_transition(run_key),
-                tokeira_types::ShardEpoch::ZERO,
-            )
+            .commit_transition(run_key, sample_transition(run_key), WriteFence::Unfenced)
             .await;
         let _ = repo
-            .materialize_reset_successor(run_key, 1, RunId::new())
+            .materialize_reset_successor(run_key, 1, RunId::new(), None, WriteFence::Unfenced)
             .await;
 
         assert_eq!(recorder.classes(), vec![DbClass::Commit, DbClass::Commit]);
@@ -1637,6 +2362,28 @@ mod tests {
             .await;
 
         assert_eq!(recorder.classes(), vec![DbClass::Control, DbClass::Control]);
+    }
+
+    #[test]
+    fn read_history_fetches_batches_a_page_at_a_time() {
+        let sql = super::load::READ_HISTORY_BATCHES_SQL;
+        assert!(sql.contains("ORDER BY first_event_id ASC"));
+        assert!(sql.trim_end().ends_with("LIMIT $3"));
+    }
+
+    #[test]
+    fn history_reads_check_preparation_once_per_statement() {
+        for sql in [
+            super::load::READ_HISTORY_BATCHES_SQL,
+            super::load::READ_HISTORY_EVENT_BATCH_SQL,
+            super::load::READ_ALL_HISTORY_BATCHES_SQL,
+        ] {
+            assert!(
+                sql.contains("WHERE target_run_key = $1 AND phase < 4"),
+                "{sql}"
+            );
+            assert!(!sql.contains("history_batch.run_key"), "{sql}");
+        }
     }
 
     #[tokio::test]
@@ -1682,43 +2429,13 @@ mod tests {
                 .is_empty()
         );
         assert!(
-            repo.list_dispatchable_workflow_tasks_for_shard(shard_id, 0)
+            repo.list_due_dispatchable_activity_tasks_for_shard(shard_id, fixed_now(), None, 0)
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            repo.list_due_dispatchable_activity_tasks_for_shard(shard_id, fixed_now(), 0)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            repo.list_due_timers_for_shard(shard_id, fixed_now(), 0)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            repo.list_runs_with_workflow_timeouts_for_shard(shard_id, 0)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            repo.list_started_workflow_tasks_for_shard(shard_id, 0)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            repo.list_open_activities_for_shard(shard_id, 0)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            repo.list_pending_nexus_operations_for_shard(shard_id, 0)
+            repo.list_due_timers_for_shard(shard_id, fixed_now(), None, 0)
                 .await
                 .unwrap()
                 .is_empty()
@@ -1756,6 +2473,59 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn pair_commit_future_is_no_larger_than_single_commit() {
+        let recorder = Arc::new(RecordingAcquirer::default());
+        let repo = test_repo(recorder.clone());
+        let closing = sample_transition(RunKey::new());
+        let successor = sample_transition(RunKey::new());
+        let single = repo.do_commit_transition(
+            closing.next_state.run_key,
+            closing.clone(),
+            WriteFence::Unfenced,
+        );
+        let single_bytes = std::mem::size_of_val(&single);
+        drop(single);
+        let pair = repo.do_commit_transition_pair(
+            closing.next_state.run_key,
+            closing.clone(),
+            successor.next_state.run_key,
+            successor.clone(),
+            None,
+            WriteFence::Unfenced,
+        );
+        let pair_bytes = std::mem::size_of_val(&pair);
+        drop(pair);
+        assert!(
+            pair_bytes <= single_bytes,
+            "pair implementation future ({pair_bytes} bytes) exceeds single commit ({single_bytes} bytes)"
+        );
+
+        // async_trait already returns a box: measure its allocation, not the
+        // pointer. Constructing these futures must not poll or acquire a connection.
+        let single = repo.commit_transition(
+            closing.next_state.run_key,
+            closing.clone(),
+            WriteFence::Unfenced,
+        );
+        let single_bytes = std::mem::size_of_val(single.as_ref().get_ref());
+        drop(single);
+        let pair = repo.commit_transition_pair(
+            closing.next_state.run_key,
+            closing,
+            successor.next_state.run_key,
+            successor,
+            WriteFence::Unfenced,
+        );
+        let pair_bytes = std::mem::size_of_val(pair.as_ref().get_ref());
+        drop(pair);
+        assert!(
+            pair_bytes <= single_bytes,
+            "pair trait future ({pair_bytes} bytes) exceeds single commit ({single_bytes} bytes)"
+        );
+        assert!(recorder.classes().is_empty());
+    }
+
     fn fixed_now() -> OffsetDateTime {
         OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap()
     }
@@ -1767,25 +2537,28 @@ mod tests {
         )
     }
 
-    fn sample_nexus_operation(operation_id: &str, with_timeout: bool) -> PendingNexusOperation {
-        PendingNexusOperation {
-            operation_id: operation_id.to_owned(),
-            scheduled_event_id: 42,
-            endpoint: "endpoint".to_owned(),
-            service: "service".to_owned(),
-            operation: "operation".to_owned(),
-            schedule_to_close_timeout: with_timeout.then_some(Duration::seconds(30)),
-            schedule_to_start_timeout: None,
-            start_to_close_timeout: None,
-            scheduled_at: fixed_now(),
-            started: false,
-            started_at: None,
-            attempt: 0,
-            last_attempt_failure: None,
-            next_attempt_at: None,
-            operation_token: String::new(),
-            input: Default::default(),
-            cancellation: None,
+    proptest! {
+        // A commit skips its parent-reference read only for a run that can
+        // never want a reference; were the two to disagree, a child's
+        // reference would never be written.
+        #[test]
+        fn a_run_that_cannot_hold_a_parent_reference_never_wants_one(
+            parent_workflow in proptest::option::of("[a-z]{1,8}"),
+            parent_run in any::<Option<[u8; 16]>>(),
+            parent_namespace in any::<Option<[u8; 16]>>(),
+            keep in any::<bool>(),
+        ) {
+            let mut state = sample_state(RunKey::new());
+            state.parent_workflow_id = parent_workflow.map(WorkflowId);
+            state.parent_run_key = parent_run.map(|bytes| RunKey(uuid::Uuid::from_bytes(bytes)));
+            state.parent_namespace_id =
+                parent_namespace.map(|bytes| NamespaceId(uuid::Uuid::from_bytes(bytes)));
+            let desired = super::outbound::desired_parent_reference(&state, keep);
+            if !super::outbound::may_hold_parent_reference(&state) {
+                prop_assert_eq!(desired, None);
+            } else {
+                prop_assert_eq!(desired.is_some(), keep);
+            }
         }
     }
 
@@ -1799,12 +2572,19 @@ mod tests {
             activity_ops: Default::default(),
             timer_ops: Default::default(),
             dispatch_ops: Default::default(),
+            events_numbered_at_close: 0,
+            workflow_task_heartbeat_timed_out: false,
+            growth_limits: None,
         }
     }
 
     fn sample_state(run_key: RunKey) -> WorkflowState {
         WorkflowState {
+            activity_start_receipts: std::collections::BTreeMap::new(),
+            used_worker_deployment_versions: Some(Vec::new()),
             completed_update_count: 0,
+            signal_count: 0,
+            outbound: Some(Default::default()),
             run_key,
             namespace_id: NamespaceId::new(),
             workflow_id: WorkflowId("workflow".to_owned()),
@@ -1820,6 +2600,7 @@ mod tests {
             external_payload_size_bytes: 0,
             next_workflow_task_seq: LogicalTaskSeq(1),
             pending_workflow_task: Some(PendingWorkflowTask {
+                original_scheduled_at: None,
                 advice: Default::default(),
                 task_type: tokeira_kernel::WorkflowTaskType::Normal,
                 schedule_to_start_deadline: None,
@@ -1867,6 +2648,8 @@ mod tests {
             pending_external_cancels: Default::default(),
             pending_updates: Default::default(),
             admitted_updates: Default::default(),
+            history_admitted_updates: Default::default(),
+            completed_updates: Default::default(),
             pending_nexus_operations: Default::default(),
             versioning_info: None,
             worker_deployment_name: None,
@@ -1898,40 +2681,6 @@ mod tests {
                 request_id: format!("request-{event_id}"),
                 identity: Some("tester".to_owned()),
             },
-        }
-    }
-
-    fn sample_activity_state(seed: u64) -> ActivityState {
-        ActivityState {
-            last_attempt_complete_time: None,
-            cancel_requested: false,
-            activity_reset: false,
-            reset_heartbeats: false,
-            started_identity: None,
-            retry_last_worker_identity: None,
-            activity_id: format!("activity-{seed}"),
-            activity_type: "activity-type".to_owned(),
-            schedule_event_id: i64::try_from(seed).unwrap(),
-            task_queue: TaskQueueName("activity-queue".to_owned()),
-            deployment: None,
-            build_id: None,
-            priority: None,
-            input: Payloads::default(),
-            header: None,
-            last_failure: None,
-            heartbeat_details: None,
-            attempt: 1,
-            retry_policy: None,
-            schedule_to_close_timeout: Some(Duration::seconds(30)),
-            schedule_to_start_timeout: Some(Duration::seconds(10)),
-            start_to_close_timeout: Some(Duration::seconds(20)),
-            heartbeat_timeout: Some(Duration::seconds(5)),
-            scheduled_at: fixed_now(),
-            current_attempt_scheduled_at: None,
-            started_at: None,
-            started_event_id: None,
-            pause_info: None,
-            stamp: seed,
         }
     }
 
@@ -1986,13 +2735,14 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct TestDatabaseError {
-        code: Option<&'static str>,
+    pub(super) struct TestDatabaseError {
+        pub(super) message: &'static str,
+        pub(super) code: Option<&'static str>,
     }
 
     impl fmt::Display for TestDatabaseError {
         fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("test database error")
+            formatter.write_str(self.message)
         }
     }
 
@@ -2000,7 +2750,7 @@ mod tests {
 
     impl sqlx::error::DatabaseError for TestDatabaseError {
         fn message(&self) -> &str {
-            "test database error"
+            self.message
         }
 
         fn code(&self) -> Option<Cow<'_, str>> {

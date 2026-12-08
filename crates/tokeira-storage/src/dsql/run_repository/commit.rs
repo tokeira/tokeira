@@ -1,18 +1,43 @@
-use super::*;
+//! Fenced per-run commits: validate, prepare a local state/image pair, then persist it.
+//! Projection preparation precedes growth accounting and every write; only a successful
+//! transaction returns the folded state to the caller's cache.
+
+use super::{
+    derived_record::{DerivedKinds, may_hold},
+    run_value_parts::{self, OnConflict, RunValueKind, STATE_VALUE_KEY},
+    *,
+};
+use crate::{
+    ProjectionImageKey,
+    dsql::{
+        projection_image_parts,
+        value_parts::{self, Split},
+    },
+};
 
 impl DsqlRunRepository {
     pub(super) async fn do_commit_transition(
         &self,
         run_key: RunKey,
         transition: Transition,
-        epoch: ShardEpoch,
+        fence: WriteFence,
+    ) -> Result<CommitResult> {
+        Box::pin(self.do_commit_guarded(run_key, transition, None, fence)).await
+    }
+
+    pub(super) async fn do_commit_guarded(
+        &self,
+        run_key: RunKey,
+        transition: Transition,
+        guard: Option<(crate::DeliveryGuard, WriteFence)>,
+        fence: WriteFence,
     ) -> Result<CommitResult> {
         let shard_id = self.shard_for_run_key(run_key);
         let span = tracing::info_span!(
             "dsql.commit_transition",
             run_key = %run_key.0,
             expected_seq = transition.expected_seq.0,
-            epoch = epoch.0,
+            epoch = fence.epoch().0,
             tokeira.storage_operation = "commit_transition",
             tokeira.dsql_class = "commit",
             tokeira.shard_id = shard_id.0,
@@ -23,13 +48,13 @@ impl DsqlRunRepository {
                 // transaction. This prevents mid-transaction failures from overflow on
                 // values that are structurally u64 but stored as BIGINT (i64) in DSQL.
                 convert::i64_from_u64(transition.next_state.transition_seq.0, "transition_seq")?;
-                if should_check_epoch(epoch) {
-                    convert::i64_from_u64(epoch.0, "caller shard epoch")?;
+                if let WriteFence::Lease(fence) = &fence {
+                    epoch_to_sql(fence.epoch)?;
                 }
 
                 let mut permit = self.director.acquire(DbClass::Commit).await?;
-                let mut tx = permit.connection()?.begin().await?;
-                let state = transition.next_state.clone();
+                let mut tx = permit.begin().await?;
+                let mut state = transition.next_state.clone();
                 let shard_id = tokeira_types::execution_home_bundle(
                     state.namespace_id.0.as_bytes(),
                     state.workflow_id.0.as_bytes(),
@@ -39,59 +64,48 @@ impl DsqlRunRepository {
                 // runtime ShardOwner. A mismatch here would make leases and rows
                 // disagree about execution-home ownership.
 
-                if should_check_epoch(epoch) {
-                    // Epoch fencing ties a commit to the lane/shard lease that produced
-                    // it. A stale owner must fail before reading or writing run state.
-                    let row = sqlx::query_as::<_, (i64,)>(
-                        "SELECT epoch FROM shard_lease WHERE shard_id = $1",
-                    )
-                    .bind(Self::shard_id_to_uuid(shard_id))
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                    let Some((durable_epoch,)) = row else {
-                        tx.rollback().await?;
-                        return Ok(CommitResult::Conflict {
-                            reason: format!(
-                                "no active lease for shard {:?} at epoch {:?}",
-                                shard_id, epoch
-                            ),
-                        });
-                    };
-                    if durable_epoch != convert::i64_from_u64(epoch.0, "caller shard epoch")? {
-                        tx.rollback().await?;
-                        return Ok(CommitResult::Conflict {
-                            reason: format!(
-                                "stale shard epoch {:?} for shard {:?}; current {}",
-                                epoch, shard_id, durable_epoch
-                            ),
-                        });
-                    }
+                fence.ensure_home(shard_id)?;
+                // The fence read is the transaction's first statement: a node
+                // that has lost the home fails before reading or writing run
+                // state (`bundle-lease-fence`).
+                if let Some(lost) = Self::check_fence(&mut tx, &fence, run_key).await? {
+                    tx.rollback().await?;
+                    return Err(lost.into());
                 }
+
+                if let Some((guard, source_fence)) = &guard { super::outbound::validate_guard(&mut tx, *guard, source_fence, self.shard_count, &state).await?; }
 
                 let started = Instant::now();
                 // The History Size is read under the same FOR UPDATE lock as the
                 // OCC fence, so the value added to in this transaction is the one
                 // the previous committed transition wrote (Requirement 1.2). A
-                // NULL column is a row written before V068 and reads as zero.
-                let row = sqlx::query_as::<_, (i64, Option<i64>)>(
-                    "SELECT transition_seq, history_size_bytes FROM workflow_hot \
-                     WHERE run_key = $1 FOR UPDATE",
-                )
-                .bind(run_key.0)
-                .fetch_optional(&mut *tx)
-                .await?;
+                // NULL column is a row written before V068 and reads as zero. The
+                // stored state's part count comes with them, so the write knows
+                // which parts the new state leaves unused without another
+                // statement (`large-value-parts`), and so does the derived-row
+                // record (`dsql-derived-row-record`).
+                let row = sqlx::query_as::<_, LockedHot>(LOCK_HOT_SQL)
+                    .bind(run_key.0)
+                    .fetch_optional(&mut *tx)
+                    .await?;
                 metrics::record_dsql_statement_duration(
                     "commit_transition",
                     "load_hot",
                     started.elapsed(),
                 );
-                let (current_seq, prior_history_size_bytes) = match row {
-                    Some((seq, history_size_bytes)) => (
-                        TransitionSeq(convert::u64_from_i64(seq, "workflow_hot.transition_seq")?),
-                        history_size_bytes.unwrap_or(0),
-                    ),
-                    None => (TransitionSeq::ZERO, 0),
-                };
+                let (current_seq, prior_history_size_bytes, prior_state_parts, prior_derived) =
+                    match row {
+                        Some((seq, history_size_bytes, state_parts, kinds, kinds_seq)) => (
+                            TransitionSeq(convert::u64_from_i64(
+                                seq,
+                                "workflow_hot.transition_seq",
+                            )?),
+                            history_size_bytes.unwrap_or(0),
+                            state_parts,
+                            super::derived_record::read_record(seq, kinds, kinds_seq),
+                        ),
+                        None => (TransitionSeq::ZERO, 0, None, None),
+                    };
                 // The transition sequence is the per-run OCC fence. We check it inside
                 // the same transaction as the write set so successful commits remain
                 // linearizable for a single run.
@@ -103,6 +117,19 @@ impl DsqlRunRepository {
                             transition.expected_seq, current_seq
                         ),
                     });
+                }
+
+                if transition.is_noop() {
+                    // Commit the locked source/target/fence reads to validate
+                    // the observation. Rewriting a no-op would collide with the
+                    // projection image already stored at this sequence.
+                    return match tx.commit().await {
+                        Ok(()) => Ok(CommitResult::Applied { new_state: state }),
+                        Err(error) if Self::is_serialization_failure(&error) => Ok(CommitResult::Conflict {
+                            reason: "DSQL serialization conflict validating outbound observation".into(),
+                        }),
+                        Err(error) => Err(error.into()),
+                    };
                 }
 
                 for op in &transition.request_dedupe_ops {
@@ -182,16 +209,29 @@ impl DsqlRunRepository {
                     }
                 }
 
+                if transition.expected_seq == TransitionSeq::ZERO {
+                    super::preparation::claim_creation(&mut tx, run_key, run_key.0).await?;
+                }
                 write_transition(
                     &mut tx,
                     run_key,
                     shard_id,
                     self.projection_partition_count,
                     &transition,
-                    &state,
+                    &mut state,
                     prior_history_size_bytes,
+                    prior_state_parts,
+                    prior_derived,
                 )
                 .await?;
+                if let Some(incarnation) = guard.as_ref().and_then(|(guard, _)| guard.operation()) {
+                    for op in &transition.request_dedupe_ops {
+                        let key = Self::request_dedupe_key(state.namespace_id, &state.workflow_id, &op.request_id);
+                        sqlx::query("UPDATE request_dedupe SET outbound_source_run_key=$2,outbound_kind=$3,outbound_initiating_event_id=$4,outbound_requested_event_id=$5,outbound_attempt=$6 WHERE key=$1")
+                            .bind(key).bind(incarnation.key.source_run.0).bind(incarnation.key.kind as i16).bind(incarnation.key.initiating_event)
+                            .bind(incarnation.requested_event).bind(i64::from(incarnation.attempt)).execute(&mut *tx).await?;
+                    }
+                }
                 match tx.commit().await {
                     Ok(()) => {
                         metrics::record_dsql_commit_retries(0);
@@ -223,14 +263,14 @@ impl DsqlRunRepository {
         run_key: RunKey,
         execution_home_bundle: ShardId,
         transition: Transition,
-        epoch: ShardEpoch,
+        fence: WriteFence,
     ) -> Result<CommitResult> {
         let span = tracing::info_span!(
             "dsql.commit_transition_for_bundle",
             run_key = %run_key.0,
             bundle = execution_home_bundle.0,
             expected_seq = transition.expected_seq.0,
-            epoch = epoch.0,
+            epoch = fence.epoch().0,
             tokeira.storage_operation = "commit_transition_for_bundle",
             tokeira.dsql_class = "commit",
             tokeira.bundle_id = execution_home_bundle.0,
@@ -241,47 +281,14 @@ impl DsqlRunRepository {
                 "commit_transition_for_bundle",
                 Some(execution_home_bundle),
                 {
-                if should_check_epoch(epoch) {
-                    // Multi-node/controller-managed deployments keep the
-                    // durable shard_lease fence. Single-node compose passes
-                    // ShardEpoch::ZERO and skips this read because there is no
-                    // takeover actor that can advance the epoch.
-                    convert::i64_from_u64(epoch.0, "caller shard epoch")?;
-                    let mut permit = self.director.acquire(DbClass::Commit).await?;
-                    let mut tx = permit.connection()?.begin().await?;
-                    let row = sqlx::query_as::<_, (i64,)>(
-                        "SELECT epoch FROM shard_lease WHERE shard_id = $1",
-                    )
-                    .bind(Self::shard_id_to_uuid(execution_home_bundle))
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                    let Some((durable_epoch,)) = row else {
-                        tx.rollback().await?;
-                        return Ok(CommitResult::Conflict {
-                            reason: format!(
-                                "no active lease for execution-home bundle {:?} at epoch {:?}",
-                                execution_home_bundle, epoch
-                            ),
-                        });
-                    };
-                    if durable_epoch != convert::i64_from_u64(epoch.0, "caller shard epoch")? {
-                        tx.rollback().await?;
-                        return Ok(CommitResult::Conflict {
-                            reason: format!(
-                                "stale shard epoch {:?} for execution-home bundle {:?}; current {}",
-                                epoch, execution_home_bundle, durable_epoch
-                            ),
-                        });
-                    }
-                    tx.rollback().await?;
-                }
-
-                metrics::increment_dsql_commits_in_flight();
-                let result = self
-                    .commit_transition(run_key, transition, ShardEpoch::ZERO)
-                    .await;
-                metrics::decrement_dsql_commits_in_flight();
-                result
+                    // The fence is read in the commit's own transaction: a check in
+                    // a transaction of its own would leave a takeover room to commit
+                    // in between (`bundle-lease-fence`).
+                    fence.ensure_home(execution_home_bundle)?;
+                    metrics::increment_dsql_commits_in_flight();
+                    let result = self.commit_transition(run_key, transition, fence).await;
+                    metrics::decrement_dsql_commits_in_flight();
+                    result
                 }
             )
         }
@@ -290,14 +297,113 @@ impl DsqlRunRepository {
     }
 }
 
-async fn write_transition(
+/// The statement every commit locks the run's hot row with. Besides the OCC
+/// fence it brings back what the write needs without another statement: the
+/// history size, the state's part count and the derived-row record.
+pub(super) const LOCK_HOT_SQL: &str = "SELECT transition_seq, history_size_bytes, state_parts, \
+     derived_kinds, derived_kinds_seq FROM workflow_hot WHERE run_key = $1 FOR UPDATE";
+
+/// One row of [`LOCK_HOT_SQL`].
+pub(super) type LockedHot = (i64, Option<i64>, Option<i32>, Option<i16>, Option<i64>);
+
+/// `prior_derived` is the record [`LOCK_HOT_SQL`] read, or `None` for a run
+/// whose hot row is absent or whose record is unknown.
+pub(super) async fn write_transition(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     run_key: RunKey,
     shard_id: ShardId,
     projection_partition_count: u32,
     transition: &Transition,
-    state: &WorkflowState,
+    state: &mut WorkflowState,
     prior_history_size_bytes: i64,
+    prior_state_parts: Option<i32>,
+    prior_derived: Option<DerivedKinds>,
+) -> Result<()> {
+    write_transition_mode(
+        tx,
+        run_key,
+        shard_id,
+        projection_partition_count,
+        transition,
+        state,
+        prior_history_size_bytes,
+        prior_state_parts,
+        prior_derived,
+        false,
+        &[],
+    )
+    .await
+}
+
+/// Reserve space for frozen successor intents in the same close transaction.
+pub(super) async fn write_transition_with_intents(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    run_key: RunKey,
+    shard_id: ShardId,
+    projection_partition_count: u32,
+    transition: &Transition,
+    state: &mut WorkflowState,
+    prior_history_size_bytes: i64,
+    prior_state_parts: Option<i32>,
+    prior_derived: Option<DerivedKinds>,
+    extra_intents: &[crate::IntentRow],
+) -> Result<()> {
+    write_transition_mode(
+        tx,
+        run_key,
+        shard_id,
+        projection_partition_count,
+        transition,
+        state,
+        prior_history_size_bytes,
+        prior_state_parts,
+        prior_derived,
+        false,
+        extra_intents,
+    )
+    .await
+}
+
+/// Publish the already-verified staged parts/history/timers of an absent run.
+/// The hot row, dispatch, dedupe, projection and pointer still share this commit.
+/// The run has no hot row, so its record is unknown: staging wrote activity
+/// rows before it, which the commit must read.
+pub(super) async fn write_prepared_transition(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    run_key: RunKey,
+    shard_id: ShardId,
+    projection_partition_count: u32,
+    transition: &Transition,
+    state: &mut WorkflowState,
+) -> Result<()> {
+    write_transition_mode(
+        tx,
+        run_key,
+        shard_id,
+        projection_partition_count,
+        transition,
+        state,
+        0,
+        None,
+        None,
+        true,
+        &[],
+    )
+    .await
+}
+
+async fn write_transition_mode(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    run_key: RunKey,
+    shard_id: ShardId,
+    projection_partition_count: u32,
+    transition: &Transition,
+    state: &mut WorkflowState,
+    prior_history_size_bytes: i64,
+    prior_state_parts: Option<i32>,
+    prior_derived: Option<DerivedKinds>,
+    staged: bool,
+    extra_intents: &[crate::IntentRow],
 ) -> Result<()> {
     if transition.history_events.len() != transition.event_principals.len() {
         bail!(
@@ -306,6 +412,16 @@ async fn write_transition(
             transition.event_principals.len()
         );
     }
+    // Read the prior source before replacing hot state. This is also called by
+    // paired commits, so every publication authors its obligations atomically.
+    let operations_remain = super::outbound::maintain(
+        tx,
+        transition,
+        shard_id,
+        extra_intents,
+        may_hold(prior_derived, DerivedKinds::OPERATIONS),
+    )
+    .await?;
     // The batch is encoded once: the same bytes are inserted and counted, so the
     // History Size is the persisted size by construction (Requirement 1.1).
     let events_data = (!transition.history_events.is_empty())
@@ -317,12 +433,84 @@ async fn write_transition(
             .map(|data| i64::try_from(data.len()).unwrap_or(i64::MAX))
             .unwrap_or(0),
     );
+    // The input clone, encoded hot state, image and Applied result must agree.
+    // No commit-path seed lookup is permitted, even for an existing reset at seq 0.
+    let context = prepare_workflow_projection(state, history_size_bytes)?;
+    let context_data = codec::encode_projection_context(&context)?;
+    // The state is encoded once, to measure and to write.
+    let state_data = codec::encode_workflow_state(state)?;
+    // The growth checks run before the first write, so a refused commit rolls
+    // back with nothing written (`run-growth-limits`).
+    crate::growth::check_commit(
+        run_key,
+        transition,
+        crate::growth::CommitMeasures {
+            prior_history_size: prior_history_size_bytes,
+            measured_state_size: codec::measured_state_len(state_data.len(), state)?,
+            batch_size: events_data.as_ref().map_or(0, Vec::len),
+        },
+    )?;
     // The commit path intentionally writes the hot state first, then derives
     // every side table from the same transition/state pair. History remains the
     // authority; side tables are rebuildable projections that make dispatch and
     // sweep queries efficient.
-    insert_workflow_hot(tx, run_key, shard_id, state, history_size_bytes).await?;
-    if let Some(events_data) = events_data {
+    // A state over the part size goes in parts: its first in the row, the rest
+    // in `run_value_part`, all in this transaction (`large-value-parts`). The
+    // whole state is rewritten, so every part is, and the parts the previous
+    // state used beyond the new count go with it.
+    let state_split = value_parts::split(&state_data);
+    // The record the upsert writes must say what the run holds once this
+    // transaction lands, so both dispatch sets are derived here, from the state
+    // just encoded, before the upsert, and handed to their maintenance below.
+    // Each maintenance makes the stored rows equal its set, so the set alone
+    // says whether rows of that kind remain (`dsql-derived-row-record`).
+    let wanted_workflow = crate::derive_workflow_dispatch(state, shard_id);
+    let wanted_activities = crate::derive_activity_dispatch(state, shard_id)?;
+    let derived = DerivedKinds::after_commit(
+        wanted_workflow.is_some(),
+        !wanted_activities.is_empty(),
+        operations_remain,
+    );
+    insert_workflow_hot(
+        tx,
+        run_key,
+        shard_id,
+        state,
+        &state_split,
+        history_size_bytes,
+        Some((derived, state.transition_seq)),
+    )
+    .await?;
+    if !staged {
+        run_value_parts::write_parts(
+            tx,
+            run_key,
+            RunValueKind::State,
+            STATE_VALUE_KEY,
+            &state_split,
+            OnConflict::Replace,
+        )
+        .await?;
+        if prior_state_parts.unwrap_or(1) > state_split.parts() {
+            run_value_parts::delete_parts_from(
+                tx,
+                run_key,
+                RunValueKind::State,
+                STATE_VALUE_KEY,
+                state_split.parts(),
+            )
+            .await?;
+        }
+    }
+    super::workflow_dispatch::write(
+        tx,
+        state.run_key,
+        shard_id,
+        wanted_workflow.as_ref(),
+        may_hold(prior_derived, DerivedKinds::WORKFLOW_DISPATCH),
+    )
+    .await?;
+    if !staged && let Some(events_data) = events_data {
         insert_history_batch(
             tx,
             run_key,
@@ -351,7 +539,10 @@ async fn write_transition(
                  run_key = EXCLUDED.run_key,
                  run_id = EXCLUDED.run_id,
                  first_seen_transition_seq = EXCLUDED.first_seen_transition_seq,
-                 created_at = EXCLUDED.created_at",
+                 created_at = EXCLUDED.created_at,
+                 outbound_source_run_key = NULL, outbound_kind = NULL,
+                 outbound_initiating_event_id = NULL, outbound_requested_event_id = NULL,
+                 outbound_attempt = NULL",
         )
         .bind(key)
         .bind(state.namespace_id.0)
@@ -363,79 +554,24 @@ async fn write_transition(
         .execute(&mut **tx)
         .await?;
     }
-    for op in &transition.activity_ops {
-        match op {
-            ActivityOp::Upsert(activity) => {
-                upsert_activity(tx, run_key, shard_id, state.namespace_id, activity).await?;
-                // `activity_dispatch` is the durable dispatch source, not
-                // `activity_state`. Started or paused activities must disappear
-                // from dispatch immediately; still-dispatchable upserts only
-                // update an existing row so a paused workflow cannot create a
-                // dispatch row by changing activity options.
-                if activity.started_at.is_some() || activity.pause_info.is_some() {
-                    delete_activity_dispatch(tx, run_key, &activity.activity_id).await?;
-                } else {
-                    update_existing_activity_dispatch(tx, run_key, shard_id, state, activity)
+    super::activity_dispatch::maintain(
+        tx,
+        state.run_key,
+        wanted_activities,
+        may_hold(prior_derived, DerivedKinds::ACTIVITY_DISPATCH),
+    )
+    .await?;
+    if !staged {
+        for op in &transition.timer_ops {
+            match op {
+                TimerOp::Upsert(timer) => upsert_timer(tx, run_key, shard_id, timer).await?,
+                TimerOp::Delete { timer_id } => {
+                    sqlx::query("DELETE FROM timer_bucket WHERE run_key = $1 AND timer_id = $2")
+                        .bind(run_key.0)
+                        .bind(timer_id)
+                        .execute(&mut **tx)
                         .await?;
                 }
-            }
-            ActivityOp::Delete { activity_id } => {
-                sqlx::query("DELETE FROM activity_state WHERE run_key = $1 AND activity_id = $2")
-                    .bind(run_key.0)
-                    .bind(activity_id)
-                    .execute(&mut **tx)
-                    .await?;
-                delete_activity_dispatch(tx, run_key, activity_id).await?;
-            }
-        }
-    }
-    for op in &transition.dispatch_ops {
-        if let DispatchOp::EnqueueActivityTask {
-            queue,
-            activity_id,
-            input,
-            schedule_event_id,
-            attempt,
-            dispatch_revision,
-            stamp,
-            dispatch_at,
-            priority,
-            ..
-        } = op
-        {
-            // Enqueue is the only path that creates a dispatch row. Re-enqueue
-            // after retry/reset/unpause is idempotent via ON CONFLICT.
-            upsert_activity_dispatch_from_dispatch_op(
-                tx,
-                run_key,
-                shard_id,
-                queue,
-                activity_id,
-                input,
-                *schedule_event_id,
-                *attempt,
-                *dispatch_revision,
-                *stamp,
-                *dispatch_at,
-                priority.as_ref(),
-            )
-            .await?;
-        }
-    }
-    if state.status == ExecutionStatus::Paused {
-        // Workflow pause suppresses all activity dispatch for the run. The
-        // state table still carries activities for later unpause/retry logic.
-        delete_activity_dispatch_for_run(tx, run_key).await?;
-    }
-    for op in &transition.timer_ops {
-        match op {
-            TimerOp::Upsert(timer) => upsert_timer(tx, run_key, shard_id, timer).await?,
-            TimerOp::Delete { timer_id } => {
-                sqlx::query("DELETE FROM timer_bucket WHERE run_key = $1 AND timer_id = $2")
-                    .bind(run_key.0)
-                    .bind(timer_id)
-                    .execute(&mut **tx)
-                    .await?;
             }
         }
     }
@@ -461,48 +597,75 @@ async fn write_transition(
     insert_projection_log(
         tx,
         run_key,
-        state,
+        state.transition_seq,
         projection_partition_count,
-        history_size_bytes,
+        &context_data,
     )
     .await?;
     Ok(())
 }
 
+/// The one statement that writes `workflow_hot`. It also stores whether the
+/// state holds work the recovery sweep rebuilds (`$8`), so the sweep can find
+/// those runs through `idx_workflow_hot_recovery` without adding a statement
+/// to the commit (recovery-index Requirement 1). `state_data` holds the whole
+/// state, or its first part with the count in `state_parts` (`$9`), which an
+/// update always rewrites: a state that shrinks to the part size has none.
+/// It also writes the derived-row record (`$10`, `$11`), so a commit's record
+/// costs no statement (`dsql-derived-row-record`); NULLs leave it unknown.
+pub(super) const WORKFLOW_HOT_UPSERT_SQL: &str = "INSERT INTO workflow_hot
+         (run_key, namespace_id, workflow_id, shard_id, transition_seq, state_data, \
+          history_size_bytes, recovery_needed, state_parts, derived_kinds, derived_kinds_seq, \
+          updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())
+         ON CONFLICT (run_key) DO UPDATE SET
+             transition_seq = EXCLUDED.transition_seq,
+             state_data = EXCLUDED.state_data,
+             history_size_bytes = EXCLUDED.history_size_bytes,
+             recovery_needed = EXCLUDED.recovery_needed,
+             state_parts = EXCLUDED.state_parts,
+             derived_kinds = EXCLUDED.derived_kinds,
+             derived_kinds_seq = EXCLUDED.derived_kinds_seq,
+             shard_id = EXCLUDED.shard_id,
+             updated_at = EXCLUDED.updated_at";
+
+/// Write the run's row with `state_data`'s first part and count; the caller
+/// writes the other parts in the same transaction. `derived` is the record the
+/// row's transition leaves, stamped with its sequence; `None` writes an
+/// unknown record, as a writer outside a commit must when it creates the row.
 pub(super) async fn insert_workflow_hot(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     run_key: RunKey,
     shard_id: ShardId,
     state: &WorkflowState,
+    state_data: &Split<'_>,
     history_size_bytes: i64,
+    derived: Option<(DerivedKinds, TransitionSeq)>,
 ) -> Result<()> {
     // `workflow_hot` is a materialized snapshot for recovery and read paths.
     // It is not the audit trail; history_batch carries the append-only events.
     let started = Instant::now();
-    sqlx::query(
-        "INSERT INTO workflow_hot
-         (run_key, namespace_id, workflow_id, shard_id, transition_seq, state_data, \
-          history_size_bytes, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, now())
-         ON CONFLICT (run_key) DO UPDATE SET
-             transition_seq = EXCLUDED.transition_seq,
-             state_data = EXCLUDED.state_data,
-             history_size_bytes = EXCLUDED.history_size_bytes,
-             shard_id = EXCLUDED.shard_id,
-             updated_at = EXCLUDED.updated_at",
-    )
-    .bind(run_key.0)
-    .bind(state.namespace_id.0)
-    .bind(&state.workflow_id.0)
-    .bind(DsqlRunRepository::shard_id_to_uuid(shard_id))
-    .bind(convert::i64_from_u64(
-        state.transition_seq.0,
-        "transition_seq",
-    )?)
-    .bind(codec::encode_workflow_state(state)?)
-    .bind(history_size_bytes)
-    .execute(&mut **tx)
-    .await?;
+    sqlx::query(WORKFLOW_HOT_UPSERT_SQL)
+        .bind(run_key.0)
+        .bind(state.namespace_id.0)
+        .bind(&state.workflow_id.0)
+        .bind(DsqlRunRepository::shard_id_to_uuid(shard_id))
+        .bind(convert::i64_from_u64(
+            state.transition_seq.0,
+            "transition_seq",
+        )?)
+        .bind(state_data.first)
+        .bind(history_size_bytes)
+        .bind(recovery_needed(state))
+        .bind(state_data.count)
+        .bind(derived.map(|(kinds, _)| kinds.to_column()))
+        .bind(
+            derived
+                .map(|(_, seq)| convert::i64_from_u64(seq.0, "derived_kinds_seq"))
+                .transpose()?,
+        )
+        .execute(&mut **tx)
+        .await?;
     metrics::record_dsql_statement_duration(
         "commit_transition",
         "update_execution",
@@ -513,7 +676,8 @@ pub(super) async fn insert_workflow_hot(
 
 /// Insert one committed batch whose `events_data` the caller already encoded
 /// with `codec::encode_history_events`, so the bytes counted into the History
-/// Size are the bytes persisted.
+/// Size are the bytes persisted. Events or principals over the part size go in
+/// parts, written in the same transaction (`large-value-parts`).
 pub(super) async fn insert_history_batch(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     run_key: RunKey,
@@ -543,18 +707,16 @@ pub(super) async fn insert_history_batch(
         .any(Option::is_some)
         .then(|| codec::encode_history_principals(principals))
         .transpose()?;
-    sqlx::query(
-        "INSERT INTO history_batch
-         (run_key, first_event_id, last_event_id, transition_seq, events_data, principals_data, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, now())",
+    write_history_batch(
+        tx,
+        run_key,
+        first_event_id,
+        last_event_id,
+        transition_seq,
+        &events_data,
+        principals_data.as_deref(),
+        OnConflict::Replace,
     )
-    .bind(run_key.0)
-    .bind(first_event_id)
-    .bind(last_event_id)
-    .bind(convert::i64_from_u64(transition_seq.0, "transition_seq")?)
-    .bind(events_data)
-    .bind(principals_data)
-    .execute(&mut **tx)
     .await?;
     metrics::record_dsql_statement_duration(
         "commit_transition",
@@ -564,183 +726,76 @@ pub(super) async fn insert_history_batch(
     Ok(())
 }
 
-pub(super) async fn upsert_activity(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    run_key: RunKey,
-    shard_id: ShardId,
-    namespace_id: NamespaceId,
-    activity: &tokeira_kernel::ActivityState,
-) -> Result<()> {
-    // Activity state is keyed by schedule_event_id for timer/sweep stability.
-    // The human activity_id is still stored for operator-facing mapping and
-    // secondary delete predicates.
-    sqlx::query(
-        "INSERT INTO activity_state
-         (run_key, schedule_event_id, shard_id, activity_id, queue_namespace, queue_name, attempt, state_data, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
-         ON CONFLICT (run_key, schedule_event_id) DO UPDATE SET
-             state_data = EXCLUDED.state_data,
-             attempt = EXCLUDED.attempt,
-             updated_at = EXCLUDED.updated_at",
-    )
-    .bind(run_key.0)
-    .bind(activity.schedule_event_id)
-    .bind(DsqlRunRepository::shard_id_to_uuid(shard_id))
-    .bind(&activity.activity_id)
-    .bind(namespace_id.0)
-    .bind(&activity.task_queue.0)
-    .bind(i32::try_from(activity.attempt)?)
-    .bind(codec::encode_activity_state(activity)?)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
+macro_rules! insert_history_batch_sql {
+    () => {
+        "INSERT INTO history_batch
+         (run_key, first_event_id, last_event_id, transition_seq, events_data, events_parts, \
+          principals_data, principals_parts, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())"
+    };
 }
 
-async fn upsert_activity_dispatch_from_dispatch_op(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    run_key: RunKey,
-    shard_id: ShardId,
-    queue: &QueueKey,
-    activity_id: &str,
-    input: &Payloads,
-    schedule_event_id: i64,
-    attempt: u32,
-    dispatch_revision: i64,
-    stamp: u64,
-    dispatch_at: OffsetDateTime,
-    priority: Option<&tokeira_kernel::Priority>,
-) -> Result<()> {
-    let key = DsqlRunRepository::activity_dispatch_key(run_key, activity_id);
-    let deployment = queue.deployment.as_ref().map(|value| value.0.as_str());
-    let build_id = queue.build_id.as_ref().map(|value| value.0.as_str());
-    sqlx::query(
-        "INSERT INTO activity_dispatch
-         (key, run_key, activity_id, shard_id, queue_namespace, queue_name, task_kind,
-          deployment, build_id, schedule_event_id, attempt, dispatch_revision, stamp, input_data,
-          priority_data, dispatch_at, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, now())
-         ON CONFLICT (key) DO UPDATE SET
-             shard_id = EXCLUDED.shard_id,
-             queue_namespace = EXCLUDED.queue_namespace,
-             queue_name = EXCLUDED.queue_name,
-             task_kind = EXCLUDED.task_kind,
-             deployment = EXCLUDED.deployment,
-             build_id = EXCLUDED.build_id,
-             schedule_event_id = EXCLUDED.schedule_event_id,
-             attempt = EXCLUDED.attempt,
-             dispatch_revision = EXCLUDED.dispatch_revision,
-             stamp = EXCLUDED.stamp,
-             input_data = EXCLUDED.input_data,
-             priority_data = EXCLUDED.priority_data,
-             dispatch_at = EXCLUDED.dispatch_at",
-    )
-    .bind(key)
-    .bind(run_key.0)
-    .bind(activity_id)
-    .bind(DsqlRunRepository::shard_id_to_uuid(shard_id))
-    .bind(queue.namespace_id.0)
-    .bind(&queue.task_queue.0)
-    .bind(queue.task_kind.to_db_smallint())
-    .bind(deployment)
-    .bind(build_id)
-    .bind(schedule_event_id)
-    .bind(i32::try_from(attempt)?)
-    .bind(dispatch_revision)
-    .bind(i64::try_from(stamp).unwrap_or(i64::MAX))
-    .bind(codec::encode_payloads(input)?)
-    .bind(priority.map(codec::encode_priority).transpose()?)
-    .bind(dispatch_at)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
+const INSERT_HISTORY_BATCH_SQL: &str = insert_history_batch_sql!();
 
-async fn update_existing_activity_dispatch(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    run_key: RunKey,
-    shard_id: ShardId,
-    state: &WorkflowState,
-    activity: &tokeira_kernel::ActivityState,
-) -> Result<()> {
-    let key = DsqlRunRepository::activity_dispatch_key(run_key, &activity.activity_id);
-    // This is deliberately UPDATE-only. If no dispatch row exists, the activity
-    // is not currently dispatchable; an ActivityOp::Upsert must not invent one.
-    let deployment = activity.deployment.as_ref().or(state.deployment.as_ref());
-    let build_id = activity.build_id.as_ref().or(state.build_id.as_ref());
-    sqlx::query(
-        "UPDATE activity_dispatch SET
-             shard_id = $2,
-             queue_namespace = $3,
-             queue_name = $4,
-             task_kind = $5,
-             deployment = $6,
-             build_id = $7,
-             schedule_event_id = $8,
-             attempt = $9,
-             dispatch_revision = $10,
-             stamp = $11,
-             input_data = $12,
-             priority_data = $13,
-             dispatch_at = COALESCE($14, activity_dispatch.dispatch_at)
-         WHERE key = $1",
-    )
-    .bind(key)
-    .bind(DsqlRunRepository::shard_id_to_uuid(shard_id))
-    .bind(state.namespace_id.0)
-    .bind(&activity.task_queue.0)
-    .bind(TaskKind::Activity.to_db_smallint())
-    .bind(deployment.map(|value| value.0.as_str()))
-    .bind(build_id.map(|value| value.0.as_str()))
-    .bind(activity.schedule_event_id)
-    .bind(i32::try_from(activity.attempt)?)
-    .bind(
-        state
-            .versioning_info
-            .as_ref()
-            .map(|info| info.revision_number)
-            .unwrap_or_default(),
-    )
-    // Keep the durable dispatch row's stamp in step with the activity so a
-    // recovery-reconstructed task carries the current stamp and is never
-    // spuriously fenced at start.
-    .bind(i64::try_from(activity.stamp).unwrap_or(i64::MAX))
-    .bind(codec::encode_payloads(&activity.input)?)
-    .bind(
-        merge_priority(state.priority.as_ref(), activity.priority.as_ref())
-            .as_ref()
-            .map(codec::encode_priority)
-            .transpose()?,
-    )
-    // Options/retry updates re-anchor eligibility from the authoritative
-    // attempt schedule; a state without one (legacy/initial) keeps the row's
-    // existing eligibility time via COALESCE.
-    .bind(activity.current_attempt_scheduled_at)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
+const INSERT_HISTORY_BATCH_KEEPING_SQL: &str = concat!(
+    insert_history_batch_sql!(),
+    " ON CONFLICT (run_key, first_event_id) DO NOTHING"
+);
 
-async fn delete_activity_dispatch(
+/// Write one history batch row with each value's first part and count, then the
+/// values' other parts. A batch never changes once written. A commit inserts it
+/// once, with [`OnConflict::Replace`]: a row already there fails the insert, as it
+/// always has. A reset's copy page, which can repeat, passes [`OnConflict::Keep`]
+/// and keeps what an earlier attempt wrote, `ON CONFLICT DO NOTHING` for the row
+/// and for each part.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn write_history_batch(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     run_key: RunKey,
-    activity_id: &str,
+    first_event_id: i64,
+    last_event_id: i64,
+    transition_seq: TransitionSeq,
+    events_data: &[u8],
+    principals_data: Option<&[u8]>,
+    on_conflict: OnConflict,
 ) -> Result<()> {
-    let key = DsqlRunRepository::activity_dispatch_key(run_key, activity_id);
-    sqlx::query("DELETE FROM activity_dispatch WHERE key = $1")
-        .bind(key)
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
-}
-
-async fn delete_activity_dispatch_for_run(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    run_key: RunKey,
-) -> Result<()> {
-    sqlx::query("DELETE FROM activity_dispatch WHERE run_key = $1")
+    let events = value_parts::split(events_data);
+    let principals = principals_data.map(value_parts::split);
+    let sql = match on_conflict {
+        OnConflict::Replace => INSERT_HISTORY_BATCH_SQL,
+        OnConflict::Keep => INSERT_HISTORY_BATCH_KEEPING_SQL,
+    };
+    sqlx::query(sql)
         .bind(run_key.0)
+        .bind(first_event_id)
+        .bind(last_event_id)
+        .bind(convert::i64_from_u64(transition_seq.0, "transition_seq")?)
+        .bind(events.first)
+        .bind(events.count)
+        .bind(principals.as_ref().map(|split| split.first))
+        .bind(principals.as_ref().and_then(|split| split.count))
         .execute(&mut **tx)
         .await?;
+    run_value_parts::write_parts(
+        tx,
+        run_key,
+        RunValueKind::Events,
+        first_event_id,
+        &events,
+        on_conflict,
+    )
+    .await?;
+    if let Some(principals) = &principals {
+        run_value_parts::write_parts(
+            tx,
+            run_key,
+            RunValueKind::Principals,
+            first_event_id,
+            principals,
+            on_conflict,
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -775,6 +830,7 @@ pub(super) async fn upsert_current_execution_start(
     state: &WorkflowState,
 ) -> Result<()> {
     let key = DsqlRunRepository::current_execution_key(state.namespace_id, &state.workflow_id);
+    super::successor::guard_pointer(tx, state).await?;
     // This row is a workflow-level pointer, so the primary key is derived from
     // namespace/workflow_id rather than run_id. Explicit run lookup goes
     // through `workflow_hot`.
@@ -800,47 +856,36 @@ pub(super) async fn upsert_current_execution_start(
 async fn insert_projection_log(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     run_key: RunKey,
-    state: &WorkflowState,
+    transition_seq: TransitionSeq,
     projection_partition_count: u32,
-    history_size_bytes: i64,
+    context_data: &[u8],
 ) -> Result<()> {
-    // Projection log rows are grouped per transition. Visibility sinks can
-    // replay the projection stream without rereading workflow state/history.
-    let previous_context = sqlx::query_as::<_, (Vec<u8>,)>(
-        "SELECT context_data
-         FROM projection_log
-         WHERE run_key = $1
-         ORDER BY transition_seq DESC
-         LIMIT 1",
-    )
-    .bind(run_key.0)
-    .fetch_optional(&mut **tx)
-    .await?
-    .map(|(data,)| codec::decode_projection_context(&data))
-    .transpose()?;
-    let context = workflow_projection_context_with_previous(
-        state,
-        previous_context.as_ref(),
-        history_size_bytes,
-    )?;
+    let value = value_parts::split(context_data);
+    let partition = i32::try_from(partition_for(run_key, projection_partition_count))?;
     sqlx::query(
         "INSERT INTO projection_log
-         (partition_id, fanout, run_key, transition_seq, context_data, ops_data, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, now())",
+         (partition_id, fanout, run_key, transition_seq, context_data, ops_data, created_at, context_parts)
+         VALUES ($1, $2, $3, $4, $5, $6, now(), $7)",
     )
-    .bind(i32::try_from(partition_for(
-        run_key,
-        projection_partition_count,
-    ))?)
+    .bind(partition)
     .bind(PROJECTION_FANOUT)
     .bind(run_key.0)
-    .bind(convert::i64_from_u64(
-        state.transition_seq.0,
-        "transition_seq",
-    )?)
-    .bind(codec::encode_projection_context(&context)?)
+    .bind(convert::i64_from_u64(transition_seq.0, "transition_seq")?)
+    .bind(value.first)
     .bind(codec::LEGACY_EMPTY_PROJECTION_OPS_DATA)
+    .bind(value.count)
     .execute(&mut **tx)
+    .await?;
+    projection_image_parts::insert(
+        tx,
+        partition,
+        PROJECTION_FANOUT,
+        ProjectionImageKey {
+            run_key,
+            transition_seq,
+        },
+        &value,
+    )
     .await?;
     Ok(())
 }

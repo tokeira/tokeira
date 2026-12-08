@@ -3,7 +3,7 @@
 //! Implements the engine's [`VisibilitySink`] hook by converting a component's
 //! typed [`VisibilitySnapshot`] into a projection [`ProjectionRecord`] and applying
 //! it to the shared visibility store through the same [`ProjectionSink`] the
-//! workflow projection worker uses. The write happens post-commit, **off the
+//! workflow projector uses. The write happens post-commit, **off the
 //! correctness path** (Requirement 10.15; design.md "writes the snapshot to the
 //! shared visibility store"; `reference/DECISION-visibility-engine-adapter.md`).
 //!
@@ -71,7 +71,7 @@ impl VisibilitySink for ProjectionVisibilitySink {
     ) -> anyhow::Result<()> {
         let record = build_record(key, archetype_id, version, snapshot, self.partition_count)?;
         let partition_id = record.partition_id;
-        self.sink.apply(&record, partition_id).await
+        self.sink.apply(&record, partition_id).await.map(|_| ())
     }
 }
 

@@ -198,7 +198,7 @@ The implementation is organized into 15 incremental features with explicit depen
 
 #### Acceptance Criteria
 
-1. WHEN an activity has a configured heartbeat_timeout and the elapsed time since the last heartbeat exceeds the timeout, THE Runtime SHALL submit an `ActivityResolved` command with a TimedOut resolution.
+1. WHEN an activity has a configured heartbeat_timeout and its heartbeat deadline is due, THE Runtime SHALL submit an `ActivityResolved` command with a TimedOut resolution.
 2. THE Runtime SHALL run a background scanner that periodically checks started activities for heartbeat timeout violations.
 3. THE heartbeat timeout scanner SHALL use configurable scan intervals.
 
@@ -208,7 +208,7 @@ The implementation is organized into 15 incremental features with explicit depen
 
 #### Acceptance Criteria
 
-1. WHEN an activity has a configured schedule_to_start_timeout and the elapsed time since scheduling exceeds the timeout without the activity being started, THE Runtime SHALL submit an `ActivityResolved` command with a TimedOut resolution.
+1. WHEN an activity has a configured schedule_to_start_timeout and its schedule-to-start deadline is due without the activity being started, THE Runtime SHALL submit an `ActivityResolved` command with a TimedOut resolution.
 2. THE Runtime SHALL check schedule-to-start timeout as part of the activity timeout scanning background task.
 
 ### Requirement 3.4: Start-to-Close Timeout Detection
@@ -217,7 +217,7 @@ The implementation is organized into 15 incremental features with explicit depen
 
 #### Acceptance Criteria
 
-1. WHEN an activity has a configured start_to_close_timeout and the elapsed time since the activity was started exceeds the timeout, THE Runtime SHALL submit an `ActivityResolved` command with a TimedOut resolution.
+1. WHEN an activity has a configured start_to_close_timeout and its start-to-close deadline is due, THE Runtime SHALL submit an `ActivityResolved` command with a TimedOut resolution.
 2. THE Runtime SHALL check start-to-close timeout as part of the activity timeout scanning background task.
 
 ### Requirement 3.5: Schedule-to-Close Timeout Detection
@@ -226,8 +226,8 @@ The implementation is organized into 15 incremental features with explicit depen
 
 #### Acceptance Criteria
 
-1. WHEN an activity has a configured schedule_to_close_timeout and the elapsed time since scheduling exceeds the timeout, THE Runtime SHALL submit an `ActivityResolved` command with a TimedOut resolution regardless of whether the activity has been started.
-2. THE schedule-to-close timeout SHALL take precedence when it fires before other timeout types.
+1. WHEN an activity has a configured schedule_to_close_timeout and its schedule-to-close deadline is due, THE Runtime SHALL submit an `ActivityResolved` command with a TimedOut resolution regardless of whether the activity has been started.
+2. THE Runtime SHALL choose the earliest exact deadline, breaking ties by timeout enum order: start-to-close, schedule-to-start, schedule-to-close, heartbeat (`service/history/workflow/timer_sequence.go:394-425 @ v1.31.0`). THE timeout due comparison SHALL use `floor_ms(deadline) <= floor_ms(now)`, flooring before the Unix epoch too (`service/history/queues/queue_scheduled.go:286-300`; `common/constants.go:46 @ v1.31.0`). Only a terminal retry decision SHALL resolve the selected timeout (`service/history/timer_queue_active_task_executor.go:300-316 @ v1.31.0`).
 
 ---
 
@@ -401,7 +401,7 @@ The implementation is organized into 15 incremental features with explicit depen
 #### Acceptance Criteria
 
 1. WHEN a committed transition closes a run with ExecutionStatus::ContinuedAsNew, THE Runtime SHALL read the WorkflowExecutionContinuedAsNew event from the committed history events.
-2. THE Runtime SHALL issue a `Command::Start` for the successor run using the new_run_id, workflow_type, task_queue, input, memo, search_attributes, and timeout configuration from the continued-as-new event.
+2. THE Runtime SHALL apply a `Command::Start` for the successor and commit it with the close in one fenced transaction, using the new_run_id, workflow_type, task_queue, input, memo, search_attributes, and timeout configuration from the continued-as-new event.
 3. THE successor Start command SHALL carry `continued_execution_run_id` set to the current run's run_id.
 
 ### Requirement 8.2: Execution Chain Identity
@@ -416,6 +416,8 @@ The implementation is organized into 15 incremental features with explicit depen
 ### Requirement 8.3: Successor Start Failure Handling
 
 **User Story:** As a Tokeira developer, I want the runtime to handle successor start failures gracefully, so that continue-as-new failures do not leave the execution chain in an inconsistent state.
+
+These criteria apply only to the separate start after an explicit storage size refusal. The close must apply before that start is spawned directly to its lane, past drain admission. All other pair errors fail the close without a fallback.
 
 #### Acceptance Criteria
 
@@ -517,7 +519,7 @@ The implementation is organized into 15 incremental features with explicit depen
 
 1. WHEN a runtime node acquires a shard, THE Sweeper SHALL scan authoritative state for that shard to discover all pending dispatchable work.
 2. THE Sweeper SHALL scan `workflow_hot` for runs with pending workflow tasks (scheduled but not started) and republish them to the Broker.
-3. THE Sweeper SHALL scan `activity_state` for dispatchable activity attempts and republish them to the Activity_Broker.
+3. THE Sweeper SHALL find dispatchable activity attempts in their due `activity_dispatch` rows and republish them to the Activity_Broker (`runtime-sweeper-recovery` Requirement 5.1).
 4. THE Sweeper SHALL scan `timer_bucket` for due timers and inject `TimerDue` commands into the appropriate run actor mailboxes.
 
 ### Requirement 11.2: Expired Sticky Claim Cleanup

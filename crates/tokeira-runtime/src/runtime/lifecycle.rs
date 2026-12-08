@@ -4,14 +4,16 @@
 //! starting runs (plain, policy-resolved, and signal-with-start), and the
 //! external mutations that steer a live run — signal, terminate, cancel,
 //! pause/unpause, and reset. Each public method resolves the target run and
-//! applies a single kernel command through [`submit`](TokeiraRuntime::submit),
-//! so history remains the authority and dispatch is a derived effect.
+//! applies kernel commands through the run's lane. Replacements commit both
+//! runs together, so history remains authority and dispatch is a derived effect.
 //!
 //! The non-obvious weight here is WorkflowId conflict/reuse resolution: before
 //! a start is admitted, [`resolve_conflict`](TokeiraRuntime::resolve_conflict)
-//! decides whether to start fresh, reuse an existing run, terminate-then-start,
+//! decides whether to start fresh, reuse an existing run, replace it atomically,
 //! or reject — matching Temporal's `WorkflowIdConflictPolicy` (against an
 //! *open* run) and `WorkflowIdReusePolicy` (against the *latest closed* run).
+use tokeira_kernel::deadline_after;
+
 use super::*;
 
 /// Temporal v1.31.0's eager-workflow-start compatibility value is enabled by
@@ -39,6 +41,11 @@ fn workflow_deletion_termination(request: &DeleteWorkflowRequest) -> TerminateRe
         now: request.now,
     }
 }
+
+/// Only a size refusal may commit the close without its replacement.
+#[derive(Debug, thiserror::Error)]
+#[error("replacement requires a separate start after the committed close")]
+pub(super) struct ReplacementSizeFallback;
 
 #[derive(Debug)]
 struct StartCommitOutcome {
@@ -81,11 +88,12 @@ where
     /// Start a new workflow execution.
     ///
     /// This low-level entry point cannot return an eager task, so it disables
-    /// public eager admission. It may still reserve a parked broker poller for
-    /// the independent synchronous-match optimisation. That reservation is
-    /// returned on every non-`Applied` outcome and submit error, so a failed
-    /// start never leaks a poller. Execution/run timeout tracking begins only
-    /// after the start is durably `Applied`.
+    /// public eager admission. Its lane may still reserve a parked broker poller
+    /// for the independent synchronous-match optimisation, and returns that
+    /// reservation on every non-`Applied` outcome, so a failed start never
+    /// leaks a poller; a start refused before its lane reserves none.
+    /// Execution/run timeout tracking begins only after the start is durably
+    /// `Applied`.
     pub async fn start_workflow(&self, request: StartRequest) -> Result<CommitResult> {
         Ok(self
             .start_workflow_inner(request, None, false)
@@ -107,23 +115,16 @@ where
         allow_eager_response: bool,
     ) -> Result<StartCommitOutcome> {
         prepare_start_request(&mut request, allow_eager_response)?;
-        self.start_workflow_prepared(request, update_fold).await
+        self.start_workflow_prepared(request, update_fold, None)
+            .await
     }
 
     async fn start_workflow_prepared(
         &self,
         mut request: StartRequest,
         update_fold: Option<String>,
+        replacement: Option<RunKey>,
     ) -> Result<StartCommitOutcome> {
-        // A delayed start (client start-delay or cron initial backoff) arms
-        // the start-delay timer instead of scheduling a first WFT — there is
-        // nothing to hand a reserved poller, so do not reserve one (the
-        // sync-match delivery path requires a pending WFT and would
-        // otherwise fail the whole Start RPC with "workflow task missing
-        // after reserved start").
-        let has_positive_backoff = request
-            .workflow_start_delay
-            .is_some_and(|delay| delay > Duration::ZERO);
         let eager_worker_identity = request.eager_execution_accepted.then(|| {
             // Temporal passes the request identity straight into the eager
             // WorkflowTaskStarted event; the proto string may be empty
@@ -133,14 +134,11 @@ where
         // Runtime admission owns this direct-delivery identity; never trust a
         // pre-populated value from an internal caller.
         request.reserved_poller_identity = eager_worker_identity.clone();
-        let reserved_poller = if eager_worker_identity.is_none() && !has_positive_backoff {
-            self.try_reserve_start_poller(&request).await
-        } else {
-            None
-        };
-        if let Some(reserved) = &reserved_poller {
-            request.reserved_poller_identity = Some(reserved.worker_identity().clone());
-        }
+        // A start may ask its lane for a parked poll: the lane reserves one
+        // when it takes the start, commits the first WFT as started for it,
+        // and hands it the task after the commit, whether or not this call
+        // still waits. A start waiting behind a busy lane holds no poll.
+        let reserve_poller = asks_lane_for_poller(&request);
 
         let command = match update_fold {
             Some(update_id) => Command::StartAndUpdate(tokeira_kernel::StartAndUpdateRequest {
@@ -149,63 +147,21 @@ where
             }),
             None => Command::Start(request.clone()),
         };
-        let result = match self.submit(request.run_key, command).await {
-            Ok(result) => result,
-            Err(error) => {
-                if let Some(reserved) = reserved_poller {
-                    self.broker.return_reserved_poller(reserved).await;
-                }
-                return Err(error);
+        let result = match replacement {
+            Some(incumbent) => {
+                Box::pin(self.replace_running_run(incumbent, command, reserve_poller)).await?
+            }
+            None => {
+                self.submit_start(request.run_key, command, reserve_poller)
+                    .await?
             }
         };
-        // Register run-level deadlines before response materialization: task
-        // token construction is fallible after the authoritative commit.
-        if matches!(result, CommitResult::Applied { .. })
-            && (request.workflow_execution_timeout.is_some()
-                || request.workflow_run_timeout.is_some())
-        {
-            let shard_id = self.shard_id_for(request.run_key).await;
-            self.workflow_timeout_tracking.insert(WorkflowTimeoutEntry {
-                run_key: request.run_key,
-                shard_id,
-                workflow_execution_timeout: request.workflow_execution_timeout,
-                workflow_run_timeout: request.workflow_run_timeout,
-                started_at: request.now,
-                workflow_start_delay: request.workflow_start_delay,
-                first_run_started_at: request.first_run_started_at,
-                has_retry_policy: request.retry_policy.is_some(),
-            });
-        }
-
-        let eager_workflow_task = match (&result, eager_worker_identity, reserved_poller) {
-            (CommitResult::Applied { new_state }, Some(worker_identity), None) => Some(
+        let eager_workflow_task = match (&result, eager_worker_identity) {
+            (CommitResult::Applied { new_state }, Some(worker_identity)) => Some(
                 self.started_workflow_task_from_state(new_state, false, worker_identity)
                     .await?,
             ),
-            (CommitResult::Applied { new_state }, None, Some(reserved)) => {
-                // The run is durably started; a failed sync-match delivery
-                // must not fail the Start RPC. The broker-enqueue op was
-                // suppressed for a reserved start, so recovery is the WFT
-                // start-to-close timeout scanner (the tracking entry is
-                // inserted before delivery) or, on a shard handover, the new
-                // owner's sweep reconstructing it from committed state.
-                if let Err(error) = self
-                    .deliver_reserved_start_workflow_task(new_state, reserved)
-                    .await
-                {
-                    tracing::warn!(
-                        ?error,
-                        run_key = ?request.run_key,
-                        "reserved-start sync-match delivery failed; WFT timeout scanner will recover"
-                    );
-                }
-                None
-            }
-            (_, _, Some(reserved)) => {
-                self.broker.return_reserved_poller(reserved).await;
-                None
-            }
-            (_, _, None) => None,
+            _ => None,
         };
         Ok(StartCommitOutcome {
             commit_result: result,
@@ -218,7 +174,7 @@ where
     /// This is the policy-aware entry point behind StartWorkflowExecution. It
     /// consults `resolve_conflict` and then either
     /// starts a new run, returns the existing run (UseExisting), terminates the
-    /// running execution before starting (TerminateExisting), or rejects. A
+    /// running execution atomically with its replacement (TerminateExisting), or rejects. A
     /// `Duplicate` commit here is treated as a hard error rather than success:
     /// conflict resolution already established that a fresh start was warranted,
     /// so a dedupe hit indicates an unexpected racing start for the same run key.
@@ -267,6 +223,7 @@ where
                     &request.request.request_id.0,
                     request.conflict_policy,
                     request.reuse_policy,
+                    None,
                 )
                 .await?;
             match resolution {
@@ -274,7 +231,9 @@ where
                     let StartCommitOutcome {
                         commit_result,
                         eager_workflow_task,
-                    } = self.start_workflow_prepared(request.clone(), None).await?;
+                    } = self
+                        .start_workflow_prepared(request.clone(), None, None)
+                        .await?;
                     match commit_result {
                         CommitResult::Applied { new_state } => {
                             return Ok(StartWorkflowResult::Started {
@@ -288,13 +247,11 @@ where
                             });
                         }
                         CommitResult::Duplicate => {
-                            return Err(anyhow!(
-                                "unexpected duplicate start commit for {:?}",
-                                request.run_key
-                            ));
+                            return Err(anyhow!("unexpected duplicate start commit"));
                         }
                         CommitResult::Conflict { reason } => {
-                            return Err(anyhow!("conflict: {reason}"));
+                            tracing::warn!(%reason, "workflow start conflicted");
+                            return Err(anyhow!("workflow start conflicted"));
                         }
                         // Lost the start race; the incumbent is now committed, so
                         // re-resolve and apply the conflict policy against it.
@@ -319,17 +276,12 @@ where
                     });
                 }
                 ConflictResolution::TerminateAndStart { run_key } => {
-                    self.terminate_existing_for_conflict(
-                        request.namespace_id,
-                        request.workflow_id.clone(),
-                        run_key,
-                        request.request.clone(),
-                    )
-                    .await?;
                     let StartCommitOutcome {
                         commit_result,
                         eager_workflow_task,
-                    } = self.start_workflow_prepared(request.clone(), None).await?;
+                    } = self
+                        .start_workflow_prepared(request.clone(), None, Some(run_key))
+                        .await?;
                     match commit_result {
                         CommitResult::Applied { new_state } => {
                             return Ok(StartWorkflowResult::Started {
@@ -343,15 +295,10 @@ where
                             });
                         }
                         CommitResult::Duplicate => {
-                            return Err(anyhow!(
-                                "unexpected duplicate start commit for {:?}",
-                                request.run_key
-                            ));
+                            return Err(anyhow!("unexpected duplicate start commit"));
                         }
-                        CommitResult::Conflict { reason } => {
-                            return Err(anyhow!("conflict: {reason}"));
-                        }
-                        // Another start claimed the slot we just freed; re-resolve.
+                        CommitResult::Conflict { .. } => continue,
+                        // The current pointer moved; re-resolve the conflict policy.
                         CommitResult::CurrentExecutionConflict { .. } => continue,
                     }
                 }
@@ -390,8 +337,7 @@ where
             }
         }
         Err(anyhow!(
-            "workflow start for {:?} did not converge after {MAX_RESOLUTION_ATTEMPTS} conflict-resolution attempts",
-            request.run_key
+            "workflow start did not converge after {MAX_RESOLUTION_ATTEMPTS} conflict-resolution attempts"
         ))
     }
 
@@ -432,7 +378,7 @@ where
         };
         if pending.started_event_id != Some(3)
             || pending.attempt != 1
-            || request.now >= started_at + state.workflow_task_timeout
+            || request.now >= deadline_after(started_at, state.workflow_task_timeout)
         {
             return Ok(None);
         }
@@ -492,33 +438,25 @@ where
             .await?
         {
             CommitResult::Applied { .. } | CommitResult::Duplicate => Ok(()),
-            CommitResult::Conflict { reason } => Err(anyhow!("conflict: {reason}")),
-            CommitResult::CurrentExecutionConflict {
-                existing_run_key, ..
-            } => Err(anyhow!(
-                "current execution already exists: {existing_run_key:?}"
-            )),
+            CommitResult::Conflict { reason } => {
+                tracing::warn!(%reason, "start conflict options changed");
+                Err(anyhow!("start conflict options changed"))
+            }
+            CommitResult::CurrentExecutionConflict { .. } => {
+                Err(anyhow!("current execution changed"))
+            }
         }
     }
 
-    /// Signal a workflow, starting it first if it does not already exist.
-    ///
-    /// Resolves the WorkflowId conflict/reuse policy the same way as
-    /// [`start_workflow_with_policy`](Self::start_workflow_with_policy): an
-    /// absent-or-reusable target is signal-with-started atomically; an existing
-    /// open run is signalled in place (UseExisting); TerminateExisting
-    /// terminates then starts. Signalling an existing run tolerates a
-    /// `Duplicate` commit as success because the signal request may be retried,
-    /// whereas the start branches reject duplicates as unexpected.
     /// Execute the composed Update-with-Start: exactly `[Start, Update]`.
     ///
     /// Decision ladder mirrors `multioperation/api.go @ v1.31.0`, consulting
     /// the current/latest run BEFORE start adjudication: (1) an update id the
     /// run already knows replays/attaches with NO mutation — durable outcomes
-    /// replay even on CLOSED workflows, and an in-flight update attaches even
-    /// under TERMINATE_EXISTING (the "given an accepted update, attach to it"
-    /// behavior); (2) request-id dedup and USE_EXISTING attach to the running
-    /// incumbent; (3) conflict-policy FAIL rejects the start leg; (4) fresh
+    /// replay even on CLOSED workflows, and an in-flight update passes the
+    /// running-workflow refusals before attaching even under TERMINATE_EXISTING;
+    /// (2) request-id dedup and USE_EXISTING attach to the running incumbent;
+    /// (3) conflict-policy FAIL rejects the start leg; (4) fresh
     /// starts fold run creation + update admission into ONE
     /// `Command::StartAndUpdate` transition so a crash can never separate
     /// them.
@@ -532,6 +470,7 @@ where
         update_request: RequestContext,
         update_timeout: Duration,
         wait_policy: UpdateWaitPolicy,
+        update_request_bytes: u64,
     ) -> Result<MultiOperationResult> {
         retry_closing_update(|| {
             self.execute_multi_operation_once(
@@ -542,6 +481,7 @@ where
                 update_request.clone(),
                 update_timeout,
                 wait_policy.clone(),
+                update_request_bytes,
             )
         })
         .await
@@ -559,6 +499,7 @@ where
         update_request: RequestContext,
         update_timeout: Duration,
         wait_policy: UpdateWaitPolicy,
+        update_request_bytes: u64,
     ) -> Result<MultiOperationResult> {
         let current = ExecutionRef {
             namespace_id: request.namespace_id,
@@ -574,16 +515,27 @@ where
             }
         };
         if let Some(run_key) = latest_run
-            && self
+            && let Some(snapshot) = self
                 .update_lifecycle_snapshot(run_key, current.clone(), &update_id)
                 .await?
-                .is_some()
         {
             let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
                 return Err(anyhow!("latest run vanished during update-with-start"));
             };
             let run_id = state.run_id;
             let execution_status = state.status;
+            // Only a completed outcome bypasses ApplyRequest. An in-flight
+            // update on an open run must pass the same refusals as a new one
+            // (service/history/api/multioperation/api.go:196-224, 306-327
+            // @ v1.31.0), before waiting can attach a caller.
+            if snapshot.stage != UpdateLifecycleStage::Completed {
+                self.refuse_update(run_key, &state).map_err(|source| {
+                    MultiOperationError::UpdateFailed {
+                        started: false,
+                        source,
+                    }
+                })?;
+            }
             let update = self
                 .wait_for_update_stage(
                     run_key,
@@ -618,6 +570,7 @@ where
                     &request.request.request_id.0,
                     request.conflict_policy,
                     request.reuse_policy,
+                    None,
                 )
                 .await?;
             match resolution {
@@ -631,6 +584,8 @@ where
                             &update_request,
                             update_timeout,
                             wait_policy.clone(),
+                            update_request_bytes,
+                            None,
                         )
                         .await?
                     {
@@ -639,13 +594,6 @@ where
                     }
                 }
                 ConflictResolution::TerminateAndStart { run_key } => {
-                    self.terminate_existing_for_conflict(
-                        request.namespace_id,
-                        request.workflow_id.clone(),
-                        run_key,
-                        request.request.clone(),
-                    )
-                    .await?;
                     match self
                         .start_and_update_fresh(
                             &request,
@@ -655,6 +603,8 @@ where
                             &update_request,
                             update_timeout,
                             wait_policy.clone(),
+                            update_request_bytes,
+                            Some(run_key),
                         )
                         .await?
                     {
@@ -687,6 +637,7 @@ where
                             update_request,
                             update_timeout,
                             wait_policy,
+                            update_request_bytes,
                         )
                         .await
                         .map_err(|source| MultiOperationError::UpdateFailed {
@@ -740,7 +691,11 @@ where
         update_request: &RequestContext,
         update_timeout: Duration,
         wait_policy: UpdateWaitPolicy,
+        update_request_bytes: u64,
+        replacement: Option<RunKey>,
     ) -> Result<Option<MultiOperationResult>> {
+        let mut request = request.clone();
+        prepare_start_request(&mut request, false)?;
         let (wait_tx, wait_rx) = oneshot::channel();
         self.update_registry.register(
             request.run_key,
@@ -748,11 +703,12 @@ where
             update_name.to_string(),
             update_input.clone(),
             update_request.caller_identity.clone().unwrap_or_default(),
+            update_request_bytes,
             wait_policy.clone(),
             wait_tx,
         );
         match self
-            .start_workflow_inner(request.clone(), Some(update_id.to_string()), false)
+            .start_workflow_prepared(request.clone(), Some(update_id.to_string()), replacement)
             .await
         {
             Ok(StartCommitOutcome {
@@ -771,11 +727,23 @@ where
                 ..
             }) => {
                 self.update_registry.remove(request.run_key, update_id);
-                return Err(anyhow!("update-with-start start conflicted: {reason}"));
+                tracing::warn!(%reason, "update-with-start start conflicted");
+                if replacement.is_some() {
+                    return Ok(None);
+                }
+                return Err(anyhow!("update-with-start start conflicted"));
             }
             Err(error) => {
                 self.update_registry.remove(request.run_key, update_id);
-                if error.is::<crate::UpdateLimitExceeded>() {
+                // A fresh run's update refused for the total limit fails the
+                // update leg with no run started
+                // (service/history/api/multioperation/api.go @ v1.32.0).
+                if matches!(
+                    error.downcast_ref::<crate::KernelRejected>(),
+                    Some(crate::KernelRejected(tokeira_kernel::Reject::UpdateLimitExceeded(
+                        refusal
+                    ))) if refusal.limit == tokeira_kernel::limits::UpdateLimit::Total
+                ) {
                     return Err(MultiOperationError::UpdateFailed {
                         started: false,
                         source: error,
@@ -814,170 +782,199 @@ where
         }))
     }
 
+    /// Start with its signal in one transition, replacing an incumbent atomically.
+    /// A moved current pointer re-enters policy resolution within the start bound.
     pub async fn signal_with_start_workflow(
         &self,
         mut request: SignalWithStartRequest,
     ) -> Result<SignalWithStartResult> {
         apply_client_cron_signal_backoff(&mut request)?;
-        let resolution = self
-            .resolve_conflict(
-                request.namespace_id,
-                &request.workflow_id,
-                &request.request.request_id.0,
-                request.conflict_policy,
-                request.reuse_policy,
-            )
-            .await?;
-        match resolution {
-            ConflictResolution::Absent | ConflictResolution::ClosedAllowReuse => {
-                match self
-                    .submit(request.run_key, Command::SignalWithStart(request.clone()))
-                    .await?
-                {
-                    CommitResult::Applied { .. } => Ok(SignalWithStartResult::Started {
-                        run_key: request.run_key,
-                        run_id: request.run_id,
-                        first_execution_run_id: request
-                            .first_execution_run_id
-                            .unwrap_or(request.run_id),
-                    }),
-                    // A duplicate here means THIS run already accepted this
-                    // request id (the dedupe table is run-scoped) — a redriven
-                    // commit of the same start. Effectively unreachable (the
-                    // OCC seq check fires first for an existing run), mapped
-                    // to idempotent success defensively rather than erroring.
-                    CommitResult::Duplicate => Ok(SignalWithStartResult::Started {
-                        run_key: request.run_key,
-                        run_id: request.run_id,
-                        first_execution_run_id: request
-                            .first_execution_run_id
-                            .unwrap_or(request.run_id),
-                    }),
-                    CommitResult::Conflict { reason } => Err(anyhow!("conflict: {reason}")),
-                    CommitResult::CurrentExecutionConflict {
-                        existing_run_key, ..
-                    } => Err(anyhow!(
-                        "current execution already exists: {existing_run_key:?}"
-                    )),
-                }
-            }
-            ConflictResolution::UseExisting {
-                run_key,
-                run_id,
-                first_execution_run_id,
-            } => {
-                let execution = ExecutionRef {
-                    namespace_id: request.namespace_id,
-                    workflow_id: request.workflow_id.clone(),
-                    run_id: Some(run_id),
-                };
-                match self
-                    .signal_workflow(
-                        execution,
-                        SignalRequest {
-                            signal_name: request.signal_name,
-                            input: request.signal_input,
-                            header: request.header,
-                            links: request.links,
-                            request: request.request,
-                            now: request.now,
-                        },
-                    )
-                    .await?
-                {
-                    CommitResult::Applied { .. } | CommitResult::Duplicate => {
-                        Ok(SignalWithStartResult::Signaled {
-                            run_key,
-                            run_id,
-                            first_execution_run_id,
-                        })
-                    }
-                    CommitResult::Conflict { reason } => Err(anyhow!("conflict: {reason}")),
-                    CommitResult::CurrentExecutionConflict {
-                        existing_run_key, ..
-                    } => Err(anyhow!(
-                        "current execution already exists: {existing_run_key:?}"
-                    )),
-                }
-            }
-            ConflictResolution::TerminateAndStart { run_key } => {
-                self.terminate_existing_for_conflict(
+        const MAX_RESOLUTION_ATTEMPTS: usize = 5;
+        for _ in 0..MAX_RESOLUTION_ATTEMPTS {
+            let resolution = self
+                .resolve_conflict(
                     request.namespace_id,
-                    request.workflow_id.clone(),
-                    run_key,
-                    request.request.clone(),
+                    &request.workflow_id,
+                    &request.request.request_id.0,
+                    request.conflict_policy,
+                    request.reuse_policy,
+                    Some(request.run_key),
                 )
                 .await?;
-                match self
-                    .submit(request.run_key, Command::SignalWithStart(request.clone()))
-                    .await?
-                {
-                    CommitResult::Applied { .. } => Ok(SignalWithStartResult::Started {
+            let incumbent = match resolution {
+                ConflictResolution::Absent | ConflictResolution::ClosedAllowReuse => None,
+                ConflictResolution::TerminateAndStart { run_key } => Some(run_key),
+                ConflictResolution::UseExisting {
+                    run_key,
+                    run_id,
+                    first_execution_run_id,
+                } => {
+                    // Refusals precede request-id deduplication for this signal
+                    // (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:273-300 @ v1.31.0).
+                    let result = self
+                        .signal_run(
+                            ExecutionRef {
+                                namespace_id: request.namespace_id,
+                                workflow_id: request.workflow_id.clone(),
+                                run_id: Some(run_id),
+                            },
+                            SignalRequest {
+                                signal_name: request.signal_name.clone(),
+                                input: request.signal_input.clone(),
+                                header: request.header.clone(),
+                                links: request.links.clone(),
+                                request: request.request.clone(),
+                                now: request.now,
+                            },
+                            DuplicateOrder::AfterRefusals,
+                            None,
+                        )
+                        .await?;
+                    match result {
+                        CommitResult::Applied { .. } | CommitResult::Duplicate => {
+                            return Ok(SignalWithStartResult::Signaled {
+                                run_key,
+                                run_id,
+                                first_execution_run_id,
+                            });
+                        }
+                        CommitResult::CurrentExecutionConflict { .. } => continue,
+                        CommitResult::Conflict { reason } => {
+                            tracing::warn!(%reason, "signal-with-start signal conflicted");
+                            return Err(anyhow!("signal-with-start signal conflicted"));
+                        }
+                    }
+                }
+                ConflictResolution::Rejected {
+                    run_key,
+                    run_id,
+                    first_execution_run_id,
+                    start_request_id,
+                    reason,
+                } => {
+                    return Ok(SignalWithStartResult::Rejected {
+                        run_key,
+                        run_id,
+                        first_execution_run_id,
+                        start_request_id,
+                        reason,
+                    });
+                }
+                ConflictResolution::DedupRetried {
+                    run_key,
+                    run_id,
+                    first_execution_run_id,
+                    ..
+                } => {
+                    return Ok(SignalWithStartResult::Started {
+                        run_key,
+                        run_id,
+                        first_execution_run_id,
+                    });
+                }
+            };
+            let command = Command::SignalWithStart(request.clone());
+            let result = match incumbent {
+                Some(run_key) => {
+                    Box::pin(self.replace_running_run(run_key, command, false)).await?
+                }
+                None => self.submit(request.run_key, command).await?,
+            };
+            match result {
+                CommitResult::Applied { .. } | CommitResult::Duplicate => {
+                    return Ok(SignalWithStartResult::Started {
                         run_key: request.run_key,
                         run_id: request.run_id,
                         first_execution_run_id: request
                             .first_execution_run_id
                             .unwrap_or(request.run_id),
-                    }),
-                    // A duplicate here means THIS run already accepted this
-                    // request id (the dedupe table is run-scoped) — a redriven
-                    // commit of the same start. Effectively unreachable (the
-                    // OCC seq check fires first for an existing run), mapped
-                    // to idempotent success defensively rather than erroring.
-                    CommitResult::Duplicate => Ok(SignalWithStartResult::Started {
-                        run_key: request.run_key,
-                        run_id: request.run_id,
-                        first_execution_run_id: request
-                            .first_execution_run_id
-                            .unwrap_or(request.run_id),
-                    }),
-                    CommitResult::Conflict { reason } => Err(anyhow!("conflict: {reason}")),
-                    CommitResult::CurrentExecutionConflict {
-                        existing_run_key, ..
-                    } => Err(anyhow!(
-                        "current execution already exists: {existing_run_key:?}"
-                    )),
+                    });
+                }
+                CommitResult::CurrentExecutionConflict { .. } => continue,
+                CommitResult::Conflict { reason } => {
+                    if incumbent.is_some() {
+                        continue;
+                    }
+                    tracing::warn!(%reason, "signal-with-start start conflicted");
+                    return Err(anyhow!("signal-with-start start conflicted"));
                 }
             }
-            ConflictResolution::Rejected {
-                run_key,
-                run_id,
-                first_execution_run_id,
-                start_request_id,
-                reason,
-            } => Ok(SignalWithStartResult::Rejected {
-                run_key,
-                run_id,
-                first_execution_run_id,
-                start_request_id,
-                reason,
-            }),
-            // A retried signal-with-start whose RequestId authored the incumbent's start is
-            // idempotent: return the existing run (mirrors the start dedup path, api.go:332).
-            ConflictResolution::DedupRetried {
-                run_key,
-                run_id,
-                first_execution_run_id,
-                ..
-            } => Ok(SignalWithStartResult::Started {
-                run_key,
-                run_id,
-                first_execution_run_id,
-            }),
         }
+        Err(anyhow!(
+            "signal-with-start exceeded conflict resolution attempts"
+        ))
     }
 
-    /// Deliver an external signal to a running workflow.
+    /// Deliver a client's signal (SignalWorkflowExecution, or a batch
+    /// operation's) to a run. A repeat of a request the run already applied
+    /// succeeds as a duplicate, even when the run has since closed, is closing,
+    /// or has reached the signal limit (`signal-update-limits` criterion 2.2).
     pub async fn signal_workflow(
         &self,
         execution: ExecutionRef,
         request: SignalRequest,
+    ) -> Result<CommitResult> {
+        self.signal_run(execution, request, DuplicateOrder::BeforeRefusals, None)
+            .await
+    }
+
+    /// Deliver a client's signal as [`signal_workflow`](Self::signal_workflow)
+    /// does, spending `reservation`, which the caller took for the run key it
+    /// resolved before reading any run state.
+    pub async fn signal_workflow_reserved(
+        &self,
+        execution: ExecutionRef,
+        request: SignalRequest,
+        reservation: SubmitReservation,
+    ) -> Result<CommitResult> {
+        self.signal_run(
+            execution,
+            request,
+            DuplicateOrder::BeforeRefusals,
+            Some(reservation),
+        )
+        .await
+    }
+
+    /// Deliver a signal to a run, answering its refusals in `order` with its
+    /// request id.
+    ///
+    /// The signal's lane claim is taken as soon as the run key is known and
+    /// before any run-state read, so a lane or run at its bound refuses the
+    /// signal for the cost of the run-key resolution alone. Every early return
+    /// below drops the claim, which gives it back.
+    async fn signal_run(
+        &self,
+        execution: ExecutionRef,
+        request: SignalRequest,
+        order: DuplicateOrder,
+        reservation: Option<SubmitReservation>,
     ) -> Result<CommitResult> {
         let run_key = self
             .repo
             .resolve_execution(&execution)
             .await?
             .ok_or_else(|| anyhow!("execution not found"))?;
+        // A claim the caller took for a run key that no longer resolves here
+        // would admit this signal against another run's queue: give it back and
+        // claim for the run this resolution names.
+        let reservation = match reservation {
+            Some(reservation) if reservation.run_key() == run_key => reservation,
+            stale => {
+                drop(stale);
+                self.reserve_submit(run_key)?
+            }
+        };
+        let request_id = request.request.request_id.clone();
+        let applied = || {
+            crate::signal_limits::run_applied_request(
+                self.repo.as_ref(),
+                run_key,
+                execution.namespace_id,
+                &execution.workflow_id,
+                &request_id,
+            )
+        };
         // A workflow that already ATTEMPTED to close (a close command bounced
         // off buffered events with UnhandledCommand) rejects new signals while
         // the retrying WFT is started — otherwise a steady signal stream could
@@ -992,11 +989,20 @@ where
         {
             match self.repo.load_run(run_key).await? {
                 LoadedRun::Existing(state) if state.status.is_open() => {
+                    // v1.31.0 checks the count before closing
+                    // (`signal_workflow_util.go:53-70 @ v1.31.0`): a run at the
+                    // limit goes on to the kernel, whose refusal answers
+                    // (`signal-update-limits` criterion 2.3).
                     if state
                         .pending_workflow_task
                         .as_ref()
                         .is_some_and(|pending| pending.started_event_id.is_some())
+                        && state.signal_count
+                            < tokeira_kernel::limits::MAXIMUM_SIGNALS_PER_EXECUTION
                     {
+                        if order == DuplicateOrder::BeforeRefusals && applied().await? {
+                            return Ok(CommitResult::Duplicate);
+                        }
                         return Err(crate::errors::WorkflowClosing.into());
                     }
                 }
@@ -1010,7 +1016,22 @@ where
                 }
             }
         }
-        self.submit(run_key, Command::Signal(request)).await
+        match self
+            .submit_reserved(run_key, Command::Signal(request), reservation)
+            .await
+        {
+            Err(error)
+                if order == DuplicateOrder::BeforeRefusals
+                    && crate::signal_limits::SignalRefusal::of(&error).is_some() =>
+            {
+                if applied().await? {
+                    Ok(CommitResult::Duplicate)
+                } else {
+                    Err(error)
+                }
+            }
+            result => result,
+        }
     }
 
     /// Clear a run's sticky affinity (`ResetStickyTaskQueue` @ v1.31.0;
@@ -1026,7 +1047,7 @@ where
         self.submit(
             run_key,
             Command::ResetSticky(tokeira_kernel::ResetStickyRequest {
-                now: OffsetDateTime::now_utc(),
+                now: self.clock.now(),
             }),
         )
         .await
@@ -1091,7 +1112,7 @@ where
                 }
             }
 
-            let (bundle, epoch) = {
+            let (bundle, fence) = {
                 let owner = self.shard_owner.read().expect("shard_owner lock poisoned");
                 let bundle = execution_home_bundle(
                     state.namespace_id.0.as_bytes(),
@@ -1104,27 +1125,59 @@ where
                 if self.runtime_drain.is_draining() || !owner.is_active(bundle) {
                     return Err(NotShardOwner::local(bundle, local_epoch).into());
                 }
-                let commit_epoch = if self.config.controller_managed_placement {
-                    local_epoch
-                } else {
-                    ShardEpoch::ZERO
-                };
-                (bundle, commit_epoch)
+                // The deletion's first transaction is fenced by the home's
+                // lease, as a lane's commit is (`bundle-lease-fence`).
+                (bundle, owner.fence_at(bundle, local_epoch))
             };
 
-            match self
-                .repo
-                .delete_run_for_bundle(
-                    run_key,
-                    bundle,
-                    DeleteRunRequest {
-                        expected_seq: state.transition_seq,
-                        deleted_at: request.now,
-                    },
-                    epoch,
-                )
-                .await?
-            {
+            // The first transaction removes the run's workflow dispatch row,
+            // which a recovery's repair reconciles, so it holds the execution
+            // home's write permit, as a lane's commit does. Waiting for the
+            // permit is still cancellable.
+            let write = crate::serving_gate::admit(&self.shard_owner, bundle).await?;
+            // The first transaction and the purge's handoff run in a task the
+            // caller's cancellation doesn't stop: a caller whose deadline
+            // expires while the first transaction commits can't leave a
+            // committed deletion without its purge (`bounded-bulk-writes`).
+            // DeleteWorkflowExecution returns once the run is unreachable, as
+            // v1.31.0 returns once it has added its delete task
+            // (`service/history/api/deleteworkflow/api.go:86-98 @ v1.31.0`).
+            let repo = self.repo.clone();
+            let purger = self.purger.clone();
+            let shard_owner = self.shard_owner.clone();
+            let purge_inline = request.purge_inline;
+            let deletion = DeleteRunRequest {
+                expected_seq: state.transition_seq,
+                deleted_at: request.now,
+            };
+            let outcome = self
+                .runtime_shutdown
+                .spawn_request(async move {
+                    let outcome = repo
+                        .delete_run_for_bundle(run_key, bundle, deletion, fence)
+                        .await
+                        .map_err(|error| crate::errors::lease_loss(error, &shard_owner));
+                    // The purge writes none of the rows a repair reconciles, so it
+                    // doesn't hold a recovery of the home up.
+                    drop(write);
+                    let outcome = outcome?;
+                    if matches!(outcome, DeleteRunResult::Deleted { .. }) {
+                        if !purge_inline {
+                            purger.enqueue(run_key);
+                        } else if let Err(error) = repo.purge_run(run_key).await {
+                            tracing::warn!(
+                                ?error,
+                                run_key = ?run_key,
+                                "a deleted run's purge failed; the purger will finish it"
+                            );
+                            purger.enqueue(run_key);
+                        }
+                    }
+                    anyhow::Ok(outcome)
+                })
+                .await
+                .map_err(|error| anyhow!("workflow deletion task failed: {error}"))??;
+            match outcome {
                 DeleteRunResult::Deleted { tombstone } => {
                     self.cleanup_deleted_run(run_key).await;
                     return Ok(WorkflowDeletion { tombstone });
@@ -1189,7 +1242,7 @@ where
             attached_links: Vec::new(),
             attached_request_id: None,
             request,
-            now: OffsetDateTime::now_utc(),
+            now: self.clock.now(),
             completion_callback_limit: None,
         };
         self.submit(run_key, Command::UpdateExecutionOptions(update))
@@ -1279,32 +1332,22 @@ where
             .filter(|activity| request.target.matches(activity))
             .filter(|activity| activity.started_at.is_none())
         {
-            // Attempt 1 has never been through a retry, so it carries no backoff
-            // delay: its next schedule time is simply its current schedule time.
-            // Only genuine retries (attempt > 1) reproject eligibility from the
-            // policy — `GetNextScheduledTime` leaves attempt-1 unchanged
-            // (activity.go:231 @ v1.31.0). Applying `initial_interval` here (the
-            // saturating exponent-0 backoff) would shift a scheduled attempt-1
-            // activity's Describe time and spawn a spurious delayed publish.
+            // Attempt 1 keeps its schedule, including after an attempt reset:
+            // applying initial_interval would introduce a spurious delay
+            // (service/history/workflow/activity.go:238-239 @ v1.31.0).
             let backoff_for = |policy: Option<&tokeira_types::RetryPolicy>| -> Duration {
                 if activity.attempt <= 1 {
                     Duration::ZERO
                 } else {
+                    // Options updates recompute for the current attempt, one
+                    // exponential step beyond the delay that scheduled it
+                    // (service/history/workflow/activity.go:241,
+                    // common/backoff/retry.go:183-185 @ v1.31.0).
                     policy
-                        .map(|policy| {
-                            crate::retry::compute_retry_backoff(
-                                policy,
-                                activity.attempt.saturating_sub(1),
-                            )
-                        })
+                        .map(|policy| crate::retry::compute_retry_backoff(policy, activity.attempt))
                         .unwrap_or(Duration::ZERO)
                 }
             };
-            let old_backoff = backoff_for(activity.retry_policy.as_ref());
-            let anchor = activity
-                .current_attempt_scheduled_at
-                .map(|scheduled_at| scheduled_at - old_backoff)
-                .unwrap_or(request.now);
             let new_policy = if request.restore_original_options {
                 original_options
                     .get(&activity.activity_id)
@@ -1313,7 +1356,21 @@ where
                 patched_retry_policy(activity.retry_policy.clone(), &request.retry_policy)?
             };
             let new_backoff = backoff_for(new_policy.as_ref());
-            reschedule_at.insert(activity.activity_id.clone(), anchor + new_backoff);
+            // A timeout does not advance the completion timestamp, so undoing
+            // the previous backoff would recover the wrong anchor. Nil reads as
+            // the Unix epoch; attempt 1 and nonpositive intervals keep ScheduledTime
+            // (service/history/workflow/activity.go:238-251 @ v1.31.0).
+            let scheduled_at = if activity.attempt > 1 && new_backoff.is_positive() {
+                deadline_after(
+                    activity
+                        .last_attempt_complete_time
+                        .unwrap_or(OffsetDateTime::UNIX_EPOCH),
+                    new_backoff,
+                )
+            } else {
+                activity.current_attempt_scheduled_at.unwrap_or(request.now)
+            };
+            reschedule_at.insert(activity.activity_id.clone(), scheduled_at);
         }
 
         let result = self
@@ -1337,72 +1394,6 @@ where
             )
             .await?;
 
-        if let CommitResult::Applied { new_state } = &result {
-            for (activity_id, dispatch_at) in reschedule_at {
-                let Some(activity) = new_state.activities.get(&activity_id) else {
-                    continue;
-                };
-                if activity.started_at.is_some() || activity.pause_info.is_some() {
-                    continue;
-                }
-                self.activity_tracking
-                    .record_retry(run_key, &activity_id, dispatch_at);
-                let task = DispatchableActivityTask {
-                    run_key,
-                    queue: QueueKey {
-                        namespace_id: new_state.namespace_id,
-                        task_queue: activity.task_queue.clone(),
-                        task_kind: TaskKind::Activity,
-                        deployment: activity
-                            .deployment
-                            .clone()
-                            .or_else(|| new_state.deployment.clone()),
-                        build_id: activity
-                            .build_id
-                            .clone()
-                            .or_else(|| new_state.build_id.clone()),
-                    },
-                    activity_id: activity.activity_id.clone(),
-                    input: activity.input.clone(),
-                    schedule_event_id: activity.schedule_event_id,
-                    attempt: activity.attempt,
-                    dispatch_revision: new_state
-                        .versioning_info
-                        .as_ref()
-                        .map(|info| info.revision_number)
-                        .unwrap_or_default(),
-                    // The options update bumped the activity stamp; the republish
-                    // carries the new stamp so any pre-update offer is fenced.
-                    stamp: activity.stamp,
-                    priority: merge_priority(
-                        new_state.priority.as_ref(),
-                        activity.priority.as_ref(),
-                    ),
-                    order: None,
-                };
-                let delay = dispatch_at - OffsetDateTime::now_utc();
-                if delay.is_positive() {
-                    let broker = self.activity_broker.clone();
-                    let metrics = self.delivery_metrics.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            delay.whole_milliseconds().max(0) as u64,
-                        ))
-                        .await;
-                        if let Err(error) = broker.publish_activity_task(task, Some(&metrics)).await
-                        {
-                            tracing::warn!(?error, run_key = ?run_key, activity_id, "failed to publish rescheduled activity after option update");
-                        }
-                    });
-                } else if let Err(error) = self
-                    .activity_broker
-                    .publish_activity_task(task, Some(&self.delivery_metrics))
-                    .await
-                {
-                    tracing::warn!(?error, run_key = ?run_key, activity_id, "failed to publish rescheduled activity after option update");
-                }
-            }
-        }
         Ok(result)
     }
 
@@ -1412,7 +1403,8 @@ where
         run_key: RunKey,
         request: UnpauseActivitiesRequest,
     ) -> Result<CommitResult> {
-        let dispatch_at = jittered_dispatch_at(request.now, request.jitter);
+        let dispatch_at =
+            jittered_dispatch_at(request.now, request.jitter, self.identities.as_ref());
         self.submit(
             run_key,
             Command::UnpauseActivity(tokeira_kernel::UnpauseActivityRequest {
@@ -1443,7 +1435,8 @@ where
         } else {
             std::collections::BTreeMap::new()
         };
-        let dispatch_at = jittered_dispatch_at(request.now, request.jitter);
+        let dispatch_at =
+            jittered_dispatch_at(request.now, request.jitter, self.identities.as_ref());
         self.submit(
             run_key,
             Command::ResetActivity(tokeira_kernel::ResetActivityRequest {
@@ -1466,21 +1459,19 @@ where
         state: &tokeira_kernel::WorkflowState,
         target: &ActivityControlTarget,
     ) -> Result<std::collections::BTreeMap<String, tokeira_kernel::ActivityOriginalOptions>> {
-        let history = self.repo.read_history(run_key, 0, usize::MAX).await?;
-        // Index the schedule events once so a type/all restore is O(H + A)
-        // rather than a full-history scan per matching activity.
-        let events_by_id: std::collections::HashMap<i64, &_> = history
-            .iter()
-            .map(|event| (event.event_id, event))
-            .collect();
         let mut options = std::collections::BTreeMap::new();
         for activity in state
             .activities
             .values()
             .filter(|activity| target.matches(activity))
         {
-            let scheduled = events_by_id
-                .get(&activity.schedule_event_id)
+            // Read the schedule event by its id, with the one lookup that
+            // returns only the batch holding it (`history-pagination` criterion
+            // 2.8; `activity-inputs-from-history` criterion 2.3).
+            let scheduled = self
+                .repo
+                .read_history_event(run_key, activity.schedule_event_id)
+                .await?
                 .ok_or_else(|| anyhow!("activity schedule event not found"))?;
             let HistoryEventKind::ActivityTaskScheduled {
                 task_queue,
@@ -1511,158 +1502,8 @@ where
         Ok(options)
     }
 
-    /// Reset a workflow execution and synchronously materialize the replayed successor.
-    pub async fn reset_workflow(
-        &self,
-        execution: ExecutionRef,
-        request: tokeira_kernel::ResetRequest,
-    ) -> Result<ResetWorkflowResult> {
-        let run_key = self
-            .repo
-            .resolve_execution(&execution)
-            .await?
-            .ok_or_else(|| anyhow!("execution not found"))?;
-        // v1.31.0 resets the BASE run but supersedes and terminates the chain's
-        // CURRENT run when it is a DIFFERENT, still-running run
-        // (`workflow_resetter.go` terminateWorkflow, identity=IdentityResetter). The
-        // base==current-running case is already handled by `apply_reset` terminating
-        // the base. The running current is the OPEN-execution pointer — NOT
-        // `find_latest_run`, whose `started_at` ordering is unreliable for a reset
-        // successor (its start time is replayed from the base's prefix, so it looks
-        // older than the original run it superseded). Resolve it BEFORE the fork so
-        // the freshly materialized successor does not become the pointer first.
-        let current_run_key = self
-            .repo
-            .resolve_execution(&ExecutionRef {
-                namespace_id: execution.namespace_id,
-                workflow_id: execution.workflow_id.clone(),
-                run_id: None,
-            })
-            .await?;
-        let successor_run_key = RunKey::derive(
-            execution.namespace_id,
-            &execution.workflow_id,
-            request.new_run_id,
-        );
-        let reset_reason = request.reason.clone();
-        let reset_now = request.now;
-        let reset_principal = request.request.principal.clone();
-        let successor_run_id = request.new_run_id;
-        let fork_event_id = request.fork_event_id;
-        match self.submit(run_key, Command::Reset(request)).await? {
-            CommitResult::Applied { .. } => {}
-            CommitResult::Duplicate => {
-                return Err(anyhow!(
-                    "unexpected duplicate reset commit for {:?}",
-                    run_key
-                ));
-            }
-            CommitResult::Conflict { reason } => return Err(anyhow!("conflict: {reason}")),
-            CommitResult::CurrentExecutionConflict {
-                existing_run_key, ..
-            } => {
-                return Err(anyhow!(
-                    "current execution already exists: {existing_run_key:?}"
-                ));
-            }
-        }
-        // Terminate the current run iff it is distinct from the base and still open.
-        if let Some(current_run_key) = current_run_key
-            && current_run_key != run_key
-            && let tokeira_kernel::LoadedRun::Existing(current) =
-                self.repo.load_run(current_run_key).await?
-            && current.is_open()
-        {
-            let terminate = tokeira_kernel::TerminateRequest {
-                reason: reset_reason,
-                details: None,
-                identity: "reset".to_string(),
-                links: Vec::new(),
-                request: RequestContext {
-                    request_id: tokeira_types::RequestId(format!(
-                        "reset-terminate:{}",
-                        successor_run_id.0
-                    )),
-                    caller_identity: None,
-                    principal: reset_principal,
-                    received_at: reset_now,
-                },
-                now: reset_now,
-            };
-            self.submit(current_run_key, Command::Terminate(terminate))
-                .await?;
-        }
-        // v1.31.0's reset RPC is synchronous: fork, WFTFailed(RESET), reapply,
-        // and the fresh WorkflowTaskScheduled are all durable before it returns,
-        // and callers assert the successor's history immediately. Tokeira's lane
-        // materializes the successor inline with the base commit (done by the
-        // time submit() replies) but authors the fork-point WFT failure via an
-        // off-lane task — wait until the successor's history holds a
-        // `WorkflowTaskFailed(ResetWorkflow)` at or after the fork point. The
-        // copied prefix ends before `fork_event_id` (any earlier reset marker
-        // from a prior reset sits strictly inside the prefix), so this
-        // condition is unique to the boundary; raw event-id growth is NOT
-        // sufficient — when the fork WFT was scheduled-not-started, a
-        // concurrent signal can take `fork_event_id` before the failure lands.
-        // Once present, the marker persists (monotone), which keeps the wait
-        // robust against a fast worker consuming the fresh task concurrently.
-        const RESET_BOUNDARY_WAIT_ATTEMPTS: usize = 250;
-        const RESET_BOUNDARY_WAIT_INTERVAL: std::time::Duration =
-            std::time::Duration::from_millis(20);
-        const RESET_BOUNDARY_SCAN_PAGE: usize = 64;
-        for _ in 0..RESET_BOUNDARY_WAIT_ATTEMPTS {
-            let boundary_window = self
-                .repo
-                .read_history(
-                    successor_run_key,
-                    fork_event_id - 1,
-                    RESET_BOUNDARY_SCAN_PAGE,
-                )
-                .await?;
-            let boundary_landed = boundary_window.iter().any(|event| {
-                matches!(
-                    &event.kind,
-                    tokeira_kernel::HistoryEventKind::WorkflowTaskFailed {
-                        failure_cause: tokeira_kernel::WorkflowTaskFailedCause::ResetWorkflow,
-                        ..
-                    }
-                )
-            });
-            if boundary_landed {
-                return Ok(ResetWorkflowResult {
-                    successor_run_key,
-                    successor_run_id,
-                });
-            }
-            tokio::time::sleep(RESET_BOUNDARY_WAIT_INTERVAL).await;
-        }
-        tracing::warn!(
-            successor_run_key = ?successor_run_key,
-            "reset successor's fork-point workflow task failure did not land before the RPC deadline; returning anyway"
-        );
-        Ok(ResetWorkflowResult {
-            successor_run_key,
-            successor_run_id,
-        })
-    }
-
-    /// Decide how a start/signal-with-start should proceed given the target
-    /// WorkflowId's current and historical runs.
-    ///
-    /// Two tiers, in order:
-    /// 1. If there is a *currently-open* run for this WorkflowId, the
-    ///    `WorkflowIdConflictPolicy` decides: Fail → Rejected, UseExisting →
-    ///    reuse it, TerminateExisting → terminate-then-start. Reuse policy never
-    ///    enters into it, because reuse only concerns *closed* runs.
-    /// 2. Otherwise the `WorkflowIdReusePolicy` is evaluated against the latest
-    ///    run: AllowDuplicate always permits, AllowDuplicateFailedOnly permits
-    ///    only when the prior run ended in a non-success terminal state
-    ///    (Failed/Cancelled/Terminated/TimedOut), and RejectDuplicate refuses.
-    ///
-    /// The open-run lookup uses the current-execution pointer while the reuse
-    /// check uses `find_latest_run`; both reload the run because the pointer can
-    /// race a just-closed run, and the status read must come from authoritative
-    /// state, not the index.
+    /// The request id that authored a run's start event, for start
+    /// deduplication and already-started details.
     async fn start_request_id_for_run(
         &self,
         state: &tokeira_kernel::WorkflowState,
@@ -1691,6 +1532,25 @@ where
             .unwrap_or_default())
     }
 
+    /// Decide how a start/signal-with-start should proceed given the target
+    /// WorkflowId's current and historical runs.
+    ///
+    /// Two tiers, in order:
+    /// 1. If there is a *currently-open* run for this WorkflowId, the
+    ///    `WorkflowIdConflictPolicy` decides: Fail → Rejected, UseExisting →
+    ///    reuse it, TerminateExisting → atomic replacement. Reuse policy never
+    ///    enters into it, because reuse only concerns *closed* runs.
+    /// 2. Otherwise the `WorkflowIdReusePolicy` is evaluated against the latest
+    ///    run: AllowDuplicate always permits, AllowDuplicateFailedOnly permits
+    ///    only when the prior run ended in a non-success terminal state
+    ///    (Failed/Cancelled/Terminated/TimedOut), and RejectDuplicate refuses.
+    ///
+    /// The open-run lookup uses the current-execution pointer while the reuse
+    /// check uses `find_latest_run`; both reload the run because the pointer can
+    /// race a just-closed run, and the status read must come from authoritative
+    /// state, not the index. Signal-with-start restricts deduplication to the
+    /// same attempt: a new call replaces again even with the same request id
+    /// (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:57-174,260-266 @ v1.31.0).
     async fn resolve_conflict(
         &self,
         namespace_id: NamespaceId,
@@ -1698,6 +1558,7 @@ where
         request_id: &str,
         conflict_policy: WorkflowIdConflictPolicy,
         reuse_policy: WorkflowIdReusePolicy,
+        dedupe_run: Option<RunKey>,
     ) -> Result<ConflictResolution> {
         let current_execution = ExecutionRef {
             namespace_id,
@@ -1713,7 +1574,10 @@ where
                 // v1.31.0 handleConflict (startworkflow/api.go:328-336): a retried start whose
                 // RequestId already authored this run's WorkflowExecutionStarted is deduped to the
                 // incumbent BEFORE any conflict policy applies.
-                if !request_id.is_empty() && start_request_id == request_id {
+                if dedupe_run.is_none_or(|expected| expected == run_key)
+                    && !request_id.is_empty()
+                    && start_request_id == request_id
+                {
                     return Ok(ConflictResolution::DedupRetried {
                         run_key,
                         run_id: state.run_id,
@@ -1755,7 +1619,10 @@ where
         };
         let start_request_id = self.start_request_id_for_run(&state).await?;
         if state.status.is_open() {
-            if !request_id.is_empty() && start_request_id == request_id {
+            if dedupe_run.is_none_or(|expected| expected == run_key)
+                && !request_id.is_empty()
+                && start_request_id == request_id
+            {
                 return Ok(ConflictResolution::DedupRetried {
                     run_key,
                     run_id: state.run_id,
@@ -1790,7 +1657,10 @@ where
         // signal_with_start_workflow.go:264-266 @ v1.31.0). Without this, a
         // network-retried start after a fast-closing first run would silently
         // create a second run.
-        if !request_id.is_empty() && start_request_id == request_id {
+        if dedupe_run.is_none_or(|expected| expected == run_key)
+            && !request_id.is_empty()
+            && start_request_id == request_id
+        {
             return Ok(ConflictResolution::DedupRetried {
                 run_key,
                 run_id: state.run_id,
@@ -1837,74 +1707,103 @@ where
         })
     }
 
-    /// Terminate the open run that a TerminateExisting conflict policy is
-    /// displacing, before a replacement start is committed.
-    ///
-    /// Resolves the live run id from durable state and issues a terminate
-    /// carrying a policy-derived reason/identity. A `Conflict` is surfaced as an
-    /// error so the caller does not start a replacement over a run that failed
-    /// to terminate; `Duplicate` is tolerated as already-terminated.
-    async fn terminate_existing_for_conflict(
+    /// The successor identity is fixed before either history is built. Only a
+    /// size refusal may expose a closed incumbent before the new run is current.
+    async fn replace_running_run(
         &self,
-        namespace_id: NamespaceId,
-        workflow_id: tokeira_types::WorkflowId,
-        run_key: RunKey,
-        request: RequestContext,
-    ) -> Result<()> {
-        let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
-            return Err(anyhow!("execution not found"));
+        incumbent: RunKey,
+        command: Command,
+        reserve_poller: bool,
+    ) -> Result<CommitResult> {
+        let (new_key, new_id, request) = match &command {
+            Command::Start(start) => (start.run_key, start.run_id, &start.request),
+            Command::StartAndUpdate(start) => (
+                start.start.run_key,
+                start.start.run_id,
+                &start.start.request,
+            ),
+            Command::SignalWithStart(start) => (start.run_key, start.run_id, &start.request),
+            _ => unreachable!("replacement carries a start command"),
         };
-        let execution = ExecutionRef {
-            namespace_id,
-            workflow_id,
-            run_id: Some(state.run_id),
+        let LoadedRun::Existing(state) = self.repo.load_run(incumbent).await? else {
+            return Ok(CommitResult::Conflict {
+                reason: "replacement incumbent changed".into(),
+            });
         };
+        let mut context = request.clone();
+        // Keep the start request id free for the new run, and retain the old
+        // termination's stable identity across retries.
+        context.request_id = tokeira_types::RequestId(format!(
+            "conflict-terminate:{}:{}",
+            request.request_id.0, state.run_id.0
+        ));
+        let terminate = replacement_termination(new_id, context, self.clock.now());
         match self
-            .terminate_workflow(
-                execution,
-                TerminateRequest {
-                    reason: "terminated by workflow id conflict policy".to_string(),
-                    details: None,
-                    identity: request
-                        .caller_identity
-                        .clone()
-                        .unwrap_or_else(|| "workflow-id-conflict-policy".to_string()),
-                    links: Vec::new(),
-                    request: RequestContext {
-                        // v1.31.0's internal conflict-terminate (workflow_id_dedup.go:202
-                        // terminateWorkflowAction) runs under IdentityHistoryService and does NOT
-                        // consume the start's RequestId — that id is reserved for the new run's
-                        // WorkflowExecutionStarted. tokeira records a request-dedupe op for every
-                        // terminate (kernel.rs apply_terminate); the start's id must stay free to
-                        // author the replacement run's start event (and its request_id_infos
-                        // entry, which the retry-dedup path reads). Derive a distinct,
-                        // deterministic id keyed on the displaced run so retries of the same
-                        // terminate stay idempotent while the start's id stays free.
-                        request_id: tokeira_types::RequestId(format!(
-                            "conflict-terminate:{}:{}",
-                            request.request_id.0, state.run_id.0
-                        )),
-                        caller_identity: request.caller_identity,
-                        principal: request.principal,
-                        received_at: request.received_at,
-                    },
-                    now: OffsetDateTime::now_utc(),
-                },
+            .submit_replacement(
+                incumbent,
+                Command::Terminate(terminate),
+                command.clone(),
+                reserve_poller,
             )
-            .await?
+            .await
         {
-            CommitResult::Applied { .. } | CommitResult::Duplicate => Ok(()),
-            CommitResult::Conflict { reason } => Err(anyhow!("conflict: {reason}")),
-            CommitResult::CurrentExecutionConflict {
-                existing_run_key, ..
-            } => Err(anyhow!(
-                "current execution already exists: {existing_run_key:?}"
-            )),
+            Err(error) if error.is::<ReplacementSizeFallback>() => {
+                self.submit_start(new_key, command, reserve_poller).await
+            }
+            result => result,
         }
     }
 }
 
+/// Match the history service's replacement event independently of the caller.
+/// The request identity remains caller-selected for durable deduplication.
+/// See service/history/api/workflow_id_dedup.go:202-231 and
+/// common/payloads/payloads.go:15-19 @ v1.31.0.
+pub(crate) fn replacement_termination(
+    new_run_id: RunId,
+    request: RequestContext,
+    now: OffsetDateTime,
+) -> TerminateRequest {
+    let mut payload = tokeira_types::Payload::new(
+        serde_json::to_vec(&format!("terminated by new runID: {}", new_run_id.0))
+            .expect("a string always encodes as JSON"),
+    );
+    payload
+        .metadata
+        .insert("encoding".into(), "json/plain".into());
+    TerminateRequest {
+        reason: "TerminateIfRunning WorkflowIdReusePolicy".into(),
+        details: Some(Payloads(vec![payload])),
+        identity: "history-service".into(),
+        links: Vec::new(),
+        request,
+        now,
+    }
+}
+
+/// Whether a start asks its lane for a parked poll (`reserved-poll-handoff`).
+/// An eager start carries its own worker's identity, and its first workflow
+/// task goes inline to that worker. A delayed start (client start-delay or
+/// cron initial backoff) arms its start-delay timer instead of scheduling a
+/// first task, so there is nothing to hand a poll. Every other start asks.
+fn asks_lane_for_poller(request: &StartRequest) -> bool {
+    request.reserved_poller_identity.is_none()
+        && !request
+            .workflow_start_delay
+            .is_some_and(|delay| delay > Duration::ZERO)
+}
+
 fn prepare_start_request(request: &mut StartRequest, allow_eager_response: bool) -> Result<()> {
+    // Callback links already carry their correlation onto the started event's
+    // callback attributes. Temporal removes equal outer links at admission,
+    // before retries/continue-as-new inherit the accepted original inputs
+    // (service/frontend/workflow_handler.go:dedupLinksFromCallbacks @ v1.31.0).
+    request.links.retain(|link| {
+        !request.completion_callbacks.iter().any(|callback| {
+            matches!(callback.spec, tokeira_kernel::CallbackSpec::Nexus { .. })
+                && callback.links.contains(link)
+        })
+    });
     apply_client_cron_start_backoff(request)?;
     request.eager_execution_accepted = eager_workflow_start_is_accepted(
         request.eager_execution_accepted,
@@ -1954,18 +1853,22 @@ fn apply_client_cron_signal_backoff(request: &mut SignalWithStartRequest) -> Res
 /// when a positive jitter window is supplied, matching v1.31.0's
 /// `scheduleTime = now + rand.Int63n(jitter)` for unpause/reset
 /// (`service/history/workflow/activity.go:368-370 @ v1.31.0`). The publisher then
-/// holds the offer until this instant. Entropy comes from a fresh v4 UUID's
-/// bytes, so no extra dependency is pulled in; a zero or absent jitter (every
-/// current test) yields `now`, i.e. immediate dispatch.
-fn jittered_dispatch_at(now: OffsetDateTime, jitter: Option<Duration>) -> OffsetDateTime {
+/// holds the offer until this instant. Drawing from the stack source keeps reset
+/// and unpause scheduling reproducible alongside its identities; production
+/// retains UUID v4 entropy. Zero or absent jitter consumes no entropy.
+fn jittered_dispatch_at(
+    now: OffsetDateTime,
+    jitter: Option<Duration>,
+    identities: &dyn tokeira_types::IdentitySource,
+) -> OffsetDateTime {
     let Some(jitter) = jitter.filter(|jitter| jitter.is_positive()) else {
         return now;
     };
-    let jitter_nanos = jitter.whole_nanoseconds().max(1) as u128;
-    let bytes = uuid::Uuid::new_v4().into_bytes();
+    let jitter_nanos = jitter.whole_nanoseconds().clamp(1, i128::from(i64::MAX)) as u128;
+    let bytes = identities.next_uuid().into_bytes();
     let entropy = u64::from_le_bytes(bytes[0..8].try_into().expect("16-byte uuid")) as u128;
     let offset_nanos = (entropy % jitter_nanos) as i64;
-    now + Duration::nanoseconds(offset_nanos)
+    deadline_after(now, Duration::nanoseconds(offset_nanos))
 }
 
 /// Precompute the retry policy an `UpdateActivityOptions` field-mask patch would
@@ -1984,6 +1887,8 @@ fn patched_retry_policy(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use tokeira_kernel::Kernel;
+    use tokeira_storage::WriteFence;
 
     use super::*;
     use proptest::prelude::*;
@@ -1992,6 +1897,68 @@ mod tests {
         ExecutionRef, Memo, NamespaceId, Payloads, RequestContext, RequestId, RunId, RunKey,
         SearchAttributes, TaskQueueName, WorkflowId, WorkflowType,
     };
+
+    #[test]
+    fn callback_links_are_not_repeated_on_the_started_event() {
+        let mut request = deletion_start_request();
+        let linked = tokeira_kernel::Link::BatchJob {
+            job_id: "callback".into(),
+        };
+        let independent = tokeira_kernel::Link::BatchJob {
+            job_id: "independent".into(),
+        };
+        request.links = vec![
+            linked.clone(),
+            independent.clone(),
+            linked.clone(),
+            independent.clone(),
+        ];
+        request.completion_callbacks = vec![tokeira_kernel::CompletionCallback {
+            spec: tokeira_kernel::CallbackSpec::Nexus {
+                url: "https://callback.example".into(),
+                header: Default::default(),
+            },
+            links: vec![linked],
+            trigger: tokeira_kernel::CallbackTrigger::WorkflowClosed,
+            registration_time: Some(request.now),
+            state: tokeira_kernel::CallbackState::Standby,
+            attempt: 0,
+            last_attempt_failure: None,
+            last_attempt_complete_time: None,
+            next_attempt_at: None,
+        }];
+        let callbacks = request.completion_callbacks.clone();
+        for _ in 0..2 {
+            prepare_start_request(&mut request, false).unwrap();
+            let transition = BasicKernel
+                .apply(LoadedRun::Absent, Command::Start(request.clone()))
+                .unwrap();
+            assert_eq!(
+                transition.next_state.links,
+                vec![independent.clone(), independent.clone()]
+            );
+            assert_eq!(transition.next_state.completion_callbacks, callbacks);
+        }
+    }
+
+    // Feature: reserved-poll-handoff, Property 3. Only a start with a first
+    // workflow task to hand over, and no worker of its own, asks for a poll.
+    #[test]
+    fn only_a_plain_start_asks_its_lane_for_a_poller() {
+        assert!(asks_lane_for_poller(&deletion_start_request()));
+
+        let mut eager = deletion_start_request();
+        eager.reserved_poller_identity = Some(WorkerIdentity("eager-worker".to_string()));
+        assert!(!asks_lane_for_poller(&eager));
+
+        let mut delayed = deletion_start_request();
+        delayed.workflow_start_delay = Some(Duration::seconds(5));
+        assert!(!asks_lane_for_poller(&delayed));
+
+        let mut undelayed = deletion_start_request();
+        undelayed.workflow_start_delay = Some(Duration::ZERO);
+        assert!(asks_lane_for_poller(&undelayed));
+    }
 
     pub(super) fn deletion_start_request() -> StartRequest {
         let now = OffsetDateTime::UNIX_EPOCH;
@@ -2061,7 +2028,6 @@ mod tests {
             LaneConfig::default(),
             TimerScannerConfig::default(),
             WorkflowTimeoutScannerConfig::default(),
-            BacklogConfig::default(),
         )
     }
 
@@ -2074,6 +2040,8 @@ mod tests {
                 received_at: OffsetDateTime::UNIX_EPOCH,
             },
             now: OffsetDateTime::UNIX_EPOCH + Duration::seconds(5),
+            // These tests read the run's rows right after the call.
+            purge_inline: true,
         }
     }
 
@@ -2129,7 +2097,7 @@ mod tests {
             LoadedRun::Absent
         ));
         assert!(
-            repo.read_history(run_key, 0, usize::MAX)
+            repo.read_history_to_end(run_key, 0)
                 .await
                 .unwrap()
                 .is_empty()
@@ -2184,6 +2152,235 @@ mod tests {
         );
     }
 
+    // A deletion returns once its first transaction makes the run unreachable,
+    // and the purger removes the rest (`bounded-bulk-writes` criterion 2.6).
+    #[tokio::test]
+    async fn deletion_returns_once_the_run_is_unreachable_and_the_purger_finishes_it() {
+        let repo = Arc::new(InMemoryStore::default());
+        let runtime = deletion_runtime(repo.clone());
+        let start = deletion_start_request();
+        let run_key = start.run_key;
+        runtime.start_workflow(start).await.unwrap();
+
+        let mut request = deletion_request("delete-in-background");
+        request.purge_inline = false;
+        runtime.delete_workflow(run_key, request).await.unwrap();
+        assert!(matches!(
+            repo.load_run(run_key).await.unwrap(),
+            LoadedRun::Absent
+        ));
+
+        runtime.purger.idle().await;
+        assert!(
+            repo.read_history_to_end(run_key, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            repo.list_run_bulk_writes(ShardId(0), None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A closed run whose first deletion transaction committed and whose purge
+    /// hasn't run, as a node that stopped after the first transaction leaves it.
+    async fn recorded_for_purging(
+        runtime: &TokeiraRuntime<InMemoryStore>,
+        repo: &InMemoryStore,
+    ) -> RunKey {
+        let start = deletion_start_request();
+        let run_key = start.run_key;
+        let execution = ExecutionRef {
+            namespace_id: start.namespace_id,
+            workflow_id: start.workflow_id.clone(),
+            run_id: Some(start.run_id),
+        };
+        runtime.start_workflow(start).await.unwrap();
+        runtime
+            .terminate_workflow(
+                execution,
+                TerminateRequest {
+                    reason: "closed for deletion".to_string(),
+                    details: None,
+                    identity: "operator".to_string(),
+                    links: Vec::new(),
+                    request: RequestContext {
+                        request_id: RequestId(format!("terminate-{}", run_key.0)),
+                        caller_identity: None,
+                        principal: None,
+                        received_at: OffsetDateTime::UNIX_EPOCH,
+                    },
+                    now: OffsetDateTime::UNIX_EPOCH + Duration::seconds(1),
+                },
+            )
+            .await
+            .unwrap();
+        let LoadedRun::Existing(state) = repo.load_run(run_key).await.unwrap() else {
+            panic!("terminated run should remain until deletion");
+        };
+        let deleted = repo
+            .delete_run_for_bundle(
+                run_key,
+                ShardId(0),
+                tokeira_storage::DeleteRunRequest {
+                    expected_seq: state.transition_seq,
+                    deleted_at: OffsetDateTime::UNIX_EPOCH + Duration::seconds(2),
+                },
+                WriteFence::Unfenced,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(deleted, DeleteRunResult::Deleted { .. }));
+        run_key
+    }
+
+    // A shard's recovery abandons the materializations recorded on it and
+    // hands every record to the purger, which removes the runs' rows
+    // (`bounded-bulk-writes` criterion 2.9).
+    #[tokio::test]
+    async fn recovery_abandons_materializations_and_hands_records_to_the_purger() {
+        let repo = Arc::new(InMemoryStore::default());
+        let runtime = deletion_runtime(repo.clone());
+        let deleted = recorded_for_purging(&runtime, &repo).await;
+
+        let start = deletion_start_request();
+        let base = start.run_key;
+        let (namespace_id, workflow_id) = (start.namespace_id, start.workflow_id.clone());
+        runtime.start_workflow(start).await.unwrap();
+        let successor_run_id = RunId::new();
+        let successor = RunKey::derive(namespace_id, &workflow_id, successor_run_id);
+        // The record commits; the copy's first transaction fails, as a node
+        // stopping there leaves it.
+        repo.fail_bulk_write_after(1).await;
+        repo.materialize_reset_successor(
+            base,
+            2,
+            successor_run_id,
+            Some(base),
+            WriteFence::Unfenced,
+        )
+        .await
+        .unwrap_err();
+        let records = repo
+            .list_run_bulk_writes(ShardId(0), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().any(|record| record.run_key == successor
+            && record.phase == tokeira_storage::BulkWritePhase::Materializing));
+
+        // A purger whose queue nothing drains shows what recovery does itself:
+        // it switches the materialization before the shard could admit a
+        // command, whether or not a purge has run.
+        let (recovered, _queue) = crate::purge::RunPurger::new();
+        let found = crate::purge::recover_bulk_writes(
+            ShardId(0),
+            repo.as_ref(),
+            &recovered,
+            None,
+            &WriteFence::Unfenced,
+        )
+        .await
+        .unwrap();
+        assert_eq!(found, 2);
+        assert!(
+            repo.list_run_bulk_writes(ShardId(0), None, 10)
+                .await
+                .unwrap()
+                .iter()
+                .all(|record| record.phase == tokeira_storage::BulkWritePhase::Purging)
+        );
+        let mut both = vec![deleted, successor];
+        both.sort();
+        assert_eq!(recovered.queued(), both);
+
+        for run_key in recovered.queued() {
+            runtime.purger.enqueue(run_key);
+        }
+        runtime.purger.idle().await;
+        assert!(
+            repo.list_run_bulk_writes(ShardId(0), None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for run_key in [deleted, successor] {
+            assert!(
+                repo.read_history_to_end(run_key, 0)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert!(matches!(
+            repo.load_run(successor).await.unwrap(),
+            LoadedRun::Absent
+        ));
+    }
+
+    // The purger retries a purge that failed, until it succeeds.
+    #[tokio::test]
+    async fn the_purger_retries_a_failed_purge() {
+        let repo = Arc::new(InMemoryStore::default());
+        let runtime = deletion_runtime(repo.clone());
+        let run_key = recorded_for_purging(&runtime, &repo).await;
+        repo.fail_bulk_write_after(0).await;
+        runtime.purger.enqueue(run_key);
+        runtime.purger.idle().await;
+        assert!(
+            repo.list_run_bulk_writes(ShardId(0), None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            repo.read_history_to_end(run_key, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // An inline purge that fails still returns the deletion, and the purger
+    // finishes the purge.
+    #[tokio::test]
+    async fn a_failed_inline_purge_is_finished_by_the_purger() {
+        let repo = Arc::new(InMemoryStore::default());
+        let runtime = deletion_runtime(repo.clone());
+        let start = deletion_start_request();
+        let run_key = start.run_key;
+        runtime.start_workflow(start).await.unwrap();
+        // The termination commits outside the covered writes; the first
+        // transaction then commits, and the purge's first transaction fails.
+        repo.fail_bulk_write_after(1).await;
+
+        let deletion = runtime
+            .delete_workflow(run_key, deletion_request("delete-inline"))
+            .await
+            .unwrap();
+        assert_eq!(
+            deletion.tombstone.context.lifecycle_state,
+            tokeira_types::VisibilityLifecycleState::Deleted
+        );
+
+        runtime.purger.idle().await;
+        assert!(
+            repo.read_history_to_end(run_key, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            repo.list_run_bulk_writes(ShardId(0), None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
 
@@ -2211,6 +2408,40 @@ mod tests {
     }
 }
 
+/// Where a signal's request id comes against its refusals: the run is closed,
+/// closing, or at the signal limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DuplicateOrder {
+    /// A repeat of a request the run already applied succeeds whatever the
+    /// refusal, as for SignalWorkflowExecution (`signalworkflow/api.go:40-66 @
+    /// v1.31.0`).
+    BeforeRefusals,
+    /// The refusals stand, as for SignalWithStart's signal to a running run
+    /// (`signal_with_start_workflow.go:273-300 @ v1.31.0`).
+    AfterRefusals,
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod seeded_jitter_tests {
+    use super::*;
+    use tokeira_types::SeededIdentities;
+
+    #[test]
+    fn reset_and_unpause_jitter_share_a_reproducible_half_open_window() {
+        let first = SeededIdentities::new(42);
+        let second = SeededIdentities::new(42);
+        let now = OffsetDateTime::UNIX_EPOCH;
+        assert_eq!(jittered_dispatch_at(now, None, &first), now);
+        for _ in 0..100 {
+            let value = jittered_dispatch_at(now, Some(Duration::seconds(2)), &first);
+            assert_eq!(
+                value,
+                jittered_dispatch_at(now, Some(Duration::seconds(2)), &second)
+            );
+            assert!(value >= now && value < now + Duration::seconds(2));
+        }
+    }
+}
 #[cfg(test)]
 #[path = "lifecycle_properties.rs"]
 mod fidelity_tests;

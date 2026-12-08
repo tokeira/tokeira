@@ -26,12 +26,13 @@ use http::HeaderMap;
 use prost::Message as _;
 use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
+use tokeira_clock::Clock;
 use tokeira_compatibility::{FEATURE_MATRIX, FeatureState};
 use tokeira_kernel::{
     ActivityRetryPolicyPatch, CancelRequest, FieldChange, HistoryEvent, HistoryEventKind,
     LoadedRun, NexusCancellationAttemptOutcome, NexusResolution, PendingNexusOperation,
     ResetRequest, SignalRequest, SignalWithStartRequest, StartRequest, TerminateRequest,
-    WorkflowTaskCompletedRequest,
+    WorkflowCommand, WorkflowTaskCompletedRequest,
 };
 use tokeira_proto::{
     conversions::common::failure_to_payload,
@@ -73,6 +74,7 @@ use uuid::Uuid;
 
 use crate::{
     batch_engine::{resolve_reset_target_from_history, run_batch_operation},
+    chasm_activity::{ActivityBridge, PolledActivityTask},
     errors::{EdgeError, EdgeResult},
     grpc::tracing_interceptor,
     history_wait::HistoryWaitRegistry,
@@ -168,13 +170,28 @@ pub struct BatchDispatchContext {
     pub edge_context: EdgeContext,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WorkflowMutationOutcome {
+    /// Completion-specific results from the exact committed image.
+    pub completion: Option<Box<WorkflowCompletionDetails>>,
     pub transition_seq: u64,
     pub last_event_id: i64,
     pub was_duplicate: bool,
     pub execution_status: ExecutionStatus,
     pub new_run_id: Option<RunId>,
+}
+
+/// Response data bound to the completion commit, never to a later run reload.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkflowCompletionDetails {
+    /// Successor already started by the completion, if inline admission succeeded.
+    pub workflow_task: Option<StartedWorkflowTask>,
+    /// Activities started in the completion commit, in command order.
+    pub activity_tasks: Vec<StartedActivityTask>,
+    /// Open committed image with no pending WFT, for buffered-query release.
+    pub quiescent_state: Option<tokeira_kernel::WorkflowState>,
+    /// Last completed started ID when a speculative task was discarded.
+    pub reset_history_event_id: i64,
 }
 
 /// Worker-deployment mutation response with the post-commit conflict token.
@@ -189,9 +206,12 @@ pub struct DeploymentMutationOutcome<T> {
     pub view: T,
 }
 
-fn schedule_request_context(now: OffsetDateTime) -> RequestContext {
+fn schedule_request_context(
+    now: OffsetDateTime,
+    identities: &dyn tokeira_types::IdentitySource,
+) -> RequestContext {
     RequestContext {
-        request_id: RequestId(Uuid::new_v4().to_string()),
+        request_id: RequestId(identities.next_uuid().to_string()),
         caller_identity: Some("schedule-engine".to_string()),
         principal: None,
         received_at: now,
@@ -255,6 +275,7 @@ fn validate_activity_jitter(jitter: Option<time::Duration>) -> EdgeResult<()> {
 fn build_update_activity_options_command(
     ctx: &EdgeContext,
     req: &UpdateActivityOptionsRequest,
+    now: OffsetDateTime,
 ) -> EdgeResult<UpdateActivitiesOptionsRequest> {
     let patch = build_activity_options_patch(
         req.target.clone(),
@@ -284,7 +305,7 @@ fn build_update_activity_options_command(
             principal: ctx.event_principal(),
             received_at: ctx.received_at,
         },
-        now: OffsetDateTime::now_utc(),
+        now,
     })
 }
 
@@ -471,7 +492,8 @@ fn optional_duration_change(
     }
 }
 
-fn option_field_selected(update_mask: &[String], field: &str) -> bool {
+/// Match the same field-mask aliases during proto validation and patch construction.
+pub(crate) fn option_field_selected(update_mask: &[String], field: &str) -> bool {
     if update_mask.is_empty() {
         return false;
     }
@@ -510,7 +532,8 @@ fn option_field_selected(update_mask: &[String], field: &str) -> bool {
     })
 }
 
-fn option_field_exact_selected(update_mask: &[String], field: &str) -> bool {
+/// Distinguish whole-message replacement from a nested field patch.
+pub(crate) fn option_field_exact_selected(update_mask: &[String], field: &str) -> bool {
     if update_mask.is_empty() {
         return false;
     }
@@ -569,6 +592,13 @@ fn worker_cancellation_failure_outcome(
         };
     }
     NexusCancellationAttemptOutcome::NonRetryableFailure { failure }
+}
+
+/// A shared poll serves exactly one activity kind after its start has completed.
+#[derive(Debug)]
+pub(crate) enum ActivityPollResult {
+    Workflow(Option<PollActivityTaskQueueResponse>),
+    Standalone(PolledActivityTask),
 }
 
 #[async_trait]
@@ -637,6 +667,45 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
             .map(|task| task.map(WorkflowActivation::WorkflowTask))
     }
 
+    /// Preserve sticky queue kind independently of the optional normal-name
+    /// alias (`temporal/api/taskqueue/v1/message.proto`). The runtime uses this
+    /// distinction when registering periodic normal-queue discovery.
+    async fn poll_workflow_activation_with_kind(
+        &self,
+        queue: tokeira_types::QueueKey,
+        normal_queue: Option<tokeira_types::QueueKey>,
+        is_sticky: bool,
+        worker_identity: tokeira_types::WorkerIdentity,
+        timeout: std::time::Duration,
+    ) -> Result<Option<WorkflowActivation>> {
+        let _ = is_sticky;
+        self.poll_workflow_activation(queue, normal_queue, worker_identity, timeout)
+            .await
+    }
+
+    /// Poll as [`Self::poll_workflow_activation_with_kind`] for a caller whose
+    /// deadline bounds a matched task's start; `timeout` still bounds the wait.
+    /// Runtimes without a separate start budget ignore the deadline.
+    async fn poll_workflow_activation_within(
+        &self,
+        queue: tokeira_types::QueueKey,
+        normal_queue: Option<tokeira_types::QueueKey>,
+        is_sticky: bool,
+        worker_identity: tokeira_types::WorkerIdentity,
+        timeout: std::time::Duration,
+        caller_deadline: Option<tokio::time::Instant>,
+    ) -> Result<Option<WorkflowActivation>> {
+        let _ = caller_deadline;
+        self.poll_workflow_activation_with_kind(
+            queue,
+            normal_queue,
+            is_sticky,
+            worker_identity,
+            timeout,
+        )
+        .await
+    }
+
     /// Return a poller-count delta after a successful workflow poll, if the
     /// matching plane currently observes pressure on that physical queue.
     async fn workflow_poller_scaling_decision(
@@ -654,17 +723,6 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         _worker: &tokeira_types::WorkerIdentity,
     ) -> bool {
         false
-    }
-
-    async fn try_claim_workflow_task(
-        &self,
-        queue: tokeira_types::QueueKey,
-        normal_queue: Option<tokeira_types::QueueKey>,
-        run_key: RunKey,
-        worker_identity: tokeira_types::WorkerIdentity,
-    ) -> Result<Option<StartedWorkflowTask>> {
-        let _ = (queue, normal_queue, run_key, worker_identity);
-        Ok(None)
     }
 
     async fn complete_workflow_task(
@@ -704,6 +762,37 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         worker_identity: tokeira_types::WorkerIdentity,
         timeout: std::time::Duration,
     ) -> Result<Option<StartedActivityTask>>;
+
+    /// Poll as [`Self::poll_activity_task`] for a caller whose deadline bounds a
+    /// matched task's start; `timeout` still bounds the wait. Runtimes without a
+    /// separate start budget ignore the deadline.
+    async fn poll_activity_task_within(
+        &self,
+        queue: tokeira_types::QueueKey,
+        worker_identity: tokeira_types::WorkerIdentity,
+        timeout: std::time::Duration,
+        caller_deadline: Option<tokio::time::Instant>,
+    ) -> Result<Option<StartedActivityTask>> {
+        let _ = caller_deadline;
+        self.poll_activity_task(queue, worker_identity, timeout)
+            .await
+    }
+
+    /// As `poll_activity_task_within`, with a wake for an empty offer wait only.
+    /// Implementations must never cancel an acquired offer or a start in progress.
+    /// Runtimes without a separate offer wait retain their ordinary poll behavior.
+    async fn poll_activity_task_until_woken<'a>(
+        &'a self,
+        queue: tokeira_types::QueueKey,
+        worker_identity: tokeira_types::WorkerIdentity,
+        timeout: std::time::Duration,
+        caller_deadline: Option<tokio::time::Instant>,
+        wake: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
+    ) -> Result<Option<StartedActivityTask>> {
+        drop(wake);
+        self.poll_activity_task_within(queue, worker_identity, timeout, caller_deadline)
+            .await
+    }
 
     /// Poll an activity offer without starting it so workflow rules can run at
     /// the v1.31.0 activity-start boundary.
@@ -788,17 +877,6 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         false
     }
 
-    async fn try_claim_activity_task(
-        &self,
-        queue: tokeira_types::QueueKey,
-        run_key: RunKey,
-        activity_id: String,
-        worker_identity: tokeira_types::WorkerIdentity,
-    ) -> Result<Option<StartedActivityTask>> {
-        let _ = (queue, run_key, activity_id, worker_identity);
-        Ok(None)
-    }
-
     async fn complete_activity_task(
         &self,
         token: ActivityTaskToken,
@@ -807,12 +885,16 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         request: RequestContext,
     ) -> Result<WorkflowMutationOutcome>;
 
+    /// The classification preserves only the outer failure's retry fields,
+    /// including its requested delay (service/history/workflow/retry.go:56-68,115-151 @ v1.31.0).
+    /// `last_heartbeat_details` is the progress reported with the failure,
+    /// which a retry records as a heartbeat; the by-id path passes `None`.
     async fn fail_activity_task(
         &self,
         token: ActivityTaskToken,
         failure: Payload,
-        failure_error_type: Option<String>,
-        is_non_retryable: bool,
+        failure_classification: tokeira_runtime::retry::ActivityFailure,
+        last_heartbeat_details: Option<Payloads>,
         worker_identity: Option<tokeira_types::WorkerIdentity>,
         request: RequestContext,
     ) -> Result<()>;
@@ -844,19 +926,19 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         Err(ActivityTokenResolutionError::RunNotFound { run_key })
     }
 
-    /// Fabricate the started event for a not-yet-started activity so
-    /// completed-by-id can force-complete it
-    /// (`respondactivitytaskcompleted/api.go:89-105 @ v1.31.0`).
-    async fn force_start_activity_for_completion(
+    /// Commit a by-ID completion together with its fabricated start, if needed
+    /// (`service/history/api/respondactivitytaskcompleted/api.go:90-128 @ v1.31.0`).
+    async fn complete_unstarted_activity_by_id(
         &self,
         run_key: RunKey,
         activity_id: &str,
-        identity: tokeira_types::WorkerIdentity,
+        result: Payloads,
+        identity: Option<tokeira_types::WorkerIdentity>,
         request: RequestContext,
-    ) -> Result<ActivityTaskToken> {
-        let _ = (run_key, activity_id, identity, request);
+    ) -> Result<WorkflowMutationOutcome> {
+        let _ = (run_key, activity_id, result, identity, request);
         Err(tokeira_runtime::ActivityTaskNotFound {
-            reason: "force start unsupported by this runtime",
+            reason: "by-id completion unsupported by this runtime",
         }
         .into())
     }
@@ -970,6 +1052,9 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         timeout: std::time::Duration,
     ) -> Result<QueryResult>;
 
+    /// `request_bytes` is the update's request, measured as the edge received
+    /// it (`signal-update-limits` criterion 2.11).
+    #[allow(clippy::too_many_arguments)]
     async fn update_workflow(
         &self,
         execution: ExecutionRef,
@@ -979,12 +1064,14 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         request: RequestContext,
         timeout: std::time::Duration,
         wait_policy: UpdateWaitPolicy,
+        request_bytes: u64,
     ) -> Result<UpdateLifecycleSnapshot>;
 
     /// Execute the composed Update-with-Start (`ExecuteMultiOperation`,
     /// exactly `[Start, Update]` — `multioperation/api.go @ v1.31.0`).
     /// Defaulted so workflow-task-only test doubles need no change; the
     /// runtime adapter overrides it.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_multi_operation(
         &self,
         start: StartRequest,
@@ -994,6 +1081,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         request: RequestContext,
         timeout: std::time::Duration,
         wait_policy: UpdateWaitPolicy,
+        update_request_bytes: u64,
     ) -> Result<MultiOperationResult> {
         let _ = (
             start,
@@ -1003,6 +1091,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
             request,
             timeout,
             wait_policy,
+            update_request_bytes,
         );
         Err(anyhow!("execute_multi_operation is not implemented"))
     }
@@ -1038,11 +1127,21 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         update_id: String,
     ) -> Result<Option<(String, Payloads)>>;
 
+    /// Pass an observed worker reply back under its original dispatch ownership.
+    async fn resolve_nexus_worker_result(
+        &self,
+        _authority: tokeira_runtime::NexusDeliveryAuthority,
+        _result: tokeira_runtime::NexusWorkerResult,
+    ) -> Result<bool> {
+        anyhow::bail!("runtime does not support guarded Nexus worker outcomes")
+    }
+
     async fn resolve_nexus_operation(
         &self,
         run_key: RunKey,
         operation_id: String,
         scheduled_event_id: i64,
+        expected_attempt: Option<u32>,
         resolution: NexusResolution,
     ) -> Result<bool>;
 
@@ -1054,6 +1153,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         operation_id: String,
         scheduled_event_id: i64,
         requested_event_id: i64,
+        expected_attempt: u32,
         outcome: tokeira_kernel::NexusCancellationAttemptOutcome,
     ) -> Result<bool>;
 }
@@ -1423,8 +1523,11 @@ impl std::fmt::Debug for WorkflowService {
 /// task correctness.
 #[derive(Clone, Debug, Default)]
 struct TaskQueueRateLimiter {
-    next_dispatch:
-        Arc<tokio::sync::Mutex<HashMap<(tokeira_types::NamespaceId, TaskQueueName), Instant>>>,
+    next_dispatch: Arc<
+        tokio::sync::Mutex<
+            HashMap<(tokeira_types::NamespaceId, TaskQueueName), tokio::time::Instant>,
+        >,
+    >,
 }
 
 fn worker_rate_limit_when_api_unset(
@@ -1451,7 +1554,7 @@ impl TaskQueueRateLimiter {
             return false;
         }
         let interval = Duration::from_secs_f64(1.0 / requests_per_second);
-        let now = Instant::now();
+        let now = tokio::time::Instant::now();
         let wait = {
             let mut next_dispatch = self.next_dispatch.lock().await;
             let next = next_dispatch
@@ -1522,6 +1625,17 @@ fn apply_matrix_capability_field(
 }
 
 impl WorkflowService {
+    /// Shared allocation source; callers pass generated values into pure commands.
+    pub(crate) fn identities(&self) -> &Arc<dyn tokeira_types::IdentitySource> {
+        self.interceptors.identities()
+    }
+
+    /// The clock this service stamps admission times and deadlines with: the
+    /// interceptors' clock, which also stamps every request's `received_at`.
+    pub(crate) fn clock(&self) -> &Arc<dyn Clock> {
+        self.interceptors.clock()
+    }
+
     /// Admit a transport handler that cannot yet delegate through a domain DTO.
     ///
     /// Standalone-activity and AdminService adapters use this narrow bridge so
@@ -1921,7 +2035,7 @@ impl WorkflowService {
 
     fn record_worker_poll(
         &self,
-        namespace: &str,
+        namespace_id: tokeira_types::NamespaceId,
         task_queue: &str,
         task_kind: TaskKind,
         worker_identity: &str,
@@ -1939,14 +2053,14 @@ impl WorkflowService {
         self.worker_registry.register(
             WorkerRegistrationKey {
                 worker_identity: WorkerIdentity(worker_identity.to_string()),
-                namespace_id: to_internal::namespace_id_for(namespace),
+                namespace_id,
                 task_queue: TaskQueueName(task_queue.to_string()),
                 task_kind,
             },
             WorkerVersionMetadata {
                 deployment: deployment.cloned(),
                 build_id: build_id.cloned(),
-                last_seen_at: Some(OffsetDateTime::now_utc()),
+                last_seen_at: Some(self.clock().now()),
             },
         )
     }
@@ -2294,9 +2408,7 @@ impl WorkflowService {
             .await
             .map_err(EdgeError::from)?
         {
-            Some(resolved) if !resolved.deleted => {
-                Ok(to_internal::namespace_id_for(&resolved.name))
-            }
+            Some(resolved) if !resolved.deleted => Ok(resolved.namespace_id),
             Some(_) => Err(EdgeError::NamespaceDeleted(namespace.to_string())),
             None => Err(EdgeError::NamespaceNotFound(namespace.to_string())),
         }
@@ -2381,6 +2493,38 @@ impl WorkflowService {
         }
     }
 
+    /// Authenticate a workflow-task reply before choosing its execution owner.
+    /// This performs no waiter or workflow mutation: the owner must process the
+    /// original request so update hydration and buffered query replies use the
+    /// same registries that supplied the task's attachments.
+    pub(crate) async fn workflow_task_reply_route(
+        &self,
+        headers: &HeaderMap,
+        namespace: &str,
+        task_token: &[u8],
+        action: Action,
+    ) -> EdgeResult<crate::RouteTarget> {
+        if self.router.routes_locally() {
+            return Ok(crate::RouteTarget::Local);
+        }
+        let (token, _, context, _, _) = self
+            .admit_json_task_token::<tokeira_types::WorkflowTaskToken>(
+                headers, namespace, task_token, action,
+            )
+            .await?;
+        let LoadedRun::Existing(state) = self.repo.load_run(token.run_key).await? else {
+            // Leave the existing handler responsible for its missing-task reply.
+            return Ok(crate::RouteTarget::Local);
+        };
+        validate_authoritative_task_namespace(
+            context.namespace.as_ref().map(|ns| ns.namespace_id),
+            state.namespace_id,
+        )?;
+        self.router
+            .route_workflow(state.namespace_id, &state.workflow_id.0)
+            .await
+    }
+
     async fn validate_legacy_task_namespace(
         &self,
         effective_namespace: &str,
@@ -2392,7 +2536,10 @@ impl WorkflowService {
             && let LoadedRun::Existing(state) =
                 self.repo.load_run(run_key).await.map_err(EdgeError::from)?
         {
-            validate_authoritative_task_namespace(effective_namespace, state.namespace_id)?;
+            validate_authoritative_task_namespace(
+                Some(self.resolve_namespace_id(effective_namespace).await?),
+                state.namespace_id,
+            )?;
         }
         Ok(())
     }
@@ -2460,7 +2607,7 @@ impl WorkflowService {
                             .to_owned(),
                     )
                 })?;
-                let namespace_id = to_internal::namespace_id_for(&resolved_namespace.name);
+                let namespace_id = resolved_namespace.namespace_id;
                 self.interceptors
                     .authorize_worker_target(
                         &context,
@@ -2583,7 +2730,11 @@ impl WorkflowService {
                 );
                 ensure_local(
                     self.router
-                        .route_task_queue(&req.namespace, &req.task_queue, TaskKind::Workflow)
+                        .route_task_queue(
+                            context.namespace_id()?,
+                            &req.task_queue,
+                            TaskKind::Workflow,
+                        )
                         .await?,
                 )?;
 
@@ -2608,7 +2759,7 @@ impl WorkflowService {
                 }
                 let _permit = self.long_polls.acquire().await?;
                 let (_, task_queue) =
-                    crate::translate::nexus::broker_queue(&req.namespace, &req.task_queue);
+                    crate::translate::nexus::broker_queue(context.namespace_id()?, &req.task_queue);
                 let queue_key =
                     NexusQueueKey::from_version(namespace_id, task_queue, req.deployment.as_ref());
                 let task = self
@@ -2729,7 +2880,7 @@ impl WorkflowService {
                     Action::RespondNexusTaskCompleted,
                 )
                 .await;
-                let (run_key, operation_id, scheduled_event_id, task_kind) = match correlation {
+                let (run_key, operation_id, scheduled_event_id, task_kind, attempt, authority) = match correlation {
                     NexusTaskCorrelation::Http { waiter_id, .. } => {
                         // Consuming the delivery correlation acknowledges the worker.
                         // A concurrent caller disconnect may remove the edge waiter after
@@ -2761,8 +2912,9 @@ impl WorkflowService {
                         operation_id,
                         scheduled_event_id,
                         task_kind,
+                        attempt, authority,
                         ..
-                    } => (run_key, operation_id, scheduled_event_id, task_kind),
+                    } => (run_key, operation_id, scheduled_event_id, task_kind, attempt, authority),
                 };
 
                 // Workflow-originated worker tasks are outbound Nexus attempts. HTTP
@@ -2802,20 +2954,26 @@ impl WorkflowService {
                     let Some(pending) = pending else {
                         return Ok(());
                     };
-                    let Some(cancellation) = pending.cancellation.as_ref() else {
+                    let Some(cancellation) = pending.cancellation.as_ref().filter(|cancellation| {
+                        Some(cancellation.requested_event_id) == attempt.requested_event_id
+                            && cancellation.attempt == attempt.generation
+                    }) else {
                         return Ok(());
                     };
-                    let applied = self
+                    let applied = if let Some(authority) = authority {
+                        self.runtime.resolve_nexus_worker_result(authority,
+                            tokeira_runtime::NexusWorkerResult::Cancel(NexusCancellationAttemptOutcome::Succeeded)).await.map_err(EdgeError::from)?
+                    } else { self
                         .runtime
                         .record_nexus_cancellation_attempt(
                             run_key,
                             operation_id,
                             scheduled_event_id,
-                            cancellation.requested_event_id,
+                            cancellation.requested_event_id,attempt.generation,
                             NexusCancellationAttemptOutcome::Succeeded,
                         )
                         .await
-                        .map_err(EdgeError::from)?;
+                        .map_err(EdgeError::from)? };
                     if applied {
                         self.notify_history_run_key(
                             run_key,
@@ -2864,11 +3022,14 @@ impl WorkflowService {
                     return Ok(());
                 };
 
-                let applied = self
+                let applied = if let Some(authority) = authority {
+                        self.runtime.resolve_nexus_worker_result(authority,
+                            tokeira_runtime::NexusWorkerResult::Start(resolution)).await.map_err(EdgeError::from)?
+                    } else { self
                     .runtime
-                    .resolve_nexus_operation(run_key, operation_id, scheduled_event_id, resolution)
+                    .resolve_nexus_operation(run_key, operation_id, scheduled_event_id,Some(attempt.generation), resolution)
                     .await
-                    .map_err(EdgeError::from)?;
+                    .map_err(EdgeError::from)? };
                 if applied {
                     self.notify_history_run_key(
                         run_key,
@@ -2943,7 +3104,7 @@ impl WorkflowService {
                     Action::RespondNexusTaskFailed,
                 )
                 .await;
-                let (run_key, operation_id, scheduled_event_id, task_kind) = match correlation {
+                let (run_key, operation_id, scheduled_event_id, task_kind, attempt, authority) = match correlation {
                     NexusTaskCorrelation::Http { waiter_id, .. } => {
                         let _ = self.nexus_http_waiters.complete(
                             &waiter_id,
@@ -2983,8 +3144,9 @@ impl WorkflowService {
                         operation_id,
                         scheduled_event_id,
                         task_kind,
+                        attempt, authority,
                         ..
-                    } => (run_key, operation_id, scheduled_event_id, task_kind),
+                    } => (run_key, operation_id, scheduled_event_id, task_kind, attempt, authority),
                 };
                 // A failed worker response is the terminal result of an outbound
                 // StartOperation (a worker-reported handler error); capture its
@@ -3009,7 +3171,10 @@ impl WorkflowService {
                     let Some(pending) = pending else {
                         return Ok(());
                     };
-                    let Some(cancellation) = pending.cancellation.as_ref() else {
+                    let Some(cancellation) = pending.cancellation.as_ref().filter(|cancellation| {
+                        Some(cancellation.requested_event_id) == attempt.requested_event_id
+                            && cancellation.attempt == attempt.generation
+                    }) else {
                         return Ok(());
                     };
                     let failure = if let Some(failure) = req.failure {
@@ -3029,7 +3194,7 @@ impl WorkflowService {
                         &pending,
                         failure,
                         retryable,
-                        OffsetDateTime::now_utc(),
+                        self.clock().now(),
                     );
                     tokeira_runtime::metrics::record_nexus_outbound_request(
                         &req.namespace,
@@ -3037,17 +3202,20 @@ impl WorkflowService {
                         outbound_tags.failure_source,
                         &outbound_tags.outcome,
                     );
-                    let applied = self
+                    let applied = if let Some(authority) = authority {
+                        self.runtime.resolve_nexus_worker_result(authority,
+                            tokeira_runtime::NexusWorkerResult::Cancel(outcome)).await.map_err(EdgeError::from)?
+                    } else { self
                         .runtime
                         .record_nexus_cancellation_attempt(
                             run_key,
                             operation_id,
                             scheduled_event_id,
-                            cancellation.requested_event_id,
+                            cancellation.requested_event_id,attempt.generation,
                             outcome,
                         )
                         .await
-                        .map_err(EdgeError::from)?;
+                        .map_err(EdgeError::from)? };
                     if applied {
                         self.notify_history_run_key(
                             run_key,
@@ -3090,7 +3258,7 @@ impl WorkflowService {
                                 op.attempt,
                                 op.scheduled_at,
                                 op.schedule_to_close_timeout,
-                                OffsetDateTime::now_utc(),
+                                self.clock().now(),
                             )
                         })
                     } else {
@@ -3135,16 +3303,19 @@ impl WorkflowService {
                     &outbound_tags.outcome,
                 );
 
-                let applied = self
+                let applied = if let Some(authority) = authority {
+                        self.runtime.resolve_nexus_worker_result(authority,
+                            tokeira_runtime::NexusWorkerResult::Start(resolution)).await.map_err(EdgeError::from)?
+                    } else { self
                     .runtime
                     .resolve_nexus_operation(
                         run_key,
                         operation_id,
-                        scheduled_event_id,
+                        scheduled_event_id,Some(attempt.generation),
                         resolution,
                     )
                     .await
-                    .map_err(EdgeError::from)?;
+                    .map_err(EdgeError::from)? };
                 if applied {
                     self.notify_history_run_key(
                         run_key,
@@ -3175,16 +3346,17 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                self.interceptors
+                let ctx = self
+                    .interceptors
                     .begin(headers, Some(&namespace), Action::WorkflowRulesWrite, false)
                     .await?;
                 self.workflow_rules
                     .create(
-                        to_internal::namespace_id_for(&namespace),
+                        ctx.namespace_id()?,
                         spec,
                         identity,
                         description,
-                        OffsetDateTime::now_utc(),
+                        self.clock().now(),
                     )
                     .await
                     .map_err(workflow_rule_error_to_edge)
@@ -3207,11 +3379,12 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                self.interceptors
+                let ctx = self
+                    .interceptors
                     .begin(headers, Some(&namespace), Action::WorkflowRulesRead, false)
                     .await?;
                 self.workflow_rules
-                    .describe(to_internal::namespace_id_for(&namespace), &rule_id)
+                    .describe(ctx.namespace_id()?, &rule_id)
                     .await
                     .map_err(workflow_rule_error_to_edge)
             },
@@ -3233,11 +3406,12 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                self.interceptors
+                let ctx = self
+                    .interceptors
                     .begin(headers, Some(&namespace), Action::WorkflowRulesWrite, false)
                     .await?;
                 self.workflow_rules
-                    .delete(to_internal::namespace_id_for(&namespace), &rule_id)
+                    .delete(ctx.namespace_id()?, &rule_id)
                     .await
                     .map_err(workflow_rule_error_to_edge)
             },
@@ -3258,11 +3432,12 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                self.interceptors
+                let ctx = self
+                    .interceptors
                     .begin(headers, Some(&namespace), Action::WorkflowRulesRead, false)
                     .await?;
                 self.workflow_rules
-                    .list(to_internal::namespace_id_for(&namespace))
+                    .list(ctx.namespace_id()?)
                     .await
                     .map_err(workflow_rule_error_to_edge)
             },
@@ -3291,7 +3466,7 @@ impl WorkflowService {
                         false,
                     )
                     .await?;
-                let namespace_id = to_internal::namespace_id_for(&req.namespace);
+                let namespace_id = ctx.namespace_id()?;
                 let identity = if req.operation_params.identity().trim().is_empty() {
                     ctx.claims
                         .as_ref()
@@ -3312,7 +3487,7 @@ impl WorkflowService {
                     operation_type: req.operation_type,
                     operation_params: req.operation_params,
                     state: tokeira_runtime::BatchOperationState::Running,
-                    start_time: OffsetDateTime::now_utc(),
+                    start_time: self.clock().now(),
                     close_time: None,
                     counters: Arc::new(BatchProgressCounters::default()),
                     visibility_query: req.visibility_query,
@@ -3334,7 +3509,7 @@ impl WorkflowService {
                     identity,
                     edge_context: ctx,
                 };
-                tokio::spawn(run_batch_operation(
+                self.interceptors.spawn_request(run_batch_operation(
                     self.batch_store.clone(),
                     self.clone(),
                     dispatch_ctx,
@@ -3360,7 +3535,7 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(
                         headers,
@@ -3370,12 +3545,7 @@ impl WorkflowService {
                     )
                     .await?;
                 self.batch_store
-                    .stop(
-                        to_internal::namespace_id_for(&req.namespace),
-                        &req.job_id,
-                        req.reason,
-                        req.identity,
-                    )
+                    .stop(ctx.namespace_id()?, &req.job_id, req.reason, req.identity)
                     .map_err(|err| batch_error_to_edge(err, &req.namespace, &req.job_id))
             },
         )
@@ -3394,7 +3564,7 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(
                         headers,
@@ -3404,7 +3574,7 @@ impl WorkflowService {
                     )
                     .await?;
                 self.batch_store
-                    .describe(to_internal::namespace_id_for(&req.namespace), &req.job_id)
+                    .describe(ctx.namespace_id()?, &req.job_id)
                     .map_err(|err| batch_error_to_edge(err, &req.namespace, &req.job_id))
             },
         )
@@ -3423,7 +3593,7 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(
                         headers,
@@ -3432,11 +3602,9 @@ impl WorkflowService {
                         false,
                     )
                     .await?;
-                Ok(self.batch_store.list(
-                    to_internal::namespace_id_for(&req.namespace),
-                    req.page_size,
-                    &req.next_page_token,
-                ))
+                Ok(self
+                    .batch_store
+                    .list(ctx.namespace_id()?, req.page_size, &req.next_page_token))
             },
         )
         .await
@@ -3450,7 +3618,7 @@ impl WorkflowService {
     ) -> EdgeResult<ListWorkflowExecutionsResponse> {
         self.visibility
             .list_workflows(ListWorkflowExecutionsRequest {
-                namespace: ctx.namespace_name.clone(),
+                namespace: ctx.namespace_id.0.to_string(),
                 query,
                 page_size: 100,
                 next_page_token,
@@ -3468,7 +3636,7 @@ impl WorkflowService {
     ) -> EdgeResult<()> {
         ensure_local(
             self.router
-                .route_workflow(&ctx.namespace_name, &workflow_ref.workflow_id)
+                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
                 .await?,
         )?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
@@ -3482,7 +3650,7 @@ impl WorkflowService {
                     identity,
                     links: Vec::new(),
                     request: batch_request_context(ctx),
-                    now: OffsetDateTime::now_utc(),
+                    now: self.clock().now(),
                 },
             )
             .await
@@ -3499,7 +3667,7 @@ impl WorkflowService {
     ) -> EdgeResult<()> {
         ensure_local(
             self.router
-                .route_workflow(&ctx.namespace_name, &workflow_ref.workflow_id)
+                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
                 .await?,
         )?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
@@ -3513,7 +3681,7 @@ impl WorkflowService {
                     external_initiated_event_id: 0,
                     links: Vec::new(),
                     request: batch_request_context(ctx),
-                    now: OffsetDateTime::now_utc(),
+                    now: self.clock().now(),
                 },
             )
             .await
@@ -3532,7 +3700,7 @@ impl WorkflowService {
     ) -> EdgeResult<()> {
         ensure_local(
             self.router
-                .route_workflow(&ctx.namespace_name, &workflow_ref.workflow_id)
+                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
                 .await?,
         )?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
@@ -3546,7 +3714,7 @@ impl WorkflowService {
                     header: None,
                     links: Vec::new(),
                     request: batch_request_context(ctx),
-                    now: OffsetDateTime::now_utc(),
+                    now: self.clock().now(),
                 },
             )
             .await
@@ -3564,7 +3732,7 @@ impl WorkflowService {
     ) -> EdgeResult<()> {
         ensure_local(
             self.router
-                .route_workflow(&ctx.namespace_name, &workflow_ref.workflow_id)
+                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
                 .await?,
         )?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
@@ -3574,7 +3742,10 @@ impl WorkflowService {
                 run_key,
                 DeleteWorkflowRequest {
                     request: batch_request_context(ctx),
-                    now: OffsetDateTime::now_utc(),
+                    now: self.clock().now(),
+                    // A batch purges each run before it deletes the next, so
+                    // the work it leaves queued stays bounded.
+                    purge_inline: true,
                 },
             )
             .await
@@ -3596,18 +3767,18 @@ impl WorkflowService {
     ) -> EdgeResult<()> {
         ensure_local(
             self.router
-                .route_workflow(&ctx.namespace_name, &workflow_ref.workflow_id)
+                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
                 .await?,
         )?;
         let execution = self.execution_ref_from_batch(ctx, workflow_ref)?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
         let history = self
             .repo
-            .read_history(run_key, 0, usize::MAX)
+            .read_history_to_end(run_key, 0)
             .await
             .map_err(EdgeError::from)?;
         validate_reset_target(&history, fork_event_id)?;
-        let new_run_id = RunId::new();
+        let new_run_id = RunId(self.identities().next_uuid());
         let result = self
             .runtime
             .reset_workflow(
@@ -3619,9 +3790,11 @@ impl WorkflowService {
                     reapply_exclude_signal: false,
                     reapply_exclude_update: false,
                     post_reset_versioning_overrides: Vec::new(),
+                    // The runtime reads the current pointer when it admits the reset.
+                    expected_current_run_key: None,
                     reason,
                     request: batch_request_context(ctx),
-                    now: OffsetDateTime::now_utc(),
+                    now: self.clock().now(),
                 },
             )
             .await
@@ -3642,12 +3815,12 @@ impl WorkflowService {
     ) -> EdgeResult<()> {
         ensure_local(
             self.router
-                .route_workflow(&ctx.namespace_name, &workflow_ref.workflow_id)
+                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
                 .await?,
         )?;
         validate_activity_jitter(jitter)?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
-        let now = OffsetDateTime::now_utc();
+        let now = self.clock().now();
         let outcome = self
             .runtime
             .unpause_activities(
@@ -3684,7 +3857,7 @@ impl WorkflowService {
         }
         ensure_local(
             self.router
-                .route_workflow(&ctx.namespace_name, &workflow_ref.workflow_id)
+                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
                 .await?,
         )?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
@@ -3745,11 +3918,11 @@ impl WorkflowService {
     ) -> EdgeResult<()> {
         ensure_local(
             self.router
-                .route_workflow(&ctx.namespace_name, &workflow_ref.workflow_id)
+                .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
                 .await?,
         )?;
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
-        let now = OffsetDateTime::now_utc();
+        let now = self.clock().now();
         let outcome = self
             .runtime
             .update_activity_options(
@@ -3784,7 +3957,7 @@ impl WorkflowService {
         let run_key = self.resolve_batch_run_key(ctx, workflow_ref).await?;
         let history = self
             .repo
-            .read_history(run_key, 0, usize::MAX)
+            .read_history_to_end(run_key, 0)
             .await
             .map_err(EdgeError::from)?;
         if let BatchResetTarget::BuildId(build_id) = target {
@@ -3798,7 +3971,7 @@ impl WorkflowService {
             return resolve_build_id_reset_point(
                 &state.auto_reset_points,
                 build_id,
-                OffsetDateTime::now_utc(),
+                self.clock().now(),
             );
         }
         resolve_reset_target_from_history(&history, target)
@@ -3810,7 +3983,7 @@ impl WorkflowService {
         schedule_id: &tokeira_runtime::ScheduleId,
         patch: SchedulePatch,
     ) -> EdgeResult<()> {
-        let now = OffsetDateTime::now_utc();
+        let now = self.clock().now();
         self.schedule_store
             .describe(namespace_id, schedule_id)
             .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
@@ -3928,7 +4101,10 @@ impl WorkflowService {
                                 external_initiator: None,
                                 external_initiated_event_id: 0,
                                 links: Vec::new(),
-                                request: schedule_request_context(actual_time),
+                                request: schedule_request_context(
+                                    actual_time,
+                                    self.identities().as_ref(),
+                                ),
                                 now: actual_time,
                             },
                         )
@@ -3947,7 +4123,10 @@ impl WorkflowService {
                                 details: Some(Payloads::default()),
                                 identity: "schedule-engine".to_string(),
                                 links: Vec::new(),
-                                request: schedule_request_context(actual_time),
+                                request: schedule_request_context(
+                                    actual_time,
+                                    self.identities().as_ref(),
+                                ),
                                 now: actual_time,
                             },
                         )
@@ -3986,7 +4165,7 @@ impl WorkflowService {
             nominal_time,
             entry.policies.keep_original_workflow_id,
         );
-        let run_id = RunId::new();
+        let run_id = RunId(self.identities().next_uuid());
         let run_key = RunKey::derive(namespace_id, &workflow_id, run_id);
         let request = StartRequest {
             run_key,
@@ -4011,7 +4190,12 @@ impl WorkflowService {
                 .start_workflow
                 .workflow_task_timeout
                 .unwrap_or(time::Duration::seconds(10)),
-            retry_policy: entry.action.start_workflow.retry_policy.clone(),
+            retry_policy: entry
+                .action
+                .start_workflow
+                .retry_policy
+                .clone()
+                .map(tokeira_runtime::workflow_retry_policy_with_defaults),
             conflict_policy: tokeira_kernel::WorkflowIdConflictPolicy::Fail,
             reuse_policy: tokeira_kernel::WorkflowIdReusePolicy::AllowDuplicate,
             // A Schedule action starts a fresh execution (Initiator UNSPECIFIED).
@@ -4040,7 +4224,7 @@ impl WorkflowService {
             continued_failure: entry.continued_failure.clone(),
             last_completion_result: entry.last_completion_result.clone(),
             first_run_started_at: None,
-            request: schedule_request_context(actual_time),
+            request: schedule_request_context(actual_time, self.identities().as_ref()),
             now: actual_time,
             client_cron_schedule: None,
             // Schedule actions are ordinary starts, not Workflow Cron starts
@@ -4208,7 +4392,7 @@ impl WorkflowService {
             .buffered_queries
             .drain_satisfied(run_key, observable_barrier)
         {
-            let query_id = Uuid::new_v4().to_string();
+            let query_id = self.identities().next_uuid().to_string();
             self.pending_queries
                 .insert(task_token, query_id.clone(), query.response_tx)
                 .await;
@@ -4220,6 +4404,39 @@ impl WorkflowService {
                 },
             );
         }
+    }
+
+    /// Bind a preflighted query selection to a committed task without consuming
+    /// buffered payloads. A lost reply can be retried by the next task attempt.
+    pub(crate) async fn bind_prepared_queries(
+        &self,
+        run: RunKey,
+        barrier: i64,
+        token: &[u8],
+        queries: Vec<tokeira_runtime::BufferedQueryTransport>,
+    ) -> std::collections::HashMap<String, WorkflowQueryDto> {
+        let mut result = std::collections::HashMap::new();
+        for query in queries
+            .into_iter()
+            .filter(|query| query.required_barrier <= barrier)
+        {
+            self.pending_queries
+                .insert_buffered(
+                    token,
+                    query.query_id.clone(),
+                    self.buffered_queries.clone(),
+                    run,
+                )
+                .await;
+            result.insert(
+                query.query_id,
+                WorkflowQueryDto {
+                    query_type: query.query_type,
+                    query_args: query.query_args,
+                },
+            );
+        }
+        result
     }
 
     /// Dispatch barrier-satisfied queries directly through the broker for
@@ -4237,7 +4454,7 @@ impl WorkflowService {
         state: &tokeira_kernel::WorkflowState,
         barrier: i64,
     ) {
-        let now = OffsetDateTime::now_utc();
+        let now = self.clock().now();
         let sticky_affinity = state
             .sticky
             .as_ref()
@@ -4320,7 +4537,7 @@ impl WorkflowService {
         } else {
             let attributed = self
                 .repo
-                .read_attributed_history(query.run_key, 0, usize::MAX)
+                .read_attributed_history_to_end(query.run_key, 0)
                 .await
                 .map_err(EdgeError::from)?;
             attributed
@@ -4340,7 +4557,7 @@ impl WorkflowService {
             "query-task:{}:{}:{}",
             query.queue.namespace_id.0,
             query.queue.task_queue.0,
-            Uuid::new_v4()
+            self.identities().next_uuid()
         )
         .into_bytes();
         self.pending_queries
@@ -4401,9 +4618,18 @@ impl WorkflowService {
                     )
                     .await?;
 
-                ensure_local(self.router.route_workflow(&namespace, &workflow_id).await?)?;
+                ensure_local(
+                    self.router
+                        .route_workflow(ctx.namespace_id()?, &workflow_id)
+                        .await?,
+                )?;
 
-                let internal = to_internal::start_request(req, &ctx);
+                let internal = to_internal::start_request_with_identities(
+                    req,
+                    &ctx,
+                    self.clock().now(),
+                    self.identities().as_ref(),
+                )?;
                 let pinned = self
                     .validate_pinned_override(
                         internal.namespace_id,
@@ -4438,6 +4664,8 @@ impl WorkflowService {
                         let mut response = from_internal::start_response(
                             &internal,
                             WorkflowMutationOutcome {
+                                completion: None,
+
                                 transition_seq: mutation_metadata.transition_seq.0,
                                 last_event_id: mutation_metadata.last_event_id,
                                 was_duplicate: false,
@@ -4549,6 +4777,7 @@ impl WorkflowService {
             },
         )
         .await
+        .map_err(public_start_error)
     }
 
     pub async fn signal_workflow_execution(
@@ -4595,7 +4824,7 @@ impl WorkflowService {
                                 .map_err(|error| EdgeError::BadRequest(error.to_string()))?;
                         worker_deployments
                             .apply_version_drainage(
-                                to_internal::namespace_id_for(&req.namespace),
+                                ctx.namespace_id()?,
                                 tokeira_storage::DeploymentName(deployment_name),
                                 tokeira_storage::BuildId(build_id),
                                 status,
@@ -4626,7 +4855,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -4643,15 +4872,7 @@ impl WorkflowService {
                     )
                     .await?;
 
-                let LoadedRun::Existing(state) =
-                    self.repo.load_run(run_key).await.map_err(EdgeError::from)?
-                else {
-                    return Err(EdgeError::WorkflowNotFound {
-                        namespace: req.namespace,
-                        workflow_id: req.workflow_id,
-                    });
-                };
-                let internal = to_internal::signal_request(req, &ctx);
+                let internal = to_internal::signal_request(req, &ctx, self.clock().now());
                 let request_id = internal.request.request_id.0.clone();
                 let outcome = self
                     .runtime
@@ -4662,7 +4883,14 @@ impl WorkflowService {
                     .await;
 
                 let mut response = from_internal::signal_response(outcome);
-                response.run_id = Some(state.run_id);
+                // The response link names the run the signal reached. Read it
+                // after the signal: the runtime has already answered a missing
+                // or refused run, so this read changes no error or its order.
+                if let LoadedRun::Existing(state) =
+                    self.repo.load_run(run_key).await.map_err(EdgeError::from)?
+                {
+                    response.run_id = Some(state.run_id);
+                }
                 response.request_id = request_id;
                 Ok(response)
             },
@@ -4749,23 +4977,36 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_task_queue(&req.namespace, &req.task_queue, TaskKind::Workflow)
+                        .route_task_queue(ctx.namespace_id()?, &req.task_queue, TaskKind::Workflow)
                         .await?,
                 )?;
 
+                // Answer empty at once when the caller's deadline leaves no more than the
+                // tail room: an empty response is a success the SDK re-polls at once, a
+                // deadline error one it backs off from. v1.31.0 checks after admission and
+                // before registering the poller (`service/frontend/workflow_handler.go`,
+                // `contextNearDeadline` @ v1.31.0).
+                let Some(poll_deadline) = crate::long_poll::task_poll_deadline(
+                    req.caller_deadline,
+                    tokio::time::Instant::now(),
+                    req.timeout,
+                ) else {
+                    return Ok(None);
+                };
                 let _permit = self.long_polls.acquire().await?;
                 let poller = self.poller_registry.register(
                     queue_key_for_poll(
-                        &req.namespace,
+                        namespace_id,
                         &req.task_queue,
                         TaskKind::Workflow,
                         req.deployment.clone(),
                         req.build_id.clone(),
                     ),
                     WorkerIdentity(req.worker_identity.clone()),
+                    self.clock().now(),
                 );
                 self.record_worker_poll(
-                    &req.namespace,
+                    namespace_id,
                     &req.task_queue,
                     TaskKind::Workflow,
                     &req.worker_identity,
@@ -4784,7 +5025,7 @@ impl WorkflowService {
                 ) {
                     worker_deployments
                         .register_polled_deployment(RegisterPolledDeployment {
-                            namespace_id: to_internal::namespace_id_for(&req.namespace),
+                            namespace_id: ctx.namespace_id()?,
                             deployment_name: DeploymentName(deployment.0.clone()),
                             build_id: tokeira_storage::BuildId(build_id.0.clone()),
                             task_queue: req.task_queue.clone(),
@@ -4793,7 +5034,18 @@ impl WorkflowService {
                         })
                         .await?;
                 }
-                let internal = to_internal::poll_request(req);
+                let forwarded_decorations = Arc::new(std::sync::Mutex::new(None));
+                let forwarding = crate::grpc::workflow_dispatch::ForwardedPoll {
+                    headers: self.interceptors.forwarding_headers(headers),
+                    namespace: req.namespace.clone(),
+                    sticky: req.is_sticky,
+                    normal_task_queue: req.normal_task_queue.clone(),
+                    scoped_versioned: req.scoped_versioned,
+                    decorations: forwarded_decorations.clone(),
+                };
+                let is_sticky = req.is_sticky;
+                let caller_deadline = req.caller_deadline;
+                let internal = to_internal::poll_request(req, &ctx)?;
                 let scaling_queue = internal.queue.clone();
                 if internal.queue.deployment.is_some() {
                     // A start can publish before this version's first poll has
@@ -4806,13 +5058,17 @@ impl WorkflowService {
                         .absorb_unversioned_backlog(&internal.queue)
                         .await;
                 }
-                let activation = self
-                    .runtime
-                    .poll_workflow_activation(
-                        internal.queue,
-                        internal.normal_queue,
-                        internal.worker_identity.clone(),
-                        internal.timeout,
+                let activation = crate::grpc::workflow_dispatch::FORWARDED_POLL
+                    .scope(
+                        forwarding,
+                        self.runtime.poll_workflow_activation_within(
+                            internal.queue,
+                            internal.normal_queue,
+                            is_sticky,
+                            internal.worker_identity.clone(),
+                            poll_deadline.saturating_duration_since(tokio::time::Instant::now()),
+                            caller_deadline,
+                        ),
                     )
                     .await;
                 // Reaching this point distinguishes a matched task, long-poll
@@ -4828,7 +5084,7 @@ impl WorkflowService {
                 {
                     poller.cancelled();
                 } else {
-                    poller.completed();
+                    poller.completed(self.clock().now());
                 }
                 let scaling_decision = if activation.is_some() {
                     self.runtime
@@ -4847,8 +5103,17 @@ impl WorkflowService {
                         )
                         .await
                         .map_err(EdgeError::from)?;
-                        self.decorate_workflow_task_response(&started, &mut response)
-                            .await?;
+                        let decorations = forwarded_decorations
+                            .lock()
+                            .expect("forwarded decorations lock poisoned")
+                            .take();
+                        if let Some(decorations) = decorations {
+                            response.queries.extend(decorations.queries);
+                            response.messages.extend(decorations.messages);
+                        } else {
+                            self.decorate_workflow_task_response(&started, &mut response)
+                                .await?;
+                        }
                         response.poller_scaling_decision = scaling_decision;
                         if is_scoped_worker(&ctx) {
                             let expires_at = started
@@ -4906,11 +5171,28 @@ impl WorkflowService {
             .last()
             .map(|event| event.event_id)
             .unwrap_or(response.started_event_id);
+        let decorations = self
+            .workflow_task_decorations(started, observable_barrier, &task_token)
+            .await?;
+        response.queries.extend(decorations.queries);
+        response.messages.extend(decorations.messages);
+        Ok(())
+    }
+
+    /// Collect owner-local attachments at the committed start boundary. Their
+    /// waiters remain here so a forwarded start has the same completion path.
+    pub(crate) async fn workflow_task_decorations(
+        &self,
+        started: &StartedWorkflowTask,
+        observable_barrier: i64,
+        task_token: &[u8],
+    ) -> EdgeResult<crate::grpc::workflow_dispatch::WorkflowTaskDecorations> {
+        let mut decorations = crate::grpc::workflow_dispatch::WorkflowTaskDecorations::default();
         self.attach_buffered_queries(
             started.run_key,
             observable_barrier,
-            &task_token,
-            &mut response.queries,
+            task_token,
+            &mut decorations.queries,
         )
         .await;
 
@@ -4919,7 +5201,7 @@ impl WorkflowService {
         // includeAlreadySent = attempt > 1, update.go:404-540 @ v1.31.0).
         for update in self
             .runtime
-            .pending_update_transports(started.run_key, response.attempt > 1)
+            .pending_update_transports(started.run_key, started.token.attempt > 1)
             .await
             .map_err(EdgeError::from)?
         {
@@ -4947,7 +5229,7 @@ impl WorkflowService {
             // history replay the update should be processed. Temporal sets
             // this to workflowTaskStartedEventID - 1.
             let sequencing_event_id = started.token.started_event_id - 1;
-            response.messages.push(ProtocolMessageDto {
+            decorations.messages.push(ProtocolMessageDto {
                 id: format!("{}/request", update.update_id),
                 protocol_instance_id: update.update_id,
                 body: body.encode_to_vec(),
@@ -4955,7 +5237,7 @@ impl WorkflowService {
             });
         }
 
-        Ok(())
+        Ok(decorations)
     }
 
     /// Process a WFT completion from the SDK.
@@ -5008,7 +5290,10 @@ impl WorkflowService {
                         .await
                         .map_err(EdgeError::from)?
                 {
-                    validate_authoritative_task_namespace(&req.namespace, state.namespace_id)?;
+                    validate_authoritative_task_namespace(
+                        context.namespace.as_ref().map(|ns| ns.namespace_id),
+                        state.namespace_id,
+                    )?;
                 }
                 let namespace_id = match context.namespace.as_ref() {
                     Some(_) => resolved_namespace_id(&context, &req.namespace)?,
@@ -5019,7 +5304,11 @@ impl WorkflowService {
                         .map_err(EdgeError::from)?
                     {
                         LoadedRun::Existing(state) => state.namespace_id,
-                        LoadedRun::Absent => to_internal::namespace_id_for(&req.namespace),
+                        LoadedRun::Absent => {
+                            return Err(EdgeError::BadRequest(
+                                "task namespace cannot be resolved".to_owned(),
+                            ));
+                        }
                     },
                 };
                 let cross_namespace_targets =
@@ -5043,6 +5332,39 @@ impl WorkflowService {
                             .await?;
                     }
                 }
+                // Commands retain their wire namespace name through translation.
+                // Bind their keys only after admission, using the source record for
+                // same-namespace commands. Resolve every explicit target before
+                // any completion effects so a missing namespace rejects the whole
+                // batch (`service/history/api/respondworkflowtaskcompleted/
+                // workflow_task_completed_handler.go:878,1055,1163 @ v1.31.0`).
+                for command in &mut req.commands {
+                    let (name, id) = match command {
+                        WorkflowCommand::StartChildWorkflow {
+                            namespace,
+                            namespace_id,
+                            ..
+                        } => (namespace.as_deref(), namespace_id),
+                        WorkflowCommand::SignalExternalWorkflowExecution {
+                            target_namespace,
+                            target_namespace_id,
+                            ..
+                        }
+                        | WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                            target_namespace,
+                            target_namespace_id,
+                            ..
+                        } => (target_namespace.as_deref(), target_namespace_id),
+                        _ => continue,
+                    };
+                    if let Some(name) = name.filter(|name| !name.is_empty()) {
+                        *id = if name == req.namespace {
+                            namespace_id
+                        } else {
+                            self.resolve_namespace_id(name).await?
+                        };
+                    }
+                }
                 let query_only = task_token.logical_seq.0 == 0;
 
                 for (query_id, result) in &req.query_results {
@@ -5059,6 +5381,7 @@ impl WorkflowService {
                                 message: error_message.clone(),
                                 failure: failure.clone(),
                             },
+                            QueryResultDto::ResultTooLarge => QueryResult::ResultTooLarge,
                         });
                     }
                 }
@@ -5077,6 +5400,22 @@ impl WorkflowService {
                         }
                         _ => continue,
                     };
+                    // The key count comes before the registered-key check, as
+                    // in v1.31.0's `Validate` (`common/searchattribute/
+                    // validator.go:60-75 @ v1.31.0`;
+                    // `workflow-task-command-limits` criterion 2.5).
+                    let keys_limit =
+                        crate::grpc::payload_limits::search_attributes_number_of_keys_limit();
+                    if keys.len() > keys_limit {
+                        req.commands[command_index] =
+                            tokeira_kernel::WorkflowCommand::InvalidSearchAttributes {
+                                message: format!(
+                                    "number of search attributes {} exceeds limit {keys_limit}",
+                                    keys.len()
+                                ),
+                            };
+                        break;
+                    }
                     if let Some(unknown) = self
                         .visibility
                         .unknown_search_attribute(namespace_id, &keys)
@@ -5145,9 +5484,16 @@ impl WorkflowService {
                     });
                 }
 
-                let eager_activity_specs = collect_eager_activity_specs(&req.commands);
-                let eager_use_workflow_build_id = req.eager_use_workflow_build_id.clone();
-                let eager_activity_namespace = if eager_activity_specs.is_empty() {
+                let requests_eager_activity = req.commands.iter().any(|command| {
+                    matches!(
+                        command.semantic_command(),
+                        tokeira_kernel::WorkflowCommand::ScheduleActivity {
+                            request_eager_execution: true,
+                            ..
+                        }
+                    )
+                });
+                let eager_activity_namespace = if !requests_eager_activity {
                     None
                 } else if let Some(namespace) = context.namespace.as_ref() {
                     Some(namespace.name.clone())
@@ -5170,15 +5516,11 @@ impl WorkflowService {
                             .name,
                     )
                 };
-                let completion_identity = req.identity.clone();
-                let saved_task_token = req.task_token.clone();
-                let wants_eager_return = req.return_new_workflow_task;
 
-                let internal = to_internal::workflow_task_completed_request(req, &context)
+                let internal = to_internal::workflow_task_completed_request(req, &context, self.clock().now())
                     .map_err(EdgeError::from)?;
                 let run_key = internal.token.run_key;
-                let speculative_token_started_event_id = internal.token.started_event_id;
-                let outcome = self
+                let mut outcome = self
                     .runtime
                     .complete_workflow_task(internal)
                     .await
@@ -5191,206 +5533,98 @@ impl WorkflowService {
                 self.notify_history_run_key(run_key, outcome.last_event_id)
                     .await;
 
+                let details = outcome.completion.take();
                 let mut resp = from_internal::completed_response(outcome);
-                // Speculative DROP (spec speculative-wft E2): the completion
-                // committed but persisted nothing for this task — its virtual
-                // started id sits beyond the run's last event. The SDK rewinds
-                // to the last completed WFT's started event
-                // (respondworkflowtaskcompleted/api.go:770 @ v1.31.0).
-                if resp.last_event_id < speculative_token_started_event_id
-                    && let tokeira_kernel::LoadedRun::Existing(state) =
-                        self.repo.load_run(run_key).await.map_err(EdgeError::from)?
-                {
-                    resp.reset_history_event_id = state.previous_started_event_id;
+                if let Some(details) = &details {
+                    resp.reset_history_event_id = details.reset_history_event_id;
                 }
 
-                if let Some(workflow_namespace) = eager_activity_namespace.as_deref() {
-                    let loaded = self.repo.load_run(run_key).await.map_err(EdgeError::from)?;
-                    for (activity_id, task_queue, deployment, build_id) in eager_activity_specs {
-                        // Use committed versioning information, including the just-completed
-                        // worker stamp. The runtime's fenced activity start also rejects pause
-                        // races after this read (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:528-549 @ v1.32.0).
-                        let LoadedRun::Existing(state) = &loaded else { continue };
-                        if !eager_activity_allowed(state, eager_use_workflow_build_id.contains(&activity_id)) {
-                            continue;
-                        }
-                        let queue = tokeira_types::QueueKey {
+                if let (Some(workflow_namespace), Some(details)) =
+                    (eager_activity_namespace.as_deref(), details.as_ref())
+                {
+                    let preflight =
+                        crate::grpc::activity_dispatch::ActivityResponsePreflight::new(
+                            context.clone(),
+                            workflow_namespace.to_owned(),
                             namespace_id,
-                            task_queue,
-                            task_kind: TaskKind::Activity,
-                            deployment,
-                            build_id,
-                        };
-                        let prospective_origin = tokeira_types::WorkerTaskOrigin::from_queue_key(
-                            &queue,
-                            queue.task_queue.clone(),
-                            tokeira_types::WorkerTaskClass::Activity,
                         );
-                        if !scoped_worker_allows_task_origin(
-                            &context,
-                            Action::PollActivityTaskQueue,
-                            &prospective_origin,
-                        ) {
+                    for started in &details.activity_tasks {
+                        // A reply failure cannot undo a committed start. Withhold
+                        // only this task and let its authoritative deadlines recover it.
+                        let Ok(task) = from_internal::poll_activity_response(
+                            started.clone(),
+                            namespace_id,
+                            workflow_namespace,
+                        ) else {
+                            continue;
+                        };
+                        if tokeira_runtime::ActivityStartResponsePreflight::validate(
+                            preflight.as_ref(),
+                            started,
+                        )
+                        .is_err()
+                        {
                             continue;
                         }
-                        if let Some(started) = self
-                            .runtime
-                            .try_claim_activity_task(
-                                queue,
-                                run_key,
-                                activity_id,
-                                WorkerIdentity(completion_identity.clone()),
+                        let Ok(deadline) = activity_task_deadline(started) else {
+                            continue;
+                        };
+                        if self
+                            .register_optional_scoped_task_provenance(
+                                &context,
+                                Action::PollActivityTaskQueue,
+                                &task.task_token,
+                                &started.origin,
+                                deadline,
                             )
                             .await
-                            .map_err(EdgeError::from)?
                         {
-                            let task = from_internal::poll_activity_response(
-                                started.clone(),
-                                namespace_id,
-                                workflow_namespace,
-                            )?;
-                            if self
-                                .register_optional_scoped_task_provenance(
-                                    &context,
-                                    Action::PollActivityTaskQueue,
-                                    &task.task_token,
-                                    &started.origin,
-                                    activity_task_deadline(&started)?,
-                                )
-                                .await
-                            {
-                                resp.activity_tasks.push(task);
-                            }
+                            resp.activity_tasks.push(task);
                         }
                     }
                 }
 
-                if resp.execution_status.is_open()
-                    && (wants_eager_return || self.buffered_queries.has_buffered(run_key))
-                {
-                    let (token, _) = crate::task_token::decode::<
-                        tokeira_types::WorkflowTaskToken,
-                    >(&saved_task_token)
-                    .map_err(EdgeError::from)?;
-                    let loaded = self
-                        .repo
-                        .load_run(token.run_key)
+                if let Some(details) = details {
+                    if let Some(started) = details.workflow_task {
+                        let mut workflow_task = from_internal::poll_response(
+                            started.clone(),
+                            self.repo.as_ref(),
+                            namespace_id,
+                        )
                         .await
                         .map_err(EdgeError::from)?;
-                    if let tokeira_kernel::LoadedRun::Existing(state) = loaded {
-                        if wants_eager_return && state.pending_workflow_task.is_some() {
-                            // The kernel authors the sticky destination, but
-                            // the disposable publisher may immediately fall
-                            // back to normal when no sticky long poll exists.
-                            // Eager return itself is the eligible worker path,
-                            // so claim through both aliases just as a sticky
-                            // poll does (`service/history/api/
-                            // respondworkflowtaskcompleted/api.go:745-766 @ v1.31.0`).
-                            let sticky_dispatched =
-                                state.pending_workflow_task.as_ref().is_some_and(|pending| {
-                                    pending.schedule_to_start_deadline.is_some()
-                                });
-                            let task_queue = state
-                                .sticky
-                                .as_ref()
-                                .filter(|sticky| {
-                                    sticky_dispatched && !sticky.sticky_queue.0.is_empty()
-                                })
-                                .map(|sticky| sticky.sticky_queue.clone())
-                                .unwrap_or_else(|| state.task_queue.clone());
-                            let queue = tokeira_types::QueueKey {
-                                namespace_id: state.namespace_id,
-                                task_queue,
-                                task_kind: TaskKind::Workflow,
-                                deployment: state.deployment.clone(),
-                                build_id: state.build_id.clone(),
-                            };
-                            let normal_queue = (queue.task_queue != state.task_queue).then(|| {
-                                tokeira_types::QueueKey {
-                                    task_queue: state.task_queue.clone(),
-                                    ..queue.clone()
-                                }
-                            });
-                            let prospective_origin =
-                                tokeira_types::WorkerTaskOrigin::from_queue_key(
-                                    &queue,
-                                    state.task_queue.clone(),
-                                    tokeira_types::WorkerTaskClass::Workflow,
-                                );
-                            if !scoped_worker_allows_task_origin(
+                        // Completion update processing precedes decoration. Inline
+                        // tasks carry incremental history even without a sticky poll
+                        // (respondworkflowtaskcompleted/api.go:747-764 @ v1.31.0).
+                        self.decorate_workflow_task_response(&started, &mut workflow_task)
+                            .await?;
+                        let deadline_message =
+                            "Workflow Task deadline exceeds the supported time range.";
+                        let expires_at = started
+                            .started_time
+                            .checked_add(started.workflow_task_timeout)
+                            .ok_or_else(|| EdgeError::Internal(deadline_message.to_owned()))?;
+                        if self
+                            .register_optional_scoped_task_provenance(
                                 &context,
                                 Action::PollWorkflowTaskQueue,
-                                &prospective_origin,
-                            ) {
-                                return Ok(resp);
-                            }
-                            if let Some(mut started) = self
-                                .runtime
-                                .try_claim_workflow_task(
-                                    queue,
-                                    normal_queue,
-                                    run_key,
-                                    WorkerIdentity(completion_identity.clone()),
-                                )
-                                .await
-                                .map_err(EdgeError::from)?
-                            {
-                                // A new WFT returned inline from RespondWorkflowTaskCompleted is
-                                // delivered to the same worker and carries incremental history from
-                                // the previous started event — v1.31.0 treats it as sticky
-                                // (respondworkflowtaskcompleted/api.go:759-760), so the SDK receives
-                                // only the events after PreviousStartedEventId rather than the full
-                                // history.
-                                started.is_sticky_match = true;
-                                let mut workflow_task = from_internal::poll_response(
-                                    started.clone(),
-                                    self.repo.as_ref(),
-                                    state.namespace_id,
-                                )
-                                .await
-                                .map_err(EdgeError::from)?;
-                                self.decorate_workflow_task_response(&started, &mut workflow_task)
-                                    .await?;
-                                let expires_at = started
-                                    .started_time
-                                    .checked_add(started.workflow_task_timeout)
-                                    .ok_or_else(|| {
-                                        EdgeError::Internal(
-                                            "Workflow Task deadline exceeds the supported time range."
-                                                .to_owned(),
-                                        )
-                                    })?;
-                                if self
-                                    .register_optional_scoped_task_provenance(
-                                        &context,
-                                        Action::PollWorkflowTaskQueue,
-                                        &workflow_task.task_token,
-                                        &started.origin,
-                                        expires_at,
-                                    )
-                                    .await
-                                {
-                                    resp.workflow_task = Some(workflow_task);
-                                }
-                            }
-                        } else if state.pending_workflow_task.is_none() {
-                            // The completing WFT created no follow-up task:
-                            // remaining buffered queries are UNBLOCKED and
-                            // dispatch directly through the broker as
-                            // standalone query tasks — v1.31.0 does the same
-                            // regardless of ReturnNewWorkflowTask
-                            // (QueryCompletionTypeUnblocked,
-                            // respondworkflowtaskcompleted/api.go:1010-1029 +
-                            // queryworkflow/api.go:242-260). The old inline
-                            // "eager query WFT" (empty history, no legacy
-                            // query field) was a shape v1.31.0 never emits
-                            // and crashed SDK workers without a cache entry.
-                            self.dispatch_queries_direct(
-                                state.run_key,
-                                &state,
-                                state.last_event_id,
+                                &workflow_task.task_token,
+                                &started.origin,
+                                expires_at,
                             )
-                            .await;
+                            .await
+                        {
+                            resp.workflow_task = Some(workflow_task);
+                        }
+                        // A withheld reply remains started. Only its timeout may
+                        // make it pollable again; never republish on evidence failure.
+                    } else if let Some(state) = details.quiescent_state {
+                        // QueryCompletionTypeUnblocked applies only when no new
+                        // task exists, including an inline task whose reply was lost
+                        // (respondworkflowtaskcompleted/api.go:731,1010-1029 @ v1.31.0).
+                        if self.buffered_queries.has_buffered(run_key) {
+                            self.dispatch_queries_direct(run_key, &state, state.last_event_id)
+                                .await;
                         }
                     }
                 }
@@ -5494,7 +5728,7 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(
                         headers,
@@ -5506,7 +5740,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -5539,7 +5773,7 @@ impl WorkflowService {
     pub async fn list_workflow_executions(
         &self,
         headers: &HeaderMap,
-        req: ListWorkflowExecutionsRequest,
+        mut req: ListWorkflowExecutionsRequest,
     ) -> EdgeResult<ListWorkflowExecutionsResponse> {
         let namespace_label = req.namespace.clone();
         self.observe_edge_call(
@@ -5548,7 +5782,7 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(
                         headers,
@@ -5558,6 +5792,7 @@ impl WorkflowService {
                     )
                     .await?;
 
+                req.namespace = ctx.namespace_id()?.0.to_string();
                 self.visibility
                     .list_workflows(req)
                     .await
@@ -5570,7 +5805,7 @@ impl WorkflowService {
     pub async fn count_workflow_executions(
         &self,
         headers: &HeaderMap,
-        req: CountWorkflowExecutionsRequest,
+        mut req: CountWorkflowExecutionsRequest,
     ) -> EdgeResult<CountWorkflowExecutionsResponse> {
         let namespace_label = req.namespace.clone();
         self.observe_edge_call(
@@ -5579,7 +5814,7 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(
                         headers,
@@ -5589,6 +5824,7 @@ impl WorkflowService {
                     )
                     .await?;
 
+                req.namespace = ctx.namespace_id()?.0.to_string();
                 self.visibility
                     .count_workflows(req)
                     .await
@@ -5605,7 +5841,7 @@ impl WorkflowService {
         &self,
         headers: &HeaderMap,
         archetype_id: ArchetypeId,
-        req: ListActivityExecutionsRequest,
+        mut req: ListActivityExecutionsRequest,
     ) -> EdgeResult<ListActivityExecutionsResponse> {
         let namespace_label = req.namespace.clone();
         self.observe_edge_call(
@@ -5614,7 +5850,7 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(
                         headers,
@@ -5624,6 +5860,7 @@ impl WorkflowService {
                     )
                     .await?;
 
+                req.namespace = ctx.namespace_id()?.0.to_string();
                 self.visibility
                     .list_activities(archetype_id, req)
                     .await
@@ -5638,7 +5875,7 @@ impl WorkflowService {
         &self,
         headers: &HeaderMap,
         archetype_id: ArchetypeId,
-        req: CountActivityExecutionsRequest,
+        mut req: CountActivityExecutionsRequest,
     ) -> EdgeResult<CountActivityExecutionsResponse> {
         let namespace_label = req.namespace.clone();
         self.observe_edge_call(
@@ -5647,7 +5884,7 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(
                         headers,
@@ -5657,6 +5894,7 @@ impl WorkflowService {
                     )
                     .await?;
 
+                req.namespace = ctx.namespace_id()?.0.to_string();
                 self.visibility
                     .count_activities(archetype_id, req)
                     .await
@@ -5727,6 +5965,8 @@ impl WorkflowService {
         .await
     }
 
+    /// Read namespace metadata directly from persistence, keeping the existing
+    /// unpaged active-only output (`service/frontend/namespace_handler.go:282 @ v1.31.0`).
     pub async fn list_namespaces(
         &self,
         headers: &HeaderMap,
@@ -5752,6 +5992,8 @@ impl WorkflowService {
         .await
     }
 
+    /// Read current persisted metadata by name, bypassing admission staleness
+    /// (`service/frontend/namespace_handler.go:325 @ v1.31.0`).
     pub async fn describe_namespace(
         &self,
         headers: &HeaderMap,
@@ -5788,7 +6030,7 @@ impl WorkflowService {
 
                 let namespace = self
                     .namespaces
-                    .get(namespace_name)
+                    .load(namespace_name)
                     .await
                     .map_err(EdgeError::from)?
                     .ok_or_else(|| EdgeError::NamespaceNotFound(namespace_name.to_string()))?;
@@ -5825,6 +6067,8 @@ impl WorkflowService {
         .await
     }
 
+    /// Check and atomically create in persistence; duplicate names are refused
+    /// (`service/frontend/namespace_handler.go:118,241 @ v1.31.0`).
     pub async fn register_namespace(
         &self,
         headers: &HeaderMap,
@@ -5856,7 +6100,7 @@ impl WorkflowService {
 
                 if self
                     .namespaces
-                    .get(&req.namespace)
+                    .load(&req.namespace)
                     .await
                     .map_err(EdgeError::from)?
                     .is_some()
@@ -5864,23 +6108,23 @@ impl WorkflowService {
                     return Err(EdgeError::NamespaceAlreadyExists(req.namespace));
                 }
 
-                self.namespaces
-                    .insert(ResolvedNamespace {
-                        namespace_id: Some(
-                            to_internal::namespace_id_for(&req.namespace).0.to_string(),
-                        ),
-                        retention: req.retention,
-                        ..ResolvedNamespace::active(req.namespace.clone())
-                    })
+                // Allocate once and seed before publishing the record: a failed seed
+                // cannot expose an unusable namespace. Unreferenced seed rows after a
+                // failed create are harmless (`namespace_handler.go:185 @ v1.31.0`).
+                let namespace_id = tokeira_types::NamespaceId(self.identities().next_uuid());
+                self.operator_api
+                    .seed_predefined_search_attributes(namespace_id)
                     .await
                     .map_err(EdgeError::from)?;
-
-                // Seed the namespace's predefined search attributes so visibility
-                // queries in it resolve the map-backed predefined fields, matching the
-                // bootstrapped `default` namespace. Without this, list/count in a
-                // runtime-created namespace rejects predefined attributes as unknown.
-                self.operator_api
-                    .seed_predefined_search_attributes(&req.namespace)
+                self.namespaces
+                    .create(ResolvedNamespace {
+                        namespace_id,
+                        description: req.description,
+                        owner_email: req.owner_email,
+                        data: req.data,
+                        retention: req.retention,
+                        ..ResolvedNamespace::active(req.namespace)
+                    })
                     .await
                     .map_err(EdgeError::from)
             },
@@ -5888,11 +6132,18 @@ impl WorkflowService {
         .await
     }
 
-    /// Update a namespace's lifecycle state and/or description.
+    /// Update a namespace's lifecycle state and caller metadata.
+    ///
+    /// Reads persistence and replaces at the read revision; a concurrent update
+    /// fails with Unavailable (`service/frontend/namespace_handler.go:347-355,579;
+    /// common/persistence/sql/common.go:64-75 @ v1.31.0`).
     ///
     /// Tokeira runs a single non-global cluster, so the replication, config,
     /// and security-token request fields are accepted at the wire layer but
-    /// ignored here. Only the state transition and description are honoured.
+    /// ignored here. Non-empty descriptions and owner emails replace their stored
+    /// values; empty strings leave them unchanged. Data merges by key, overwriting
+    /// sent values without removing omitted keys; an empty map changes nothing
+    /// (`service/frontend/namespace_handler.go:418-430, 930-942 @ v1.31.0`).
     ///
     /// State-transition validity mirrors v1.31.0 `validateStateUpdate`
     /// (`service/frontend/namespace_handler.go @ v1.31.0`): `Unspecified` or a
@@ -5928,7 +6179,7 @@ impl WorkflowService {
 
                 let mut namespace = self
                     .namespaces
-                    .get(&req.namespace)
+                    .load(&req.namespace)
                     .await
                     .map_err(EdgeError::from)?
                     .ok_or_else(|| EdgeError::NamespaceNotFound(req.namespace.clone()))?;
@@ -5939,17 +6190,22 @@ impl WorkflowService {
                     namespace.deleted = true;
                 }
 
-                let mut description = namespace_to_description(namespace.clone());
-                if let Some(new_description) = req.description {
-                    description.description = new_description;
+                if let Some(description) = req.description.filter(|value| !value.is_empty()) {
+                    namespace.description = description;
                 }
+                if let Some(owner_email) = req.owner_email.filter(|value| !value.is_empty()) {
+                    namespace.owner_email = owner_email;
+                }
+                namespace.data.extend(req.data);
 
-                self.namespaces
-                    .insert(namespace)
+                let expected_revision = namespace.revision;
+                let namespace = self
+                    .namespaces
+                    .replace(namespace, expected_revision)
                     .await
                     .map_err(EdgeError::from)?;
 
-                Ok(description)
+                Ok(namespace_to_description(namespace))
             },
         )
         .await
@@ -5988,13 +6244,18 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_task_queue(&req.namespace, &req.task_queue, req.task_kind)
+                        .route_task_queue(context.namespace_id()?, &req.task_queue, req.task_kind)
                         .await?,
                 )?;
 
-                let queue =
-                    queue_key_for_poll(&req.namespace, &req.task_queue, req.task_kind, None, None);
-                let namespace_id = to_internal::namespace_id_for(&req.namespace);
+                let queue = queue_key_for_poll(
+                    context.namespace_id()?,
+                    &req.task_queue,
+                    req.task_kind,
+                    None,
+                    None,
+                );
+                let namespace_id = context.namespace_id()?;
                 let task_queue = TaskQueueName(req.task_queue.clone());
                 let config = self
                     .task_queue_config_store
@@ -6031,14 +6292,14 @@ impl WorkflowService {
                 let stats_build_id =
                     stats_version.map(|version| BuildId(version.build_id.0.clone()));
                 let workflow_queue = queue_key_for_poll(
-                    &req.namespace,
+                    namespace_id,
                     &req.task_queue,
                     TaskKind::Workflow,
                     stats_deployment.clone(),
                     stats_build_id.clone(),
                 );
                 let activity_queue = queue_key_for_poll(
-                    &req.namespace,
+                    namespace_id,
                     &req.task_queue,
                     TaskKind::Activity,
                     stats_deployment,
@@ -6067,7 +6328,7 @@ impl WorkflowService {
                         let unversioned_workflow = self
                             .runtime
                             .task_queue_backlog_stats_by_priority(&queue_key_for_poll(
-                                &req.namespace,
+                                namespace_id,
                                 &req.task_queue,
                                 TaskKind::Workflow,
                                 None,
@@ -6078,7 +6339,7 @@ impl WorkflowService {
                         let unversioned_activity = self
                             .runtime
                             .task_queue_backlog_stats_by_priority(&queue_key_for_poll(
-                                &req.namespace,
+                                namespace_id,
                                 &req.task_queue,
                                 TaskKind::Activity,
                                 None,
@@ -6114,7 +6375,7 @@ impl WorkflowService {
                 Ok(DescribeTaskQueueResponse {
                     pollers: self
                         .poller_registry
-                        .pollers(&queue)
+                        .pollers(&queue, self.clock().now())
                         .into_iter()
                         .map(active_poller_to_edge)
                         .collect(),
@@ -6256,10 +6517,10 @@ impl WorkflowService {
                     });
                 }
                 let request = RequestContext {
-                    request_id: RequestId(Uuid::new_v4().to_string()),
+                    request_id: RequestId(self.identities().next_uuid().to_string()),
                     caller_identity: (!req.identity.is_empty()).then(|| req.identity.clone()),
                     principal: ctx.event_principal(),
-                    received_at: OffsetDateTime::now_utc(),
+                    received_at: self.clock().now(),
                 };
 
                 self.runtime
@@ -6348,7 +6609,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -6359,7 +6620,7 @@ impl WorkflowService {
                         req.run_id.as_deref(),
                     )
                     .await?;
-                let now = OffsetDateTime::now_utc();
+                let now = self.clock().now();
                 let deletion = self
                     .runtime
                     .delete_workflow(
@@ -6372,6 +6633,9 @@ impl WorkflowService {
                                 received_at: ctx.received_at,
                             },
                             now,
+                            // DeleteWorkflowExecution returns once the run is
+                            // unreachable; the purger removes the rest.
+                            purge_inline: false,
                         },
                     )
                     .await
@@ -6411,7 +6675,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -6424,7 +6688,7 @@ impl WorkflowService {
                     .await?;
                 let history = self
                     .repo
-                    .read_history(run_key, 0, usize::MAX)
+                    .read_history_to_end(run_key, 0)
                     .await
                     .map_err(EdgeError::from)?;
                 validate_reset_target(&history, req.workflow_task_finish_event_id)?;
@@ -6445,7 +6709,7 @@ impl WorkflowService {
                 };
                 let base_run_id = Some(base_state.run_id);
                 let execution = ExecutionRef {
-                    namespace_id: to_internal::namespace_id_for(&req.namespace),
+                    namespace_id: ctx.namespace_id()?,
                     workflow_id: tokeira_types::WorkflowId(req.workflow_id.clone()),
                     run_id: base_run_id,
                 };
@@ -6492,7 +6756,12 @@ impl WorkflowService {
                 // mutable state. Replace its explicit-only reduction with the
                 // state-aware sequence resolved above.
                 req.post_reset_versioning_overrides.clear();
-                let mut internal = to_internal::reset_request(req, &ctx);
+                let mut internal = to_internal::reset_request_with_identities(
+                    req,
+                    &ctx,
+                    self.clock().now(),
+                    self.identities().as_ref(),
+                );
                 internal.post_reset_versioning_overrides = resolved_post_reset;
                 let outcome = self
                     .runtime
@@ -6539,10 +6808,15 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
-                let internal = to_internal::signal_with_start_request(req.clone(), &ctx);
+                let internal = to_internal::signal_with_start_request_with_identities(
+                    req.clone(),
+                    &ctx,
+                    self.clock().now(),
+                    self.identities().as_ref(),
+                )?;
                 let pinned = self
                     .validate_pinned_override(
                         internal.namespace_id,
@@ -6557,11 +6831,8 @@ impl WorkflowService {
                     .await
                     .map_err(EdgeError::from)?;
                 if !matches!(&outcome, SignalWithStartResult::Rejected { .. }) {
-                    self.reactivate_pinned_override(
-                        to_internal::namespace_id_for(&req.namespace),
-                        pinned,
-                    )
-                    .await;
+                    self.reactivate_pinned_override(ctx.namespace_id()?, pinned)
+                        .await;
                 }
                 match outcome {
                     SignalWithStartResult::Started {
@@ -6608,6 +6879,7 @@ impl WorkflowService {
             },
         )
         .await
+        .map_err(public_start_error)
     }
 
     /// Execute the composed Update-with-Start: exactly `[Start, Update]`
@@ -6649,12 +6921,17 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.start.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.start.workflow_id)
                         .await?,
                 )?;
 
                 let workflow_id = req.start.workflow_id.clone();
-                let internal = to_internal::start_request(req.start, &ctx);
+                let internal = to_internal::start_request_with_identities(
+                    req.start,
+                    &ctx,
+                    self.clock().now(),
+                    self.identities().as_ref(),
+                )?;
 
                 // Wait-policy defaulting mirrors standalone update
                 // (`update_workflow_execution` above): Unspecified waits for
@@ -6678,10 +6955,10 @@ impl WorkflowService {
                 // `caller_identity` (v1.31.0 records the update's identity on
                 // the admitted transport, not the start identity).
                 let update_request = RequestContext {
-                    request_id: tokeira_types::RequestId(uuid::Uuid::new_v4().to_string()),
+                    request_id: tokeira_types::RequestId(self.identities().next_uuid().to_string()),
                     caller_identity: req.update_identity,
                     principal: ctx.event_principal(),
-                    received_at: time::OffsetDateTime::now_utc(),
+                    received_at: self.clock().now(),
                 };
 
                 match self
@@ -6694,6 +6971,7 @@ impl WorkflowService {
                         update_request,
                         req.update.timeout,
                         wait_policy,
+                        req.update.request_bytes,
                     )
                     .await
                 {
@@ -6739,11 +7017,11 @@ impl WorkflowService {
                         Ok(MultiOperationError::UpdateFailed { started, source }) => Ok(
                             ExecuteMultiOperationOutcome::Failed(MultiOperationFailure::Update {
                                 started,
-                                error: map_update_lifecycle_error(
+                                error: public_start_error(map_update_lifecycle_error(
                                     source,
                                     &req.namespace,
                                     &workflow_id,
-                                ),
+                                )),
                             }),
                         ),
                         // Anything else is a plain edge failure with no
@@ -6755,6 +7033,7 @@ impl WorkflowService {
             },
         )
         .await
+        .map_err(public_start_error)
     }
 
     // ── Activity endpoints ──
@@ -6764,8 +7043,13 @@ impl WorkflowService {
         headers: &HeaderMap,
         req: PollActivityTaskQueueRequest,
     ) -> EdgeResult<Option<PollActivityTaskQueueResponse>> {
-        self.poll_activity_task_queue_inner(headers, req, None)
-            .await
+        match self
+            .poll_activity_task_queue_inner(headers, req, None, None, None)
+            .await?
+        {
+            ActivityPollResult::Workflow(response) => Ok(response),
+            ActivityPollResult::Standalone(_) => unreachable!("no standalone bridge supplied"),
+        }
     }
 
     pub(crate) async fn admit_activity_task_queue_poll(
@@ -6826,9 +7110,17 @@ impl WorkflowService {
         headers: &HeaderMap,
         req: PollActivityTaskQueueRequest,
         context: EdgeContext,
-    ) -> EdgeResult<Option<PollActivityTaskQueueResponse>> {
-        self.poll_activity_task_queue_inner(headers, req, Some(context))
-            .await
+        standalone: Option<&ActivityBridge>,
+        deadline: tokio::time::Instant,
+    ) -> EdgeResult<ActivityPollResult> {
+        self.poll_activity_task_queue_inner(
+            headers,
+            req,
+            Some(context),
+            standalone,
+            standalone.map(|_| deadline),
+        )
+        .await
     }
 
     async fn poll_activity_task_queue_inner(
@@ -6836,7 +7128,9 @@ impl WorkflowService {
         headers: &HeaderMap,
         req: PollActivityTaskQueueRequest,
         admitted: Option<EdgeContext>,
-    ) -> EdgeResult<Option<PollActivityTaskQueueResponse>> {
+        standalone: Option<&ActivityBridge>,
+        poll_deadline: Option<tokio::time::Instant>,
+    ) -> EdgeResult<ActivityPollResult> {
         let namespace_label = req.namespace.clone();
         self.observe_edge_call(
             headers,
@@ -6848,6 +7142,26 @@ impl WorkflowService {
                     Some(context) => context,
                     None => self.admit_activity_task_queue_poll(headers, &req).await?,
                 };
+                let target = ctx
+                    .claims
+                    .as_ref()
+                    .and_then(|claims| claims.worker_scope.as_ref())
+                    .map(|scope| tokeira_chasm::DeploymentVersionTarget {
+                        deployment_name: scope.deployment_name().to_owned(),
+                        build_id: scope.build_id().to_owned(),
+                    });
+                // Both activity kinds use matching's activity queue, including a
+                // queue's first dispatch (chasm/lib/activity/activity_tasks.go:63-80
+                // and service/matching/matching_engine.go:610-646,945-982 @ v1.31.0).
+                // Preserve standalone priority when work is already queued. Pickup
+                // completes its durable start before any other claim is attempted.
+                if let Some(bridge) = standalone
+                    && let Some(task) = bridge
+                        .poll_activity_task(&req.task_queue, &req.worker_identity, target.as_ref())
+                        .await?
+                {
+                    return Ok(ActivityPollResult::Standalone(task));
+                }
                 let namespace_id = resolved_namespace_id(&ctx, &req.namespace)?;
                 let workflow_namespace = ctx
                     .namespace
@@ -6861,23 +7175,38 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_task_queue(&req.namespace, &req.task_queue, TaskKind::Activity)
+                        .route_task_queue(ctx.namespace_id()?, &req.task_queue, TaskKind::Activity)
                         .await?,
                 )?;
 
+                // Answer empty at once when the caller's deadline leaves no more than the
+                // tail room: an empty response is a success the SDK re-polls at once, a
+                // deadline error one it backs off from. v1.31.0 checks after admission and
+                // before registering the poller (`service/frontend/workflow_handler.go`,
+                // `contextNearDeadline` @ v1.31.0).
+                let Some(deadline) = poll_deadline.or_else(|| {
+                    crate::long_poll::task_poll_deadline(
+                        req.caller_deadline,
+                        tokio::time::Instant::now(),
+                        req.timeout,
+                    )
+                }) else {
+                    return Ok(ActivityPollResult::Workflow(None));
+                };
                 let _permit = self.long_polls.acquire().await?;
                 let poller = self.poller_registry.register(
                     queue_key_for_poll(
-                        &req.namespace,
+                        namespace_id,
                         &req.task_queue,
                         TaskKind::Activity,
                         req.deployment.clone(),
                         req.build_id.clone(),
                     ),
                     WorkerIdentity(req.worker_identity.clone()),
+                    self.clock().now(),
                 );
                 self.record_worker_poll(
-                    &req.namespace,
+                    namespace_id,
                     &req.task_queue,
                     TaskKind::Activity,
                     &req.worker_identity,
@@ -6895,7 +7224,7 @@ impl WorkflowService {
                 ) {
                     worker_deployments
                         .register_polled_deployment(RegisterPolledDeployment {
-                            namespace_id: to_internal::namespace_id_for(&req.namespace),
+                            namespace_id: ctx.namespace_id()?,
                             deployment_name: DeploymentName(deployment.0.clone()),
                             build_id: tokeira_storage::BuildId(build_id.0.clone()),
                             task_queue: req.task_queue.clone(),
@@ -6904,7 +7233,18 @@ impl WorkflowService {
                         })
                         .await?;
                 }
-                let internal = to_internal::poll_activity_request(req);
+                let forwarding = crate::grpc::activity_dispatch::ForwardedActivityPoll {
+                    headers: self.interceptors.forwarding_headers(headers),
+                    namespace: req.namespace.clone(),
+                    scoped_versioned: req.scoped_versioned,
+                };
+                let preflight = crate::grpc::activity_dispatch::ActivityResponsePreflight::new(
+                    ctx.clone(),
+                    workflow_namespace.clone(),
+                    namespace_id,
+                );
+                let caller_deadline = req.caller_deadline;
+                let internal = to_internal::poll_activity_request(req, &ctx)?;
                 let scaling_queue = internal.queue.clone();
                 if internal.queue.deployment.is_some() {
                     self.runtime
@@ -6938,12 +7278,12 @@ impl WorkflowService {
                                 internal.queue.namespace_id,
                                 internal.queue.task_queue.clone(),
                                 worker_rate,
-                                internal.timeout,
+                                deadline.saturating_duration_since(tokio::time::Instant::now()),
                             )
                             .await
                         {
-                            poller.completed();
-                            return Ok(None);
+                            poller.completed(self.clock().now());
+                            return Ok(ActivityPollResult::Workflow(None));
                         }
                     } else {
                         self.task_queue_rate_limiter
@@ -6953,15 +7293,77 @@ impl WorkflowService {
                 }
                 // The runtime evaluates durable rules when the broker offer is about to become a
                 // Started transition. Poll admission deliberately carries no CRUD-gate decision.
-                let started = self
-                    .runtime
-                    .poll_activity_task(internal.queue, internal.worker_identity, internal.timeout)
-                    .await;
+                let started = loop {
+                    let mut wake_result = None;
+                    let poll = async {
+                        if let Some(bridge) = standalone {
+                            self.runtime
+                                .poll_activity_task_until_woken(
+                                    internal.queue.clone(),
+                                    internal.worker_identity.clone(),
+                                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                                    caller_deadline,
+                                    Box::pin(async {
+                                        wake_result = Some(
+                                            bridge
+                                                .wait_for_pollable_activity(
+                                                    &internal.queue.task_queue.0,
+                                                    target.as_ref(),
+                                                )
+                                                .await,
+                                        );
+                                    }),
+                                )
+                                .await
+                        } else {
+                            self.runtime
+                                .poll_activity_task_within(
+                                    internal.queue.clone(),
+                                    internal.worker_identity.clone(),
+                                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                                    caller_deadline,
+                                )
+                                .await
+                        }
+                    };
+                    let started = crate::grpc::activity_dispatch::FORWARDED_ACTIVITY_POLL
+                        .scope(
+                            forwarding.clone(),
+                            tokeira_runtime::scope_activity_start_response(preflight.clone(), poll),
+                        )
+                        .await;
+                    // The runtime observes the wake only with no offer held. A start
+                    // that wins must be served even if standalone work arrived meanwhile.
+                    if !matches!(started, Ok(None)) {
+                        break started;
+                    }
+                    let Some(wake_result) = wake_result else {
+                        break started;
+                    };
+                    wake_result?;
+                    if tokio::time::Instant::now() >= deadline {
+                        break Ok(None);
+                    }
+                    if let Some(bridge) = standalone
+                        && let Some(task) = bridge
+                            .poll_activity_task(
+                                &internal.queue.task_queue.0,
+                                &internal.worker_identity.0,
+                                target.as_ref(),
+                            )
+                            .await?
+                    {
+                        poller.completed(self.clock().now());
+                        return Ok(ActivityPollResult::Standalone(task));
+                    }
+                    // Another poller or a stale dispatch can consume the wake. Keep
+                    // this poll's original deadline, admission, rate slot and permit.
+                };
                 // A normal empty result is the long-poll timeout path and must
                 // refresh, while client cancellation drops the future before
                 // this explicit completion (`task_queue_partition_manager.go:
                 // 617-621 @ v1.31.0`).
-                poller.completed();
+                poller.completed(self.clock().now());
                 let started = started.map_err(EdgeError::from)?;
                 let scaling_decision = if started.is_some() {
                     self.runtime
@@ -6990,9 +7392,9 @@ impl WorkflowService {
                             )
                             .await?;
                         }
-                        Ok(Some(response))
+                        Ok(ActivityPollResult::Workflow(Some(response)))
                     }
-                    None => Ok(None),
+                    None => Ok(ActivityPollResult::Workflow(None)),
                 }
             },
         )
@@ -7084,8 +7486,8 @@ impl WorkflowService {
                     .fail_activity_task(
                         token.clone(),
                         req.failure,
-                        req.failure_error_type,
-                        req.is_non_retryable,
+                        req.failure_classification,
+                        req.last_heartbeat_details,
                         Some(tokeira_types::WorkerIdentity(req.identity)),
                         request,
                     )
@@ -7152,9 +7554,9 @@ impl WorkflowService {
                             ),
                             caller_identity: None,
                             principal: ctx.event_principal(),
-                            received_at: time::OffsetDateTime::now_utc(),
+                            received_at: self.clock().now(),
                         },
-                        time::OffsetDateTime::now_utc(),
+                        self.clock().now(),
                     )
                     .await
                     .map_err(EdgeError::from)?;
@@ -7376,26 +7778,29 @@ impl WorkflowService {
                         req.run_id.as_deref(),
                     )
                     .await?;
-                let token = match self
+                let outcome = match self
                     .runtime
                     .resolve_activity_token(run_key, &req.activity_id)
                     .await
                 {
-                    Ok(token) => token,
-                    // Completed-by-id FORCE-completes a not-yet-started
-                    // activity: v1.31.0 fabricates the started event with the
-                    // completing caller's identity and proceeds
-                    // (`respondactivitytaskcompleted/api.go:89-105 @ v1.31.0`).
-                    // Only this verb does — failed/canceled/heartbeat by-id
-                    // reject unstarted activities (nil `isCompletedByID`,
-                    // activity_util.go:58-67).
+                    Ok(token) => self
+                        .runtime
+                        .complete_activity_task(
+                            token,
+                            req.result,
+                            worker_identity_from_request(req.identity),
+                            request,
+                        )
+                        .await
+                        .map_err(EdgeError::from)?,
                     Err(ActivityTokenResolutionError::ActivityNotStarted { .. }) => self
                         .runtime
-                        .force_start_activity_for_completion(
+                        .complete_unstarted_activity_by_id(
                             run_key,
                             &req.activity_id,
-                            tokeira_types::WorkerIdentity(req.identity.clone()),
-                            request.clone(),
+                            req.result,
+                            worker_identity_from_request(req.identity),
+                            request,
                         )
                         .await
                         .map_err(EdgeError::from)?,
@@ -7408,16 +7813,6 @@ impl WorkflowService {
                         ));
                     }
                 };
-                let outcome = self
-                    .runtime
-                    .complete_activity_task(
-                        token,
-                        req.result,
-                        worker_identity_from_request(req.identity),
-                        request,
-                    )
-                    .await
-                    .map_err(EdgeError::from)?;
                 self.notify_history_run_key(run_key, outcome.last_event_id)
                     .await;
                 Ok(RespondActivityTaskCompletedByIdResponse)
@@ -7464,12 +7859,14 @@ impl WorkflowService {
                         &req.workflow_id,
                     )
                     .await?;
+                // v1.31.0's frontend drops `last_heartbeat_details` on the
+                // by-id path (frontend/workflow_handler.go:1965-1969).
                 self.runtime
                     .fail_activity_task(
                         token,
                         req.failure,
-                        req.failure_error_type,
-                        req.is_non_retryable,
+                        req.failure_classification,
+                        None,
                         worker_identity_from_request(req.identity),
                         request,
                     )
@@ -7570,7 +7967,8 @@ impl WorkflowService {
                         req.run_id.as_deref(),
                     )
                     .await?;
-                let command = build_update_activity_options_command(&ctx, &req)?;
+                let command =
+                    build_update_activity_options_command(&ctx, &req, self.clock().now())?;
                 let outcome = self
                     .runtime
                     .update_activity_options(run_key, command)
@@ -7617,7 +8015,7 @@ impl WorkflowService {
                         req.run_id.as_deref(),
                     )
                     .await?;
-                let now = time::OffsetDateTime::now_utc();
+                let now = self.clock().now();
                 let outcome = self
                     .runtime
                     .pause_activities(
@@ -7670,7 +8068,7 @@ impl WorkflowService {
                         req.run_id.as_deref(),
                     )
                     .await?;
-                let now = time::OffsetDateTime::now_utc();
+                let now = self.clock().now();
                 let outcome = self
                     .runtime
                     .unpause_activities(
@@ -7718,7 +8116,7 @@ impl WorkflowService {
                         req.run_id.as_deref(),
                     )
                     .await?;
-                let now = time::OffsetDateTime::now_utc();
+                let now = self.clock().now();
                 let outcome = self
                     .runtime
                     .reset_activities(
@@ -7810,7 +8208,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -7818,7 +8216,7 @@ impl WorkflowService {
                     .resolve_run_key(&req.namespace, &req.workflow_id)
                     .await?;
 
-                let internal = to_internal::terminate_request(req, &ctx);
+                let internal = to_internal::terminate_request(req, &ctx, self.clock().now());
                 let outcome = self
                     .runtime
                     .terminate_workflow(run_key, internal)
@@ -7863,7 +8261,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -7871,7 +8269,7 @@ impl WorkflowService {
                     .resolve_run_key(&req.namespace, &req.workflow_id)
                     .await?;
 
-                let internal = to_internal::pause_request(req, &ctx);
+                let internal = to_internal::pause_request(req, &ctx, self.clock().now());
                 let outcome = self
                     .runtime
                     .pause_workflow(run_key, internal)
@@ -7916,7 +8314,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -7924,7 +8322,7 @@ impl WorkflowService {
                     .resolve_run_key(&req.namespace, &req.workflow_id)
                     .await?;
 
-                let internal = to_internal::unpause_request(req, &ctx);
+                let internal = to_internal::unpause_request(req, &ctx, self.clock().now());
                 let outcome = self
                     .runtime
                     .unpause_workflow(run_key, internal)
@@ -7963,7 +8361,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -7971,7 +8369,7 @@ impl WorkflowService {
                     .resolve_run_key(&req.namespace, &req.workflow_id)
                     .await?;
 
-                let internal = to_internal::cancel_request(req, &ctx);
+                let internal = to_internal::cancel_request(req, &ctx, self.clock().now());
                 let outcome = self
                     .runtime
                     .cancel_workflow(run_key, internal)
@@ -8007,14 +8405,14 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(headers, Some(&req.namespace), Action::QueryWorkflow, false)
                     .await?;
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -8025,7 +8423,7 @@ impl WorkflowService {
                 let workflow_id = req.workflow_id.clone();
                 let execution =
                     ExecutionRef {
-                        namespace_id: to_internal::namespace_id_for(&req.namespace),
+                        namespace_id: ctx.namespace_id()?,
                         workflow_id: tokeira_types::WorkflowId(workflow_id),
                         // A run-id-pinned query targets exactly that run
                         // (queryworkflow/api.go:53-62 resolves the current run
@@ -8053,6 +8451,14 @@ impl WorkflowService {
                 // serviceerror/query_failed.go @ v1.62).
                 if let tokeira_runtime::QueryResult::Failed { message, failure } = result {
                     return Err(EdgeError::QueryFailed { message, failure });
+                }
+                // An answer over the blob size limit is v1.31.0's plain
+                // `ErrBlobSizeExceedsLimit` (`workflow-task-command-limits`
+                // criterion 2.11).
+                if matches!(result, tokeira_runtime::QueryResult::ResultTooLarge) {
+                    return Err(EdgeError::BadRequest(
+                        crate::grpc::payload_limits::BLOB_SIZE_EXCEEDS_LIMIT.to_owned(),
+                    ));
                 }
 
                 Ok(from_internal::query_response(result))
@@ -8091,7 +8497,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -8132,12 +8538,12 @@ impl WorkflowService {
                 }
 
                 let update_id = if req.update_id.is_empty() {
-                    Uuid::new_v4().to_string()
+                    self.identities().next_uuid().to_string()
                 } else {
                     req.update_id
                 };
                 let execution = ExecutionRef {
-                    namespace_id: to_internal::namespace_id_for(&req.namespace),
+                    namespace_id: ctx.namespace_id()?,
                     workflow_id: tokeira_types::WorkflowId(req.workflow_id.clone()),
                     run_id: Some(state.run_id),
                 };
@@ -8157,10 +8563,10 @@ impl WorkflowService {
                 };
 
                 let request = RequestContext {
-                    request_id: tokeira_types::RequestId(uuid::Uuid::new_v4().to_string()),
+                    request_id: tokeira_types::RequestId(self.identities().next_uuid().to_string()),
                     caller_identity: None,
                     principal: ctx.event_principal(),
-                    received_at: time::OffsetDateTime::now_utc(),
+                    received_at: self.clock().now(),
                 };
 
                 let outcome = self
@@ -8173,6 +8579,7 @@ impl WorkflowService {
                         request,
                         req.timeout,
                         wait_policy,
+                        req.request_bytes,
                     )
                     .await
                     .map_err(|error| {
@@ -8203,7 +8610,7 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(
                         headers,
@@ -8213,7 +8620,11 @@ impl WorkflowService {
                     )
                     .await?;
 
-                ensure_local(self.router.route_workflow(&namespace, &workflow_id).await?)?;
+                ensure_local(
+                    self.router
+                        .route_workflow(ctx.namespace_id()?, &workflow_id)
+                        .await?,
+                )?;
 
                 let run_key = self
                     .resolve_execution_run_key(
@@ -8232,7 +8643,7 @@ impl WorkflowService {
                     }
                 };
                 let execution = ExecutionRef {
-                    namespace_id: to_internal::namespace_id_for(&namespace),
+                    namespace_id: ctx.namespace_id()?,
                     workflow_id: tokeira_types::WorkflowId(workflow_id.clone()),
                     run_id: Some(state.run_id),
                 };
@@ -8253,6 +8664,17 @@ impl WorkflowService {
 
     // ── History ──
 
+    /// Read a history page, optionally holding for events matching the filter.
+    ///
+    /// An empty waiting read subscribes once, then repeats the same read before
+    /// waiting: a commit between the first read and subscription must not be lost
+    /// (`service/history/api/get_workflow_util.go:133-147 @ v1.31.0`). The receiver
+    /// stays subscribed through subsequent reads and waits.
+    ///
+    /// The first wait fixes one deadline: twenty seconds from then, or one second
+    /// before the caller's deadline if sooner, floored at zero. Wakes cannot extend
+    /// it (`get_workflow_util.go:192-194`, `common/contextutil/deadline.go @ v1.31.0`).
+    /// Expiry or a closed notification channel returns an empty page with a live token.
     pub async fn get_workflow_execution_history(
         &self,
         headers: &HeaderMap,
@@ -8265,7 +8687,7 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(
                         headers,
@@ -8277,7 +8699,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -8298,24 +8720,33 @@ impl WorkflowService {
                         .and_then(|value| value.to_str().ok()),
                     Some("temporal-cli") | Some("temporal-ui")
                 );
-                let limit = if req.maximum_page_size > 0 {
-                    req.maximum_page_size
-                } else {
-                    usize::MAX
-                };
+                let limit = effective_history_page_size(req.maximum_page_size);
+                let mut cursor = caller_last_event_id;
+                let mut history_wait: Option<tokio::sync::watch::Receiver<i64>> = None;
+                let mut poll_deadline = None;
 
                 loop {
                     let history = self
                         .repo
-                        .read_attributed_history(run_key, caller_last_event_id, limit)
+                        .read_attributed_history(run_key, cursor, limit)
                         .await
                         .map_err(EdgeError::from)?;
                     let current_last_event_id = history
                         .last()
                         .map(|attributed| attributed.event.event_id)
-                        .unwrap_or(caller_last_event_id);
+                        .unwrap_or(cursor);
                     let filtered =
                         filter_attributed_history_events(&history, req.history_event_filter_type);
+                    // A close-event read skips a full page that holds no close event:
+                    // more events follow it, so waiting for new ones would stall the
+                    // poll until it expired, once per page.
+                    if req.history_event_filter_type == 2
+                        && filtered.is_empty()
+                        && history.len() >= limit
+                    {
+                        cursor = current_last_event_id;
+                        continue;
+                    }
 
                     tracing::debug!(
                         run_key = ?run_key,
@@ -8340,8 +8771,12 @@ impl WorkflowService {
                         let reached_close = history
                             .iter()
                             .any(|attributed| is_close_history_event(&attributed.event.kind));
+                        // Nothing follows a run's close event, so the page that holds it
+                        // ends the read even when it is full, as v1.31.0 ends a closed
+                        // run's read (api.go:327-398, 488 @ v1.31.0). A token there would
+                        // send a following client to wait on a closed run.
                         let next_page_token =
-                            if more_events || (req.wait_new_event && !reached_close) {
+                            if !reached_close && (more_events || req.wait_new_event) {
                                 encode_history_page_token(current_last_event_id)
                             } else {
                                 Vec::new()
@@ -8389,19 +8824,35 @@ impl WorkflowService {
                         });
                     }
 
-                    let mut wait = self
-                        .history_waiters
-                        .receiver(run_key, current_last_event_id)
-                        .await;
-                    // Long-poll hold interval mirrors v1.31.0's
-                    // `history.longPollExpirationInterval` default of 20s
-                    // (`HistoryLongPollExpirationInterval`,
-                    // common/dynamicconfig/constants.go @ v1.31.0): on expiry
-                    // the poll returns an empty page with a live token and the
-                    // client re-polls.
-                    if tokio::time::timeout(Duration::from_secs(20), wait.changed())
-                        .await
-                        .is_err()
+                    let Some(wait) = history_wait.as_mut() else {
+                        history_wait = Some(
+                            self.history_waiters
+                                .receiver(run_key, current_last_event_id)
+                                .await,
+                        );
+                        // Reuse the whole read path so filtering, page skipping and
+                        // transient suffixes are identical after subscribing.
+                        continue;
+                    };
+                    let deadline = *poll_deadline.get_or_insert_with(|| {
+                        let now = tokio::time::Instant::now();
+                        let remaining = req
+                            .caller_deadline
+                            .map(|deadline| deadline.saturating_duration_since(now));
+                        now + crate::long_poll::long_poll_budget(
+                            remaining,
+                            HISTORY_LONG_POLL_TIMEOUT,
+                            HISTORY_LONG_POLL_SOFT_TIMEOUT,
+                        )
+                    });
+                    // Check expiry before consuming an already-ready hint. A busy
+                    // run must not extend the hold, even with a zero initial budget.
+                    // A closed channel also expires: retrying it would spin forever.
+                    if tokio::time::Instant::now() >= deadline
+                        || !matches!(
+                            tokio::time::timeout_at(deadline, wait.changed()).await,
+                            Ok(Ok(()))
+                        )
                     {
                         return Ok(crate::translate::GetWorkflowExecutionHistoryResponse {
                             history: Vec::new(),
@@ -8427,7 +8878,7 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let _ctx = self
+                let ctx = self
                     .interceptors
                     .begin(
                         headers,
@@ -8439,7 +8890,7 @@ impl WorkflowService {
 
                 ensure_local(
                     self.router
-                        .route_workflow(&req.namespace, &req.workflow_id)
+                        .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
 
@@ -8450,35 +8901,33 @@ impl WorkflowService {
                         req.run_id.as_deref(),
                     )
                     .await?;
-                let history = self
-                    .repo
-                    .read_attributed_history(run_key, 0, usize::MAX)
-                    .await
-                    .map_err(EdgeError::from)?;
-
-                let before_event_id = decode_reverse_history_page_token(&req.next_page_token)
-                    .map_err(EdgeError::BadRequest)?;
-                let limit = if req.maximum_page_size > 0 {
-                    req.maximum_page_size
-                } else {
-                    usize::MAX
+                let page_size = effective_history_page_size(req.maximum_page_size);
+                // The first page ends at the run's last event, from its state.
+                let before_event_id = match decode_reverse_history_page_token(&req.next_page_token)
+                    .map_err(EdgeError::BadRequest)?
+                {
+                    Some(before_event_id) => before_event_id,
+                    None => read_last_event_id(self.repo.as_ref(), run_key).await? + 1,
                 };
-
-                let mut reversed: Vec<_> = history
-                    .into_iter()
-                    .filter(|attributed| {
-                        before_event_id
-                            .map(|value| attributed.event.event_id < value)
-                            .unwrap_or(true)
-                    })
-                    .collect();
-                reversed.sort_by_key(|attributed| std::cmp::Reverse(attributed.event.event_id));
-
-                let page: Vec<_> = reversed.into_iter().take(limit).collect();
-                let next_page_token = page
-                    .last()
-                    .map(|attributed| encode_reverse_history_page_token(attributed.event.event_id))
-                    .unwrap_or_default();
+                // Event ids are dense, so the page before `before_event_id` is a
+                // forward read of the events ending at `before_event_id - 1`.
+                let (after_event_id, count) = reverse_history_window(before_event_id, page_size);
+                let mut page = if count == 0 {
+                    Vec::new()
+                } else {
+                    self.repo
+                        .read_attributed_history(run_key, after_event_id, count)
+                        .await
+                        .map_err(EdgeError::from)?
+                };
+                page.reverse();
+                // Empty once the page reaches event 1: nothing is older.
+                let next_page_token = match page.last() {
+                    Some(oldest) if oldest.event.event_id > 1 => {
+                        encode_reverse_history_page_token(oldest.event.event_id)
+                    }
+                    _ => Vec::new(),
+                };
                 let (history, history_principals): (Vec<_>, Vec<_>) = page
                     .into_iter()
                     .map(|attributed| (attributed.event, attributed.principal))
@@ -8540,17 +8989,24 @@ impl WorkflowService {
                 namespace: namespace.to_string(),
                 workflow_id: workflow_id.to_string(),
             },
+            // v1.31.0's `ErrWorkflowCompleted` (consts/const.go:51 @ v1.31.0),
+            // the answer every other mutation of a closed run gets.
+            ActivityTokenResolutionError::RunClosed { .. } => {
+                EdgeError::NotFound("workflow execution already completed".to_string())
+            }
             ActivityTokenResolutionError::ActivityNotFound { .. } => EdgeError::ActivityNotFound {
                 namespace: namespace.to_string(),
                 workflow_id: workflow_id.to_string(),
                 activity_id: activity_id.to_string(),
             },
             ActivityTokenResolutionError::ActivityNotStarted { .. } => {
-                EdgeError::ActivityNotStarted {
-                    namespace: namespace.to_string(),
-                    workflow_id: workflow_id.to_string(),
-                    activity_id: activity_id.to_string(),
-                }
+                // Failure and cancellation use the same missing-start check as
+                // heartbeat, before any write (service/history/api/activity_util.go:58-67
+                // and service/history/consts/const.go:44-45 @ v1.31.0).
+                EdgeError::NotFound(
+                    "invalid activityID or activity already timed out or invoking workflow is completed"
+                        .to_string(),
+                )
             }
             ActivityTokenResolutionError::Runtime(message) => EdgeError::Internal(message),
         }
@@ -8614,7 +9070,7 @@ impl WorkflowService {
             None => None,
         };
         let execution = ExecutionRef {
-            namespace_id: to_internal::namespace_id_for(namespace),
+            namespace_id: self.resolve_namespace_id(namespace).await?,
             workflow_id: tokeira_types::WorkflowId(workflow_id.to_string()),
             run_id,
         };
@@ -8738,9 +9194,12 @@ impl crate::operator_service::NamespaceDeletionApi for WorkflowService {
                                 )),
                                 caller_identity: Some("tokeira-namespace-reclaimer".to_owned()),
                                 principal: None,
-                                received_at: OffsetDateTime::now_utc(),
+                                received_at: self.clock().now(),
                             },
-                            now: OffsetDateTime::now_utc(),
+                            now: self.clock().now(),
+                            // The reclaim purges each run before it deletes the
+                            // next, so the work it leaves queued stays bounded.
+                            purge_inline: true,
                         },
                     )
                     .await
@@ -8761,7 +9220,7 @@ impl crate::operator_service::NamespaceDeletionApi for WorkflowService {
 }
 
 fn validate_authoritative_task_namespace(
-    request_namespace: &str,
+    request_namespace_id: Option<tokeira_types::NamespaceId>,
     token_namespace_id: tokeira_types::NamespaceId,
 ) -> EdgeResult<()> {
     // Task-token namespace takes precedence, but v1.31.0 still rejects a request
@@ -8769,9 +9228,7 @@ fn validate_authoritative_task_namespace(
     // (`checkNamespaceMatch`, `common/rpc/interceptor/namespace_validator.go @
     // v1.31.0`). Calling this before consuming query results keeps rejection free of
     // edge effects. An omitted namespace deliberately defers to the token.
-    if !request_namespace.is_empty()
-        && to_internal::namespace_id_for(request_namespace) != token_namespace_id
-    {
+    if request_namespace_id.is_some_and(|id| id != token_namespace_id) {
         return Err(EdgeError::BadRequest(
             "Operation requested with a token from a different namespace.".to_owned(),
         ));
@@ -8779,28 +9236,16 @@ fn validate_authoritative_task_namespace(
     Ok(())
 }
 
-fn resolved_namespace_id(
+pub(crate) fn resolved_namespace_id(
     context: &EdgeContext,
-    request_namespace: &str,
+    _request_namespace: &str,
 ) -> EdgeResult<tokeira_types::NamespaceId> {
     let Some(namespace) = context.namespace.as_ref() else {
         return Err(EdgeError::Internal(
             "namespace-scoped admission returned no namespace".to_owned(),
         ));
     };
-    match namespace.namespace_id.as_deref() {
-        Some(namespace_id) => Uuid::parse_str(namespace_id)
-            .map(tokeira_types::NamespaceId)
-            .map_err(|error| {
-                EdgeError::Internal(format!(
-                    "namespace registry contains invalid stable id {namespace_id}: {error}"
-                ))
-            }),
-        // Legacy/bootstrap entries predate explicit stable-ID storage. Their
-        // deterministic identity is the same value used by run construction
-        // and `NamespaceCache::get_by_id`, so issued tokens remain resolvable.
-        None => Ok(to_internal::namespace_id_for(request_namespace)),
-    }
+    Ok(namespace.namespace_id)
 }
 
 fn scoped_worker_denied() -> EdgeError {
@@ -8817,7 +9262,7 @@ fn is_scoped_worker(context: &EdgeContext) -> bool {
         .is_some_and(|claims| claims.worker_scope.is_some())
 }
 
-fn scoped_worker_allows_task_origin(
+pub(crate) fn scoped_worker_allows_task_origin(
     context: &EdgeContext,
     action: Action,
     origin: &tokeira_types::WorkerTaskOrigin,
@@ -8860,6 +9305,7 @@ fn scoped_worker_allows_completion_targets(
 fn optional_task_provenance_error_kind(error: &EdgeError) -> &'static str {
     match error {
         EdgeError::ServiceUnavailable(_) => "unavailable",
+        EdgeError::ForwardedStatus(_) => "forwarded_status",
         EdgeError::Internal(_) => "internal",
         EdgeError::PermissionDenied { .. } => "denied",
         _ => "other",
@@ -9032,7 +9478,11 @@ fn grpc_error_code(error: &EdgeError) -> &'static str {
         EdgeError::AlreadyExists(_) => "already_exists",
         EdgeError::Aborted(_) => "aborted",
         EdgeError::ResourceExhausted(_) => "resource_exhausted",
+        EdgeError::ConcurrentLimitExceeded(_) => "resource_exhausted",
         EdgeError::WorkflowClosing => "resource_exhausted",
+        EdgeError::WorkflowBusy => "resource_exhausted",
+        EdgeError::LaneOverloaded(_) => "resource_exhausted",
+        EdgeError::PersistenceLimitExceeded => "resource_exhausted",
         EdgeError::ConsistentQueryBufferExceeded => "resource_exhausted",
         EdgeError::WorkflowNotReady(_) => "failed_precondition",
         EdgeError::QueryFailed { .. } => "invalid_argument",
@@ -9044,7 +9494,6 @@ fn grpc_error_code(error: &EdgeError) -> &'static str {
         | EdgeError::WorkflowNotFound { .. }
         | EdgeError::ActivityNotFound { .. }
         | EdgeError::BatchOperationNotFound { .. } => "not_found",
-        EdgeError::ActivityNotStarted { .. } => "failed_precondition",
         EdgeError::WorkflowAlreadyStarted { .. }
         | EdgeError::WorkflowStartRejected { .. }
         | EdgeError::BatchOperationAlreadyExists { .. }
@@ -9057,6 +9506,7 @@ fn grpc_error_code(error: &EdgeError) -> &'static str {
         EdgeError::ServiceUnavailable(_) => "unavailable",
         EdgeError::NotShardOwner { .. } => "aborted",
         EdgeError::FailedPrecondition(_) => "failed_precondition",
+        EdgeError::ForwardedStatus(_) => "forwarded_status",
         EdgeError::Internal(_) => "internal",
     }
 }
@@ -9405,6 +9855,20 @@ fn pinned_override_ref(
     Some((version.deployment_name.clone(), version.build_id.clone()))
 }
 
+// Backend diagnostics can contain storage identities. The hash correlates the
+// masked error with its server log without changing the classified status
+// (`common/rpc/interceptor/mask_internal_error.go` and `common/util.go @ v1.31.0`).
+fn public_start_error(error: EdgeError) -> EdgeError {
+    match error {
+        EdgeError::Internal(message) => {
+            let hash = format!("{:08x}", tokeira_runtime::fingerprint32(message.as_bytes()));
+            tracing::warn!(%message, %hash, "workflow start failed");
+            EdgeError::Internal(format!("something went wrong, please retry ({hash})"))
+        }
+        error => error,
+    }
+}
+
 fn map_workflow_deletion_error(
     error: anyhow::Error,
     namespace: &str,
@@ -9474,13 +9938,45 @@ fn map_update_lifecycle_error(
     }
 }
 
+/// The run's last event id, from its state rather than its history
+/// (`history-pagination` criterion 2.7).
 async fn read_last_event_id(repo: &dyn RunRepository, run_key: RunKey) -> Result<i64> {
-    Ok(repo
-        .read_history(run_key, 0, usize::MAX)
-        .await?
-        .last()
-        .map(|event| event.event_id)
-        .unwrap_or(0))
+    Ok(match repo.load_run(run_key).await? {
+        LoadedRun::Existing(state) => state.last_event_id,
+        LoadedRun::Absent => 0,
+    })
+}
+
+/// The page size both history calls use: 256 when the request asks for 0 or for
+/// more than 256, as v1.31.0 does (`service/frontend/workflow_handler.go:909-927,
+/// 976-992`; `common/primitives/constants.go:20-21 @ v1.31.0`).
+fn effective_history_page_size(requested: usize) -> usize {
+    if requested == 0 || requested > HISTORY_MAX_PAGE_SIZE {
+        HISTORY_MAX_PAGE_SIZE
+    } else {
+        requested
+    }
+}
+
+/// The largest history page, v1.31.0's `GetHistoryMaxPageSize`.
+const HISTORY_MAX_PAGE_SIZE: usize = 256;
+
+/// `history.longPollExpirationInterval`'s default
+/// (`HistoryLongPollExpirationInterval`, common/dynamicconfig/constants.go @ v1.31.0).
+const HISTORY_LONG_POLL_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Buffer before the caller's deadline (`longPollSoftTimeout`,
+/// service/history/api/get_workflow_util.go:28 @ v1.31.0).
+const HISTORY_LONG_POLL_SOFT_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The forward read that yields the reverse page before `before_event_id`:
+/// the cursor to read after and how many events to read, for at most
+/// `page_size` events ending at `before_event_id - 1`.
+fn reverse_history_window(before_event_id: i64, page_size: usize) -> (i64, usize) {
+    let page_size = i64::try_from(page_size).unwrap_or(i64::MAX);
+    let first_event_id = before_event_id.saturating_sub(page_size).max(1);
+    let count = usize::try_from(before_event_id - first_event_id).unwrap_or(0);
+    (first_event_id - 1, count)
 }
 
 /// Validate a namespace state transition against the v1.31.0 rules.
@@ -9510,22 +10006,16 @@ fn validate_namespace_state_update(deleted: bool, target: NamespaceStateUpdate) 
 }
 
 fn namespace_to_description(namespace: ResolvedNamespace) -> NamespaceDescription {
-    // Report the namespace's real id. Tokeira derives it by hashing the name
-    // (the same value `resolve_namespace_id` returns and every history event
-    // carries), so Describe/List must surface it rather than the unset stored
-    // id — otherwise callers that read `NamespaceInfo.Id` (e.g. to compare
-    // against a child event's `NamespaceId`) see an empty string.
-    let namespace_id = namespace
-        .namespace_id
-        .or_else(|| Some(to_internal::namespace_id_for(&namespace.name).0.to_string()));
+    let namespace_id = Some(namespace.namespace_id.0.to_string());
     NamespaceDescription {
         name: namespace.name,
         namespace_id,
         is_global: namespace.is_global,
         visibility_enabled: namespace.visibility_enabled,
         deleted: namespace.deleted,
-        description: String::new(),
-        owner_email: String::new(),
+        description: namespace.description,
+        owner_email: namespace.owner_email,
+        data: namespace.data,
         cluster_name: "local".to_string(),
         custom_search_attribute_aliases: std::collections::BTreeMap::new(),
         capabilities: NamespaceCapabilities {
@@ -9548,14 +10038,14 @@ fn namespace_to_description(namespace: ResolvedNamespace) -> NamespaceDescriptio
 }
 
 fn queue_key_for_poll(
-    namespace: &str,
+    namespace_id: tokeira_types::NamespaceId,
     task_queue: &str,
     task_kind: TaskKind,
     deployment: Option<tokeira_types::DeploymentId>,
     build_id: Option<tokeira_types::BuildId>,
 ) -> tokeira_types::QueueKey {
     tokeira_types::QueueKey {
-        namespace_id: to_internal::namespace_id_for(namespace),
+        namespace_id,
         task_queue: TaskQueueName(task_queue.to_string()),
         task_kind,
         deployment,
@@ -9576,57 +10066,6 @@ fn is_internal_nexus_task_queue(task_queue: &str) -> bool {
     // per-worker system queues because that label would be unbounded
     // (`service/matching/handler.go:159-176 @ v1.31.0`).
     task_queue.starts_with("/temporal-sys/")
-}
-
-fn collect_eager_activity_specs(
-    commands: &[tokeira_kernel::WorkflowCommand],
-) -> Vec<(
-    String,
-    TaskQueueName,
-    Option<tokeira_types::DeploymentId>,
-    Option<tokeira_types::BuildId>,
-)> {
-    commands
-        .iter()
-        .filter_map(|command| match command {
-            tokeira_kernel::WorkflowCommand::ScheduleActivity {
-                activity_id,
-                task_queue,
-                deployment,
-                build_id,
-                request_eager_execution: true,
-                ..
-            } => Some((
-                activity_id.clone(),
-                task_queue.clone(),
-                deployment.clone(),
-                build_id.clone(),
-            )),
-            _ => None,
-        })
-        .collect()
-}
-
-fn eager_activity_allowed(
-    state: &tokeira_kernel::WorkflowState,
-    use_workflow_build_id: bool,
-) -> bool {
-    // Legacy build routing needs explicit compatibility; deployment versioning
-    // (V3) permits eager activity delivery without this flag. No response cap
-    // exists in service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:528-549, 663-672 @ v1.32.0.
-    let legacy_stamp = state
-        .versioning_info
-        .as_ref()
-        .and_then(|info| info.most_recent_worker_version_stamp.as_ref())
-        .is_some_and(|stamp| stamp.use_versioning)
-        && state.effective_behavior() == tokeira_kernel::state::VersioningBehavior::Unspecified;
-    // The domain build_id is also populated for deployment versions; those
-    // are not Temporal's legacy AssignedBuildId routing mode.
-    let assigned_build = state.effective_behavior()
-        == tokeira_kernel::state::VersioningBehavior::Unspecified
-        && state.build_id.as_ref().is_some_and(|id| !id.0.is_empty());
-    state.status == ExecutionStatus::Running
-        && (!(legacy_stamp || assigned_build) || use_workflow_build_id)
 }
 
 fn cross_namespace_authorization_targets(
@@ -9812,13 +10251,53 @@ pub fn not_wired_runtime() -> anyhow::Error {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn start_internal_errors_hide_storage_identifiers_without_changing_status() {
+        let original = "run-key=private bundle=17 shard=4 store-reason";
+        let expected = format!(
+            "something went wrong, please retry ({:08x})",
+            tokeira_runtime::fingerprint32(original.as_bytes())
+        );
+        assert_eq!(expected, "something went wrong, please retry (a0df9fde)");
+        let error = super::public_start_error(crate::EdgeError::Internal(original.into()));
+        assert!(matches!(error, crate::EdgeError::Internal(ref message) if message == &expected));
+        let status = tonic::Status::from(error);
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(status.message(), expected);
+        for identifier in ["run-key", "private", "bundle=17", "shard=4", "store-reason"] {
+            assert!(!status.message().contains(identifier));
+        }
+        assert!(
+            matches!(super::public_start_error(crate::EdgeError::BadRequest("invalid policy".into())),
+            crate::EdgeError::BadRequest(message) if message == "invalid policy")
+        );
+    }
+
+    #[test]
+    fn start_owner_errors_preserve_the_routing_contract() {
+        let error = || crate::EdgeError::NotShardOwner {
+            bundle_id: tokeira_types::ShardId(4),
+            current_epoch: tokeira_types::ShardEpoch(11),
+            current_owner_node_id: None,
+        };
+        let expected = tonic::Status::from(error());
+        let status = tonic::Status::from(super::public_start_error(error()));
+        assert_eq!(status.code(), tonic::Code::Aborted);
+        assert_eq!(status.message(), expected.message());
+        assert_eq!(status.metadata().get("tokeira-bundle-id").unwrap(), "4");
+        assert_eq!(
+            status.metadata().get("tokeira-current-epoch").unwrap(),
+            "11"
+        );
+    }
+
+    mod retry_defaults_tests;
     use std::{collections::BTreeMap, sync::Arc};
 
     use super::{
         EmptyVisibilityApi, ExecutionResolver, WorkflowService,
         activity_offer_requires_rule_evaluation, apply_matrix_capability_field,
-        build_update_activity_options_command, collect_eager_activity_specs,
-        cross_namespace_authorization_targets, eager_activity_allowed,
+        build_update_activity_options_command, cross_namespace_authorization_targets,
         resolve_build_id_reset_point, scoped_worker_allows_completion_targets,
         scoped_worker_allows_task_origin, system_capabilities_with_matrix_overlay,
         worker_identity_from_request, worker_rate_limit_when_api_unset,
@@ -9834,9 +10313,9 @@ mod tests {
         ActivityPriorityPatch, FieldChange, ParentClosePolicy, StartRequest, WorkflowCommand,
     };
     use tokeira_runtime::{
-        BacklogConfig, InMemoryBroker, LaneConfig, TaskQueueConfigEntry, TaskQueueConfigKind,
-        TimerScannerConfig, TokeiraRuntime, UpdateLifecycleStage, UpdateWaitPolicy,
-        WorkerRegistrationKey, WorkflowTimeoutScannerConfig,
+        InMemoryBroker, LaneConfig, TaskQueueConfigEntry, TaskQueueConfigKind, TimerScannerConfig,
+        TokeiraRuntime, UpdateLifecycleStage, UpdateWaitPolicy, WorkerRegistrationKey,
+        WorkflowTimeoutScannerConfig,
     };
     use tokeira_storage::{
         CommitResult, InMemoryStore, ProvenancePut, RunRepository, WorkerTaskProvenance,
@@ -9857,7 +10336,6 @@ mod tests {
         operator_service::InMemoryOperatorApi,
         poller_registry::PollerRegistry,
         routing::LocalOnlyRouter,
-        to_internal::namespace_id_for,
         translate::{
             ActivityOptions, PollWorkflowTaskQueueRequest, Priority,
             RespondWorkflowTaskCompletedRequest, SignalWorkflowExecutionRequest,
@@ -10060,11 +10538,6 @@ mod tests {
         );
     }
 
-    fn arb_small_string() -> impl Strategy<Value = String> {
-        prop::collection::vec(prop::char::range('a', 'z'), 1..8)
-            .prop_map(|chars| chars.into_iter().collect())
-    }
-
     #[test]
     fn namespace_state_update_matches_v1_31_0_rules() {
         use super::validate_namespace_state_update;
@@ -10102,14 +10575,16 @@ mod tests {
             request_namespace in "[a-z][a-z0-9-]{0,20}",
             token_namespace in "[a-z][a-z0-9-]{0,20}",
         ) {
-            let token_namespace_id = namespace_id_for(&token_namespace);
+            let request_record = ResolvedNamespace::active(&request_namespace);
+            let token_record = if request_namespace == token_namespace { request_record.clone() } else { ResolvedNamespace::active(&token_namespace) };
+            let token_namespace_id = token_record.namespace_id;
             let result = super::validate_authoritative_task_namespace(
-                &request_namespace,
+                Some(request_record.namespace_id),
                 token_namespace_id,
             );
             prop_assert_eq!(
                 result.is_ok(),
-                namespace_id_for(&request_namespace) == token_namespace_id
+                request_record.namespace_id == token_namespace_id
             );
         }
     }
@@ -10132,7 +10607,7 @@ mod tests {
             )
             .expect("scope");
             let context = scoped_edge_context(scope);
-            let expected_namespace_id = namespace_id_for("payments");
+            let expected_namespace_id = payments_namespace().namespace_id;
             let origin = WorkerTaskOrigin {
                 namespace_id: expected_namespace_id,
                 normal_task_queue: TaskQueueName("payments-worker".to_owned()),
@@ -10206,7 +10681,7 @@ mod tests {
                 (WorkerTaskClass::Activity, Action::PollActivityTaskQueue)
             };
             let origin = WorkerTaskOrigin {
-                namespace_id: namespace_id_for("payments"),
+                namespace_id: payments_namespace().namespace_id,
                 normal_task_queue: TaskQueueName(if in_scope {
                     "payments-worker".to_owned()
                 } else {
@@ -10234,33 +10709,6 @@ mod tests {
         }
     }
 
-    fn arb_workflow_command() -> impl Strategy<Value = WorkflowCommand> {
-        prop_oneof![
-            (arb_small_string(), arb_small_string(), any::<bool>(),).prop_map(
-                |(activity_id, task_queue, request_eager_execution)| {
-                    WorkflowCommand::ScheduleActivity {
-                        activity_id,
-                        activity_type: "activity-type".into(),
-                        task_queue: TaskQueueName(task_queue),
-                        input: Payloads::default(),
-                        header: None,
-                        request_eager_execution,
-                        retry_policy: None,
-                        deployment: None,
-                        build_id: None,
-                        schedule_to_close_timeout: None,
-                        schedule_to_start_timeout: None,
-                        start_to_close_timeout: None,
-                        heartbeat_timeout: None,
-                        priority: None,
-                    }
-                }
-            ),
-            arb_small_string().prop_map(|timer_id| WorkflowCommand::CancelTimer { timer_id }),
-            Just(WorkflowCommand::CancelWorkflow { details: None }),
-        ]
-    }
-
     fn baseline_capabilities() -> SystemCapabilities {
         SystemCapabilities {
             server_scaled_provider_cloud_run: false,
@@ -10285,10 +10733,17 @@ mod tests {
             request_id: crate::request_id::RequestId::new("edge-request"),
             claims: None,
             auth_principal: None,
-            namespace: None,
+            namespace: Some(ResolvedNamespace::default()),
             received_at: time::OffsetDateTime::UNIX_EPOCH,
             is_long_poll: false,
         }
+    }
+
+    fn payments_namespace() -> ResolvedNamespace {
+        static NAMESPACE: std::sync::OnceLock<ResolvedNamespace> = std::sync::OnceLock::new();
+        NAMESPACE
+            .get_or_init(|| ResolvedNamespace::active("payments"))
+            .clone()
     }
 
     fn scoped_edge_context(scope: WorkerScope) -> EdgeContext {
@@ -10300,7 +10755,7 @@ mod tests {
                 ..Claims::default()
             }),
             auth_principal: None,
-            namespace: Some(ResolvedNamespace::active("payments")),
+            namespace: Some(payments_namespace()),
             received_at: time::OffsetDateTime::UNIX_EPOCH,
             is_long_poll: false,
         }
@@ -10324,6 +10779,79 @@ mod tests {
     }
 
     struct UnavailableProvenanceStore;
+
+    struct RefuseNewProvenanceStore(Arc<dyn WorkerTaskProvenanceStore>);
+
+    #[async_trait]
+    impl WorkerTaskProvenanceStore for RefuseNewProvenanceStore {
+        async fn put(
+            &self,
+            _record: WorkerTaskProvenance,
+        ) -> Result<ProvenancePut, WorkerTaskProvenanceError> {
+            Err(WorkerTaskProvenanceError::Unavailable {
+                message: "fixture unavailable".into(),
+            })
+        }
+
+        async fn get(
+            &self,
+            token_digest: [u8; 32],
+        ) -> Result<Option<WorkerTaskProvenance>, WorkerTaskProvenanceError> {
+            self.0.get(token_digest).await
+        }
+
+        async fn delete(&self, token_digest: [u8; 32]) -> Result<(), WorkerTaskProvenanceError> {
+            self.0.delete(token_digest).await
+        }
+
+        async fn delete_expired(
+            &self,
+            now: OffsetDateTime,
+            limit: usize,
+        ) -> Result<usize, WorkerTaskProvenanceError> {
+            self.0.delete_expired(now, limit).await
+        }
+    }
+
+    struct RefuseFirstProvenanceStore(
+        Arc<dyn WorkerTaskProvenanceStore>,
+        std::sync::atomic::AtomicBool,
+    );
+
+    #[async_trait]
+    impl WorkerTaskProvenanceStore for RefuseFirstProvenanceStore {
+        async fn put(
+            &self,
+            record: WorkerTaskProvenance,
+        ) -> Result<ProvenancePut, WorkerTaskProvenanceError> {
+            if self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                Err(WorkerTaskProvenanceError::Unavailable {
+                    message: "fixture unavailable".into(),
+                })
+            } else {
+                self.0.put(record).await
+            }
+        }
+
+        async fn get(
+            &self,
+            token_digest: [u8; 32],
+        ) -> Result<Option<WorkerTaskProvenance>, WorkerTaskProvenanceError> {
+            self.0.get(token_digest).await
+        }
+
+        async fn delete(&self, token_digest: [u8; 32]) -> Result<(), WorkerTaskProvenanceError> {
+            self.0.delete(token_digest).await
+        }
+
+        async fn delete_expired(
+            &self,
+            now: OffsetDateTime,
+            limit: usize,
+        ) -> Result<usize, WorkerTaskProvenanceError> {
+            self.0.delete_expired(now, limit).await
+        }
+    }
 
     #[async_trait]
     impl WorkerTaskProvenanceStore for UnavailableProvenanceStore {
@@ -10396,11 +10924,10 @@ mod tests {
             LaneConfig::default(),
             TimerScannerConfig::default(),
             WorkflowTimeoutScannerConfig::default(),
-            BacklogConfig::default(),
         ));
         let cache = Arc::new(InMemoryNamespaceCache::new());
-        cache.insert(ResolvedNamespace::active("default")).await?;
-        cache.insert(ResolvedNamespace::active("payments")).await?;
+        cache.insert(ResolvedNamespace::default()).await?;
+        cache.insert(payments_namespace()).await?;
         let service = WorkflowService::new(
             Arc::new(RuntimeAdapter::new(runtime.clone())),
             Arc::new(NoopResolver),
@@ -10416,7 +10943,7 @@ mod tests {
             Arc::new(LocalOnlyRouter),
         );
 
-        let namespace_id = namespace_id_for("default");
+        let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
         let workflow_id = WorkflowId("update-edge-workflow".to_string());
         let run_id = RunId::new();
         let result = runtime
@@ -10484,7 +11011,7 @@ mod tests {
 
     fn scoped_activity_origin() -> WorkerTaskOrigin {
         WorkerTaskOrigin {
-            namespace_id: namespace_id_for("payments"),
+            namespace_id: payments_namespace().namespace_id,
             normal_task_queue: TaskQueueName("payments-worker".to_owned()),
             task_class: WorkerTaskClass::Activity,
             deployment: DeploymentId("payments".to_owned()),
@@ -10507,7 +11034,7 @@ mod tests {
         workflow_id: &str,
         workflow_task_timeout: Duration,
     ) -> Result<(RunKey, RunId, tokeira_types::QueueKey)> {
-        let namespace_id = namespace_id_for("payments");
+        let namespace_id = payments_namespace().namespace_id;
         let run_id = RunId::new();
         let run_key = RunKey::new();
         let queue = tokeira_types::QueueKey {
@@ -10610,13 +11137,946 @@ mod tests {
             resource_id: String::new(),
             worker_instance_key: "worker-instance-a".to_owned(),
             worker_control_task_queue: "worker-control-a".to_owned(),
+            wire_completion_empty: commands.is_empty(),
             commands,
-            eager_use_workflow_build_id: Default::default(),
+            command_sizes: Vec::new(),
             return_new_workflow_task: false,
             force_create_new_workflow_task: false,
             query_results: std::collections::HashMap::new(),
             messages: Vec::new(),
         }
+    }
+
+    fn enable_eager_override() -> Result<()> {
+        tokeira_runtime::conformance::install(tokeira_runtime::conformance::OverrideReads {
+            read_bool: |key| tokeira_conformance::overrides().get_bool(key),
+            read_i64: |_| None,
+            read_f64: |_| None,
+            read_duration: |_| None,
+            read_scope_generation: || tokeira_conformance::overrides().scope_generation(),
+        });
+        tokeira_conformance::overrides().set(
+            "system.enableActivityEagerExecution",
+            tokeira_conformance::OverrideValue::Bool(true),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn heartbeat_paused_completion_is_refused_without_commit() -> Result<()> {
+        let (service, runtime, namespace_id, _, _) = update_test_service().await?;
+        let first = runtime
+            .poll_workflow_task(
+                tokeira_types::QueueKey {
+                    namespace_id,
+                    task_queue: TaskQueueName("queue-a".into()),
+                    task_kind: TaskKind::Workflow,
+                    deployment: None,
+                    build_id: None,
+                },
+                WorkerIdentity("worker-a".into()),
+                std::time::Duration::from_secs(1),
+            )
+            .await?
+            .unwrap();
+        runtime
+            .submit(
+                first.run_key,
+                tokeira_kernel::Command::PauseWorkflow(tokeira_kernel::PauseWorkflowRequest {
+                    identity: "operator".into(),
+                    reason: "pause".into(),
+                    request: RequestContext::unattributed(first.started_time),
+                    now: first.started_time,
+                }),
+            )
+            .await?;
+        let before = service.repo.load_run(first.run_key).await?;
+        let history = service.repo.read_history_to_end(first.run_key, 0).await?;
+        let mut request = scoped_workflow_completion(
+            crate::task_token::encode(first.token, namespace_id)?,
+            Vec::new(),
+        );
+        request.namespace = "default".into();
+        request.force_create_new_workflow_task = true;
+        let status = tonic::Status::from(
+            service
+                .respond_workflow_task_completed(&HeaderMap::new(), request)
+                .await
+                .expect_err("paused"),
+        );
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            status.message(),
+            "Workflow is paused and force create new workflow task is not allowed."
+        );
+        assert_eq!(service.repo.load_run(first.run_key).await?, before);
+        assert_eq!(
+            service.repo.read_history_to_end(first.run_key, 0).await?,
+            history
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn heartbeat_timeout_keeps_queries_buffered_and_updates_unsent() -> Result<()> {
+        let (mut service, runtime, namespace_id, workflow_id, run_id) =
+            update_test_service().await?;
+        let first = runtime
+            .poll_workflow_task(
+                tokeira_types::QueueKey {
+                    namespace_id,
+                    task_queue: TaskQueueName("queue-a".into()),
+                    task_kind: TaskKind::Workflow,
+                    deployment: None,
+                    build_id: None,
+                },
+                WorkerIdentity("worker-a".into()),
+                std::time::Duration::from_secs(1),
+            )
+            .await?
+            .unwrap();
+        runtime
+            .update_workflow(
+                ExecutionRef {
+                    namespace_id,
+                    workflow_id,
+                    run_id: Some(run_id),
+                },
+                "not-sent".into(),
+                "handler".into(),
+                Payloads::default(),
+                RequestContext {
+                    request_id: RequestId("admit-not-sent".into()),
+                    ..RequestContext::unattributed(first.scheduled_time)
+                },
+                Duration::seconds(1),
+                UpdateWaitPolicy::Admitted,
+                0,
+            )
+            .await?;
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        service
+            .buffered_queries
+            .buffer(
+                first.run_key,
+                tokeira_runtime::BufferedQuery {
+                    query_id: "waiting".into(),
+                    query_type: "read".into(),
+                    query_args: Payloads::default(),
+                    required_barrier: 0,
+                    enqueued_at: std::time::Instant::now(),
+                    deadline: first.scheduled_time + Duration::hours(1),
+                    response_tx: tx,
+                },
+            )
+            .expect("buffer");
+        let mut adapter = RuntimeAdapter::new(runtime.clone());
+        adapter.completion_now = Some(first.scheduled_time + Duration::minutes(31));
+        service.runtime = Arc::new(adapter);
+        let mut request = scoped_workflow_completion(
+            crate::task_token::encode(first.token, namespace_id)?,
+            Vec::new(),
+        );
+        request.namespace = "default".into();
+        request.return_new_workflow_task = true;
+        request.force_create_new_workflow_task = true;
+        let error = service
+            .respond_workflow_task_completed(&HeaderMap::new(), request)
+            .await
+            .expect_err("heartbeat timeout");
+        assert_eq!(
+            tonic::Status::from(error).message(),
+            "workflow task heartbeat timeout"
+        );
+        assert!(service.buffered_queries.has_buffered(first.run_key));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            runtime
+                .pending_update_transports(first.run_key, false)
+                .iter()
+                .map(|update| update.update_id.as_str())
+                .collect::<Vec<_>>(),
+            ["not-sent"]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn heartbeat_limit_with_request_sticky() -> Result<()> {
+        heartbeat_limit_chain(true).await
+    }
+
+    #[tokio::test]
+    async fn heartbeat_limit_without_request_sticky() -> Result<()> {
+        heartbeat_limit_chain(false).await
+    }
+
+    async fn heartbeat_limit_chain(request_sticky: bool) -> Result<()> {
+        let (mut service, runtime, namespace_id, _, _) = update_test_service().await?;
+        let queue = tokeira_types::QueueKey {
+            namespace_id,
+            task_queue: TaskQueueName("queue-a".into()),
+            task_kind: TaskKind::Workflow,
+            deployment: None,
+            build_id: None,
+        };
+        let first = runtime
+            .poll_workflow_task(
+                queue.clone(),
+                WorkerIdentity("worker-a".into()),
+                std::time::Duration::from_secs(1),
+            )
+            .await?
+            .unwrap();
+        let original = first.scheduled_time;
+        let mut token = crate::task_token::encode(first.token.clone(), namespace_id)?;
+        for step in 1..=226 {
+            let now = original + Duration::seconds(step * 8);
+            let mut adapter = RuntimeAdapter::new(runtime.clone());
+            adapter.completion_now = Some(now);
+            service.runtime = Arc::new(adapter);
+            let mut req = scoped_workflow_completion(token.clone(), Vec::new());
+            req.namespace = "default".into();
+            req.return_new_workflow_task = true;
+            req.force_create_new_workflow_task = true;
+            if step < 226 || request_sticky {
+                req.sticky = Some(tokeira_kernel::StickySpec {
+                    queue: TaskQueueName("heartbeat-cache".into()),
+                    schedule_to_start_timeout: Duration::seconds(5),
+                });
+            }
+            let before = service.repo.read_history_to_end(first.run_key, 0).await?;
+            let response = service
+                .respond_workflow_task_completed(&HeaderMap::new(), req)
+                .await;
+            if step < 226 {
+                token = response?
+                    .workflow_task
+                    .expect("heartbeat successor")
+                    .task_token;
+                continue;
+            }
+            let error = response.expect_err("heartbeat-only chain past 30 minutes must time out");
+            let status = tonic::Status::from(error);
+            assert_eq!(status.code(), tonic::Code::NotFound);
+            assert_eq!(status.message(), "workflow task heartbeat timeout");
+            let tokeira_kernel::LoadedRun::Existing(state) =
+                service.repo.load_run(first.run_key).await?
+            else {
+                panic!("run")
+            };
+            let pending = state.pending_workflow_task.as_ref().unwrap();
+            assert_eq!(state.sticky.is_some(), request_sticky);
+            let history = service.repo.read_history_to_end(first.run_key, 0).await?;
+            let tail = &history[before.len()..];
+            assert_eq!(tail.len(), 3);
+            assert!(matches!(
+                tail[0].kind,
+                tokeira_kernel::HistoryEventKind::WorkflowTaskTimedOut { .. }
+            ));
+            assert!(matches!(
+                tail[1].kind,
+                tokeira_kernel::HistoryEventKind::WorkflowTaskScheduled { .. }
+            ));
+            assert!(matches!(
+                tail[2].kind,
+                tokeira_kernel::HistoryEventKind::WorkflowTaskStarted { .. }
+            ));
+            runtime
+                .submit(
+                    first.run_key,
+                    tokeira_kernel::Command::WorkflowTaskTimedOut(
+                        tokeira_kernel::WorkflowTaskTimedOutRequest {
+                            logical_seq: pending.logical_seq,
+                            started_event_id: pending.started_event_id.unwrap(),
+                            timeout_type: tokeira_kernel::WorkflowTaskTimeoutType::StartToClose,
+                            now: now + state.workflow_task_timeout + Duration::nanoseconds(1),
+                        },
+                    ),
+                )
+                .await?;
+            let history = service.repo.read_history_to_end(first.run_key, 0).await?;
+            assert!(matches!(
+                history[before.len() + 3].kind,
+                tokeira_kernel::HistoryEventKind::WorkflowTaskTimedOut { .. }
+            ));
+            let next = runtime
+                .poll_workflow_task(
+                    queue.clone(),
+                    WorkerIdentity("worker-b".into()),
+                    std::time::Duration::from_secs(1),
+                )
+                .await?
+                .expect("normal-queue retry");
+            assert_eq!(next.token.attempt, if request_sticky { 1 } else { 2 });
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completion_eager_activity_excludes_waiting_poll() -> Result<()> {
+        enable_eager_override()?;
+        let (mut service, runtime, namespace_id, _, _) = update_test_service().await?;
+        let mut queue = tokeira_types::QueueKey {
+            namespace_id,
+            task_queue: TaskQueueName("queue-a".into()),
+            task_kind: TaskKind::Workflow,
+            deployment: None,
+            build_id: None,
+        };
+        let first = runtime
+            .poll_workflow_task(
+                queue.clone(),
+                WorkerIdentity("worker-a".into()),
+                std::time::Duration::from_secs(1),
+            )
+            .await?
+            .expect("first task");
+        let tokeira_kernel::LoadedRun::Existing(before) =
+            service.repo.load_run(first.run_key).await?
+        else {
+            panic!("run")
+        };
+        queue.task_kind = TaskKind::Activity;
+        let committed = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut adapter = RuntimeAdapter::new(runtime.clone());
+        adapter.completion_barrier = Some((committed.clone(), release.clone()));
+        service.runtime = Arc::new(adapter);
+        let poll_runtime = runtime.clone();
+        let poll_queue = queue.clone();
+        let poll = tokio::spawn(async move {
+            poll_runtime
+                .poll_activity_task(
+                    poll_queue,
+                    WorkerIdentity("worker-b".into()),
+                    std::time::Duration::from_secs(60),
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !runtime
+                .activity_broker()
+                .queues_with_waiters()
+                .await
+                .contains(&queue)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let commands = [true, false]
+            .into_iter()
+            .map(|eager| WorkflowCommand::ScheduleActivity {
+                activity_id: if eager { "eager" } else { "ordinary" }.into(),
+                activity_type: "activity-type".into(),
+                task_queue: queue.task_queue.clone(),
+                input: Payloads::default(),
+                header: None,
+                request_eager_execution: eager,
+                use_workflow_build_id: false,
+                retry_policy: None,
+                deployment: None,
+                build_id: None,
+                schedule_to_close_timeout: Some(Duration::minutes(5)),
+                schedule_to_start_timeout: None,
+                start_to_close_timeout: Some(Duration::minutes(1)),
+                heartbeat_timeout: None,
+                priority: None,
+            })
+            .collect();
+        let mut request = scoped_workflow_completion(
+            crate::task_token::encode(first.token.clone(), namespace_id)?,
+            commands,
+        );
+        request.namespace = "default".into();
+        let repo = service.repo.clone();
+        let completing = tokio::spawn(async move {
+            service
+                .respond_workflow_task_completed(&HeaderMap::new(), request)
+                .await
+        });
+        committed.notified().await;
+        let polled = tokio::time::timeout(std::time::Duration::from_secs(5), poll)
+            .await???
+            .expect("ordinary control reaches poll");
+        release.notify_one();
+        let response = completing.await??;
+        assert_eq!(
+            response.activity_tasks.len(),
+            1,
+            "completion lost eager activity to poll: {}",
+            polled.activity_id
+        );
+        assert_eq!(polled.activity_id, "ordinary");
+        let tokeira_kernel::LoadedRun::Existing(after) = repo.load_run(first.run_key).await? else {
+            panic!("run")
+        };
+        assert_eq!(
+            after.transition_seq.0,
+            before.transition_seq.0 + 2,
+            "one completion commit and one ordinary start"
+        );
+        assert_eq!(
+            after.activities["eager"].started_identity,
+            Some(WorkerIdentity("worker-a".into()))
+        );
+        assert_eq!(after.activities["eager"].stamp, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completion_inline_ordinary_excludes_waiting_normal_poll() -> Result<()> {
+        completion_inline_race(false, true).await
+    }
+
+    #[tokio::test]
+    async fn completion_inline_heartbeat_excludes_waiting_normal_poll() -> Result<()> {
+        completion_inline_race(true, true).await
+    }
+
+    #[tokio::test]
+    async fn completion_without_inline_delivers_to_waiting_normal_poll() -> Result<()> {
+        completion_inline_race(true, false).await
+    }
+
+    async fn completion_inline_race(heartbeat: bool, return_new: bool) -> Result<()> {
+        let (mut service, runtime, namespace_id, workflow_id, run_id) =
+            update_test_service().await?;
+        let queue = tokeira_types::QueueKey {
+            namespace_id,
+            task_queue: TaskQueueName("queue-a".into()),
+            task_kind: TaskKind::Workflow,
+            deployment: None,
+            build_id: None,
+        };
+        let first = runtime
+            .poll_workflow_task(
+                queue.clone(),
+                WorkerIdentity("worker-a".into()),
+                std::time::Duration::from_secs(1),
+            )
+            .await?
+            .expect("first task");
+        if !heartbeat {
+            runtime
+                .signal_workflow(
+                    ExecutionRef {
+                        namespace_id,
+                        workflow_id,
+                        run_id: Some(run_id),
+                    },
+                    tokeira_kernel::SignalRequest {
+                        signal_name: "during-task".into(),
+                        input: Payloads::default(),
+                        header: None,
+                        links: Vec::new(),
+                        request: RequestContext::unattributed(OffsetDateTime::now_utc()),
+                        now: OffsetDateTime::now_utc(),
+                    },
+                )
+                .await?;
+        }
+        let tokeira_kernel::LoadedRun::Existing(before) =
+            service.repo.load_run(first.run_key).await?
+        else {
+            panic!("run");
+        };
+        let committed = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut adapter = RuntimeAdapter::new(runtime.clone());
+        adapter.completion_barrier = Some((committed.clone(), release.clone()));
+        service.runtime = Arc::new(adapter);
+        let poll_runtime = runtime.clone();
+        let poll_queue = queue.clone();
+        let poll = tokio::spawn(async move {
+            poll_runtime
+                .poll_workflow_task(
+                    poll_queue,
+                    WorkerIdentity("worker-b".into()),
+                    std::time::Duration::from_secs(60),
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !runtime
+                .broker()
+                .queues_with_waiters()
+                .await
+                .contains(&queue)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let mut request = scoped_workflow_completion(
+            crate::task_token::encode(first.token.clone(), namespace_id)?,
+            Vec::new(),
+        );
+        request.namespace = "default".into();
+        request.return_new_workflow_task = return_new;
+        request.force_create_new_workflow_task = heartbeat;
+        request.sticky = Some(tokeira_kernel::StickySpec {
+            queue: TaskQueueName("sticky-a".into()),
+            schedule_to_start_timeout: Duration::seconds(5),
+        });
+        let repo = service.repo.clone();
+        let completing = tokio::spawn(async move {
+            service
+                .respond_workflow_task_completed(&HeaderMap::new(), request)
+                .await
+        });
+        committed.notified().await;
+        let tokeira_kernel::LoadedRun::Existing(after) = repo.load_run(first.run_key).await? else {
+            panic!("run");
+        };
+        let atomic_start = after.transition_seq.0 == before.transition_seq.0 + 1
+            && after
+                .pending_workflow_task
+                .as_ref()
+                .is_some_and(|pending| pending.started_event_id.is_some());
+        let competing_task = if atomic_start {
+            assert!(!poll.is_finished(), "B received completion-owned work");
+            poll.abort();
+            None
+        } else {
+            tokio::time::timeout(std::time::Duration::from_secs(5), poll)
+                .await???
+                .map(|task| task.token)
+        };
+        release.notify_one();
+        let response = completing.await??;
+        assert_eq!(
+            response.workflow_task.is_some(),
+            return_new,
+            "A must receive its inline task; B received {competing_task:?}"
+        );
+        assert_eq!(competing_task.is_none(), return_new);
+        if return_new {
+            assert!(atomic_start, "completion must be the only start commit");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completion_inline_decorates_new_updates_without_releasing_buffered_queries()
+    -> Result<()> {
+        let (mut service, runtime, namespace_id, workflow_id, run_id) =
+            update_test_service().await?;
+        let queue = tokeira_types::QueueKey {
+            namespace_id,
+            task_queue: TaskQueueName("queue-a".into()),
+            task_kind: TaskKind::Workflow,
+            deployment: None,
+            build_id: None,
+        };
+        let first = runtime
+            .poll_workflow_task(
+                queue,
+                WorkerIdentity("worker-a".into()),
+                std::time::Duration::from_secs(1),
+            )
+            .await?
+            .expect("first");
+        let execution = ExecutionRef {
+            namespace_id,
+            workflow_id,
+            run_id: Some(run_id),
+        };
+        runtime
+            .update_workflow(
+                execution.clone(),
+                "already-sent".into(),
+                "handler".into(),
+                Payloads::default(),
+                RequestContext {
+                    request_id: RequestId("admit-already-sent".into()),
+                    ..RequestContext::unattributed(OffsetDateTime::now_utc())
+                },
+                Duration::seconds(1),
+                UpdateWaitPolicy::Admitted,
+                0,
+            )
+            .await?;
+        assert_eq!(
+            runtime
+                .pending_update_transports(first.run_key, false)
+                .len(),
+            1
+        );
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        service
+            .buffered_queries
+            .buffer(
+                first.run_key,
+                tokeira_runtime::BufferedQuery {
+                    query_id: "waiting".into(),
+                    query_type: "read".into(),
+                    query_args: Payloads::default(),
+                    required_barrier: i64::MAX,
+                    enqueued_at: std::time::Instant::now(),
+                    deadline: OffsetDateTime::now_utc() + Duration::minutes(1),
+                    response_tx: tx,
+                },
+            )
+            .expect("buffer");
+        let mut request = scoped_workflow_completion(
+            crate::task_token::encode(first.token.clone(), namespace_id)?,
+            Vec::new(),
+        );
+        request.namespace = "default".into();
+        request.return_new_workflow_task = true;
+        request.force_create_new_workflow_task = true;
+        let committed = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut adapter = RuntimeAdapter::new(runtime.clone());
+        adapter.completion_barrier = Some((committed.clone(), release.clone()));
+        service.runtime = Arc::new(adapter);
+        let service = Arc::new(service);
+        let completing = service.clone();
+        let handle = tokio::spawn(async move {
+            completing
+                .respond_workflow_task_completed(&HeaderMap::new(), request)
+                .await
+        });
+        committed.notified().await;
+        runtime
+            .update_workflow(
+                execution,
+                "new-admission".into(),
+                "handler".into(),
+                Payloads::default(),
+                RequestContext {
+                    request_id: RequestId("admit-new-admission".into()),
+                    ..RequestContext::unattributed(OffsetDateTime::now_utc())
+                },
+                Duration::seconds(1),
+                UpdateWaitPolicy::Admitted,
+                0,
+            )
+            .await?;
+        release.notify_one();
+        let response = handle.await??;
+        let inline = response.workflow_task.expect("inline");
+        assert_eq!(
+            inline
+                .messages
+                .iter()
+                .map(|message| message.protocol_instance_id.as_str())
+                .collect::<Vec<_>>(),
+            ["new-admission"]
+        );
+        assert!(inline.queries.is_empty());
+        assert!(service.buffered_queries.has_buffered(first.run_key));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(
+            inline
+                .payload
+                .history
+                .iter()
+                .all(|event| event.event_id > first.token.started_event_id)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completion_inline_speculative_history_and_reset_pointer() -> Result<()> {
+        let (service, runtime, namespace_id, workflow_id, run_id) = update_test_service().await?;
+        let queue = tokeira_types::QueueKey {
+            namespace_id,
+            task_queue: TaskQueueName("queue-a".into()),
+            task_kind: TaskKind::Workflow,
+            deployment: None,
+            build_id: None,
+        };
+        let first = runtime
+            .poll_workflow_task(
+                queue,
+                WorkerIdentity("worker-a".into()),
+                std::time::Duration::from_secs(1),
+            )
+            .await?
+            .expect("first");
+        let execution = ExecutionRef {
+            namespace_id,
+            workflow_id,
+            run_id: Some(run_id),
+        };
+        runtime
+            .update_workflow(
+                execution,
+                "update".into(),
+                "handler".into(),
+                Payloads::default(),
+                RequestContext::unattributed(OffsetDateTime::now_utc()),
+                Duration::seconds(1),
+                UpdateWaitPolicy::Admitted,
+                0,
+            )
+            .await?;
+        let mut request = scoped_workflow_completion(
+            crate::task_token::encode(first.token.clone(), namespace_id)?,
+            Vec::new(),
+        );
+        request.namespace = "default".into();
+        request.return_new_workflow_task = true;
+        request.sticky = Some(tokeira_kernel::StickySpec {
+            queue: TaskQueueName("inline-cache".into()),
+            schedule_to_start_timeout: Duration::seconds(5),
+        });
+        let response = service
+            .respond_workflow_task_completed(&HeaderMap::new(), request)
+            .await?;
+        let inline = response.workflow_task.expect("speculative");
+        assert_eq!(inline.started_event_id, response.last_event_id + 2);
+        let scheduled = inline
+            .payload
+            .history
+            .iter()
+            .find(|event| event.event_id == inline.started_event_id - 1)
+            .expect("virtual schedule");
+        let tokeira_kernel::HistoryEventKind::WorkflowTaskScheduled { task_queue, .. } =
+            &scheduled.kind
+        else {
+            panic!("schedule");
+        };
+        assert_eq!(task_queue.0, "inline-cache");
+        assert_eq!(
+            inline
+                .payload
+                .history
+                .last()
+                .expect("virtual start")
+                .event_id,
+            inline.started_event_id
+        );
+        let mut reject = scoped_workflow_completion(
+            inline.task_token,
+            vec![WorkflowCommand::ProtocolMessage {
+                message_id: "reject".into(),
+                body: tokeira_kernel::UpdateProtocolBody::Rejected {
+                    update_id: "update".into(),
+                    failure: Payload::new(Vec::new()),
+                },
+            }],
+        );
+        reject.namespace = "default".into();
+        reject.return_new_workflow_task = true;
+        let dropped = service
+            .respond_workflow_task_completed(&HeaderMap::new(), reject)
+            .await?;
+        assert_eq!(dropped.reset_history_event_id, first.token.started_event_id);
+        assert_eq!(dropped.last_event_id, response.last_event_id);
+        assert!(dropped.workflow_task.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completion_eager_bypasses_matching_pause_rule() -> Result<()> {
+        enable_eager_override()?;
+        let (service, runtime, namespace_id, _, _) = update_test_service().await?;
+        runtime
+            .repo()
+            .create_workflow_rule(
+                namespace_id,
+                tokeira_types::WorkflowRuleRecord {
+                    id: "pause".into(),
+                    create_time: OffsetDateTime::now_utc(),
+                    created_by_identity: "test".into(),
+                    description: String::new(),
+                    trigger: tokeira_types::WorkflowRuleTrigger::ActivityStart {
+                        predicate: "ActivityType = 'work'".into(),
+                    },
+                    visibility_query: String::new(),
+                    actions: vec![tokeira_types::WorkflowRuleAction::ActivityPause],
+                    expiration_time: None,
+                },
+                10,
+            )
+            .await?;
+        let queue = tokeira_types::QueueKey {
+            namespace_id,
+            task_queue: TaskQueueName("queue-a".into()),
+            task_kind: TaskKind::Workflow,
+            deployment: None,
+            build_id: None,
+        };
+        let first = runtime
+            .poll_workflow_task(
+                queue.clone(),
+                WorkerIdentity("worker-a".into()),
+                std::time::Duration::from_secs(1),
+            )
+            .await?
+            .expect("first");
+        let command = WorkflowCommand::ScheduleActivity {
+            activity_id: "a".into(),
+            activity_type: "work".into(),
+            task_queue: queue.task_queue,
+            input: Payloads::default(),
+            header: None,
+            request_eager_execution: true,
+            use_workflow_build_id: false,
+            retry_policy: None,
+            deployment: None,
+            build_id: None,
+            schedule_to_close_timeout: None,
+            schedule_to_start_timeout: None,
+            start_to_close_timeout: Some(Duration::minutes(1)),
+            heartbeat_timeout: None,
+            priority: None,
+        };
+        let mut req = scoped_workflow_completion(
+            crate::task_token::encode(first.token.clone(), namespace_id)?,
+            vec![command],
+        );
+        req.namespace = "default".into();
+        let response = service
+            .respond_workflow_task_completed(&HeaderMap::new(), req)
+            .await?;
+        assert_eq!(
+            response.activity_tasks.len(),
+            1,
+            "an eager first start bypasses the pause rule"
+        );
+        let tokeira_kernel::LoadedRun::Existing(state) =
+            runtime.repo().load_run(first.run_key).await?
+        else {
+            panic!("run")
+        };
+        assert!(state.activities["a"].pause_info.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completion_eager_provenance_failure_withholds_only_one_started_activity() -> Result<()>
+    {
+        enable_eager_override()?;
+        let (mut service, runtime, _, _, _) = update_test_service().await?;
+        configure_scoped_test_auth(&mut service);
+        let (run_key, _, queue) =
+            start_scoped_test_workflow(&runtime, "eager-provenance", Duration::seconds(10)).await?;
+        let first = runtime
+            .poll_workflow_task(
+                queue.clone(),
+                WorkerIdentity("worker-a".into()),
+                std::time::Duration::from_secs(1),
+            )
+            .await?
+            .expect("first");
+        let token = crate::task_token::encode(first.token.clone(), queue.namespace_id)?;
+        service
+            .register_scoped_task_provenance(
+                &scoped_edge_context(payments_worker_scope()),
+                Action::PollWorkflowTaskQueue,
+                &token,
+                &first.origin,
+                first.started_time + first.workflow_task_timeout,
+            )
+            .await?;
+        service.worker_task_provenance = Arc::new(RefuseFirstProvenanceStore(
+            service.worker_task_provenance.clone(),
+            std::sync::atomic::AtomicBool::new(true),
+        ));
+        let commands = ["withheld", "delivered"]
+            .into_iter()
+            .map(|id| WorkflowCommand::ScheduleActivity {
+                activity_id: id.into(),
+                activity_type: "work".into(),
+                task_queue: queue.task_queue.clone(),
+                input: Payloads::default(),
+                header: None,
+                request_eager_execution: true,
+                use_workflow_build_id: true,
+                retry_policy: None,
+                deployment: queue.deployment.clone(),
+                build_id: queue.build_id.clone(),
+                schedule_to_close_timeout: None,
+                schedule_to_start_timeout: None,
+                start_to_close_timeout: Some(Duration::minutes(1)),
+                heartbeat_timeout: None,
+                priority: None,
+            })
+            .collect();
+        let response = service
+            .respond_workflow_task_completed(
+                &HeaderMap::new(),
+                scoped_workflow_completion(token, commands),
+            )
+            .await?;
+        assert_eq!(response.activity_tasks.len(), 1);
+        assert_eq!(response.activity_tasks[0].activity_id, "delivered");
+        let tokeira_kernel::LoadedRun::Existing(state) = runtime.repo().load_run(run_key).await?
+        else {
+            panic!("run")
+        };
+        assert!(state.activities.values().all(|a| a.started_at.is_some()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completion_inline_provenance_failure_withholds_started_task() -> Result<()> {
+        let (mut service, runtime, _, _, _) = update_test_service().await?;
+        configure_scoped_test_auth(&mut service);
+        let (run_key, _, queue) =
+            start_scoped_test_workflow(&runtime, "withheld-inline-token", Duration::seconds(10))
+                .await?;
+        let first = runtime
+            .poll_workflow_task(
+                queue.clone(),
+                WorkerIdentity("worker-a".into()),
+                std::time::Duration::from_secs(1),
+            )
+            .await?
+            .expect("first task");
+        let token = crate::task_token::encode(first.token.clone(), queue.namespace_id)?;
+        service
+            .register_scoped_task_provenance(
+                &scoped_edge_context(payments_worker_scope()),
+                Action::PollWorkflowTaskQueue,
+                &token,
+                &first.origin,
+                first.started_time + first.workflow_task_timeout,
+            )
+            .await?;
+        service.worker_task_provenance = Arc::new(RefuseNewProvenanceStore(
+            service.worker_task_provenance.clone(),
+        ));
+        let mut request = scoped_workflow_completion(token, Vec::new());
+        request.return_new_workflow_task = true;
+        request.force_create_new_workflow_task = true;
+        request.versioning_behavior = tokeira_kernel::VersioningBehavior::AutoUpgrade;
+        request.deployment_version = Some(tokeira_kernel::WorkerDeploymentVersionRef {
+            deployment_name: "payments".into(),
+            build_id: "build-a".into(),
+        });
+        let response = service
+            .respond_workflow_task_completed(&HeaderMap::new(), request)
+            .await?;
+        assert!(response.workflow_task.is_none());
+        let tokeira_kernel::LoadedRun::Existing(state) = runtime.repo().load_run(run_key).await?
+        else {
+            panic!("run");
+        };
+        let pending = state
+            .pending_workflow_task
+            .expect("withheld task stays pending");
+        assert_ne!(pending.logical_seq, first.token.logical_seq);
+        assert!(pending.started_event_id.is_some());
+        assert!(
+            runtime
+                .broker()
+                .try_claim_workflow_task(&queue, run_key)
+                .await
+                .is_none()
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -10694,6 +12154,307 @@ mod tests {
         Ok(())
     }
 
+    /// Every by-id activity verb on a closed run answers v1.31.0's `ErrWorkflowCompleted`, which
+    /// its history handlers return before resolving the activity id: for a pending activity the
+    /// closed run keeps, and for one it never had.
+    #[tokio::test]
+    async fn failed_by_id_drops_the_heartbeat_details_it_carries() -> Result<()> {
+        // v1.31.0's frontend builds the history request for
+        // RespondActivityTaskFailedById without `last_heartbeat_details`
+        // (frontend/workflow_handler.go:1965-1969), so the retry keeps the
+        // progress the last heartbeat recorded (activity-heartbeat-time,
+        // Requirement 4.4).
+        let (service, runtime, namespace_id, workflow_id, run_id) = update_test_service().await?;
+        let payload = |data: &[u8]| Payload {
+            metadata: Default::default(),
+            data: data.to_vec(),
+            external_payloads: Vec::new(),
+        };
+        let task = runtime
+            .poll_workflow_task(
+                tokeira_types::QueueKey {
+                    namespace_id,
+                    task_queue: TaskQueueName("queue-a".to_string()),
+                    task_kind: TaskKind::Workflow,
+                    deployment: None,
+                    build_id: None,
+                },
+                WorkerIdentity("worker-a".to_string()),
+                tokio::time::Duration::from_secs(1),
+            )
+            .await?
+            .expect("workflow task");
+        let run_key = task.token.run_key;
+        runtime
+            .complete_workflow_task(tokeira_kernel::WorkflowTaskCompletedRequest {
+                client_discards_speculative_with_events: false,
+                token: task.token,
+                identity: WorkerIdentity("worker-a".to_string()),
+                sdk_metadata: None,
+                metering_metadata: None,
+                worker_version: None,
+                versioning_behavior: tokeira_kernel::VersioningBehavior::Unspecified,
+                deployment_version: None,
+                worker_deployment_name: None,
+                sticky: None,
+                commands: vec![WorkflowCommand::ScheduleActivity {
+                    activity_id: "activity-1".to_string(),
+                    activity_type: "activity-type".to_string(),
+                    task_queue: TaskQueueName("activity-q".to_string()),
+                    input: Payloads(vec![payload(b"input")]),
+                    header: None,
+                    request_eager_execution: false,
+                    use_workflow_build_id: false,
+                    retry_policy: Some(tokeira_types::RetryPolicy {
+                        initial_interval: Duration::seconds(1),
+                        backoff_coefficient: 2.0,
+                        maximum_interval: None,
+                        maximum_attempts: 0,
+                        non_retryable_error_types: Vec::new(),
+                    }),
+                    deployment: None,
+                    build_id: None,
+                    schedule_to_close_timeout: Some(Duration::minutes(5)),
+                    schedule_to_start_timeout: None,
+                    start_to_close_timeout: Some(Duration::minutes(1)),
+                    heartbeat_timeout: Some(Duration::seconds(20)),
+                    priority: None,
+                }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
+                force_new_workflow_task: false,
+                limits: Default::default(),
+                delivered_update_ids: Vec::new(),
+                request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
+                now: OffsetDateTime::now_utc(),
+                command_sizes: Vec::new(),
+            })
+            .await?;
+        runtime
+            .poll_activity_task(
+                tokeira_types::QueueKey {
+                    namespace_id,
+                    task_queue: TaskQueueName("activity-q".to_string()),
+                    task_kind: TaskKind::Activity,
+                    deployment: None,
+                    build_id: None,
+                },
+                WorkerIdentity("worker-b".to_string()),
+                tokio::time::Duration::from_secs(1),
+            )
+            .await?
+            .expect("activity task");
+
+        let headers = HeaderMap::new();
+        let run_id = Some(run_id.0.to_string());
+        service
+            .record_activity_task_heartbeat_by_id(
+                &headers,
+                crate::translate::RecordActivityTaskHeartbeatByIdRequest {
+                    namespace: "default".to_string(),
+                    workflow_id: workflow_id.0.clone(),
+                    run_id: run_id.clone(),
+                    activity_id: "activity-1".to_string(),
+                    details: Some(Payloads(vec![payload(b"heartbeat")])),
+                    identity: "worker-b".to_string(),
+                },
+            )
+            .await?;
+        let tokeira_kernel::LoadedRun::Existing(heartbeated) =
+            runtime.repo().load_run(run_key).await?
+        else {
+            panic!("run exists");
+        };
+        let heartbeated = heartbeated.activities["activity-1"].clone();
+        assert!(heartbeated.last_heartbeat_at.is_some());
+
+        // The proto request carries details; its translation drops them.
+        let request = crate::grpc::translate::respond_activity_failed_by_id_to_edge(
+            tokeira_proto::workflowservice::RespondActivityTaskFailedByIdRequest {
+                namespace: "default".to_string(),
+                workflow_id: workflow_id.0.clone(),
+                run_id: run_id.clone().unwrap_or_default(),
+                activity_id: "activity-1".to_string(),
+                failure: Some(tokeira_proto::failure::Failure {
+                    message: "retryable".to_string(),
+                    ..Default::default()
+                }),
+                identity: "worker-b".to_string(),
+                last_heartbeat_details: Some(
+                    tokeira_proto::conversions::common::payloads_from_domain(&Payloads(vec![
+                        payload(b"reported-with-failure"),
+                    ])),
+                ),
+                ..Default::default()
+            },
+        )
+        .expect("failure translates");
+        service
+            .respond_activity_task_failed_by_id(&headers, request)
+            .await?;
+
+        let tokeira_kernel::LoadedRun::Existing(after) = runtime.repo().load_run(run_key).await?
+        else {
+            panic!("run exists");
+        };
+        let retried = &after.activities["activity-1"];
+        assert_eq!(retried.attempt, 2);
+        assert_eq!(retried.heartbeat_details, heartbeated.heartbeat_details);
+        assert_eq!(retried.last_heartbeat_at, heartbeated.last_heartbeat_at);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn by_id_activity_calls_on_a_closed_run_answer_workflow_completed() -> Result<()> {
+        let (service, runtime, namespace_id, workflow_id, run_id) = update_test_service().await?;
+        let task = runtime
+            .poll_workflow_task(
+                tokeira_types::QueueKey {
+                    namespace_id,
+                    task_queue: TaskQueueName("queue-a".to_string()),
+                    task_kind: TaskKind::Workflow,
+                    deployment: None,
+                    build_id: None,
+                },
+                WorkerIdentity("worker-a".to_string()),
+                tokio::time::Duration::from_secs(1),
+            )
+            .await?
+            .expect("workflow task");
+        let payload = |data: &[u8]| Payload {
+            metadata: Default::default(),
+            data: data.to_vec(),
+            external_payloads: Vec::new(),
+        };
+        // Scheduling the activity and completing in one task closes the run
+        // with the activity still pending.
+        runtime
+            .complete_workflow_task(tokeira_kernel::WorkflowTaskCompletedRequest {
+                client_discards_speculative_with_events: false,
+                token: task.token,
+                identity: WorkerIdentity("worker-a".to_string()),
+                sdk_metadata: None,
+                metering_metadata: None,
+                worker_version: None,
+                versioning_behavior: tokeira_kernel::VersioningBehavior::Unspecified,
+                deployment_version: None,
+                worker_deployment_name: None,
+                sticky: None,
+                commands: vec![
+                    WorkflowCommand::ScheduleActivity {
+                        activity_id: "activity-1".to_string(),
+                        activity_type: "activity-type".to_string(),
+                        task_queue: TaskQueueName("activity-q".to_string()),
+                        input: Payloads(vec![payload(b"input")]),
+                        header: None,
+                        request_eager_execution: false,
+                        use_workflow_build_id: false,
+                        retry_policy: None,
+                        deployment: None,
+                        build_id: None,
+                        schedule_to_close_timeout: Some(Duration::minutes(5)),
+                        schedule_to_start_timeout: Some(Duration::seconds(30)),
+                        start_to_close_timeout: Some(Duration::minutes(1)),
+                        heartbeat_timeout: Some(Duration::seconds(20)),
+                        priority: None,
+                    },
+                    WorkflowCommand::CompleteWorkflow {
+                        result: Payloads(vec![payload(b"done")]),
+                    },
+                ],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
+                force_new_workflow_task: false,
+                limits: Default::default(),
+                delivered_update_ids: Vec::new(),
+                request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
+                now: OffsetDateTime::now_utc(),
+                command_sizes: Vec::new(),
+            })
+            .await?;
+
+        let headers = HeaderMap::new();
+        let run_id = Some(run_id.0.to_string());
+        for activity_id in ["activity-1", "missing-activity"] {
+            let errors = [
+                service
+                    .record_activity_task_heartbeat_by_id(
+                        &headers,
+                        crate::translate::RecordActivityTaskHeartbeatByIdRequest {
+                            namespace: "default".to_string(),
+                            workflow_id: workflow_id.0.clone(),
+                            run_id: run_id.clone(),
+                            activity_id: activity_id.to_string(),
+                            details: None,
+                            identity: "worker-b".to_string(),
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                    .expect_err("heartbeat by id"),
+                service
+                    .respond_activity_task_completed_by_id(
+                        &headers,
+                        crate::translate::RespondActivityTaskCompletedByIdRequest {
+                            namespace: "default".to_string(),
+                            workflow_id: workflow_id.0.clone(),
+                            run_id: run_id.clone(),
+                            activity_id: activity_id.to_string(),
+                            result: Payloads(vec![payload(b"result")]),
+                            identity: "worker-b".to_string(),
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                    .expect_err("completed by id"),
+                service
+                    .respond_activity_task_failed_by_id(
+                        &headers,
+                        crate::translate::RespondActivityTaskFailedByIdRequest {
+                            namespace: "default".to_string(),
+                            workflow_id: workflow_id.0.clone(),
+                            run_id: run_id.clone(),
+                            activity_id: activity_id.to_string(),
+                            failure: payload(b"failure"),
+                            failure_classification: tokeira_runtime::retry::ActivityFailure::Other,
+                            identity: "worker-b".to_string(),
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                    .expect_err("failed by id"),
+                service
+                    .respond_activity_task_canceled_by_id(
+                        &headers,
+                        crate::translate::RespondActivityTaskCanceledByIdRequest {
+                            namespace: "default".to_string(),
+                            workflow_id: workflow_id.0.clone(),
+                            run_id: run_id.clone(),
+                            activity_id: activity_id.to_string(),
+                            details: None,
+                            identity: "worker-b".to_string(),
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                    .expect_err("canceled by id"),
+            ];
+            for error in errors {
+                assert!(
+                    matches!(
+                        &error,
+                        EdgeError::NotFound(message)
+                            if message == "workflow execution already completed"
+                    ),
+                    "{activity_id}: {error:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn scoped_completion_rejects_cross_namespace_atomically_and_preserves_optional_work()
     -> Result<()> {
@@ -10723,6 +12484,7 @@ mod tests {
                     build_id: workflow_queue.build_id.clone(),
                     sticky_run: None,
                     timeout: std::time::Duration::from_secs(1),
+                    caller_deadline: None,
                     sticky_ttl: std::time::Duration::from_secs(10),
                 },
             )
@@ -10735,7 +12497,7 @@ mod tests {
 
         let cross_namespace = WorkflowCommand::StartChildWorkflow {
             child_workflow_id: WorkflowId("cross-namespace-child".to_owned()),
-            namespace_id: namespace_id_for("other"),
+            namespace_id: ResolvedNamespace::active("other").namespace_id,
             namespace: Some("other".to_owned()),
             workflow_type: WorkflowType("child-type".to_owned()),
             task_queue: TaskQueueName("other-queue".to_owned()),
@@ -10786,6 +12548,7 @@ mod tests {
             input: Payloads::default(),
             header: None,
             request_eager_execution: true,
+            use_workflow_build_id: false,
             retry_policy: None,
             deployment: activity_queue.deployment.clone(),
             build_id: activity_queue.build_id.clone(),
@@ -10979,7 +12742,7 @@ mod tests {
         let observed_after = OffsetDateTime::now_utc();
 
         service.record_worker_poll(
-            "default",
+            tokeira_types::DEFAULT_NAMESPACE_ID,
             "queue-a",
             TaskKind::Workflow,
             "worker-a",
@@ -11024,6 +12787,7 @@ mod tests {
             }]),
             wait_policy,
             timeout: std::time::Duration::from_millis(20),
+            request_bytes: 0,
         }
     }
 
@@ -11116,7 +12880,7 @@ mod tests {
         assert!(response.eager_workflow_task.is_some());
         let history = runtime
             .repo()
-            .read_history(response.run_key, 0, usize::MAX)
+            .read_history_to_end(response.run_key, 0)
             .await?;
         assert_eq!(
             history[0].kind.eager_execution_accepted(),
@@ -11142,7 +12906,7 @@ mod tests {
         assert!(non_eager.eager_workflow_task.is_none());
         let non_eager_history = runtime
             .repo()
-            .read_history(non_eager.run_key, 0, usize::MAX)
+            .read_history_to_end(non_eager.run_key, 0)
             .await?;
         assert_eq!(
             non_eager_history[0].kind.eager_execution_accepted(),
@@ -11333,6 +13097,41 @@ mod tests {
         Ok(())
     }
 
+    // A signal to a run at its lane share is refused at once with v1.31.0's
+    // busy-workflow shape, with or without a run id, and goes through once the
+    // run has room.
+    #[tokio::test]
+    async fn signal_path_refuses_a_run_at_its_share_at_once() -> Result<()> {
+        let (service, runtime, namespace_id, workflow_id, run_id) = update_test_service().await?;
+        let run_key = runtime
+            .repo()
+            .resolve_execution(&tokeira_types::ExecutionRef {
+                namespace_id,
+                workflow_id: workflow_id.clone(),
+                run_id: Some(run_id),
+            })
+            .await?
+            .expect("the started run resolves");
+        let mut claims = Vec::new();
+        while let Ok(claim) = runtime.reserve_submit(run_key) {
+            claims.push(claim);
+        }
+        for run in [None, Some(run_id.0.to_string())] {
+            let error = service
+                .signal_workflow_execution(&HeaderMap::new(), signal_request(&workflow_id, run))
+                .await
+                .expect_err("a run at its share refuses the signal");
+            assert!(matches!(error, EdgeError::WorkflowBusy), "{error:?}");
+            assert_eq!(error.status_code(), http::StatusCode::TOO_MANY_REQUESTS);
+        }
+        drop(claims);
+        let response = service
+            .signal_workflow_execution(&HeaderMap::new(), signal_request(&workflow_id, None))
+            .await?;
+        assert!(response.accepted);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn update_path_rejects_admitted_wait_policy() -> Result<()> {
         let (service, _runtime, _namespace_id, workflow_id, run_id) = update_test_service().await?;
@@ -11375,6 +13174,7 @@ mod tests {
                 },
                 Duration::milliseconds(20),
                 UpdateWaitPolicy::Admitted,
+                0,
             )
             .await?;
         assert_eq!(snapshot.stage, UpdateLifecycleStage::Admitted);
@@ -11476,59 +13276,6 @@ mod tests {
         }
 
         #[test]
-        // Feature: v132-lifecycle-fidelity, Property 20: eager dispatch guards
-        // Every requested activity is considered; there is no numeric cap
-        // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:542-549, 663-672 @ v1.32.0).
-        fn property_collect_eager_activity_specs_has_no_response_cap(
-            commands in prop::collection::vec(arb_workflow_command(), 0..20),
-        ) {
-            let eager_commands: Vec<_> = commands
-                .iter()
-                .filter_map(|command| match command {
-                    WorkflowCommand::ScheduleActivity {
-                        activity_id,
-                        task_queue,
-                        deployment,
-                        build_id,
-                        request_eager_execution: true,
-                        ..
-                    } => Some((
-                        activity_id.clone(),
-                        task_queue.clone(),
-                        deployment.clone(),
-                        build_id.clone(),
-                    )),
-                    _ => None,
-                })
-                .collect();
-
-            let specs = collect_eager_activity_specs(&commands);
-            prop_assert_eq!(
-                specs,
-                eager_commands
-            );
-        }
-
-        // Feature: v132-lifecycle-fidelity, Property 20: eager dispatch guards
-        // Pause and legacy compatibility guards use committed routing state;
-        // V3 deployment routing permits eager delivery (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:528-549 @ v1.32.0).
-        #[test]
-        fn eager_guards_follow_pause_and_routing(paused in any::<bool>(), legacy_stamp in any::<bool>(), assigned_build in any::<bool>(), deployment_mode in any::<bool>(), use_workflow_build_id in any::<bool>()) {
-            tokio::runtime::Runtime::new().unwrap().block_on(async {
-                let (service, runtime, namespace_id, workflow_id, run_id) = update_test_service().await.unwrap();
-                let run_key = runtime.repo().resolve_execution(&tokeira_types::ExecutionRef { namespace_id, workflow_id, run_id: Some(run_id) }).await.unwrap().unwrap();
-                let tokeira_kernel::LoadedRun::Existing(mut state) = service.repo.load_run(run_key).await.unwrap() else { panic!("started run") };
-                state.status = if paused { tokeira_types::ExecutionStatus::Paused } else { tokeira_types::ExecutionStatus::Running };
-                state.build_id = assigned_build.then(|| tokeira_types::BuildId("build".into()));
-                let info = state.versioning_info.get_or_insert_with(Default::default);
-                info.behavior = if deployment_mode { tokeira_kernel::VersioningBehavior::Pinned } else { tokeira_kernel::VersioningBehavior::Unspecified };
-                info.most_recent_worker_version_stamp = Some(tokeira_kernel::WorkerVersionStamp { build_id: "build".into(), use_versioning: legacy_stamp });
-                let expected = !paused && (deployment_mode || !(legacy_stamp || assigned_build) || use_workflow_build_id);
-                assert_eq!(eager_activity_allowed(&state, use_workflow_build_id), expected);
-            });
-        }
-
-        #[test]
         fn property_update_activity_options_command_respects_update_mask(
             mask_bits in 1u8..32u8,
         ) {
@@ -11569,7 +13316,7 @@ mod tests {
                 activity_type: None,
             };
 
-            let command = build_update_activity_options_command(&test_edge_context(), &req)
+            let command = build_update_activity_options_command(&test_edge_context(), &req, time::OffsetDateTime::now_utc())
             .expect("non-empty mask should select at least one field");
 
             prop_assert_eq!(
@@ -11626,7 +13373,7 @@ mod tests {
                 activity_type: None,
             };
 
-            let command = build_update_activity_options_command(&test_edge_context(), &req)
+            let command = build_update_activity_options_command(&test_edge_context(), &req, time::OffsetDateTime::now_utc())
                 .expect("nested Priority source is present");
             prop_assert_eq!(
                 command.priority,
@@ -11666,6 +13413,7 @@ mod tests {
                 }),
                 "priority",
             ),
+            time::OffsetDateTime::now_utc(),
         )
         .expect("whole Priority replacement");
         assert!(matches!(
@@ -11679,11 +13427,315 @@ mod tests {
         let error = build_update_activity_options_command(
             &test_edge_context(),
             &request(None, "priority.priority_key"),
+            time::OffsetDateTime::now_utc(),
         )
         .expect_err("nested Priority masks require a source message");
         assert!(matches!(
             error,
             EdgeError::BadRequest(message) if message == "Priority is not provided"
         ));
+    }
+
+    // ── history-pagination ──
+
+    /// A started run with `signals` signals appended after its first two events,
+    /// and its whole history.
+    async fn run_with_signals(
+        signals: usize,
+    ) -> Result<(
+        WorkflowService,
+        Arc<TokeiraRuntime<InMemoryStore>>,
+        ExecutionRef,
+        RunKey,
+        Vec<tokeira_kernel::HistoryEvent>,
+    )> {
+        let (service, runtime, namespace_id, workflow_id, run_id) = update_test_service().await?;
+        let execution = ExecutionRef {
+            namespace_id,
+            workflow_id,
+            run_id: Some(run_id),
+        };
+        for index in 0..signals {
+            runtime
+                .signal_workflow(
+                    execution.clone(),
+                    tokeira_kernel::SignalRequest {
+                        signal_name: "tick".to_string(),
+                        input: Payloads::default(),
+                        header: None,
+                        links: Vec::new(),
+                        request: RequestContext {
+                            request_id: RequestId(format!("history-signal-{index}")),
+                            caller_identity: None,
+                            principal: None,
+                            received_at: OffsetDateTime::now_utc(),
+                        },
+                        now: OffsetDateTime::now_utc(),
+                    },
+                )
+                .await?;
+        }
+        let run_key = service
+            .repo
+            .resolve_execution(&execution)
+            .await?
+            .expect("the run exists");
+        let history = service.repo.read_history_to_end(run_key, 0).await?;
+        Ok((service, runtime, execution, run_key, history))
+    }
+
+    fn history_request(
+        execution: &ExecutionRef,
+        maximum_page_size: usize,
+        next_page_token: Vec<u8>,
+    ) -> crate::translate::GetWorkflowExecutionHistoryRequest {
+        crate::translate::GetWorkflowExecutionHistoryRequest {
+            namespace: "default".to_string(),
+            workflow_id: execution.workflow_id.0.clone(),
+            run_id: execution.run_id.map(|run_id| run_id.0.to_string()),
+            maximum_page_size,
+            wait_new_event: false,
+            history_event_filter_type: 1,
+            next_page_token,
+            caller_deadline: None,
+        }
+    }
+
+    #[test]
+    fn history_page_size_follows_v1_31() {
+        assert_eq!(super::effective_history_page_size(0), 256);
+        assert_eq!(super::effective_history_page_size(1), 1);
+        assert_eq!(super::effective_history_page_size(256), 256);
+        assert_eq!(super::effective_history_page_size(257), 256);
+        assert_eq!(super::effective_history_page_size(usize::MAX), 256);
+    }
+
+    proptest! {
+        #[test]
+        fn reverse_window_reads_the_events_before_the_cursor(
+            before in 0i64..5_000,
+            page_size in 1usize..600,
+        ) {
+            let (after, count) = super::reverse_history_window(before, page_size);
+            let expected = usize::try_from((before - 1).max(0)).unwrap_or(0).min(page_size);
+            prop_assert_eq!(count, expected);
+            if count > 0 {
+                // the window ends at `before - 1`
+                prop_assert_eq!(after + i64::try_from(count).unwrap_or(0), before - 1);
+            }
+        }
+    }
+
+    /// Signals for a run of `signals + 2` events, weighted towards histories of
+    /// exactly one and two full pages of 256.
+    fn history_signals() -> impl Strategy<Value = usize> {
+        prop_oneof![0usize..700, Just(254usize), Just(510usize)]
+    }
+
+    /// v1.31.0's page size for a history call, the reference for Properties 2
+    /// and 3 (`service/frontend/workflow_handler.go:909-927 @ v1.31.0`).
+    fn v1_31_page_size(requested: usize) -> usize {
+        if requested == 0 || requested > 256 {
+            256
+        } else {
+            requested
+        }
+    }
+
+    /// Requested page sizes, weighted towards v1.31.0's bounds.
+    fn requested_history_page_size() -> impl Strategy<Value = usize> {
+        prop_oneof![
+            Just(0usize),
+            1usize..300,
+            Just(256usize),
+            Just(257usize),
+            257usize..100_000,
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(100))]
+
+        // Feature: history-pagination, Property 2: Forward pages follow v1.31.0's page size
+        #[test]
+        fn forward_history_pages_follow_the_v1_31_page_size(
+            signals in history_signals(),
+            requested in requested_history_page_size(),
+        ) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            runtime.block_on(async {
+                let (service, _runtime, execution, _run_key, history) =
+                    run_with_signals(signals).await.expect("run");
+                prop_assert_eq!(history.len(), signals + 2);
+                let size = v1_31_page_size(requested);
+                let mut token = Vec::new();
+                let mut read = Vec::new();
+                loop {
+                    let page = service
+                        .get_workflow_execution_history(
+                            &HeaderMap::new(),
+                            history_request(&execution, requested, token),
+                        )
+                        .await
+                        .expect("page");
+                    prop_assert!(page.history.len() <= size);
+                    // A token follows every full page and no short one.
+                    prop_assert_eq!(page.next_page_token.is_empty(), page.history.len() < size);
+                    read.extend(page.history);
+                    if page.next_page_token.is_empty() {
+                        break;
+                    }
+                    token = page.next_page_token;
+                }
+                prop_assert_eq!(read, history);
+                Ok(())
+            })?;
+        }
+
+        // Feature: history-pagination, Property 3: Reverse pages start at the last event
+        #[test]
+        fn reverse_history_pages_start_at_the_last_event(
+            signals in history_signals(),
+            requested in requested_history_page_size(),
+        ) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            runtime.block_on(async {
+                let (service, _runtime, execution, _run_key, history) =
+                    run_with_signals(signals).await.expect("run");
+                prop_assert_eq!(history.len(), signals + 2);
+                let newest_first: Vec<_> = history.iter().rev().cloned().collect();
+                let size = v1_31_page_size(requested);
+                let mut token = Vec::new();
+                let mut read = Vec::new();
+                loop {
+                    let page = service
+                        .get_workflow_execution_history_reverse(
+                            &HeaderMap::new(),
+                            crate::translate::GetWorkflowExecutionHistoryReverseRequest {
+                                namespace: "default".to_string(),
+                                workflow_id: execution.workflow_id.0.clone(),
+                                run_id: execution.run_id.map(|run_id| run_id.0.to_string()),
+                                maximum_page_size: requested,
+                                next_page_token: token,
+                            },
+                        )
+                        .await
+                        .expect("page");
+                    let reaches_first =
+                        page.history.last().is_some_and(|event| event.event_id == 1);
+                    // Every page is full except the one that reaches event 1,
+                    // and only that page leaves the token empty.
+                    if reaches_first {
+                        prop_assert!(page.history.len() <= size);
+                    } else {
+                        prop_assert_eq!(page.history.len(), size);
+                    }
+                    prop_assert_eq!(page.next_page_token.is_empty(), reaches_first);
+                    read.extend(page.history);
+                    if page.next_page_token.is_empty() {
+                        break;
+                    }
+                    token = page.next_page_token;
+                }
+                prop_assert_eq!(read, newest_first);
+                Ok(())
+            })?;
+        }
+    }
+
+    async fn terminate_run(
+        runtime: &TokeiraRuntime<InMemoryStore>,
+        execution: &ExecutionRef,
+    ) -> Result<()> {
+        runtime
+            .terminate_workflow(
+                execution.clone(),
+                tokeira_kernel::TerminateRequest {
+                    reason: "done".to_string(),
+                    details: None,
+                    identity: "history-test".to_string(),
+                    links: Vec::new(),
+                    request: RequestContext {
+                        request_id: RequestId("history-terminate".to_string()),
+                        caller_identity: None,
+                        principal: None,
+                        received_at: OffsetDateTime::now_utc(),
+                    },
+                    now: OffsetDateTime::now_utc(),
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_full_page_ending_at_the_close_event_carries_no_token() -> Result<()> {
+        // 253 signals and the termination make 256 events, so the close event
+        // ends the first full page.
+        let (service, runtime, execution, run_key, _history) = run_with_signals(253).await?;
+        terminate_run(&runtime, &execution).await?;
+        assert_eq!(
+            service.repo.read_history_to_end(run_key, 0).await?.len(),
+            256
+        );
+        for (filter_type, events) in [(1, 256), (2, 1)] {
+            for wait_new_event in [false, true] {
+                let mut request = history_request(&execution, 0, Vec::new());
+                request.history_event_filter_type = filter_type;
+                request.wait_new_event = wait_new_event;
+                let page = service
+                    .get_workflow_execution_history(&HeaderMap::new(), request)
+                    .await?;
+                let case = format!("filter {filter_type}, wait_new_event {wait_new_event}");
+                assert_eq!(page.history.len(), events, "{case}");
+                assert!(
+                    page.history
+                        .last()
+                        .is_some_and(|event| super::is_close_history_event(&event.kind)),
+                    "{case}"
+                );
+                assert!(page.next_page_token.is_empty(), "{case}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn close_event_poll_finds_the_close_event_past_the_first_page() -> Result<()> {
+        let (service, runtime, execution, _run_key, _history) = run_with_signals(300).await?;
+        terminate_run(&runtime, &execution).await?;
+        let mut request = history_request(&execution, 0, Vec::new());
+        request.wait_new_event = true;
+        request.history_event_filter_type = 2;
+        // Without skipping full pages, the poll would wait out its 20 s expiry
+        // once per page before it reached the close event.
+        let page = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            service.get_workflow_execution_history(&HeaderMap::new(), request),
+        )
+        .await
+        .expect("the close-event poll returns without waiting")?;
+        assert_eq!(page.history.len(), 1);
+        assert!(super::is_close_history_event(&page.history[0].kind));
+        assert!(page.next_page_token.is_empty());
+        Ok(())
+    }
+
+    // Feature: history-pagination, Property 4: Single facts come from state or by id
+    #[tokio::test]
+    async fn last_event_id_comes_from_run_state() -> Result<()> {
+        let (service, _runtime, _execution, run_key, history) = run_with_signals(300).await?;
+        let last = history.last().expect("history").event_id;
+        assert_eq!(
+            super::read_last_event_id(service.repo.as_ref(), run_key).await?,
+            last
+        );
+        Ok(())
     }
 }

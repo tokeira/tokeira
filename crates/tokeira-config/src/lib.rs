@@ -2,6 +2,7 @@ pub mod documentation;
 pub mod embedded;
 pub mod loader;
 pub mod overlay;
+pub mod peer;
 pub mod secret;
 pub mod source;
 pub use documentation::{CONFIG_FIELD_CATALOG, ConfigFieldClass, ConfigFieldDocumentation};
@@ -24,8 +25,16 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[derive(clap::Parser, Debug)]
-#[command(name = "tokeirad", disable_version_flag = true)]
+#[command(
+    name = "tokeirad",
+    disable_version_flag = true,
+    args_conflicts_with_subcommands = true
+)]
 pub struct Cli {
+    /// Operator commands that run without starting a server.
+    #[command(subcommand)]
+    pub command: Option<CliCommand>,
+
     /// Configuration locator: a file path, `file:<path>`, or `env:<VAR>`.
     #[arg(long)]
     pub config: Option<String>,
@@ -47,6 +56,72 @@ pub struct Cli {
     pub json: bool,
 }
 
+/// Daemon operator commands; none starts the runtime. Storage maintenance
+/// resolves its explicitly selected connection configuration.
+#[derive(clap::Subcommand, Debug)]
+pub enum CliCommand {
+    /// Inspect and prepare durable storage without activating runtime homes.
+    Storage {
+        /// Explicit storage maintenance operation.
+        #[command(subcommand)]
+        command: StorageCommand,
+    },
+    /// Manage the protected credential shared by controller-managed runtimes.
+    PeerCredential {
+        /// Explicit credential operation.
+        #[command(subcommand)]
+        command: PeerCredentialCommand,
+    },
+}
+
+/// Review-before-action storage maintenance commands.
+#[derive(clap::Subcommand, Debug)]
+pub enum StorageCommand {
+    /// Prepare legacy outbound work during a stopped-cluster cutover.
+    OutboundRecovery {
+        /// Ordinary server configuration locator, used only for its storage connection.
+        #[arg(long)]
+        config: Option<String>,
+        /// Plan is read-only; apply requires the exact reviewed digest.
+        #[command(subcommand)]
+        command: OutboundRecoveryCommand,
+    },
+}
+
+/// Checked legacy preparation. No command starts listeners or acquires a home.
+#[derive(clap::Subcommand, Debug)]
+pub enum OutboundRecoveryCommand {
+    /// Print a bounded JSON inventory, missing evidence and an approval digest.
+    Plan {
+        /// Optional JSON array of original policy or verified child repair evidence.
+        #[arg(long)]
+        repairs: Option<PathBuf>,
+    },
+    /// Apply or resume the exact reviewed inventory with all writers stopped.
+    Apply {
+        /// SHA-256 digest from plan, retained when resuming an interrupted apply.
+        #[arg(long)]
+        plan_digest: String,
+        /// Explicitly assert that every old and current writer process is stopped.
+        #[arg(long, required = true)]
+        confirm_stopped_writers: bool,
+        /// The same JSON repair evidence used to produce the reviewed plan.
+        #[arg(long)]
+        repairs: Option<PathBuf>,
+    },
+}
+
+/// Credential generation is explicit and refuses to replace an existing file.
+#[derive(clap::Subcommand, Debug)]
+pub enum PeerCredentialCommand {
+    /// Create a fresh cluster identity and ES256 key, then print path-only config.
+    Generate {
+        /// New credential file; its parent directory must already exist.
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TokeiraConfig {
@@ -63,6 +138,9 @@ pub struct TokeiraConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InfrastructureConfig {
+    /// Offer-only cluster trust; ignored by startup modes that cannot have peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<peer::PeerConfig>,
     #[serde(default = "default_cluster_name")]
     pub cluster_name: String,
     #[serde(default = "default_region")]
@@ -137,11 +215,16 @@ pub struct DsqlInfraConfig {
     /// Written back by `tkr infra apply --module dsql`.
     #[serde(default)]
     pub rate_limiter_table: Option<String>,
-    /// DynamoDB table name for distributed connection slot leasing.
-    /// Written back by `tkr infra apply --module dsql`.
+    /// No longer used: the DynamoDB table of the connection slot lease DSQL
+    /// nodes used to take. Still accepted so existing configurations load;
+    /// the server ignores the value and warns once at startup that it is set.
     #[serde(default)]
     pub conn_lease_table: Option<String>,
-    /// Explicit schema policy for listener-backed distributed DSQL startup.
+    /// Schema policy for listener-backed distributed DSQL startup. Absent or
+    /// `validate_only`, the node checks the schema without changing it and
+    /// refuses to start on one its release can't run on. `automatic` is
+    /// refused: a distributed node never migrates the schema it shares, which
+    /// `tkr schema setup` does.
     #[serde(default)]
     pub migration_policy: Option<DsqlMigrationPolicy>,
 }
@@ -809,16 +892,21 @@ fn default_endpoint_list_max_page_size() -> usize {
     1000
 }
 
-/// Operator overrides that intentionally diverge from the pinned Temporal
-/// behavioural baseline (`TEMPORAL_SERVER_COMPAT`).
+/// Configured Temporal behavior and explicitly enabled preview features.
 ///
-/// Each flag, when set, turns on a feature that sits *ahead* of the baseline
-/// behavioural claim. They default off so an unconfigured server matches the
-/// baseline exactly; enabling one is a declared deviation that the compatibility
-/// report surfaces rather than hides.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Defaults match the pinned baseline, except where a setting names the
+/// campaign target it follows. Each setting documents whether enabling it
+/// selects supported v1.31.0 behavior or a feature beyond that baseline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompatibilityConfig {
+    /// Enable completion-owned eager activity starts for every namespace.
+    /// On by default, as `system.enableActivityEagerExecution` ships in
+    /// `common/dynamicconfig/constants.go:203-207 @ v1.32.0` (v1.31.0 shipped
+    /// it false, `constants.go:193-197 @ v1.31.0`). Set it to `false` to turn
+    /// eager activity execution off.
+    #[serde(default = "default_true")]
+    pub enable_activity_eager_execution: bool,
     /// Enable standalone (CHASM) activities — the public `*ActivityExecution`
     /// RPCs. Off by default: the baseline (`v1.31.0`) gates them off and answers
     /// `UNIMPLEMENTED` (`chasm/lib/activity/frontend.go @ v1.31.0`). When `true`,
@@ -831,6 +919,17 @@ pub struct CompatibilityConfig {
     /// `enable_standalone_activities` to be enabled.
     #[serde(default)]
     pub enable_standalone_activity_callbacks: bool,
+}
+
+impl Default for CompatibilityConfig {
+    /// The same values an empty `[policy.compatibility]` table deserializes to.
+    fn default() -> Self {
+        Self {
+            enable_activity_eager_execution: true,
+            enable_standalone_activities: false,
+            enable_standalone_activity_callbacks: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -917,6 +1016,7 @@ pub enum ValidationError {
 impl Default for InfrastructureConfig {
     fn default() -> Self {
         Self {
+            peer: None,
             cluster_name: default_cluster_name(),
             region: default_region(),
             storage: ConfigStorageKind::InMemory,
@@ -1127,8 +1227,11 @@ impl TokeiraConfig {
 
     pub fn apply_storage_defaults(&mut self) {
         if self.infrastructure.storage == ConfigStorageKind::Dsql {
-            if self.infrastructure.placement.shard_count == default_placement_shard_count() {
+            if self.infrastructure.placement.shard_count == default_placement_shard_count()
+                && self.infrastructure.placement.bundle_count == default_placement_bundle_count()
+            {
                 self.infrastructure.placement.shard_count = 32;
+                self.infrastructure.placement.bundle_count = 32;
             }
             if self.infrastructure.placement.partition_count == default_placement_partition_count()
             {
@@ -1394,6 +1497,19 @@ impl TokeiraConfig {
                 message: "must be positive".to_string(),
             });
         }
+        // Runtime storage and membership currently use these counts for the same
+        // execution-home hash. Accepting different values would route a request to
+        // a different owner from the one holding its durable state. Changing the
+        // hash of existing placements requires an explicit migration.
+        if placement.shard_count != placement.bundle_count {
+            errors.push(ValidationError::Field {
+                field: "infrastructure.placement".to_string(),
+                message: format!(
+                    "shard_count ({}) must equal bundle_count ({}) for workflow dispatch; preserve the existing durable placement count when configuring matching values; automatic repartitioning is not supported",
+                    placement.shard_count, placement.bundle_count,
+                ),
+            });
+        }
         if placement.partition_count == 0 {
             errors.push(ValidationError::Field {
                 field: "infrastructure.placement.partition_count".to_string(),
@@ -1623,6 +1739,81 @@ mod tests {
     use std::{path::PathBuf, sync::Mutex};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn eager_activity_policy_defaults_on_and_round_trips() {
+        let default = TokeiraConfig::default();
+        assert!(default.policy.compatibility.enable_activity_eager_execution);
+        let omitted: CompatibilityConfig = toml::from_str("").unwrap();
+        assert_eq!(omitted, CompatibilityConfig::default());
+        let mut disabled = default;
+        disabled
+            .policy
+            .compatibility
+            .enable_activity_eager_execution = false;
+        let parsed: TokeiraConfig = toml::from_str(&disabled.to_toml().unwrap()).unwrap();
+        assert!(!parsed.policy.compatibility.enable_activity_eager_execution);
+        assert_eq!(disabled, parsed);
+    }
+
+    #[test]
+    fn outbound_storage_cli_requires_review_digest_and_stopped_writer_confirmation() {
+        let prefix = [
+            "tokeirad",
+            "storage",
+            "outbound-recovery",
+            "--config",
+            "file:maintenance.toml",
+        ];
+        let plan = Cli::try_parse_from(prefix.into_iter().chain(["plan"])).unwrap();
+        assert!(matches!(
+            plan.command,
+            Some(CliCommand::Storage {
+                command: StorageCommand::OutboundRecovery {
+                    config: Some(_),
+                    command: OutboundRecoveryCommand::Plan { repairs: None }
+                }
+            })
+        ));
+        assert!(
+            Cli::try_parse_from(
+                prefix
+                    .into_iter()
+                    .chain(["apply", "--plan-digest", "digest"])
+            )
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(
+                prefix
+                    .into_iter()
+                    .chain(["apply", "--confirm-stopped-writers"])
+            )
+            .is_err()
+        );
+        let apply = Cli::try_parse_from(prefix.into_iter().chain([
+            "apply",
+            "--plan-digest",
+            "digest",
+            "--confirm-stopped-writers",
+            "--repairs",
+            "repairs.json",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            apply.command,
+            Some(CliCommand::Storage {
+                command: StorageCommand::OutboundRecovery {
+                    command: OutboundRecoveryCommand::Apply {
+                        confirm_stopped_writers: true,
+                        repairs: Some(_),
+                        ..
+                    },
+                    ..
+                }
+            })
+        ));
+    }
 
     #[test]
     fn standalone_callbacks_require_standalone_activities() {
@@ -2025,6 +2216,73 @@ mod tests {
         let encoded = config.to_toml().unwrap();
         let decoded: TokeiraConfig = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded, config);
+    }
+
+    #[test]
+    fn placement_counts_must_match_for_every_storage_and_membership_mode() {
+        for storage in [ConfigStorageKind::InMemory, ConfigStorageKind::Dsql] {
+            for controller_endpoint in [None, Some("http://127.0.0.1:7240".to_string())] {
+                let mut config = TokeiraConfig::default();
+                config.infrastructure.storage = storage.clone();
+                config.infrastructure.dsql.endpoint = Some("test.invalid".to_string());
+                config.infrastructure.placement.controller_endpoint = controller_endpoint;
+                for (shards, bundles) in [(8, 4), (4, 8)] {
+                    config.infrastructure.placement.shard_count = shards;
+                    config.infrastructure.placement.bundle_count = bundles;
+                    let error = config.validate().unwrap_err().to_string();
+                    assert!(error.contains("infrastructure.placement"), "{error}");
+                    assert!(
+                        error.contains(&format!("shard_count ({shards})")),
+                        "{error}"
+                    );
+                    assert!(
+                        error.contains(&format!("bundle_count ({bundles})")),
+                        "{error}"
+                    );
+                    assert!(
+                        error.contains("preserve the existing durable placement count"),
+                        "{error}"
+                    );
+                    assert!(
+                        error.contains("automatic repartitioning is not supported"),
+                        "{error}"
+                    );
+                }
+                config.infrastructure.placement.shard_count = 8;
+                config.infrastructure.placement.bundle_count = 8;
+                config.validate().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn dsql_defaults_have_matching_counts_and_preserve_explicit_mismatches() {
+        let mut config = TokeiraConfig::default();
+        config.infrastructure.storage = ConfigStorageKind::Dsql;
+        config.infrastructure.dsql.endpoint = Some("test.invalid".to_string());
+        config.apply_storage_defaults();
+        assert_eq!(config.infrastructure.placement.shard_count, 32);
+        assert_eq!(config.infrastructure.placement.bundle_count, 32);
+        config.validate().unwrap();
+        for (shards, bundles) in [(32, 1), (1, 32), (8, 4)] {
+            config.infrastructure.placement.shard_count = shards;
+            config.infrastructure.placement.bundle_count = bundles;
+            config.apply_storage_defaults();
+            assert_eq!(
+                (
+                    config.infrastructure.placement.shard_count,
+                    config.infrastructure.placement.bundle_count
+                ),
+                (shards, bundles)
+            );
+            assert!(
+                config
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("must equal")
+            );
+        }
     }
 
     #[test]
@@ -2493,6 +2751,7 @@ mod tests {
                     worker_compute_enabled,
                 )| TokeiraConfig {
                     infrastructure: InfrastructureConfig {
+                        peer: None,
                         storage: ConfigStorageKind::InMemory,
                         cluster_name,
                         region,

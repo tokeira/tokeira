@@ -10,6 +10,7 @@ use tokeira_types::{
 use crate::{
     command::WorkflowIdReusePolicy,
     event::HistoryEvent,
+    limits::RunGrowthLimits,
     state::{ActivityState, CompletionCallback, Priority, TimerState, WorkflowState},
 };
 
@@ -21,6 +22,10 @@ use crate::{
 /// faithful implementation of the architecture docs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Transition {
+    /// Completion timed out its heartbeat chain. The runtime may expose the
+    /// corresponding error only after this transition commits; even a transient
+    /// timeout with no history event carries this result.
+    pub workflow_task_heartbeat_timed_out: bool,
     /// The `TransitionSeq` that was current when the kernel
     /// began processing. Storage uses this as an optimistic
     /// concurrency fence.
@@ -45,6 +50,14 @@ pub struct Transition {
     /// Side-effect dispatch operations (task enqueue, child
     /// start, external signal, etc.).
     pub dispatch_ops: SmallVec<[DispatchOp; 4]>,
+    /// How many of `history_events`, at its end, Temporal v1.31.0 numbers only
+    /// when it finishes the write, after its growth checks. The history count
+    /// check leaves them out (`run-growth-limits` criterion 2.2).
+    pub events_numbered_at_close: u32,
+    /// The limits a store checks this commit's growth against. The kernel
+    /// leaves them empty and the runtime sets them before it commits; a commit
+    /// without them isn't checked (`run-growth-limits`).
+    pub growth_limits: Option<RunGrowthLimits>,
 }
 
 impl Transition {
@@ -151,10 +164,12 @@ pub enum DispatchOp {
     },
     /// Place an activity task on the task queue for a worker
     /// to pick up.
+    ///
+    /// It carries no input or header: a start reads them from the activity's
+    /// ActivityTaskScheduled event (`activity-inputs-from-history`).
     EnqueueActivityTask {
         queue: QueueKey,
         activity_id: String,
-        input: Payloads,
         schedule_event_id: i64,
         attempt: u32,
         /// Worker Deployment routing revision captured when the activity was enqueued.

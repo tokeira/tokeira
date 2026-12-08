@@ -158,6 +158,8 @@ pub mod request_id;
 pub mod routing;
 pub mod routing_cache;
 pub mod scoped_worker_session;
+#[cfg(any(test, feature = "test-support"))]
+pub mod store_hooks;
 mod task_token;
 pub mod translate;
 mod worker_inventory;

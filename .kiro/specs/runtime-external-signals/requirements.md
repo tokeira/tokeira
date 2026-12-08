@@ -35,8 +35,8 @@ The authoritative specifications are [010-history-as-authority](../../../docs/ar
 - **DispatchPublisher**: The trait responsible for publishing dispatch ops from committed transitions. The `RuntimeDispatchPublisher` implements this trait and routes ops to the appropriate subsystem.
 - **DispatchOp_SignalExternalWorkflow**: A dispatch op emitted by the kernel when a workflow task completion includes a `WorkflowCommand::SignalExternalWorkflowExecution`. Carries `target_workflow_id`, optional `target_run_id`, `signal_name`, and `input`.
 - **DispatchOp_RequestCancelExternalWorkflow**: A dispatch op emitted by the kernel when a workflow task completion includes a `WorkflowCommand::RequestCancelExternalWorkflowExecution`. Carries `target_workflow_id` and optional `target_run_id`.
-- **ExternalSignalResolved**: A kernel command (`Command::ExternalSignalResolved`) delivered to the originating run after the runtime attempts to deliver the signal. Contains `ExternalSignalResult::Signaled` or `ExternalSignalResult::Failed { cause }`.
-- **ExternalCancelResolved**: A kernel command (`Command::ExternalCancelResolved`) delivered to the originating run after the runtime attempts to deliver the cancel. Contains `ExternalCancelResult::CancelRequested` or `ExternalCancelResult::Failed { cause }`.
+- **ExternalSignalResolved**: A kernel command (`Command::ExternalSignalResolved`) delivered to the originating run after the runtime attempts to deliver the signal. Contains `ExternalSignalResult::Signaled` or `ExternalSignalResult::Failed { cause }`. It also carries the target namespace's name as the runtime's namespace resolver gives it for the target namespace id, or none; the resolving event records that name when the command named no namespace.
+- **ExternalCancelResolved**: A kernel command (`Command::ExternalCancelResolved`) delivered to the originating run after the runtime attempts to deliver the cancel. Contains `ExternalCancelResult::CancelRequested` or `ExternalCancelResult::Failed { cause }`. It also carries the target namespace's name as the runtime's namespace resolver gives it for the target namespace id, or none; the resolving event records that name when the command named no namespace.
 - **PendingExternalSignal**: Kernel state tracking an in-flight signal to an external workflow in the originator's `WorkflowState.pending_external_signals` map. Keyed by `initiated_event_id`.
 - **PendingExternalCancel**: Kernel state tracking an in-flight cancel request to an external workflow in the originator's `WorkflowState.pending_external_cancels` map. Keyed by `initiated_event_id`.
 - **Originator_Run_Key**: The `RunKey` of the workflow run that initiated the external signal or cancel. Required by the runtime to deliver `ExternalSignalResolved` or `ExternalCancelResolved` commands back to the originator.
@@ -85,7 +85,7 @@ The authoritative specifications are [010-history-as-authority](../../../docs/ar
 
 1. THE `WorkflowCommand::SignalExternalWorkflowExecution` variant SHALL be extended with a `target_namespace_id: NamespaceId` field identifying the namespace of the target workflow.
 2. THE `WorkflowCommand::RequestCancelExternalWorkflowExecution` variant SHALL be extended with a `target_namespace_id: NamespaceId` field identifying the namespace of the target workflow.
-3. THE kernel's `apply_workflow_command` SHALL propagate `target_namespace_id` from the workflow command into the `DispatchOp::SignalExternalWorkflow` and `DispatchOp::RequestCancelExternalWorkflow` dispatch ops as the `namespace_id` field used for target resolution.
+3. THE kernel's `apply_workflow_command` SHALL propagate the target namespace id into the `DispatchOp::SignalExternalWorkflow` and `DispatchOp::RequestCancelExternalWorkflow` dispatch ops as the `namespace_id` field used for target resolution: the workflow command's `target_namespace_id`, or, WHEN that is the nil id because the command named no namespace, the workflow's own namespace id (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:870-881, 1155-1168 @ v1.31.0`).
 4. WHEN a `DispatchOp::SignalExternalWorkflow` or `DispatchOp::RequestCancelExternalWorkflow` targets a workflow in a different namespace, THE Runtime SHALL resolve the target execution in the target namespace by passing the dispatch op's `namespace_id` to `resolve_execution`.
 5. THE Runtime SHALL use the same `resolve_execution` mechanism regardless of whether the target is in the same or a different namespace.
 
@@ -103,8 +103,8 @@ The authoritative specifications are [010-history-as-authority](../../../docs/ar
 4. THE `DispatchOp::RequestCancelExternalWorkflow` variant SHALL carry `originator_run_key: RunKey` identifying the run that initiated the cancel.
 5. THE `DispatchOp::RequestCancelExternalWorkflow` variant SHALL carry `namespace_id: NamespaceId` identifying the namespace of the target workflow for execution resolution.
 6. THE `DispatchOp::RequestCancelExternalWorkflow` variant SHALL carry `initiated_event_id: i64` matching the event ID of the `RequestCancelExternalWorkflowExecutionInitiated` history event, so the resolution command can reference the correct pending entry.
-7. THE kernel's `apply_workflow_command` for `SignalExternalWorkflowExecution` SHALL populate `originator_run_key` from `builder.state.run_key`, `namespace_id` from the workflow command's `target_namespace_id`, and `initiated_event_id` from the emitted event ID.
-8. THE kernel's `apply_workflow_command` for `RequestCancelExternalWorkflowExecution` SHALL populate `originator_run_key` from `builder.state.run_key`, `namespace_id` from the workflow command's `target_namespace_id`, and `initiated_event_id` from the emitted event ID.
+7. THE kernel's `apply_workflow_command` for `SignalExternalWorkflowExecution` SHALL populate `originator_run_key` from `builder.state.run_key`, `namespace_id` from the target namespace id of criterion 3.3, and `initiated_event_id` from the emitted event ID.
+8. THE kernel's `apply_workflow_command` for `RequestCancelExternalWorkflowExecution` SHALL populate `originator_run_key` from `builder.state.run_key`, `namespace_id` from the target namespace id of criterion 3.3, and `initiated_event_id` from the emitted event ID.
 
 ---
 
@@ -128,7 +128,10 @@ The authoritative specifications are [010-history-as-authority](../../../docs/ar
 
 1. IF `resolve_execution` encounters a transient error (storage unavailable), THEN THE Runtime SHALL deliver a `Command::ExternalSignalResolved` or `Command::ExternalCancelResolved` with a `Failed` result to the originating run.
 2. IF the `Command::Signal` or `Command::Cancel` submission to the target run encounters a transient error (lane channel closed, OCC exhaustion), THEN THE Runtime SHALL deliver a resolution with a `Failed` result to the originating run.
-3. THE Runtime SHALL process external signal and cancel dispatch ops asynchronously (via `tokio::spawn`); failure in one dispatch SHALL NOT block processing of other dispatch ops in the same batch.
+3. THE Runtime SHALL process committed external signal/cancel obligations through
+bounded, independently scheduled owned attempts; failure in one attempt SHALL NOT
+prevent unrelated progress. Eligibility, original request identity and confirmation
+survive restart under [outbound recovery](../outbound-dispatch-recovery/bugfix.md).
 4. IF the resolution delivery to the originator fails, THEN THE Runtime SHALL log the failure at warn level and continue processing remaining dispatch ops.
 
 ---

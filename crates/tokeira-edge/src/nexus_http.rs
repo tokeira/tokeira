@@ -25,6 +25,7 @@ use time::{Duration, OffsetDateTime};
 use tokeira_auth::{
     Access, Authorizer, AuthzDecision, CallClassification, CallTarget, ClaimMapper, Scope,
 };
+use tokeira_clock::{Clock, system_clock};
 use tokeira_proto::{
     conversions::common::payload_to_domain,
     public::temporal::api::{
@@ -126,8 +127,9 @@ pub(crate) enum NexusHttpWorkerOutcome {
 /// This registry is deliberately edge-owned and ephemeral. Dropping a caller
 /// removes only its waiter; it creates no durable workflow state and cannot
 /// complete an operation.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct NexusHttpWaiterRegistry {
+    identities: Arc<dyn tokeira_types::IdentitySource>,
     inner: Arc<Mutex<HashMap<String, oneshot::Sender<NexusHttpWorkerOutcome>>>>,
 }
 
@@ -139,9 +141,27 @@ impl std::fmt::Debug for NexusHttpWaiterRegistry {
     }
 }
 
+impl Default for NexusHttpWaiterRegistry {
+    fn default() -> Self {
+        Self {
+            inner: Arc::default(),
+            identities: Arc::new(tokeira_types::RandomIdentities),
+        }
+    }
+}
+
 impl NexusHttpWaiterRegistry {
+    /// Share opaque HTTP correlation IDs with this stack's allocation source.
+    pub fn with_identity_source(
+        mut self,
+        identities: Arc<dyn tokeira_types::IdentitySource>,
+    ) -> Self {
+        self.identities = identities;
+        self
+    }
+
     pub(crate) fn register(&self) -> NexusHttpWaiter {
-        let waiter_id = uuid::Uuid::new_v4().to_string();
+        let waiter_id = self.identities.next_uuid().to_string();
         let (sender, receiver) = oneshot::channel();
         self.lock().insert(waiter_id.clone(), sender);
         NexusHttpWaiter {
@@ -401,6 +421,9 @@ pub struct NexusHttpHandler {
     broker: NexusTaskBroker,
     waiters: NexusHttpWaiterRegistry,
     authorizer: Arc<dyn NexusHttpAuthorizer>,
+    /// Stamps each request's dispatch deadline and judges the wait for it; the
+    /// runtime's clock, which also judges the deadline at the worker.
+    clock: Arc<dyn Clock>,
 }
 
 impl std::fmt::Debug for NexusHttpHandler {
@@ -427,7 +450,15 @@ impl NexusHttpHandler {
             broker,
             waiters,
             authorizer,
+            clock: system_clock(),
         }
+    }
+
+    /// Read the time from `clock` instead of the system clock. Pass the
+    /// runtime's clock.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Whether `path` belongs to a caller-facing Nexus route rather than tonic.
@@ -446,7 +477,7 @@ impl NexusHttpHandler {
     /// Process one caller-facing Nexus HTTP request through the complete
     /// v1.31.0 admission, dispatch, and response lifecycle.
     pub async fn handle(&self, request: NexusHttpRequest) -> NexusHttpResponse {
-        let request_started = OffsetDateTime::now_utc();
+        let request_started = self.clock.now();
         let metric_started = Instant::now();
 
         let preprocessed = match self.preprocess(&request.path).await {
@@ -609,7 +640,7 @@ impl NexusHttpHandler {
         let dispatch_deadline = dispatch_deadline(
             request_started,
             operation.request_timeout(),
-            OffsetDateTime::now_utc(),
+            self.clock.now(),
         );
         worker_request.dispatch_deadline = dispatch_deadline;
         let mut waiter = self.waiters.register();
@@ -622,7 +653,7 @@ impl NexusHttpHandler {
                 NexusTaskRequest::Http(worker_request),
             )
             .await;
-        let wait_for = (dispatch_deadline - OffsetDateTime::now_utc())
+        let wait_for = (dispatch_deadline - self.clock.now())
             .max(Duration::ZERO)
             .try_into()
             .unwrap_or(StdDuration::ZERO);
@@ -722,12 +753,7 @@ impl NexusHttpHandler {
 }
 
 fn namespace_id(namespace: &ResolvedNamespace) -> NamespaceId {
-    namespace
-        .namespace_id
-        .as_deref()
-        .and_then(|value| uuid::Uuid::parse_str(value).ok())
-        .map(NamespaceId)
-        .unwrap_or_else(|| crate::translate::to_internal::namespace_id_for(&namespace.name))
+    namespace.namespace_id
 }
 
 fn raw_segments(path: &str) -> Vec<String> {
@@ -2244,7 +2270,7 @@ mod tests {
             };
             let target = ResolvedTarget {
                 namespace: "default".to_owned(),
-                namespace_id: crate::translate::to_internal::namespace_id_for("default"),
+                namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
                 task_queue: "queue".to_owned(),
                 endpoint_name: None,
                 api_name: NAMESPACE_API,
@@ -2296,7 +2322,7 @@ mod tests {
     async fn authentication_failure_uses_nexus_unauthenticated_shape() {
         let namespaces = Arc::new(InMemoryNamespaceCache::new());
         namespaces
-            .insert(ResolvedNamespace::active("default"))
+            .insert(ResolvedNamespace::default())
             .await
             .expect("namespace");
         let handler = NexusHttpHandler::new(
@@ -2612,7 +2638,7 @@ mod tests {
             runtime.block_on(async move {
                 let namespaces = Arc::new(InMemoryNamespaceCache::new());
                 namespaces
-                    .insert(ResolvedNamespace::active("default"))
+                    .insert(ResolvedNamespace::default())
                     .await
                     .expect("namespace");
                 let broker = NexusTaskBroker::default();
@@ -2655,7 +2681,7 @@ mod tests {
                 prop_assert!(
                     broker
                         .poll(
-                            crate::translate::to_internal::namespace_id_for("default"),
+                            tokeira_types::DEFAULT_NAMESPACE_ID,
                             TaskQueueName("queue".to_owned()),
                             tokio::time::Duration::ZERO,
                         )

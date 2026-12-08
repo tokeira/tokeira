@@ -6,11 +6,9 @@
 //! runtime-in-memory timers, mirroring v1.31.0's `memoryScheduledQueue`
 //! (`service/history/queues/speculative_workflow_task_timeout_queue.go` +
 //! `tasks.WorkflowTaskTimeoutTask{InMemory:true}` @ v1.31.0; spec speculative-wft
-//! R.2). Unlike the coarse [`crate::wft_timeout`] sweep (which polls on a fixed
-//! interval and is fine for durable, long-timeout tasks), speculative timeouts
-//! must fire at the *exact* deadline: the corpus polls only ~100 ms after a 1 s
-//! start-to-close / 5 s schedule-to-start deadline and asserts the timeout has
-//! already fired, which a 1 s sweep cannot guarantee.
+//! R.2). The [`crate::wft_timeout`] scanner also wakes at active tracked deadlines;
+//! these per-task timers retain speculative-task replacement and cancellation
+//! independently of its bounded per-shard scans.
 //!
 //! Each timer is a per-run `tokio` task that sleeps until the deadline and then
 //! submits `Command::WorkflowTaskTimedOut` on the run's lane. The kernel fences
@@ -28,6 +26,7 @@ use std::{
 };
 
 use time::OffsetDateTime;
+use tokeira_clock::Clock;
 use tokeira_kernel::{Command, WorkflowTaskTimedOutRequest, WorkflowTaskTimeoutType};
 use tokeira_types::{LogicalTaskSeq, RunKey, ShardId};
 use tokio_util::sync::CancellationToken;
@@ -54,15 +53,32 @@ pub struct SpeculativeTimerSet {
     /// and populated by the time any timer actually fires.
     lanes: Arc<Mutex<Vec<LaneHandle>>>,
     lane_count: usize,
+    /// The clock the speculative deadlines were stamped with.
+    clock: Arc<dyn Clock>,
+    shutdown: Option<crate::RuntimeShutdownHandle>,
 }
 
 impl SpeculativeTimerSet {
-    pub fn new(lanes: Arc<Mutex<Vec<LaneHandle>>>, lane_count: usize) -> Self {
+    pub fn new(
+        lanes: Arc<Mutex<Vec<LaneHandle>>>,
+        lane_count: usize,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
             lanes,
             lane_count,
+            clock,
+            shutdown: None,
         }
+    }
+
+    /// Attach the stack owner so fixture shutdown also joins precise deadlines.
+    pub(crate) fn with_owner(mut self, shutdown: crate::RuntimeShutdownHandle) -> Self {
+        if shutdown.is_manual() {
+            self.shutdown = Some(shutdown);
+        }
+        self
     }
 
     /// Arm (or re-arm) the precise timer for a run's speculative task, replacing
@@ -83,14 +99,16 @@ impl SpeculativeTimerSet {
         let task_cancel = cancel.clone();
         let lanes = self.lanes.clone();
         let lane_count = self.lane_count;
-        tokio::spawn(async move {
-            let remaining = deadline - OffsetDateTime::now_utc();
-            let sleep = std::time::Duration::from_nanos(
-                remaining.whole_nanoseconds().clamp(0, i64::MAX as i128) as u64,
-            );
-            tokio::select! {
+        let clock = self.clock.clone();
+        #[cfg(feature = "test-support")]
+        let scheduled = self
+            .shutdown
+            .as_ref()
+            .is_some_and(|owner| owner.is_scheduled());
+        let task = async move {
+            crate::scheduled_select::scheduled_select! { scheduled;
                 _ = task_cancel.cancelled() => return,
-                _ = tokio::time::sleep(sleep) => {}
+                _ = crate::deadline::sleep_until(clock.as_ref(), deadline) => {}
             }
             let timeout_type = match kind {
                 WftTimeoutKind::StartToClose => WorkflowTaskTimeoutType::StartToClose,
@@ -118,11 +136,16 @@ impl SpeculativeTimerSet {
                         logical_seq,
                         started_event_id,
                         timeout_type,
-                        now: OffsetDateTime::now_utc(),
+                        now: clock.now(),
                     }),
                 )
                 .await;
-        });
+        };
+        if let Some(shutdown) = &self.shutdown {
+            let _timer = shutdown.spawn(task);
+        } else {
+            tokio::spawn(task);
+        }
         if let Some(prev) = self
             .inner
             .lock()

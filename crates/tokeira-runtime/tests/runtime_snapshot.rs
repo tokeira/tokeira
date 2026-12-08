@@ -14,9 +14,9 @@ use proptest::prelude::*;
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{StartRequest, WorkflowCommand, WorkflowTaskCompletedRequest};
 use tokeira_runtime::{
-    ActivityTimeoutScannerConfig, BacklogConfig, LaneConfig, NexusCompletionDeps,
-    NexusEndpointRegistry, NexusTimeoutScannerConfig, NoopNexusHttpClient, TimerScannerConfig,
-    TokeiraRuntime, WorkflowTimeoutScannerConfig,
+    ActivityTimeoutScannerConfig, LaneConfig, NexusCompletionDeps, NexusEndpointRegistry,
+    NexusTimeoutScannerConfig, NoopNexusHttpClient, TimerScannerConfig, TokeiraRuntime,
+    WorkflowTimeoutScannerConfig,
 };
 use tokeira_storage::{CommitResult, InMemoryStore, RunRepository};
 use tokeira_types::{
@@ -43,7 +43,6 @@ fn seeding_runtime(store: Arc<InMemoryStore>) -> TokeiraRuntime<InMemoryStore> {
             max_timers_per_scan: 100,
         },
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     )
 }
 
@@ -57,7 +56,6 @@ fn recovering_runtime(store: Arc<InMemoryStore>) -> TokeiraRuntime<InMemoryStore
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
         ActivityTimeoutScannerConfig::default(),
         NexusTimeoutScannerConfig::default(),
         NexusEndpointRegistry::default(),
@@ -291,6 +289,7 @@ async fn assert_recovery_equivalence(
 ) -> Result<()> {
     let snapshot = store.snapshot().await?;
     let restored = Arc::new(InMemoryStore::from_snapshot(&snapshot)?);
+    tokeira_storage::prepare_execution_placement(restored.as_ref()).await?;
 
     let original_runs = store.list_runs_for_namespace(namespace_id).await?;
     let restored_runs = restored.list_runs_for_namespace(namespace_id).await?;
@@ -368,6 +367,7 @@ async fn past_due_start_delay_fires_immediately_after_restore() -> Result<()> {
 
     let snapshot = store.snapshot().await?;
     let restored = Arc::new(InMemoryStore::from_snapshot(&snapshot)?);
+    tokeira_storage::prepare_execution_placement(restored.as_ref()).await?;
     let restarted = recovering_runtime(restored);
     restarted.acquire_shard(ShardId(0)).await?;
 
@@ -425,6 +425,7 @@ async fn scheduled_activity_recovers_identically_from_restored_store() -> Result
                 input: Payloads(vec![Payload::new(b"input".to_vec())]),
                 header: None,
                 request_eager_execution: false,
+                use_workflow_build_id: false,
                 retry_policy: None,
                 deployment: None,
                 build_id: None,
@@ -434,16 +435,21 @@ async fn scheduled_activity_recovers_identically_from_restored_store() -> Result
                 heartbeat_timeout: Some(Duration::seconds(20)),
                 priority: None,
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
             now,
+            command_sizes: Vec::new(),
         })
         .await?;
 
     let snapshot = store.snapshot().await?;
     let restored = Arc::new(InMemoryStore::from_snapshot(&snapshot)?);
+    tokeira_storage::prepare_execution_placement(restored.as_ref()).await?;
 
     let mut recovered = Vec::new();
     for candidate in [store, restored] {

@@ -20,6 +20,7 @@ fn capability_literals_match_policy_table() {
                 deleted: false,
                 description: String::new(),
                 owner_email: String::new(),
+                data: BTreeMap::new(),
                 cluster_name: "local".to_string(),
                 custom_search_attribute_aliases: BTreeMap::new(),
                 retention: time::Duration::days(1),

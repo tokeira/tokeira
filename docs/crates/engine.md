@@ -39,6 +39,7 @@ semantics.
 | `TokeiradHandle` | Listener-backed in-memory server handle used by integration hosts |
 | `run_from_cli` | Production daemon bootstrap from the shared CLI/config contracts |
 | `Engine::builder` / `EngineBuilder` | CHASM extension registration: `library`, `side_effect_executor`, `clock`, `build` |
+| `NodeBuilder` | A `tokeirad` node that also serves extension libraries: `library`, `side_effect_executor`, `run`, `run_from_cli` |
 | `Engine::chasm::<C>` | Typed handle on a registered root component: start, update, read, and `reference` by business id |
 | `Engine::chasm_visibility::<C>` | Read-only projected list/count for a registered root and namespace |
 | `tokeira_engine::chasm` | Everything an extension library names — the component and task contracts, the `Component` derive, `namespace_id_for` — so it depends on `tokeira-engine` alone |
@@ -57,6 +58,15 @@ identity fails the build; a duplicate executor task type fails the build; and
 storage holding unknown archetypes, incompatible attribute declarations or
 unserviceable outboxes is refused rather than served. Executors all register
 before persisted effects are rebuilt.
+
+An application can serve its components from `tokeirad` nodes instead, building
+its own binary around `NodeBuilder` in place of `tokeirad`'s. The builder takes
+the same libraries and executors; `run()` parses the command line and starts,
+serves and drains exactly as `tokeirad` does, in memory or on DSQL, under
+controller-managed placement too. The same checks run before admission, so every
+node of a cluster registers the same libraries: a node refuses a store holding a
+component it doesn't register. Rolling upgrades that change the libraries aren't
+covered yet, so stop every node before starting a build whose libraries differ.
 
 `Engine::chasm::<C>()` then returns a typed handle on a registered root
 component, in the same process as the caller — no client, no workflow start, and
@@ -78,7 +88,8 @@ path, a library reaching it through the engine declares
 `#[chasm(fqn = "...", crate = "::tokeira_engine::chasm")]`. The module's
 rustdoc states the wire encodings on the activity boundary: a staged
 `StartActivityTask` carries protobuf-encoded `temporal.api.common.v1`
-`Payloads`, `Header` and `RetryPolicy`, and a `TaskOutcome` delivered for an
+`Payloads`, `Header`, `RetryPolicy` and `SearchAttributes`, plus
+`temporal.api.sdk.v1.UserMetadata`, and a `TaskOutcome` delivered for an
 activity carries `Payloads` or a `temporal.api.failure.v1.Failure`. The engine's
 own compile check (`tests/chasm_embedder.rs`) is the model: a root component
 derived through the re-export, its library, one pure task, one side-effect task
@@ -111,9 +122,12 @@ snapshot restart support.
 `EngineBuilder::clock` sets the CHASM plane's nanosecond time source. It is the
 plane's definitive clock: transitions, pure deadlines, delayed dispatch, callback
 registration and sweeper passes all read it, which is what makes a simulated
-clock usable in tests. Workflow time is unchanged, and two real-time uses are
+clock usable in tests. Workflow time is unchanged, and two uses outside it are
 sanctioned and named in the spec — a component long poll's transport deadline,
-and the task-token provenance lifetime that storage enforces on real time.
+and the task-token provenance lifetime that storage enforces on the node's
+clock. Without `EngineBuilder::clock`, the plane reads the node's clock (see
+[tokeira-clock](clock.md)): the host's in production, or the one a harness
+passes to `TokeiradHandle::start_in_memory_with_transport`.
 
 ## Contracts
 
@@ -125,6 +139,12 @@ and the task-token provenance lifetime that storage enforces on real time.
   engine shutdown stops attached listeners before its own drain.
 - `Engine::start_with_embedded_config()` is the explicit boundary for managed
   or existing Aurora DSQL storage; durable modes do not silently downgrade.
+- A failed embedded start returns `EmbeddedEngineStartError`, which is
+  non-exhaustive. It names an owner or schema-migration lease another process
+  holds, with the holder and expiry; a migration the validate-only policy
+  requires; an incompatible schema; an expired owner's quiescence that would
+  outlast the startup budget; and a spent startup budget. Any other failure
+  returns `Phase` and logs its outermost cause once at error level, redacted.
 - Endpoint clones reject new calls after engine shutdown.
 - Graceful shutdown coordinates admission, runtime tasks, leases, ownership,
   connections, and any configured final in-memory snapshot.

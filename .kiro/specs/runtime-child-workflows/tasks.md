@@ -80,7 +80,7 @@ Wire the runtime's `DispatchPublisher` to handle the three child workflow dispat
 
 - [x] 5. Implement `StartChildWorkflow` dispatch handling in publisher
   - [x] 5.1 Implement the `StartChildWorkflow` match arm in `RuntimeDispatchPublisher::publish`
-    - Construct a `StartRequest` for the child with: fresh `RunKey::new()` and `RunId::new()`, fields from the dispatch op (`namespace_id`, `child_workflow_id` as `workflow_id`, `workflow_type`, `task_queue`, `input`), `parent_run_key: Some(parent_run_key)`, `parent_workflow_id: Some(parent_workflow_id)`, `workflow_task_timeout: Duration::seconds(10)`, defaults for `memo`, `search_attributes`, `retry_policy` (None), `workflow_execution_timeout` (None), `workflow_run_timeout` (None), `attempt: 1`, `continued_execution_run_id: None`, `first_execution_run_id: None`
+    - Construct a `StartRequest` for the child with: fresh `RunKey::new()` and `RunId::new()`, fields from the dispatch op (`namespace_id`, `child_workflow_id` as `workflow_id`, `workflow_type`, `task_queue`, `input`), `parent_run_key: Some(parent_run_key)`, `parent_workflow_id: Some(parent_workflow_id)`, `workflow_task_timeout: Duration::seconds(10)`, the defaulted command `retry_policy` (or `None` when absent), defaults for `memo`, `search_attributes`, `workflow_execution_timeout` (None), `workflow_run_timeout` (None), `attempt: 1`, `continued_execution_run_id: None`, `first_execution_run_id: None`
     - Submit `Command::Start` to the child's lane via `self.pick_lane(child_run_key).submit(...)`
     - On `CommitResult::Applied`: build `ChildStartResult::Started { child_run_id, workflow_type }`
     - On `CommitResult::Conflict` or `Err`: build `ChildStartResult::Failed { cause }` with error description
@@ -93,7 +93,7 @@ Wire the runtime's `DispatchPublisher` to handle the three child workflow dispat
     - **Property 1: Child StartRequest construction**
     - Generate random `DispatchOp::StartChildWorkflow` values with random `namespace_id`, `workflow_type`, `task_queue`, `input`, `parent_run_key`, `parent_workflow_id`, and `initiated_event_id`
     - Use a mock lane that captures the `Command::Start` submitted to it
-    - Verify all field mappings: `workflow_id == child_workflow_id`, `namespace_id`, `workflow_type`, `task_queue`, `input` match, `parent_run_key == Some(parent_run_key)`, `parent_workflow_id == Some(parent_workflow_id)`, `run_key` and `run_id` are freshly generated (not equal to parent's), `workflow_task_timeout == 10s`, defaults for memo/search_attributes/retry_policy/timeouts, `attempt == 1`, `continued_execution_run_id == None`, `first_execution_run_id == None`
+    - Verify all field mappings: `workflow_id == child_workflow_id`, `namespace_id`, `workflow_type`, `task_queue`, `input` match, `parent_run_key == Some(parent_run_key)`, `parent_workflow_id == Some(parent_workflow_id)`, `run_key` and `run_id` are freshly generated (not equal to parent's), `workflow_task_timeout == 10s`, defaults for memo/search_attributes/timeouts, command retry-policy defaults preserved (`service/history/api/command_attr_validator.go:442,516,566-578` and `common/retrypolicy/retry_policy.go:32-56 @ v1.31.0`), `attempt == 1`, `continued_execution_run_id == None`, `first_execution_run_id == None`
     - **Validates: Requirements 1.1, 1.2, 1.3, 6.1, 8.1, 8.2, 8.3**
 
   - [x] 5.3 Write property test for successful child start confirmation (Property 2)
@@ -239,6 +239,28 @@ Wire the runtime's `DispatchPublisher` to handle the three child workflow dispat
 
 - [x] 15. Final checkpoint
   - Ensure all tests pass, ask the user if questions arise.
+
+- [x] 16. Retry child starts and their confirmations as v1.31.0 does
+  - [x] 16.1 Retry the child `Command::Start` with the same `RunKey`, `RunId` and request id, backing off from 1 s by a factor of 1.1 to at most 3 minutes, until a definitive outcome
+    - _Requirements: 1.2, 7.1_
+  - [x] 16.2 Map the outcomes: `Applied`, `Duplicate`, and `RunAlreadyExists` for the child's own run key confirm `Started`; `CurrentExecutionConflict` under FAIL confirms `Failed { cause: "WORKFLOW_ALREADY_EXISTS" }`; every other outcome is retried
+    - _Requirements: 1.4, 1.5, 1.7, 7.1_
+  - [x] 16.3 Re-read the parent before each retry, and stop without starting or confirming when it is absent or closed, or no longer holds the child as initiated and unconfirmed
+    - _Requirements: 7.5_
+  - [x] 16.4 Retry `Command::ChildStartConfirmed` after errors other than a kernel rejection, with the same backoff, and stop on a kernel rejection
+    - _Requirements: 7.2_
+
+- [x] 17. Tests for the retries
+  - [x] 17.1 Write a property test for the amended Property 3: errors and `CommitResult::Conflict` are retried, and only `CurrentExecutionConflict` under FAIL confirms `Failed`
+    - **Property 3: Only an existing workflow fails a child start**
+    - **Validates: Requirements 1.5, 1.6, 7.1**
+  - [x] 17.2 Write property tests for Properties 8, 9 and 10, recording the backoff's injected waits
+    - **Property 8: A start that already committed confirms as started**
+    - **Property 9: Retries stop when the parent stops awaiting the child**
+    - **Property 10: Confirmation is retried until applied or rejected**
+    - **Validates: Requirements 1.2, 1.7, 7.2, 7.5**
+
+- [x] 18. Checkpoint: the full bar of root `AGENTS.md` §10.4
 
 ## Notes
 

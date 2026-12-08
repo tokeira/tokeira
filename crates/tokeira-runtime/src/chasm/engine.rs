@@ -10,10 +10,13 @@
 //! decides *what*; the engine performs the I/O *when* and *under what fence*
 //! (`crates/tokeira-runtime/AGENTS.md`).
 
+#[cfg(any(test, feature = "test-support"))]
+use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
+
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -269,12 +272,20 @@ impl MutableContext for TransitionContext {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ArmedTimer {
+    deadline: Option<i64>,
+    attempted: bool,
+}
+
 /// The concrete CHASM engine (Requirement 6).
 ///
 /// Holds the node repository, the immutable component [`Registry`], the dispatch
 /// and visibility sinks, and the per-execution long-poll/timer registries. It is
 /// cheap to clone-share behind an `Arc`.
 pub struct ChasmEngine {
+    #[cfg(any(test, feature = "test-support"))]
+    hint_gate: Option<Arc<dyn HintGate>>,
     repo: Arc<dyn ChasmNodeRepository>,
     registry: Arc<Registry>,
     dispatch: Arc<dyn DispatchSink>,
@@ -286,7 +297,8 @@ pub struct ChasmEngine {
     /// At most one armed physical-timer deadline per execution (Requirement 7.6).
     /// Engine-local, non-replicated state that never bumps the VT (Requirement
     /// 7.7).
-    timers: Mutex<HashMap<ExecutionKey, Option<i64>>>,
+    timers: Mutex<HashMap<ExecutionKey, ArmedTimer>>,
+    pub(crate) timer_wake: crate::deadline_wake::DeadlineWake,
 }
 
 // Manual impl: composed of trait objects with no `Debug` bound.
@@ -298,7 +310,25 @@ impl std::fmt::Debug for ChasmEngine {
     }
 }
 
+/// Deadline and poller hints name an execution the same way.
+#[cfg(any(test, feature = "test-support"))]
+fn execution_hint_resource(key: &ExecutionKey) -> ResourceKey {
+    ResourceKey::Named {
+        domain: "chasm-execution".into(),
+        key: format!("{}/{}/{}", key.namespace_id, key.business_id, key.run_id),
+    }
+}
+
 impl ChasmEngine {
+    /// Attach before sharing the engine; timer indexes retain the same stack gate.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_hint_gate(mut self, gate: Option<Arc<dyn HintGate>>) -> Self {
+        self.timer_wake
+            .set_hint_gate(gate.clone(), "chasm_deadline", "ChasmSweepPass::run_once");
+        self.hint_gate = gate;
+        self
+    }
+
     /// Construct an engine with default tuning and a system-time logical clock.
     pub fn new(
         repo: Arc<dyn ChasmNodeRepository>,
@@ -315,6 +345,9 @@ impl ChasmEngine {
             clock: Arc::new(default_now_unix_nanos),
             pollers: Mutex::new(HashMap::new()),
             timers: Mutex::new(HashMap::new()),
+            timer_wake: crate::deadline_wake::DeadlineWake::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            hint_gate: None,
         }
     }
 
@@ -351,13 +384,12 @@ impl ChasmEngine {
         self.timers
             .lock()
             .ok()
-            .and_then(|timers| timers.get(key).copied().flatten())
+            .and_then(|timers| timers.get(key).and_then(|entry| entry.deadline))
     }
 
     /// Snapshot every execution that currently has an armed timer deadline, as
-    /// `(key, deadline)` pairs. The CHASM timer sweeper scans this each tick to find
-    /// due executions; it is a point-in-time copy so the sweeper never holds the
-    /// lock across an `await`. Engine-local, non-replicated state (Requirement 7.7).
+    /// `(key, deadline)` pairs, for inspection. The sweeper selects only due entries
+    /// under the lock. Engine-local, non-replicated state (Requirement 7.7).
     pub fn armed_timers_snapshot(&self) -> Vec<(ExecutionKey, i64)> {
         let mut snapshot: Vec<_> = self
             .timers
@@ -365,7 +397,7 @@ impl ChasmEngine {
             .map(|timers| {
                 timers
                     .iter()
-                    .filter_map(|(key, deadline)| deadline.map(|d| (key.clone(), d)))
+                    .filter_map(|(key, deadline)| deadline.deadline.map(|d| (key.clone(), d)))
                     .collect()
             })
             .unwrap_or_default();
@@ -377,6 +409,63 @@ impl ChasmEngine {
             ))
         });
         snapshot
+    }
+
+    /// Plan under the index lock without copying executions. An attempted past
+    /// deadline is left to reconciliation, so a failed evaluator cannot spin.
+    pub(crate) fn timer_delay(
+        &self,
+        now: i64,
+        interval: std::time::Duration,
+    ) -> std::time::Duration {
+        self.timers
+            .lock()
+            .expect("timer registry not poisoned")
+            .values()
+            .filter_map(|entry| {
+                entry.deadline.and_then(|due| {
+                    if due > now {
+                        Some(std::time::Duration::from_nanos(
+                            u64::try_from(i128::from(due) - i128::from(now))
+                                .expect("i64 timestamp distance fits u64"),
+                        ))
+                    } else if !entry.attempted {
+                        Some(std::time::Duration::ZERO)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .fold(interval, std::cmp::min)
+    }
+
+    /// Claim only due executions for this pass, copying no future entries. The
+    /// caller must evaluate each selection; only a full pass releases failures.
+    pub(crate) fn due_timers(&self, now: i64, full: bool) -> Vec<(ExecutionKey, i64)> {
+        let mut timers = self.timers.lock().expect("timer registry not poisoned");
+        let mut due = Vec::new();
+        for (key, entry) in timers.iter_mut() {
+            if full {
+                entry.attempted = false;
+            }
+            if !entry.attempted
+                && let Some(deadline) = entry.deadline.filter(|deadline| *deadline <= now)
+            {
+                // Failed evaluations remain armed but are not retried by unrelated
+                // deadline wakes. Periodic reconciliation releases this suppression.
+                entry.attempted = true;
+                due.push((key.clone(), deadline));
+            }
+        }
+        due.sort_by(|(a, da), (b, db)| {
+            (da, &a.namespace_id, &a.business_id, &a.run_id).cmp(&(
+                db,
+                &b.namespace_id,
+                &b.business_id,
+                &b.run_id,
+            ))
+        });
+        due
     }
 
     /// Re-arm (or clear, with `None`) an execution's physical timer to `deadline`.
@@ -774,7 +863,23 @@ impl ChasmEngine {
     /// 7.6). Replacing the entry is what enforces "at most one armed timer".
     fn arm_timer(&self, key: &ExecutionKey, deadline: Option<i64>) {
         if let Ok(mut timers) = self.timers.lock() {
-            timers.insert(key.clone(), deadline);
+            timers.insert(
+                key.clone(),
+                ArmedTimer {
+                    deadline,
+                    attempted: false,
+                },
+            );
+            // Mutation precedes the wake lock, as in the other deadline indexes.
+            // Every i64 Unix-nanosecond timestamp fits OffsetDateTime's range.
+            self.timer_wake.changed(
+                deadline.map(|at| {
+                    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(at))
+                        .expect("i64 nanoseconds are representable")
+                }),
+                #[cfg(any(test, feature = "test-support"))]
+                || vec![execution_hint_resource(key)],
+            );
         }
     }
 
@@ -789,7 +894,15 @@ impl ChasmEngine {
         if let Ok(pollers) = self.pollers.lock()
             && let Some(notify) = pollers.get(key)
         {
-            notify.notify_waiters();
+            tokeira_storage::notify_hint!(
+                self.hint_gate.as_ref(),
+                notify,
+                notify_waiters,
+                "chasm_execution_wait",
+                execution_hint_resource(key),
+                vec![execution_hint_resource(key)],
+                Rediscovery::Recheck("ChasmEngine::poll_component (next poll)".into()),
+            );
         }
     }
 
@@ -1112,7 +1225,9 @@ impl Engine for ChasmEngine {
 
     async fn poll_component(&self, req: PollRequest) -> Result<PollOutcome, ChasmError> {
         let notify = self.poller_notify(&req.key);
-        let deadline = Instant::now()
+        // tokio's clock, not std's: a simulation pauses and advances tokio time,
+        // and a std deadline judged against it would never arrive.
+        let deadline = tokio::time::Instant::now()
             + self
                 .config
                 .long_poll_timeout
@@ -1128,11 +1243,10 @@ impl Engine for ChasmEngine {
                 return Ok(PollOutcome::Advanced(outcome));
             }
 
-            let now = Instant::now();
-            if now >= deadline {
+            if tokio::time::Instant::now() >= deadline {
                 return Ok(PollOutcome::Empty);
             }
-            let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+            let sleep = tokio::time::sleep_until(deadline);
             tokio::select! {
                 _ = notified => {}
                 _ = sleep => return Ok(PollOutcome::Empty),
@@ -1539,5 +1653,53 @@ mod tests {
                 .is_err()
         );
         assert_eq!(repo.load_execution(&key).await.unwrap(), before);
+    }
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::*;
+    use crate::chasm::test_support as ts;
+    use std::sync::atomic::AtomicI64;
+    use tokeira_storage::test_hooks::{Hint, HintDelivery, TaskKey, in_task};
+
+    #[derive(Debug, Default)]
+    struct Gate(std::sync::Mutex<Vec<(Hint, HintDelivery)>>);
+    impl HintGate for Gate {
+        fn send(&self, hint: Hint, delivery: HintDelivery) {
+            self.0.lock().unwrap().push((hint, delivery));
+        }
+    }
+
+    #[tokio::test]
+    async fn chasm_hints_name_the_execution_for_deadlines_and_pollers() {
+        let engine = ts::engine(
+            Arc::new(ts::ConflictingStore::default()),
+            Arc::new(AtomicI64::new(0)),
+            ts::sink(),
+        );
+        let gate = Arc::new(Gate::default());
+        let engine = Arc::try_unwrap(engine)
+            .unwrap()
+            .with_hint_gate(Some(gate.clone()));
+        let key = ts::key(0);
+        let _wake = engine.poller_notify(&key);
+        in_task(TaskKey::root("commit"), async {
+            engine.arm_timer(&key, Some(1));
+            engine.wake_pollers(&key);
+        })
+        .await;
+        let hints = gate.0.lock().unwrap();
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[0].0.kind, "chasm_deadline");
+        assert_eq!(hints[1].0.kind, "chasm_execution_wait");
+        assert_eq!(hints[0].0.work, hints[1].0.work);
+        assert_eq!(
+            hints[0].0.work,
+            vec![ResourceKey::Named {
+                domain: "chasm-execution".into(),
+                key: format!("{}/{}/{}", key.namespace_id, key.business_id, key.run_id)
+            }]
+        );
     }
 }

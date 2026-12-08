@@ -58,6 +58,8 @@ adopts the observable contract, not Temporal's structures.
 
 - Hard limits (`limit.historySize.error`, `limit.historyCount.error`,
   `history.maxTotalUpdates` enforcement) and warning thresholds.
+  [run-growth-limits](../run-growth-limits/bugfix.md) enforces the first two, and
+  [signal-update-limits](../signal-update-limits/bugfix.md) the third.
 - Forcing continuation or any lifecycle change driven by the Advice.
 - Envelopes for activity, timer, dispatch, or side-table blobs.
 - Public-proto byte accounting; the statistic is the store's own encoding.
@@ -101,7 +103,7 @@ describe resolver, and the visibility builder; no reader scans history.
 **Codec envelopes** (`src/dsql/codec.rs`), following `BacklogEnvelope`:
 
 ```rust
-const WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5753; // "TKWS"
+const WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5753; // "TKWS"; "TKW2" since activity-inputs-from-history, which still reads "TKWS"
 const HISTORY_BATCH_ENVELOPE_VERSION: u32 = 0x544B_4842;  // "TKHB"
 
 #[derive(Serialize, Deserialize)]
@@ -251,7 +253,9 @@ Sites:
   ([kernel.rs:6080-6160](../../../crates/tokeira-kernel/src/kernel.rs)).
 - **Rebuild**: the `WorkflowTaskStarted` arm of `replay_history_prefix`
   ([kernel.rs:3976-4000](../../../crates/tokeira-kernel/src/kernel.rs)) copies the three
-  fields into the pending record.
+  fields into the pending record. The replay also counts the copied history's completed
+  updates ([signal-update-limits](../signal-update-limits/bugfix.md)), so a reset run's Advice
+  counts them, as v1.31.0's rebuilt update registry does.
 
 ### 3. Runtime (`crates/tokeira-runtime`)
 
@@ -330,7 +334,8 @@ fn continue_as_new_advice_policy() -> ContinueAsNewAdvicePolicy;
 *For any* sequence of committed transitions for a run in either store, the persisted
 History Size after each commit SHALL equal the sum of `history_batch_encoded_len` over
 every batch committed so far; it SHALL be non-decreasing; a fresh run SHALL start at `0`;
-a reset successor SHALL start at the encoded size of its copied prefix; deleting the run
+a reset successor SHALL start at the sum of the encoded sizes of the batches holding its
+copied prefix; deleting the run
 SHALL remove it; and every visibility record built from a commit SHALL carry the value at
 that commit.
 

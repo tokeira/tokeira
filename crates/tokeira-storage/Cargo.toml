@@ -33,14 +33,18 @@ thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-tokeira-kernel = { path = "../tokeira-kernel", version = "0.5.0" }
-tokeira-observability = { path = "../tokeira-observability", version = "0.5.0" }
-tokeira-types = { path = "../tokeira-types", version = "0.5.0" }
-tokeira-chasm = { path = "../tokeira-chasm", version = "0.5.0" }
+tokeira-kernel = { path = "../tokeira-kernel", version = "0.9.0" }
+tokeira-observability = { path = "../tokeira-observability", version = "0.9.0" }
+tokeira-clock = { path = "../tokeira-clock", version = "0.9.0" }
+tokeira-types = { path = "../tokeira-types", version = "0.9.0" }
+tokeira-chasm = { path = "../tokeira-chasm", version = "0.9.0" }
 uuid.workspace = true
 
 [features]
 default = []
+# Opt-in read observation and armed commit-conflict injection. Fixture hooks also
+# retain SQLx error classes without enabling the DSQL backend.
+test-support = ["dep:sqlx"]
 dsql = [
     "dep:async-channel",
     "dep:aurora-dsql-sqlx-connector",
@@ -60,6 +64,8 @@ toml.workspace = true
 metrics-util.workspace = true
 proptest = "1"
 toml.workspace = true
+# Lease tests advance a paused tokio clock.
+tokio = { workspace = true, features = ["test-util"] }
 tokeira-types = { path = "../tokeira-types", features = ["test-support"] }
 tracing-subscriber.workspace = true
 uuid.workspace = true

@@ -1,3 +1,8 @@
+//! Translate admitted requests into runtime commands and queue keys.
+//!
+//! Namespace identity comes from admission's stored record, never its display
+//! name (`service/frontend/workflow_handler.go:546,715,915 @ v1.31.0`).
+
 use anyhow::Result;
 use time::OffsetDateTime;
 use tokeira_kernel::{
@@ -6,13 +11,12 @@ use tokeira_kernel::{
     state::{VersioningOverride as KernelVersioningOverride, WorkerDeploymentVersionRef},
 };
 use tokeira_types::{
-    BuildId, DeploymentId, NamespaceId, QueueKey, RequestContext, RequestId as CoreRequestId,
-    RunId, RunKey, TaskKind, TaskQueueName, WorkerIdentity, WorkflowId, WorkflowTaskToken,
-    WorkflowType,
+    BuildId, DeploymentId, QueueKey, RequestContext, RequestId as CoreRequestId, RunId, RunKey,
+    TaskKind, TaskQueueName, WorkerIdentity, WorkflowId, WorkflowTaskToken, WorkflowType,
 };
-use uuid::Uuid;
 
 use crate::{
+    errors::EdgeResult,
     interceptors::EdgeContext,
     translate::{
         CompletionCallback as EdgeCompletionCallback, Link as EdgeLink, LinkWorkflowEventReference,
@@ -33,26 +37,25 @@ pub struct PollInternalRequest {
     pub timeout: std::time::Duration,
 }
 
-/// The namespace id every namespace-scoped durable row and key is written under for
-/// a namespace name: a deterministic function of the name, assigned at registration
-/// and re-derived on every request, so the same name always addresses the same
-/// rows. It is the id an embedder needs to build an `ExecutionKey` or a visibility
-/// handle for a namespace it reaches by name.
-pub fn namespace_id_for(name: &str) -> NamespaceId {
-    let mut bytes = *b"tokeira-edge-ns!";
-    for (idx, byte) in name.as_bytes().iter().enumerate() {
-        let slot = idx % 16;
-        bytes[slot] = bytes[slot]
-            .wrapping_add(*byte)
-            .rotate_left((idx % 8) as u32);
-    }
-    NamespaceId(Uuid::from_bytes(bytes))
+/// Build a start using the admitted namespace, or fail if admission is missing.
+pub fn start_request(
+    req: StartWorkflowExecutionRequest,
+    context: &EdgeContext,
+    now: OffsetDateTime,
+) -> EdgeResult<StartRequest> {
+    start_request_with_identities(req, context, now, &tokeira_types::RandomIdentities)
 }
 
-pub fn start_request(req: StartWorkflowExecutionRequest, context: &EdgeContext) -> StartRequest {
-    let now = req.now.unwrap_or_else(OffsetDateTime::now_utc);
-    let run_id = req.run_id.unwrap_or_default();
-    let namespace_id = namespace_id_for(&req.namespace);
+/// Allocate a run only when the caller supplied none, using the owning stack source.
+pub(crate) fn start_request_with_identities(
+    req: StartWorkflowExecutionRequest,
+    context: &EdgeContext,
+    now: OffsetDateTime,
+    identities: &dyn tokeira_types::IdentitySource,
+) -> EdgeResult<StartRequest> {
+    let now = req.now.unwrap_or(now);
+    let run_id = req.run_id.unwrap_or_else(|| RunId(identities.next_uuid()));
+    let namespace_id = context.namespace_id()?;
     let workflow_id = WorkflowId(req.workflow_id);
     let task_queue = TaskQueueName(req.task_queue);
     let (deployment, build_id) = start_versioning(req.versioning_override.as_ref());
@@ -76,7 +79,7 @@ pub fn start_request(req: StartWorkflowExecutionRequest, context: &EdgeContext) 
     let run_key = req
         .run_key
         .unwrap_or_else(|| RunKey::derive(namespace_id, &workflow_id, run_id));
-    StartRequest {
+    Ok(StartRequest {
         run_key,
         advice_policy: tokeira_runtime::continue_as_new_advice_policy(),
         namespace_id,
@@ -153,21 +156,32 @@ pub fn start_request(req: StartWorkflowExecutionRequest, context: &EdgeContext) 
         // first-WFT backoff); the edge only preserves the caller's candidate.
         eager_execution_accepted: req.request_eager_execution,
         inherited_versioning_info: None,
-    }
+    })
 }
 
+/// Build a signal-with-start using the admitted namespace, or fail if it is missing.
 pub fn signal_with_start_request(
     req: crate::translate::SignalWithStartWorkflowExecutionRequest,
     context: &EdgeContext,
-) -> SignalWithStartRequest {
-    let now = OffsetDateTime::now_utc();
-    let run_id = RunId::new();
-    let namespace_id = namespace_id_for(&req.namespace);
+    now: OffsetDateTime,
+) -> EdgeResult<SignalWithStartRequest> {
+    signal_with_start_request_with_identities(req, context, now, &tokeira_types::RandomIdentities)
+}
+
+/// Keep a signal-with-start run in the same allocation sequence as ordinary starts.
+pub(crate) fn signal_with_start_request_with_identities(
+    req: crate::translate::SignalWithStartWorkflowExecutionRequest,
+    context: &EdgeContext,
+    now: OffsetDateTime,
+    identities: &dyn tokeira_types::IdentitySource,
+) -> EdgeResult<SignalWithStartRequest> {
+    let run_id = RunId(identities.next_uuid());
+    let namespace_id = context.namespace_id()?;
     let workflow_id = WorkflowId(req.workflow_id);
     let task_queue = TaskQueueName(req.task_queue);
     let (deployment, build_id) = start_versioning(req.versioning_override.as_ref());
     let run_key = RunKey::derive(namespace_id, &workflow_id, run_id);
-    SignalWithStartRequest {
+    Ok(SignalWithStartRequest {
         run_key,
         advice_policy: tokeira_runtime::continue_as_new_advice_policy(),
         namespace_id,
@@ -235,7 +249,7 @@ pub fn signal_with_start_request(
         cron_schedule: req.cron_schedule,
         signal_name: req.signal_name,
         signal_input: req.signal_input,
-    }
+    })
 }
 
 pub(crate) fn versioning_override_to_kernel(
@@ -373,8 +387,12 @@ fn start_versioning(
     }
 }
 
-pub fn signal_request(req: SignalWorkflowExecutionRequest, context: &EdgeContext) -> SignalRequest {
-    let now = req.now.unwrap_or_else(OffsetDateTime::now_utc);
+pub fn signal_request(
+    req: SignalWorkflowExecutionRequest,
+    context: &EdgeContext,
+    now: OffsetDateTime,
+) -> SignalRequest {
+    let now = req.now.unwrap_or(now);
     SignalRequest {
         signal_name: req.signal_name,
         input: req.input,
@@ -393,8 +411,12 @@ pub fn signal_request(req: SignalWorkflowExecutionRequest, context: &EdgeContext
     }
 }
 
-pub fn poll_request(req: PollWorkflowTaskQueueRequest) -> PollInternalRequest {
-    let namespace_id = namespace_id_for(&req.namespace);
+/// Build a workflow queue key from admission, failing if its namespace is missing.
+pub fn poll_request(
+    req: PollWorkflowTaskQueueRequest,
+    context: &EdgeContext,
+) -> EdgeResult<PollInternalRequest> {
+    let namespace_id = context.namespace_id()?;
     let normal_queue = req.normal_task_queue.map(|task_queue| QueueKey {
         namespace_id,
         task_queue: TaskQueueName(task_queue),
@@ -402,7 +424,7 @@ pub fn poll_request(req: PollWorkflowTaskQueueRequest) -> PollInternalRequest {
         deployment: req.deployment.clone(),
         build_id: req.build_id.clone(),
     });
-    PollInternalRequest {
+    Ok(PollInternalRequest {
         queue: QueueKey {
             namespace_id,
             task_queue: TaskQueueName(req.task_queue),
@@ -414,15 +436,42 @@ pub fn poll_request(req: PollWorkflowTaskQueueRequest) -> PollInternalRequest {
         worker_identity: WorkerIdentity(req.worker_identity),
         worker_rate_limit: None,
         timeout: req.timeout,
-    }
+    })
 }
 
 pub fn workflow_task_completed_request(
     req: RespondWorkflowTaskCompletedRequest,
     context: &EdgeContext,
+    now: OffsetDateTime,
 ) -> Result<WorkflowTaskCompletedRequest> {
     let (token, _) = crate::task_token::decode::<WorkflowTaskToken>(&req.task_token)?;
     let caller_identity = (!req.identity.is_empty()).then(|| req.identity.clone());
+    let scope = context
+        .claims
+        .as_ref()
+        .and_then(|claims| claims.worker_scope.as_ref())
+        .map(|scope| {
+            anyhow::ensure!(
+                context
+                    .namespace
+                    .as_ref()
+                    .is_some_and(|namespace| namespace.name == scope.namespace()),
+                "completion scope namespace was not admitted"
+            );
+            Ok(tokeira_kernel::CompletionWorkflowTaskScope {
+                namespace_id: crate::workflow_service::resolved_namespace_id(
+                    context,
+                    &req.namespace,
+                )?,
+                normal_task_queues: scope
+                    .task_queues()
+                    .map(|queue| TaskQueueName(queue.to_owned()))
+                    .collect(),
+                deployment: DeploymentId(scope.deployment_name().to_owned()),
+                build_id: BuildId(scope.build_id().to_owned()),
+            })
+        })
+        .transpose()?;
     Ok(WorkflowTaskCompletedRequest {
         token,
         identity: WorkerIdentity(req.identity),
@@ -435,6 +484,21 @@ pub fn workflow_task_completed_request(
         sticky: req.sticky,
         commands: req.commands,
         client_discards_speculative_with_events: req.client_discards_speculative_with_events,
+        eager_activities: tokeira_kernel::CompletionActivityStarts {
+            scope: scope.clone(),
+            ..Default::default()
+        },
+        inline_workflow_task: req.return_new_workflow_task.then_some(
+            tokeira_kernel::CompletionWorkflowTaskStart {
+                scope,
+                history_size_bytes: 0,
+                advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+            },
+        ),
+        heartbeat: tokeira_kernel::WorkflowTaskHeartbeat {
+            wire_empty: req.wire_completion_empty,
+            ..Default::default()
+        },
         force_new_workflow_task: req.force_create_new_workflow_task,
         limits: Default::default(),
         // Filled by the runtime from its update registry before the commit
@@ -447,16 +511,19 @@ pub fn workflow_task_completed_request(
             principal: context.event_principal(),
             received_at: context.received_at,
         },
-        now: OffsetDateTime::now_utc(),
+        now,
+        command_sizes: req.command_sizes,
     })
 }
 
+/// Build an activity queue key from admission, failing if its namespace is missing.
 pub fn poll_activity_request(
     req: crate::translate::PollActivityTaskQueueRequest,
-) -> PollInternalRequest {
-    PollInternalRequest {
+    context: &EdgeContext,
+) -> EdgeResult<PollInternalRequest> {
+    Ok(PollInternalRequest {
         queue: QueueKey {
-            namespace_id: namespace_id_for(&req.namespace),
+            namespace_id: context.namespace_id()?,
             task_queue: TaskQueueName(req.task_queue),
             task_kind: TaskKind::Activity,
             deployment: req.deployment,
@@ -466,14 +533,14 @@ pub fn poll_activity_request(
         worker_rate_limit: req.worker_rate_limit,
         timeout: req.timeout,
         normal_queue: None,
-    }
+    })
 }
 
 pub fn terminate_request(
     req: crate::translate::TerminateWorkflowExecutionRequest,
     context: &EdgeContext,
+    now: OffsetDateTime,
 ) -> tokeira_kernel::TerminateRequest {
-    let now = OffsetDateTime::now_utc();
     tokeira_kernel::TerminateRequest {
         reason: req.reason,
         details: req.details,
@@ -492,8 +559,8 @@ pub fn terminate_request(
 pub fn pause_request(
     req: crate::translate::PauseWorkflowExecutionRequest,
     context: &EdgeContext,
+    now: OffsetDateTime,
 ) -> tokeira_kernel::PauseWorkflowRequest {
-    let now = OffsetDateTime::now_utc();
     // Prefer the client-supplied request_id so idempotent pause retries are
     // recognised by the kernel's request-id-gated pause check; fall back to the
     // edge-assigned request id when the client omits one.
@@ -517,8 +584,8 @@ pub fn pause_request(
 pub fn unpause_request(
     req: crate::translate::UnpauseWorkflowExecutionRequest,
     context: &EdgeContext,
+    now: OffsetDateTime,
 ) -> tokeira_kernel::UnpauseWorkflowRequest {
-    let now = OffsetDateTime::now_utc();
     let effective_request_id = req
         .request_id
         .filter(|id| !id.is_empty())
@@ -539,8 +606,8 @@ pub fn unpause_request(
 pub fn cancel_request(
     req: crate::translate::RequestCancelWorkflowExecutionRequest,
     context: &EdgeContext,
+    now: OffsetDateTime,
 ) -> tokeira_kernel::CancelRequest {
-    let now = OffsetDateTime::now_utc();
     tokeira_kernel::CancelRequest {
         reason: req.reason,
         external_initiator: None,
@@ -559,11 +626,24 @@ pub fn cancel_request(
     }
 }
 
-pub fn reset_request(req: ResetWorkflowExecutionRequest, context: &EdgeContext) -> ResetRequest {
-    let now = OffsetDateTime::now_utc();
+pub fn reset_request(
+    req: ResetWorkflowExecutionRequest,
+    context: &EdgeContext,
+    now: OffsetDateTime,
+) -> ResetRequest {
+    reset_request_with_identities(req, context, now, &tokeira_types::RandomIdentities)
+}
+
+/// Allocate the reset successor before it enters the deterministic kernel.
+pub(crate) fn reset_request_with_identities(
+    req: ResetWorkflowExecutionRequest,
+    context: &EdgeContext,
+    now: OffsetDateTime,
+    identities: &dyn tokeira_types::IdentitySource,
+) -> ResetRequest {
     ResetRequest {
         fork_event_id: req.workflow_task_finish_event_id,
-        new_run_id: RunId::new(),
+        new_run_id: RunId(identities.next_uuid()),
         reapply_exclude_signal: req.reapply_exclude_signal,
         reapply_exclude_update: req.reapply_exclude_update,
         post_reset_versioning_overrides: req
@@ -584,6 +664,8 @@ pub fn reset_request(req: ResetWorkflowExecutionRequest, context: &EdgeContext) 
                 }
             })
             .collect(),
+        // The runtime reads the current pointer when it admits the reset.
+        expected_current_run_key: None,
         reason: req.reason,
         request: RequestContext {
             request_id: CoreRequestId(
@@ -615,13 +697,24 @@ mod tests {
             request_id: crate::request_id::RequestId::new(request_id),
             claims: None,
             auth_principal: None,
-            namespace: None,
+            namespace: Some(crate::namespace_cache::ResolvedNamespace::default()),
             received_at: OffsetDateTime::now_utc(),
             is_long_poll: false,
         }
     }
 
     use super::*;
+
+    #[test]
+    fn missing_namespace_admission_returns_internal_error() {
+        let mut context = edge_context("missing-admission");
+        context.namespace = None;
+        let error = start_request(start_dto(), &context, OffsetDateTime::UNIX_EPOCH).unwrap_err();
+        assert!(
+            matches!(error, crate::errors::EdgeError::Internal(ref message)
+            if message == "request had no admitted namespace")
+        );
+    }
 
     fn start_dto() -> StartWorkflowExecutionRequest {
         StartWorkflowExecutionRequest {
@@ -990,15 +1083,21 @@ mod tests {
             worker_instance_key: String::new(),
             worker_control_task_queue: String::new(),
             client_discards_speculative_with_events: false,
-            eager_use_workflow_build_id: Default::default(),
             commands: Vec::new(),
+            command_sizes: Vec::new(),
             return_new_workflow_task: false,
+            wire_completion_empty: false,
             force_create_new_workflow_task: false,
             query_results: std::collections::HashMap::new(),
             messages: Vec::new(),
         };
 
-        let internal = workflow_task_completed_request(req, &edge_context("wft-complete")).unwrap();
+        let internal = workflow_task_completed_request(
+            req,
+            &edge_context("wft-complete"),
+            time::OffsetDateTime::now_utc(),
+        )
+        .unwrap();
 
         assert_eq!(internal.token.shard_epoch, token.shard_epoch);
         assert_eq!(internal.token, token);
@@ -1012,7 +1111,8 @@ mod tests {
             build_id: "pinned-build".to_string(),
         });
 
-        let internal = start_request(dto, &edge_context("req"));
+        let internal =
+            start_request(dto, &edge_context("req"), time::OffsetDateTime::now_utc()).unwrap();
 
         assert_eq!(
             internal.deployment,
@@ -1023,7 +1123,12 @@ mod tests {
 
     #[test]
     fn start_request_without_pinned_override_is_unversioned() {
-        let internal = start_request(start_dto(), &edge_context("req"));
+        let internal = start_request(
+            start_dto(),
+            &edge_context("req"),
+            time::OffsetDateTime::now_utc(),
+        )
+        .unwrap();
 
         assert_eq!(internal.deployment, None);
         assert_eq!(internal.build_id, None);
@@ -1037,13 +1142,19 @@ mod tests {
             build_id: "eager-build".to_string(),
         });
 
-        let non_eager = start_request(dto.clone(), &edge_context("req"));
+        let non_eager = start_request(
+            dto.clone(),
+            &edge_context("req"),
+            time::OffsetDateTime::now_utc(),
+        )
+        .unwrap();
         assert_eq!(non_eager.deployment, None);
         assert_eq!(non_eager.build_id, None);
         assert!(!non_eager.eager_execution_accepted);
 
         dto.request_eager_execution = true;
-        let eager = start_request(dto, &edge_context("req"));
+        let eager =
+            start_request(dto, &edge_context("req"), time::OffsetDateTime::now_utc()).unwrap();
         assert_eq!(
             eager.deployment,
             Some(DeploymentId("eager-deployment".to_string()))
@@ -1089,7 +1200,8 @@ mod tests {
             fairness_weight: 1.5,
         });
 
-        let internal = start_request(dto, &edge_context("req"));
+        let internal =
+            start_request(dto, &edge_context("req"), time::OffsetDateTime::now_utc()).unwrap();
 
         assert_eq!(
             internal.workflow_start_delay,
@@ -1149,7 +1261,11 @@ mod tests {
             now: Some(OffsetDateTime::UNIX_EPOCH),
         };
 
-        let internal = signal_request(dto, &edge_context("fallback"));
+        let internal = signal_request(
+            dto,
+            &edge_context("fallback"),
+            time::OffsetDateTime::now_utc(),
+        );
 
         assert_eq!(internal.header, Some(Headers(header)));
         assert_eq!(internal.links.len(), 1);
@@ -1193,7 +1309,11 @@ mod tests {
             dto.workflow_task_timeout = workflow_task_timeout;
             dto.retry_policy = retry_policy.clone();
 
-            let internal = start_request(dto, &edge_context("prop-start"));
+            let internal = start_request(
+                dto,
+                &edge_context("prop-start"),
+                time::OffsetDateTime::now_utc(),
+            ).unwrap();
 
             prop_assert_eq!(internal.input, input);
             prop_assert_eq!(internal.memo, memo);
@@ -1273,8 +1393,16 @@ mod tests {
             signal.workflow_task_timeout = workflow_task_timeout;
             signal.retry_policy = retry_policy;
 
-            let start_internal = start_request(start, &edge_context("prop-start"));
-            let signal_internal = signal_with_start_request(signal, &edge_context("prop-signal"));
+            let start_internal = start_request(
+                start,
+                &edge_context("prop-start"),
+                time::OffsetDateTime::now_utc(),
+            ).unwrap();
+            let signal_internal = signal_with_start_request(
+                signal,
+                &edge_context("prop-signal"),
+                time::OffsetDateTime::now_utc(),
+            ).unwrap();
 
             prop_assert_eq!(start_internal.workflow_type, signal_internal.workflow_type);
             prop_assert_eq!(start_internal.task_queue, signal_internal.task_queue);
@@ -1297,7 +1425,12 @@ mod tests {
 
     #[test]
     fn signal_with_start_without_pinned_override_is_unversioned() {
-        let internal = signal_with_start_request(signal_with_start_dto(), &edge_context("req"));
+        let internal = signal_with_start_request(
+            signal_with_start_dto(),
+            &edge_context("req"),
+            time::OffsetDateTime::now_utc(),
+        )
+        .unwrap();
 
         assert_eq!(internal.deployment, None);
         assert_eq!(internal.build_id, None);

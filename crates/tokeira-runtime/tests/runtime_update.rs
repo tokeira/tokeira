@@ -6,8 +6,8 @@ use tokeira_kernel::{
     StartRequest, UpdateProtocolBody, WorkflowCommand, WorkflowTaskCompletedRequest,
 };
 use tokeira_runtime::{
-    BacklogConfig, LaneConfig, TimerScannerConfig, TokeiraRuntime, UpdateLifecycleError,
-    UpdateLifecycleStage, UpdateOutcome, UpdateWaitPolicy, WorkflowTimeoutScannerConfig,
+    LaneConfig, TimerScannerConfig, TokeiraRuntime, UpdateLifecycleError, UpdateLifecycleStage,
+    UpdateOutcome, UpdateWaitPolicy, WorkflowTimeoutScannerConfig,
 };
 use tokeira_storage::{CommitResult, InMemoryStore, RunRepository};
 use tokeira_types::{
@@ -39,6 +39,7 @@ async fn update_completed_notifies_waiting_caller() -> Result<()> {
                 request_context("update-1"),
                 Duration::milliseconds(200),
                 UpdateWaitPolicy::Completed,
+                0,
             )
             .await
     });
@@ -72,11 +73,15 @@ async fn update_completed_notifies_waiting_caller() -> Result<()> {
                     result: payloads("done"),
                 },
             ],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -116,6 +121,7 @@ async fn update_rejected_notifies_waiting_caller() -> Result<()> {
                 request_context("update-1"),
                 Duration::milliseconds(200),
                 UpdateWaitPolicy::Completed,
+                0,
             )
             .await
     });
@@ -149,11 +155,15 @@ async fn update_rejected_notifies_waiting_caller() -> Result<()> {
                     failure: payload("nope"),
                 },
             ],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -193,6 +203,7 @@ async fn update_accepted_wait_returns_stage_without_outcome() -> Result<()> {
                 request_context("update-1"),
                 Duration::milliseconds(200),
                 UpdateWaitPolicy::Accepted,
+                0,
             )
             .await
     });
@@ -220,11 +231,15 @@ async fn update_accepted_wait_returns_stage_without_outcome() -> Result<()> {
                     sequencing_event_id: 1,
                 },
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -262,6 +277,7 @@ async fn poll_update_reports_current_stage_and_unknown_not_found() -> Result<()>
             request_context("update-1"),
             Duration::milliseconds(200),
             UpdateWaitPolicy::Admitted,
+            0,
         )
         .await?;
     assert_eq!(admitted.stage, UpdateLifecycleStage::Admitted);
@@ -330,6 +346,7 @@ async fn poll_update_waits_for_history_stage_or_returns_reached_stage() -> Resul
                 request_context("update-1"),
                 Duration::milliseconds(200),
                 UpdateWaitPolicy::Accepted,
+                0,
             )
             .await
     });
@@ -357,11 +374,15 @@ async fn poll_update_waits_for_history_stage_or_returns_reached_stage() -> Resul
                     sequencing_event_id: 1,
                 },
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -410,6 +431,7 @@ async fn terminal_update_outcome_survives_runtime_recreation() -> Result<()> {
             request_context("update-1"),
             Duration::milliseconds(200),
             UpdateWaitPolicy::Admitted,
+            0,
         )
         .await?;
     assert_eq!(admitted.stage, UpdateLifecycleStage::Admitted);
@@ -442,11 +464,15 @@ async fn terminal_update_outcome_survives_runtime_recreation() -> Result<()> {
                     result: payloads("survived"),
                 },
             ],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -476,7 +502,7 @@ async fn terminal_update_outcome_survives_runtime_recreation() -> Result<()> {
         })
     );
 
-    let history = store.read_history(run_key, 0, usize::MAX).await?;
+    let history = store.read_history_to_end(run_key, 0).await?;
     let terminal_events = history
         .iter()
         .filter(|event| {
@@ -520,6 +546,7 @@ async fn poll_update_is_read_only_for_known_and_unknown_updates() -> Result<()> 
             request_context("update-1"),
             Duration::milliseconds(200),
             UpdateWaitPolicy::Admitted,
+            0,
         )
         .await?;
     assert_eq!(admitted.stage, UpdateLifecycleStage::Admitted);
@@ -528,7 +555,7 @@ async fn poll_update_is_read_only_for_known_and_unknown_updates() -> Result<()> 
         tokeira_kernel::LoadedRun::Existing(state) => state,
         tokeira_kernel::LoadedRun::Absent => anyhow::bail!("run disappeared"),
     };
-    let before_history = store.read_history(run_key, 0, usize::MAX).await?;
+    let before_history = store.read_history_to_end(run_key, 0).await?;
 
     let current = runtime
         .poll_workflow_update(
@@ -559,7 +586,7 @@ async fn poll_update_is_read_only_for_known_and_unknown_updates() -> Result<()> 
         tokeira_kernel::LoadedRun::Existing(state) => state,
         tokeira_kernel::LoadedRun::Absent => anyhow::bail!("run disappeared"),
     };
-    let after_history = store.read_history(run_key, 0, usize::MAX).await?;
+    let after_history = store.read_history_to_end(run_key, 0).await?;
     assert_eq!(after_state, before_state);
     assert_eq!(after_history, before_history);
     Ok(())
@@ -586,6 +613,7 @@ async fn update_timeout_does_not_block_late_completion_commit() -> Result<()> {
             request_context("update-1"),
             Duration::milliseconds(20),
             UpdateWaitPolicy::Completed,
+            0,
         )
         .await
         .expect("server soft timeout should return the reached stage");
@@ -621,11 +649,15 @@ async fn update_timeout_does_not_block_late_completion_commit() -> Result<()> {
                     result: payloads("late"),
                 },
             ],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -670,6 +702,7 @@ async fn run_close_notifies_waiting_update_callers() -> Result<()> {
                 request_context("update-1"),
                 Duration::milliseconds(200),
                 UpdateWaitPolicy::Completed,
+                0,
             )
             .await
     });
@@ -691,11 +724,15 @@ async fn run_close_notifies_waiting_update_callers() -> Result<()> {
             commands: vec![WorkflowCommand::CompleteWorkflow {
                 result: payloads("closed"),
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -737,6 +774,7 @@ async fn multiple_updates_resolved_in_single_wft() -> Result<()> {
             request_context("update-1"),
             Duration::milliseconds(500),
             UpdateWaitPolicy::Completed,
+            0,
         )
         .await
     });
@@ -756,6 +794,7 @@ async fn multiple_updates_resolved_in_single_wft() -> Result<()> {
             request_context("update-2"),
             Duration::milliseconds(500),
             UpdateWaitPolicy::Completed,
+            0,
         )
         .await
     });
@@ -808,11 +847,15 @@ async fn multiple_updates_resolved_in_single_wft() -> Result<()> {
                     result: payloads("result-2"),
                 },
             ],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_sizes: Vec::new(),
         })
         .await?;
 
@@ -851,7 +894,6 @@ fn make_runtime(store: Arc<InMemoryStore>) -> TokeiraRuntime<InMemoryStore> {
         LaneConfig::default(),
         TimerScannerConfig::default(),
         WorkflowTimeoutScannerConfig::default(),
-        BacklogConfig::default(),
     )
 }
 

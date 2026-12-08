@@ -1,9 +1,8 @@
 //! Projection sink that materializes post-transition visibility snapshots.
 //!
 //! The sink is the write-side of the CQRS projection plane. It receives
-//! `ProjectionRecord`s from the projection worker, resolves search-attribute
-//! schemas, computes rollup deltas, and persists the results through the
-//! [`VisibilityStore`] trait.
+//! `ProjectionRecord`s from projectors, resolves search-attribute schemas, computes
+//! rollup deltas, and persists the results through the [`VisibilityStore`] trait.
 //!
 //! Rollup deltas are computed by [`compute_rollup_deltas`] so that aggregate
 //! counts (by status, workflow type, task queue) stay consistent without
@@ -16,7 +15,7 @@ use tokeira_storage::ProjectionRecord;
 use crate::{
     metrics as projection_metrics,
     rollup::compute_rollup_deltas,
-    sink::ProjectionSink,
+    sink::{ApplyOutcome, ProjectionSink},
     store::VisibilityStore,
     types::{
         AttrDescriptor, AttrId, CompiledFilter, CountResult, ExecutionRow, GroupByField,
@@ -119,15 +118,6 @@ where
             .count_from_rollup(namespace_id, archetype_id, dimension)
             .await
     }
-    async fn load_checkpoint(
-        &self,
-        partition_id: u32,
-    ) -> Result<Option<tokeira_types::ProjectionCursor>> {
-        self.store.load_checkpoint(partition_id).await
-    }
-    async fn save_checkpoint(&self, cursor: &tokeira_types::ProjectionCursor) -> Result<()> {
-        self.store.save_checkpoint(cursor).await
-    }
     async fn resolve_attr(
         &self,
         namespace_id: tokeira_types::NamespaceId,
@@ -155,20 +145,20 @@ impl<S> ProjectionSink for VisibilitySink<S>
 where
     S: VisibilityStore,
 {
-    async fn apply(&self, record: &ProjectionRecord, _partition_id: u32) -> Result<()> {
+    async fn apply(&self, record: &ProjectionRecord, _partition_id: u32) -> Result<ApplyOutcome> {
         let started = std::time::Instant::now();
-        if record.context.lifecycle_state == tokeira_types::VisibilityLifecycleState::Deleted {
-            self.store.apply_deletion(record).await?;
-            projection_metrics::record_sink_write_duration(record.partition_id, started.elapsed());
-            return Ok(());
-        }
         let previous = self.store.get_row(record.run_key).await;
         if !visibility_version_is_newer(
             previous.as_ref(),
             record.context.authority_epoch,
             record.transition_seq,
         ) {
-            return Ok(());
+            return Ok(ApplyOutcome::Current);
+        }
+        if record.context.lifecycle_state == tokeira_types::VisibilityLifecycleState::Deleted {
+            self.store.apply_deletion(record).await?;
+            projection_metrics::record_sink_write_duration(record.partition_id, started.elapsed());
+            return Ok(ApplyOutcome::Advanced);
         }
         // Visibility rows are full post-transition snapshots, not deltas: every
         // column is taken from the context image, so the row is constructed
@@ -256,7 +246,7 @@ where
         let deltas = compute_rollup_deltas(previous.as_ref(), &row);
         self.store.accumulate_rollup(&deltas).await?;
         projection_metrics::record_sink_write_duration(record.partition_id, started.elapsed());
-        Ok(())
+        Ok(ApplyOutcome::Advanced)
     }
 }
 

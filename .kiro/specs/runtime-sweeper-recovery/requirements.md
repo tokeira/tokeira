@@ -1,5 +1,20 @@
 # Requirements Document: Sweeper and Recovery
 
+## Workflow dispatch alignment
+
+[Workflow-dispatch](../workflow-dispatch/requirements.md) Requirements 7–8 supersede
+the workflow-only republish/read-only recovery assumptions and expired-affinity
+cleanup described below. Its acquisition protocol repairs missing and stale rows
+under the execution-home transaction fence, restores pending absolute sticky
+deadlines even after affinity reset, and serves only after both walks and timeout
+reconstruction succeed. The lease-fence prerequisite is explicit in its
+[design](../workflow-dispatch/design.md); a separate epoch precheck is insufficient.
+Activity and unrelated timeout recovery retain their existing contracts.
+
+This is a planned replacement, not an implementation claim. The
+[workflow-dispatch task plan](../workflow-dispatch/tasks.md) tracks its code and
+verification; existing completion marks below retain their historical meaning.
+
 ## Introduction
 
 This document captures the requirements for Feature 11 (Sweeper and Recovery) of the Tokeira runtime. The sweeper is the mechanism that reconstructs volatile delivery state from authoritative durable state after shard acquisition or runtime restart. It ensures no dispatchable work is lost when the in-memory broker, tracking states, or live-ready structures are discarded.
@@ -106,7 +121,7 @@ Depends on: Feature 1 (Lane OCC Retry and Mailbox Coalescing), Feature 2 (Activi
 
 #### Acceptance Criteria
 
-1. WHEN a runtime node acquires a shard, THE Sweeper SHALL scan `activity_state` for dispatchable activity attempts belonging to runs in that shard.
+1. WHEN a runtime node acquires a shard, THE Sweeper SHALL find the dispatchable activity attempts belonging to runs in that shard in their due `activity_dispatch` rows, a page at a time.
 2. WHEN a dispatchable activity task is discovered, THE Sweeper SHALL republish the task to the Activity_Broker using the activity's QueueKey.
 3. THE Sweeper SHALL use the existing `republish_activity_queue` helper or an equivalent shard-scoped variant to batch-republish activity tasks.
 4. THE Sweeper SHALL use a `DbClass::Maintenance` permit for storage queries during the sweep.
@@ -120,9 +135,12 @@ Depends on: Feature 1 (Lane OCC Retry and Mailbox Coalescing), Feature 2 (Activi
 #### Acceptance Criteria
 
 1. WHEN a runtime node acquires a shard, THE Sweeper SHALL scan `timer_bucket` for due timers belonging to runs in that shard.
-2. WHEN a due timer is discovered, THE Sweeper SHALL inject a `Command::TimerDue` into the appropriate run actor's lane mailbox.
+2. WHEN a due timer is discovered, THE Sweeper SHALL inject into the appropriate run actor's lane mailbox the command the Timer_Scanner submits for it: `Command::WorkflowStartDelayElapsed` for the workflow start-delay timer, and `Command::TimerDue` for any other timer.
 3. WHEN a `TimerDue` command is delivered for a timer that has already been canceled or fired, THE Kernel SHALL reject it as a harmless no-op.
 4. THE Sweeper SHALL use a `DbClass::Maintenance` permit for storage queries during the sweep.
+5. IF the Kernel rejects a due timer's command, THEN THE Sweeper SHALL continue with the remaining due timers; WHEN the rejection is because the run has closed or no longer exists, THE Sweeper SHALL delete that timer row if it still has the fire time that was read.
+
+**Ground truth (criteria 2 and 5):** v1.31.0 fires the workflow start delay as a workflow backoff timer that schedules the first workflow task (`executeWorkflowBackoffTimerTask`), not as a user timer (`executeUserTimerTimeoutTask`) (`service/history/timer_queue_active_task_executor.go:137, 462 @ v1.31.0`). A `TimerDue` for the start delay would record a `TimerFired` for a timer the workflow never started. A timer task whose workflow has closed or is missing answers NotFound (`timer_queue_active_task_executor.go:154-157, 178-181`), and the queue completes such a task instead of retrying it, without holding up other tasks (`service/history/queues/executable.go:401 @ v1.31.0`).
 
 ---
 
@@ -148,8 +166,8 @@ Depends on: Feature 1 (Lane OCC Retry and Mailbox Coalescing), Feature 2 (Activi
 2. FOR EACH open activity discovered, THE Sweeper SHALL insert an entry into ActivityTrackingState with the scheduling and start timestamps derived from authoritative state.
 3. THE reconstructed ActivityTrackingState entries SHALL contain sufficient information for the Activity_Timeout_Scanner to evaluate schedule-to-close, schedule-to-start, start-to-close, and heartbeat timeouts.
 4. THE durable `ActivityState` (in `tokeira-kernel`) SHALL be extended with `scheduled_at: OffsetDateTime` and `started_at: Option<OffsetDateTime>` fields so that the sweeper can reconstruct timeout tracking without replaying history. The kernel SHALL populate `scheduled_at` from the `happened_at` timestamp of the `ActivityTaskScheduled` history event. The runtime SHALL populate `started_at` via the existing activity-start OCC upsert (activity starts are runtime-side, not kernel events).
-5. THE `ActivitySweepEntry` returned by `list_open_activities_for_shard` SHALL carry `original_scheduled_at` and `started_at` derived from the durable `ActivityState` fields added in criterion 4.
-6. WHEN reconstructing `ActivityTrackingEntry` from a sweep entry, THE Sweeper SHALL set `last_heartbeat_at` to `None` and `cancel_requested` to `false`. These fields have no durable source and are best-effort on recovery. Heartbeat timeout evaluation falls back to `started_at` when `last_heartbeat_at` is `None`, which may produce false-positive heartbeat timeouts after failover if the activity had been heartbeating regularly before the failover but the elapsed time since `started_at` exceeds the heartbeat timeout. This is an accepted trade-off: the alternative (suppressing heartbeat timeout evaluation entirely after recovery) would leave genuinely unresponsive activities undetected. Cancellation state will be re-established when the worker next heartbeats.
+5. THE `ActivitySweepEntry` the Sweeper derives for each activity of an open run SHALL carry `original_scheduled_at` and `started_at` derived from the durable `ActivityState` fields added in criterion 4. The Sweeper derives it from the run's workflow state ([recovery-index](../recovery-index/requirements.md) Requirement 4).
+6. WHEN reconstructing `ActivityTrackingEntry` from a sweep entry, THE Sweeper SHALL set `last_heartbeat_at` to the activity's persisted last heartbeat time ([activity-heartbeat-time](../activity-heartbeat-time/requirements.md) Requirement 5.3) and `cancel_requested` to `false`. Heartbeat timeout evaluation runs from the later of `started_at` and `last_heartbeat_at`, as Temporal's does (`timer_sequence.go:341-351 @ v1.31.0`). A takeover therefore neither times out an activity that heartbeated within its timeout nor misses one that stopped. `cancel_requested` needs no durable source here: the heartbeat response reads the durable `ActivityState.cancel_requested`, and the tracking flag only helps deliver it.
 
 ---
 
@@ -175,7 +193,7 @@ Depends on: Feature 1 (Lane OCC Retry and Mailbox Coalescing), Feature 2 (Activi
 2. FOR EACH qualifying Nexus operation discovered, THE Sweeper SHALL insert an entry into NexusTimeoutTrackingState with the operation's timeout configuration and scheduled timestamp.
 3. THE reconstructed NexusTimeoutTrackingState entries SHALL contain sufficient information for the Nexus_Timeout_Scanner to evaluate schedule-to-close timeouts.
 4. THE durable `PendingNexusOperation` (in `tokeira-kernel`) SHALL be extended with `schedule_to_close_timeout: Option<Duration>` and `scheduled_at: OffsetDateTime` fields so that the sweeper can reconstruct Nexus timeout tracking without replaying history. The kernel SHALL populate `scheduled_at` from the `happened_at` timestamp of the `NexusOperationScheduled` history event, and `schedule_to_close_timeout` from the command parameters.
-5. THE `NexusSweepEntry` returned by `list_pending_nexus_operations_for_shard` SHALL carry `schedule_to_close_timeout` and `scheduled_at` derived from the durable `PendingNexusOperation` fields added in criterion 4.
+5. THE `NexusSweepEntry` the Sweeper derives for each pending Nexus operation SHALL carry `schedule_to_close_timeout` and `scheduled_at` derived from the durable `PendingNexusOperation` fields added in criterion 4. The Sweeper derives it from the run's workflow state ([recovery-index](../recovery-index/requirements.md) Requirement 4).
 
 ---
 
@@ -190,6 +208,7 @@ Depends on: Feature 1 (Lane OCC Retry and Mailbox Coalescing), Feature 2 (Activi
 3. THE Runtime SHALL NOT eagerly rehydrate all run actors after shard acquisition; run actors SHALL be loaded on demand when a command or due timer targets them.
 4. WHEN the Sweeper completes its initial scan, THE Runtime SHALL transition the shard to an active state that accepts commands.
 5. Shard-scoped background scanners (Timer_Scanner, Workflow_Timeout_Scanner, Activity_Timeout_Scanner, Nexus_Timeout_Scanner) SHALL NOT begin scanning for a shard until that shard has reached the Active state. This prevents scanners from injecting commands into lanes before the sweep has reconstructed the volatile state they depend on.
+6. WHEN a node without a placement controller takes a shard's lease itself at boot (self-assignment), THE Runtime SHALL run steps (1), (3) and (4) of criterion 1 for that shard, and SHALL skip step (2): with no other node to fence, no Lease_Renewer runs. Being the only owner does not make the Sweeper unnecessary, because the previous process's offered tasks and tracking state ended with it. Temporal v1.31.0 likewise rebuilds a shard's pending work from its persisted task queues whenever the shard loads, including a single-node restart (`newQueueBase`, `service/history/queues/queue_base.go:104-132 @ v1.31.0`).
 
 ---
 
@@ -226,10 +245,10 @@ Depends on: Feature 1 (Lane OCC Retry and Mailbox Coalescing), Feature 2 (Activi
 
 1. THE InMemoryStore SHALL maintain a mapping from RunKey to ShardId.
 2. WHEN a run is created, THE InMemoryStore SHALL assign the run to a shard (deterministically derived from the RunKey or explicitly provided).
-3. THE InMemoryStore SHALL support shard-filtered variants of `list_dispatchable_workflow_tasks`, `list_dispatchable_activity_tasks`, and `list_due_timers`.
-4. THE InMemoryStore SHALL support a shard-filtered query to list open runs with timeout configuration for a given shard.
-5. THE InMemoryStore SHALL support a shard-filtered query to list open activities for a given shard.
-6. THE InMemoryStore SHALL support a shard-filtered query to list pending Nexus operations with timeouts for a given shard.
+3. THE InMemoryStore SHALL support shard-filtered variants of `list_dispatchable_activity_tasks` and `list_due_timers`, and SHALL list a shard's recovery candidates ([recovery-index](../recovery-index/requirements.md) Requirement 6), from which the Sweeper derives a shard's dispatchable workflow tasks.
+4. FROM a shard's recovery candidates THE Sweeper SHALL derive the open runs with timeout configuration for that shard.
+5. FROM a shard's recovery candidates THE Sweeper SHALL derive the open activities for that shard.
+6. FROM a shard's recovery candidates THE Sweeper SHALL derive the pending Nexus operations with timeouts for that shard.
 
 ---
 

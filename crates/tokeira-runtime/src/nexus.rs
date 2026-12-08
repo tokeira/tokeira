@@ -4,9 +4,14 @@
 //! and registry, timeout tracking state, and the background scanner that
 //! detects timed-out Nexus operations.
 
+#[cfg(any(test, feature = "test-support"))]
+use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
+
+use tokeira_kernel::deadline_after;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, OnceLock, RwLock},
 };
 
 use anyhow::{Result, anyhow, bail};
@@ -15,10 +20,10 @@ use opentelemetry::KeyValue;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
+use tokeira_clock::Clock;
 use tokeira_kernel::{
-    Command, Link, LoadedRun, NexusCancellationRetryRequest, NexusOperationResolvedRequest,
-    NexusOperationRetryRequest, NexusResolution, NexusTimeoutType, PendingNexusOperation,
-    WorkerDeploymentVersionRef,
+    Command, Link, LoadedRun, NexusOperationResolvedRequest, NexusResolution, NexusTimeoutType,
+    PendingNexusOperation, WorkerDeploymentVersionRef,
 };
 use tokeira_storage::RunRepository;
 use tokeira_types::{
@@ -102,15 +107,16 @@ pub fn nexus_operation_next_attempt_at(
     schedule_to_close_timeout: Option<Duration>,
     now: OffsetDateTime,
 ) -> Option<OffsetDateTime> {
-    let factor = NEXUS_RETRY_BACKOFF_COEFFICIENT.powi(failed_attempts as i32);
+    let factor =
+        NEXUS_RETRY_BACKOFF_COEFFICIENT.powi(i32::try_from(failed_attempts).unwrap_or(i32::MAX));
     let delay_secs = (NEXUS_RETRY_INITIAL_INTERVAL.as_seconds_f64() * factor)
         .min(NEXUS_RETRY_MAXIMUM_INTERVAL.as_seconds_f64());
-    let next = now + Duration::seconds_f64(delay_secs);
+    let next = deadline_after(now, Duration::saturating_seconds_f64(delay_secs));
     // Only cap when schedule-to-close is set and positive (zero/absent = unbounded,
     // matching the request-timeout treatment); a retry at/after the deadline is terminal.
     if let Some(stc) = schedule_to_close_timeout
         && stc.is_positive()
-        && next >= scheduled_at + stc
+        && next >= deadline_after(scheduled_at, stc)
     {
         return None;
     }
@@ -207,18 +213,22 @@ pub struct NexusHttpFailureBody {
     pub details: serde_json::Value,
 }
 
-/// Resolves a namespace id to its human-readable name for outbound-metric tagging.
+/// Resolves a namespace id to its human-readable name for the runtime publisher.
 ///
-/// The caller-side StartOperation against an *External* endpoint is dispatched from the
-/// runtime publisher, which holds only the originator's [`RunKey`]/[`NamespaceId`] — never
-/// the namespace *name* (tokeira namespace ids are a non-invertible function of the name).
-/// The edge owns the name registry, so the bootstrap injects an implementation backed by
-/// the namespace cache; when absent (e.g. unit harnesses) the outbound metric simply omits
-/// the request rather than tagging it with an unresolved namespace.
+/// The publisher holds only namespace ids — never names (tokeira namespace ids are a
+/// non-invertible function of the name) — and needs a name twice: to tag the outbound
+/// metric of a caller-side StartOperation against an *External* endpoint with the
+/// originator's namespace, and to name the target namespace in the event that resolves an
+/// external signal or cancel request whose command named none. The edge owns the name
+/// registry, so the bootstrap injects an implementation backed by the namespace cache;
+/// when absent (e.g. unit harnesses) the outbound metric simply omits the request rather
+/// than tagging it with an unresolved namespace, and the resolving event keeps an empty
+/// name.
 #[async_trait]
 pub trait NexusNamespaceResolver: Send + Sync {
-    /// The namespace name for `namespace_id`, or `None` when it is unknown.
-    async fn name_for_id(&self, namespace_id: NamespaceId) -> Option<String>;
+    /// A successful absence is definitive; lookup errors remain retryable and
+    /// must never author a namespace-not-found workflow event.
+    async fn name_for_id(&self, namespace_id: NamespaceId) -> Result<Option<String>>;
 }
 
 #[async_trait]
@@ -425,8 +435,8 @@ struct NexusEndpointStoreState {
 /// In-memory [`NexusEndpointStore`] — the default-suite implementation (no live
 /// AWS/DSQL). Lock-protected like the matching table owner's `sync.RWMutex`, which
 /// serializes mutations to keep version authoring conflict-free.
-#[derive(Default)]
 pub struct InMemoryNexusEndpointStore {
+    identities: Arc<dyn tokeira_types::IdentitySource>,
     state: Mutex<NexusEndpointStoreState>,
 }
 
@@ -439,7 +449,25 @@ impl std::fmt::Debug for InMemoryNexusEndpointStore {
     }
 }
 
+impl Default for InMemoryNexusEndpointStore {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            identities: Arc::new(tokeira_types::RandomIdentities),
+        }
+    }
+}
+
 impl InMemoryNexusEndpointStore {
+    /// Use the stack's source for operator-created endpoint identities.
+    pub fn with_identity_source(
+        mut self,
+        identities: Arc<dyn tokeira_types::IdentitySource>,
+    ) -> Self {
+        self.identities = identities;
+        self
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -456,7 +484,7 @@ impl NexusEndpointStore for InMemoryNexusEndpointStore {
             return Err(NexusEndpointStoreError::DuplicateName(spec.name));
         }
         let record = NexusEndpointRecord {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: self.identities.next_uuid().to_string(),
             // version 1 = the table owner's create result (`entry.Version + 1` with a
             // 0 seed, `nexus_endpoint_manager.go:130 @ v1.31.0`).
             version: 1,
@@ -686,6 +714,12 @@ pub enum NexusTaskCorrelation {
         operation_id: String,
         /// Scheduled-event fence for stale-result rejection.
         scheduled_event_id: i64,
+        /// Exact generation captured before queue publication. Public task tokens
+        /// remain wire-compatible; this private route fences late worker replies.
+        attempt: NexusWorkflowAttempt,
+        /// Original source ownership for durable recovery dispatches. This opaque
+        /// local capability is never encoded into a worker-visible token.
+        authority: Option<NexusDeliveryAuthority>,
         /// Whether this delivery attempts to start or cancel the operation. Failed
         /// worker responses do not echo a response variant, so the private route
         /// retains this distinction for correct lifecycle handling.
@@ -719,6 +753,64 @@ pub enum NexusWorkflowTaskKind {
     StartOperation,
     /// `CancelOperation` invocation.
     CancelOperation,
+}
+
+/// Identity of one workflow-originated invocation, retained with its task ID.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NexusWorkflowAttempt {
+    /// Completed-attempt count observed before this invocation.
+    pub generation: u32,
+    /// Cancellation request identity; absent for a start invocation.
+    pub requested_event_id: Option<i64>,
+}
+
+/// Opaque ownership captured before a workflow-originated worker invocation.
+/// A reply may use this acquisition only; it cannot borrow a replacement owner's
+/// fence. The private fields prevent the edge from constructing authority.
+#[derive(Clone, Debug)]
+pub struct NexusDeliveryAuthority {
+    pub(crate) row: tokeira_storage::OperationRow,
+    pub(crate) attempt: crate::outbound::driver::Attempt,
+    expires_at: tokio::time::Instant,
+}
+
+impl NexusDeliveryAuthority {
+    pub(crate) fn new(
+        row: tokeira_storage::OperationRow,
+        attempt: crate::outbound::driver::Attempt,
+    ) -> Self {
+        Self {
+            row,
+            attempt,
+            expires_at: tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+        }
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.attempt.acquisition.valid() && tokio::time::Instant::now() < self.expires_at
+    }
+}
+
+impl PartialEq for NexusDeliveryAuthority {
+    fn eq(&self, other: &Self) -> bool {
+        self.row.incarnation == other.row.incarnation
+            && self.attempt.acquisition.shard_id == other.attempt.acquisition.shard_id
+            && self.attempt.acquisition.epoch == other.attempt.acquisition.epoch
+            && self.attempt.acquisition.generation == other.attempt.acquisition.generation
+            && self.expires_at == other.expires_at
+    }
+}
+
+impl Eq for NexusDeliveryAuthority {}
+
+/// An observed worker reply. Runtime hydration supplies its workflow identity;
+/// the edge translates only the response payload.
+#[derive(Clone, Debug)]
+pub enum NexusWorkerResult {
+    /// Outcome of a StartOperation invocation.
+    Start(NexusResolution),
+    /// Outcome of cancellation delivery, independent of operation completion.
+    Cancel(tokeira_kernel::NexusCancellationAttemptOutcome),
 }
 
 /// Routes an async Nexus completion back to the originator's pending operation.
@@ -920,10 +1012,9 @@ pub trait NexusCompletionClient: Send + Sync {
     /// application/json`. The `url` is always a resolved `http(s)://` address — the runtime
     /// resolves `SYSTEM_CALLBACK_URL` to the configured local listener before calling.
     ///
-    /// `links` are best-effort `Nexus-Link` headers and are **not essential to
-    /// resolution** (design.md §5). Wave 3 carries them in the signature but does not
-    /// yet emit the headers — link encoding lands with its producer (the firing handler
-    /// that builds the workflow-event start link from the close event) in Wave 4/5.
+    /// `links` carry best-effort completion metadata and are **not essential to
+    /// resolution** (design.md §5). The publisher passes stored callback links here,
+    /// but the HTTP implementation ignores them and emits no `Nexus-Link` headers.
     ///
     /// Returns the delivery outcome (never an `Err` for an HTTP/transport result — those
     /// are folded into `RetryableError`/`NonRetryableError`); the outer `Err` is
@@ -962,8 +1053,8 @@ pub enum NexusTaskRequest {
         operation: String,
         operation_id: String,
         /// Handler-issued async operation token, sent as the wire `operation_token` so a
-        /// WorkflowRunOperation handler can unmarshal it. Falls back to `operation_id` when
-        /// the op never started (no handler token).
+        /// WorkflowRunOperation handler can unmarshal it. The kernel sends a cancel only
+        /// after the async start, so the token is always present.
         operation_token: String,
     },
     /// Caller-facing HTTP request admitted and normalized by the compatibility
@@ -1105,6 +1196,10 @@ impl NexusQueueKey {
 
 #[derive(Clone)]
 pub struct NexusTaskBroker {
+    #[cfg(any(test, feature = "test-support"))]
+    hint_gate: Option<Arc<dyn HintGate>>,
+    identities: Arc<dyn tokeira_types::IdentitySource>,
+    shutdown: Option<crate::RuntimeShutdownHandle>,
     inner: Arc<AsyncMutex<NexusBrokerState>>,
     config_store: Arc<RwLock<Arc<dyn TaskQueueConfigStore>>>,
     observation_sink: Arc<RwLock<Arc<dyn crate::DemandObservationSink>>>,
@@ -1129,6 +1224,10 @@ impl std::fmt::Debug for NexusTaskBroker {
 impl Default for NexusTaskBroker {
     fn default() -> Self {
         Self {
+            #[cfg(any(test, feature = "test-support"))]
+            hint_gate: None,
+            identities: Arc::new(tokeira_types::RandomIdentities),
+            shutdown: None,
             inner: Arc::new(AsyncMutex::new(NexusBrokerState::default())),
             config_store: Arc::new(RwLock::new(Arc::new(
                 InMemoryTaskQueueConfigStore::default(),
@@ -1178,6 +1277,14 @@ enum NexusTakeOutcome {
     Empty,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+fn nexus_hint_queue(key: &NexusQueueKey) -> ResourceKey {
+    ResourceKey::Named {
+        domain: "nexus-queue".into(),
+        key: format!("{key:?}"),
+    }
+}
+
 fn nexus_config_key(key: &NexusQueueKey) -> TaskQueueConfigKey {
     TaskQueueConfigKey {
         namespace_id: key.namespace_id,
@@ -1219,6 +1326,26 @@ impl Drop for NexusWaiterGuard {
 }
 
 impl NexusTaskBroker {
+    /// Attach before cloning so Nexus delivery shares the manual stack's gate.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn with_hint_gate(mut self, gate: Option<Arc<dyn HintGate>>) -> Self {
+        self.hint_gate = gate;
+        self
+    }
+
+    /// Keep task-token identities and cancellation cleanup in the stack boundary.
+    pub(crate) fn with_stack(
+        mut self,
+        identities: Arc<dyn tokeira_types::IdentitySource>,
+        shutdown: crate::RuntimeShutdownHandle,
+    ) -> Self {
+        self.identities = identities;
+        if shutdown.is_manual() {
+            self.shutdown = Some(shutdown);
+        }
+        self
+    }
+
     /// Share the live volatile task-queue configuration store.
     pub fn set_task_queue_config_store(&self, store: Arc<dyn TaskQueueConfigStore>) {
         *self
@@ -1274,6 +1401,7 @@ impl NexusTaskBroker {
         run_key: RunKey,
         operation_id: String,
         scheduled_event_id: i64,
+        attempt: NexusWorkflowAttempt,
         request: NexusTaskRequest,
     ) {
         self.publish_workflow_versioned(
@@ -1281,6 +1409,7 @@ impl NexusTaskBroker {
             run_key,
             operation_id,
             scheduled_event_id,
+            attempt,
             request,
         )
         .await;
@@ -1296,7 +1425,52 @@ impl NexusTaskBroker {
         run_key: RunKey,
         operation_id: String,
         scheduled_event_id: i64,
+        attempt: NexusWorkflowAttempt,
         request: NexusTaskRequest,
+    ) {
+        self.publish_workflow_with_authority(
+            key,
+            run_key,
+            operation_id,
+            scheduled_event_id,
+            attempt,
+            request,
+            None,
+        )
+        .await;
+    }
+
+    pub(crate) async fn publish_recoverable_workflow(
+        &self,
+        key: NexusQueueKey,
+        run_key: RunKey,
+        operation_id: String,
+        scheduled_event_id: i64,
+        attempt: NexusWorkflowAttempt,
+        request: NexusTaskRequest,
+        authority: NexusDeliveryAuthority,
+    ) {
+        self.publish_workflow_with_authority(
+            key,
+            run_key,
+            operation_id,
+            scheduled_event_id,
+            attempt,
+            request,
+            Some(authority),
+        )
+        .await;
+    }
+
+    async fn publish_workflow_with_authority(
+        &self,
+        key: NexusQueueKey,
+        run_key: RunKey,
+        operation_id: String,
+        scheduled_event_id: i64,
+        attempt: NexusWorkflowAttempt,
+        request: NexusTaskRequest,
+        authority: Option<NexusDeliveryAuthority>,
     ) {
         let task_kind = match &request {
             NexusTaskRequest::StartOperation { .. } => NexusWorkflowTaskKind::StartOperation,
@@ -1318,9 +1492,33 @@ impl NexusTaskBroker {
             .copied()
             .unwrap_or(0)
             > 0;
+        #[cfg(any(test, feature = "test-support"))]
+        let hint_queue = self.hint_gate.as_ref().map(|_| nexus_hint_queue(&key));
         let mut inner = self.inner.lock().await;
+        if let Some(authority) = &authority {
+            // Local suppression lasts only for a bounded worker attempt. Losing
+            // the broker or its reply route leaves the durable operation intact.
+            let mut expired = HashSet::new();
+            for (id, correlation) in &inner.outstanding {
+                if let NexusTaskCorrelation::Workflow {
+                    authority: Some(existing),
+                    ..
+                } = correlation
+                {
+                    if !existing.active() {
+                        expired.insert(id.clone());
+                    } else if existing.row.incarnation == authority.row.incarnation {
+                        return;
+                    }
+                }
+            }
+            inner.outstanding.retain(|id, _| !expired.contains(id));
+            for queue in inner.ready.values_mut() {
+                queue.retain(|task| !expired.contains(&task.token.task_id));
+            }
+        }
         let task_id = loop {
-            let candidate = uuid::Uuid::new_v4().to_string();
+            let candidate = self.identities.next_uuid().to_string();
             if !inner.outstanding.contains_key(&candidate) {
                 break candidate;
             }
@@ -1336,6 +1534,8 @@ impl NexusTaskBroker {
                 run_key,
                 operation_id,
                 scheduled_event_id,
+                attempt,
+                authority,
                 task_kind,
                 origin: key.worker_task_origin(),
             },
@@ -1377,7 +1577,18 @@ impl NexusTaskBroker {
                 .clone();
             let _ = sink.try_observe(observation);
         }
-        wake.notify_waiters();
+        tokeira_storage::notify_hint!(
+            self.hint_gate.as_ref(),
+            wake,
+            notify_waiters,
+            "nexus_poller",
+            hint_queue.clone().expect("gate retained queue"),
+            vec![
+                hint_queue.expect("gate retained queue"),
+                ResourceKey::Run(run_key)
+            ],
+            Rediscovery::Recheck("NexusTaskBroker::poll_versioned_for_worker (next poll)".into()),
+        );
     }
 
     /// Publish a caller-facing HTTP task and return its delivery lease.
@@ -1393,7 +1604,7 @@ impl NexusTaskBroker {
         waiter_id: String,
         request: NexusTaskRequest,
     ) -> NexusHttpDispatchLease {
-        let task_id = uuid::Uuid::new_v4().to_string();
+        let task_id = self.identities.next_uuid().to_string();
         let token = NexusTaskToken {
             namespace_id: namespace_id.0.to_string(),
             task_queue: task_queue.0.clone(),
@@ -1457,13 +1668,15 @@ impl NexusTaskBroker {
         claim_epoch: u64,
         request: NexusTaskRequest,
     ) -> NexusWorkerComputeDispatchLease {
-        let task_id = uuid::Uuid::new_v4().to_string();
+        let task_id = self.identities.next_uuid().to_string();
         let token = NexusTaskToken {
             namespace_id: namespace_id.0.to_string(),
             task_queue: task_queue.0.clone(),
             task_id: task_id.clone(),
         };
         let key = NexusQueueKey::unversioned(namespace_id, task_queue);
+        #[cfg(any(test, feature = "test-support"))]
+        let hint_queue = self.hint_gate.as_ref().map(|_| nexus_hint_queue(&key));
         let mut inner = self.inner.lock().await;
         inner.outstanding.insert(
             task_id.clone(),
@@ -1484,7 +1697,21 @@ impl NexusTaskBroker {
             });
         let wake = inner.wakes.entry(key).or_default().clone();
         drop(inner);
-        wake.notify_waiters();
+        tokeira_storage::notify_hint!(
+            self.hint_gate.as_ref(),
+            wake,
+            notify_waiters,
+            "nexus_poller",
+            hint_queue.clone().expect("gate retained queue"),
+            vec![
+                hint_queue.expect("gate retained queue"),
+                ResourceKey::Named {
+                    domain: "worker-compute-action".into(),
+                    key: action_id.to_string(),
+                }
+            ],
+            Rediscovery::Recheck("NexusTaskBroker::poll_versioned_for_worker (next poll)".into()),
+        );
         NexusWorkerComputeDispatchLease {
             task_id: Some(task_id),
             action_id,
@@ -1890,11 +2117,17 @@ impl Drop for NexusWorkerComputeDispatchLease {
         let action_id = self.action_id;
         let claim_epoch = self.claim_epoch;
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
+            let shutdown = broker.shutdown.clone();
+            let future = async move {
                 broker
                     .expire_worker_compute(&task_id, action_id, claim_epoch)
                     .await;
-            });
+            };
+            if let Some(shutdown) = shutdown {
+                let _cleanup = shutdown.spawn(future);
+            } else {
+                runtime.spawn(future);
+            }
         }
     }
 }
@@ -1919,9 +2152,15 @@ impl Drop for NexusHttpDispatchLease {
         };
         let broker = self.broker.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
+            let shutdown = broker.shutdown.clone();
+            let future = async move {
                 broker.expire_http(&task_id).await;
-            });
+            };
+            if let Some(shutdown) = shutdown {
+                let _cleanup = shutdown.spawn(future);
+            } else {
+                runtime.spawn(future);
+            }
         }
     }
 }
@@ -1963,8 +2202,8 @@ impl NexusHttpClient for NoopNexusHttpClient {
 /// This is deliberately the opposite philosophy from [`NoopNexusHttpClient`] (which
 /// errors to surface a missing client loudly): it silently "succeeds". It is intended
 /// as an explicit **test** double — the production runtime must wire the real
-/// `HttpNexusCompletionClient`. The runtime-constructor default (loud-vs-silent) is
-/// decided when delivery is wired (Wave 4).
+/// `HttpNexusCompletionClient`. [`NexusCompletionDeps::default`] selects this
+/// no-I/O client; the engine bootstrap injects the HTTP client for delivery.
 #[derive(Debug)]
 pub struct NoopNexusCompletionClient;
 
@@ -1982,16 +2221,99 @@ impl NexusCompletionClient for NoopNexusCompletionClient {
     }
 }
 
+/// Cached authoritative operation timing; absence on an entry requests an immediate reload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NexusTimeouts {
+    /// Whole-operation deadline duration, including invocation backoff.
+    pub schedule_to_close: Option<Duration>,
+    /// Deadline duration while waiting for the operation to start.
+    pub schedule_to_start: Option<Duration>,
+    /// Duration allowed after asynchronous start.
+    pub start_to_close: Option<Duration>,
+    /// Whether schedule-to-start no longer applies.
+    pub started: bool,
+    /// Authoritative anchor of start-to-close.
+    pub started_at: Option<OffsetDateTime>,
+}
+
+impl From<&PendingNexusOperation> for NexusTimeouts {
+    fn from(op: &PendingNexusOperation) -> Self {
+        Self {
+            schedule_to_close: op.schedule_to_close_timeout,
+            schedule_to_start: op.schedule_to_start_timeout,
+            start_to_close: op.start_to_close_timeout,
+            started: op.started,
+            started_at: op.started_at,
+        }
+    }
+}
+
+pub(crate) fn nexus_timeout_due_at(entry: &NexusTimeoutEntry) -> Option<OffsetDateTime> {
+    let Some(cache) = entry.timeouts else {
+        return Some(time::PrimitiveDateTime::MIN.assume_utc());
+    };
+    // Nexus timers are inclusive, unlike activity timeouts. Zero disables a timer
+    // (components/nexusoperations/statemachine.go:144-167 @ v1.31.0).
+    let due = |anchor, timeout: Option<Duration>| {
+        timeout
+            .filter(|t| !t.is_zero())
+            .map(|t| deadline_after(anchor, t))
+    };
+    [
+        due(entry.scheduled_at, cache.schedule_to_close),
+        (!cache.started)
+            .then(|| due(entry.scheduled_at, cache.schedule_to_start))
+            .flatten(),
+        cache
+            .started_at
+            .and_then(|anchor| due(anchor, cache.start_to_close)),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+}
+
+/// Cached callback lifecycle; authoritative state is reloaded before delivery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletionCallbackTiming {
+    /// Committed lifecycle controls whether a retry is eligible.
+    pub state: tokeira_kernel::CallbackState,
+    /// Backoff deadline; Scheduled callbacks need no explicit timestamp.
+    pub next_attempt_at: Option<OffsetDateTime>,
+}
+impl From<&tokeira_kernel::CompletionCallback> for CompletionCallbackTiming {
+    fn from(callback: &tokeira_kernel::CompletionCallback) -> Self {
+        Self {
+            state: callback.state.clone(),
+            next_attempt_at: callback.next_attempt_at,
+        }
+    }
+}
+pub(crate) fn callback_due_at(entry: &CompletionCallbackTrackingEntry) -> Option<OffsetDateTime> {
+    // Known Scheduled entries already have a first delivery in flight. Recovery
+    // leaves their timing unknown to regenerate a potentially lost invocation;
+    // otherwise the full pass is the backstop for a lost first delivery.
+    match entry.timing.as_ref() {
+        None => Some(time::PrimitiveDateTime::MIN.assume_utc()),
+        Some(timing) => match timing.state {
+            tokeira_kernel::CallbackState::BackingOff => timing.next_attempt_at,
+            _ => None,
+        },
+    }
+}
+
 /// Volatile index of which open Nexus operations to watch for timeouts.
 ///
 /// This is a derived index, not authority: it lists *which* `(run, operation)`
-/// pairs the scanner must check. The timeout deadlines, `started`/`started_at`
-/// anchors, and current liveness are read from the durable `PendingNexusOperation`
-/// at scan time (history is authority, AGENTS §3). On shard takeover the index is
+/// pairs the scanner must check. Cached deadlines select due-only reloads; every
+/// interval also refreshes all entries. The durable `PendingNexusOperation`
+/// remains the authority at scan time (history is authority, AGENTS §3). On shard takeover the index is
 /// rebuilt from durable state by `crate::recovery::sweep_shard`; losing it only
 /// delays firing until the rebuild, never changes the outcome.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NexusTimeoutEntry {
+    /// Derived deadline cache, refreshed from committed operation state.
+    pub timeouts: Option<NexusTimeouts>,
     pub run_key: RunKey,
     pub shard_id: ShardId,
     pub operation_id: String,
@@ -1999,57 +2321,71 @@ pub struct NexusTimeoutEntry {
     pub scheduled_at: OffsetDateTime,
 }
 
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Debug)]
 pub struct NexusTimeoutTrackingState {
-    inner: Arc<Mutex<HashMap<(RunKey, String), NexusTimeoutEntry>>>,
+    pub(crate) wake: crate::deadline_wake::DeadlineWake,
+    pub(crate) inner:
+        crate::acquisition_tracking::AcquisitionEntries<(RunKey, String), NexusTimeoutEntry>,
+}
+
+impl Default for NexusTimeoutTrackingState {
+    fn default() -> Self {
+        let wake = crate::deadline_wake::DeadlineWake::default();
+        Self {
+            inner: crate::acquisition_tracking::AcquisitionEntries::with_deadlines(
+                wake.clone(),
+                nexus_timeout_due_at,
+            ),
+            wake,
+        }
+    }
 }
 
 impl NexusTimeoutTrackingState {
+    pub(crate) fn set_owner(&self, owner: Arc<RwLock<ShardOwner>>) {
+        self.inner.set_owner(owner);
+    }
+    pub(crate) fn for_acquisition(&self, acquisition: crate::shard::ShardAcquisition) -> Self {
+        Self {
+            inner: self.inner.for_acquisition(acquisition),
+            ..self.clone()
+        }
+    }
+    /// Install only for the current acquisition; recovery may install before activation.
     pub fn insert(&self, entry: NexusTimeoutEntry) {
-        self.inner
-            .lock()
-            .expect("inner lock poisoned")
-            .insert((entry.run_key, entry.operation_id.clone()), entry);
+        self.inner.insert(
+            (entry.run_key, entry.operation_id.clone()),
+            entry.shard_id,
+            entry,
+        );
     }
-
+    /// Stop tracking after the authoritative transition has resolved this key.
     pub fn remove(&self, run_key: RunKey, operation_id: &str) {
-        self.inner
-            .lock()
-            .expect("inner lock poisoned")
-            .remove(&(run_key, operation_id.to_string()));
+        self.inner.remove(&(run_key, operation_id.to_string()));
     }
-
-    pub fn remove_all_for_run(&self, run_key: RunKey) {
-        self.inner
-            .lock()
-            .expect("inner lock poisoned")
-            .retain(|(candidate, _), _| *candidate != run_key);
-    }
-
+    /// Purge the departing home under the ownership lock, before a replacement can install.
     pub fn remove_all_for_shard(&self, shard_id: ShardId) {
-        self.inner
-            .lock()
-            .expect("inner lock poisoned")
-            .retain(|_, entry| entry.shard_id != shard_id);
+        self.inner.retain(|_, entry| entry.shard_id != shard_id);
     }
-
+    /// Snapshot values for inspection; scanners additionally validate acquisition and revision.
     pub fn snapshot(&self) -> Vec<NexusTimeoutEntry> {
         self.inner
-            .lock()
-            .expect("inner lock poisoned")
-            .values()
-            .cloned()
+            .snapshot(None)
+            .into_iter()
+            .map(|entry| entry.value)
             .collect()
     }
-
+    /// Snapshot only this execution home's values.
     pub fn snapshot_for_shard(&self, shard_id: ShardId) -> Vec<NexusTimeoutEntry> {
         self.inner
-            .lock()
-            .expect("inner lock poisoned")
-            .values()
-            .filter(|entry| entry.shard_id == shard_id)
-            .cloned()
+            .snapshot(Some(shard_id))
+            .into_iter()
+            .map(|entry| entry.value)
             .collect()
+    }
+    /// Forget all entries after the run's physical deletion.
+    pub fn remove_all_for_run(&self, run_key: RunKey) {
+        self.inner.retain(|(key, _), _| *key != run_key);
     }
 }
 
@@ -2057,69 +2393,140 @@ impl NexusTimeoutTrackingState {
 /// scanner must re-fire.
 ///
 /// Like [`NexusTimeoutTrackingState`] this is a derived index, not authority: it lists
-/// *which* `(run, callback_index)` pairs are backing off. The `next_attempt_at`
-/// deadline and current `CallbackState` are read from the durable `CompletionCallback`
-/// at scan time (history is authority, AGENTS §3). On shard takeover the index is
+/// *which* `(run, callback_index)` pairs need delivery. Cached lifecycle and deadline
+/// select due-only reloads, with a full refresh every interval. Durable callbacks
+/// remain authoritative at scan time (history is authority, AGENTS §3). On shard takeover the index is
 /// rebuilt from durable state by `crate::recovery::sweep_shard`; losing it only
 /// delays a retry until the rebuild, never changes the outcome.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletionCallbackTrackingEntry {
+    /// Derived lifecycle cache; unknown entries are reloaded immediately.
+    pub timing: Option<CompletionCallbackTiming>,
     pub run_key: RunKey,
     pub shard_id: ShardId,
     pub callback_index: usize,
 }
 
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Debug)]
 pub struct CompletionCallbackTrackingState {
-    inner: Arc<Mutex<HashMap<(RunKey, usize), CompletionCallbackTrackingEntry>>>,
+    pub(crate) wake: crate::deadline_wake::DeadlineWake,
+    pub(crate) inner: crate::acquisition_tracking::AcquisitionEntries<
+        (RunKey, usize),
+        CompletionCallbackTrackingEntry,
+    >,
+    in_flight: Arc<Mutex<HashSet<(RunKey, usize, u64)>>>,
+    shutdown: Arc<OnceLock<crate::RuntimeShutdownHandle>>,
+}
+
+/// One callback HTTP attempt per acquisition. Cancellation drops the permit;
+/// an old permit cannot release a replacement generation's admission.
+#[derive(Debug)]
+pub(crate) struct CallbackAttemptPermit {
+    key: (RunKey, usize, u64),
+    in_flight: Arc<Mutex<HashSet<(RunKey, usize, u64)>>>,
+}
+
+impl Drop for CallbackAttemptPermit {
+    fn drop(&mut self) {
+        self.in_flight
+            .lock()
+            .expect("callback admission lock poisoned")
+            .remove(&self.key);
+    }
+}
+
+impl Default for CompletionCallbackTrackingState {
+    fn default() -> Self {
+        let wake = crate::deadline_wake::DeadlineWake::default();
+        Self {
+            inner: crate::acquisition_tracking::AcquisitionEntries::with_deadlines(
+                wake.clone(),
+                callback_due_at,
+            ),
+            wake,
+            in_flight: Default::default(),
+            shutdown: Default::default(),
+        }
+    }
 }
 
 impl CompletionCallbackTrackingState {
+    pub(crate) fn set_owner(&self, owner: Arc<RwLock<ShardOwner>>) {
+        self.inner.set_owner(owner);
+    }
+    pub(crate) fn for_acquisition(&self, acquisition: crate::shard::ShardAcquisition) -> Self {
+        Self {
+            inner: self.inner.for_acquisition(acquisition),
+            ..self.clone()
+        }
+    }
+    pub(crate) fn set_shutdown(&self, shutdown: crate::RuntimeShutdownHandle) {
+        let _ = self.shutdown.set(shutdown);
+    }
+    pub(crate) fn shutdown(&self) -> Option<crate::RuntimeShutdownHandle> {
+        self.shutdown.get().cloned()
+    }
+    pub(crate) fn begin_attempt(
+        &self,
+        run: RunKey,
+        index: usize,
+    ) -> Option<(crate::outbound::driver::Attempt, CallbackAttemptPermit)> {
+        if self
+            .shutdown()
+            .is_some_and(|shutdown| shutdown.cancellation_token().is_cancelled())
+        {
+            return None;
+        }
+        let tracked = self.inner.tracked(&(run, index))?;
+        let attempt = self.inner.outbound_attempt(&tracked)?;
+        let key = (run, index, attempt.acquisition.generation);
+        let mut pending = self
+            .in_flight
+            .lock()
+            .expect("callback admission lock poisoned");
+        if pending.len() >= 32 || !pending.insert(key) {
+            return None;
+        }
+        Some((
+            attempt,
+            CallbackAttemptPermit {
+                key,
+                in_flight: self.in_flight.clone(),
+            },
+        ))
+    }
+    /// Install only for the current acquisition; recovery may install before activation.
     pub fn insert(&self, entry: CompletionCallbackTrackingEntry) {
         self.inner
-            .lock()
-            .expect("inner lock poisoned")
-            .insert((entry.run_key, entry.callback_index), entry);
+            .insert((entry.run_key, entry.callback_index), entry.shard_id, entry);
     }
-
+    /// Stop tracking after the authoritative transition has resolved this key.
     pub fn remove(&self, run_key: RunKey, callback_index: usize) {
-        self.inner
-            .lock()
-            .expect("inner lock poisoned")
-            .remove(&(run_key, callback_index));
+        self.inner.remove(&(run_key, callback_index));
     }
-
-    pub fn remove_all_for_run(&self, run_key: RunKey) {
-        self.inner
-            .lock()
-            .expect("inner lock poisoned")
-            .retain(|(candidate, _), _| *candidate != run_key);
-    }
-
+    /// Purge the departing home under the ownership lock, before a replacement can install.
     pub fn remove_all_for_shard(&self, shard_id: ShardId) {
-        self.inner
-            .lock()
-            .expect("inner lock poisoned")
-            .retain(|_, entry| entry.shard_id != shard_id);
+        self.inner.retain(|_, entry| entry.shard_id != shard_id);
     }
-
+    /// Snapshot values for inspection; scanners additionally validate acquisition and revision.
     pub fn snapshot(&self) -> Vec<CompletionCallbackTrackingEntry> {
         self.inner
-            .lock()
-            .expect("inner lock poisoned")
-            .values()
-            .cloned()
+            .snapshot(None)
+            .into_iter()
+            .map(|entry| entry.value)
             .collect()
     }
-
+    /// Snapshot only this execution home's values.
     pub fn snapshot_for_shard(&self, shard_id: ShardId) -> Vec<CompletionCallbackTrackingEntry> {
         self.inner
-            .lock()
-            .expect("inner lock poisoned")
-            .values()
-            .filter(|entry| entry.shard_id == shard_id)
-            .cloned()
+            .snapshot(Some(shard_id))
+            .into_iter()
+            .map(|entry| entry.value)
             .collect()
+    }
+    /// Forget all entries after the run's physical deletion.
+    pub fn remove_all_for_run(&self, run_key: RunKey) {
+        self.inner.retain(|(key, _), _| *key != run_key);
     }
 }
 
@@ -2262,7 +2669,7 @@ pub fn nexus_completion_backoff(
 
     // Hard positive floor: a degenerate (non-positive) config must not yield a zero
     // deadline that hot-loops the scanner.
-    Duration::seconds_f64(jittered.max(0.001))
+    Duration::saturating_seconds_f64(jittered.max(0.001))
 }
 
 /// Decide which Nexus timeout, if any, the live operation has breached at `now`.
@@ -2274,7 +2681,7 @@ pub fn nexus_completion_backoff(
 /// operation has not started; start-to-close is anchored at the started time and
 /// only once started. A zero/unset timeout means "no deadline" (v1.31.0 only
 /// emits the task when `AsDuration() != 0`), which is the opposite of the
-/// activity scanner's zero-means-immediate convention — Nexus has no schedule
+/// workflow-task scanner's zero-means-immediate convention — Nexus has no schedule
 /// command default, so an unset timeout must not fire. When more than one
 /// deadline has passed, the earliest-anchored applicable one is reported; since
 /// the conformance suite sets exactly one timeout per operation, precedence only
@@ -2296,19 +2703,28 @@ pub fn evaluate_nexus_timeout(
     if let Some(timeout) = op.schedule_to_close_timeout
         && !timeout.is_zero()
     {
-        consider(op.scheduled_at + timeout, NexusTimeoutType::ScheduleToClose);
+        consider(
+            deadline_after(op.scheduled_at, timeout),
+            NexusTimeoutType::ScheduleToClose,
+        );
     }
     if !op.started
         && let Some(timeout) = op.schedule_to_start_timeout
         && !timeout.is_zero()
     {
-        consider(op.scheduled_at + timeout, NexusTimeoutType::ScheduleToStart);
+        consider(
+            deadline_after(op.scheduled_at, timeout),
+            NexusTimeoutType::ScheduleToStart,
+        );
     }
     if let Some(started_at) = op.started_at
         && let Some(timeout) = op.start_to_close_timeout
         && !timeout.is_zero()
     {
-        consider(started_at + timeout, NexusTimeoutType::StartToClose);
+        consider(
+            deadline_after(started_at, timeout),
+            NexusTimeoutType::StartToClose,
+        );
     }
 
     fired.map(|(_, kind)| kind)
@@ -2317,37 +2733,57 @@ pub fn evaluate_nexus_timeout(
 /// Evaluate the watched Nexus operations once and resolve any that have timed
 /// out, capped at `max_timeouts_per_scan`.
 ///
-/// Each entry's run is reloaded from `repo` because the live `PendingNexusOperation`
+/// Only due or full-pass refresh entries are selected, in deadline order. Failed
+/// attempts wait for reconciliation; capped unattempted work continues immediately.
+/// Each selected run is reloaded from `repo` because the live `PendingNexusOperation`
 /// is the authority for the current timeouts, the started anchor, and whether the
 /// operation still exists (mirrors the activity scanner). An entry whose run is
 /// absent, or whose operation is no longer pending, is dropped (it resolved by
 /// another path); a load error is transient and leaves the entry for the next scan.
-pub(crate) async fn scan_nexus_timeouts_once<R>(
+pub(crate) async fn scan_nexus_timeouts_at<R>(
     repo: &R,
     tracking: &NexusTimeoutTrackingState,
     shard_id: Option<ShardId>,
     lanes: &[LaneHandle],
     lane_count: usize,
     config: &NexusTimeoutScannerConfig,
+    now: OffsetDateTime,
 ) where
     R: RunRepository + 'static,
 {
-    let now = OffsetDateTime::now_utc();
-    let entries = match shard_id {
-        Some(shard_id) => tracking.snapshot_for_shard(shard_id),
-        None => tracking.snapshot(),
-    };
+    let mut entries = tracking.inner.select_active(shard_id, |entry| {
+        entry.refresh_pending
+            || (entry.deadline_pending
+                && nexus_timeout_due_at(&entry.value).is_some_and(|due| due <= now))
+    });
+    entries.sort_by_key(|entry| {
+        (
+            nexus_timeout_due_at(&entry.value),
+            entry.value.run_key,
+            entry.value.operation_id.clone(),
+        )
+    });
     let mut submitted = 0usize;
 
-    for entry in entries {
+    for tracked in entries {
+        if !tracking.inner.active(&tracked) {
+            continue;
+        }
+        let entry = tracked.value.clone();
         if submitted >= config.max_timeouts_per_scan {
             break;
         }
 
+        let key = (entry.run_key, entry.operation_id.clone());
+        if !tracking.inner.mark_attempted(&key, &tracked) {
+            continue;
+        }
         let state = match repo.load_run(entry.run_key).await {
             Ok(LoadedRun::Existing(state)) => state,
             Ok(LoadedRun::Absent) => {
-                tracking.remove(entry.run_key, &entry.operation_id);
+                tracking
+                    .inner
+                    .remove_submitted(&(entry.run_key, entry.operation_id.clone()), &tracked);
                 continue;
             }
             Err(error) => {
@@ -2361,69 +2797,23 @@ pub(crate) async fn scan_nexus_timeouts_once<R>(
             }
         };
 
+        if !tracking.inner.active(&tracked) {
+            continue;
+        }
         let Some(operation) = state.pending_nexus_operations.get(&entry.operation_id) else {
-            tracking.remove(entry.run_key, &entry.operation_id);
+            tracking
+                .inner
+                .remove_submitted(&(entry.run_key, entry.operation_id.clone()), &tracked);
             continue;
         };
 
+        tracking
+            .inner
+            .refresh_scanned(&key, &tracked, now, |entry| {
+                entry.timeouts = Some(NexusTimeouts::from(operation));
+                entry.scheduled_at = operation.scheduled_at;
+            });
         let Some(timeout_type) = evaluate_nexus_timeout(operation, now) else {
-            // Not timed out. If the operation is backing off and its next attempt is
-            // due, re-dispatch it. Schedule-to-close (checked just above) dominates: had
-            // it fired we would have taken the timeout branch instead (Invariant 3). The
-            // kernel fences against a double re-dispatch, so this is fire-and-forget and
-            // the entry stays tracked (the op is still pending until a terminal outcome).
-            if operation.next_attempt_at.is_some_and(|next| now >= next) {
-                runtime_metrics::record_scanner_dispatched(
-                    "nexus_retry",
-                    shard_id.map(|s| s.0).unwrap_or(0),
-                );
-                let lane = pick_lane_for_run_key(lanes, lane_count, entry.run_key).clone();
-                let _ = lane
-                    .submit(
-                        entry.run_key,
-                        Command::NexusOperationRetry(NexusOperationRetryRequest {
-                            operation_id: entry.operation_id.clone(),
-                            scheduled_event_id: entry.scheduled_event_id,
-                            now,
-                        }),
-                    )
-                    .await;
-                submitted += 1;
-            }
-            if operation
-                .cancellation
-                .as_ref()
-                .and_then(|cancellation| {
-                    cancellation
-                        .next_attempt_at
-                        .map(|next| (cancellation.requested_event_id, next))
-                })
-                .is_some_and(|(_, next)| now >= next)
-                && submitted < config.max_timeouts_per_scan
-            {
-                let requested_event_id = operation
-                    .cancellation
-                    .as_ref()
-                    .map(|cancellation| cancellation.requested_event_id)
-                    .unwrap_or_default();
-                runtime_metrics::record_scanner_dispatched(
-                    "nexus_cancel_retry",
-                    shard_id.map(|s| s.0).unwrap_or(0),
-                );
-                let lane = pick_lane_for_run_key(lanes, lane_count, entry.run_key).clone();
-                let _ = lane
-                    .submit(
-                        entry.run_key,
-                        Command::NexusCancellationRetry(NexusCancellationRetryRequest {
-                            operation_id: entry.operation_id.clone(),
-                            scheduled_event_id: entry.scheduled_event_id,
-                            requested_event_id,
-                            now,
-                        }),
-                    )
-                    .await;
-                submitted += 1;
-            }
             continue;
         };
 
@@ -2436,6 +2826,7 @@ pub(crate) async fn scan_nexus_timeouts_once<R>(
             .submit(
                 entry.run_key,
                 Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                    expected_attempt: None,
                     operation_id: entry.operation_id.clone(),
                     scheduled_event_id: entry.scheduled_event_id,
                     resolution: NexusResolution::TimedOut { timeout_type },
@@ -2446,20 +2837,23 @@ pub(crate) async fn scan_nexus_timeouts_once<R>(
             .map(|_| ());
 
         match result {
-            Ok(()) => tracking.remove(entry.run_key, &entry.operation_id),
+            Ok(()) => tracking
+                .inner
+                .remove_submitted(&(entry.run_key, entry.operation_id.clone()), &tracked),
             Err(error) => {
-                let message = error.to_string();
                 // Kernel rejection means the operation already resolved or advanced
                 // past the state this timeout was computed against, so the entry is
                 // stale: drop it. Other errors are transient and keep the entry.
-                if message.contains("kernel rejected") {
+                if error.downcast_ref::<crate::KernelRejected>().is_some() {
                     tracing::debug!(
                         ?error,
                         run_key = ?entry.run_key,
                         operation_id = entry.operation_id,
                         "nexus timeout scanner timeout rejected by kernel"
                     );
-                    tracking.remove(entry.run_key, &entry.operation_id);
+                    tracking
+                        .inner
+                        .remove_submitted(&(entry.run_key, entry.operation_id.clone()), &tracked);
                 } else {
                     tracing::warn!(
                         ?error,
@@ -2482,13 +2876,25 @@ pub(crate) async fn run_nexus_timeout_scanner<R>(
     shard_owner: Arc<RwLock<ShardOwner>>,
     config: NexusTimeoutScannerConfig,
     cancel: CancellationToken,
+    clock: Arc<dyn Clock>,
 ) where
     R: RunRepository + 'static,
 {
+    let mut full = crate::deadline_wake::FullPass::new(config.scan_interval, clock.now());
     loop {
+        let now = clock.now();
+        let revision = tracking.wake.begin_plan();
+        let delay = tracking.inner.deadline_delay(now, full.remaining(now));
+        let delay = tracking.wake.plan(now, revision, delay);
         tokio::select! {
             _ = cancel.cancelled() => break,
-            _ = tokio::time::sleep(config.scan_interval) => {}
+            _ = tokio::time::sleep(delay) => {},
+            _ = tracking.wake.notify.notified() => {}
+        }
+        let now = clock.now();
+        tracking.wake.start_scan(now);
+        if full.start(now) {
+            tracking.inner.begin_full_pass(true);
         }
 
         let active_shards: Vec<_> = shard_owner
@@ -2498,18 +2904,27 @@ pub(crate) async fn run_nexus_timeout_scanner<R>(
             .collect();
         for shard_id in active_shards {
             runtime_metrics::record_scanner_tick("nexus_timeout", shard_id.0);
-            scan_nexus_timeouts_once(
+            scan_nexus_timeouts_at(
                 repo.as_ref(),
                 &tracking,
                 Some(shard_id),
                 &lanes,
                 lane_count,
                 &config,
+                clock.now(),
             )
             .await;
         }
     }
 }
+
+#[cfg(test)]
+#[path = "nexus_deadline_tests.rs"]
+mod deadline_tests;
+
+#[cfg(test)]
+#[path = "nexus_hint_tests.rs"]
+mod hint_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2588,6 +3003,7 @@ mod tests {
                 RunKey::new(),
                 "operation".to_owned(),
                 7,
+                Default::default(),
                 cancel_request("operation"),
             )
             .await;
@@ -2649,6 +3065,7 @@ mod tests {
                 RunKey::new(),
                 "operation".to_owned(),
                 7,
+                Default::default(),
                 cancel_request("operation"),
             )
             .await;
@@ -2810,7 +3227,7 @@ mod tests {
                         key.clone(),
                         run_key,
                         operation_id.clone(),
-                        11,
+                        11,Default::default(),
                         cancel_request(&operation_id),
                     )
                     .await;
@@ -2832,6 +3249,8 @@ mod tests {
                 prop_assert_eq!(
                     broker.consume(&decoded.task_id).await,
                     Some(NexusTaskCorrelation::Workflow {
+                        authority: None,
+                        attempt: Default::default(),
                         run_key,
                         operation_id,
                         scheduled_event_id: 11,
@@ -2870,7 +3289,7 @@ mod tests {
                         task_queue.clone(),
                         first_run,
                         first_operation.clone(),
-                        1,
+                        1,Default::default(),
                         NexusTaskRequest::CancelOperation {
                             service: "svc".to_owned(),
                             operation: "cancel".to_owned(),
@@ -2885,7 +3304,7 @@ mod tests {
                         task_queue.clone(),
                         second_run,
                         second_operation.clone(),
-                        2,
+                        2,Default::default(),
                         NexusTaskRequest::CancelOperation {
                             service: "svc".to_owned(),
                             operation: "cancel".to_owned(),
@@ -2907,6 +3326,8 @@ mod tests {
                 prop_assert_eq!(
                     broker.consume(&first.token.task_id).await,
                     Some(NexusTaskCorrelation::Workflow {
+                        authority: None,
+                        attempt: Default::default(),
                         run_key: first_run,
                         operation_id: first_operation,
                         scheduled_event_id: 1,
@@ -2918,6 +3339,8 @@ mod tests {
                 prop_assert_eq!(
                     broker.consume(&second.token.task_id).await,
                     Some(NexusTaskCorrelation::Workflow {
+                        authority: None,
+                        attempt: Default::default(),
                         run_key: second_run,
                         operation_id: second_operation,
                         scheduled_event_id: 2,
@@ -2955,7 +3378,7 @@ mod tests {
                         task_queue.clone(),
                         run_key,
                         operation_id.clone(),
-                        7,
+                        7,Default::default(),
                         NexusTaskRequest::CancelOperation {
                             service: "svc".to_owned(),
                             operation: "cancel".to_owned(),
@@ -2989,6 +3412,8 @@ mod tests {
                 prop_assert_eq!(
                     broker.consume(&workflow.token.task_id).await,
                     Some(NexusTaskCorrelation::Workflow {
+                        authority: None,
+                        attempt: Default::default(),
                         run_key,
                         operation_id,
                         scheduled_event_id: 7,

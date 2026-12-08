@@ -17,6 +17,11 @@ use tokeira_types::{BundleId, IncarnationId, ShardEpoch};
 /// stable contract even if the internal implementation changes.
 #[derive(Debug, Error)]
 pub enum EdgeError {
+    /// Preserve the execution owner's protocol status, including authentication
+    /// and cancellation, through the poll adapter without reclassifying it.
+    #[error("{0}")]
+    ForwardedStatus(Box<tonic::Status>),
+
     #[error("bad request: {0}")]
     BadRequest(String),
 
@@ -32,6 +37,14 @@ pub enum EdgeError {
     #[error("resource exhausted: {0}")]
     ResourceExhausted(String),
 
+    /// An update refused for the run's in-flight update count or in-flight
+    /// payload limit. RESOURCE_EXHAUSTED with cause CONCURRENT_LIMIT, scope
+    /// NAMESPACE and v1.31.0's message, which the corpus asserts
+    /// (`update/registry.go:398-436`; `TestReturnUpdateInFlightLimitError`,
+    /// `tests/update_workflow_test.go:5806-5858 @ v1.31.0`).
+    #[error("{0}")]
+    ConcurrentLimitExceeded(String),
+
     /// A retryable operation abort with its public message preserved.
     #[error("aborted: {0}")]
     Aborted(String),
@@ -43,6 +56,29 @@ pub enum EdgeError {
     /// asserts cause and message verbatim (consts/const.go:62-67 @ v1.31.0).
     #[error("workflow operation can not be applied because workflow is closing")]
     WorkflowClosing,
+
+    /// The run already holds its share of its lane's pending commands.
+    /// v1.31.0's `consts.ErrResourceExhaustedBusyWorkflow`: RESOURCE_EXHAUSTED
+    /// with cause BUSY_WORKFLOW, scope NAMESPACE, and this exact message
+    /// (`service/history/consts/const.go @ v1.31.0`).
+    #[error("Workflow is busy.")]
+    WorkflowBusy,
+
+    /// The run's lane holds its whole budget of pending commands. The shape of
+    /// v1.31.0's `ErrCacheFull`: RESOURCE_EXHAUSTED with cause
+    /// SYSTEM_OVERLOADED and scope SYSTEM (`common/cache/lru.go @ v1.31.0`);
+    /// the message is the runtime's own.
+    #[error("{0}")]
+    LaneOverloaded(String),
+
+    /// Storage had no free database connection for the request, which did not
+    /// run. v1.31.0's `ErrPersistenceSystemLimitExceeded`: RESOURCE_EXHAUSTED
+    /// with cause PERSISTENCE_LIMIT, scope SYSTEM and this exact message
+    /// (`common/persistence/persistence_rate_limited_clients.go:23-28
+    /// @ v1.31.0`). Its frontend masks only INTERNAL and UNKNOWN errors, so
+    /// clients see this status and retry it with backoff.
+    #[error("System Persistence Max QPS Reached.")]
+    PersistenceLimitExceeded,
 
     /// v1.31.0's `consts.ErrConsistentQueryBufferExceeded`: a query overflowed
     /// the run's consistent-query buffer (capacity 1). RESOURCE_EXHAUSTED with
@@ -114,13 +150,6 @@ pub enum EdgeError {
 
     #[error("activity not found: {namespace}/{workflow_id}/{activity_id}")]
     ActivityNotFound {
-        namespace: String,
-        workflow_id: String,
-        activity_id: String,
-    },
-
-    #[error("activity has not started: {namespace}/{workflow_id}/{activity_id}")]
-    ActivityNotStarted {
         namespace: String,
         workflow_id: String,
         activity_id: String,
@@ -213,7 +242,11 @@ impl EdgeError {
             EdgeError::AlreadyExists(_) => StatusCode::CONFLICT,
             EdgeError::Aborted(_) => StatusCode::CONFLICT,
             EdgeError::ResourceExhausted(_) => StatusCode::TOO_MANY_REQUESTS,
+            EdgeError::ConcurrentLimitExceeded(_) => StatusCode::TOO_MANY_REQUESTS,
             EdgeError::WorkflowClosing => StatusCode::TOO_MANY_REQUESTS,
+            EdgeError::WorkflowBusy => StatusCode::TOO_MANY_REQUESTS,
+            EdgeError::LaneOverloaded(_) => StatusCode::TOO_MANY_REQUESTS,
+            EdgeError::PersistenceLimitExceeded => StatusCode::TOO_MANY_REQUESTS,
             EdgeError::ConsistentQueryBufferExceeded => StatusCode::TOO_MANY_REQUESTS,
             EdgeError::WorkflowNotReady(_) => StatusCode::PRECONDITION_FAILED,
             EdgeError::QueryFailed { .. } => StatusCode::BAD_REQUEST,
@@ -225,7 +258,6 @@ impl EdgeError {
             | EdgeError::WorkflowNotFound { .. }
             | EdgeError::ActivityNotFound { .. }
             | EdgeError::BatchOperationNotFound { .. } => StatusCode::NOT_FOUND,
-            EdgeError::ActivityNotStarted { .. } => StatusCode::PRECONDITION_FAILED,
             EdgeError::WorkflowAlreadyStarted { .. }
             | EdgeError::WorkflowStartRejected { .. }
             | EdgeError::BatchOperationAlreadyExists { .. } => StatusCode::CONFLICT,
@@ -238,6 +270,16 @@ impl EdgeError {
             EdgeError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             EdgeError::NotShardOwner { .. } => StatusCode::CONFLICT,
             EdgeError::FailedPrecondition(_) => StatusCode::PRECONDITION_FAILED,
+            EdgeError::ForwardedStatus(status) => match status.code() {
+                tonic::Code::Unauthenticated => StatusCode::UNAUTHORIZED,
+                tonic::Code::PermissionDenied => StatusCode::FORBIDDEN,
+                tonic::Code::ResourceExhausted => StatusCode::TOO_MANY_REQUESTS,
+                tonic::Code::Cancelled | tonic::Code::DeadlineExceeded => {
+                    StatusCode::REQUEST_TIMEOUT
+                }
+                tonic::Code::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            },
             EdgeError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -250,7 +292,11 @@ impl EdgeError {
             EdgeError::AlreadyExists(_) => "already_exists",
             EdgeError::Aborted(_) => "aborted",
             EdgeError::ResourceExhausted(_) => "resource_exhausted",
+            EdgeError::ConcurrentLimitExceeded(_) => "concurrent_limit_exceeded",
             EdgeError::WorkflowClosing => "workflow_closing",
+            EdgeError::WorkflowBusy => "workflow_busy",
+            EdgeError::LaneOverloaded(_) => "lane_overloaded",
+            EdgeError::PersistenceLimitExceeded => "persistence_limit_exceeded",
             EdgeError::ConsistentQueryBufferExceeded => "consistent_query_buffer_exceeded",
             EdgeError::WorkflowNotReady(_) => "workflow_not_ready",
             EdgeError::QueryFailed { .. } => "query_failed",
@@ -263,7 +309,6 @@ impl EdgeError {
             EdgeError::NamespaceAlreadyExists(_) => "namespace_already_exists",
             EdgeError::WorkflowNotFound { .. } => "workflow_not_found",
             EdgeError::ActivityNotFound { .. } => "activity_not_found",
-            EdgeError::ActivityNotStarted { .. } => "activity_not_started",
             EdgeError::WorkflowAlreadyStarted { .. } => "workflow_already_started",
             EdgeError::WorkflowStartRejected { .. } => "workflow_already_started",
             EdgeError::ActivityExecutionAlreadyStarted { .. } => {
@@ -277,6 +322,7 @@ impl EdgeError {
             EdgeError::ServiceUnavailable(_) => "service_unavailable",
             EdgeError::NotShardOwner { .. } => "not_shard_owner",
             EdgeError::FailedPrecondition(_) => "failed_precondition",
+            EdgeError::ForwardedStatus(_) => "forwarded_status",
             EdgeError::Internal(_) => "internal",
         }
     }
@@ -284,8 +330,65 @@ impl EdgeError {
 
 impl From<anyhow::Error> for EdgeError {
     fn from(value: anyhow::Error) -> Self {
-        if let Some(exceeded) = value.downcast_ref::<tokeira_runtime::UpdateLimitExceeded>() {
-            return Self::FailedPrecondition(exceeded.to_string());
+        if let Some(error) = value.downcast_ref::<tokeira_storage::NamespaceWriteError>() {
+            return match error {
+                tokeira_storage::NamespaceWriteError::NameExists(name) => {
+                    Self::NamespaceAlreadyExists(name.clone())
+                }
+                tokeira_storage::NamespaceWriteError::IdExists(_)
+                | tokeira_storage::NamespaceWriteError::Conflict => {
+                    Self::ServiceUnavailable(error.to_string())
+                }
+            };
+        }
+        if value.is::<tokeira_storage::PersistenceCapacityExhausted>() {
+            return Self::PersistenceLimitExceeded;
+        }
+        if let Some(error) = value.downcast_ref::<tokeira_runtime::ActivityDemandCapacity>() {
+            return Self::ResourceExhausted(error.to_string());
+        }
+        if let Some(status) = value.downcast_ref::<tonic::Status>() {
+            return Self::ForwardedStatus(Box::new(status.clone()));
+        }
+        if value.is::<tokeira_runtime::ActivityStartTooLarge>() {
+            return Self::ResourceExhausted(value.to_string());
+        }
+        if value.is::<tokeira_runtime::InvalidActivityStart>() {
+            return Self::BadRequest(value.to_string());
+        }
+        if value.is::<tokeira_runtime::RetryableActivityTaskStart>() {
+            return Self::ServiceUnavailable(value.to_string());
+        }
+        if let Some(error) = value.downcast_ref::<tokeira_runtime::RetryableWorkflowTaskStart>() {
+            return Self::ServiceUnavailable(error.to_string());
+        }
+        if value
+            .downcast_ref::<tokeira_runtime::ResetPublicationConflict>()
+            .is_some()
+        {
+            return Self::ServiceUnavailable(value.to_string());
+        }
+        // A committed close reserves the current pointer until its frozen
+        // successor is published. This Tokeira recovery state is temporary;
+        // callers must retry instead of treating the reservation as corruption
+        // or attempting to replace the selected execution.
+        if let Some(error @ tokeira_storage::RecoveryError::SuccessorReserved { .. }) =
+            value.downcast_ref::<tokeira_storage::RecoveryError>()
+        {
+            return Self::ServiceUnavailable(error.to_string());
+        }
+        if let Some(timeout) =
+            value.downcast_ref::<tokeira_runtime::WorkflowTaskHeartbeatTimedOut>()
+        {
+            return Self::NotFound(timeout.to_string());
+        }
+        if let Some(tokeira_runtime::KernelRejected(
+            tokeira_kernel::Reject::ForcedWorkflowTaskWhilePaused,
+        )) = value.downcast_ref::<tokeira_runtime::KernelRejected>()
+        {
+            return Self::FailedPrecondition(
+                "Workflow is paused and force create new workflow task is not allowed.".into(),
+            );
         }
         if let Some(exhausted) =
             value.downcast_ref::<tokeira_runtime::UpdateWithStartRetryExhausted>()
@@ -303,6 +406,17 @@ impl From<anyhow::Error> for EdgeError {
             return Self::NotFound(
                 "invalid activityID or activity already timed out or invoking workflow is completed"
                     .to_string(),
+            );
+        }
+        // Preserve the public code and message after the kernel's fenced check
+        // (service/history/consts/const.go:48-49 @ v1.31.0).
+        if let Some(tokeira_runtime::KernelRejected(
+            tokeira_kernel::Reject::ActivityCancelNotRequested,
+        )) = value.downcast_ref::<tokeira_runtime::KernelRejected>()
+        {
+            return Self::BadRequest(
+                "unable to mark activity as canceled without activity being request canceled first"
+                    .into(),
             );
         }
         if let Some(tokeira_runtime::KernelRejected(tokeira_kernel::Reject::UnknownActivity(
@@ -357,10 +471,51 @@ impl From<anyhow::Error> for EdgeError {
         if let Some(invalid) = value.downcast_ref::<tokeira_runtime::InvalidWorkflowCommand>() {
             return Self::BadRequest(invalid.message.clone());
         }
-        // Query pre-dispatch guards surface v1.31.0's WorkflowNotReady
-        // (queryworkflow/api.go:116-143).
+        // A commit refused for one of a run's growth limits answers
+        // INVALID_ARGUMENT with v1.31.0's message (`service/history/consts/
+        // const.go:81-85`; `service/history/handler.go:2309-2310 @ v1.31.0`).
+        if let Some(breach) = value.downcast_ref::<tokeira_kernel::limits::RunLimitExceeded>() {
+            return Self::BadRequest(breach.message.clone());
+        }
+        // A signal to a run at the signal limit answers INVALID_ARGUMENT
+        // (`consts.ErrSignalsLimitExceeded`, `service/history/consts/
+        // const.go:60-61 @ v1.31.0`; `signal-update-limits` criterion 2.1).
+        if let Some(tokeira_runtime::KernelRejected(tokeira_kernel::Reject::SignalLimitExceeded)) =
+            value.downcast_ref::<tokeira_runtime::KernelRejected>()
+        {
+            return Self::BadRequest(
+                tokeira_kernel::limits::SIGNAL_LIMIT_EXCEEDED_MESSAGE.to_string(),
+            );
+        }
+        // An update refused for a limit: RESOURCE_EXHAUSTED (CONCURRENT_LIMIT,
+        // NAMESPACE) for the in-flight count and payload, FAILED_PRECONDITION
+        // for the total (`update/registry.go:398-453 @ v1.31.0`;
+        // `signal-update-limits` criteria 2.9-2.11, 2.13).
+        if let Some(tokeira_runtime::KernelRejected(tokeira_kernel::Reject::UpdateLimitExceeded(
+            refusal,
+        ))) = value.downcast_ref::<tokeira_runtime::KernelRejected>()
+        {
+            return match refusal.limit {
+                tokeira_kernel::limits::UpdateLimit::Total => {
+                    Self::FailedPrecondition(refusal.message.clone())
+                }
+                tokeira_kernel::limits::UpdateLimit::InFlight
+                | tokeira_kernel::limits::UpdateLimit::InFlightPayloads => {
+                    Self::ConcurrentLimitExceeded(refusal.message.clone())
+                }
+            };
+        }
+        // Query pre-dispatch guards, and an update to a workflow whose task keeps
+        // failing, surface v1.31.0's WorkflowNotReady (queryworkflow/api.go:116-143;
+        // updateworkflow/api.go:132-143).
         if let Some(not_ready) = value.downcast_ref::<tokeira_runtime::WorkflowNotReady>() {
             return Self::WorkflowNotReady(not_ready.message.to_string());
+        }
+        // An update to a paused workflow surfaces v1.31.0's plain
+        // FailedPrecondition, with no typed failure detail
+        // (updateworkflow/api.go:128-130).
+        if let Some(paused) = value.downcast_ref::<tokeira_runtime::UpdatePaused>() {
+            return Self::FailedPrecondition(paused.to_string());
         }
         // A closed pinned workflow whose drained version has no workflow
         // pollers fails before dispatch with an ordinary FAILED_PRECONDITION;
@@ -390,6 +545,14 @@ impl From<anyhow::Error> for EdgeError {
             .is_some()
         {
             return Self::ConsistentQueryBufferExceeded;
+        }
+        // A lane refusing a submit at its bounds answers at once with the
+        // matching v1.31.0 overload shape instead of making the caller wait.
+        if value.is::<tokeira_runtime::WorkflowBusy>() {
+            return Self::WorkflowBusy;
+        }
+        if let Some(overloaded) = value.downcast_ref::<tokeira_runtime::LaneOverloaded>() {
+            return Self::LaneOverloaded(overloaded.to_string());
         }
         // The close-attempted signal gate surfaces v1.31.0's
         // `ErrWorkflowClosing` (signal_workflow_util.go:63-70).
@@ -430,15 +593,18 @@ impl From<anyhow::Error> for EdgeError {
         // A workflow-task mutation whose token no longer matches the run's
         // current task — the task was completed, timed out, or superseded — is
         // v1.31.0's `ErrWorkflowTaskNotFound`: NOT_FOUND "Workflow task not
-        // found." (consts/const.go @ v1.31.0). Asserted verbatim by the
-        // speculative start-to-close timeout leaf, whose late completion races
-        // the in-memory timeout (`TestSpeculativeWorkflowTask_StartToCloseTimeout`).
+        // found." (consts/const.go @ v1.31.0). A missing pending task has the
+        // same response (service/history/api/respondworkflowtaskcompleted/api.go
+        // @ v1.31.0). The speculative start-to-close timeout leaf asserts this
+        // verbatim when its late completion races the in-memory timeout
+        // (`TestSpeculativeWorkflowTask_StartToCloseTimeout`).
         if value
             .downcast_ref::<tokeira_runtime::KernelRejected>()
             .is_some_and(|rejected| {
                 matches!(
                     rejected.0,
-                    tokeira_kernel::Reject::WorkflowTaskSeqMismatch { .. }
+                    tokeira_kernel::Reject::NoPendingWorkflowTask
+                        | tokeira_kernel::Reject::WorkflowTaskSeqMismatch { .. }
                         | tokeira_kernel::Reject::WorkflowTaskTokenMismatch
                         | tokeira_kernel::Reject::WorkflowTaskNotStarted { .. }
                 )
@@ -476,6 +642,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pending_successor_publication_is_retryable() {
+        let error = anyhow::Error::new(tokeira_storage::RecoveryError::SuccessorReserved {
+            successor: tokeira_types::RunKey(uuid::Uuid::from_u128(71)),
+        })
+        .context("starting workflow");
+        let status = tonic::Status::from(EdgeError::from(error));
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+    }
+
+    #[test]
     fn callback_limit_rejection_is_a_failed_precondition() {
         let error = anyhow::Error::new(tokeira_runtime::KernelRejected(
             tokeira_kernel::Reject::CompletionCallbackLimitExceeded {
@@ -491,5 +667,83 @@ mod tests {
             message,
             "cannot attach more than 1 callbacks to a workflow (1 callbacks already attached)"
         );
+    }
+
+    #[test]
+    fn a_growth_limit_breach_is_an_invalid_argument() {
+        use tokeira_kernel::limits::{RunLimit, RunLimitExceeded};
+
+        let error = anyhow::Error::new(RunLimitExceeded::of(RunLimit::HistorySize));
+        let EdgeError::BadRequest(message) = EdgeError::from(error) else {
+            panic!("a growth limit breach must map to a bad request");
+        };
+        assert_eq!(message, "Workflow history size exceeds limit.");
+
+        let error = anyhow::Error::new(RunLimitExceeded::transaction_size(5, 4));
+        let EdgeError::BadRequest(message) = EdgeError::from(error) else {
+            panic!("a growth limit breach must map to a bad request");
+        };
+        assert_eq!(
+            message,
+            "transaction size of 5 bytes exceeds limit of 4 bytes"
+        );
+    }
+
+    #[test]
+    fn a_signal_at_the_limit_is_an_invalid_argument() {
+        let error = anyhow::Error::new(tokeira_runtime::KernelRejected(
+            tokeira_kernel::Reject::SignalLimitExceeded,
+        ));
+        let EdgeError::BadRequest(message) = EdgeError::from(error) else {
+            panic!("the signal limit must map to a bad request");
+        };
+        assert_eq!(
+            message,
+            "exceeded workflow execution limit for signal events"
+        );
+    }
+
+    #[test]
+    fn spent_connection_capacity_answers_the_persistence_limit() {
+        // The reservoir attaches the typed context over its own error; any
+        // further context an operation adds must not hide it.
+        let error = anyhow::anyhow!("DSQL reservoir is empty")
+            .context(tokeira_storage::PersistenceCapacityExhausted)
+            .context("loading the run");
+        assert!(matches!(
+            EdgeError::from(error),
+            EdgeError::PersistenceLimitExceeded
+        ));
+    }
+
+    #[test]
+    fn update_limits_answer_v1_31_0s_codes() {
+        use tokeira_kernel::limits::UpdateLimitExceeded;
+
+        let refused = |refusal: UpdateLimitExceeded| {
+            EdgeError::from(anyhow::Error::new(tokeira_runtime::KernelRejected(
+                tokeira_kernel::Reject::UpdateLimitExceeded(refusal),
+            )))
+        };
+        let EdgeError::ConcurrentLimitExceeded(message) =
+            refused(UpdateLimitExceeded::in_flight(10))
+        else {
+            panic!("the in-flight limit must map to a concurrent limit");
+        };
+        assert_eq!(
+            message,
+            "limit on number of concurrent in-flight updates has been reached (10)"
+        );
+        assert!(matches!(
+            refused(UpdateLimitExceeded::in_flight_payloads(20)),
+            EdgeError::ConcurrentLimitExceeded(_)
+        ));
+        let EdgeError::FailedPrecondition(message) = refused(UpdateLimitExceeded::total(2_000))
+        else {
+            panic!("the total limit must map to a failed precondition");
+        };
+        assert!(message.starts_with(
+            "The limit on the total number of distinct updates in this workflow has been reached (2000)."
+        ));
     }
 }

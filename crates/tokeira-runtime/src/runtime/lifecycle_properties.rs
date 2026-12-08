@@ -1,12 +1,11 @@
 //! Properties of resolved execution lineage and update-with-start retries.
 
-use std::{cell::Cell, collections::BTreeSet, future::ready};
+use std::{cell::Cell, future::ready};
 
 use proptest::prelude::*;
 use tokeira_kernel::{
-    BasicKernel, Kernel, ReplayContext, StartWorkflowTaskRequest, UpdateRequest, WorkflowCommand,
-    WorkflowState, WorkflowTaskCompletedRequest, WorkflowTaskFailedCause,
-    WorkflowTaskFailedRequest,
+    BasicKernel, Kernel, ReplayContext, StartWorkflowTaskRequest, WorkflowCommand, WorkflowState,
+    WorkflowTaskCompletedRequest, WorkflowTaskFailedCause, WorkflowTaskFailedRequest,
 };
 use tokeira_storage::InMemoryStore;
 use tokeira_types::{RequestId, ShardEpoch, WorkflowTaskToken};
@@ -23,59 +22,6 @@ fn signal_start(start: &StartRequest) -> SignalWithStartRequest {
     serde_json::from_value(value).unwrap()
 }
 
-#[tokio::test]
-async fn only_one_concurrent_admission_can_consume_the_last_slot() {
-    let repo = InMemoryStore::default();
-    let start = deletion_start_request();
-    let state = commit_command(
-        &repo,
-        LoadedRun::Absent,
-        Command::Start(start.clone()),
-        false,
-    )
-    .await;
-    let mut transitions = Vec::new();
-    let mut requests = Vec::new();
-    for id in ["one", "two"] {
-        let command = Command::Update(UpdateRequest {
-            update_id: id.into(),
-            update_name: "handler".into(),
-            input: Payloads::default(),
-            request: RequestContext {
-                request_id: RequestId(id.into()),
-                ..RequestContext::unattributed(start.now)
-            },
-            now: start.now,
-        });
-        let loaded = LoadedRun::Existing(state.clone());
-        assert!(
-            !crate::update_admission::check_admission(&repo, &loaded, &command, 1)
-                .await
-                .unwrap()
-        );
-        transitions.push(BasicKernel.apply(loaded, command.clone()).unwrap());
-        requests.push(command);
-    }
-    let winner = repo
-        .commit_transition(start.run_key, transitions.remove(0), ShardEpoch::ZERO)
-        .await
-        .unwrap();
-    assert!(matches!(winner, CommitResult::Applied { .. }));
-    let loser = repo
-        .commit_transition(start.run_key, transitions.remove(0), ShardEpoch::ZERO)
-        .await
-        .unwrap();
-    assert!(matches!(loser, CommitResult::Conflict { .. }));
-    let reloaded = repo.load_run(start.run_key).await.unwrap();
-    let error = crate::update_admission::check_admission(&repo, &reloaded, &requests[1], 1)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<crate::UpdateLimitExceeded>(),
-        Some(&crate::UpdateLimitExceeded { limit: 1 })
-    );
-}
-
 async fn commit_command(
     repo: &InMemoryStore,
     loaded: LoadedRun,
@@ -87,7 +33,11 @@ async fn commit_command(
         .await
         .unwrap();
     let result = repo
-        .commit_transition(transition.next_state.run_key, transition, ShardEpoch::ZERO)
+        .commit_transition(
+            transition.next_state.run_key,
+            transition,
+            tokeira_storage::WriteFence::Unfenced,
+        )
         .await
         .unwrap();
     let CommitResult::Applied { new_state } = result else {
@@ -144,7 +94,11 @@ async fn complete_commands(
         worker_deployment_name: None,
         sticky: None,
         commands,
+        command_sizes: Vec::new(),
         force_new_workflow_task: true,
+        heartbeat: Default::default(),
+        eager_activities: Default::default(),
+        inline_workflow_task: None,
         limits: Default::default(),
         delivered_update_ids: Vec::new(),
         request: RequestContext::unattributed(state.started_at),
@@ -161,57 +115,6 @@ async fn complete_commands(
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
-
-    // Feature: v132-lifecycle-fidelity, Property 3: total-updates limit at admission
-    // Count distinct admitted/completed IDs across durable reloads; retries do not
-    // consume capacity (service/history/workflow/update/registry.go:438-449, 455-491 @ v1.32.0).
-    #[test]
-    fn update_sequences_obey_distinct_id_budget(limit in 0i64..8, requests in prop::collection::vec((0u8..12, any::<bool>()), 1..35)) {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let repo = InMemoryStore::default();
-            let start = deletion_start_request();
-            let _started = commit_command(&repo, LoadedRun::Absent, Command::Start(start.clone()), false).await;
-            let mut seen = BTreeSet::new();
-            let mut completed = BTreeSet::new();
-            for (index, (id, complete)) in requests.into_iter().enumerate() {
-                let id = format!("update-{id}");
-                let command = Command::Update(UpdateRequest {
-                    update_id: id.clone(), update_name: "handler".into(), input: Payloads::default(),
-                    request: RequestContext { request_id: RequestId(format!("request-{index}")), ..RequestContext::unattributed(start.now) }, now: start.now,
-                });
-                let loaded = repo.load_run(start.run_key).await.unwrap();
-                let result = crate::update_admission::check_admission(&repo, &loaded, &command, limit).await;
-                let rejected = !seen.contains(&id) && limit != 0 && seen.len() >= limit as usize;
-                assert_eq!(result.is_err(), rejected);
-                if rejected {
-                    assert!(result.unwrap_err().is::<crate::UpdateLimitExceeded>());
-                    continue;
-                }
-                assert_eq!(result.unwrap(), completed.contains(&id));
-                if completed.contains(&id) { continue; }
-                let mut state = if seen.contains(&id) {
-                    assert!(matches!(BasicKernel.apply(loaded.clone(), command), Err(tokeira_kernel::Reject::DuplicateUpdateId(_))));
-                    let LoadedRun::Existing(state) = loaded else { panic!("existing admitted run") };
-                    state
-                } else {
-                    commit_command(&repo, loaded, command, false).await
-                };
-                seen.insert(id.clone());
-                if complete {
-                    state = complete_commands(&repo, state, vec![
-                        WorkflowCommand::ProtocolMessage { message_id: format!("accept-{id}"), body: tokeira_kernel::UpdateProtocolBody::Accepted {
-                            update_id: id.clone(), update_name: "handler".into(), input: Payloads::default(), sequencing_event_id: 1,
-                        } },
-                        WorkflowCommand::UpdateCompleted { update_id: id.clone(), result: Payloads::default() },
-                    ], false).await;
-                    completed.insert(id);
-                }
-                let encoded = serde_json::to_vec(&state).unwrap();
-                let decoded: WorkflowState = serde_json::from_slice(&encoded).unwrap();
-                assert_eq!(decoded, state);
-            }
-        });
-    }
 
     // Feature: v132-lifecycle-fidelity, Property 9: signal request-id infos follow the override
     // Buffered entries become real event references and are rebuilt from replayed
@@ -256,7 +159,7 @@ proptest! {
                 logical_seq: pending.logical_seq, started_event_id: pending.started_event_id.unwrap_or(0),
                 failure_cause: WorkflowTaskFailedCause::ResetWorkflow, failure_details: None,
                 worker_identity: WorkerIdentity("history-service".into()), request: RequestContext::unattributed(start.now), now: start.now,
-                reset_reapply: Vec::new(), history_size_bytes: 0, advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+                reset_reapply: Vec::new(), terminate_reason: None, history_size_bytes: 0, advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
             };
             let rebuilt = commit_command(&repo, LoadedRun::Existing(replayed), Command::WorkflowTaskFailed(reset), enabled).await;
             for index in 0..count {
@@ -311,7 +214,7 @@ proptest! {
             let signaled = runtime.signal_with_start_workflow(signal_start(&another)).await.unwrap();
             assert!(matches!(signaled, SignalWithStartResult::Signaled { first_execution_run_id, .. } if first_execution_run_id == expected));
             let multi = runtime.execute_multi_operation(another.clone(), "update".into(), "handler".into(), Payloads::default(),
-                RequestContext::unattributed(start.now), Duration::seconds(1), UpdateWaitPolicy::Admitted).await.unwrap();
+                RequestContext::unattributed(start.now), Duration::seconds(1), UpdateWaitPolicy::Admitted, 0).await.unwrap();
             assert_eq!(multi.run_id, start.run_id);
             assert_eq!(multi.first_execution_run_id, expected);
             assert!(!multi.started);

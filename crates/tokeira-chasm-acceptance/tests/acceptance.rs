@@ -21,7 +21,7 @@ use tokeira_chasm::{ExecutionKey, archetype_id_for_fqn};
 use tokeira_chasm_acceptance::{
     AcceptanceLibrary, OperationOutcome, ReconcileInput, Resource, commands::AcceptanceError,
 };
-use tokeira_edge::{PolicyAuthenticator, translate::to_internal::namespace_id_for};
+use tokeira_edge::PolicyAuthenticator;
 use tokeira_engine::{
     EmbeddedEngineConfig, Engine, InProcessGrpcRequest,
     chasm::{Component, ComponentRef, DeploymentVersionTarget},
@@ -156,7 +156,7 @@ async fn resource_reconciles_through_scoped_workers_and_the_public_builder() {
         .unwrap();
     let handle = engine.chasm::<Resource>().unwrap();
     let key = ExecutionKey::new(
-        namespace_id_for("default").0.to_string(),
+        tokeira_types::DEFAULT_NAMESPACE_ID.0.to_string(),
         "builder-resource",
         "00000000-0000-0000-0000-000000000013",
     );
@@ -260,7 +260,7 @@ async fn resource_reconciles_through_scoped_workers_and_the_public_builder() {
     assert_eq!(view.history[0].outcome(), OperationOutcome::Completed);
     assert!(view.active_operation.is_none());
     let visibility = engine
-        .chasm_visibility::<Resource>(namespace_id_for("default"))
+        .chasm_visibility::<Resource>(tokeira_types::DEFAULT_NAMESPACE_ID)
         .unwrap();
     let query = "DesiredGeneration = 2 AND ObservedGeneration = 2";
     assert_eq!(visibility.count(Some(query)).await.unwrap(), 1);
@@ -341,7 +341,9 @@ async fn resource_reconciles_through_scoped_workers_and_the_public_builder() {
     assert_eq!(view.status, "Failed");
     assert_eq!(
         engine
-            .chasm_visibility::<Resource>(namespace_id_for("another-namespace"))
+            .chasm_visibility::<Resource>(
+                tokeira_edge::ResolvedNamespace::active("another-namespace").namespace_id
+            )
             .unwrap()
             .count(None)
             .await
@@ -350,9 +352,9 @@ async fn resource_reconciles_through_scoped_workers_and_the_public_builder() {
     );
     assert_eq!(
         engine
-            .chasm_visibility::<tokeira_chasm_activity::ActivityExecution>(namespace_id_for(
-                "default"
-            ))
+            .chasm_visibility::<tokeira_chasm_activity::ActivityExecution>(
+                tokeira_types::DEFAULT_NAMESPACE_ID
+            )
             .unwrap()
             .count(None)
             .await

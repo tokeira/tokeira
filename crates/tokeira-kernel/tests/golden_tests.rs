@@ -217,6 +217,32 @@ fn replay_context_from_start(start: &StartRequest) -> ReplayContext {
     }
 }
 
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(100))]
+
+    // Feature: projection-accumulator, Property 3: new run boundaries
+    // All fresh constructors and replay begin ready empty regardless of raw supplied attributes.
+    #[test]
+    fn projection_accumulator_fresh_constructors_are_ready_empty(
+        values in proptest::collection::vec("[ab]{0,8}", 0..16),
+    ) {
+        let mut start = make_start_request();
+        start.search_attributes.0.insert("TemporalUsedWorkerDeploymentVersions".into(), SearchAttrValue::KeywordList(values.clone()));
+        let mut signal = make_signal_with_start_request();
+        signal.search_attributes.0.insert("TemporalUsedWorkerDeploymentVersions".into(), SearchAttrValue::KeywordList(values));
+        for command in [
+            Command::Start(start.clone()),
+            Command::StartAndUpdate(tokeira_kernel::StartAndUpdateRequest { start: start.clone(), update_id: "update".into() }),
+            Command::SignalWithStart(signal),
+        ] {
+            let transition = kernel().apply(LoadedRun::Absent, command).unwrap();
+            proptest::prop_assert_eq!(transition.next_state.used_worker_deployment_versions, Some(Vec::new()));
+            let replayed = kernel().replay_history_prefix(replay_context_from_start(&start), &transition.history_events).unwrap();
+            proptest::prop_assert_eq!(replayed.used_worker_deployment_versions, Some(Vec::new()));
+        }
+    }
+}
+
 fn history_event(
     event_id: i64,
     happened_at: OffsetDateTime,
@@ -231,7 +257,11 @@ fn history_event(
 
 fn make_open_state() -> WorkflowState {
     WorkflowState {
+        activity_start_receipts: std::collections::BTreeMap::new(),
+        used_worker_deployment_versions: Some(Vec::new()),
         completed_update_count: 0,
+        signal_count: 0,
+        outbound: Some(Default::default()),
         run_key: RunKey::new(),
         namespace_id: NamespaceId::new(),
         workflow_id: WorkflowId("workflow".into()),
@@ -283,6 +313,8 @@ fn make_open_state() -> WorkflowState {
         pending_external_cancels: BTreeMap::new(),
         pending_updates: BTreeMap::new(),
         admitted_updates: std::collections::HashSet::new(),
+        history_admitted_updates: Default::default(),
+        completed_updates: Default::default(),
         pending_nexus_operations: BTreeMap::new(),
         completion_callbacks: Vec::new(),
         user_metadata: None,
@@ -634,6 +666,7 @@ fn replay_history_rejects_empty_or_non_started_sequences() {
 fn make_open_state_with_pending_wft() -> WorkflowState {
     let mut state = make_open_state();
     state.pending_workflow_task = Some(PendingWorkflowTask {
+        original_scheduled_at: None,
         advice: Default::default(),
         task_type: tokeira_kernel::WorkflowTaskType::Normal,
         schedule_to_start_deadline: None,
@@ -653,6 +686,7 @@ fn make_open_state_with_pending_wft() -> WorkflowState {
 fn make_open_state_with_started_wft() -> WorkflowState {
     let mut state = make_open_state();
     state.pending_workflow_task = Some(PendingWorkflowTask {
+        original_scheduled_at: None,
         advice: Default::default(),
         task_type: tokeira_kernel::WorkflowTaskType::Normal,
         schedule_to_start_deadline: None,
@@ -709,8 +743,8 @@ fn make_paused_state_with_activity(id: &str) -> WorkflowState {
             task_queue: TaskQueueName("activity-q".into()),
             deployment: None,
             build_id: None,
-            input: Payloads::default(),
-            header: None,
+            retired_input: Default::default(),
+            retired_header: Default::default(),
             last_failure: None,
             heartbeat_details: None,
             attempt: 1,
@@ -726,6 +760,7 @@ fn make_paused_state_with_activity(id: &str) -> WorkflowState {
             pause_info: None,
             stamp: 0,
             priority: None,
+            last_heartbeat_at: None,
         },
     );
     state
@@ -748,8 +783,8 @@ fn make_open_state_with_activity(id: &str) -> WorkflowState {
             task_queue: TaskQueueName("activity-q".into()),
             deployment: None,
             build_id: None,
-            input: Payloads::default(),
-            header: None,
+            retired_input: Default::default(),
+            retired_header: Default::default(),
             last_failure: None,
             heartbeat_details: None,
             attempt: 1,
@@ -765,6 +800,7 @@ fn make_open_state_with_activity(id: &str) -> WorkflowState {
             pause_info: None,
             stamp: 0,
             priority: None,
+            last_heartbeat_at: None,
         },
     );
     state
@@ -820,6 +856,7 @@ fn make_reset_request() -> ResetRequest {
         reapply_exclude_signal: false,
         reapply_exclude_update: false,
         post_reset_versioning_overrides: Vec::new(),
+        expected_current_run_key: None,
         reason: "operator reset".into(),
         request: request_context("reset-req"),
         now: now(),
@@ -928,7 +965,6 @@ fn make_timeout_request() -> WorkflowExecutionTimedOutRequest {
 
 fn make_continue_as_new_command() -> WorkflowCommand {
     WorkflowCommand::ContinueAsNew {
-        backoff_start_interval: None,
         header: None,
         new_run_id: RunId::new(),
         workflow_type: WorkflowType("wf-next".into()),
@@ -1018,11 +1054,15 @@ fn complete_wft_with_nexus_cancel(state: WorkflowState) -> Transition {
                 commands: vec![WorkflowCommand::CancelNexusOperation {
                     scheduled_event_id: 12,
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
                 request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap()
@@ -1425,6 +1465,21 @@ fn signal_with_start_from_absent() {
 }
 
 #[test]
+fn signal_with_start_records_the_started_request_for_describe() {
+    let req = make_signal_with_start_request();
+    let transition = kernel()
+        .apply(LoadedRun::Absent, Command::SignalWithStart(req.clone()))
+        .unwrap();
+    let info = &transition.next_state.request_id_infos[&req.request.request_id.0];
+    assert_eq!(info.event_id, transition.history_events[0].event_id);
+    assert_eq!(
+        info.event_type,
+        tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_STARTED
+    );
+    assert!(!info.buffered);
+}
+
+#[test]
 fn signal_with_start_rejects_existing_run() {
     let reject = kernel()
         .apply(
@@ -1467,6 +1522,9 @@ fn sticky_completion_dispatches_next_wft_sticky_then_s2s_times_out() {
                     schedule_to_start_timeout: Duration::seconds(2),
                 }),
                 commands: vec![],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -1474,6 +1532,7 @@ fn sticky_completion_dispatches_next_wft_sticky_then_s2s_times_out() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -1758,6 +1817,8 @@ fn terminate_no_open_entities() {
     assert!(transition.timer_ops.is_empty());
 }
 
+/// Terminate deletes the run's timers and keeps its activities: v1.31.0's `TerminateWorkflow`
+/// leaves activity infos in place, and Describe still lists them.
 #[test]
 fn terminate_with_activities_and_timers() {
     let mut state = make_open_state_with_activity("activity-1");
@@ -1776,8 +1837,8 @@ fn terminate_with_activities_and_timers() {
             task_queue: TaskQueueName("activity-q".into()),
             deployment: None,
             build_id: None,
-            input: Payloads::default(),
-            header: None,
+            retired_input: Default::default(),
+            retired_header: Default::default(),
             last_failure: None,
             heartbeat_details: None,
             attempt: 1,
@@ -1793,6 +1854,7 @@ fn terminate_with_activities_and_timers() {
             pause_info: None,
             stamp: 0,
             priority: None,
+            last_heartbeat_at: None,
         },
     );
     state.timers.insert(
@@ -1803,6 +1865,7 @@ fn terminate_with_activities_and_timers() {
             fire_at: now(),
         },
     );
+    let activities = state.activities.clone();
     let transition = kernel()
         .apply(
             LoadedRun::Existing(state),
@@ -1810,18 +1873,169 @@ fn terminate_with_activities_and_timers() {
         )
         .unwrap();
 
-    assert!(transition.next_state.activities.is_empty());
+    assert_eq!(transition.next_state.activities, activities);
+    assert!(transition.activity_ops.is_empty());
     assert!(transition.next_state.timers.is_empty());
-    assert_eq!(transition.activity_ops.len(), 2);
-    assert_eq!(transition.timer_ops.len(), 1);
-    assert!(matches!(
-        transition.activity_ops[0],
-        tokeira_kernel::ActivityOp::Delete { .. }
-    ));
-    assert!(matches!(
-        transition.timer_ops[0],
-        tokeira_kernel::TimerOp::Delete { .. }
-    ));
+    assert_eq!(
+        transition.timer_ops.to_vec(),
+        vec![tokeira_kernel::TimerOp::Delete {
+            timer_id: "timer-1".into()
+        }]
+    );
+}
+
+/// A worker's close deletes the run's timers, whose rows would otherwise come due and be
+/// rejected on every scan, and keeps its activities, which Describe still lists.
+#[test]
+fn worker_close_deletes_pending_timers_and_keeps_activities() {
+    let closes = [
+        WorkflowCommand::CompleteWorkflow {
+            result: payloads("done"),
+        },
+        WorkflowCommand::FailWorkflow {
+            failure: payload("nope"),
+        },
+        WorkflowCommand::CancelWorkflow { details: None },
+        make_continue_as_new_command(),
+    ];
+    for close in closes {
+        let mut state = make_open_state_with_started_wft();
+        state.retry_policy = None;
+        state.activities = make_open_state_with_activity("activity-1").activities;
+        state.timers = with_pending_timer_started_wft().timers;
+
+        let transition = close_via_wft(state, vec![close.clone()]);
+
+        assert!(!transition.next_state.status.is_open(), "{close:?}");
+        assert!(transition.next_state.timers.is_empty(), "{close:?}");
+        assert_eq!(
+            transition.timer_ops.to_vec(),
+            vec![tokeira_kernel::TimerOp::Delete {
+                timer_id: "timer-1".into()
+            }],
+            "{close:?}"
+        );
+        assert!(
+            transition.next_state.activities.contains_key("activity-1"),
+            "{close:?}"
+        );
+        assert!(transition.activity_ops.is_empty(), "{close:?}");
+    }
+}
+
+#[test]
+fn worker_close_drops_a_timer_started_in_the_same_task() {
+    let transition = close_via_wft(
+        with_pending_timer_started_wft(),
+        vec![
+            WorkflowCommand::StartTimer {
+                timer_id: "timer-2".into(),
+                fire_at: now() + Duration::minutes(5),
+            },
+            WorkflowCommand::CompleteWorkflow {
+                result: payloads("done"),
+            },
+        ],
+    );
+
+    assert!(transition.history_events.iter().any(|event| matches!(
+        &event.kind,
+        HistoryEventKind::TimerStarted { timer_id, .. } if timer_id == "timer-2"
+    )));
+    assert!(transition.next_state.timers.is_empty());
+    assert_eq!(
+        transition.timer_ops.to_vec(),
+        vec![
+            tokeira_kernel::TimerOp::Delete {
+                timer_id: "timer-1".into()
+            },
+            tokeira_kernel::TimerOp::Delete {
+                timer_id: "timer-2".into()
+            },
+        ]
+    );
+}
+
+/// Replaying a closed run's history keeps its pending activities and drops its timers, as the
+/// live close does: replay applies each event the way forward execution does.
+#[test]
+fn replayed_close_keeps_pending_activities() {
+    let schedule = vec![
+        WorkflowCommand::ScheduleActivity {
+            activity_id: "activity-1".into(),
+            activity_type: "activity-type".into(),
+            task_queue: TaskQueueName("activity-q".into()),
+            input: payloads("act"),
+            header: None,
+            request_eager_execution: false,
+            use_workflow_build_id: false,
+            retry_policy: None,
+            deployment: None,
+            build_id: None,
+            schedule_to_close_timeout: Some(Duration::minutes(2)),
+            schedule_to_start_timeout: Some(Duration::seconds(30)),
+            start_to_close_timeout: Some(Duration::minutes(1)),
+            heartbeat_timeout: Some(Duration::seconds(20)),
+            priority: None,
+        },
+        WorkflowCommand::StartTimer {
+            timer_id: "timer-1".into(),
+            fire_at: now() + Duration::minutes(5),
+        },
+    ];
+    let mut complete = schedule.clone();
+    complete.push(WorkflowCommand::CompleteWorkflow {
+        result: payloads("done"),
+    });
+    let cases = [
+        (complete, None),
+        (
+            schedule.clone(),
+            Some(Command::Terminate(make_terminate_request())),
+        ),
+        (
+            schedule.clone(),
+            Some(Command::WorkflowExecutionTimedOut(make_timeout_request())),
+        ),
+        (schedule, Some(Command::Reset(make_reset_request()))),
+    ];
+    for (commands, close) in cases {
+        let start_req = make_start_request();
+        let start = kernel()
+            .apply(LoadedRun::Absent, Command::Start(start_req.clone()))
+            .unwrap();
+        let started = start_pending_task(start.next_state.clone());
+        let request = speculative_completion_request(&started.next_state, commands);
+        let completed = kernel()
+            .apply(
+                LoadedRun::Existing(started.next_state.clone()),
+                Command::WorkflowTaskCompleted(request),
+            )
+            .unwrap();
+        let mut transitions = vec![start, started, completed];
+        if let Some(close) = close.clone() {
+            let state = transitions.last().unwrap().next_state.clone();
+            transitions.push(kernel().apply(LoadedRun::Existing(state), close).unwrap());
+        }
+        let live = &transitions.last().unwrap().next_state;
+        let history = transitions
+            .iter()
+            .flat_map(|transition| transition.history_events.clone())
+            .collect::<Vec<_>>();
+
+        let replayed = kernel()
+            .replay_history_prefix(replay_context_from_start(&start_req), &history)
+            .unwrap();
+
+        assert!(!live.status.is_open(), "{close:?}");
+        assert_eq!(replayed.status, live.status, "{close:?}");
+        assert!(live.activities.contains_key("activity-1"), "{close:?}");
+        assert!(
+            replayed.activities.keys().eq(live.activities.keys()),
+            "{close:?}"
+        );
+        assert!(replayed.timers.is_empty(), "{close:?}");
+    }
 }
 
 #[test]
@@ -1933,8 +2147,9 @@ fn reset_happy_path_with_scheduled_wft() {
     ));
 }
 
+/// Reset terminates the base the way Terminate does: timers deleted, activities kept.
 #[test]
-fn reset_cleans_up_activities_and_timers() {
+fn reset_deletes_timers_and_keeps_activities() {
     let mut state = make_open_state_with_activity("activity-1");
     state.activities.insert(
         "activity-2".into(),
@@ -1951,8 +2166,8 @@ fn reset_cleans_up_activities_and_timers() {
             task_queue: TaskQueueName("activity-q".into()),
             deployment: None,
             build_id: None,
-            input: Payloads::default(),
-            header: None,
+            retired_input: Default::default(),
+            retired_header: Default::default(),
             last_failure: None,
             heartbeat_details: None,
             attempt: 1,
@@ -1968,6 +2183,7 @@ fn reset_cleans_up_activities_and_timers() {
             pause_info: None,
             stamp: 0,
             priority: None,
+            last_heartbeat_at: None,
         },
     );
     state.timers.insert(
@@ -1979,6 +2195,7 @@ fn reset_cleans_up_activities_and_timers() {
         },
     );
 
+    let activities = state.activities.clone();
     let transition = kernel()
         .apply(
             LoadedRun::Existing(state),
@@ -1986,21 +2203,14 @@ fn reset_cleans_up_activities_and_timers() {
         )
         .unwrap();
 
-    assert!(transition.next_state.activities.is_empty());
+    assert_eq!(transition.next_state.activities, activities);
+    assert!(transition.activity_ops.is_empty());
     assert!(transition.next_state.timers.is_empty());
-    assert_eq!(transition.activity_ops.len(), 2);
-    assert_eq!(transition.timer_ops.len(), 1);
-    assert!(
-        transition
-            .activity_ops
-            .iter()
-            .all(|op| matches!(op, tokeira_kernel::ActivityOp::Delete { .. }))
-    );
-    assert!(
-        transition
-            .timer_ops
-            .iter()
-            .all(|op| matches!(op, tokeira_kernel::TimerOp::Delete { .. }))
+    assert_eq!(
+        transition.timer_ops.to_vec(),
+        vec![tokeira_kernel::TimerOp::Delete {
+            timer_id: "timer-1".into()
+        }]
     );
 }
 
@@ -2127,8 +2337,8 @@ fn pause_workflow_happy_path() {
             task_queue: TaskQueueName("activity-q".into()),
             deployment: None,
             build_id: None,
-            input: Payloads::default(),
-            header: None,
+            retired_input: Default::default(),
+            retired_header: Default::default(),
             last_failure: None,
             heartbeat_details: None,
             attempt: 1,
@@ -2144,6 +2354,7 @@ fn pause_workflow_happy_path() {
             pause_info: None,
             stamp: 0,
             priority: None,
+            last_heartbeat_at: None,
         },
     );
 
@@ -2253,8 +2464,8 @@ fn unpause_workflow_happy_path() {
             task_queue: TaskQueueName("activity-q".into()),
             deployment: None,
             build_id: None,
-            input: Payloads::default(),
-            header: None,
+            retired_input: Default::default(),
+            retired_header: Default::default(),
             last_failure: None,
             heartbeat_details: None,
             attempt: 1,
@@ -2270,6 +2481,7 @@ fn unpause_workflow_happy_path() {
             pause_info: None,
             stamp: 1,
             priority: None,
+            last_heartbeat_at: None,
         },
     );
     let transition = kernel()
@@ -2384,6 +2596,10 @@ fn update_rejects_paused_workflow() {
                 input: payloads("input"),
                 request: request_context("paused-update"),
                 now: now(),
+                limits: Default::default(),
+                request_bytes: 0,
+                in_flight_request_bytes: 0,
+                readmit: false,
             }),
         )
         .unwrap_err();
@@ -2432,6 +2648,7 @@ fn activity_resolved_paused_workflow_no_wft() {
 fn wft_failed_paused_workflow_no_redispatch() {
     let mut state = make_paused_state();
     state.pending_workflow_task = Some(PendingWorkflowTask {
+        original_scheduled_at: None,
         advice: Default::default(),
         task_type: tokeira_kernel::WorkflowTaskType::Normal,
         schedule_to_start_deadline: None,
@@ -2461,6 +2678,7 @@ fn wft_failed_paused_workflow_no_redispatch() {
                 ),
                 now: now(),
                 reset_reapply: Vec::new(),
+                terminate_reason: None,
             }),
         )
         .unwrap();
@@ -2469,20 +2687,15 @@ fn wft_failed_paused_workflow_no_redispatch() {
         HistoryEventKind::WorkflowTaskFailed { .. }
     ));
     assert!(transition.dispatch_ops.is_empty());
-    assert_eq!(
-        transition
-            .next_state
-            .pending_workflow_task
-            .unwrap()
-            .started_event_id,
-        None
-    );
+    assert!(transition.next_state.pending_workflow_task.is_none());
+    assert_eq!(transition.next_state.workflow_task_attempt, 2);
 }
 
 #[test]
 fn wft_timed_out_paused_workflow_no_redispatch() {
     let mut state = make_paused_state();
     state.pending_workflow_task = Some(PendingWorkflowTask {
+        original_scheduled_at: None,
         advice: Default::default(),
         task_type: tokeira_kernel::WorkflowTaskType::Normal,
         schedule_to_start_deadline: None,
@@ -2512,20 +2725,15 @@ fn wft_timed_out_paused_workflow_no_redispatch() {
         HistoryEventKind::WorkflowTaskTimedOut { .. }
     ));
     assert!(transition.dispatch_ops.is_empty());
-    assert_eq!(
-        transition
-            .next_state
-            .pending_workflow_task
-            .unwrap()
-            .started_event_id,
-        None
-    );
+    assert!(transition.next_state.pending_workflow_task.is_none());
+    assert_eq!(transition.next_state.workflow_task_attempt, 2);
 }
 
 #[test]
 fn wft_completed_paused_workflow_no_force_wft() {
     let mut state = make_paused_state();
     state.pending_workflow_task = Some(PendingWorkflowTask {
+        original_scheduled_at: None,
         advice: Default::default(),
         task_type: tokeira_kernel::WorkflowTaskType::Normal,
         schedule_to_start_deadline: None,
@@ -2560,13 +2768,17 @@ fn wft_completed_paused_workflow_no_force_wft() {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![],
-                force_new_workflow_task: true,
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
+                force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
                 request: tokeira_types::RequestContext::unattributed(
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -2600,6 +2812,9 @@ fn wft_completion_tracks_previous_started_event_id() {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -2607,6 +2822,7 @@ fn wft_completion_tracks_previous_started_event_id() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -2808,6 +3024,42 @@ fn unpause_activity_happy_path() {
 }
 
 #[test]
+fn unpause_activity_heartbeat_reset_clears_details_and_time() {
+    for reset_heartbeat in [false, true] {
+        let mut state = make_open_state_with_activity("activity-1");
+        if let Some(activity) = state.activities.get_mut("activity-1") {
+            activity.pause_info = Some(ActivityPauseInfo {
+                pause_time: now(),
+                identity: "operator".into(),
+                reason: "pause".into(),
+                rule_id: None,
+            });
+            activity.heartbeat_details = Some(Payloads::default());
+            activity.last_heartbeat_at = Some(now());
+        }
+        let transition = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::UnpauseActivity(UnpauseActivityRequest {
+                    reset_heartbeat,
+                    ..make_unpause_activity_request("activity-1")
+                }),
+            )
+            .unwrap();
+        let activity = transition.next_state.activities.get("activity-1").unwrap();
+        // `UnpauseActivity` clears both together when asked
+        // (activity.go:401-404 @ v1.31.0).
+        let (details, time) = if reset_heartbeat {
+            (None, None)
+        } else {
+            (Some(Payloads::default()), Some(now()))
+        };
+        assert_eq!(activity.heartbeat_details, details);
+        assert_eq!(activity.last_heartbeat_at, time);
+    }
+}
+
+#[test]
 fn unpause_activity_not_paused_is_noop() {
     let transition = kernel()
         .apply(
@@ -2836,6 +3088,7 @@ fn reset_activity_happy_path() {
     if let Some(activity) = state.activities.get_mut("activity-1") {
         activity.attempt = 5;
         activity.heartbeat_details = Some(Payloads::default());
+        activity.last_heartbeat_at = Some(now());
     }
     let transition = kernel()
         .apply(
@@ -2847,6 +3100,9 @@ fn reset_activity_happy_path() {
     assert_eq!(activity.attempt, 1);
     assert_eq!(activity.stamp, 1);
     assert!(activity.heartbeat_details.is_none());
+    // A scheduled activity's reset clears the time with the details
+    // (`ResetActivity`, activity.go:361-365 @ v1.31.0).
+    assert_eq!(activity.last_heartbeat_at, None);
     assert_eq!(transition.dispatch_ops.len(), 1);
     assert!(transition.history_events.is_empty());
 }
@@ -2862,6 +3118,7 @@ fn reset_activity_preserves_heartbeat_without_reset_flag() {
     if let Some(activity) = state.activities.get_mut("activity-1") {
         activity.attempt = 5;
         activity.heartbeat_details = Some(heartbeat.clone());
+        activity.last_heartbeat_at = Some(now());
     }
     let transition = kernel()
         .apply(
@@ -2875,6 +3132,31 @@ fn reset_activity_preserves_heartbeat_without_reset_flag() {
     let activity = transition.next_state.activities.get("activity-1").unwrap();
     assert_eq!(activity.attempt, 1);
     assert_eq!(activity.heartbeat_details, Some(heartbeat));
+    assert_eq!(activity.last_heartbeat_at, Some(now()));
+}
+
+#[test]
+fn reset_activity_of_a_started_activity_defers_the_heartbeat_clear() {
+    // The running worker may keep heartbeating, so a reset of a started
+    // activity only flags the clear; retry preparation applies it
+    // (`UpdateActivityInfoForRetries`, activity.go:86-90 @ v1.31.0).
+    let mut state = make_open_state_with_activity("activity-1");
+    if let Some(activity) = state.activities.get_mut("activity-1") {
+        activity.started_at = Some(now());
+        activity.started_event_id = Some(6);
+        activity.heartbeat_details = Some(Payloads::default());
+        activity.last_heartbeat_at = Some(now());
+    }
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::ResetActivity(make_reset_activity_request("activity-1")),
+        )
+        .unwrap();
+    let activity = transition.next_state.activities.get("activity-1").unwrap();
+    assert!(activity.reset_heartbeats);
+    assert_eq!(activity.heartbeat_details, Some(Payloads::default()));
+    assert_eq!(activity.last_heartbeat_at, Some(now()));
 }
 
 #[test]
@@ -3145,6 +3427,7 @@ fn workflow_task_completed_with_activity_and_timer() {
                         input: payloads("act"),
                         header: None,
                         request_eager_execution: false,
+                        use_workflow_build_id: false,
                         retry_policy: None,
                         deployment: None,
                         build_id: None,
@@ -3159,6 +3442,9 @@ fn workflow_task_completed_with_activity_and_timer() {
                         fire_at: now() + Duration::seconds(45),
                     },
                 ],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -3166,6 +3452,7 @@ fn workflow_task_completed_with_activity_and_timer() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -3235,6 +3522,9 @@ fn workflow_task_completed_with_complete_workflow() {
                 commands: vec![WorkflowCommand::CompleteWorkflow {
                     result: payloads("done"),
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -3242,6 +3532,7 @@ fn workflow_task_completed_with_complete_workflow() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -3282,6 +3573,9 @@ fn workflow_task_completed_with_fail_workflow() {
                 commands: vec![WorkflowCommand::FailWorkflow {
                     failure: payload("nope"),
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -3289,6 +3583,7 @@ fn workflow_task_completed_with_fail_workflow() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -3368,6 +3663,9 @@ fn continue_as_new_closes_run() {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![command.clone()],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -3375,6 +3673,7 @@ fn continue_as_new_closes_run() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -3442,6 +3741,9 @@ fn continue_as_new_then_another_command() {
                     make_continue_as_new_command(),
                     WorkflowCommand::RequestNewWorkflowTask,
                 ],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -3449,6 +3751,7 @@ fn continue_as_new_then_another_command() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         ),
         Err(Reject::CommandsAfterClose { index: 1 })
@@ -3482,6 +3785,8 @@ fn workflow_execution_timed_out_no_entities() {
     ));
 }
 
+/// A workflow timeout deletes the run's timers and keeps its activities, as Terminate does
+/// (`TimeoutWorkflow` leaves activity infos in place in v1.31.0).
 #[test]
 fn workflow_execution_timed_out_with_entities() {
     let mut state = make_open_state_with_activity("activity-1");
@@ -3500,8 +3805,8 @@ fn workflow_execution_timed_out_with_entities() {
             task_queue: TaskQueueName("activity-q".into()),
             deployment: None,
             build_id: None,
-            input: Payloads::default(),
-            header: None,
+            retired_input: Default::default(),
+            retired_header: Default::default(),
             last_failure: None,
             heartbeat_details: None,
             attempt: 1,
@@ -3517,6 +3822,7 @@ fn workflow_execution_timed_out_with_entities() {
             pause_info: None,
             stamp: 0,
             priority: None,
+            last_heartbeat_at: None,
         },
     );
     state.timers.insert(
@@ -3527,6 +3833,7 @@ fn workflow_execution_timed_out_with_entities() {
             fire_at: now(),
         },
     );
+    let activities = state.activities.clone();
     let transition = kernel()
         .apply(
             LoadedRun::Existing(state),
@@ -3534,10 +3841,15 @@ fn workflow_execution_timed_out_with_entities() {
         )
         .unwrap();
 
-    assert!(transition.next_state.activities.is_empty());
+    assert_eq!(transition.next_state.activities, activities);
+    assert!(transition.activity_ops.is_empty());
     assert!(transition.next_state.timers.is_empty());
-    assert_eq!(transition.activity_ops.len(), 2);
-    assert_eq!(transition.timer_ops.len(), 1);
+    assert_eq!(
+        transition.timer_ops.to_vec(),
+        vec![tokeira_kernel::TimerOp::Delete {
+            timer_id: "timer-1".into()
+        }]
+    );
 }
 
 #[test]
@@ -3608,6 +3920,9 @@ fn fail_workflow_with_retry_policy() {
                 commands: vec![WorkflowCommand::FailWorkflow {
                     failure: payload("nope"),
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -3615,6 +3930,7 @@ fn fail_workflow_with_retry_policy() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -3656,6 +3972,9 @@ fn fail_workflow_without_retry_policy() {
                 commands: vec![WorkflowCommand::FailWorkflow {
                     failure: payload("nope"),
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -3663,6 +3982,7 @@ fn fail_workflow_without_retry_policy() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -3753,7 +4073,13 @@ fn activity_resolved_timed_out_schedules_wft() {
 
 #[test]
 fn activity_resolved_canceled_schedules_wft() {
-    let state = make_open_state_with_activity("activity-1");
+    let mut state = make_open_state_with_activity("activity-1");
+    // service/history/api/respondactivitytaskcanceled/api.go:85-88 @ v1.31.0.
+    state
+        .activities
+        .get_mut("activity-1")
+        .unwrap()
+        .cancel_requested = true;
     let transition = kernel()
         .apply(
             LoadedRun::Existing(state),
@@ -3778,6 +4104,80 @@ fn activity_resolved_canceled_schedules_wft() {
             .any(|event| matches!(event.kind, HistoryEventKind::ActivityTaskCanceled { .. }))
     );
     assert!(transition.next_state.pending_workflow_task.is_some());
+}
+
+#[test]
+fn timer_due_before_deadline_is_rejected() {
+    for boundary in [
+        now(),
+        OffsetDateTime::UNIX_EPOCH,
+        OffsetDateTime::UNIX_EPOCH - Duration::milliseconds(1),
+    ] {
+        let mut state = make_open_state_with_timer("timer-1");
+        state.timers.get_mut("timer-1").unwrap().fire_at =
+            boundary + Duration::nanoseconds(456_789);
+        let result = kernel().apply(
+            LoadedRun::Existing(state),
+            Command::TimerDue(TimerDueRequest {
+                timer_id: "timer-1".into(),
+                fired_at: boundary - Duration::nanoseconds(1),
+            }),
+        );
+        assert!(matches!(result, Err(Reject::UnknownTimer(id)) if id == "timer-1"));
+    }
+}
+
+#[test]
+fn timer_due_earlier_in_same_millisecond_fires() {
+    for boundary in [
+        now(),
+        OffsetDateTime::UNIX_EPOCH,
+        OffsetDateTime::UNIX_EPOCH - Duration::milliseconds(1),
+    ] {
+        for offset in [Duration::ZERO, Duration::microseconds(456)] {
+            let mut state = make_open_state_with_timer("timer-1");
+            state.timers.get_mut("timer-1").unwrap().fire_at =
+                boundary + Duration::nanoseconds(456_789);
+            let transition = kernel()
+                .apply(
+                    LoadedRun::Existing(state),
+                    Command::TimerDue(TimerDueRequest {
+                        timer_id: "timer-1".into(),
+                        fired_at: boundary + offset,
+                    }),
+                )
+                .expect("an earlier observation in the same millisecond must fire the timer");
+            assert!(!transition.next_state.timers.contains_key("timer-1"));
+            assert!(transition.history_events.iter().any(|event| matches!(
+                &event.kind,
+                HistoryEventKind::TimerFired { timer_id, started_event_id: 7 } if timer_id == "timer-1"
+            )));
+        }
+    }
+}
+
+#[test]
+fn timer_due_at_or_after_deadline_fires() {
+    for elapsed in [Duration::ZERO, Duration::nanoseconds(1)] {
+        let state = make_open_state_with_timer("timer-1");
+        let transition = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::TimerDue(TimerDueRequest {
+                    timer_id: "timer-1".into(),
+                    fired_at: now() + elapsed,
+                }),
+            )
+            .unwrap();
+        assert!(!transition.next_state.timers.contains_key("timer-1"));
+        assert!(transition.history_events.iter().any(|event| matches!(
+            &event.kind,
+            HistoryEventKind::TimerFired { timer_id, started_event_id: 7 } if timer_id == "timer-1"
+        )));
+        assert!(transition.timer_ops.iter().any(|op| matches!(
+            op, tokeira_kernel::TimerOp::Delete { timer_id } if timer_id == "timer-1"
+        )));
+    }
 }
 
 #[test]
@@ -3828,6 +4228,7 @@ fn wft_failed_with_started_wft() {
                 ),
                 now: now(),
                 reset_reapply: Vec::new(),
+                terminate_reason: None,
             }),
         )
         .unwrap();
@@ -3860,7 +4261,7 @@ fn wft_failed_with_started_wft() {
             && fork_event_id.is_none()
     ));
     let pending = transition.next_state.pending_workflow_task.unwrap();
-    assert_eq!(pending.logical_seq, LogicalTaskSeq(3));
+    assert_eq!(pending.logical_seq, LogicalTaskSeq(4));
     // The retry is TRANSIENT (spec transient-wft Req B.1/B.3): its scheduled id
     // becomes the virtual next-event id (WorkflowTaskFailed landed as event 10,
     // so virtual = 11) and no WorkflowTaskScheduled event is persisted
@@ -3877,7 +4278,7 @@ fn wft_failed_with_started_wft() {
             logical_seq,
             sticky_preferred,
             ..
-        } if *logical_seq == LogicalTaskSeq(3)
+        } if *logical_seq == LogicalTaskSeq(4)
             && *sticky_preferred == Some(WorkerIdentity("sticky-worker".into()))
     ));
     assert!(transition.request_dedupe_ops.is_empty());
@@ -3959,6 +4360,7 @@ fn wft_failed_no_sticky() {
                 ),
                 now: now(),
                 reset_reapply: Vec::new(),
+                terminate_reason: None,
             }),
         )
         .unwrap();
@@ -4226,6 +4628,9 @@ fn reject_wft_completed_no_pending() {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -4233,6 +4638,7 @@ fn reject_wft_completed_no_pending() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             })
         ),
         Err(Reject::NoPendingWorkflowTask)
@@ -4262,6 +4668,9 @@ fn reject_wft_completed_not_started() {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -4269,6 +4678,7 @@ fn reject_wft_completed_not_started() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             })
         ),
         Err(Reject::WorkflowTaskNotStarted { logical_seq: 3 })
@@ -4299,6 +4709,9 @@ fn reject_wft_completed_seq_mismatch() {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -4306,6 +4719,7 @@ fn reject_wft_completed_seq_mismatch() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             })
         ),
         Err(Reject::WorkflowTaskSeqMismatch {
@@ -4339,6 +4753,9 @@ fn reject_wft_completed_token_mismatch() {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -4346,6 +4763,7 @@ fn reject_wft_completed_token_mismatch() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             })
         ),
         Err(Reject::WorkflowTaskTokenMismatch)
@@ -4371,8 +4789,8 @@ fn reject_duplicate_activity_id() {
             task_queue: TaskQueueName("activity-q".into()),
             deployment: None,
             build_id: None,
-            input: Payloads::default(),
-            header: None,
+            retired_input: Default::default(),
+            retired_header: Default::default(),
             last_failure: None,
             heartbeat_details: None,
             attempt: 1,
@@ -4388,6 +4806,7 @@ fn reject_duplicate_activity_id() {
             pause_info: None,
             stamp: 0,
             priority: None,
+            last_heartbeat_at: None,
         },
     );
     assert_eq!(
@@ -4417,6 +4836,7 @@ fn reject_duplicate_activity_id() {
                     input: payloads("a"),
                     header: None,
                     request_eager_execution: false,
+                    use_workflow_build_id: false,
                     retry_policy: None,
                     deployment: None,
                     build_id: None,
@@ -4426,6 +4846,9 @@ fn reject_duplicate_activity_id() {
                     heartbeat_timeout: None,
                     priority: None,
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -4433,6 +4856,7 @@ fn reject_duplicate_activity_id() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             })
         ),
         Err(Reject::DuplicateActivityId("dup".into()))
@@ -4475,6 +4899,9 @@ fn reject_duplicate_timer_id() {
                     timer_id: "dup".into(),
                     fire_at: now()
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -4482,6 +4909,7 @@ fn reject_duplicate_timer_id() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             })
         ),
         Err(Reject::DuplicateTimerId("dup".into()))
@@ -4506,6 +4934,7 @@ fn reject_wft_failed_absent_run() {
                 ),
                 now: now(),
                 reset_reapply: Vec::new(),
+                terminate_reason: None,
             })
         ),
         Err(Reject::MissingRun)
@@ -4530,6 +4959,7 @@ fn reject_wft_failed_closed_run() {
                 ),
                 now: now(),
                 reset_reapply: Vec::new(),
+                terminate_reason: None,
             })
         ),
         Err(Reject::RunClosed(ExecutionStatus::Completed))
@@ -4554,6 +4984,7 @@ fn reject_wft_failed_no_pending() {
                 ),
                 now: now(),
                 reset_reapply: Vec::new(),
+                terminate_reason: None,
             })
         ),
         Err(Reject::NoPendingWorkflowTask)
@@ -4578,6 +5009,7 @@ fn reject_wft_failed_not_started() {
                 ),
                 now: now(),
                 reset_reapply: Vec::new(),
+                terminate_reason: None,
             })
         ),
         Err(Reject::WorkflowTaskNotStarted { logical_seq: 3 })
@@ -4602,6 +5034,7 @@ fn reject_wft_failed_seq_mismatch() {
                 ),
                 now: now(),
                 reset_reapply: Vec::new(),
+                terminate_reason: None,
             })
         ),
         Err(Reject::WorkflowTaskSeqMismatch {
@@ -4629,6 +5062,7 @@ fn reject_wft_failed_started_event_mismatch() {
                 ),
                 now: now(),
                 reset_reapply: Vec::new(),
+                terminate_reason: None,
             })
         ),
         Err(Reject::WorkflowTaskTokenMismatch)
@@ -4798,6 +5232,9 @@ fn reject_commands_after_close() {
                     },
                     WorkflowCommand::RequestNewWorkflowTask,
                 ],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -4805,6 +5242,7 @@ fn reject_commands_after_close() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             })
         ),
         Err(Reject::CommandsAfterClose { index: 1 })
@@ -4835,6 +5273,9 @@ fn cancel_workflow_command() {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![WorkflowCommand::CancelWorkflow { details: None }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -4842,6 +5283,7 @@ fn cancel_workflow_command() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -4890,6 +5332,9 @@ fn cancel_workflow_then_another_command() {
                     WorkflowCommand::CancelWorkflow { details: None },
                     WorkflowCommand::RequestNewWorkflowTask,
                 ],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -4897,6 +5342,7 @@ fn cancel_workflow_then_another_command() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         ),
         Err(Reject::CommandsAfterClose { index: 1 })
@@ -4929,6 +5375,9 @@ fn request_cancel_activity() {
                 commands: vec![WorkflowCommand::RequestCancelActivity {
                     scheduled_event_id: 7,
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -4936,6 +5385,7 @@ fn request_cancel_activity() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -4988,6 +5438,9 @@ fn request_cancel_activity_started_sets_durable_cancel_requested() {
                 commands: vec![WorkflowCommand::RequestCancelActivity {
                     scheduled_event_id: 7,
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -4995,6 +5448,7 @@ fn request_cancel_activity_started_sets_durable_cancel_requested() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -5043,11 +5497,15 @@ fn request_cancel_activity_unknown() {
             commands: vec![WorkflowCommand::RequestCancelActivity {
                 scheduled_event_id: 999,
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: now(),
+            command_sizes: Vec::new(),
         }),
     );
 
@@ -5110,11 +5568,15 @@ fn close_command_with_buffered_events_is_unhandled_command() {
             commands: vec![WorkflowCommand::CompleteWorkflow {
                 result: payloads("done"),
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: now(),
+            command_sizes: Vec::new(),
         }),
     );
     assert_eq!(
@@ -5152,6 +5614,9 @@ fn cancel_timer() {
                 commands: vec![WorkflowCommand::CancelTimer {
                     timer_id: "timer-1".into(),
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -5159,6 +5624,7 @@ fn cancel_timer() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -5199,11 +5665,15 @@ fn cancel_timer_unknown() {
             commands: vec![WorkflowCommand::CancelTimer {
                 timer_id: "missing".into(),
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: now(),
+            command_sizes: Vec::new(),
         }),
     );
 
@@ -5256,11 +5726,15 @@ fn record_marker_missing_name_fails_wft() {
                 failure: None,
                 header: None,
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: now(),
+            command_sizes: Vec::new(),
         }),
     );
     assert_eq!(
@@ -5340,6 +5814,9 @@ fn workflow_property_and_search_attribute_patches_record_merge_and_replay() {
                     WorkflowCommand::UpsertMemoPatch(memo_patch.clone()),
                     WorkflowCommand::UpsertSearchAttributesPatch(search_patch.clone()),
                 ],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -5347,6 +5824,7 @@ fn workflow_property_and_search_attribute_patches_record_merge_and_replay() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -5422,11 +5900,15 @@ fn invalid_search_attribute_uses_bad_search_attributes_failure_cause() {
                 message: "Namespace default has no mapping defined for search attribute INVALIDKEY"
                     .into(),
             }],
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: now(),
+            command_sizes: Vec::new(),
         }),
     );
 
@@ -5460,6 +5942,7 @@ fn transient_completion_materializes_scheduled_started_with_task_times() {
     };
     state.workflow_task_attempt = 3;
     state.pending_workflow_task = Some(PendingWorkflowTask {
+        original_scheduled_at: None,
         advice: Default::default(),
         task_type: tokeira_kernel::WorkflowTaskType::Normal,
         schedule_to_start_deadline: None,
@@ -5494,6 +5977,9 @@ fn transient_completion_materializes_scheduled_started_with_task_times() {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -5501,6 +5987,7 @@ fn transient_completion_materializes_scheduled_started_with_task_times() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -5600,6 +6087,9 @@ fn cancel_timer_fired_and_buffered_deletes_buffered_fired_event() {
                 commands: vec![WorkflowCommand::CancelTimer {
                     timer_id: "timer-1".into(),
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -5607,6 +6097,7 @@ fn cancel_timer_fired_and_buffered_deletes_buffered_fired_event() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -5651,6 +6142,9 @@ fn request_cancel_activity_then_resolved_canceled() {
                 commands: vec![WorkflowCommand::RequestCancelActivity {
                     scheduled_event_id: 7,
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -5658,6 +6152,7 @@ fn request_cancel_activity_then_resolved_canceled() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -5727,6 +6222,7 @@ fn cancel_then_cancel_workflow_e2e() {
         .pending_workflow_task
         .clone()
         .unwrap_or(PendingWorkflowTask {
+            original_scheduled_at: None,
             advice: Default::default(),
             task_type: tokeira_kernel::WorkflowTaskType::Normal,
             schedule_to_start_deadline: None,
@@ -5761,6 +6257,9 @@ fn cancel_then_cancel_workflow_e2e() {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![WorkflowCommand::CancelWorkflow { details: None }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -5768,6 +6267,7 @@ fn cancel_then_cancel_workflow_e2e() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -5795,8 +6295,8 @@ fn with_pending_activity_started_wft() -> WorkflowState {
             task_queue: TaskQueueName("activity-q".into()),
             deployment: None,
             build_id: None,
-            input: Payloads::default(),
-            header: None,
+            retired_input: Default::default(),
+            retired_header: Default::default(),
             last_failure: None,
             heartbeat_details: None,
             attempt: 1,
@@ -5812,6 +6312,7 @@ fn with_pending_activity_started_wft() -> WorkflowState {
             pause_info: None,
             stamp: 0,
             priority: None,
+            last_heartbeat_at: None,
         },
     );
     state
@@ -5959,6 +6460,9 @@ fn start_child_workflow_happy_path() {
                     reuse_policy: tokeira_kernel::WorkflowIdReusePolicy::AllowDuplicate,
                     priority: None,
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -5966,6 +6470,7 @@ fn start_child_workflow_happy_path() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -5973,6 +6478,7 @@ fn start_child_workflow_happy_path() {
     assert!(matches!(
         transition.history_events[1].kind,
         HistoryEventKind::StartChildWorkflowExecutionInitiated { .. }
+            | HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 { .. }
     ));
     assert!(matches!(
         transition.dispatch_ops[0],
@@ -6130,6 +6636,9 @@ fn signal_external_workflow_happy_path() {
                     header: None,
                     control: "ctl".into(),
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -6137,6 +6646,7 @@ fn signal_external_workflow_happy_path() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -6159,6 +6669,7 @@ fn external_signal_resolved_signaled_no_wft() {
         .apply(
             LoadedRun::Existing(state),
             Command::ExternalSignalResolved(ExternalSignalResolvedRequest {
+                target_namespace: None,
                 initiated_event_id: 10,
                 result: ExternalSignalResult::Signaled,
                 now: now(),
@@ -6208,6 +6719,9 @@ fn request_cancel_external_workflow_happy_path() {
                     target_run_id: Some(RunId::new()),
                     control: "ctl".into(),
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -6215,6 +6729,7 @@ fn request_cancel_external_workflow_happy_path() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -6237,6 +6752,7 @@ fn external_cancel_resolved_success_no_wft() {
         .apply(
             LoadedRun::Existing(state),
             Command::ExternalCancelResolved(ExternalCancelResolvedRequest {
+                target_namespace: None,
                 initiated_event_id: 10,
                 result: ExternalCancelResult::CancelRequested,
                 now: now(),
@@ -6298,6 +6814,10 @@ fn update_with_no_pending_wft() {
                 input: payloads("input"),
                 request: request_context("update-req"),
                 now: now(),
+                limits: Default::default(),
+                request_bytes: 0,
+                in_flight_request_bytes: 0,
+                readmit: false,
             }),
         )
         .unwrap();
@@ -6339,6 +6859,10 @@ fn update_with_pending_wft() {
                 input: payloads("input"),
                 request: request_context("update-req"),
                 now: now(),
+                limits: Default::default(),
+                request_bytes: 0,
+                in_flight_request_bytes: 0,
+                readmit: false,
             }),
         )
         .unwrap();
@@ -6361,6 +6885,10 @@ fn update_rejected_missing_run() {
                 input: payloads("input"),
                 request: request_context("missing"),
                 now: now(),
+                limits: Default::default(),
+                request_bytes: 0,
+                in_flight_request_bytes: 0,
+                readmit: false,
             }),
         )
         .unwrap_err();
@@ -6378,6 +6906,10 @@ fn update_rejected_closed_run() {
                 input: payloads("input"),
                 request: request_context("closed"),
                 now: now(),
+                limits: Default::default(),
+                request_bytes: 0,
+                in_flight_request_bytes: 0,
+                readmit: false,
             }),
         )
         .unwrap_err();
@@ -6396,6 +6928,10 @@ fn update_duplicate_update_id() {
                 input: payloads("input"),
                 request: request_context("dup-update"),
                 now: now(),
+                limits: Default::default(),
+                request_bytes: 0,
+                in_flight_request_bytes: 0,
+                readmit: false,
             }),
         )
         .unwrap_err();
@@ -6430,6 +6966,9 @@ fn update_completed_happy_path() {
                     update_id: "update-1".into(),
                     result: payloads("done"),
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -6437,6 +6976,7 @@ fn update_completed_happy_path() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -6486,6 +7026,9 @@ fn update_rejected_happy_path() {
                     update_id: "update-1".into(),
                     failure: payload("nope"),
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -6493,6 +7036,7 @@ fn update_rejected_happy_path() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -6540,6 +7084,9 @@ fn update_completed_unknown_update() {
                     update_id: "missing".into(),
                     result: payloads("done"),
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -6547,6 +7094,7 @@ fn update_completed_unknown_update() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap_err();
@@ -6581,6 +7129,9 @@ fn update_rejected_unknown_update_is_tolerated() {
                     update_id: "missing".into(),
                     failure: payload("nope"),
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -6588,6 +7139,7 @@ fn update_rejected_unknown_update_is_tolerated() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -6635,6 +7187,9 @@ fn protocol_message_accepted_body() {
                         sequencing_event_id: 1,
                     },
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -6642,6 +7197,7 @@ fn protocol_message_accepted_body() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -6690,6 +7246,9 @@ fn protocol_message_completed_body() {
                         failure: None,
                     },
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -6697,6 +7256,7 @@ fn protocol_message_completed_body() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -6748,6 +7308,9 @@ fn protocol_message_rejected_body() {
                         failure: payload("nope"),
                     },
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -6755,6 +7318,7 @@ fn protocol_message_rejected_body() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -6814,6 +7378,9 @@ fn complete_workflow_clears_pending_updates() {
                 commands: vec![WorkflowCommand::CompleteWorkflow {
                     result: payloads("done"),
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -6821,6 +7388,7 @@ fn complete_workflow_clears_pending_updates() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -6859,6 +7427,9 @@ fn record_marker_happy_path() {
                     failure: Some(payload("failure")),
                     header: header.clone(),
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -6866,6 +7437,7 @@ fn record_marker_happy_path() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -6921,6 +7493,9 @@ fn record_marker_after_close_rejected() {
                         header: None,
                     },
                 ],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -6928,6 +7503,7 @@ fn record_marker_after_close_rejected() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap_err();
@@ -7251,6 +7827,9 @@ fn close_via_wft(state: WorkflowState, commands: Vec<WorkflowCommand>) -> Transi
                 worker_deployment_name: None,
                 sticky: None,
                 commands,
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -7258,6 +7837,7 @@ fn close_via_wft(state: WorkflowState, commands: Vec<WorkflowCommand>) -> Transi
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap()
@@ -7550,6 +8130,9 @@ fn schedule_nexus_operation_happy_path() {
                     schedule_to_start_timeout: None,
                     start_to_close_timeout: None,
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -7557,6 +8140,7 @@ fn schedule_nexus_operation_happy_path() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -7613,6 +8197,9 @@ fn schedule_nexus_operation_duplicate_rejected() {
                     schedule_to_start_timeout: None,
                     start_to_close_timeout: None,
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -7620,6 +8207,7 @@ fn schedule_nexus_operation_duplicate_rejected() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap_err();
@@ -7654,6 +8242,9 @@ fn cancel_nexus_operation_happy_path() {
                 commands: vec![WorkflowCommand::CancelNexusOperation {
                     scheduled_event_id: 12,
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -7661,6 +8252,7 @@ fn cancel_nexus_operation_happy_path() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -7720,6 +8312,7 @@ fn cancel_nexus_operation_before_start_dispatches_after_started_resolution() {
         .apply(
             LoadedRun::Existing(requested.next_state),
             Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                expected_attempt: None,
                 operation_id: "op-1".into(),
                 scheduled_event_id: 12,
                 resolution: NexusResolution::Started {
@@ -7764,6 +8357,7 @@ fn nexus_cancellation_retry_is_internal_until_acknowledged() {
         .apply(
             LoadedRun::Existing(requested.next_state),
             Command::NexusCancellationAttempted(NexusCancellationAttemptedRequest {
+                expected_attempt: 0,
                 operation_id: "op-1".into(),
                 scheduled_event_id: 12,
                 requested_event_id,
@@ -7826,6 +8420,7 @@ fn nexus_cancellation_retry_is_internal_until_acknowledged() {
         .apply(
             LoadedRun::Existing(retried.next_state),
             Command::NexusCancellationAttempted(NexusCancellationAttemptedRequest {
+                expected_attempt: 1,
                 operation_id: "op-1".into(),
                 scheduled_event_id: 12,
                 requested_event_id,
@@ -7872,6 +8467,7 @@ fn nexus_cancellation_non_retryable_failure_records_terminal_child_event() {
         .apply(
             LoadedRun::Existing(requested.next_state),
             Command::NexusCancellationAttempted(NexusCancellationAttemptedRequest {
+                expected_attempt: 0,
                 operation_id: "op-1".into(),
                 scheduled_event_id: 12,
                 requested_event_id,
@@ -7928,6 +8524,9 @@ fn cancel_nexus_operation_unknown() {
                 commands: vec![WorkflowCommand::CancelNexusOperation {
                     scheduled_event_id: 12,
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -7935,6 +8534,7 @@ fn cancel_nexus_operation_unknown() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap_err();
@@ -7952,6 +8552,7 @@ fn nexus_operation_resolved_started() {
         .apply(
             LoadedRun::Existing(state),
             Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                expected_attempt: None,
                 operation_id: "op-1".into(),
                 scheduled_event_id: 12,
                 resolution: NexusResolution::Started {
@@ -7999,6 +8600,7 @@ fn nexus_operation_resolved_started_duplicate() {
         .apply(
             LoadedRun::Existing(state),
             Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                expected_attempt: None,
                 operation_id: "op-1".into(),
                 scheduled_event_id: 12,
                 resolution: NexusResolution::Started {
@@ -8020,6 +8622,7 @@ fn nexus_operation_resolved_completed() {
         .apply(
             LoadedRun::Existing(state),
             Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                expected_attempt: None,
                 operation_id: "op-1".into(),
                 scheduled_event_id: 12,
                 resolution: NexusResolution::Completed {
@@ -8054,6 +8657,7 @@ fn nexus_completion_before_start_records_token_before_empty_result() {
         .apply(
             LoadedRun::Existing(state),
             Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                expected_attempt: None,
                 operation_id: "op-1".into(),
                 scheduled_event_id: 12,
                 resolution: NexusResolution::CompletionReceived {
@@ -8109,6 +8713,7 @@ fn nexus_completion_after_start_does_not_duplicate_started_event() {
         .apply(
             LoadedRun::Existing(state),
             Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                expected_attempt: None,
                 operation_id: "op-1".into(),
                 scheduled_event_id: 12,
                 resolution: NexusResolution::CompletionReceived {
@@ -8142,6 +8747,7 @@ fn nexus_operation_resolved_completed_with_pending_wft() {
         .apply(
             LoadedRun::Existing(state),
             Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                expected_attempt: None,
                 operation_id: "op-1".into(),
                 scheduled_event_id: 12,
                 resolution: NexusResolution::Completed {
@@ -8170,6 +8776,7 @@ fn nexus_operation_resolved_failed() {
         .apply(
             LoadedRun::Existing(state),
             Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                expected_attempt: None,
                 operation_id: "op-1".into(),
                 scheduled_event_id: 12,
                 resolution: NexusResolution::Failed {
@@ -8201,6 +8808,7 @@ fn nexus_operation_resolved_attempt_failed_stays_pending() {
         .apply(
             LoadedRun::Existing(state),
             Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                expected_attempt: None,
                 operation_id: "op-1".into(),
                 scheduled_event_id: 12,
                 resolution: NexusResolution::AttemptFailed {
@@ -8236,6 +8844,7 @@ fn nexus_operation_resolved_attempt_failed_stale_rejected() {
     let result = kernel().apply(
         LoadedRun::Existing(state),
         Command::NexusOperationResolved(NexusOperationResolvedRequest {
+            expected_attempt: None,
             operation_id: "op-1".into(),
             scheduled_event_id: 999,
             resolution: NexusResolution::AttemptFailed {
@@ -8308,6 +8917,7 @@ fn nexus_operation_resolved_canceled() {
         .apply(
             LoadedRun::Existing(state),
             Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                expected_attempt: None,
                 operation_id: "op-1".into(),
                 scheduled_event_id: 12,
                 resolution: NexusResolution::Canceled,
@@ -8332,6 +8942,7 @@ fn nexus_operation_resolved_timed_out() {
         .apply(
             LoadedRun::Existing(state),
             Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                expected_attempt: None,
                 operation_id: "op-1".into(),
                 scheduled_event_id: 12,
                 resolution: NexusResolution::TimedOut {
@@ -8357,6 +8968,7 @@ fn nexus_operation_resolved_unknown_operation() {
         .apply(
             LoadedRun::Existing(make_open_state()),
             Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                expected_attempt: None,
                 operation_id: "missing".into(),
                 scheduled_event_id: 12,
                 resolution: NexusResolution::Started {
@@ -8377,6 +8989,7 @@ fn nexus_operation_resolved_stale() {
         .apply(
             LoadedRun::Existing(state),
             Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                expected_attempt: None,
                 operation_id: "op-1".into(),
                 scheduled_event_id: 99,
                 resolution: NexusResolution::Started {
@@ -8402,6 +9015,7 @@ fn nexus_operation_resolved_absent_run() {
         .apply(
             LoadedRun::Absent,
             Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                expected_attempt: None,
                 operation_id: "op-1".into(),
                 scheduled_event_id: 12,
                 resolution: NexusResolution::Started {
@@ -8421,6 +9035,7 @@ fn nexus_operation_resolved_closed_run() {
         .apply(
             LoadedRun::Existing(make_closed_state()),
             Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                expected_attempt: None,
                 operation_id: "op-1".into(),
                 scheduled_event_id: 12,
                 resolution: NexusResolution::Started {
@@ -8484,6 +9099,9 @@ fn close_via_complete_clears_pending_nexus_operations() {
                 commands: vec![WorkflowCommand::CompleteWorkflow {
                     result: payloads("done"),
                 }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -8491,6 +9109,7 @@ fn close_via_complete_clears_pending_nexus_operations() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_sizes: Vec::new(),
             }),
         )
         .unwrap();
@@ -8690,6 +9309,10 @@ fn admit_update(state: WorkflowState, update_id: &str) -> WorkflowState {
                 input: payloads("input"),
                 request: request_context(&format!("admit-{update_id}")),
                 now: now(),
+                limits: Default::default(),
+                request_bytes: 0,
+                in_flight_request_bytes: 0,
+                readmit: false,
             }),
         )
         .unwrap()
@@ -8742,11 +9365,15 @@ fn speculative_completion_request(
         worker_deployment_name: None,
         sticky: None,
         commands,
+        eager_activities: Default::default(),
+        inline_workflow_task: None,
+        heartbeat: Default::default(),
         force_new_workflow_task: false,
         limits: Default::default(),
         delivered_update_ids: Vec::new(),
         request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
         now: now(),
+        command_sizes: Vec::new(),
     }
 }
 
@@ -8782,8 +9409,8 @@ fn speculative_start_persists_nothing() {
 // last_event_id unchanged, pending task cleared, the rejected update gone
 // from the admitted set (`skipWorkflowTaskCompletedEvent`,
 // workflow_task_state_machine.go:676-748 @ v1.31.0; Req 3.1). The follow-up
-// rule (K7) fires when OTHER admitted updates remain: a fresh SPECULATIVE
-// task is scheduled (respondworkflowtaskcompleted/api.go:512-541 @ v1.31.0;
+// rule (K7) fires when OTHER admitted updates remain: a fresh task is
+// scheduled (respondworkflowtaskcompleted/api.go:512-541 @ v1.31.0;
 // Req 8).
 #[test]
 fn speculative_rejection_only_completion_drops_without_trace() {
@@ -8822,7 +9449,7 @@ fn speculative_rejection_only_completion_drops_without_trace() {
     ));
 
     // K7 follow-up: a second update admitted while the task ran keeps a
-    // delivery vehicle — the drop schedules a fresh speculative task.
+    // delivery vehicle; without return-new the successor is Normal.
     let with_second = admit_update(started.clone(), "update-2");
     let dropped = kernel()
         .apply(
@@ -8839,21 +9466,21 @@ fn speculative_rejection_only_completion_drops_without_trace() {
             )),
         )
         .unwrap();
-    assert!(dropped.history_events.is_empty());
-    assert_eq!(dropped.next_state.last_event_id, 4);
+    assert_eq!(dropped.history_events.len(), 1);
+    assert_eq!(dropped.next_state.last_event_id, 5);
     let follow_up = dropped.next_state.pending_workflow_task.as_ref().unwrap();
     assert_eq!(
         follow_up.task_type,
-        tokeira_kernel::WorkflowTaskType::Speculative
+        tokeira_kernel::WorkflowTaskType::Normal
     );
     assert_eq!(follow_up.scheduled_event_id, 5);
     assert!(dropped.next_state.admitted_updates.contains("update-2"));
     // The drop still rolls back (M.1) and, because another update remains
-    // admitted, schedules a fresh speculative follow-up (K7).
+    // admitted, schedules a fresh Normal follow-up (K7).
     assert!(dropped.dispatch_ops.iter().any(|op| matches!(
         op,
         DispatchOp::EnqueueWorkflowTask {
-            speculative: true,
+            speculative: false,
             ..
         }
     )));
@@ -9493,6 +10120,7 @@ fn speculative_explicit_fail_materializes_and_keeps_update_admitted() {
                 ),
                 now: now() + Duration::seconds(1),
                 reset_reapply: Vec::new(),
+                terminate_reason: None,
             }),
         )
         .unwrap();
@@ -9565,6 +10193,7 @@ fn worker_deployment_appended_postcard_fields_require_a_fresh_pre_baseline_store
     assert_old_shape_rejected(&WorkflowVersioningInfo::default(), 2);
     assert_old_shape_rejected(
         &PendingWorkflowTask {
+            original_scheduled_at: None,
             advice: Default::default(),
             logical_seq: LogicalTaskSeq(1),
             scheduled_event_id: 2,
@@ -9741,3 +10370,880 @@ fn pending_limit_causes_append_without_changing_old_postcard_discriminants() {
         vec![20]
     );
 }
+
+// ─── Reserved event ids and full buffering — goldens ───
+//
+// A speculative task (from scheduling) and a started retry task hold the ids
+// of Scheduled/Started events they have not written. Every event recorded from
+// outside the task either buffers (a task is started) or lands after the
+// speculative task converts (it is only scheduled), so nothing takes those ids
+// and every recorded event reaches a worker.
+
+/// `(event_id, variant name)` for readable shape assertions.
+fn event_names(events: &[HistoryEvent]) -> Vec<(i64, String)> {
+    events
+        .iter()
+        .map(|event| {
+            let kind = format!("{:?}", event.kind);
+            let name = kind
+                .split([' ', '{', '('])
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            (event.event_id, name)
+        })
+        .collect()
+}
+
+fn names(expected: &[(i64, &str)]) -> Vec<(i64, String)> {
+    expected
+        .iter()
+        .map(|(id, name)| (*id, (*name).to_owned()))
+        .collect()
+}
+
+fn resolve_child(state: WorkflowState) -> Transition {
+    kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::ChildResolved(ChildResolvedRequest {
+                resolved_run_id: None,
+                child_workflow_id: WorkflowId("child-1".into()),
+                resolution: ChildResolution::Completed {
+                    result: payloads("done"),
+                },
+                now: now() + Duration::seconds(1),
+            }),
+        )
+        .unwrap()
+}
+
+fn reject_update(update_id: &str) -> Vec<WorkflowCommand> {
+    vec![WorkflowCommand::ProtocolMessage {
+        message_id: "msg-reject".into(),
+        body: UpdateProtocolBody::Rejected {
+            update_id: update_id.into(),
+            failure: payload("rejected"),
+        },
+    }]
+}
+
+/// An update's speculative task, started (reserved ids 5/6), on a run with a
+/// started child.
+fn started_speculative_with_child() -> WorkflowState {
+    let state = with_child(
+        make_quiescent_state_after_first_wft(),
+        "child-1",
+        10,
+        ParentClosePolicy::Terminate,
+        true,
+    );
+    start_pending_task(admit_update(state, "update-1")).next_state
+}
+
+#[test]
+fn child_completion_while_speculative_scheduled_converts_the_task_first() {
+    let state = with_child(
+        make_quiescent_state_after_first_wft(),
+        "child-1",
+        10,
+        ParentClosePolicy::Terminate,
+        true,
+    );
+    let state = admit_update(state, "update-1");
+    let scheduled_at = state.pending_workflow_task.as_ref().unwrap().scheduled_at;
+
+    let resolved = resolve_child(state);
+    assert_eq!(
+        event_names(&resolved.history_events),
+        names(&[
+            (5, "WorkflowTaskScheduled"),
+            (6, "ChildWorkflowExecutionCompleted")
+        ])
+    );
+    // The Scheduled event keeps the task's own schedule time.
+    assert_eq!(resolved.history_events[0].happened_at, scheduled_at);
+    let pending = resolved.next_state.pending_workflow_task.clone().unwrap();
+    assert_eq!(pending.task_type, tokeira_kernel::WorkflowTaskType::Normal);
+    assert_eq!(pending.scheduled_event_id, 5);
+
+    let started = start_pending_task(resolved.next_state);
+    assert_eq!(
+        event_names(&started.history_events),
+        names(&[(7, "WorkflowTaskStarted")])
+    );
+}
+
+#[test]
+fn child_completion_while_speculative_started_buffers_and_blocks_the_drop() {
+    let resolved = resolve_child(started_speculative_with_child());
+    // The worker holds Scheduled 5 / Started 6: nothing may take them.
+    assert!(resolved.history_events.is_empty());
+    assert_eq!(resolved.next_state.last_event_id, 4);
+    assert_eq!(resolved.next_state.buffered_events.len(), 1);
+
+    // A rejection-only completion from a worker that discards speculative
+    // tasks with events would drop the task; the buffered child result keeps
+    // it, and the result is delivered on a follow-up task.
+    let mut request =
+        speculative_completion_request(&resolved.next_state, reject_update("update-1"));
+    request.client_discards_speculative_with_events = true;
+    let completed = kernel()
+        .apply(
+            LoadedRun::Existing(resolved.next_state),
+            Command::WorkflowTaskCompleted(request),
+        )
+        .unwrap();
+    assert_eq!(
+        event_names(&completed.history_events),
+        names(&[
+            (5, "WorkflowTaskScheduled"),
+            (6, "WorkflowTaskStarted"),
+            (7, "WorkflowTaskCompleted"),
+            (8, "ChildWorkflowExecutionCompleted"),
+            (9, "WorkflowTaskScheduled"),
+        ])
+    );
+    let follow_up = completed.next_state.pending_workflow_task.unwrap();
+    assert_eq!(
+        follow_up.task_type,
+        tokeira_kernel::WorkflowTaskType::Normal
+    );
+    assert_eq!(follow_up.scheduled_event_id, 9);
+}
+
+#[test]
+fn child_completion_while_speculative_started_then_accepted_keeps_the_update_anchor() {
+    let resolved = resolve_child(started_speculative_with_child());
+    let completed = kernel()
+        .apply(
+            LoadedRun::Existing(resolved.next_state.clone()),
+            Command::WorkflowTaskCompleted(speculative_completion_request(
+                &resolved.next_state,
+                vec![
+                    WorkflowCommand::ProtocolMessage {
+                        message_id: "msg-accept".into(),
+                        body: accepted_body("update-1", 5),
+                    },
+                    WorkflowCommand::ProtocolMessage {
+                        message_id: "msg-complete".into(),
+                        body: UpdateProtocolBody::Completed {
+                            update_id: "update-1".into(),
+                            result: payloads("done"),
+                            failure: None,
+                        },
+                    },
+                ],
+            )),
+        )
+        .unwrap();
+    // The update was anchored at 5, which is the task's own Scheduled event;
+    // the child result flushes after the task's commands and gets a follow-up.
+    assert_eq!(
+        event_names(&completed.history_events),
+        names(&[
+            (5, "WorkflowTaskScheduled"),
+            (6, "WorkflowTaskStarted"),
+            (7, "WorkflowTaskCompleted"),
+            (8, "WorkflowExecutionUpdateAccepted"),
+            (9, "WorkflowExecutionUpdateCompletedV2"),
+            (10, "ChildWorkflowExecutionCompleted"),
+            (11, "WorkflowTaskScheduled"),
+        ])
+    );
+    assert!(completed.next_state.pending_workflow_task.is_some());
+}
+
+#[test]
+fn child_completion_while_retry_started_buffers() {
+    let mut state = with_child(
+        make_open_state(),
+        "child-1",
+        5,
+        ParentClosePolicy::Terminate,
+        true,
+    );
+    assert_eq!(state.last_event_id, 9);
+    state.workflow_task_attempt = 2;
+    state.pending_workflow_task = Some(PendingWorkflowTask {
+        original_scheduled_at: None,
+        advice: Default::default(),
+        task_type: tokeira_kernel::WorkflowTaskType::Normal,
+        schedule_to_start_deadline: None,
+        target_worker_deployment_version_changed: false,
+        target_version_changed_enabled: false,
+        target_deployment_version: None,
+        logical_seq: LogicalTaskSeq(3),
+        scheduled_event_id: 10,
+        scheduled_at: now(),
+        started_event_id: Some(11),
+        started_at: Some(now()),
+        attempt: 2,
+    });
+    let resolved = resolve_child(state);
+    // The worker holds the retry's Scheduled 10 / Started 11.
+    assert!(resolved.history_events.is_empty());
+    assert_eq!(resolved.next_state.last_event_id, 9);
+    assert_eq!(resolved.next_state.buffered_events.len(), 1);
+}
+
+#[test]
+fn child_completion_during_a_started_task_flushes_after_completed() {
+    let state = with_child(
+        make_open_state_with_started_wft(),
+        "child-1",
+        5,
+        ParentClosePolicy::Terminate,
+        true,
+    );
+    let resolved = resolve_child(state);
+    assert!(resolved.history_events.is_empty());
+    assert_eq!(resolved.next_state.buffered_events.len(), 1);
+
+    let completed = kernel()
+        .apply(
+            LoadedRun::Existing(resolved.next_state.clone()),
+            Command::WorkflowTaskCompleted(speculative_completion_request(
+                &resolved.next_state,
+                Vec::new(),
+            )),
+        )
+        .unwrap();
+    assert_eq!(
+        event_names(&completed.history_events),
+        names(&[
+            (10, "WorkflowTaskCompleted"),
+            (11, "ChildWorkflowExecutionCompleted"),
+            (12, "WorkflowTaskScheduled"),
+        ])
+    );
+}
+
+#[test]
+fn child_start_and_completion_buffered_together_flush_wired() {
+    let state = with_child(
+        make_open_state_with_started_wft(),
+        "child-1",
+        5,
+        ParentClosePolicy::Terminate,
+        false,
+    );
+    let started = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::ChildStartConfirmed(ChildStartConfirmedRequest {
+                child_workflow_id: WorkflowId("child-1".into()),
+                initiated_event_id: 5,
+                result: ChildStartResult::Started {
+                    child_run_id: RunId::new(),
+                    workflow_type: WorkflowType("child-workflow".into()),
+                },
+                now: now(),
+            }),
+        )
+        .unwrap();
+    assert!(started.history_events.is_empty());
+    let child = &started.next_state.children[&WorkflowId("child-1".into())];
+    assert_eq!(
+        child.started_event_id,
+        Some(tokeira_kernel::BUFFERED_EVENT_ID)
+    );
+
+    let resolved = resolve_child(started.next_state);
+    let signaled = kernel()
+        .apply(
+            LoadedRun::Existing(resolved.next_state),
+            Command::Signal(SignalRequest {
+                signal_name: "sig".into(),
+                input: payloads("signal"),
+                header: None,
+                links: Vec::new(),
+                request: request_context("signal-after-child"),
+                now: now() + Duration::seconds(2),
+            }),
+        )
+        .unwrap();
+    assert_eq!(signaled.next_state.buffered_events.len(), 3);
+
+    let completed = kernel()
+        .apply(
+            LoadedRun::Existing(signaled.next_state.clone()),
+            Command::WorkflowTaskCompleted(speculative_completion_request(
+                &signaled.next_state,
+                Vec::new(),
+            )),
+        )
+        .unwrap();
+    // The completion moves after the signal; it names the flushed start.
+    assert_eq!(
+        event_names(&completed.history_events),
+        names(&[
+            (10, "WorkflowTaskCompleted"),
+            (11, "ChildWorkflowExecutionStarted"),
+            (12, "WorkflowExecutionSignaled"),
+            (13, "ChildWorkflowExecutionCompleted"),
+            (14, "WorkflowTaskScheduled"),
+        ])
+    );
+    match &completed.history_events[3].kind {
+        HistoryEventKind::ChildWorkflowExecutionCompleted {
+            started_event_id, ..
+        } => assert_eq!(*started_event_id, 11),
+        other => panic!("expected ChildWorkflowExecutionCompleted, got {other:?}"),
+    }
+}
+
+#[test]
+fn buffer_limit_writes_a_started_speculative_task_before_failing_it() {
+    let mut state = start_pending_task(admit_update(
+        make_quiescent_state_after_first_wft(),
+        "update-1",
+    ))
+    .next_state;
+    let scheduled_at = state.pending_workflow_task.as_ref().unwrap().scheduled_at;
+    let mut last = None;
+    for index in 0..101 {
+        let transition = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::Signal(SignalRequest {
+                    signal_name: "sig".into(),
+                    input: payloads("signal"),
+                    header: None,
+                    links: Vec::new(),
+                    request: request_context(&format!("signal-{index}")),
+                    now: now() + Duration::seconds(1),
+                }),
+            )
+            .unwrap();
+        state = transition.next_state.clone();
+        last = Some(transition);
+    }
+    let forced = last.unwrap();
+    let shape = event_names(&forced.history_events);
+    assert_eq!(
+        shape[..4],
+        names(&[
+            (5, "WorkflowTaskScheduled"),
+            (6, "WorkflowTaskStarted"),
+            (7, "WorkflowTaskFailed"),
+            (8, "WorkflowExecutionSignaled"),
+        ])[..]
+    );
+    assert_eq!(forced.history_events[0].happened_at, scheduled_at);
+    assert!(matches!(
+        forced.history_events[2].kind,
+        HistoryEventKind::WorkflowTaskFailed {
+            scheduled_event_id: 5,
+            started_event_id: 6,
+            failure_cause: WorkflowTaskFailedCause::ForceCloseCommand,
+            ..
+        }
+    ));
+    // The buffer is already flushed when scheduling, so the attempt-2 retry is virtual.
+    assert_eq!(shape.len(), 3 + 101);
+    assert_eq!(
+        shape.last().unwrap(),
+        &(108, "WorkflowExecutionSignaled".to_owned())
+    );
+    let retry = forced.next_state.pending_workflow_task.unwrap();
+    assert_eq!(retry.attempt, 2);
+    assert_eq!(retry.scheduled_event_id, 109);
+}
+
+proptest::proptest! {
+    // Feature: runtime-timer-scanner, Property 7: stored delay timers remain replayable
+    // at duration extremes.
+    #[test]
+    fn stored_start_delay_deadlines_are_total(
+        seconds in proptest::prelude::any::<i64>(),
+        nanos in -999_999_999i32..=999_999_999,
+    ) {
+        let delay = Duration::seconds(seconds)
+            .saturating_add(Duration::nanoseconds(i64::from(nanos)));
+        let mut request = make_start_request();
+        request.workflow_start_delay = Some(delay);
+        let context = replay_context_from_start(&request);
+        let transition = kernel()
+            .apply(LoadedRun::Absent, Command::Start(request.clone()))
+            .unwrap();
+        let replayed = kernel().replay_history_prefix(context, &transition.history_events).unwrap();
+        proptest::prop_assert_eq!(&transition.next_state.timers, &replayed.timers);
+        if delay.is_positive() {
+            let timer = transition.next_state.timers.get(WORKFLOW_START_DELAY_TIMER_ID).unwrap();
+            proptest::prop_assert_eq!(timer.fire_at, request.now.saturating_add(delay));
+        }
+        let _ = tokeira_kernel::kernel::continue_as_new_min_backoff(Some(delay), Duration::MAX);
+    }
+}
+
+proptest::proptest! {
+    // Stored date arithmetic returns the exact sum or the latest date, never a panic.
+    #[test]
+    fn stored_deadline_arithmetic_is_total(
+        seconds in proptest::prelude::any::<i64>(),
+        nanos in -999_999_999i32..=999_999_999,
+        anchor in -377705116800i64..=253402300799,
+    ) {
+        let anchor = OffsetDateTime::from_unix_timestamp(anchor).unwrap();
+        let duration = Duration::seconds(seconds)
+            .saturating_add(Duration::nanoseconds(i64::from(nanos)));
+        let latest = time::PrimitiveDateTime::MAX.assume_utc();
+        for (actual, nanos) in [
+            (
+                tokeira_kernel::deadline_after(anchor, duration),
+                anchor.unix_timestamp_nanos() + duration.whole_nanoseconds(),
+            ),
+            (
+                tokeira_kernel::deadline_before(anchor, duration),
+                anchor.unix_timestamp_nanos() - duration.whole_nanoseconds(),
+            ),
+        ] {
+            let expected = OffsetDateTime::from_unix_timestamp_nanos(nanos).unwrap_or(latest);
+            proptest::prop_assert_eq!(actual, expected);
+        }
+    }
+}
+
+#[test]
+fn completion_without_return_converts_update_only_followup_to_normal() {
+    let state = admit_update(make_open_state_with_started_wft(), "new-update");
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(state.clone()),
+            Command::WorkflowTaskCompleted(speculative_completion_request(&state, Vec::new())),
+        )
+        .unwrap();
+    assert_eq!(
+        transition
+            .next_state
+            .pending_workflow_task
+            .unwrap()
+            .task_type,
+        tokeira_kernel::WorkflowTaskType::Normal,
+        "ReturnNewWorkflowTask=false cannot bypass task generation"
+    );
+}
+
+#[test]
+fn completion_inline_stamp_gate_and_start_operands() {
+    for assigned in [None, Some(""), Some("assigned")] {
+        for use_versioning in [false, true] {
+            for build in ["assigned", "different"] {
+                for speculative in [false, true] {
+                    let mut state = make_open_state_with_started_wft();
+                    state.build_id = assigned.map(|id| tokeira_types::BuildId(id.into()));
+                    if speculative {
+                        state = admit_update(state, "new");
+                    }
+                    let mut request = speculative_completion_request(&state, Vec::new());
+                    request.force_new_workflow_task = !speculative;
+                    request.worker_version = Some(WorkflowTaskWorkerVersion {
+                        binary_checksum: String::new(),
+                        stamp: Some(WorkerVersionStamp {
+                            build_id: build.into(),
+                            use_versioning,
+                        }),
+                    });
+                    request.inline_workflow_task =
+                        Some(tokeira_kernel::CompletionWorkflowTaskStart {
+                            scope: None,
+                            history_size_bytes: 123,
+                            advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+                        });
+                    let completed = kernel()
+                        .apply(
+                            LoadedRun::Existing(state),
+                            Command::WorkflowTaskCompleted(request),
+                        )
+                        .unwrap();
+                    let pending = completed.next_state.pending_workflow_task.as_ref().unwrap();
+                    let bypass = speculative
+                        || !use_versioning
+                        || assigned.is_none_or(|id| id.is_empty() || id == build);
+                    assert_eq!(pending.started_event_id.is_some(), bypass);
+                    assert_eq!(
+                        completed
+                            .next_state
+                            .build_id
+                            .as_ref()
+                            .map(|id| id.0.as_str()),
+                        assigned
+                    );
+                    if bypass {
+                        assert_eq!(pending.advice.history_size_bytes, 123);
+                        assert!(
+                            !completed
+                                .dispatch_ops
+                                .iter()
+                                .any(|op| matches!(op, DispatchOp::EnqueueWorkflowTask { .. }))
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn completion_inline_cancellation_requires_normal_followup() {
+    let state = with_pending_activity_started_wft();
+    let mut request = speculative_completion_request(
+        &state,
+        vec![WorkflowCommand::RequestCancelActivity {
+            scheduled_event_id: 7,
+        }],
+    );
+    request.inline_workflow_task = Some(tokeira_kernel::CompletionWorkflowTaskStart {
+        scope: None,
+        history_size_bytes: 0,
+        advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+    });
+    let completed = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::WorkflowTaskCompleted(request),
+        )
+        .unwrap();
+    let pending = completed.next_state.pending_workflow_task.unwrap();
+    assert_eq!(pending.task_type, tokeira_kernel::WorkflowTaskType::Normal);
+    assert!(pending.started_event_id.is_some());
+    assert!(
+        !completed
+            .dispatch_ops
+            .iter()
+            .any(|op| matches!(op, DispatchOp::EnqueueWorkflowTask { .. }))
+    );
+}
+
+#[test]
+fn completion_inline_speculative_materialization_uses_pre_completion_queue() {
+    for set_sticky in [false, true] {
+        let state = admit_update(make_open_state_with_started_wft(), "new");
+        let mut request = speculative_completion_request(&state, Vec::new());
+        request.sticky = Some(tokeira_kernel::StickySpec {
+            queue: TaskQueueName("old-cache".into()),
+            schedule_to_start_timeout: Duration::seconds(5),
+        });
+        request.inline_workflow_task = Some(tokeira_kernel::CompletionWorkflowTaskStart {
+            scope: None,
+            history_size_bytes: 0,
+            advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+        });
+        let state = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskCompleted(request),
+            )
+            .unwrap()
+            .next_state;
+        let mut request = speculative_completion_request(
+            &state,
+            vec![WorkflowCommand::CompleteWorkflow {
+                result: Payloads::default(),
+            }],
+        );
+        request.sticky = set_sticky.then(|| tokeira_kernel::StickySpec {
+            queue: TaskQueueName("new-cache".into()),
+            schedule_to_start_timeout: Duration::seconds(5),
+        });
+        let completed = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskCompleted(request),
+            )
+            .unwrap();
+        let queue = completed
+            .history_events
+            .iter()
+            .find_map(|event| match &event.kind {
+                HistoryEventKind::WorkflowTaskScheduled { task_queue, .. } => Some(task_queue),
+                _ => None,
+            })
+            .expect("materialized schedule");
+        assert_eq!(queue, &TaskQueueName("old-cache".into()));
+    }
+}
+
+#[test]
+fn completion_with_ongoing_deployment_transition_schedules_normal_followup() {
+    let mut state = make_open_state_with_started_wft();
+    state
+        .start_version_transition(
+            WorkerDeploymentVersionRef {
+                deployment_name: "workers".into(),
+                build_id: "next".into(),
+            },
+            1,
+        )
+        .unwrap();
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(state.clone()),
+            Command::WorkflowTaskCompleted(speculative_completion_request(&state, Vec::new())),
+        )
+        .unwrap();
+    assert!(
+        transition.next_state.pending_workflow_task.is_some(),
+        "an ongoing deployment transition requires a normal follow-up"
+    );
+}
+
+#[test]
+fn completion_inline_drop_with_transition_schedules_normal_successor() {
+    let state = admit_update(make_quiescent_state_after_first_wft(), "update");
+    let mut state = start_pending_task(state).next_state;
+    state
+        .start_version_transition(
+            WorkerDeploymentVersionRef {
+                deployment_name: "workers".into(),
+                build_id: "next".into(),
+            },
+            1,
+        )
+        .unwrap();
+    let mut request = speculative_completion_request(
+        &state,
+        vec![WorkflowCommand::ProtocolMessage {
+            message_id: "reject".into(),
+            body: UpdateProtocolBody::Rejected {
+                update_id: "update".into(),
+                failure: payload("reject"),
+            },
+        }],
+    );
+    request.inline_workflow_task = Some(tokeira_kernel::CompletionWorkflowTaskStart {
+        scope: None,
+        history_size_bytes: 0,
+        advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+    });
+    let completed = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::WorkflowTaskCompleted(request),
+        )
+        .unwrap();
+    let pending = completed
+        .next_state
+        .pending_workflow_task
+        .expect("transition still needs a successor after speculative drop");
+    assert_eq!(pending.task_type, tokeira_kernel::WorkflowTaskType::Normal);
+    assert!(pending.started_event_id.is_none());
+}
+
+fn eager_command(id: &str, eager: bool, compatible: bool, retry: bool) -> WorkflowCommand {
+    WorkflowCommand::ScheduleActivity {
+        activity_id: id.into(),
+        activity_type: "eager-type".into(),
+        task_queue: TaskQueueName("activities".into()),
+        input: Payloads::default(),
+        header: None,
+        request_eager_execution: eager,
+        use_workflow_build_id: compatible,
+        retry_policy: retry.then(|| tokeira_types::RetryPolicy {
+            initial_interval: Duration::ZERO,
+            backoff_coefficient: 1.0,
+            maximum_interval: None,
+            maximum_attempts: 3,
+            non_retryable_error_types: Vec::new(),
+        }),
+        deployment: None,
+        build_id: None,
+        schedule_to_close_timeout: Some(Duration::minutes(5)),
+        schedule_to_start_timeout: None,
+        start_to_close_timeout: Some(Duration::minutes(1)),
+        heartbeat_timeout: Some(Duration::seconds(10)),
+        priority: None,
+    }
+}
+
+// Independent oracle: command intent, configured policy, versioning and final
+// survival determine the eager set; rows/offers must have no enqueue source.
+fn eager_completion_case(
+    enabled: bool,
+    version: u8,
+    compatible: bool,
+    paused: bool,
+    ending: u8,
+    retry: bool,
+    count: usize,
+) {
+    let mut state = make_open_state_with_started_wft();
+    if paused {
+        state.status = tokeira_types::ExecutionStatus::Paused;
+    }
+    if version == 2 {
+        state.build_id = Some(tokeira_types::BuildId("assigned".into()));
+    }
+    if version == 3 {
+        state.deployment = Some(tokeira_types::DeploymentId("deployment".into()));
+        state.build_id = Some(tokeira_types::BuildId("worker".into()));
+    }
+    let mut commands: Vec<_> = (0..count)
+        .map(|i| eager_command(&format!("eager-{i}"), true, compatible, retry))
+        .collect();
+    commands.push(eager_command("ordinary", false, false, retry));
+    if ending == 1 {
+        commands.push(WorkflowCommand::RequestCancelActivity {
+            scheduled_event_id: state.last_event_id + 2,
+        });
+    }
+    if ending == 2 {
+        commands.push(WorkflowCommand::CompleteWorkflow {
+            result: Payloads::default(),
+        });
+    }
+    let mut request = speculative_completion_request(&state, commands);
+    request.eager_activities.enabled = enabled;
+    for i in 0..count {
+        request.eager_activities.request_ids.insert(
+            format!("eager-{i}"),
+            tokeira_types::Uuid::from_u128(i as u128 + 1),
+        );
+    }
+    if version == 1 || version == 3 {
+        request.worker_version = Some(WorkflowTaskWorkerVersion {
+            binary_checksum: String::new(),
+            stamp: Some(WorkerVersionStamp {
+                build_id: "worker".into(),
+                use_versioning: true,
+            }),
+        });
+    }
+    if version == 3 {
+        request.versioning_behavior = tokeira_kernel::VersioningBehavior::Pinned;
+        request.deployment_version = Some(tokeira_kernel::WorkerDeploymentVersionRef {
+            deployment_name: "deployment".into(),
+            build_id: "worker".into(),
+        });
+    }
+    let now = request.now;
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(state.clone()),
+            Command::WorkflowTaskCompleted(request),
+        )
+        .unwrap();
+    let expected =
+        enabled && !paused && ending != 2 && (version == 0 || version == 3 || compatible);
+    for i in 0..count {
+        let id = format!("eager-{i}");
+        let started = expected && !(ending == 1 && i == 0);
+        let activity = transition.next_state.activities.get(&id);
+        assert_eq!(activity.is_some_and(|a| a.started_at.is_some()), started);
+        let enqueued = transition.dispatch_ops.iter().any(|op| matches!(op, tokeira_kernel::DispatchOp::EnqueueActivityTask { activity_id, .. } if *activity_id == id));
+        if activity.is_some() && ending != 2 {
+            assert_eq!(enqueued, !paused && !started);
+        }
+        if started || paused {
+            assert!(!enqueued);
+        }
+        if started {
+            let activity = activity.unwrap();
+            let receipt = &transition.next_state.activity_start_receipts[&id];
+            assert_eq!(
+                receipt.request_id,
+                tokeira_types::Uuid::from_u128(i as u128 + 1)
+            );
+            assert_eq!(receipt.offered_stamp, 0);
+            assert_eq!(receipt.attempt, 1);
+            assert_eq!(activity.stamp, 1);
+            assert_eq!(activity.started_at, Some(now));
+            assert_eq!(
+                activity.started_identity.as_ref(),
+                Some(&receipt.worker_identity)
+            );
+            assert_eq!(receipt.schedule_event_id, activity.schedule_event_id);
+            assert_eq!(receipt.selected_queue.task_queue.0, "activities");
+            let persisted = transition.history_events.iter().any(|event| matches!(&event.kind, HistoryEventKind::ActivityTaskStarted { activity_id, .. } if activity_id == &id));
+            assert_eq!(persisted, !retry);
+        }
+    }
+    assert_eq!(
+        transition.next_state.transition_seq.0,
+        state.transition_seq.0 + 1
+    );
+}
+
+#[test]
+fn completion_eager_eligibility_and_survival_matrix() {
+    for version in 0..4 {
+        for compatible in [false, true] {
+            for paused in [false, true] {
+                for ending in 0..3 {
+                    eager_completion_case(true, version, compatible, paused, ending, true, 5);
+                }
+            }
+        }
+    }
+    eager_completion_case(false, 0, false, false, 0, false, 5);
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(100))]
+    // Feature: activity-dispatch, Property 7
+    // Feature: activity-dispatch, Property 12
+    // Feature: edge-eager-dispatch, Property 8
+    // Feature: edge-eager-dispatch, Property 9
+    // Feature: edge-eager-dispatch, Property 12
+    #[test]
+    fn completion_eager_atomic_eligibility_properties(
+        enabled in proptest::prelude::any::<bool>(), version in 0u8..4,
+        compatible in proptest::prelude::any::<bool>(), paused in proptest::prelude::any::<bool>(),
+        ending in 0u8..3, retry in proptest::prelude::any::<bool>(), count in 1usize..9,
+    ) {
+        eager_completion_case(enabled, version, compatible, paused, ending, retry, count);
+    }
+}
+
+#[test]
+fn completion_inline_deployment_routing_build_is_not_assigned_build() {
+    let mut state = make_open_state_with_started_wft();
+    state.deployment = Some(tokeira_types::DeploymentId("deployment".into()));
+    state.build_id = Some(tokeira_types::BuildId("routing-build".into()));
+    let mut request = speculative_completion_request(&state, Vec::new());
+    request.force_new_workflow_task = true;
+    request.worker_version = Some(WorkflowTaskWorkerVersion {
+        binary_checksum: String::new(),
+        stamp: Some(WorkerVersionStamp {
+            build_id: "different".into(),
+            use_versioning: true,
+        }),
+    });
+    request.inline_workflow_task = Some(tokeira_kernel::CompletionWorkflowTaskStart {
+        scope: None,
+        history_size_bytes: 0,
+        advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+    });
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::WorkflowTaskCompleted(request),
+        )
+        .unwrap();
+    assert!(
+        transition
+            .next_state
+            .pending_workflow_task
+            .unwrap()
+            .started_event_id
+            .is_some()
+    );
+}
+
+#[test]
+fn legacy_schedule_command_defaults_use_workflow_build_id() {
+    let command = eager_command("a", true, false, false);
+    let mut encoded = serde_json::to_value(&command).unwrap();
+    encoded["ScheduleActivity"]
+        .as_object_mut()
+        .unwrap()
+        .remove("use_workflow_build_id");
+    assert_eq!(
+        serde_json::from_value::<WorkflowCommand>(encoded).unwrap(),
+        command
+    );
+}
+
+#[path = "support/workflow_task_heartbeat.rs"]
+mod workflow_task_heartbeat;

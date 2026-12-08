@@ -10,12 +10,18 @@ use std::{
     },
 };
 
-use anyhow::Result;
+use anyhow::{Context as _, Result, anyhow, ensure};
+use proptest::{
+    prelude::*,
+    strategy::ValueTree,
+    test_runner::{Config as ProptestConfig, TestRunner},
+};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{PendingWorkflowTask, Transition, WorkflowState};
 use tokeira_storage::{
-    CommitResult, CurrentExecutionConflictPolicy, LeaseOutcome, LeaseRepository, RunRepository,
+    CommitResult, CurrentExecutionConflictPolicy, ExecutionHomeFence, LeaseFenceLost, LeaseOutcome,
+    LeaseRepository, RunRepository, WriteFence,
     dsql::{DsqlPoolConfig, DsqlStore, MigrationConfig},
 };
 use tokeira_types::{
@@ -139,17 +145,37 @@ async fn stale_epoch_is_fenced_after_expired_takeover() -> Result<()> {
     );
 
     let run_key = RunKey::new();
+    let fence = |owner: &str, epoch| {
+        WriteFence::Lease(ExecutionHomeFence {
+            home: shard_id,
+            owner: owner.to_owned(),
+            epoch,
+        })
+    };
     let stale = context
         .store
         .run_repository()
-        .commit_transition(run_key, sample_transition(run_key), ShardEpoch(1))
-        .await?;
-    assert!(matches!(stale, CommitResult::Conflict { .. }));
+        .commit_transition(
+            run_key,
+            sample_transition(run_key),
+            fence("owner-a", ShardEpoch(1)),
+        )
+        .await;
+    assert!(
+        stale
+            .as_ref()
+            .is_err_and(|error| error.downcast_ref::<LeaseFenceLost>().is_some()),
+        "{stale:?}"
+    );
 
     let current = context
         .store
         .run_repository()
-        .commit_transition(run_key, sample_transition(run_key), ShardEpoch(2))
+        .commit_transition(
+            run_key,
+            sample_transition(run_key),
+            fence("owner-b", ShardEpoch(2)),
+        )
         .await?;
     assert!(matches!(current, CommitResult::Applied { .. }));
     Ok(())
@@ -201,6 +227,138 @@ async fn active_same_owner_reacquire_is_idempotent() -> Result<()> {
     Ok(())
 }
 
+/// Who holds a lease row a case starts with.
+#[derive(Clone, Copy, Debug)]
+enum Holder {
+    Caller,
+    Other,
+    Nobody,
+}
+
+/// `cases` values of `strategy`, unshrunk: each case costs DSQL round trips, and
+/// a failure names its case.
+fn live_cases<S: Strategy>(strategy: S, cases: usize) -> Result<Vec<S::Value>> {
+    let mut runner = TestRunner::new(ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    });
+    (0..cases)
+        .map(|_| {
+            strategy
+                .new_tree(&mut runner)
+                .map(|tree| tree.current())
+                .map_err(|reason| anyhow!("{reason}"))
+        })
+        .collect()
+}
+
+// Feature: on-conflict-row-counts, Property 1: A shard lease is decided from what was written
+#[test]
+fn a_shard_lease_is_decided_from_what_was_written() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let Some(context) = runtime.block_on(TestContext::connect())? else {
+        return Ok(());
+    };
+    // Every lease row a case can start with: none, or a holder, live or expired,
+    // at a generated epoch.
+    let kinds = [
+        None,
+        Some((Holder::Caller, true)),
+        Some((Holder::Caller, false)),
+        Some((Holder::Other, true)),
+        Some((Holder::Other, false)),
+        Some((Holder::Nobody, true)),
+        Some((Holder::Nobody, false)),
+    ];
+    let epochs = live_cases(1i64..4, kinds.len())?;
+    for (kind, epoch) in kinds.into_iter().zip(epochs) {
+        let row = kind.map(|(holder, live)| (holder, live, epoch));
+        runtime
+            .block_on(lease_case(&context, row))
+            .with_context(|| format!("lease row {row:?}"))?;
+    }
+    Ok(())
+}
+
+async fn lease_case(context: &TestContext, row: Option<(Holder, bool, i64)>) -> Result<()> {
+    let shard_id = next_shard();
+    context.clear_lease(shard_id).await?;
+    // Whole seconds, so a row the acquire didn't rewrite keeps exactly this expiry.
+    let now = OffsetDateTime::from_unix_timestamp(OffsetDateTime::now_utc().unix_timestamp())?;
+    let fixture_expiry = row.map(|(_, live, _)| {
+        if live {
+            now + Duration::minutes(5)
+        } else {
+            now - Duration::minutes(5)
+        }
+    });
+    if let Some((holder, _, epoch)) = row {
+        let owner = match holder {
+            Holder::Caller => Some("caller"),
+            Holder::Other => Some("other"),
+            Holder::Nobody => None,
+        };
+        sqlx::query(
+            "INSERT INTO shard_lease (shard_id, owner, epoch, lease_expiry, node_endpoint)
+             VALUES ($1, $2, $3, $4, 'fixture')",
+        )
+        .bind(shard_id_to_uuid(shard_id))
+        .bind(owner)
+        .bind(epoch)
+        .bind(fixture_expiry)
+        .execute(&context.pool)
+        .await?;
+    }
+    let outcome = context
+        .store
+        .run_repository()
+        .try_acquire_bundle(shard_id, "caller".to_owned(), "127.0.0.1:7233".to_owned())
+        .await?;
+    let (owner, epoch, expiry) = sqlx::query_as::<_, (Option<String>, i64, OffsetDateTime)>(
+        "SELECT owner, epoch, lease_expiry FROM shard_lease WHERE shard_id = $1",
+    )
+    .bind(shard_id_to_uuid(shard_id))
+    .fetch_one(&context.pool)
+    .await?;
+    context.clear_lease(shard_id).await?;
+    let epoch_of = |value: i64| u64::try_from(value).map(ShardEpoch);
+    let expected = match row {
+        None => LeaseOutcome::Acquired {
+            epoch: ShardEpoch(1),
+        },
+        Some((Holder::Caller, true, held)) => LeaseOutcome::Acquired {
+            epoch: epoch_of(held)?,
+        },
+        Some((Holder::Other, true, held)) => LeaseOutcome::Rejected {
+            current_owner: "other".to_owned(),
+            current_epoch: epoch_of(held)?,
+        },
+        // Expired, or held by no one: taken over at the next epoch.
+        Some((_, _, held)) => LeaseOutcome::Acquired {
+            epoch: epoch_of(held + 1)?,
+        },
+    };
+    ensure!(
+        outcome == expected,
+        "answered {outcome:?}, expected {expected:?}"
+    );
+    match expected {
+        LeaseOutcome::Acquired { epoch: acquired } => ensure!(
+            owner.as_deref() == Some("caller")
+                && epoch_of(epoch)? == acquired
+                && Some(expiry) != fixture_expiry,
+            "the stored lease is {owner:?} at {epoch}, expiring {expiry}, not the acquired one"
+        ),
+        _ => ensure!(
+            owner.as_deref() == Some("other") && Some(expiry) == fixture_expiry,
+            "a rejected acquire changed the lease: {owner:?} at {epoch}, expiring {expiry}"
+        ),
+    }
+    Ok(())
+}
+
 fn spawn_acquire(
     store: Arc<DsqlStore>,
     barrier: Arc<tokio::sync::Barrier>,
@@ -244,7 +402,7 @@ impl TestContext {
                 migrations_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations"),
             },
             reservoir: tokeira_storage::dsql::ReservoirConfig {
-                target_ready: 4,
+                target_ready: 5,
                 inflight_limit: 2,
                 ..tokeira_storage::dsql::ReservoirConfig::default()
             },
@@ -313,12 +471,19 @@ fn sample_transition(run_key: RunKey) -> Transition {
         activity_ops: Default::default(),
         timer_ops: Default::default(),
         dispatch_ops: Default::default(),
+        events_numbered_at_close: 0,
+        workflow_task_heartbeat_timed_out: false,
+        growth_limits: None,
     }
 }
 
 fn sample_state(run_key: RunKey) -> WorkflowState {
     WorkflowState {
+        activity_start_receipts: std::collections::BTreeMap::new(),
+        used_worker_deployment_versions: Some(Vec::new()),
         completed_update_count: 0,
+        signal_count: 0,
+        outbound: Some(Default::default()),
         run_key,
         namespace_id: NamespaceId::new(),
         workflow_id: WorkflowId("workflow".to_owned()),
@@ -336,6 +501,7 @@ fn sample_state(run_key: RunKey) -> WorkflowState {
         external_payload_size_bytes: 0,
         next_workflow_task_seq: LogicalTaskSeq(1),
         pending_workflow_task: Some(PendingWorkflowTask {
+            original_scheduled_at: None,
             advice: Default::default(),
             task_type: tokeira_kernel::WorkflowTaskType::Normal,
             logical_seq: LogicalTaskSeq(1),
@@ -383,6 +549,8 @@ fn sample_state(run_key: RunKey) -> WorkflowState {
         pending_external_cancels: Default::default(),
         pending_updates: Default::default(),
         admitted_updates: Default::default(),
+        history_admitted_updates: Default::default(),
+        completed_updates: Default::default(),
         pending_nexus_operations: Default::default(),
         completion_callbacks: Vec::new(),
         user_metadata: None,

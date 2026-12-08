@@ -636,6 +636,10 @@ impl ChasmNodeRepository for InMemoryChasmNodeStore {
     }
 }
 
+#[cfg(all(test, feature = "test-support"))]
+#[path = "test_hooks/repository/tests/backfill.rs"]
+mod hook_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

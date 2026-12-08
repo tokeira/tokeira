@@ -8,11 +8,13 @@ use std::{future::Future, sync::Arc};
 
 use anyhow::{Result, anyhow};
 use arc_swap::ArcSwap;
+use connectrpc::client::ClientTransport;
 use thiserror::Error;
 use tokeira_proto::connect::tokeira::internal::controller::v1::{
     self as pb, PlacementControllerClient, RefreshBundleRequest, RoutingUpdateView,
     SubscribeRoutingRequest, bundle_ownership_entry, node_endpoint_entry,
 };
+use tokeira_runtime::ControllerConnection;
 use tokeira_storage::LeaseRepository;
 use tokeira_types::{
     BundleId, BundleOwner, GenerationCounter, IncarnationId, NamespaceId, NodeEndpoint,
@@ -42,18 +44,43 @@ pub struct EdgeRoutingConfig {
     pub max_retries: usize,
 }
 
+/// Controller placement cannot change a running node's durable hash geometry.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "controller placement {controller:?} disagrees with node placement {node:?}; configure identical counts and hash version before starting; automatic repartitioning is not supported"
+)]
+pub struct PlacementConfigurationMismatch {
+    /// Placement used by the node's runtime and durable state.
+    pub node: PlacementConfig,
+    /// Placement published by the controller.
+    pub controller: PlacementConfig,
+}
+
 /// Edge-local cache of controller-published routing state.
 #[derive(Debug)]
 pub struct RoutingCache {
     snapshot: ArcSwap<RoutingSnapshot>,
+    expected_placement: PlacementConfig,
 }
 
 impl RoutingCache {
     /// Build a cache with an empty snapshot for the supplied placement config.
     pub fn new(placement_config: PlacementConfig) -> Self {
         Self {
+            expected_placement: placement_config,
             snapshot: ArcSwap::from_pointee(RoutingSnapshot::new(placement_config)),
         }
+    }
+
+    fn validate_placement(&self, controller: PlacementConfig) -> Result<()> {
+        if controller != self.expected_placement {
+            return Err(PlacementConfigurationMismatch {
+                node: self.expected_placement,
+                controller,
+            }
+            .into());
+        }
+        Ok(())
     }
 
     /// Replace the full routing snapshot atomically.
@@ -168,26 +195,55 @@ pub struct RoutedBundle {
 // ── Subscription ────────────────────────────────────────────────────────────
 
 /// Connect to the controller and apply the first routing snapshot.
+///
+/// `connection` is `None` in production, which dials `controller_endpoint`
+/// over TCP; see [`ControllerConnection`].
 pub async fn subscribe_routing_once(
     cache: Arc<RoutingCache>,
     controller_endpoint: String,
+    connection: Option<ControllerConnection>,
 ) -> Result<()> {
-    let client = make_client(&controller_endpoint);
+    let config = client_config(&controller_endpoint);
+    match connection {
+        None => first_routing_snapshot(cache, plaintext_client(config)).await,
+        Some(connection) => {
+            first_routing_snapshot(cache, PlacementControllerClient::new(connection, config)).await
+        }
+    }
+}
+
+async fn first_routing_snapshot<T>(
+    cache: Arc<RoutingCache>,
+    client: PlacementControllerClient<T>,
+) -> Result<()>
+where
+    T: ClientTransport,
+    T::ResponseBody: Unpin,
+    <T::ResponseBody as connectrpc::http_body::Body>::Error: std::fmt::Display,
+{
     let mut stream = client
         .subscribe_routing(SubscribeRoutingRequest::default())
         .await
         .map_err(|e| anyhow!("subscribe_routing failed: {e}"))?;
-    if let Some(update) = stream.message().await.map_err(|e| anyhow!("{e}"))? {
-        // Work directly with the zero-copy view — no .to_owned_message().
-        apply_routing_update_view(&cache, update.view())?;
-    }
-    Ok(())
+    let update = stream
+        .message()
+        .await
+        .map_err(|e| anyhow!("{e}"))?
+        .ok_or_else(|| anyhow!("controller ended routing subscription before initial snapshot"))?;
+    anyhow::ensure!(matches!(&update.view().update,
+        Some(tokeira_proto::connect::tokeira::internal::controller::v1::__buffa::view::oneof::routing_update::Update::Full(_))),
+        "controller must send a full initial routing snapshot");
+    apply_routing_update_view(&cache, update.view())
 }
 
 /// Long-running subscription loop with reconnect backoff.
+///
+/// `connection` is `None` in production, which dials the configured endpoint
+/// over TCP on every reconnect; see [`ControllerConnection`].
 pub async fn run_routing_subscription(
     cache: Arc<RoutingCache>,
     config: EdgeRoutingConfig,
+    connection: Option<ControllerConnection>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
     let mut backoff = std::time::Duration::from_secs(1);
@@ -195,14 +251,28 @@ pub async fn run_routing_subscription(
         if shutdown.is_cancelled() {
             return Ok(());
         }
-        match subscribe_until_disconnect(
-            Arc::clone(&cache),
-            config.controller_endpoint.clone(),
-            shutdown.clone(),
-        )
-        .await
-        {
+        let client_config = client_config(&config.controller_endpoint);
+        let subscribed = match &connection {
+            None => {
+                subscribe_until_disconnect(
+                    Arc::clone(&cache),
+                    plaintext_client(client_config),
+                    shutdown.clone(),
+                )
+                .await
+            }
+            Some(connection) => {
+                subscribe_until_disconnect(
+                    Arc::clone(&cache),
+                    PlacementControllerClient::new(connection.clone(), client_config),
+                    shutdown.clone(),
+                )
+                .await
+            }
+        };
+        match subscribed {
             Ok(()) => return Ok(()),
+            Err(error) if error.is::<PlacementConfigurationMismatch>() => return Err(error),
             Err(error) => {
                 tracing::warn!(%error, "routing subscription disconnected; serving stale cache");
             }
@@ -215,12 +285,16 @@ pub async fn run_routing_subscription(
     }
 }
 
-async fn subscribe_until_disconnect(
+async fn subscribe_until_disconnect<T>(
     cache: Arc<RoutingCache>,
-    controller_endpoint: String,
+    client: PlacementControllerClient<T>,
     shutdown: tokio_util::sync::CancellationToken,
-) -> Result<()> {
-    let client = make_client(&controller_endpoint);
+) -> Result<()>
+where
+    T: ClientTransport,
+    T::ResponseBody: Unpin,
+    <T::ResponseBody as connectrpc::http_body::Body>::Error: std::fmt::Display,
+{
     let mut stream = client
         .subscribe_routing(SubscribeRoutingRequest::default())
         .await
@@ -247,7 +321,7 @@ pub async fn refresh_bundle_from_controller(
     controller_endpoint: String,
     bundle_id: BundleId,
 ) -> Result<Option<(NodeEndpoint, ShardEpoch)>, RoutingError> {
-    let client = make_client(&controller_endpoint);
+    let client = plaintext_client(client_config(&controller_endpoint));
     let response = client
         .refresh_bundle(RefreshBundleRequest {
             bundle_id: bundle_id.0,
@@ -351,14 +425,18 @@ where
 
 // ── Internal helpers ────────────────────────────────────────────────────────
 
-/// Construct a connect-rust client for the controller.
-/// HttpClient handles connection pooling internally.
-fn make_client(endpoint: &str) -> PlacementControllerClient<connectrpc::client::HttpClient> {
-    let http = connectrpc::client::HttpClient::plaintext();
-    let config = connectrpc::client::ClientConfig::new(
+fn client_config(endpoint: &str) -> connectrpc::client::ClientConfig {
+    connectrpc::client::ClientConfig::new(
         endpoint.parse().expect("invalid controller endpoint URI"),
-    );
-    PlacementControllerClient::new(http, config)
+    )
+}
+
+/// The production controller client. HttpClient handles connection pooling
+/// internally.
+fn plaintext_client(
+    config: connectrpc::client::ClientConfig,
+) -> PlacementControllerClient<connectrpc::client::HttpClient> {
+    PlacementControllerClient::new(connectrpc::client::HttpClient::plaintext(), config)
 }
 
 /// Apply a routing update working directly from the zero-copy view.
@@ -383,6 +461,7 @@ fn apply_routing_update_view(cache: &RoutingCache, update: &RoutingUpdateView<'_
                 },
                 generation: GenerationCounter(full.generation),
             };
+            cache.validate_placement(snapshot.placement_config)?;
             for entry in full.bundles.iter() {
                 if let Some(BundleState::Owner(owner)) = &entry.state {
                     snapshot.execution_bundle_owners.insert(
@@ -548,6 +627,30 @@ mod tests {
             bundle_count: 4,
             partition_count: 16,
             hash_version: 1,
+        }
+    }
+
+    #[test]
+    fn controller_placement_mismatch_leaves_the_routing_snapshot_unchanged() {
+        let expected = placement_config();
+        let cache = RoutingCache::new(expected);
+        cache.validate_placement(expected).unwrap();
+        for field in 0..4 {
+            let mut changed = expected;
+            match field {
+                0 => changed.shard_count += 1,
+                1 => changed.bundle_count += 1,
+                2 => changed.partition_count += 1,
+                _ => changed.hash_version += 1,
+            }
+            let error = cache.validate_placement(changed).unwrap_err();
+            assert!(error.is::<PlacementConfigurationMismatch>());
+            assert!(
+                error
+                    .to_string()
+                    .contains("automatic repartitioning is not supported")
+            );
+            assert_eq!(cache.snapshot().placement_config, expected);
         }
     }
 

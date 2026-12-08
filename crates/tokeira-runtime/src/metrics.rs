@@ -14,6 +14,67 @@ use tokeira_types::{
 
 use crate::worker_compute::{ObserveResult, ScalerSuppression, WorkerComputeProviderTargetKind};
 
+/// Workflow hint admission attempts by bounded source and outcome labels.
+pub const WORKFLOW_OFFER_ADMISSIONS_TOTAL: &str = "tokeira_runtime_workflow_offer_admissions_total";
+/// Workflow hint refusals by count or aggregate serialized-byte bound.
+pub const WORKFLOW_OFFER_SATURATION_TOTAL: &str = "tokeira_runtime_workflow_offer_saturation_total";
+/// Queue-home acquisition cleanup by cancellation, deadline or shutdown.
+pub const WORKFLOW_OFFER_RETIREMENTS_TOTAL: &str =
+    "tokeira_runtime_workflow_offer_retirements_total";
+/// Disposable activity hint delivery, labelled only by source and finite outcome.
+pub const ACTIVITY_OFFER_DELIVERY_TOTAL: &str = "tokeira_runtime_activity_offer_delivery_total";
+
+/// Activity acquisition cleanup, labelled only by cancellation, deadline or shutdown.
+pub const ACTIVITY_OFFER_RETIREMENTS_TOTAL: &str =
+    "tokeira_runtime_activity_offer_retirements_total";
+
+/// Activity hint capacity refusals, with a finite bound label.
+pub const ACTIVITY_OFFER_SATURATION_TOTAL: &str = "tokeira_runtime_activity_offer_saturation_total";
+
+pub(crate) fn record_activity_offer_saturation(bound: &'static str) {
+    counter!(ACTIVITY_OFFER_SATURATION_TOTAL, "bound" => bound).increment(1);
+}
+
+/// Post-commit workflow delivery outcomes, with finite source and outcome labels.
+pub const WORKFLOW_OFFER_DELIVERY_TOTAL: &str = "tokeira_runtime_workflow_offer_delivery_total";
+/// Sticky semantic fallback decisions, labelled only by the supported reason.
+pub const WORKFLOW_OFFER_STICKY_FALLBACK_TOTAL: &str =
+    "tokeira_runtime_workflow_offer_sticky_fallback_total";
+/// Sender refusal by entries or retained bytes.
+pub const WORKFLOW_OFFER_SENDER_SATURATION_TOTAL: &str =
+    "tokeira_runtime_workflow_offer_sender_saturation_total";
+/// Sticky candidates examined, including stale or refused rows.
+pub const WORKFLOW_OFFER_SWEEP_EXAMINED_TOTAL: &str =
+    "tokeira_runtime_workflow_offer_sweep_examined_total";
+/// Sticky recovery offers retained locally or queued/coalesced by the sender.
+pub const WORKFLOW_OFFER_SWEEP_ENQUEUED_TOTAL: &str =
+    "tokeira_runtime_workflow_offer_sweep_enqueued_total";
+/// Sticky recovery skips and incomplete pages, by bounded reason only.
+pub const WORKFLOW_OFFER_SWEEP_SKIPPED_TOTAL: &str =
+    "tokeira_runtime_workflow_offer_sweep_skipped_total";
+/// Candidate rows returned by workflow discovery pages.
+pub const WORKFLOW_DISPATCH_READS_TOTAL: &str = "tokeira_runtime_workflow_dispatch_reads_total";
+/// Examined workflow candidates skipped, labelled only by a bounded reason.
+pub const WORKFLOW_DISPATCH_SKIPS_TOTAL: &str = "tokeira_runtime_workflow_dispatch_skips_total";
+/// Workflow offers admitted by durable discovery.
+pub const WORKFLOW_DISPATCH_ADMISSIONS_TOTAL: &str =
+    "tokeira_runtime_workflow_dispatch_admissions_total";
+/// Workflow discovery passes continued in another scheduler slice.
+pub const WORKFLOW_DISPATCH_SLICE_YIELDS_TOTAL: &str =
+    "tokeira_runtime_workflow_dispatch_slice_yields_total";
+/// Workflow discovery slices stopped by offer capacity.
+pub const WORKFLOW_DISPATCH_CAPACITY_BLOCKS_TOTAL: &str =
+    "tokeira_runtime_workflow_dispatch_capacity_blocks_total";
+/// Workflow discovery slices cancelled as their registration or home retires.
+pub const WORKFLOW_DISPATCH_OWNERSHIP_LOSS_TOTAL: &str =
+    "tokeira_runtime_workflow_dispatch_ownership_loss_total";
+/// Elapsed duration of a completed or retired discovery pass.
+pub const WORKFLOW_DISPATCH_PASS_DURATION_SECONDS: &str =
+    "tokeira_runtime_workflow_dispatch_pass_duration_seconds";
+/// Successful acquisition reconciliation calls, including already-correct rows.
+/// Failed attempts and retries are excluded.
+pub const WORKFLOW_DISPATCH_REPAIRS_TOTAL: &str = "tokeira_runtime_workflow_dispatch_repairs_total";
+
 pub const BROKER_PUBLISH_TOTAL: &str = "tokeira_runtime_broker_publish_total";
 pub const BROKER_SYNC_MATCH_TOTAL: &str = "tokeira_runtime_broker_sync_match_total";
 pub const BROKER_NON_SYNC_MATCH_TOTAL: &str = "tokeira_runtime_broker_non_sync_match_total";
@@ -23,6 +84,16 @@ pub const LANE_SUBMIT_DURATION_SECONDS: &str = "tokeira_runtime_lane_submit_dura
 pub const LANE_QUEUE_WAIT_SECONDS: &str = "tokeira_runtime_lane_queue_wait_seconds";
 pub const LANE_PROCESSING_DURATION_SECONDS: &str =
     "tokeira_runtime_lane_processing_duration_seconds";
+/// Commands a lane has accepted and not yet started, summed over its runs,
+/// per lane. Sampled whenever one of the lane's activations starts or ends,
+/// so an idle lane reads zero.
+pub const LANE_QUEUE_DEPTH: &str = "tokeira_runtime_lane_queue_depth";
+/// Activations in flight on a lane, per lane. Different runs on one lane run
+/// concurrently, up to the node's shared activation slots.
+pub const LANE_ACTIVE_ACTIVATIONS: &str = "tokeira_runtime_lane_active_activations";
+/// Submits a lane refused at once, per lane and refusal kind: `busy_workflow`
+/// for a run past its share, `overloaded` for a lane past its budget.
+pub const LANE_REFUSALS_TOTAL: &str = "tokeira_runtime_lane_refusals_total";
 pub const NOT_SHARD_OWNER_TOTAL: &str = "tokeira_runtime_not_shard_owner_total";
 pub const QUERY_DISPATCH_TOTAL: &str = "tokeira_runtime_query_dispatch_total";
 pub const QUERY_BUFFER_WAIT_SECONDS: &str = "tokeira_runtime_query_buffer_wait_seconds";
@@ -62,6 +133,10 @@ pub const ACTIVITY_TASK_RETRY_TOTAL: &str = "tokeira_runtime_activity_task_retry
 pub const ACTIVITY_TASK_TIMED_OUT_TOTAL: &str = "tokeira_runtime_activity_task_timed_out_total";
 pub const SCANNER_TICK_TOTAL: &str = "tokeira_runtime_scanner_tick_total";
 pub const SCANNER_DISPATCHED_TOTAL: &str = "tokeira_runtime_scanner_dispatched_total";
+/// Due rows a scanner deleted because their run had closed or no longer
+/// existed, by shard. Rows left by an earlier release drain this way; a
+/// steady rate means something still leaves rows behind.
+pub const SCANNER_STALE_DELETED_TOTAL: &str = "tokeira_runtime_scanner_stale_deleted_total";
 pub const OCC_RETRY_TOTAL: &str = "tokeira_runtime_occ_retry_total";
 pub const KERNEL_TRANSITION_COMMITTED_TOTAL: &str = "tokeira_kernel_transition_committed_total";
 pub const KERNEL_EVENTS_EMITTED_TOTAL: &str = "tokeira_kernel_events_emitted_total";
@@ -112,7 +187,38 @@ pub const WORKER_COMPUTE_METRIC_LABEL_KEYS: &[(&str, &[&str])] = &[
 pub const NEXUS_OUTBOUND_REQUESTS_TOTAL: &str = "tokeira_runtime_nexus_outbound_requests_total";
 pub const NEXUS_OUTBOUND_LATENCY_SECONDS: &str = "tokeira_runtime_nexus_outbound_latency_seconds";
 
+/// Discovery observations, including repeated observations of unresolved work.
+pub const OUTBOUND_PENDING_OBSERVATIONS_TOTAL: &str =
+    "tokeira_runtime_outbound_pending_observations_total";
+/// Attempt outcomes: advanced, retrying, blocked_by_data or obsolete only.
+pub const OUTBOUND_ATTEMPTS_TOTAL: &str = "tokeira_runtime_outbound_attempts_total";
+
 pub const METRIC_NAMES: &[(&str, MetricType)] = &[
+    (OUTBOUND_PENDING_OBSERVATIONS_TOTAL, MetricType::Counter),
+    (OUTBOUND_ATTEMPTS_TOTAL, MetricType::Counter),
+    (WORKFLOW_OFFER_ADMISSIONS_TOTAL, MetricType::Counter),
+    (WORKFLOW_OFFER_SWEEP_EXAMINED_TOTAL, MetricType::Counter),
+    (WORKFLOW_OFFER_SWEEP_ENQUEUED_TOTAL, MetricType::Counter),
+    (WORKFLOW_OFFER_SWEEP_SKIPPED_TOTAL, MetricType::Counter),
+    (WORKFLOW_OFFER_DELIVERY_TOTAL, MetricType::Counter),
+    (WORKFLOW_OFFER_STICKY_FALLBACK_TOTAL, MetricType::Counter),
+    (WORKFLOW_OFFER_SENDER_SATURATION_TOTAL, MetricType::Counter),
+    (WORKFLOW_OFFER_SATURATION_TOTAL, MetricType::Counter),
+    (WORKFLOW_OFFER_RETIREMENTS_TOTAL, MetricType::Counter),
+    (ACTIVITY_OFFER_DELIVERY_TOTAL, MetricType::Counter),
+    (ACTIVITY_OFFER_SATURATION_TOTAL, MetricType::Counter),
+    (ACTIVITY_OFFER_RETIREMENTS_TOTAL, MetricType::Counter),
+    (WORKFLOW_DISPATCH_READS_TOTAL, MetricType::Counter),
+    (WORKFLOW_DISPATCH_SKIPS_TOTAL, MetricType::Counter),
+    (WORKFLOW_DISPATCH_ADMISSIONS_TOTAL, MetricType::Counter),
+    (WORKFLOW_DISPATCH_SLICE_YIELDS_TOTAL, MetricType::Counter),
+    (WORKFLOW_DISPATCH_CAPACITY_BLOCKS_TOTAL, MetricType::Counter),
+    (WORKFLOW_DISPATCH_OWNERSHIP_LOSS_TOTAL, MetricType::Counter),
+    (
+        WORKFLOW_DISPATCH_PASS_DURATION_SECONDS,
+        MetricType::DurationHistogram,
+    ),
+    (WORKFLOW_DISPATCH_REPAIRS_TOTAL, MetricType::Counter),
     (BROKER_PUBLISH_TOTAL, MetricType::Counter),
     (BROKER_SYNC_MATCH_TOTAL, MetricType::Counter),
     (BROKER_NON_SYNC_MATCH_TOTAL, MetricType::Counter),
@@ -124,6 +230,9 @@ pub const METRIC_NAMES: &[(&str, MetricType)] = &[
         LANE_PROCESSING_DURATION_SECONDS,
         MetricType::DurationHistogram,
     ),
+    (LANE_QUEUE_DEPTH, MetricType::Gauge),
+    (LANE_ACTIVE_ACTIVATIONS, MetricType::Gauge),
+    (LANE_REFUSALS_TOTAL, MetricType::Counter),
     (NOT_SHARD_OWNER_TOTAL, MetricType::Counter),
     (QUERY_DISPATCH_TOTAL, MetricType::Counter),
     (QUERY_BUFFER_WAIT_SECONDS, MetricType::DurationHistogram),
@@ -138,6 +247,7 @@ pub const METRIC_NAMES: &[(&str, MetricType)] = &[
     (ACTIVITY_TASK_TIMED_OUT_TOTAL, MetricType::Counter),
     (SCANNER_TICK_TOTAL, MetricType::Counter),
     (SCANNER_DISPATCHED_TOTAL, MetricType::Counter),
+    (SCANNER_STALE_DELETED_TOTAL, MetricType::Counter),
     (OCC_RETRY_TOTAL, MetricType::Counter),
     (KERNEL_TRANSITION_COMMITTED_TOTAL, MetricType::Counter),
     (KERNEL_EVENTS_EMITTED_TOTAL, MetricType::Counter),
@@ -412,6 +522,21 @@ pub fn record_lane_processing_duration(command_type: &'static str, duration: std
         .record(duration.as_secs_f64());
 }
 
+/// Record how many commands a lane has accepted and not yet started.
+pub fn set_lane_queue_depth(lane_id: usize, depth: usize) {
+    gauge!(LANE_QUEUE_DEPTH, "lane_id" => lane_id.to_string()).set(depth as f64);
+}
+
+/// Record how many activations a lane has in flight.
+pub fn set_lane_active_activations(lane_id: usize, active: usize) {
+    gauge!(LANE_ACTIVE_ACTIVATIONS, "lane_id" => lane_id.to_string()).set(active as f64);
+}
+
+/// Record a submit a lane refused, by refusal kind.
+pub fn record_lane_refusal(lane_id: usize, kind: &'static str) {
+    counter!(LANE_REFUSALS_TOTAL, "lane_id" => lane_id.to_string(), "kind" => kind).increment(1);
+}
+
 /// Record a runtime ownership rejection.
 pub fn record_not_shard_owner(operation: NotShardOwnerOperationLabel) {
     counter!(NOT_SHARD_OWNER_TOTAL, "operation" => operation.as_str()).increment(1);
@@ -529,6 +654,16 @@ pub fn record_scanner_dispatched(scanner_type: &'static str, shard_id: u32) {
     .increment(1);
 }
 
+/// Record due rows a scanner deleted because their run was gone.
+pub fn record_scanner_stale_deleted(scanner_type: &'static str, shard_id: u32, deleted: usize) {
+    counter!(
+        SCANNER_STALE_DELETED_TOTAL,
+        "scanner_type" => scanner_type,
+        "shard_id" => shard_id.to_string(),
+    )
+    .increment(deleted as u64);
+}
+
 /// Record an OCC retry outcome.
 pub fn record_occ_retry(outcome: RetryOutcomeLabel) {
     counter!(OCC_RETRY_TOTAL, "outcome" => outcome.as_str()).increment(1);
@@ -599,6 +734,16 @@ pub fn set_workers_observed(namespace: NamespaceId, count: usize) {
 
 pub fn set_workers_total(count: usize) {
     gauge!(WORKERS_TOTAL).set(count as f64);
+}
+
+/// Count pending descriptors without putting run identities or transport errors in labels.
+pub(crate) fn record_outbound_pending(count: usize) {
+    counter!(OUTBOUND_PENDING_OBSERVATIONS_TOTAL).increment(count as u64);
+}
+
+/// The driver supplies one of its four fixed outcome labels.
+pub(crate) fn record_outbound_attempt(outcome: &'static str) {
+    counter!(OUTBOUND_ATTEMPTS_TOTAL, "outcome" => outcome).increment(1);
 }
 
 #[cfg(test)]
@@ -729,6 +874,9 @@ mod tests {
                 "WorkflowTaskCompleted",
                 std::time::Duration::from_millis(19),
             );
+            set_lane_queue_depth(3, 5);
+            set_lane_active_activations(3, 2);
+            record_lane_refusal(3, "busy_workflow");
             record_not_shard_owner(NotShardOwnerOperationLabel::Submit);
             record_query_dispatch(
                 QueryDispatchPathLabel::Direct,
@@ -748,6 +896,7 @@ mod tests {
             record_activity_task_timed_out(OutcomeLabel::Failure);
             record_scanner_tick("timer", 4);
             record_scanner_dispatched("timer", 4);
+            record_scanner_stale_deleted("timer", 4, 2);
             record_occ_retry(RetryOutcomeLabel::Retry);
             record_transition_committed("default", "Start");
             record_events_emitted("WorkflowExecutionStarted", 2);
@@ -804,6 +953,20 @@ mod tests {
             }
             other => panic!("expected histogram, got {other:?}"),
         }
+
+        let (labels, value) = snapshot.get(LANE_QUEUE_DEPTH).unwrap();
+        assert_eq!(labels.get("lane_id"), Some(&"3".to_string()));
+        assert_eq!(value, &DebugValue::Gauge(5.0.into()));
+
+        let (labels, value) = snapshot.get(LANE_ACTIVE_ACTIVATIONS).unwrap();
+        assert_eq!(labels.get("lane_id"), Some(&"3".to_string()));
+        assert_eq!(value, &DebugValue::Gauge(2.0.into()));
+
+        let (labels, value) = snapshot.get(LANE_REFUSALS_TOTAL).unwrap();
+        assert_eq!(labels.get("lane_id"), Some(&"3".to_string()));
+        assert_eq!(labels.get("kind"), Some(&"busy_workflow".to_string()));
+        assert_eq!(value, &DebugValue::Counter(1));
+        assert!(!snapshot.contains_key("tokeira_runtime_lane_carry_overs_total"));
 
         let (labels, value) = snapshot.get(NOT_SHARD_OWNER_TOTAL).unwrap();
         assert_eq!(labels.get("operation"), Some(&"submit".to_string()));
@@ -870,6 +1033,11 @@ mod tests {
         assert_eq!(labels.get("scanner_type"), Some(&"timer".to_string()));
         assert_eq!(labels.get("shard_id"), Some(&"4".to_string()));
         assert_eq!(value, &DebugValue::Counter(1));
+
+        let (labels, value) = snapshot.get(SCANNER_STALE_DELETED_TOTAL).unwrap();
+        assert_eq!(labels.get("scanner_type"), Some(&"timer".to_string()));
+        assert_eq!(labels.get("shard_id"), Some(&"4".to_string()));
+        assert_eq!(value, &DebugValue::Counter(2));
 
         let (labels, value) = snapshot.get(OCC_RETRY_TOTAL).unwrap();
         assert_eq!(labels.get("outcome"), Some(&"retry".to_string()));

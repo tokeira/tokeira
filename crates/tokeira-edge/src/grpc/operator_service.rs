@@ -311,7 +311,7 @@ mod tests {
     async fn add_search_attributes_upserts_multiple_attributes() {
         let namespaces = Arc::new(InMemoryNamespaceCache::new());
         namespaces
-            .insert(crate::namespace_cache::ResolvedNamespace::active("default"))
+            .insert(crate::namespace_cache::ResolvedNamespace::default())
             .await
             .unwrap();
         let api = Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001"));
@@ -358,7 +358,7 @@ mod tests {
     async fn list_search_attributes_exposes_standard_system_catalog() {
         let namespaces = Arc::new(InMemoryNamespaceCache::new());
         namespaces
-            .insert(crate::namespace_cache::ResolvedNamespace::active("default"))
+            .insert(crate::namespace_cache::ResolvedNamespace::default())
             .await
             .unwrap();
         let api = Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001"));
@@ -390,7 +390,7 @@ mod tests {
         let namespace_id = uuid::Uuid::parse_str("12345678-1234-1234-1234-123456789abc").unwrap();
         namespaces
             .insert(ResolvedNamespace {
-                namespace_id: Some(namespace_id.to_string()),
+                namespace_id: tokeira_types::NamespaceId(namespace_id),
                 ..ResolvedNamespace::active("delete-me")
             })
             .await

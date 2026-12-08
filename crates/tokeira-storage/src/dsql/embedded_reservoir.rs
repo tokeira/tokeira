@@ -16,7 +16,6 @@ use std::{
 };
 
 use anyhow::Result;
-use rand::Rng;
 use sqlx::PgConnection;
 use tokeira_observability::OutcomeLabel;
 use tokio::{
@@ -26,17 +25,15 @@ use tokio::{
 
 use crate::metrics;
 
+// The embedded pool's connections live as long as the distributed
+// reservoir's: both are bounded by DSQL's connection duration, not by the IAM
+// token, which DSQL checks only when a connection opens.
+pub(crate) use super::reservoir::{GUARD_WINDOW, assign_lifetime};
 use super::{
     PhysicalConnectionFactory, ReservoirConfig,
     connection_coordinator::EmbeddedConnectionCoordinator,
+    connection_factory::create_within_timeout, operation::BrokenFlag,
 };
-
-/// Base age before a connection becomes eligible for retirement.
-pub(crate) const BASE_LIFETIME: StdDuration = StdDuration::from_secs(10 * 60);
-/// Positive jitter applied to spread retirements across time.
-pub(crate) const LIFETIME_JITTER: StdDuration = StdDuration::from_secs(2 * 60);
-/// Safety margin before the DSQL IAM token hard cutoff.
-pub(crate) const GUARD_WINDOW: StdDuration = StdDuration::from_secs(45);
 pub(crate) const SCAN_INTERVAL: StdDuration = StdDuration::from_secs(1);
 pub(crate) const REFILLER_IDLE_INTERVAL: StdDuration = StdDuration::from_millis(100);
 pub(crate) const REFILLER_ERROR_BACKOFF: StdDuration = StdDuration::from_millis(250);
@@ -67,6 +64,8 @@ pub(crate) struct ReservoirEntry {
     pub(crate) created_at: Instant,
     /// Per-connection lifetime after jitter was assigned at creation.
     pub(crate) max_lifetime: StdDuration,
+    /// Set by a failed operation that left this connection unusable.
+    pub(crate) broken: BrokenFlag,
 }
 
 impl ReservoirEntry {
@@ -225,13 +224,24 @@ impl EmbeddedReservoir {
 
     /// Wait for a warm connection, returning promptly when shutdown closes admission.
     pub(crate) async fn checkout_wait(&self) -> Result<ReservoirEntry, ReservoirError> {
-        match self.ready.recv().await {
-            Ok(entry) => {
-                metrics::record_dsql_pool_connections_total(self.ready.len());
-                metrics::set_dsql_reservoir_ready_connections(self.ready.len());
-                Ok(entry)
+        loop {
+            match self.ready.recv().await {
+                // An operation that failed on this connection flagged it after
+                // returning it; it never reaches another caller.
+                Ok(entry) if entry.broken.is_set() => {
+                    record_retirement(
+                        self.coordinator.as_ref(),
+                        "broken",
+                        entry.created_at.elapsed(),
+                    );
+                }
+                Ok(entry) => {
+                    metrics::record_dsql_pool_connections_total(self.ready.len());
+                    metrics::set_dsql_reservoir_ready_connections(self.ready.len());
+                    return Ok(entry);
+                }
+                Err(_) => return Err(ReservoirError::Closed),
             }
-            Err(_) => Err(ReservoirError::Closed),
         }
     }
 
@@ -398,7 +408,7 @@ fn spawn_refillers(
                 continue;
             }
             let create_started = Instant::now();
-            match factory.create_connection().await {
+            match create_within_timeout(factory.as_ref()).await {
                 Ok(connection) => {
                     metrics::record_dsql_reservoir_connection_create_duration(
                         create_started.elapsed(),
@@ -408,6 +418,7 @@ fn spawn_refillers(
                         connection,
                         created_at: Instant::now(),
                         max_lifetime: assign_lifetime(&config),
+                        broken: BrokenFlag::default(),
                     };
                     if ready_tx.send(entry).await.is_err() {
                         // Channel closure means shutdown won the race after the
@@ -468,7 +479,13 @@ fn spawn_scanner(
                 match ready_rx.try_recv() {
                     Ok(entry) => {
                         scanned += 1;
-                        if entry.should_retire(guard_window) {
+                        if entry.broken.is_set() {
+                            record_retirement(
+                                coordinator.as_ref(),
+                                "broken",
+                                entry.created_at.elapsed(),
+                            );
+                        } else if entry.should_retire(guard_window) {
                             record_retirement(
                                 coordinator.as_ref(),
                                 "guard_window",
@@ -504,9 +521,11 @@ fn spawn_return_processor(
         while let Some(returned) = return_rx.recv().await {
             let validate_started = Instant::now();
             let entry = returned.entry;
-            if let Some(reason) =
-                return_retirement_reason(returned.marked_bad, entry.should_retire(guard_window))
-            {
+            if let Some(reason) = return_retirement_reason(
+                returned.marked_bad,
+                entry.broken.is_set(),
+                entry.should_retire(guard_window),
+            ) {
                 metrics::record_dsql_reservoir_connection_validate_duration(
                     validate_started.elapsed(),
                 );
@@ -528,9 +547,15 @@ fn spawn_return_processor(
     })
 }
 
-fn return_retirement_reason(marked_bad: bool, inside_guard_window: bool) -> Option<&'static str> {
+fn return_retirement_reason(
+    marked_bad: bool,
+    broken: bool,
+    inside_guard_window: bool,
+) -> Option<&'static str> {
     if marked_bad {
         Some("bad_flag")
+    } else if broken {
+        Some("broken")
     } else if inside_guard_window {
         Some("guard_window")
     } else {
@@ -546,16 +571,6 @@ fn record_retirement(
     metrics::record_dsql_reservoir_connection_age(reason, age);
     metrics::record_dsql_pool_connection_retired(reason);
     coordinator.release_slot();
-}
-
-pub(crate) fn assign_lifetime(config: &ReservoirConfig) -> StdDuration {
-    let base = duration_or_default(config.base_lifetime, BASE_LIFETIME);
-    let jitter_max = duration_or_default(config.lifetime_jitter, LIFETIME_JITTER);
-    if jitter_max.is_zero() {
-        return base;
-    }
-    let jitter = rand::thread_rng().gen_range(0..=jitter_max.as_secs());
-    base + StdDuration::from_secs(jitter)
 }
 
 pub(crate) fn within_guard_window(
@@ -701,7 +716,7 @@ mod tests {
                 scan_interval: Duration::seconds(1),
             };
             if config.validate().is_ok() {
-                prop_assert!(base_secs + jitter_secs + guard_secs <= 15 * 60);
+                prop_assert!(base_secs + jitter_secs + guard_secs <= 55 * 60);
             }
         }
 
@@ -714,9 +729,12 @@ mod tests {
     }
 
     #[test]
-    fn embedded_lifetime_defaults_match_dsql_token_safety() {
+    fn embedded_lifetime_defaults_fit_dsqls_connection_duration() {
         assert_eq!(SCAN_INTERVAL, StdDuration::from_secs(1));
-        assert!(BASE_LIFETIME + LIFETIME_JITTER + GUARD_WINDOW < StdDuration::from_secs(15 * 60));
+        let longest = super::super::reservoir::BASE_LIFETIME
+            + super::super::reservoir::LIFETIME_JITTER
+            + GUARD_WINDOW;
+        assert!(longest + StdDuration::from_secs(5 * 60) <= StdDuration::from_secs(60 * 60));
     }
 
     #[test]
@@ -736,10 +754,17 @@ mod tests {
 
     #[test]
     fn bad_returns_are_unconditionally_retired() {
-        assert_eq!(return_retirement_reason(true, false), Some("bad_flag"));
-        assert_eq!(return_retirement_reason(true, true), Some("bad_flag"));
-        assert_eq!(return_retirement_reason(false, true), Some("guard_window"));
-        assert_eq!(return_retirement_reason(false, false), None);
+        assert_eq!(
+            return_retirement_reason(true, false, false),
+            Some("bad_flag")
+        );
+        assert_eq!(return_retirement_reason(true, true, true), Some("bad_flag"));
+        assert_eq!(return_retirement_reason(false, true, true), Some("broken"));
+        assert_eq!(
+            return_retirement_reason(false, false, true),
+            Some("guard_window")
+        );
+        assert_eq!(return_retirement_reason(false, false, false), None);
     }
 
     #[tokio::test]
@@ -765,7 +790,11 @@ mod tests {
         assert_eq!(coordinator.events(), vec!["validate", "shutdown"]);
     }
 
-    #[tokio::test]
+    // Warm-up checks the deadline on the real clock but waits for it on Tokio's.
+    // Paused, Tokio's clock jumps ahead only once no task can run, so a deadline
+    // that no scheduling stall can reach still ends warm-up promptly, and always
+    // after the refiller's first attempt.
+    #[tokio::test(start_paused = true)]
     async fn failed_creation_releases_one_slot_after_rate_admission() {
         let factory = Arc::new(FailingFactory::default());
         let coordinator = Arc::new(RecordingCoordinator::default());
@@ -778,7 +807,7 @@ mod tests {
             },
             factory,
             coordinator_trait,
-            Instant::now() + StdDuration::from_millis(20),
+            Instant::now() + StdDuration::from_secs(10),
         )
         .await;
 

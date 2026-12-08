@@ -2,25 +2,27 @@
 
 //! Live projection persistence checks using the storage crate's canonical migrations.
 
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use anyhow::Result;
 use sqlx::{PgPool, Row, postgres::PgPoolOptions};
 use time::OffsetDateTime;
 use tokeira_projection::{
-    ComponentQuery, ComponentQueryError, ComponentVisibility, DsqlVisibilityStore, ProjectionSink,
-    VisibilityStore, workflow_status_keyword,
+    ApplyOutcome, ComponentQuery, ComponentQueryError, ComponentVisibility, DsqlVisibilityStore,
+    ProjectionSink, VisibilityStore, seed_predefined_search_attributes, workflow_status_keyword,
 };
 use tokeira_storage::{
     ProjectionContext, ProjectionLog, ProjectionRecord,
     dsql::{DsqlPoolConfig, DsqlStore, MigrationConfig, codec},
 };
 use tokeira_types::{
-    ArchetypeId, ExecutionStatus, Memo, NamespaceId, Payload, ProjectionCursor, RunId, RunKey,
-    SearchAttrValue, SearchAttributes, TaskQueueName, TransitionSeq, VisibilityLifecycleState,
-    WorkflowId, WorkflowType,
+    ArchetypeId, ExecutionStatus, Memo, NamespaceId, Payload, RunId, RunKey, SearchAttrValue,
+    SearchAttributes, TaskQueueName, TransitionSeq, VisibilityLifecycleState, WorkflowId,
+    WorkflowType,
 };
 use uuid::Uuid;
+
+const USED_VERSIONS: &str = "TemporalUsedWorkerDeploymentVersions";
 
 #[tokio::test]
 async fn component_visibility_hydrates_typed_images_and_scopes_pages() -> Result<()> {
@@ -151,73 +153,44 @@ async fn component_visibility_hydrates_typed_images_and_scopes_pages() -> Result
 }
 
 #[tokio::test]
-async fn read_from_paginates_projection_log_rows() -> Result<()> {
+async fn read_page_pages_projection_log_rows() -> Result<()> {
     let Some(context) = TestContext::connect().await? else {
         return Ok(());
     };
-    let fixture = ProjectionFixture::new(10, 1);
-    context.clear_projection_rows(&fixture.run_keys).await?;
+    let fixture = ProjectionFixture::new(1);
     context.insert_projection_rows(&fixture).await?;
+    let log = context.store.projection_log();
 
-    let first = context
-        .store
-        .projection_log()
-        .read_from(
-            &ProjectionCursor::beginning(fixture.partition_id, fixture.fanout),
+    let first = log
+        .read_page(fixture.partition_id, fixture.fanout, None, 2)
+        .await?;
+    assert_eq!(first.images.len(), 2);
+    assert_eq!(first.images[0].run_key, fixture.run_keys[0]);
+    assert_eq!(first.images[1].run_key, fixture.run_keys[1]);
+    assert!(first.oldest_written_at.is_some());
+
+    let second = log
+        .read_page(
+            fixture.partition_id,
+            fixture.fanout,
+            Some(first.images[1].key()),
             2,
         )
         .await?;
-    assert_eq!(first.records.len(), 2);
-    assert_eq!(first.records[0].run_key, fixture.run_keys[0]);
-    assert_eq!(first.records[1].run_key, fixture.run_keys[1]);
+    assert_eq!(second.images.len(), 1);
+    assert_eq!(second.images[0].run_key, fixture.run_keys[2]);
 
-    let second = context
-        .store
-        .projection_log()
-        .read_from(&first.next_cursor, 2)
+    let third = log
+        .read_page(
+            fixture.partition_id,
+            fixture.fanout,
+            Some(second.images[0].key()),
+            2,
+        )
         .await?;
-    assert_eq!(second.records.len(), 1);
-    assert_eq!(second.records[0].run_key, fixture.run_keys[2]);
-
-    let third = context
-        .store
-        .projection_log()
-        .read_from(&second.next_cursor, 2)
-        .await?;
-    assert!(third.records.is_empty());
-    assert_eq!(third.next_cursor, second.next_cursor);
-    Ok(())
-}
-
-#[tokio::test]
-async fn checkpoint_persists_and_resumes_by_partition_id() -> Result<()> {
-    let Some(context) = TestContext::connect().await? else {
-        return Ok(());
-    };
-    let store = context.visibility_store().await?;
-    // Both cursors are for the same partition, so the second save upserts the
-    // first: V055 `projection_checkpoint` is keyed by `partition_id` alone. Pick a
-    // fresh partition per run (positive i32 range) so the initial `None` assertion
-    // is isolated from prior runs against a shared cluster.
-    let partition_id = (Uuid::new_v4().as_u128() as u32) & 0x7fff_ffff;
-    let first = ProjectionCursor {
-        partition_id,
-        fanout: 8,
-        last_run_key: Some(RunKey(Uuid::from_u128(1))),
-        last_transition_seq: Some(TransitionSeq(3)),
-    };
-    let second = ProjectionCursor {
-        partition_id,
-        fanout: 8,
-        last_run_key: Some(RunKey(Uuid::from_u128(2))),
-        last_transition_seq: Some(TransitionSeq(9)),
-    };
-
-    assert_eq!(store.load_checkpoint(partition_id).await?, None);
-    store.save_checkpoint(&first).await?;
-    assert_eq!(store.load_checkpoint(partition_id).await?, Some(first));
-    store.save_checkpoint(&second).await?;
-    assert_eq!(store.load_checkpoint(partition_id).await?, Some(second));
+    assert!(third.images.is_empty());
+    assert_eq!(third.oldest_written_at, None);
+    context.clear_projection_rows(&fixture.run_keys).await?;
     Ok(())
 }
 
@@ -364,6 +337,71 @@ async fn memo_merge_persists_across_visibility_updates() -> Result<()> {
     Ok(())
 }
 
+// Feature: projection-passes, criterion 2.4: the storage load seeds a workflow's
+// used-versions list from any one of the attribute's index rows, so each apply must leave
+// every row of the list carrying the whole list of the image it applied.
+#[tokio::test]
+async fn used_versions_index_rows_each_carry_the_applied_list() -> Result<()> {
+    let Some(context) = TestContext::connect().await? else {
+        return Ok(());
+    };
+    let store = context.visibility_store().await?;
+    let run_key = RunKey(Uuid::new_v4());
+    let mut base = sample_context(run_key);
+    // A namespace of its own keeps the registry and rollup rows this test writes apart.
+    base.namespace_id = NamespaceId(Uuid::new_v4());
+    seed_predefined_search_attributes(&store, base.namespace_id).await?;
+
+    let lists: [&[&str]; 3] = [&["a", "b", "a"], &["c"], &[]];
+    for (seq, versions) in (1..).zip(lists) {
+        let list: Vec<String> = versions
+            .iter()
+            .map(|version| (*version).to_owned())
+            .collect();
+        let mut image = base.clone();
+        image.search_attributes = SearchAttributes(BTreeMap::from([(
+            USED_VERSIONS.to_owned(),
+            SearchAttrValue::KeywordList(list.clone()),
+        )]));
+        let outcome = store
+            .apply(
+                &ProjectionRecord {
+                    partition_id: 0,
+                    fanout: 1,
+                    run_key,
+                    transition_seq: TransitionSeq(seq),
+                    context: image,
+                },
+                0,
+            )
+            .await?;
+        assert_eq!(outcome, ApplyOutcome::Advanced);
+
+        let rows = context
+            .read_used_versions_rows(base.namespace_id, run_key)
+            .await?;
+        let mut keywords: Vec<&str> = rows.iter().map(|(keyword, _)| keyword.as_str()).collect();
+        keywords.sort_unstable();
+        let mut expected = versions.to_vec();
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(
+            keywords, expected,
+            "one row per distinct version at seq {seq}"
+        );
+        for (keyword, value) in &rows {
+            assert_eq!(
+                value,
+                &SearchAttrValue::KeywordList(list.clone()),
+                "row {keyword} at seq {seq} carries the whole applied list"
+            );
+        }
+    }
+
+    context.forget_namespace(base.namespace_id).await?;
+    Ok(())
+}
+
 #[derive(Debug)]
 struct TestContext {
     pool: PgPool,
@@ -389,7 +427,7 @@ impl TestContext {
                     .join("../tokeira-storage/migrations"),
             },
             reservoir: tokeira_storage::dsql::ReservoirConfig {
-                target_ready: 4,
+                target_ready: 5,
                 inflight_limit: 2,
                 ..tokeira_storage::dsql::ReservoirConfig::default()
             },
@@ -468,6 +506,56 @@ impl TestContext {
             .transpose()
     }
 
+    async fn read_used_versions_rows(
+        &self,
+        namespace_id: NamespaceId,
+        run_key: RunKey,
+    ) -> Result<Vec<(String, SearchAttrValue)>> {
+        let rows = sqlx::query(
+            "SELECT c.keyword_value, value.value_data FROM execution_visibility_current v \
+             JOIN sa_registry r ON r.namespace_id = v.namespace_id AND r.attr_name = $3 \
+             JOIN execution_visibility_attr_cell c ON c.namespace_id = v.namespace_id \
+                 AND c.run_key = v.run_key AND c.authority_epoch = v.authority_epoch \
+                 AND c.source_transition_seq = v.source_transition_seq AND c.attr_id = r.attr_id \
+             JOIN execution_visibility_attr_value value ON value.namespace_id = v.namespace_id \
+                 AND value.run_key = v.run_key AND value.authority_epoch = v.authority_epoch \
+                 AND value.source_transition_seq = v.source_transition_seq \
+                 AND value.attr_id = r.attr_id \
+             WHERE v.namespace_id = $1 AND v.archetype_id = 0 AND v.run_key = $2",
+        )
+        .bind(namespace_id.0)
+        .bind(run_key.0)
+        .bind(USED_VERSIONS)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let keyword: Option<String> = row.try_get("keyword_value")?;
+                let data: Vec<u8> = row.try_get("value_data")?;
+                Ok((
+                    keyword.unwrap_or_default(),
+                    codec::decode::<SearchAttrValue>(&data)?,
+                ))
+            })
+            .collect()
+    }
+
+    async fn forget_namespace(&self, namespace_id: NamespaceId) -> Result<()> {
+        for statement in [
+            "DELETE FROM execution_visibility_attr_cell WHERE namespace_id = $1",
+            "DELETE FROM execution_visibility_attr_value WHERE namespace_id = $1",
+            "DELETE FROM execution_visibility_current WHERE namespace_id = $1",
+            "DELETE FROM execution_visibility_rollup WHERE namespace_id = $1",
+            "DELETE FROM sa_registry WHERE namespace_id = $1",
+        ] {
+            sqlx::query(statement)
+                .bind(namespace_id.0)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn read_visibility_memo(&self, run_key: RunKey) -> Result<Option<Memo>> {
         let row =
             sqlx::query("SELECT memo_blob FROM execution_visibility_current WHERE run_key = $1")
@@ -490,11 +578,13 @@ struct ProjectionFixture {
 }
 
 impl ProjectionFixture {
-    fn new(partition_id: u32, fanout: u16) -> Self {
-        let run_keys = [1_u128, 2, 3]
-            .into_iter()
-            .map(|value| RunKey(Uuid::from_u128(value)))
-            .collect();
+    fn new(fanout: u16) -> Self {
+        // Storage suites leave projection rows in ordinary execution partitions.
+        // A fresh positive-i32 partition keeps pagination assertions local to
+        // this fixture without deleting another suite's transition evidence.
+        let partition_id = ((Uuid::new_v4().as_u128() as u32) & 0x3fff_ffff) | 0x4000_0000;
+        let mut run_keys = (0..3).map(|_| RunKey(Uuid::new_v4())).collect::<Vec<_>>();
+        run_keys.sort_by_key(|key| key.0);
         Self {
             partition_id,
             fanout,

@@ -1,0 +1,43 @@
+[package]
+name = "tokeira-behaviour-harness"
+description = "Executed decision evidence and behavioural conformance ledger"
+publish = false
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+proc-macro2 = "1"
+prost = "0.14"
+prost-types = "0.14"
+prost-reflect.workspace = true
+quick-xml.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+syn = "2"
+thiserror.workspace = true
+tokeira-behaviour-model = { path = "../tokeira-behaviour-model" }
+tokeira-compatibility = { path = "../tokeira-compatibility" }
+tokeira-proto = { path = "../tokeira-proto" }
+toml.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+# Forwarding coverage inspects trait and implementation items, not only signatures.
+syn = { version = "2", features = ["full"] }
+tokio = { workspace = true, features = ["test-util"] }
+tonic.workspace = true
+time.workspace = true
+tokeira-engine = { path = "../tokeira-engine", default-features = false, features = ["test-support"] }
+tokeira-runtime = { path = "../tokeira-runtime", features = ["test-support"] }
+tokeira-edge = { path = "../tokeira-edge" }
+tokeira-clock = { path = "../tokeira-clock" }
+tokeira-types = { path = "../tokeira-types", features = ["test-support"] }
+
+[lints]
+workspace = true

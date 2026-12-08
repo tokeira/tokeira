@@ -4,11 +4,29 @@
 //! served from local authoritative state. These sit at the runtime boundary: the
 //! edge translates them into the appropriate public status codes. They are kept
 //! distinct from kernel rejections (which describe *semantic* refusals) — these
-//! describe *placement* and *resolution* failures: the local node is not the
-//! owner, or authoritative state needed to answer is absent.
+//! include *placement* and *resolution* failures (ownership or missing state),
+//! and the committed heartbeat-timeout outcome whose public response is an error.
+
+use std::sync::RwLock;
 
 use thiserror::Error;
+use tokeira_storage::LeaseFenceLost;
 use tokeira_types::{BundleId, IncarnationId, RunKey, ShardEpoch};
+
+use crate::shard::ShardOwner;
+
+/// A heartbeat-only completion committed its timeout and successor. This is an
+/// error response after durable success, never a pre-commit rejection
+/// (respondworkflowtaskcompleted/api.go:731-737 @ v1.31.0).
+#[derive(Clone, Debug, Error)]
+#[error("workflow task heartbeat timeout")]
+pub struct WorkflowTaskHeartbeatTimedOut;
+
+/// Atomic reset publication lost its captured base/current snapshot. No partial
+/// reset was exposed; retrying must load the current execution again.
+#[derive(Clone, Debug, Error)]
+#[error("reset publication conflicted with another workflow transition; retry the reset")]
+pub struct ResetPublicationConflict;
 
 /// Runtime rejected a mutation because the local node is not the active bundle owner.
 ///
@@ -40,6 +58,29 @@ impl NotShardOwner {
             current_owner_node_id: None,
         }
     }
+}
+
+/// End a write whose fence was lost (`bundle-lease-fence`): the error becomes
+/// [`NotShardOwner`], which no lane retries, carrying the epoch the lease now
+/// holds, and the home's acquisition at the fence's epoch is cancelled, as a
+/// lost renewal cancels it, so the home admits nothing more. Any other error
+/// passes through.
+pub(crate) fn lease_loss(error: anyhow::Error, owner: &RwLock<ShardOwner>) -> anyhow::Error {
+    let Some(lost) = error.downcast_ref::<LeaseFenceLost>() else {
+        return error;
+    };
+    tracing::warn!(
+        home = ?lost.home,
+        epoch = ?lost.epoch,
+        found = ?lost.found,
+        "a write found its execution home's lease lost"
+    );
+    owner
+        .read()
+        .expect("shard owner lock poisoned")
+        .cancel_lost_acquisition(lost.home, lost.epoch);
+    let current_epoch = lost.found.as_ref().map_or(lost.epoch, |(_, epoch)| *epoch);
+    NotShardOwner::local(lost.home, current_epoch).into()
 }
 
 /// The exact workflow run selected for deletion no longer exists.
@@ -81,6 +122,12 @@ pub enum ActivityTokenResolutionError {
     /// No run exists for the given key.
     #[error("run not found while resolving activity token: {run_key:?}")]
     RunNotFound { run_key: RunKey },
+
+    /// The run is closed. v1.31.0 refuses a by-id call on a closed run before
+    /// it looks the activity up, so this holds whether or not the activity
+    /// exists or has started; the edge renders it as `ErrWorkflowCompleted`.
+    #[error("run is closed while resolving activity token: {run_key:?}")]
+    RunClosed { run_key: RunKey },
 
     /// The run exists but has no activity with this id.
     #[error("activity not found while resolving activity token: {run_key:?}/{activity_id}")]
@@ -124,16 +171,61 @@ pub struct InvalidWorkflowCommand {
 #[error("workflow operation can not be applied because workflow is closing")]
 pub struct WorkflowClosing;
 
-/// Query admission rejected because the workflow cannot serve a query right
+/// A submit refused because its run already holds its share of its lane's
+/// pending commands: the run produces work faster than its own commits retire
+/// it. v1.31.0 answers the same condition, a caller that cannot get a busy
+/// execution's lock in time, with `ErrResourceExhaustedBusyWorkflow`:
+/// RESOURCE_EXHAUSTED with cause BUSY_WORKFLOW, scope NAMESPACE, and this exact
+/// message (`service/history/consts/const.go @ v1.31.0`).
+///
+/// Nothing about the run changed, so the caller may retry after a backoff.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("Workflow is busy.")]
+pub struct WorkflowBusy;
+
+/// A submit refused because its lane holds its whole budget of pending
+/// commands across its runs. The shape is v1.31.0's `ErrCacheFull` for a host
+/// cache full of locked executions: RESOURCE_EXHAUSTED with cause
+/// SYSTEM_OVERLOADED and scope SYSTEM (`common/cache/lru.go @ v1.31.0`). The
+/// message is Tokeira's own, saying what to do next.
+///
+/// Nothing about the run changed, so the caller may retry after a backoff.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("The server is at capacity for this workflow; retry after a backoff.")]
+pub struct LaneOverloaded;
+
+impl From<crate::lane::LaneRefusal> for anyhow::Error {
+    fn from(refusal: crate::lane::LaneRefusal) -> Self {
+        match refusal {
+            crate::lane::LaneRefusal::RunShareFull => WorkflowBusy.into(),
+            crate::lane::LaneRefusal::LaneBudgetFull => LaneOverloaded.into(),
+        }
+    }
+}
+
+/// Query or update admission rejected because the workflow cannot take it right
 /// now — v1.31.0's `serviceerror.WorkflowNotReady` (gRPC FAILED_PRECONDITION
 /// with a `WorkflowNotReadyFailure` detail). The message is one of the three
 /// pre-dispatch guard messages from `queryworkflow/api.go:116-143 @ v1.31.0`,
-/// asserted verbatim by the corpus.
+/// asserted verbatim by the corpus, or [`UPDATE_WORKFLOW_TASK_FAILING`].
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("{message}")]
 pub struct WorkflowNotReady {
     pub message: &'static str,
 }
+
+/// The message of the [`WorkflowNotReady`] an update request gets when its
+/// running workflow's task keeps failing (`updateworkflow/api.go:132-143 @
+/// v1.31.0`).
+pub const UPDATE_WORKFLOW_TASK_FAILING: &str =
+    "Unable to perform workflow execution update due to Workflow Task in failed state.";
+
+/// An update request reached a paused workflow — v1.31.0's
+/// `serviceerror.FailedPrecondition` with this exact message
+/// (`updateworkflow/api.go:128-130 @ v1.31.0`).
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("Workflow is paused. Cannot update the workflow.")]
+pub struct UpdatePaused;
 
 /// A closed pinned workflow targets a drained Worker Deployment Version whose
 /// workflow task queue has no pollers capable of answering a query.

@@ -74,7 +74,7 @@ The ById handlers converge with the token-based handlers after runtime token res
 1. **Validate run ID**: reject non-empty malformed `run_id` values before resolution
 2. **Resolve execution**: `(namespace, workflow_id, run_id)` → `RunKey` via `resolve_execution_run_key` (existing)
 3. **Resolve token in runtime**: runtime loads activity state, validates started-state policy for token-backed completion/failure/cancel handlers, and constructs `ActivityTaskToken`
-4. **Heartbeat exception**: heartbeat-by-id may short-circuit to `cancel_requested = false` for unstarted activities; otherwise it passes heartbeat `details` to the runtime heartbeat path
+4. **Heartbeat**: heartbeat-by-id returns `NOT_FOUND` for an unstarted activity (Requirement 2.4); otherwise it passes heartbeat `details` to the runtime heartbeat path
 5. **Delegate**: call the same runtime method as the token-based handler
 6. **Notify**: trigger history lane notification (for completion/failure/cancel)
 
@@ -315,7 +315,7 @@ async fn resolve_activity_run_key(
 }
 ```
 
-Completion, failure, and cancellation handlers call `runtime.resolve_activity_token(run_key, activity_id)` after this helper. Runtime-side token resolution loads the run state, returns `RunNotFound` when the run is absent, returns `ActivityNotFound` when the activity is missing, returns `ActivityNotStarted` when `started_event_id` is absent, and fills the current shard epoch internally.
+Completion, failure, and cancellation handlers call `runtime.resolve_activity_token(run_key, activity_id)` after this helper. Runtime-side token resolution loads the run state, returns `RunNotFound` when the run is absent, returns `RunClosed` when the run is closed (before any activity lookup, Requirement 1.7), returns `ActivityNotFound` when the activity is missing, returns `ActivityNotStarted` when `started_event_id` is absent, and fills the current shard epoch internally.
 
 ```rust
 let activity = run_state.activities.get(activity_id).ok_or_else(|| {
@@ -326,11 +326,11 @@ let activity = run_state.activities.get(activity_id).ok_or_else(|| {
 })?;
 ```
 
-The edge handler maps `ActivityTokenResolutionError::RunNotFound` to `EdgeError::WorkflowNotFound`, `ActivityTokenResolutionError::ActivityNotFound` to `EdgeError::ActivityNotFound`, and `ActivityTokenResolutionError::ActivityNotStarted` to `EdgeError::ActivityNotStarted`, preserving the gRPC status contract without introducing an edge dependency into `tokeira-runtime`.
+The edge handler maps `ActivityTokenResolutionError::RunNotFound` to `EdgeError::WorkflowNotFound`, `ActivityTokenResolutionError::RunClosed` to `EdgeError::NotFound("workflow execution already completed")` (v1.31.0's `ErrWorkflowCompleted`), `ActivityTokenResolutionError::ActivityNotFound` to `EdgeError::ActivityNotFound`, and `ActivityTokenResolutionError::ActivityNotStarted` on failure or cancellation to `EdgeError::NotFound` with `ErrActivityTaskNotFound`'s message, preserving the gRPC status contract without introducing an edge dependency into `tokeira-runtime`.
 
-Heartbeat-by-id uses the same runtime token resolver with different error handling: if token resolution succeeds, it delegates to the normal heartbeat path; if token resolution returns `ActivityNotStarted`, it returns `cancel_requested = false` immediately without runtime heartbeat delegation.
+Heartbeat-by-id uses the same runtime token resolver with different error handling: if token resolution succeeds, it delegates to the normal heartbeat path; if token resolution returns `ActivityNotStarted`, it returns `NOT_FOUND` with `ErrActivityTaskNotFound`'s message, without runtime heartbeat delegation (Requirement 2.4).
 
-Invalid non-empty `run_id` values map to `INVALID_ARGUMENT`. Missing runs and missing activities map to `NOT_FOUND`. Scheduled-but-not-started completion/failure/cancel calls map to `FAILED_PRECONDITION`; scheduled-but-not-started `UpdateActivityOptions` calls are allowed.
+Invalid non-empty `run_id` values map to `INVALID_ARGUMENT`. Missing runs and missing activities map to `NOT_FOUND`. Scheduled-but-not-started failure/cancel calls map to `NOT_FOUND` without a write (`service/history/api/activity_util.go:58-67 @ v1.31.0`); completion fabricates a start with the caller's identity and commits it with the completion and conditional workflow task (`service/history/api/respondactivitytaskcompleted/api.go:90-128`, `service/history/api/update_workflow_util.go:79-118 @ v1.31.0`). Scheduled-but-not-started `UpdateActivityOptions` calls are allowed.
 
 ## Data Models
 
@@ -351,6 +351,7 @@ pub struct ActivityTaskToken {
 ```rust
 pub enum ActivityTokenResolutionError {
     RunNotFound { run_key: RunKey },
+    RunClosed { run_key: RunKey },
     ActivityNotFound { run_key: RunKey, activity_id: String },
     ActivityNotStarted { run_key: RunKey, activity_id: String },
 }
@@ -371,16 +372,9 @@ ActivityNotFound {
     workflow_id: String,
     activity_id: String,
 }
-
-#[error("activity has not started: {namespace}/{workflow_id}/{activity_id}")]
-ActivityNotStarted {
-    namespace: String,
-    workflow_id: String,
-    activity_id: String,
-}
 ```
 
-`ActivityNotFound` maps to `StatusCode::NOT_FOUND` and gRPC `NOT_FOUND` status. `ActivityNotStarted` maps to `StatusCode::PRECONDITION_FAILED` and gRPC `FAILED_PRECONDITION` status.
+`ActivityNotFound` maps to `StatusCode::NOT_FOUND` and gRPC `NOT_FOUND` status. Runtime `ActivityNotStarted` on failure or cancellation maps to `EdgeError::NotFound` with `invalid activityID or activity already timed out or invoking workflow is completed` (`service/history/consts/const.go:44-45 @ v1.31.0`).
 
 ## Correctness Properties
 
@@ -424,7 +418,7 @@ ActivityNotStarted {
 
 ### Property 7: Heartbeat Delegation and Cancel Flag
 
-*For any* valid ById heartbeat request for a started activity, the runtime SHALL receive the correctly constructed token and heartbeat details, and the response `cancel_requested` flag SHALL equal the value returned by the runtime's heartbeat store for that activity. For a scheduled-but-not-started activity, the response SHALL be `cancel_requested = false` without heartbeat delegation.
+*For any* valid ById heartbeat request for a started activity, the runtime SHALL receive the correctly constructed token and heartbeat details, and the response `cancel_requested` flag SHALL equal the value returned by the runtime's heartbeat store for that activity. For a scheduled-but-not-started activity, the request SHALL fail with `NOT_FOUND`, without heartbeat delegation (Requirement 2.4).
 
 **Validates: Requirements 2.1, 2.2**
 
@@ -492,9 +486,11 @@ exclusive option combination, the authoritative run state SHALL remain byte-iden
 | Condition | Error | gRPC Status |
 |-----------|-------|-------------|
 | Execution not found | `EdgeError::WorkflowNotFound` | `NOT_FOUND` |
+| Run is closed (any ById verb, activity present or not) | `EdgeError::NotFound` (`workflow execution already completed`) | `NOT_FOUND` |
 | Activity not found in run | `EdgeError::ActivityNotFound` | `NOT_FOUND` |
 | Non-empty malformed `run_id` | `EdgeError::BadRequest` | `INVALID_ARGUMENT` |
-| Activity exists but has not started for completion/failure/cancel | `EdgeError::ActivityNotStarted` | `FAILED_PRECONDITION` |
+| Activity exists but has not started for completion | Fabricated start and completion in one transition | Success |
+| Activity exists but has not started for failure/cancel | `EdgeError::NotFound` (`ErrActivityTaskNotFound`) | `NOT_FOUND` |
 | Malformed task token | `ProtoConversionError` | `INVALID_ARGUMENT` |
 | Run not loaded (absent) | `EdgeError::WorkflowNotFound` | `NOT_FOUND` |
 | Shard epoch mismatch (runtime validation) | `EdgeError::Internal` | `UNAVAILABLE` (retry) |
@@ -510,10 +506,11 @@ The ById handlers validate in this order:
 1. Proto field validation (missing namespace, workflow_id, activity_id)
 2. Non-empty `run_id` parse validation
 3. Execution resolution (namespace/workflow_id/run_id → RunKey)
-4. Activity lookup (activity_id in run state)
-5. Started-state validation for completion/failure/cancel handlers
-6. Token construction (shard epoch)
-7. Runtime delegation (token validation, commit)
+4. Run status: a closed run answers `ErrWorkflowCompleted` (Requirement 1.7)
+5. Activity lookup (activity_id in run state)
+6. Started-state validation for completion/failure/cancel handlers
+7. Token construction (shard epoch)
+8. Runtime delegation (token validation, commit)
 
 This ensures the most specific error is returned first, and no mutation is submitted if the activity cannot be resolved. The `resolve_activity_token` call is a read-only lookup that returns `NOT_FOUND` if the activity is missing.
 
@@ -525,7 +522,7 @@ This ensures the most specific error is returned first, and no mutation is submi
 - Error mapping: verify each `EdgeError` variant maps to the correct gRPC status
 - Empty run_id resolution: verify current-run fallback behavior
 - Invalid run_id resolution: verify malformed non-empty run IDs return `INVALID_ARGUMENT`
-- Scheduled-but-not-started activity: verify completion/failure/cancel handlers return `FAILED_PRECONDITION` and `UpdateActivityOptions` is allowed
+- Scheduled-but-not-started activity: verify completion commits the fabricated start and completion together, failure/cancel handlers return `NOT_FOUND` without a write, and `UpdateActivityOptions` is allowed
 - History lane notification: verify notification is triggered after successful commit
 - Heartbeat with untracked activity: verify `cancel_requested = false`
 - Pause idempotence and scheduled-versus-running fencing

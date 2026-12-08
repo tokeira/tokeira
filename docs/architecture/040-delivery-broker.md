@@ -1,7 +1,7 @@
 # 040 Delivery Broker
 
 **Status:** accepted — resolved questions recorded in [005-decisions-and-boundaries](005-decisions-and-boundaries.md)  
-**Related docs:** [010-history-as-authority](010-history-as-authority.md), [030-runtime-lanes](030-runtime-lanes.md), [055-admission-control](055-admission-control.md), [060-connection-management](060-connection-management.md)
+**Related docs:** [010-history-as-authority](010-history-as-authority.md), [030-runtime-lanes](030-runtime-lanes.md), [042-durable-actionable-state](042-durable-actionable-state.md), [055-admission-control](055-admission-control.md), [060-connection-management](060-connection-management.md)
 
 ## Purpose
 
@@ -65,7 +65,7 @@ Only if a task survives past the live-ready grace window, or the node is under p
 This is safe because the authoritative pending-task state lives with the run:
 
 - `workflow_hot.pending_wft`,
-- `activity_state` for open activities.
+- the activities in the run's state, with an `activity_dispatch` row for each one a worker can be offered.
 
 If the broker process dies before durable backlog is written, a sweeper reconstructs delivery candidates from authoritative state. That means live-ready is an optimization, not a correctness dependency.
 

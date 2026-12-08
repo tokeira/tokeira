@@ -72,6 +72,10 @@ pub enum QueryResult {
     Rejected {
         status: tokeira_types::ExecutionStatus,
     },
+    /// The worker's answer was over the blob size limit; the caller gets
+    /// `InvalidArgument` (`handleBufferedQueries`,
+    /// respondworkflowtaskcompleted/api.go:956-991 @ v1.31.0).
+    ResultTooLarge,
 }
 
 #[cfg(test)]
@@ -89,7 +93,7 @@ mod tests {
     use tokio::sync::oneshot;
 
     use crate::{
-        BacklogConfig, InMemoryBroker, LaneConfig, TimerScannerConfig, TokeiraRuntime,
+        InMemoryBroker, LaneConfig, TimerScannerConfig, TokeiraRuntime,
         WorkflowTimeoutScannerConfig,
     };
 
@@ -100,7 +104,6 @@ mod tests {
             LaneConfig::default(),
             TimerScannerConfig::default(),
             WorkflowTimeoutScannerConfig::default(),
-            BacklogConfig::default(),
         )
     }
 
@@ -700,6 +703,9 @@ mod tests {
                     schedule_to_start_timeout: time::Duration::seconds(30),
                 }),
                 commands: Vec::new(),
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
                 force_new_workflow_task: false,
                 limits: Default::default(),
                 delivered_update_ids: Vec::new(),
@@ -707,6 +713,7 @@ mod tests {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: OffsetDateTime::now_utc(),
+                command_sizes: Vec::new(),
             })
             .await
             .unwrap();

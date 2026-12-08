@@ -16,8 +16,8 @@ an already-migrated V071 database was rejected as a future schema.
 
 The default test suite now checks initialization, V068–V070 upgrade decisions,
 validate-only refusal below V071, and V071 admission. The live lifecycle test below
-asserts V071 after managed startup and restart, then starts the same cluster through
-`ExistingDsql` with `ValidateOnly`, with both activity gates off. The storage bootstrap
+asserts the embedded target version after managed startup and restart, then starts the
+same cluster through `ExistingDsql` with `ValidateOnly`, with both activity gates off. The storage bootstrap
 regression also queries both CHASM tables after migration, rather than accepting the
 ledger alone as evidence. These live paths require a separate authorized execution;
 compile success does not establish live DSQL startup.
@@ -26,7 +26,7 @@ Do not run it against an account or Region where creating and deleting a cluster
 authorized. Aurora DSQL meters compute, reads, writes, and storage; see AWS's current
 [billing description](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/billing-metering.html).
 
-## Preserved upstream schema-bootstrap reproduction — 26 August 2026
+## Preserved upstream schema-bootstrap reproduction
 
 This is an upstream Tokeira recovery defect, not an Odori integration defect. The live
 cluster and its private managed descriptor are the reproduction fixture. Preserve both:
@@ -72,6 +72,33 @@ acquire or recover the schema-migration claim, converge the migration ledger and
 compatibility metadata to the release target, and start the engine without manual table
 or row repair. Keep the fixture live until that regression has passed or the operator
 separately authorizes its explicit descriptor-bound destruction.
+
+## Workflow placement preparation
+
+Before runtime construction, startup walks the hot rows and timers and logs its
+phase and committed rows examined/moved. Every older node must remain stopped
+throughout this pass. An unfinished pass refuses a live owned row in
+`shard_lease`, including an unrecognized shard encoding. That check detects a
+live owner at the check’s snapshot; it cannot stop an older binary acquiring or
+renewing afterwards. Keep the operational precondition in force.
+
+A placement error names the run key, stored shard, computed execution home when
+available, and failed check. An unexplained source means the row is at neither
+its execution home nor the known legacy run-key location: inspect the row’s
+namespace/workflow columns, routing shard count, and reset lineage. An invalid
+relocation identity means the state bytes cannot be decoded or disagree with
+those columns: inspect the hot row and authoritative history together.
+Conflicting timer payloads mean source and destination hold different bytes for
+the same timer key: inspect both complete rows, their creation metadata, and the
+run’s timer history. Preserve that evidence before any corrective action.
+Preparation fails globally because skipping the row could let its actual home
+serve without its work. There is no override that skips these checks.
+
+A stopped or disconnected participant can resume from the durable progress row.
+Restart with the same routing configuration; only committed pages count in the
+progress log. A routing-count mismatch or undecodable progress row requires
+inspection of the recorded migration state before retrying. Do not reset a
+completion marker to bypass a failure.
 
 ## Verified AWS contract
 
@@ -130,18 +157,15 @@ directory as well.
 
 ## Run
 
-From the repository root, create a temporary nextest profile, set the Region and a fresh
-descriptor path, then run only the ignored live test. The default nextest timeout is three
-minutes; remote lifecycle operations need the longer, narrowly scoped override below.
+From the repository root, create a temporary nextest configuration, set the Region and a
+fresh descriptor path, then run only the ignored live test. The repository's `dsql-live`
+profile allows each test twenty minutes; remote lifecycle operations need the longer,
+narrowly scoped override below, added to that profile.
 
 ```bash
 DSQL_NEXTEST_CONFIG="$(mktemp)"
 cp .config/nextest.toml "$DSQL_NEXTEST_CONFIG"
 cat >> "$DSQL_NEXTEST_CONFIG" <<'TOML'
-
-[profile.dsql-live]
-retries = 0
-test-threads = 1
 
 [[profile.dsql-live.overrides]]
 filter = 'test(=managed_embedded_dsql_live_lifecycle)'
@@ -194,14 +218,15 @@ engine's normal drop and shutdown paths.
 
 ## V068 upgrade regression
 
-`v68_upgrade_installs_chasm_tables_and_accepts_v71` in
+`v68_upgrade_installs_chasm_tables_and_reaches_the_target` in
 `crates/tokeira-storage/tests/dsql_schema_bootstrap.rs` exercises the real fenced
 migration runner on a **separate disposable database already initialized through
-V068**. Prepare it with the preceding release; do not downgrade an existing V071
-database or use the preserved bootstrap fixture above. Stop other engines using the
-disposable database before the test. The test refuses any starting ledger other than
-V068 before mutation, applies exactly three migrations, checks both CHASM tables and
-the complete ledger/digest, and verifies validate-only admission at V071.
+V068**. Prepare it with v0.3.1, the last release whose schema target is V068; do not
+downgrade a newer database or use the preserved bootstrap fixture above. Stop other
+engines using the disposable database before the test. The test refuses any starting
+ledger other than V068 before mutation, applies every migration from V069 through the
+embedded target, checks both CHASM tables and the complete ledger and digest, and
+verifies validate-only admission at that target.
 
 Set `TOKEIRA_DSQL_SCHEMA_UPGRADE_TEST_DATABASE_URL` privately using fresh IAM
 authentication, and supply the fixture's canonical identity through
@@ -213,10 +238,33 @@ claim. With explicit authorization to upgrade that disposable database, run:
 ```bash
 TOKEIRA_DSQL_SCHEMA_UPGRADE_TEST_ACK=MIGRATE_DISPOSABLE_V068_DATABASE \
 cargo nextest run -p tokeira-storage --test dsql_schema_bootstrap --locked \
-  --features dsql-integration --run-ignored only \
-  -E 'test(=v68_upgrade_installs_chasm_tables_and_accepts_v71)'
+  --features dsql-integration --profile dsql-live --run-ignored only \
+  -E 'test(=v68_upgrade_installs_chasm_tables_and_reaches_the_target)'
 ```
 
-This test leaves the database at V071 and performs no destructive cleanup. Use a new
-disposable V068 fixture for another run. Its evidence complements the full engine
+This test leaves the database at the embedded target and performs no destructive
+cleanup. Use a new disposable V068 fixture for another run. Its evidence complements the full engine
 lifecycle test; it does not by itself exercise engine construction.
+
+## Embedded startup diagnostics
+
+`embedded_startup_errors_identify_schema_policy_and_held_claims` in
+`crates/tokeira-engine/tests/live_embedded_startup_errors.rs` requires a **new,
+empty disposable cluster with no other engine running**. It reads the same
+environment variables as `live_embedded_takeover`: `TOKEIRA_DSQL_TEST_DATABASE_URL`,
+`TOKEIRA_DSQL_TEST_CLUSTER_ID`, `TOKEIRA_DSQL_TEST_CLUSTER_ARN`,
+`TOKEIRA_DSQL_TEST_ENDPOINT`, and `TOKEIRA_DSQL_TEST_REGION`.
+
+The test verifies validate-only refusal without schema initialization, acquires
+a real schema-migration claim and checks the typed contention error, releases
+that claim, then migrates, serves a request, and shuts down. It next acquires a
+real embedded-owner claim and checks the typed owner contention error. Both
+claims use the supplied cluster identity and are conditionally released by
+their acquired guards, including when the competing startup result is unexpected.
+The test leaves the cluster initialized and does not delete it.
+
+```bash
+cargo nextest run -p tokeira-engine --test live_embedded_startup_errors --locked \
+  --features dsql-integration --profile dsql-live --run-ignored only \
+  -E 'test(=embedded_startup_errors_identify_schema_policy_and_held_claims)'
+```

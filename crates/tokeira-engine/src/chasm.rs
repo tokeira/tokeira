@@ -15,8 +15,8 @@
 //!   that registration and `MutableContext::add_task` agree on.
 //! - The typed handle [`TypedEngine`] with its outcomes, the
 //!   [`SideEffectExecutor`] contract, the visibility query types, and
-//!   [`namespace_id_for`], which turns a namespace name into the
-//!   [`NamespaceId`] every key and handle for that namespace carries.
+//!   [`NamespaceId`] from the registered namespace record, which every key and
+//!   handle for that namespace carries.
 //!
 //! ## Deriving `Component` through this module
 //!
@@ -52,6 +52,8 @@
 //! | [`StartActivityTask::input`] | `temporal.api.common.v1.Payloads` |
 //! | [`StartActivityTask::header`] | `temporal.api.common.v1.Header` |
 //! | [`StartActivityTask::retry_policy`] | `temporal.api.common.v1.RetryPolicy`; empty selects the engine's defaults |
+//! | [`StartActivityTask::search_attributes`] | `temporal.api.common.v1.SearchAttributes`; empty means absent |
+//! | [`StartActivityTask::user_metadata`] | `temporal.api.sdk.v1.UserMetadata`; empty means absent |
 //! | [`TaskOutcome::Completed`] `payload` | `temporal.api.common.v1.Payloads` — the activity result |
 //! | [`TaskOutcome::Failed`] `failure` | `temporal.api.failure.v1.Failure` |
 //! | [`TaskOutcome::Canceled`] `details` | `temporal.api.common.v1.Payloads` — the worker's cancellation details |
@@ -71,12 +73,11 @@ pub use tokeira_chasm::{
     archetype_id_for_fqn, task_type_id_for_fqn,
 };
 pub use tokeira_chasm_derive::Component;
-pub use tokeira_edge::translate::to_internal::namespace_id_for;
 pub use tokeira_projection::{
     ComponentPage, ComponentQuery, ComponentQueryError, ComponentSummary, ComponentVisibility,
 };
 pub use tokeira_runtime::chasm::{SideEffectExecutor, StartOutcome, TypedEngine, UpdateOutcome};
 pub use tokeira_types::{
-    ArchetypeId, Memo, NamespaceId, RunId, SearchAttrValue, SearchAttributes, TransitionSeq,
-    VisibilityLifecycleState,
+    ArchetypeId, DEFAULT_NAMESPACE_ID, Memo, NamespaceId, RunId, SearchAttrValue, SearchAttributes,
+    TransitionSeq, VisibilityLifecycleState,
 };

@@ -9,9 +9,12 @@ members = [
     "crates/tokeira-compatibility-proto",
     "crates/tokeira-compatibility-service",
     "crates/tokeira-conformance",
+    "crates/tokeira-behaviour-model",
+    "crates/tokeira-behaviour-harness",
     "crates/tokeira-conformance-proto",
     "crates/tokeira-conformance-control",
     "crates/tokeira-auth",
+    "crates/tokeira-clock",
     "crates/tokeira-types",
     "crates/tokeira-proto",
     "crates/tokeira-kernel",
@@ -59,23 +62,16 @@ exclude = [
     "examples/hello-workflow",
     "scenarios/worker-versioning",
     "scenarios/standalone-activities",
-    "spikes/dagger-module-ci/shape",
-    "spikes/dagger-rust-sdk",
     "spikes/temporal-rust-sdk-v0-7-embedded",
     "tools/simulation/engine",
     "tools/simulation/broker",
     "tools/simulation/placement",
-    # Vendored third-party crates: consumed as path dependencies, never as
-    # members — membership inference would otherwise lint/test the published
-    # artifacts, whose packaging rightly omits their repo-only test inputs.
-    "vendor/dagger-sdk",
-    "vendor/dagger-sdk-macros",
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.9.0"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.99"
 license = "Apache-2.0"
 authors = ["The Tokeira Authors"]
 repository = "https://github.com/tokeira/tokeira"
@@ -84,9 +80,9 @@ homepage = "https://tokeira.io"
 [workspace.dependencies]
 anyhow = "1.0.103"
 async-trait = "0.1"
-# The first-party Dagger Rust SDK, vendored from its release artifacts
-# (vendor/README.md carries the provenance and advance procedure).
-dagger-sdk = { path = "vendor/dagger-sdk" }
+# Tokeira's Dagger Rust SDK (github.com/tokeira/dagger-rust-sdk). Its library
+# is `dagger_sdk`, so the dependency keeps that name.
+dagger-sdk = { package = "tokeira-dagger-sdk", version = "0.9.0" }
 base64 = "0.22"
 bollard = "0.17"
 cargo_metadata = "0.23"
@@ -152,7 +148,7 @@ tonic-web = "0.14"
 tower-http = { version = "0.6", features = ["cors"] }
 url = "2"
 uuid = { version = "1.10", features = ["serde", "v4"] }
-serde_yaml = "0.9"
+serde-saphyr = "1.3"
 # Monty from the tokeira fork: one patch atop the exact upstream revision the
 # workspace previously pinned (69f8a613), adding embedder-registered source
 # modules — the language-level `import` support .tkdp definition parts stand
@@ -177,22 +173,23 @@ tokeira-iac = { path = "crates/tokeira-iac" }
 tokeira-report = { path = "crates/tokeira-report" }
 tokeira-explain = { path = "crates/tokeira-explain" }
 tokeira-deploy-engine = { path = "crates/tokeira-deploy-engine" }
-tokeira-config = { path = "crates/tokeira-config", version = "0.5.0" }
-tokeira-managed-dsql = { path = "crates/tokeira-managed-dsql", version = "0.5.0" }
+tokeira-config = { path = "crates/tokeira-config", version = "0.9.0" }
+tokeira-managed-dsql = { path = "crates/tokeira-managed-dsql", version = "0.9.0" }
 tokeira-aws = { path = "crates/tokeira-aws" }
 tokeira-platform = { path = "crates/tokeira-platform" }
 tokeira-platform-definition = { path = "crates/tokeira-platform-definition" }
 tokeira-secrets = { path = "crates/tokeira-secrets" }
 tokeira-k8s = { path = "crates/tokeira-k8s" }
-tokeira-observability = { path = "crates/tokeira-observability", version = "0.5.0" }
-tokeira-build-info = { path = "crates/tokeira-build-info", version = "0.5.0" }
-tokeira-compatibility = { path = "crates/tokeira-compatibility", version = "0.5.0" }
+tokeira-observability = { path = "crates/tokeira-observability", version = "0.9.0" }
+tokeira-build-info = { path = "crates/tokeira-build-info", version = "0.9.0" }
+tokeira-compatibility = { path = "crates/tokeira-compatibility", version = "0.9.0" }
 tokeira-compatibility-proto = { path = "crates/tokeira-compatibility-proto" }
 tokeira-compatibility-service = { path = "crates/tokeira-compatibility-service" }
 tokeira-conformance = { path = "crates/tokeira-conformance" }
 tokeira-conformance-proto = { path = "crates/tokeira-conformance-proto" }
 tokeira-conformance-control = { path = "crates/tokeira-conformance-control" }
-tokeira-auth = { path = "crates/tokeira-auth", version = "0.5.0" }
+tokeira-auth = { path = "crates/tokeira-auth", version = "0.9.0" }
+tokeira-clock = { path = "crates/tokeira-clock", version = "0.9.0" }
 tokeira-build = { path = "crates/tokeira-build" }
 # Deployment-repository machinery (spec-sanctioned dependency additions):
 # TUF client/authoring, KMS-held role keys, and the timestamp types tough's
@@ -243,8 +240,3 @@ panic = "abort"
 inherits = "release"
 lto = "fat"
 codegen-units = 1
-
-# The SDK's documented install requirement: its exact-version macro
-# companion must resolve to the vendored copy, never a registry lookup.
-[patch.crates-io]
-dagger-sdk-macros = { path = "vendor/dagger-sdk-macros" }

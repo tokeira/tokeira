@@ -21,7 +21,7 @@ namespace comparison belongs to edge admission.
   tombstone creation.
 - `VisibilityApi::apply_deletion` removes each deleted run from the visibility projection.
 - `NamespaceCache` owns namespace metadata lookup, atomic mark-and-rename, and final
-  tombstone removal for the current in-memory namespace registry.
+  tombstone removal for the namespace records stored durably by `NamespaceRepository`.
 
 ### Non-goals
 

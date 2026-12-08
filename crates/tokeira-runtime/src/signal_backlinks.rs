@@ -10,7 +10,9 @@ use tokeira_kernel::{
 };
 use tokeira_storage::RunRepository;
 
-fn enabled() -> bool {
+/// Whether new signal backlinks are recorded: only the Temporal functional
+/// harness's build can turn this on.
+pub(crate) fn enabled() -> bool {
     #[cfg(feature = "conformance")]
     return crate::conformance::reads()
         .get_bool("history.enableCHASMSignalBacklinks")
@@ -39,13 +41,29 @@ fn signal_info(event_id: i64, buffered: bool) -> RequestIdInfo {
 }
 
 /// Augment the next state before the lane commits; never write a volatile side map.
+///
+/// `previous` is the image the command applied to, given whenever
+/// [`enabled`] is true. Without it nothing new is recorded, and a flushed
+/// signal still resolves the backlink recorded when it was buffered.
 pub(crate) async fn record<R: RunRepository + ?Sized>(
     repo: &R,
-    previous: &LoadedRun,
+    previous: Option<&LoadedRun>,
     command: &Command,
     transition: &mut Transition,
 ) -> Result<()> {
-    record_with_mode(repo, previous, command, transition, enabled()).await
+    match previous {
+        Some(previous) => record_with_mode(repo, previous, command, transition, true).await,
+        None => {
+            record_transition(&LoadedRun::Absent, transition, false);
+            Ok(())
+        }
+    }
+}
+
+/// Record the signals of a run created in the same commit as its
+/// predecessor's close: it has no earlier image and no buffer.
+pub(crate) fn record_new_run(transition: &mut Transition) {
+    record_transition(&LoadedRun::Absent, transition, enabled());
 }
 
 /// Apply an already-resolved recording policy to the fenced snapshot.

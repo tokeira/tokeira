@@ -67,7 +67,7 @@ Per-crate boundary contracts (state stores, provider-agnosticism, config ownersh
 
 ### §1. Rust standards
 
-- Edition 2024; stable toolchain pinned to 1.97.1 (`rust-toolchain.toml`). Formatting uses
+- Edition 2024; stable toolchain pinned to 1.99.1 (`rust-toolchain.toml`). Formatting uses
   nightly-only options: run `cargo +nightly fmt --all` — don't check first. (CI pins a
   dated nightly for fmt — advance together.)
 - **The lint wall is compiler-enforced** in `[workspace.lints]` — prose rules drift;
@@ -288,28 +288,28 @@ Every task follows one lifecycle:
 
 #### §10.4 Finish green — the Enforced Commands bar
 
-Run before any push or PR. The per-turn hook (`tkw hook stop` → `cargo check
---workspace`) is a compile gate, not this bar.
+Run before any push or PR. `dagger check` (stock Dagger v1.0.0-beta.27 or later; see
+`dagger.toml`) runs the same bar in containers. The per-turn hook (`tkw hook stop` →
+`cargo check --workspace`) is a compile gate, not this bar.
 
 ```bash
-cargo +nightly fmt --all                                  # CI verifies with --check
+cargo +nightly fmt --all
 cargo lint --locked                                       # clippy: workspace + all targets
-cargo check --workspace --locked
+cargo clippy --workspace --locked -- -D warnings
 cargo nextest run --workspace --locked                    # tests; see note
 cargo test --workspace --doc --locked                     # doctests
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 ```
 
-- `cargo lint` builds test targets; `cargo check` alone does not.
+- `cargo lint` builds test targets; the plain `cargo clippy` does not.
 - Tests run under nextest **by contract** — one process per test, so cross-test races on
   process-global state cannot exist (tracing-span-lifecycle-hygiene spec, Req 5). Plain
   `cargo test` is inner-loop only.
-- CI (`.github/workflows/ci.yml`) additionally enforces: `cargo-deny`
-  bans/licenses/sources (merge-gating; the advisories job is advisory-only, re-run
-  weekly), a lychee offline link check over every `*.md` including `.kiro/` (broken
-  relative links redden CI), and `git diff --exit-code` (builds must not dirty the
-  tree). Everything runs `--locked`: dependency movement is a reviewed change, never a
-  CI side effect.
+- `dagger check` adds `cargo-deny` (advisories as their own check), an offline lychee
+  link check over every `*.md` including `.kiro/`, and this file's byte budget. Dagger
+  Cloud runs it on every push; a merge to `main` needs every check green except
+  advisories.
+- All of it runs `--locked`: dependency movement is reviewed, never a CI side effect.
 
 #### §10.5 Rebase — or recommend
 
@@ -518,8 +518,8 @@ name** in the fork's skip registry (`tests/testcore/tokeira_conformance_skip.go`
 with a cited reason and a classified `skip` outcome, never by editing a corpus test
 body. Tests needing non-default dynamic config are not blanket skips: the override
 bridge delivers wired keys to a `--features conformance` `tokeirad`
-(`.kiro/specs/conformance-config-override/`); only unwired, kernel-excluded, or
-not-enforced keys fall back to the registry.
+(`.kiro/specs/conformance-config-override/`); a test whose override isn't honoured
+runs without it, labelled and listed at the run's end, unless skipped by name.
 
 Campaign order and per-tier ledger:
 [docs/readiness/functional-test-order.md](docs/readiness/functional-test-order.md) ·
@@ -535,7 +535,7 @@ The workspace `Cargo.toml` member list is the authority; this is orientation
 ```
 apps/       tokeirad (server) · tkr (operator CLI) · controller · autoscaler · bench
 crates/     engine   types · proto · kernel · chasm{,-derive,-activity} · storage ·
-                     runtime · projection · edge · observability · auth
+                     runtime · projection · edge · observability · auth · clock
             compat   build-info · compatibility{,-proto,-service} ·
                      conformance{,-proto,-control}
             deploy   state · iac · deploy-engine · config · orchestrator ·
@@ -565,8 +565,8 @@ classified in `FEATURE_MATRIX` (`crates/tokeira-compatibility/src/matrix.rs`); S
 claims update `SDK_MATRIX` (`crates/tokeira-compatibility/src/sdk.rs`) with evidence and
 verification state. Tokeira-owned compatibility metadata uses Buffa/connect-rust under
 `proto/tokeira/compatibility/v1/` — never add Tokeira extension fields to upstream
-Temporal protos. Run `tkr ci check` once the Dagger compatibility module is available;
-until then, the focused matrix/CLI/edge tests in `.kiro/specs/temporal-compatibility/`.
+Temporal protos. Run `dagger check --module ci` (pin monotonicity, bump trailers) and
+the focused matrix/CLI/edge tests in `.kiro/specs/temporal-compatibility/`.
 
 #### Adding or Changing a DSQL Migration
 

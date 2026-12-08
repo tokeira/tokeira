@@ -34,6 +34,14 @@ Only a successful commit can publish broker work, timers, visibility, or other
 side effects. Queues are disposable; the authoritative transition log and
 durable backlog provide recovery.
 
+Every shard a node takes is swept before it admits commands, whether a placement
+controller grants it or the node assigns it to itself at boot. The sweep rebuilds
+offered workflow and activity tasks, due timers, and timeout tracking from durable
+state, so a restart loses none of them. Before the shard is activated, the node also
+takes over the writes recorded on it that span several transactions: it stops any
+reset materialization left unfinished, so that it can't complete, and hands every
+recorded run to its purger, which removes the run's remaining rows.
+
 ## CHASM side effects
 
 A committed transition stages tasks in the node itself; dispatching them is a
@@ -63,6 +71,12 @@ due deadlines from durable state through the engine's configured clock.
 `InMemoryActivityBroker` carries activity work. Both deduplicate logical work
 and keep pollers process-local. Work that must outlive live pollers moves through
 the durable backlog and scanner paths.
+
+An activity task carries no input. A polled start reads the activity's input and
+header from its ActivityTaskScheduled event, after every check that can refuse the
+start and before the start commits; a read that fails returns the task to its queue.
+An eager start answers from the command that scheduled the activity and reads
+nothing.
 
 Schedules are a native runtime engine. Schedule state, overlap bookkeeping, and
 time evaluation produce ordinary workflow starts; the edge only translates the

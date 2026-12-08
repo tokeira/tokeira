@@ -59,7 +59,6 @@ core/
   workflow_hot
   history_batch
   request_dedupe
-  activity_state
   timer_bucket
 
 delivery/
@@ -88,6 +87,15 @@ Maps `(namespace_id, workflow_id)` to the current run identity and open/closed s
 
 The small current summary row for an open run.
 
+It also records which kinds of derived row the run may hold: its workflow
+dispatch row, its activity dispatch rows and its operation rows
+(`derived_kinds`), stamped with the transition sequence the record describes
+(`derived_kinds_seq`). A commit reads the record in its hot-row lock and skips
+the read, or the delete, of each kind a valid record rules out. It writes the
+record it leaves in the same upsert as the state. A record whose stamp isn't the
+row's sequence is unknown, and the commit reads every kind
+([`dsql-derived-row-record`](../../.kiro/specs/dsql-derived-row-record/design.md)).
+
 ### `core.history_batch`
 
 Immutable append-only event batches.
@@ -98,7 +106,7 @@ Idempotency and duplicate suppression.
 
 ### `core.activity_state`
 
-Normalized current state of open activities.
+Dropped by V083 (the `activity-state-drop` spec): activities live in the run's state in `workflow_hot`.
 
 ### `core.timer_bucket`
 
@@ -122,7 +130,6 @@ Tokeira should follow that directly.
 
 - `workflow_hot.run_key = UUID`
 - `history_batch(run_key, first_event_id)`
-- `activity_state(run_key, schedule_event_id)`
 
 These keys cluster by run, which is helpful because the run already has single-writer behavior.
 
@@ -200,7 +207,7 @@ Transaction:
 3. apply kernel transition,
 4. append history batch,
 5. patch `workflow_hot`,
-6. upsert/delete activity state,
+6. upsert/delete activity dispatch rows,
 7. upsert/delete timer rows,
 8. emit dispatch ops,
 9. emit projection ops.
@@ -262,7 +269,11 @@ DSQL supports CHECK constraints in CREATE TABLE, but Tokeira uses application-le
 
 ### Serialization format
 
-All BYTEA columns use `postcard` (compact binary serde encoding). Domain types derive `Serialize, Deserialize`; no separate schema definitions or mapping code is needed. Postcard's varint encoding produces smaller payloads for typical workflow data (small integers, short strings) while staying within DSQL's 1 MiB BYTEA limit.
+All BYTEA columns use `postcard` (compact binary serde encoding). Domain types derive `Serialize, Deserialize`; no separate schema definitions or mapping code is needed. Postcard's varint encoding produces smaller payloads for typical workflow data (small integers, short strings).
+
+DSQL refuses a value over 1 MiB. A value that encodes to more than the part size (960 KiB) is stored in parts: its first part stays in its own column, a count column beside it holds the number of parts, and the other parts go to a parts table. A run's state and a history batch's events and principals keep their parts in `run_value_part`, an image's context in `projection_image_part`, a visibility row's memo in `visibility_memo_part`, a CHASM node's data in `chasm_node_part`, and a worker invocation request in `worker_compute_action_part`. The row and its parts are written in one transaction, and a reader joins the parts in the transaction that reads the row, so it never mixes the parts of two versions of a value. A value within the part size is stored whole, with no count, as before parts existed (`.kiro/specs/large-value-parts/`).
+
+An image's `context_parts` and a visibility row's `memo_parts` count the first part too. Image and list pages without split values keep their single-query read. A page containing a split value is discarded and re-read with its parts in one `REPEATABLE READ READ ONLY` transaction. Accumulator seeding and the apply's stored-row read join inside their existing snapshots. Only a winning visibility upsert replaces memo parts and deletes the old tail, including when a tombstone erases the memo. Both a bounded apply's single transaction and its staged flip count these writes and deletions toward the row budget. Image deletion removes the named images and their parts together, reducing a batch when necessary to stay within 3,000 changed rows.
 
 Workflow-state and history-batch blobs are wrapped in a versioned envelope (a magic version prefix ahead of the postcard body). A decoder that meets any other version fails with `BlobFormatError` naming the blob kind, the run, and the observed version, so a layout change to the enveloped types can never be misread as data. The `workflow_hot.history_size_bytes` column accumulates the encoded length of every committed batch under the same `FOR UPDATE` read that fences the commit; it is the single history-size statistic that Describe, visibility, and the continue-as-new advice consult.
 
@@ -281,8 +292,8 @@ The storage API should expose the real contract, not a fake ORM abstraction:
 - `start_activity_task`
 - `renew_shard_lease`
 - `find_dispatchable_*`
-- `read_projection_substream`
-- `advance_projector_checkpoint`
+- `read_projection_page`
+- `delete_projection_images`
 
 ## Debuggability
 
@@ -292,7 +303,7 @@ Storage should make it easy to answer:
 - which history batch belongs to which transition,
 - which epoch fenced the write,
 - which task token started the current WFT/activity,
-- which projection substream checkpoint lags.
+- which projection partition's oldest image has waited longest.
 
 That means keeping identifiers explicit in rows, not buried in opaque blobs alone.
 

@@ -26,6 +26,7 @@ use tokeira_auth::{
     Access, AuthPrincipal, Authorizer, AuthzDecision, CallClassification, CallTarget, ClaimMapper,
     Claims, Scope, WorkerCallTarget, WorkerOperation, WorkerScopeDenyReason, WorkerTarget,
 };
+use tokeira_clock::{Clock, system_clock};
 use tokeira_types::{EventPrincipal, NamespaceId, WorkerTaskClass};
 
 use crate::{
@@ -822,6 +823,19 @@ impl Action {
 /// Edge authentication and authorization pipeline.
 #[async_trait]
 pub trait Authenticator: Send + Sync + 'static {
+    /// Application metadata needed to re-authenticate a forwarded worker call.
+    /// Custom authenticators must explicitly include their additional headers;
+    /// transport and compression metadata never belongs in this allowlist.
+    fn forwarding_headers(&self, headers: &HeaderMap) -> HeaderMap {
+        let mut forwarded = HeaderMap::new();
+        for name in ["authorization", "authorization-extras"] {
+            for value in headers.get_all(name) {
+                forwarded.append(name, value.clone());
+            }
+        }
+        forwarded
+    }
+
     /// Authenticate raw request metadata into role claims.
     async fn authenticate(&self, headers: &HeaderMap) -> EdgeResult<Option<Claims>>;
 
@@ -1045,6 +1059,17 @@ pub struct EdgeContext {
 }
 
 impl EdgeContext {
+    /// Immutable identity from namespace-scoped admission; translation must not
+    /// derive identity from a name (`service/frontend/workflow_handler.go:546,
+    /// 715,915 @ v1.31.0`). Missing admission returns an internal error so that a
+    /// handler wiring defect fails only this request, even with abort-on-panic.
+    pub fn namespace_id(&self) -> EdgeResult<NamespaceId> {
+        self.namespace
+            .as_ref()
+            .map(|namespace| namespace.namespace_id)
+            .ok_or_else(|| EdgeError::Internal("request had no admitted namespace".to_owned()))
+    }
+
     /// Return the authenticated identity in the transport-neutral form carried
     /// by authoritative requests.
     ///
@@ -1094,10 +1119,17 @@ pub(crate) fn cross_namespace_commands_enabled() -> bool {
 
 #[derive(Clone)]
 pub struct EdgeInterceptors {
+    #[cfg(feature = "test-support")]
+    task_owner: Option<tokeira_runtime::RuntimeShutdownHandle>,
+    identities: Arc<dyn tokeira_types::IdentitySource>,
     request_ids: Arc<dyn RequestIdGenerator>,
     authenticator: Arc<dyn Authenticator>,
     namespaces: Arc<dyn NamespaceCache>,
     principal_attribution: bool,
+    /// The edge's clock: it stamps `received_at`, and every edge service that
+    /// holds these interceptors reads the time from it. It must be the
+    /// runtime's clock, so a deadline the edge stamps is judged on the same time.
+    clock: Arc<dyn Clock>,
 }
 
 impl std::fmt::Debug for EdgeInterceptors {
@@ -1107,25 +1139,59 @@ impl std::fmt::Debug for EdgeInterceptors {
 }
 
 impl EdgeInterceptors {
+    /// Keep deferred request work inside the fixture's cancellation/join boundary.
+    /// Production construction leaves its existing detached lifetime unchanged.
+    #[cfg(feature = "test-support")]
+    pub fn with_task_owner(mut self, owner: tokeira_runtime::RuntimeShutdownHandle) -> Self {
+        self.task_owner = Some(owner);
+        self
+    }
+
+    /// Keep deferred handler work in the fixture boundary, when one is installed.
+    pub(crate) fn spawn_request<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        #[cfg(feature = "test-support")]
+        if let Some(owner) = &self.task_owner {
+            return owner.spawn(future);
+        }
+        tokio::spawn(future)
+    }
+
+    /// Select only metadata required by the configured authenticator.
+    pub(crate) fn forwarding_headers(&self, headers: &HeaderMap) -> HeaderMap {
+        self.authenticator.forwarding_headers(headers)
+    }
+
     pub fn new(
         request_ids: Arc<dyn RequestIdGenerator>,
         authenticator: Arc<dyn Authenticator>,
         namespaces: Arc<dyn NamespaceCache>,
     ) -> Self {
         Self {
+            identities: Arc::new(tokeira_types::RandomIdentities),
+            #[cfg(feature = "test-support")]
+            task_owner: None,
             request_ids,
             authenticator,
             namespaces,
             principal_attribution: false,
+            clock: system_clock(),
         }
     }
 
     pub fn permissive(namespaces: Arc<dyn NamespaceCache>) -> Self {
         Self {
+            identities: Arc::new(tokeira_types::RandomIdentities),
+            #[cfg(feature = "test-support")]
+            task_owner: None,
             request_ids: Arc::new(UuidRequestIdGenerator),
             authenticator: Arc::new(AllowAllAuthenticator),
             namespaces,
             principal_attribution: false,
+            clock: system_clock(),
         }
     }
 
@@ -1136,11 +1202,44 @@ impl EdgeInterceptors {
         principal_attribution: bool,
     ) -> Self {
         Self {
+            identities: Arc::new(tokeira_types::RandomIdentities),
+            #[cfg(feature = "test-support")]
+            task_owner: None,
             request_ids: Arc::new(UuidRequestIdGenerator),
             authenticator,
             namespaces,
             principal_attribution,
+            clock: system_clock(),
         }
+    }
+
+    /// Read the time from `clock` instead of the system clock. Pass the
+    /// runtime's clock.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Share one explicit source with the runtime, including ingress request IDs.
+    pub fn with_identity_source(
+        mut self,
+        identities: Arc<dyn tokeira_types::IdentitySource>,
+    ) -> Self {
+        self.request_ids = Arc::new(crate::request_id::SourceRequestIdGenerator(
+            identities.clone(),
+        ));
+        self.identities = identities;
+        self
+    }
+
+    /// Source used for server-generated identities within this stack.
+    pub fn identities(&self) -> &Arc<dyn tokeira_types::IdentitySource> {
+        &self.identities
+    }
+
+    /// The edge's clock.
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
     }
 
     /// Perform the standard edge pipeline:
@@ -1249,7 +1348,10 @@ impl EdgeInterceptors {
         let namespace = match namespace_name.filter(|_| {
             !matches!(
                 action,
-                Action::RegisterNamespace | Action::DescribeNamespace | Action::UpdateNamespace
+                Action::RegisterNamespace
+                    | Action::DescribeNamespace
+                    | Action::UpdateNamespace
+                    | Action::DeleteNamespace
             )
         }) {
             Some(name) => {
@@ -1271,7 +1373,7 @@ impl EdgeInterceptors {
             claims,
             auth_principal,
             namespace,
-            received_at: OffsetDateTime::now_utc(),
+            received_at: self.clock.now(),
             is_long_poll,
         })
     }
@@ -1434,7 +1536,7 @@ impl EdgeInterceptors {
         }
         let namespace = self
             .namespaces
-            .get_by_id(namespace_id)
+            .load_by_id(namespace_id)
             .await
             .map_err(EdgeError::from)?
             .ok_or_else(|| EdgeError::NamespaceNotFound(namespace_id.to_owned()))?;
@@ -1460,7 +1562,7 @@ impl EdgeInterceptors {
                 // context carries no active-namespace resolution, exactly as
                 // on the by-name path.
                 namespace: None,
-                received_at: OffsetDateTime::now_utc(),
+                received_at: self.clock.now(),
                 is_long_poll: false,
             },
             namespace,
@@ -1649,12 +1751,7 @@ pub(crate) fn validate_task_token_namespace(
     let namespace = context.namespace.as_ref().ok_or_else(|| {
         EdgeError::Internal("namespace-scoped admission returned no namespace".to_owned())
     })?;
-    let request_namespace_id = namespace.namespace_id.clone().unwrap_or_else(|| {
-        crate::translate::to_internal::namespace_id_for(&namespace.name)
-            .0
-            .to_string()
-    });
-    if request_namespace_id != token_namespace_id.0.to_string() {
+    if namespace.namespace_id != token_namespace_id {
         return Err(EdgeError::BadRequest(
             "Operation requested with a token from a different namespace.".to_owned(),
         ));
@@ -2056,7 +2153,7 @@ mod tests {
         let namespaces = Arc::new(crate::namespace_cache::InMemoryNamespaceCache::new());
         namespaces
             .insert(ResolvedNamespace {
-                namespace_id: Some(namespace_id.0.to_string()),
+                namespace_id,
                 ..ResolvedNamespace::active("payments")
             })
             .await
@@ -2116,7 +2213,7 @@ mod tests {
         let namespaces = Arc::new(crate::namespace_cache::InMemoryNamespaceCache::new());
         namespaces
             .insert(ResolvedNamespace {
-                namespace_id: Some(namespace_id.0.to_string()),
+                namespace_id,
                 ..ResolvedNamespace::active("payments")
             })
             .await
@@ -2155,7 +2252,7 @@ mod tests {
         let namespaces = Arc::new(crate::namespace_cache::InMemoryNamespaceCache::new());
         namespaces
             .insert(ResolvedNamespace {
-                namespace_id: Some(request_namespace_id.0.to_string()),
+                namespace_id: request_namespace_id,
                 ..ResolvedNamespace::active("payments")
             })
             .await

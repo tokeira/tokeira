@@ -2475,9 +2475,14 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 .broker()
                 .deny_worker(
                     namespace_id,
-                    TaskQueueName(req.sticky_task_queue),
+                    TaskQueueName(req.sticky_task_queue.clone()),
                     WorkerIdentity(req.identity.clone()),
                 )
+                .await;
+            // A runtime with matching of its own (a namespace routed past the
+            // broker above) unloads the queue there.
+            self.inner
+                .unload_sticky_task_queue(namespace_id, TaskQueueName(req.sticky_task_queue))
                 .await;
         }
         if !req.task_queue.is_empty() {

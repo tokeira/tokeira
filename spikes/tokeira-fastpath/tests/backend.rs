@@ -28,7 +28,7 @@ use tokeira_kernel::{
     ContinueAsNewAdvicePolicy, ContinueAsNewInitiator, HistoryEventKind, Link, LoadedRun,
     NexusCancellationAttemptOutcome, NexusCompletionOutcome, NexusResolution, OnConflictOptions,
     ParentClosePolicy, PendingNexusOperation, Reject, RetryState, SignalRequest, StartRequest,
-    TerminateRequest, UpdateProtocolBody, WorkflowCommand, WorkflowIdConflictPolicy,
+    StickySpec, TerminateRequest, UpdateProtocolBody, WorkflowCommand, WorkflowIdConflictPolicy,
     WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest,
     WorkflowTaskCompletionLimits, WorkflowTaskFailedCause, WorkflowTaskType, WorkflowTimeoutType,
 };
@@ -202,53 +202,329 @@ async fn a_started_run_is_resolved_read_and_polled() {
     assert!(task.is_some(), "the first workflow task was not delivered");
 }
 
-#[tokio::test]
-async fn a_sticky_poll_takes_work_from_its_normal_queue() {
-    let (namespace_id, ..) = ids();
-    let (fast, _) = tokio::time::timeout(
-        StdDuration::from_secs(5),
-        FastPath::open(
-            Arc::new(MemoryLog::new()),
-            Arc::new(FaultPlan::none()),
-            FastPathConfig::new(vec![namespace_id]),
-            HistoryWaitRegistry::default(),
-        ),
-    )
-    .await
-    .expect("open timed out")
-    .unwrap();
+const STICKY_QUEUE: &str = "worker-sticky-queue";
+
+fn sticky_queue() -> QueueKey {
+    QueueKey {
+        task_queue: TaskQueueName(STICKY_QUEUE.into()),
+        ..workflow_queue()
+    }
+}
+
+/// Poll the worker's sticky queue for up to `wait`, through the route as the
+/// edge does: a sticky poll names its normal queue too.
+async fn poll_sticky(fast: &Arc<FastPath>, wait: StdDuration) -> Option<WorkflowActivation> {
     tokio::time::timeout(
-        StdDuration::from_secs(5),
-        fast.start(start_request(OffsetDateTime::now_utc())),
-    )
-    .await
-    .expect("start timed out")
-    .unwrap();
-    let queue = |name: &str| QueueKey {
-        namespace_id,
-        task_queue: TaskQueueName(name.into()),
-        task_kind: TaskKind::Workflow,
-        build_id: None,
-        deployment: None,
-    };
-    let runtime = FastPathRuntime::new(fast);
-    let activation = tokio::time::timeout(
-        StdDuration::from_secs(5),
-        runtime.poll_workflow_activation(
-            queue("worker-sticky-queue"),
-            Some(queue(QUEUE)),
+        wait + StdDuration::from_secs(5),
+        FastPathRuntime::new(fast.clone()).poll_workflow_activation(
+            sticky_queue(),
+            Some(workflow_queue()),
             WorkerIdentity("worker".into()),
-            StdDuration::from_secs(2),
+            wait,
         ),
     )
     .await
-    .expect("poll timed out")
-    .unwrap();
+    .expect("sticky poll timed out")
+    .unwrap()
+}
+
+/// A poll of the sticky queue that finds nothing, so the queue has a worker
+/// for the next ten seconds.
+async fn sticky_worker_polls(fast: &Arc<FastPath>) {
     assert!(
-        matches!(activation, Some(WorkflowActivation::WorkflowTask(_))),
-        "the sticky poll did not receive the normal queue's task"
+        poll_sticky(fast, StdDuration::from_millis(50))
+            .await
+            .is_none()
     );
 }
+
+/// Complete the run's started task with no commands and the worker's sticky
+/// queue, whose tasks wait `schedule_to_start` for it.
+async fn complete_sticky(fast: &Arc<FastPath>, schedule_to_start: Duration) {
+    let state = fast.load_run(ids().3).await.unwrap().unwrap();
+    fast.complete_workflow_task(WorkflowTaskCompletedRequest {
+        sticky: Some(StickySpec {
+            queue: TaskQueueName(STICKY_QUEUE.into()),
+            schedule_to_start_timeout: schedule_to_start,
+        }),
+        ..completion(&state, Vec::new())
+    })
+    .await
+    .unwrap();
+}
+
+/// A run that has completed its first task sticky to the worker, and waits.
+async fn sticky_run(fast: &Arc<FastPath>, schedule_to_start: Duration) {
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        poll(fast).await,
+        Some(WorkflowActivation::WorkflowTask(_))
+    ));
+    complete_sticky(fast, schedule_to_start).await;
+}
+
+async fn is_sticky(fast: &Arc<FastPath>) -> bool {
+    fast.load_run(ids().3)
+        .await
+        .unwrap()
+        .unwrap()
+        .sticky
+        .is_some_and(|sticky| !sticky.sticky_queue.0.is_empty())
+}
+
+fn workflow_task(activation: Option<WorkflowActivation>) -> StartedWorkflowTask {
+    match activation {
+        Some(WorkflowActivation::WorkflowTask(task)) => task,
+        other => panic!("expected a workflow task, got {other:?}"),
+    }
+}
+
+fn spawn_query(fast: &Arc<FastPath>) -> tokio::task::JoinHandle<anyhow::Result<QueryResult>> {
+    let fast = fast.clone();
+    tokio::spawn(async move {
+        fast.query(
+            ids().3,
+            "state".into(),
+            payloads("args"),
+            StdDuration::from_secs(10),
+        )
+        .await
+    })
+}
+
+// A sticky queue is a queue of its own: its poll never takes the normal
+// queue's tasks (`matching_engine.go:440-447` @ v1.31.0).
+#[tokio::test]
+async fn a_sticky_poll_takes_nothing_from_the_normal_queue() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert!(
+        poll_sticky(&fast, StdDuration::from_millis(200))
+            .await
+            .is_none()
+    );
+    let task = workflow_task(poll(&fast).await);
+    assert!(!task.is_sticky_match);
+}
+
+#[tokio::test]
+async fn a_sticky_run_s_next_task_goes_to_its_sticky_worker_with_partial_history() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    let fast = &fast;
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    let first = workflow_task(poll(fast).await);
+    sticky_worker_polls(fast).await;
+    complete_sticky(fast, Duration::seconds(10)).await;
+    fast.signal(ids().3, signal_request("nudge")).await.unwrap();
+    let task = workflow_task(poll_sticky(fast, StdDuration::from_secs(5)).await);
+    assert!(task.is_sticky_match);
+    assert_eq!(task.previous_started_event_id, first.token.started_event_id);
+    assert!(is_sticky(fast).await);
+}
+
+// With no worker on its sticky queue, a sticky task goes to the normal queue,
+// and starting it there clears the stickiness (`StickyWorkerUnavailable`,
+// transfer_queue_active_task_executor.go; recordworkflowtaskstarted/api.go:114-136
+// @ v1.31.0).
+#[tokio::test]
+async fn a_sticky_task_with_no_sticky_worker_goes_to_the_normal_queue_with_full_history() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    sticky_run(&fast, Duration::seconds(10)).await;
+    fast.signal(ids().3, signal_request("nudge")).await.unwrap();
+    let task = workflow_task(poll(&fast).await);
+    assert!(!task.is_sticky_match);
+    assert!(!is_sticky(&fast).await);
+}
+
+// A reset leaves the task on the sticky queue, where the sticky poll is refused
+// it, and its schedule-to-start timeout moves it to the normal queue
+// (`ObsoleteMatchingTask`, recordworkflowtaskstarted/api.go:138-148 @ v1.31.0).
+#[tokio::test]
+async fn a_task_left_on_the_sticky_queue_by_a_reset_times_out_to_the_normal_queue() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    let fast = &fast;
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        poll(fast).await,
+        Some(WorkflowActivation::WorkflowTask(_))
+    ));
+    sticky_worker_polls(fast).await;
+    complete_sticky(fast, Duration::seconds(1)).await;
+    fast.signal(ids().3, signal_request("nudge")).await.unwrap();
+    fast.reset_sticky_task_queue(ids().3).await.unwrap();
+    assert!(!is_sticky(fast).await);
+    assert!(
+        poll_sticky(fast, StdDuration::from_millis(300))
+            .await
+            .is_none()
+    );
+    let task = workflow_task(poll(fast).await);
+    assert!(!task.is_sticky_match);
+    assert!(
+        kinds(fast)
+            .await
+            .contains(&"WorkflowTaskTimedOut".to_owned()),
+        "{:?}",
+        kinds(fast).await
+    );
+}
+
+#[tokio::test]
+async fn a_sticky_run_s_query_goes_to_its_sticky_worker_without_history() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    let fast = &fast;
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        poll(fast).await,
+        Some(WorkflowActivation::WorkflowTask(_))
+    ));
+    sticky_worker_polls(fast).await;
+    complete_sticky(fast, Duration::seconds(10)).await;
+    let query = spawn_query(fast);
+    let activation = poll_sticky(fast, StdDuration::from_secs(5)).await;
+    let Some(WorkflowActivation::QueryTask(task)) = &activation else {
+        panic!("expected a query task, got {activation:?}");
+    };
+    // The edge sends the preferred worker no history.
+    assert_eq!(task.sticky_preferred, Some(WorkerIdentity("worker".into())));
+    answer(activation, "sticky");
+    assert_eq!(
+        query.await.unwrap().unwrap(),
+        QueryResult::Completed {
+            result: payloads("sticky")
+        }
+    );
+    assert!(is_sticky(fast).await);
+}
+
+// A sticky worker silent for the sticky window costs the run its stickiness,
+// and the query goes to the normal queue (queryworkflow/api.go:349-391 @
+// v1.31.0).
+#[tokio::test]
+async fn a_query_the_sticky_worker_leaves_unanswered_goes_to_the_normal_queue() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    let fast = &fast;
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        poll(fast).await,
+        Some(WorkflowActivation::WorkflowTask(_))
+    ));
+    sticky_worker_polls(fast).await;
+    complete_sticky(fast, Duration::seconds(1)).await;
+    let query = spawn_query(fast);
+    let activation = poll(fast).await;
+    let Some(WorkflowActivation::QueryTask(task)) = &activation else {
+        panic!("expected a query task, got {activation:?}");
+    };
+    assert_eq!(task.sticky_preferred, None);
+    answer(activation, "normal");
+    assert_eq!(
+        query.await.unwrap().unwrap(),
+        QueryResult::Completed {
+            result: payloads("normal")
+        }
+    );
+    assert!(!is_sticky(fast).await);
+}
+
+#[tokio::test]
+async fn a_query_with_no_sticky_worker_goes_to_the_normal_queue_at_once() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    sticky_run(&fast, Duration::seconds(10)).await;
+    let query = spawn_query(&fast);
+    answer(poll(&fast).await, "normal");
+    assert_eq!(
+        query.await.unwrap().unwrap(),
+        QueryResult::Completed {
+            result: payloads("normal")
+        }
+    );
+    assert!(!is_sticky(&fast).await);
+}
+
+// ShutdownWorker unloads the worker's sticky queue, so its runs' next tasks go
+// to the normal queue at once (`workflow_handler.go:3024-3038` @ v1.31.0)
+// rather than waiting out their sticky schedule-to-start timeout.
+#[tokio::test]
+async fn a_shut_down_worker_s_sticky_queue_sends_the_next_task_to_the_normal_queue() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    let fast = &fast;
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        poll(fast).await,
+        Some(WorkflowActivation::WorkflowTask(_))
+    ));
+    sticky_worker_polls(fast).await;
+    complete_sticky(fast, Duration::seconds(30)).await;
+    FastPathRuntime::new(fast.clone())
+        .unload_sticky_task_queue(ids().0, TaskQueueName(STICKY_QUEUE.into()))
+        .await;
+    fast.signal(ids().3, signal_request("nudge")).await.unwrap();
+    let task = workflow_task(poll(fast).await);
+    assert!(!task.is_sticky_match);
+    assert!(!is_sticky(fast).await);
+}
+
+// A worker told its speculative task's completion failed drops the run from its
+// cache, so the run leaves the sticky queue
+// (respondworkflowtaskcompleted/api.go:160-191 @ v1.31.0).
+#[tokio::test]
+async fn a_speculative_task_whose_completion_fails_clears_stickiness() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    fast.start(start_request(OffsetDateTime::now_utc()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        poll(&fast).await,
+        Some(WorkflowActivation::WorkflowTask(_))
+    ));
+    let _update = send_update(&fast, "u1");
+    while !fast
+        .load_run(ids().3)
+        .await
+        .unwrap()
+        .unwrap()
+        .admitted_updates
+        .contains("u1")
+    {
+        tokio::task::yield_now().await;
+    }
+    let state = fast.load_run(ids().3).await.unwrap().unwrap();
+    let (state, _) = fast
+        .complete_workflow_task(WorkflowTaskCompletedRequest {
+            sticky: Some(StickySpec {
+                queue: TaskQueueName(STICKY_QUEUE.into()),
+                schedule_to_start_timeout: Duration::seconds(10),
+            }),
+            ..inline_completion(&state, Vec::new())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        state.pending_workflow_task.as_ref().unwrap().task_type,
+        WorkflowTaskType::Speculative
+    );
+    assert!(is_sticky(&fast).await);
+    let mut stale = completion(&state, Vec::new());
+    stale.token.attempt += 1;
+    assert!(fast.complete_workflow_task(stale).await.is_err());
+    assert!(!is_sticky(&fast).await);
+}
+
 async fn open_with(queries: BufferedQueryRegistry) -> Arc<FastPath> {
     open_on(Arc::new(MemoryLog::new()), queries).await
 }
@@ -287,6 +563,7 @@ async fn poll(fast: &Arc<FastPath>) -> Option<WorkflowActivation> {
         StdDuration::from_secs(5),
         fast.poll_workflow_activation(
             &workflow_queue(),
+            false,
             WorkerIdentity("worker".into()),
             StdDuration::from_secs(2),
         ),
@@ -1982,8 +2259,8 @@ async fn an_activity_is_canceled_once_the_workflow_asks() {
     assert!(error.is::<ActivityTaskNotFound>(), "{error:?}");
 }
 
-// ResetStickyTaskQueue succeeds on a running run and writes nothing, and a
-// closed run answers it as completed (resetstickytaskqueue/api.go:35-43 @
+// ResetStickyTaskQueue succeeds on a running run, writing nothing for one that
+// is not sticky, and a closed run answers it as completed (resetstickytaskqueue/api.go:35-43 @
 // v1.31.0). An operator call the fast path does not run is refused as
 // Unimplemented, not answered Internal.
 #[tokio::test]

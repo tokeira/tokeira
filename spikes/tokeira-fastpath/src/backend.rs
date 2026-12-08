@@ -14,14 +14,22 @@
 //! entry that is stale (its task already started, or superseded); starting it is
 //! a fenced transition the kernel refuses, and the poll moves on.
 //!
-//! **What the fast path strips.** A completion's sticky attributes and its eager
-//! activity starts are dropped before the kernel sees them, so every activity,
-//! and every workflow task but an inline or eager one, goes through dispatch,
-//! and a polled workflow task always carries full history. Eager activity
-//! execution is off by default in v1.31.0 (`system.enableActivityEagerExecution`);
-//! stripping sticky affinity is a deliberate deviation, recorded in the crate
-//! README. With nothing ever on a sticky queue, a sticky poll is served from its
-//! normal queue (see the route).
+//! **What the fast path strips.** A completion's eager activity starts are
+//! dropped before the kernel sees them, so every activity goes through
+//! dispatch. Eager activity execution is off by default in v1.31.0
+//! (`system.enableActivityEagerExecution`).
+//!
+//! **Sticky queues are matching queues like any other.** A completion's sticky
+//! attributes reach the kernel, which schedules the run's next task on the
+//! worker's sticky queue. Dispatch puts it there while that queue has a poller,
+//! or had one in the last ten seconds, and on the run's normal queue otherwise;
+//! the task keeps its sticky schedule-to-start deadline either way, as in
+//! v1.31.0. A sticky poll takes only from its sticky queue. A task started from
+//! the sticky queue carries the history after the run's previous started event;
+//! one started from the normal queue clears the stickiness and carries it all.
+//! A direct query goes to the sticky worker first and, if no answer comes within
+//! the sticky window, clears the stickiness and goes to the normal queue
+//! ([`FastPath::query`]).
 //!
 //! **The inline workflow task is kept.** A completion that asks for its
 //! successor (`ReturnNewWorkflowTask`) gets it started in the same transition
@@ -37,7 +45,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         Arc, Mutex, OnceLock, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -54,12 +62,12 @@ use tokeira_kernel::{
     ActivityResolution, ActivityResolvedRequest, ActivityStartMode, ActivityStartRequest,
     CallbackSpec, CancelRequest, Command, CompletionWorkflowTaskStart, ContinueAsNewAdvicePolicy,
     CronContinuation, DispatchOp, FieldChange, HistoryEvent, HistoryEventKind, Reject,
-    RetryContinuation, SignalRequest, StartAndUpdateRequest, StartRequest,
+    ResetStickyRequest, RetryContinuation, SignalRequest, StartAndUpdateRequest, StartRequest,
     StartWorkflowTaskRequest, TerminateOnWorkflowTaskFailedRequest, TerminateRequest,
     UpdateEventOutcome, UpdateExecutionOptionsRequest, UpdateProtocolBody, UpdateRequest,
     VersioningOverrideChange, WORKFLOW_START_DELAY_TIMER_ID, WorkflowCommand,
     WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest,
-    WorkflowTaskFailedCause, WorkflowTaskFailedRequest, deadline_after,
+    WorkflowTaskFailedCause, WorkflowTaskFailedRequest, WorkflowTaskType, deadline_after,
     limits::FAIL_UPDATE_WORKFLOW_TASK_ATTEMPT, merge_priority,
 };
 use tokeira_runtime::{
@@ -81,8 +89,8 @@ use tokeira_storage::ChasmNodeRepository;
 use tokeira_types::{
     ActivityTaskToken, BuildId, DeploymentId, EventPrincipal, ExecutionRef, ExecutionStatus,
     LogicalTaskSeq, NamespaceId, Payload, Payloads, QueueKey, RequestContext, RunId, RunKey,
-    ShardEpoch, TaskKind, Uuid, WorkerIdentity, WorkerTaskClass, WorkerTaskOrigin, WorkflowId,
-    WorkflowTaskToken,
+    ShardEpoch, StickyAffinity, TaskKind, Uuid, WorkerIdentity, WorkerTaskClass, WorkerTaskOrigin,
+    WorkflowId, WorkflowTaskToken,
 };
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -220,6 +228,26 @@ enum Popped {
     Query(Box<QueryTask>),
 }
 
+/// A query on its way to a worker ([`FastPath::dispatch_query`]): what the run
+/// was when it went out, and what the worker is asked.
+#[derive(Debug)]
+struct DirectQuery {
+    run_key: RunKey,
+    /// Whether the run was running when the query went out: only then does a
+    /// silent sticky worker cost it its stickiness.
+    running: bool,
+    /// The run's normal queue.
+    queue: QueueKey,
+    query_type: String,
+    query_args: Payloads,
+    /// The caller's deadline.
+    deadline: OffsetDateTime,
+}
+
+/// How long a queue counts as served after a poll on it began: v1.31.0's
+/// `stickyPollerUnavailableWindow` (`matching_engine.go:72` @ v1.31.0).
+const STICKY_POLLER_WINDOW: Duration = Duration::from_secs(10);
+
 #[derive(Debug, Default)]
 struct Queue {
     entries: Mutex<VecDeque<Entry>>,
@@ -230,8 +258,14 @@ struct Queue {
     // `notify_one` stores a permit when nobody waits, so a push between a
     // poller's empty check and its wait still wakes it.
     ready: Notify,
-    /// Polls waiting on this queue right now, for the stall report.
+    /// Polls waiting on this queue right now, for the stall report and
+    /// [`Matching::has_poller`].
     waiting: AtomicUsize,
+    /// When the latest poll on this queue began, for [`Matching::has_poller`].
+    last_poll: Mutex<Option<tokio::time::Instant>>,
+    /// Set once [`Matching::unload`] has taken this queue out of matching: the
+    /// polls still waiting on it end empty.
+    unloaded: AtomicBool,
 }
 
 /// One poll waiting on a queue (or one task start), for as long as this value lives.
@@ -276,6 +310,55 @@ impl Matching {
         queue.ready.notify_one();
     }
 
+    /// Whether a worker serves queue `id`: a poll waits on it now, or one began
+    /// within [`STICKY_POLLER_WINDOW`]. This is v1.31.0's sticky-worker check
+    /// (`stickyWorkerAvailable`, `matching_engine.go:3386-3390`, over
+    /// `HasPollerAfter`, `physical_task_queue_manager.go:615-624` @ v1.31.0),
+    /// which also dates a poll from when it began. Asking does not create the
+    /// queue, so a queue nobody ever polled has no worker.
+    fn has_poller(&self, id: &QueueId) -> bool {
+        let Some(queue) = self
+            .queues
+            .lock()
+            .expect("matching lock poisoned")
+            .get(id)
+            .cloned()
+        else {
+            return false;
+        };
+        queue.waiting.load(Ordering::Relaxed) > 0
+            || queue
+                .last_poll
+                .lock()
+                .expect("queue lock poisoned")
+                .is_some_and(|began| began.elapsed() < STICKY_POLLER_WINDOW)
+    }
+
+    /// Unload queue `id`, as v1.31.0's `ForceUnloadTaskQueuePartition` does for
+    /// a shutting-down worker's sticky queue (`workflow_handler.go:3024-3038`
+    /// @ v1.31.0): the queue forgets its polls, so [`Self::has_poller`] finds
+    /// no worker until one polls it again, and the polls still waiting on it
+    /// end empty.
+    ///
+    /// Its tasks and queries go with it. A sticky task keeps its
+    /// schedule-to-start timer, which moves it to the normal queue; a sticky
+    /// query's dropped reply moves it there at once ([`FastPath::dispatch_query`]).
+    /// A poll that took the queue just before the unload, and starts waiting
+    /// just after the wake, waits out its own timeout instead; only a worker
+    /// that is shutting down polls there.
+    fn unload(&self, id: &QueueId) {
+        let Some(queue) = self
+            .queues
+            .lock()
+            .expect("matching lock poisoned")
+            .remove(id)
+        else {
+            return;
+        };
+        queue.unloaded.store(true, Ordering::Relaxed);
+        queue.ready.notify_waiters();
+    }
+
     fn push_query(&self, id: &QueueId, task: QueryTask) {
         let queue = self.queue(id);
         queue
@@ -307,7 +390,11 @@ impl Matching {
         include_queries: bool,
     ) -> Option<Popped> {
         let queue = self.queue(id);
+        *queue.last_poll.lock().expect("queue lock poisoned") = Some(tokio::time::Instant::now());
         loop {
+            if queue.unloaded.load(Ordering::Relaxed) {
+                return None;
+            }
             // One guard for the take and the emptiness check: an `if let` keeps its
             // scrutinee's guard alive through the body, so locking again there
             // would deadlock on this same mutex.
@@ -466,8 +553,21 @@ impl SideEffectExecutor for WorkflowTaskExecutor {
         self.waits
             .notify(dispatch.run_key, dispatch.last_event_id)
             .await;
+        let namespace_id = namespace_of(key)?;
+        let mut queue = (namespace_id, dispatch.task_queue, TaskKind::Workflow);
+        // A sticky task whose worker has stopped polling goes to the run's normal
+        // queue, and the run stays sticky until a worker starts the task there
+        // (`StickyWorkerUnavailable`, transfer_queue_active_task_executor.go
+        // `processWorkflowTask` @ v1.31.0, which skips the write that clearing
+        // it would cost). Its sticky schedule-to-start timer still runs, so a
+        // task nobody starts in time is timed out and scheduled again.
+        if let Some(normal) = dispatch.normal_task_queue
+            && !self.matching.has_poller(&queue)
+        {
+            queue.1 = normal;
+        }
         self.matching.push(
-            &(namespace_of(key)?, dispatch.task_queue, TaskKind::Workflow),
+            &queue,
             Entry::Workflow {
                 key: key.clone(),
                 logical_seq: dispatch.logical_seq,
@@ -1350,7 +1450,7 @@ impl FastPath {
         timeout: Duration,
     ) -> Result<Option<StartedWorkflowTask>> {
         Ok(self
-            .poll_workflow(queue, identity, timeout, false)
+            .poll_workflow(queue, false, identity, timeout, false)
             .await?
             .and_then(|activation| match activation {
                 WorkflowActivation::WorkflowTask(task) => Some(task),
@@ -1362,18 +1462,26 @@ impl FastPath {
     /// task, or a direct query when no task is ready
     /// (`service/matching/matching_engine.go` @ v1.31.0 answers a workflow-task
     /// poll with either).
+    ///
+    /// A `sticky` poll names a worker's sticky queue and takes only from it: a
+    /// sticky queue in v1.31.0 is a queue of its own, and its poller never
+    /// takes the normal queue's tasks (the normal name a sticky poll carries is
+    /// read for worker versioning only, `matching_engine.go:440-447` @ v1.31.0).
     pub async fn poll_workflow_activation(
         self: &Arc<Self>,
         queue: &QueueKey,
+        sticky: bool,
         identity: WorkerIdentity,
         timeout: Duration,
     ) -> Result<Option<WorkflowActivation>> {
-        self.poll_workflow(queue, identity, timeout, true).await
+        self.poll_workflow(queue, sticky, identity, timeout, true)
+            .await
     }
 
     async fn poll_workflow(
         self: &Arc<Self>,
         queue: &QueueKey,
+        sticky: bool,
         identity: WorkerIdentity,
         timeout: Duration,
         include_queries: bool,
@@ -1400,7 +1508,7 @@ impl FastPath {
             );
             let started = tokio::spawn(async move {
                 let _starting = Waiting::new(&fast.starting);
-                fast.start_polled_workflow_task(id, entry, &queue, identity)
+                fast.start_polled_workflow_task(id, entry, &queue, sticky, identity)
                     .await
             })
             .await
@@ -1413,11 +1521,20 @@ impl FastPath {
 
     /// Start the workflow task `entry` names: the started task, `None` when the
     /// entry is stale, or the error after putting the entry back.
+    ///
+    /// The kernel clears the run's stickiness when a worker starts the task from
+    /// a queue other than the sticky one (`polled_task_queue`). A `sticky` poll
+    /// is refused, as stale, a task whose run is no longer sticky: its
+    /// stickiness was reset after the task went to the sticky queue, and the
+    /// task's schedule-to-start timeout moves it to the normal queue
+    /// (`ObsoleteMatchingTask`, recordworkflowtaskstarted/api.go:138-148 @
+    /// v1.31.0).
     async fn start_polled_workflow_task(
         &self,
         id: QueueId,
         entry: Entry,
         queue: &QueueKey,
+        sticky: bool,
         identity: WorkerIdentity,
     ) -> Result<Option<StartedWorkflowTask>> {
         let Entry::Workflow { key, logical_seq } = &entry else {
@@ -1448,13 +1565,28 @@ impl FastPath {
                     c.apply(Command::WorkflowTaskStarted(request), ctx)
                         .map(|t| t.next_state)
                 },
-                |_| Ok(()),
+                |c| {
+                    // A state that does not decode is left to the start, which
+                    // reports it.
+                    if sticky
+                        && c.state()
+                            .ok()
+                            .flatten()
+                            .is_some_and(|state| sticky_of(&state).is_none())
+                    {
+                        return Err("the run has moved to its normal queue");
+                    }
+                    Ok(())
+                },
             )
             .await;
         match started {
             Ok(state) => started_workflow_task(&state, identity, queue).map(Some),
-            // Stale: the task started already or was superseded.
-            Err(error) if error.is::<KernelRejected>() => Ok(None),
+            // Stale: the task started already or was superseded, or the run left
+            // the sticky queue the task was taken from (the check's refusal).
+            Err(error) if error.is::<KernelRejected>() || error.is::<ActivityTaskNotFound>() => {
+                Ok(None)
+            }
             Err(error) => {
                 self.matching.unpop(&id, entry);
                 Err(error)
@@ -1471,15 +1603,70 @@ impl FastPath {
     /// worker may take the task. An inline task is started in the completion's
     /// own transition with no dispatch, so no poller can also take it; the
     /// worker that asked holds it from the response on.
+    ///
+    /// The completion's sticky attributes set or clear the run's stickiness in
+    /// the kernel. A completion of a speculative task that fails with the run
+    /// still sticky clears it too (`unstick_after_speculative_error`).
     pub async fn complete_workflow_task(
-        &self,
+        self: &Arc<Self>,
+        req: WorkflowTaskCompletedRequest,
+    ) -> Result<(WorkflowState, Option<StartedWorkflowTask>)> {
+        let token = req.token.clone();
+        let completed = self.complete_workflow_task_once(req).await;
+        if completed.is_err() {
+            self.unstick_after_speculative_error(&token).await;
+        }
+        completed
+    }
+
+    /// Clear a sticky run's stickiness when the completion of its speculative
+    /// task `token` failed. The worker that hears the error drops the run from
+    /// its cache, and a sticky task would carry only the history after the
+    /// previous started event, while the full history it would fetch instead
+    /// leaves out a speculative task's events; with the stickiness gone, the next
+    /// task goes to the normal queue with all of it
+    /// (respondworkflowtaskcompleted/api.go:160-191 @ v1.31.0). A completion the
+    /// server failed has failed the task, which already cleared the stickiness,
+    /// so this finds nothing to do. Like v1.31.0, it only logs its own failure.
+    async fn unstick_after_speculative_error(&self, token: &WorkflowTaskToken) {
+        let Ok(key) = self.key_of(token.run_key) else {
+            return;
+        };
+        let sticky_speculative = self
+            .read(&key, |c| {
+                Ok(c.state()?.is_some_and(|state| {
+                    state.is_open()
+                        && sticky_of(&state).is_some()
+                        && state.pending_workflow_task.as_ref().is_some_and(|task| {
+                            task.logical_seq == token.logical_seq
+                                && task.task_type == WorkflowTaskType::Speculative
+                        })
+                }))
+            })
+            .await;
+        if !matches!(sticky_speculative, Ok(true)) {
+            return;
+        }
+        let reset = Command::ResetSticky(ResetStickyRequest {
+            now: OffsetDateTime::now_utc(),
+        });
+        if let Err(error) = self.apply(&key, reset).await {
+            tracing::warn!(
+                run_key = ?token.run_key,
+                %error,
+                "could not clear stickiness after a speculative workflow task failed to complete"
+            );
+        }
+    }
+
+    async fn complete_workflow_task_once(
+        self: &Arc<Self>,
         mut req: WorkflowTaskCompletedRequest,
     ) -> Result<(WorkflowState, Option<StartedWorkflowTask>)> {
         let run_key = req.token.run_key;
         let key = self.key_of(run_key)?;
         refuse_terminate_if_running(&req.commands)?;
         self.refuse_foreign_targets(&req.commands)?;
-        req.sticky = None;
         req.eager_activities = Default::default();
         if let Some(inline) = &mut req.inline_workflow_task {
             // The policy every start on the fast path uses
@@ -2221,10 +2408,12 @@ impl FastPath {
     /// worker directly when the run is quiescent, or hold it behind the run's
     /// last event until the workflow task in flight finishes.
     ///
-    /// Nothing here is written: a query reads state that is already in memory
-    /// and its task lives in matching only, as in v1.31.0.
+    /// Nothing here is written but a sticky worker's failure to answer, which
+    /// clears the run's stickiness as in v1.31.0 (`dispatch_query`): a
+    /// query reads state that is already in memory and its task lives in
+    /// matching only.
     pub async fn query(
-        &self,
+        self: &Arc<Self>,
         run_key: RunKey,
         query_type: String,
         query_args: Payloads,
@@ -2322,7 +2511,7 @@ impl FastPath {
     /// The fast path does this itself rather than leaving it to the edge, whose
     /// release after a completion publishes to the existing runtime's matching,
     /// which fast-path workers never poll.
-    fn release_queries(&self, state: &WorkflowState) {
+    fn release_queries(self: &Arc<Self>, state: &WorkflowState) {
         if state.status.is_open() && state.pending_workflow_task.is_some() {
             return;
         }
@@ -2340,46 +2529,150 @@ impl FastPath {
         }
     }
 
+    /// Hand a query to a worker as v1.31.0's `queryDirectlyThroughMatching`
+    /// does (queryworkflow/api.go:311-404 @ v1.31.0).
+    ///
+    /// A sticky run's query goes to its sticky queue first, for the worker that
+    /// holds the run in its cache; the edge sends that worker no history. If
+    /// nobody serves the sticky queue (`StickyWorkerUnavailable`), or no answer
+    /// comes within the sticky schedule-to-start window, a running run's
+    /// stickiness is cleared and the query goes to the normal queue with the
+    /// run's whole history. The sticky attempt has a window of its own, not the
+    /// caller's: v1.31.0 runs it under a fresh context, so it clears a silent
+    /// sticky worker even for a caller that has gone. The normal attempt is made
+    /// only for a caller still waiting.
+    ///
+    /// The answer the sticky worker gives is the answer, a failed query
+    /// included; only its silence moves the query on.
     fn dispatch_query(
-        &self,
+        self: &Arc<Self>,
         state: &WorkflowState,
         query_type: String,
         query_args: Payloads,
         deadline: OffsetDateTime,
         response_tx: oneshot::Sender<QueryResult>,
     ) {
-        let queue = QueueKey {
-            namespace_id: state.namespace_id,
-            task_queue: state.task_queue.clone(),
-            task_kind: TaskKind::Workflow,
-            deployment: state.deployment.clone(),
-            build_id: state.build_id.clone(),
+        let query = DirectQuery {
+            run_key: state.run_key,
+            running: state.status == ExecutionStatus::Running,
+            queue: QueueKey {
+                namespace_id: state.namespace_id,
+                task_queue: state.task_queue.clone(),
+                task_kind: TaskKind::Workflow,
+                deployment: state.deployment.clone(),
+                build_id: state.build_id.clone(),
+            },
+            query_type,
+            query_args,
+            deadline,
         };
-        let origin = WorkerTaskOrigin::from_queue_key(
-            &queue,
-            state.task_queue.clone(),
-            WorkerTaskClass::Query,
-        );
-        let id = (
-            queue.namespace_id,
-            queue.task_queue.0.clone(),
+        let Some(sticky) = sticky_of(state) else {
+            self.push_query(query, response_tx);
+            return;
+        };
+        let fast = Arc::downgrade(self);
+        let sticky_id = (
+            state.namespace_id,
+            sticky.sticky_queue.0.clone(),
             TaskKind::Workflow,
         );
-        // No sticky preference: the fast path strips sticky affinity (module
-        // documentation), so the run has no sticky worker to prefer.
+        if !self.matching.has_poller(&sticky_id) {
+            tokio::spawn(async move {
+                if let Some(fast) = fast.upgrade() {
+                    fast.query_after_sticky(query, response_tx).await;
+                }
+            });
+            return;
+        }
+        let window = Duration::try_from(sticky.schedule_to_start_timeout).unwrap_or_default();
+        let sticky_deadline = OffsetDateTime::now_utc() + sticky.schedule_to_start_timeout;
+        let (sticky_tx, sticky_rx) = oneshot::channel();
+        self.matching.push_query(
+            &sticky_id,
+            QueryTask {
+                run_key: query.run_key,
+                query_type: query.query_type.clone(),
+                query_args: query.query_args.clone(),
+                origin: WorkerTaskOrigin::from_queue_key(
+                    &query.queue,
+                    query.queue.task_queue.clone(),
+                    WorkerTaskClass::Query,
+                ),
+                queue: query.queue.clone(),
+                sticky_preferred: Some(sticky.worker_identity.clone()),
+                sticky_queue: Some(sticky.sticky_queue.clone()),
+                sticky_deadline: Some(sticky_deadline),
+                deadline: sticky_deadline,
+                response_tx: sticky_tx,
+            },
+        );
+        // Weak: a sticky window may outlast the backend, which then has no
+        // query left to move on.
+        tokio::spawn(async move {
+            if let Ok(Ok(result)) = tokio::time::timeout(window, sticky_rx).await {
+                let _ = response_tx.send(result);
+                return;
+            }
+            if let Some(fast) = fast.upgrade() {
+                fast.query_after_sticky(query, response_tx).await;
+            }
+        });
+    }
+
+    /// The query's normal-queue attempt, after its sticky one went unanswered:
+    /// clear a running run's stickiness, then queue the query for a caller
+    /// still waiting. A run closed since then answers that it is
+    /// (`ErrWorkflowCompleted`), which v1.31.0 ignores here; any other failure
+    /// to clear fails the query, as there.
+    async fn query_after_sticky(
+        &self,
+        query: DirectQuery,
+        response_tx: oneshot::Sender<QueryResult>,
+    ) {
+        if query.running
+            && let Err(error) = self.reset_sticky_task_queue(query.run_key).await
+            && !error
+                .downcast_ref::<KernelRejected>()
+                .is_some_and(|rejected| matches!(rejected.0, Reject::RunClosed(_)))
+        {
+            tracing::warn!(
+                run_key = ?query.run_key,
+                %error,
+                "could not clear stickiness after the sticky worker left a query unanswered"
+            );
+            return;
+        }
+        if response_tx.is_closed() || query.deadline <= OffsetDateTime::now_utc() {
+            return;
+        }
+        self.push_query(query, response_tx);
+    }
+
+    /// Queue `query` on the run's normal queue, for any of its workers, with
+    /// the run's whole history.
+    fn push_query(&self, query: DirectQuery, response_tx: oneshot::Sender<QueryResult>) {
+        let id = (
+            query.queue.namespace_id,
+            query.queue.task_queue.0.clone(),
+            TaskKind::Workflow,
+        );
         self.matching.push_query(
             &id,
             QueryTask {
-                run_key: state.run_key,
-                query_type,
-                query_args,
-                queue,
+                run_key: query.run_key,
+                query_type: query.query_type,
+                query_args: query.query_args,
+                origin: WorkerTaskOrigin::from_queue_key(
+                    &query.queue,
+                    query.queue.task_queue.clone(),
+                    WorkerTaskClass::Query,
+                ),
+                queue: query.queue,
                 sticky_preferred: None,
                 sticky_queue: None,
                 sticky_deadline: None,
-                deadline,
+                deadline: query.deadline,
                 response_tx,
-                origin,
             },
         );
     }
@@ -2617,20 +2910,44 @@ impl FastPath {
         Ok(state)
     }
 
-    /// `ResetStickyTaskQueue`. The fast path strips sticky affinity from every
-    /// completion (module documentation), so a run never holds a sticky queue
-    /// and there is nothing to clear: this only answers as v1.31.0 does, success
-    /// for a running run and `ErrWorkflowCompleted` (the kernel's `RunClosed`)
-    /// for a closed one. v1.31.0 writes nothing either: its clear is a no-op
-    /// update that persists nothing (`resetstickytaskqueue/api.go:35-43 @ v1.31.0`).
+    /// Unload a shutting-down worker's sticky queue (`ShutdownWorker`'s
+    /// `ForceUnloadTaskQueuePartition`, `workflow_handler.go:3024-3038` @
+    /// v1.31.0). No run changes: its runs stay sticky, and their next tasks find
+    /// no worker on the queue and go to the normal one, which clears the
+    /// stickiness when a worker starts them there.
+    pub fn unload_sticky_task_queue(&self, namespace_id: NamespaceId, sticky_queue: &str) {
+        self.matching
+            .unload(&(namespace_id, sticky_queue.to_owned(), TaskKind::Workflow));
+    }
+
+    /// `ResetStickyTaskQueue`: clear an open run's stickiness, and answer
+    /// `ErrWorkflowCompleted` (the kernel's `RunClosed`) for a closed one
+    /// (`resetstickytaskqueue/api.go:35-43` @ v1.31.0). A task already on the
+    /// sticky queue stays there with its deadline: the sticky worker's poll is
+    /// refused it (`start_polled_workflow_task`), and its schedule-to-start
+    /// timeout moves it to the normal queue.
+    ///
+    /// v1.31.0 clears the stickiness in its cached copy of the run and writes it
+    /// with the run's next change (a no-op update); the fast path writes it
+    /// now, through the kernel's `ResetSticky`. A run that is not sticky is not
+    /// written at all.
     pub async fn reset_sticky_task_queue(&self, run_key: RunKey) -> Result<()> {
         let key = self.key_of(run_key)?;
         let status = self
-            .read(&key, |c| Ok(c.state()?.map(|s| (s.is_open(), s.status))))
+            .read(&key, |c| {
+                Ok(c.state()?
+                    .map(|s| (s.is_open(), s.status, sticky_of(&s).is_some())))
+            })
             .await?;
         match status {
-            Some((true, _)) => Ok(()),
-            Some((false, status)) => Err(KernelRejected(Reject::RunClosed(status)).into()),
+            Some((true, _, false)) => Ok(()),
+            Some((true, _, true)) => {
+                let reset = Command::ResetSticky(ResetStickyRequest {
+                    now: OffsetDateTime::now_utc(),
+                });
+                self.apply(&key, reset).await.map(drop)
+            }
+            Some((false, status, _)) => Err(KernelRejected(Reject::RunClosed(status)).into()),
             None => Err(anyhow!("fast-path run {run_key:?} has no state")),
         }
     }
@@ -3593,9 +3910,24 @@ fn inline_workflow_task(
     Ok(Some(started))
 }
 
-/// The runtime's `started_workflow_task` (`runtime/workflow_task.rs`), not a
-/// sticky match: the fast path strips sticky affinity, so only an inline task
-/// ([`inline_workflow_task`]) is one.
+/// The run's sticky affinity, when it has one: a worker's sticky queue its next
+/// task goes to (`IsStickyTaskQueueSet` @ v1.31.0, an empty name being none).
+fn sticky_of(state: &WorkflowState) -> Option<&StickyAffinity> {
+    state
+        .sticky
+        .as_ref()
+        .filter(|sticky| !sticky.sticky_queue.0.is_empty())
+}
+
+/// The runtime's `started_workflow_task` (`runtime/workflow_task.rs`).
+///
+/// A task is a sticky match when the run is still sticky once it has started:
+/// v1.31.0 answers `StickyExecutionEnabled` from the run after the start, and
+/// sends a sticky task only the history after the previous started event
+/// (`recordworkflowtaskstarted/api.go:272-278,418` @ v1.31.0). A start from any
+/// queue but the sticky one clears the stickiness in the kernel, so a task the
+/// normal queue delivers always carries the whole history. An inline task is
+/// a sticky match whatever the run holds ([`inline_workflow_task`]).
 fn started_workflow_task(
     state: &WorkflowState,
     worker_identity: WorkerIdentity,
@@ -3620,7 +3952,7 @@ fn started_workflow_task(
         task_queue: state.task_queue.clone(),
         previous_started_event_id: state.previous_started_event_id,
         last_event_id_at_start: state.last_event_id,
-        is_sticky_match: false,
+        is_sticky_match: sticky_of(state).is_some(),
         scheduled_time: pending.scheduled_at,
         started_time: started_at,
         workflow_task_timeout: state.workflow_task_timeout,

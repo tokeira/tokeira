@@ -865,6 +865,20 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
     /// Absorb already-unversioned ready work into a promoted deployment queue.
     async fn absorb_unversioned_backlog(&self, _queue: &tokeira_types::QueueKey) {}
 
+    /// Unload a shutting-down worker's sticky workflow queue, as v1.31.0's
+    /// `ShutdownWorker` does (`ForceUnloadTaskQueuePartition`,
+    /// `service/frontend/workflow_handler.go:3024-3038` @ v1.31.0): the queue
+    /// forgets its pollers, so the worker's runs' next tasks go to their normal
+    /// queue at once instead of waiting out their sticky schedule-to-start
+    /// timeout. The default does nothing: the edge denies the worker on the
+    /// in-memory broker itself, which covers a runtime matching through it.
+    async fn unload_sticky_task_queue(
+        &self,
+        _namespace_id: tokeira_types::NamespaceId,
+        _sticky_task_queue: tokeira_types::TaskQueueName,
+    ) {
+    }
+
     /// Apply the v1.31.0 worker-shutdown cancellation policy to outstanding
     /// matching polls. Returns whether the policy was enabled and applied.
     async fn cancel_outstanding_worker_polls(
@@ -4357,6 +4371,18 @@ impl WorkflowService {
 
     pub fn broker(&self) -> InMemoryBroker {
         self.broker.clone()
+    }
+
+    /// Unload a shutting-down worker's sticky queue in the runtime
+    /// ([`WorkflowRuntimeApi::unload_sticky_task_queue`]).
+    pub async fn unload_sticky_task_queue(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        sticky_task_queue: tokeira_types::TaskQueueName,
+    ) {
+        self.runtime
+            .unload_sticky_task_queue(namespace_id, sticky_task_queue)
+            .await;
     }
 
     /// Cancel and suppress a worker's task-queue polls when the release-pinned

@@ -928,8 +928,38 @@ frame is read (`record_data_frame` and `release_data_frame` in
 about 100 requests that arrive before the server reads them close the
 connection. The budget is a constant, with no setting. v1.31.0's server
 (grpc-go) has no such limit, so a saturated server slows its clients rather
-than dropping them. It is the existing server's edge too: a defect reported
-rather than fixed on this branch.
+than dropping them. It is the existing server's edge too.
+
+**h2 0.4.21 slows the starter instead.** h2 0.4.21 sizes the budget at half
+the connection's flow-control window, at least 25,600 bytes. The edge's servers
+keep hyper's 1 MiB connection window, as tonic sets none, so the budget is
+512 KiB: unread requests of 171 bytes or more fill the window before it runs
+out, and flow control holds the client back, as grpc-go's does. The branch
+takes 0.4.21. Rerun on the same machines and workload, no step that closed the
+connection before closed one:
+
+| Step | h2 0.4.16 | h2 0.4.21 |
+|---|---|---|
+| 600 on one core | 6,374 failed; 565 a second finished | none failed; 600 a second finished, p99 20.3 s |
+| 1,200 on two | 88,852 failed; 460 a second finished | none failed; 20,000 in flight after 58 s |
+| 2,000 on four | 95,028 failed; 1,208 a second finished | none failed; 20,000 in flight after 64 s |
+| 2,400 on four | 200,292 failed; 731 a second finished | none failed; 20,000 in flight after 7 s |
+
+The 1,200 step ran this branch twice, built against each h2; the other 0.4.16
+figures are the ladder above. Past the ceiling, latency now grows until the
+starter has its 20,000 workflows in flight and stops offering more, as it
+would against v1.31.0.
+
+Two limits remain. Unread requests under 171 bytes still exhaust the budget
+before the window: past about 2,000 of the smallest, or 6,000 of 170 bytes, a
+client loses its connection, and hyper offers no setting for the budget
+(`crates/tokeira-engine/src/connection.rs`, whose tests hold such bursts
+unread on one connection). And an adaptive window, the shape grpc-go uses,
+makes that worse on a new connection: it starts the window at 64 KiB and the
+budget at 32 KiB, and 200 small requests held unread closed the connection.
+On the 1,200 step an adaptive build closed nothing either, as the starter's
+unread requests are mostly starts, large enough to fill the window first; the
+branch keeps the fixed window.
 
 #### Graviton5 at 8, 16 and 32 cores
 
@@ -987,7 +1017,8 @@ cores the writer wrote 43,500 records a second, 3% short of the rate offered.
 Going further needs both: more than one append stream (several appends in
 flight, or several logs, each with its own writer, over a share of the runs),
 so a durable step stops lengthening with load, and the edge's h2 fix, so a
-busy engine slows its clients instead of dropping them. Fewer bytes a record
+busy engine slows its clients instead of dropping them (h2 0.4.21, under
+*More cores*; these runs used 0.4.16). Fewer bytes a record
 would shorten appends in proportion. None was tried.
 
 **DSQL per workflow.** Over the whole eight-core ladder, the cluster counted
@@ -1006,7 +1037,7 @@ over the ladder and 0.009 at 5,600, against 0.09 on four Graviton3 cores. At
 | 2. Conformant | Not held | The functional corpus's in-scope suites ran on both paths. Each fast-path failure that is not a refusal of an out-of-scope feature is one of the open deviations. Beside the corpus: the SDK worker completes every stage 1 operation; the one-activity and stage 1 histories match v1.31.0's event for event; the Temporal CLI reads them back; the SDK's queries-and-updates check passes on both paths with matching histories; out-of-scope calls are refused (`Unimplemented`, `Unsupported`), and a refused transition commits nothing. Four deviations remain open, listed under *Conformance with v1.31.0*. |
 | 3. One write per batch | Held | At every rate, appends, statements and round trips were the same number: one `INSERT` per batch. No read on the hot path: no resolution read in any run, the only read being replay's at start. The cluster's transactions tracked the appends. Idle: an hour with a worker connected made no store operation. Visibility is written outside the log (*Visibility*), in transactions that many runs share: a short workflow's images cost about 0.12 DPU (*Visibility on DSQL*). |
 | 4. Faster per step | Held | The fast path's durable step averaged 10.8 to 12.5 ms at every rate up to 500, waiting for the append in flight included. The existing backend's successful commit averaged 21.3 to 31.4 ms. A workflow's durable writes: 7 records in 7 or fewer appends, against 12 commits and 2 conflicts. Same machine, same cluster. |
-| 5. A known ceiling | Held | The fast path: about 600 workflows a second on a c7g.medium (1 Graviton vCPU, 2 GiB), limited by CPU; the log was not the limit. Past it, nothing refuses work, and latency grows without bound. With the existing storage on DSQL as well, that engine's own background work lowers it to about 500, and the visibility writer's few points of the core to between 400 and 500. With `tokeirad`'s default connection pool, the writer kept lists current at every rate the engine held (*Visibility on DSQL*). More cores raise it, still limited by CPU: on Graviton3 cores, about 565 a second on one, 1,000 to 1,100 on two and 1,800 to 1,900 on four, with CPU per workflow rising from 1.75 to 2.10 ms; on four cores the shared writer kept lists current at 1,600 (*More cores*). On Graviton5 cores, CPU per workflow halves, and 8, 16 and 32 cores all stop at about 6,000 a second with no more than 7.4 cores busy: there the log's one writer carries 42,000 records (38 MB) a second in ever larger batches, each durable step waits 38 ms on an append, and past it the engine closes starter connections (*Graviton5 at 8, 16 and 32 cores*). Past it, h2 closes the busiest client's connection. The existing backend: about 75 a second, limited by its DSQL connection pool. |
+| 5. A known ceiling | Held | The fast path: about 600 workflows a second on a c7g.medium (1 Graviton vCPU, 2 GiB), limited by CPU; the log was not the limit. Past it, nothing refuses work, and latency grows without bound. With the existing storage on DSQL as well, that engine's own background work lowers it to about 500, and the visibility writer's few points of the core to between 400 and 500. With `tokeirad`'s default connection pool, the writer kept lists current at every rate the engine held (*Visibility on DSQL*). More cores raise it, still limited by CPU: on Graviton3 cores, about 565 a second on one, 1,000 to 1,100 on two and 1,800 to 1,900 on four, with CPU per workflow rising from 1.75 to 2.10 ms; on four cores the shared writer kept lists current at 1,600 (*More cores*). On Graviton5 cores, CPU per workflow halves, and 8, 16 and 32 cores all stop at about 6,000 a second with no more than 7.4 cores busy: there the log's one writer carries 42,000 records (38 MB) a second in ever larger batches, each durable step waits 38 ms on an append, and past it the engine closed starter connections under h2 0.4.16 (*Graviton5 at 8, 16 and 32 cores*); under 0.4.21 it slows them instead (*More cores*). The existing backend: about 75 a second, limited by its DSQL connection pool. |
 | 6. Bounded memory | Held, as measured | 7.3 KiB per open run, from 5,000 held open (the existing backend: 9.9 KiB). Not bounded over time: closed runs stay in memory at about 6.3 KiB each, because eviction is outside the spike. |
 | 7. Fenced | Held | Over the in-memory log, a second process stops the first and no segment is written twice (`tests/durable.rs`). On DSQL, two engines on one log, both ways round: a newcomer that wrote behind a busy engine stopped, and an engine that woke on a log taken over stopped. The survivor ran on without error. |
 
@@ -1102,8 +1133,11 @@ over the ladder and 0.009 at 5,600, against 0.09 on four Graviton3 cores. At
      42,000 records a second and each durable step waits 38 ms on an append,
      whatever the cores (*Graviton5 at 8, 16 and 32 cores*).
    - **Three edge fixes.** `TCP_NODELAY` (*The network stall*), the history
-     long poll's lost notify, and h2's data-frame budget, which closes a busy
-     client's connection rather than slowing it (*More cores*).
+     long poll's lost notify, and h2's data-frame budget, which closed a busy
+     client's connection rather than slowing it (*More cores*). h2 0.4.21
+     sizes that budget at half the 1 MiB connection window, and the starter
+     is now slowed at every step that lost its connection; unread requests
+     under 171 bytes can still exhaust it.
 9. **What the control plane spike taught.**
    - Applied:
      - **A fence must be a write.** That spike found that a fence which only
@@ -1232,15 +1266,22 @@ large fan-outs, and Nexus with callbacks costs the most.
 
 ## The edge bridge
 
-The edge changes in two places. Its `WorkflowRuntimeApi` gains
+The edge changes in three places. Its `WorkflowRuntimeApi` gains
 `unload_sticky_task_queue`, which `ShutdownWorker` calls after denying the worker
 on the in-memory broker, so a runtime with matching of its own can unload the
-worker's sticky queue there; the trait's default does nothing. And its two
-poller-scaling questions are told when the poll began and how many worker
-identities polled the queue within the poller history window
-(`PollerRegistry::recent_count`), two of the inputs v1.31.0's decision reads
+worker's sticky queue there; the trait's default does nothing. Its two
+poller-scaling questions are told what the poll's match recorded, when the poll
+began, how many worker identities polled the queue within the poller history
+window (`PollerRegistry::recent_count`), and, for a workflow poll, whether the
+queue is a worker's sticky queue: the inputs v1.31.0's decision reads
 (`makePollerScalingDecisionImpl`, `physical_task_queue_manager.go:848-895` @
-v1.31.0). The existing runtime ignores both and answers as it did. `tokeirad`
+v1.31.0). The edge scopes a slot around each poll
+(`tokeira_runtime::scope_poll_match`), and whichever matching serves the poll,
+the fast path's or the existing runtime's brokers, records its match there.
+Both make the decision with `tokeira_runtime::poller_scaling`. And a third
+question, `task_queue_rates_by_priority`, gives `DescribeTaskQueue` and
+`DescribeWorkerDeploymentVersion` a queue's add and dispatch rates by priority
+key, which the two runtimes count for the decision. `tokeirad`
 built with `--features fastpath` hands the edge two routers in place of the
 runtime and repository it would otherwise get:
 
@@ -1404,9 +1445,12 @@ run that is not sticky.
   Only a task no poll was waiting for is backlog, as v1.31.0 writes to its
   backlog only a task it cannot hand to a waiting poll (`MatchTaskImmediately`,
   `matcher_data.go:362-384` @ v1.31.0), and it stays backlog until its start
-  ends. `DescribeTaskQueue` reports that backlog's count and age. The edge asks
-  for the decision after the start, from the task that ran the poll, and the
-  fast path finds the match by that task. The poller count comes from the
+  ends. `DescribeTaskQueue` reports that backlog's count and age, and the
+  queue's add and dispatch rates, under the default priority key because the
+  fast path carries no task priority. A take records its match in the slot the
+  edge scopes around the poll, and the edge asks for the decision after the
+  start; the backlog task the poll took still counts for it, as v1.31.0 keeps
+  that task until its start ends. The poller count comes from the
   edge's poller registry, which counts the identities seen within the
   five-minute window; v1.31.0's cache also counts an identity silent for
   longer until the queue next lists its pollers. In the corpus,

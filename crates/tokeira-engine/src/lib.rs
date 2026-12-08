@@ -7405,7 +7405,13 @@ mod tests {
         .await?;
         let mut started = Vec::new();
         let mut shards = std::collections::BTreeSet::new();
-        for index in 0..8 {
+        // The namespace ID is random, so eight runs alone land on one shard in
+        // about 1 test of 128. Seed until they span both shards.
+        for index in 0.. {
+            if started.len() >= 8 && shards.len() == 2 {
+                break;
+            }
+            assert!(index < 64, "64 seeded runs all landed on one shard");
             let request = boot_start_request(namespace_id, index);
             shards.insert(tokeira_types::execution_home_bundle(
                 namespace_id.0.as_bytes(),

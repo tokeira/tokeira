@@ -11,13 +11,17 @@ use std::{
 
 use async_trait::async_trait;
 
+use prost::Message as _;
 use time::{Duration, OffsetDateTime};
+use tokeira_chasm::ChasmNode;
 use tokeira_edge::{EdgeError, HistoryWaitRegistry, workflow_service::WorkflowRuntimeApi};
 use tokeira_fastpath::{
     FaultPlan, MemoryLog,
     backend::{FastPath, FastPathConfig, NexusDeps},
+    record::{FrameDecoder, Record, RecordData, apply, encode_frame},
     route::{FastPathRuntime, RoutedRunRepository},
     visibility::{VisibilityConfig, VisibilityPass},
+    workflow::WorkflowData,
 };
 use tokeira_kernel::{
     CallbackSpec, CallbackState, CancelRequest, CompletionCallback, ContinueAsNewAdvicePolicy,
@@ -45,7 +49,9 @@ use tokeira_runtime::{
     UpdateLifecycleSnapshot, UpdateLifecycleStage, UpdateOutcome, UpdateWaitPolicy,
     WorkflowActivation, WorkflowClosing, WorkflowNotReady,
 };
-use tokeira_storage::{InMemoryStore, RunRepository};
+use tokeira_storage::{
+    ChasmNodeRepository, InMemoryChasmNodeStore, InMemoryStore, NodePersistOutcome, RunRepository,
+};
 use tokeira_types::{
     ActivityTaskToken, ExecutionRef, ExecutionStatus, Memo, NamespaceId, Payload, Payloads,
     QueueKey, RequestContext, RequestId, RetryPolicy, RunId, RunKey, SearchAttrValue,
@@ -3481,4 +3487,242 @@ async fn a_failed_apply_is_retried_without_holding_up_other_runs() {
         .unwrap();
     assert_eq!(fast.write_visibility().await, pass(1, 0, 0));
     assert_eq!(list(&store, Some("LateKeyword = 'x'")).await.len(), 1);
+}
+
+/// `schedule_activity` with the activity id `a{n}`.
+fn schedule_activity_n(n: usize) -> WorkflowCommand {
+    let mut command = schedule_activity();
+    if let WorkflowCommand::ScheduleActivity { activity_id, .. } = &mut command {
+        *activity_id = format!("a{n}");
+    }
+    command
+}
+
+/// One record's bytes: as written, as it would be written with every node whole,
+/// and with each node whole but its append-only lists cut to their new entries.
+#[derive(Debug, Default)]
+struct RecordBytes {
+    written: usize,
+    whole: usize,
+    field_delta: usize,
+    history: usize,
+    principals: usize,
+    state: usize,
+}
+
+fn only_history(data: &WorkflowData) -> WorkflowData {
+    WorkflowData {
+        history: data.history.clone(),
+        ..WorkflowData::default()
+    }
+}
+
+fn only_principals(data: &WorkflowData) -> WorkflowData {
+    WorkflowData {
+        principals: data.principals.clone(),
+        ..WorkflowData::default()
+    }
+}
+
+/// Each record's bytes and its frame. Rebuilds every shared write's data from
+/// the node's data before it, so it reads a single run's log from the start.
+fn record_bytes(records: &[Record]) -> Vec<(RecordBytes, Vec<u8>)> {
+    let mut previous: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut out = Vec::new();
+    for record in records {
+        let frame = encode_frame(record).unwrap();
+        let mut bytes = RecordBytes {
+            written: frame.len(),
+            ..RecordBytes::default()
+        };
+        let mut whole = record.clone();
+        let mut cut_fields = 0;
+        if let Record::PersistDirty { writes, .. } | Record::PersistNewExecution { writes, .. } =
+            &mut whole
+        {
+            for write in writes {
+                let data = match &write.data {
+                    RecordData::None => continue,
+                    RecordData::Full(data) => data.clone(),
+                    RecordData::Shared { keep, tail, .. } => {
+                        let mut data = previous[&write.encoded_path][..*keep as usize].to_vec();
+                        data.extend_from_slice(tail);
+                        data
+                    }
+                };
+                write.data = RecordData::Full(data.clone());
+                let before = previous.insert(write.encoded_path.clone(), data.clone());
+                let Ok(now) = WorkflowData::decode(data.as_slice()) else {
+                    continue;
+                };
+                bytes.history += only_history(&now).encoded_len();
+                bytes.principals += only_principals(&now).encoded_len();
+                bytes.state += now.state.len();
+                let then = before
+                    .as_deref()
+                    .and_then(|before| WorkflowData::decode(before).ok())
+                    .unwrap_or_default();
+                let mut changed = now.clone();
+                changed.history = now.history[then.history.len().min(now.history.len())..].to_vec();
+                changed.principals =
+                    now.principals[then.principals.len().min(now.principals.len())..].to_vec();
+                cut_fields += data.len() - changed.encoded_len();
+            }
+        }
+        bytes.whole = encode_frame(&whole).unwrap().len();
+        bytes.field_delta = bytes.whole - cut_fields;
+        out.push((bytes, frame));
+    }
+    out
+}
+
+/// Run one workflow of `activities` sequential activities to completion.
+async fn run_sequential_activities(fast: &Arc<FastPath>, activities: usize) {
+    let runtime = FastPathRuntime::new(fast.clone());
+    let now = OffsetDateTime::now_utc();
+    fast.start(start_request(now)).await.unwrap();
+    for n in 0..activities {
+        assert!(matches!(
+            poll(fast).await,
+            Some(WorkflowActivation::WorkflowTask(_))
+        ));
+        complete(fast, vec![schedule_activity_n(n)]).await;
+        let task = tokio::time::timeout(
+            StdDuration::from_secs(5),
+            runtime.poll_activity_task(
+                activity_queue(),
+                WorkerIdentity("worker".into()),
+                StdDuration::from_secs(2),
+            ),
+        )
+        .await
+        .expect("activity poll timed out")
+        .unwrap()
+        .expect("an activity task");
+        runtime
+            .complete_activity_task(
+                task.token,
+                payloads("done"),
+                Some(WorkerIdentity("worker".into())),
+                request(&format!("complete-{n}"), now),
+            )
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        poll(fast).await,
+        Some(WorkflowActivation::WorkflowTask(_))
+    ));
+    complete(fast, vec![complete_workflow()]).await;
+    assert_eq!(status(fast).await, ExecutionStatus::Completed);
+}
+
+fn log_records(log: &MemoryLog) -> Vec<Record> {
+    let mut decoder = FrameDecoder::default();
+    let mut records = Vec::new();
+    for (_, segment) in log.snapshot() {
+        records.extend(decoder.push(&segment).unwrap());
+    }
+    assert_eq!(decoder.pending(), 0);
+    records
+}
+
+async fn every_node(store: &dyn ChasmNodeRepository) -> Vec<(String, Vec<(Vec<u8>, ChasmNode)>)> {
+    let mut out = Vec::new();
+    for (key, _) in store.scan_executions().await.unwrap() {
+        out.push((
+            format!("{key:?}"),
+            store.load_execution(&key).await.unwrap(),
+        ));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+// Records carry only what each transition adds to the workflow's data, and
+// applying the log from the start rebuilds exactly the memory the run left.
+#[tokio::test]
+async fn records_carry_new_history_and_replay_rebuilds_memory() {
+    let log = Arc::new(MemoryLog::new());
+    let fast = open_on(log.clone(), BufferedQueryRegistry::default()).await;
+    run_sequential_activities(&fast, 5).await;
+
+    let records = log_records(&log);
+    let shared = records
+        .iter()
+        .flat_map(|record| match record {
+            Record::PersistDirty { writes, .. } | Record::PersistNewExecution { writes, .. } => {
+                writes.as_slice()
+            }
+            _ => &[],
+        })
+        .filter(|write| matches!(write.data, RecordData::Shared { .. }))
+        .count();
+    assert!(shared > 0, "no record carried a shared write");
+    let (written, whole) = record_bytes(&records)
+        .iter()
+        .fold((0, 0), |(w, h), (bytes, _)| {
+            (w + bytes.written, h + bytes.whole)
+        });
+    assert!(
+        written * 2 < whole,
+        "five activities wrote {written} of {whole} bytes"
+    );
+
+    let replayed = InMemoryChasmNodeStore::new();
+    for record in records {
+        assert_eq!(
+            apply(&replayed, record).await.unwrap(),
+            NodePersistOutcome::Applied
+        );
+    }
+    assert_eq!(
+        every_node(&replayed).await,
+        every_node(fast.store().memory()).await
+    );
+}
+
+// A measurement, not a check: the bytes each record of a run of 1, 5 and 20
+// sequential activities writes, what it would write with every node whole, and
+// with each node's append-only lists cut to their new entries instead. Run with
+// `--ignored --nocapture`; with `FASTPATH_RECORD_DUMP` set to a directory, each
+// record's frame is kept there for compression tests.
+#[tokio::test]
+#[ignore = "measurement: prints the bytes of each record"]
+// The table is the measurement's output; it runs only when asked for.
+#[allow(clippy::print_stdout)]
+async fn record_bytes_by_run_length() {
+    let dump = std::env::var_os("FASTPATH_RECORD_DUMP").map(std::path::PathBuf::from);
+    for activities in [1_usize, 5, 20] {
+        let log = Arc::new(MemoryLog::new());
+        let fast = open_on(log.clone(), BufferedQueryRegistry::default()).await;
+        run_sequential_activities(&fast, activities).await;
+        let events = fast.history(ids().3, 0, usize::MAX).await.unwrap().len();
+        let records = log_records(&log);
+        println!(
+            "activities={activities} events={events} records={}",
+            records.len()
+        );
+        println!("  i written  whole history principals state field_delta");
+        let (mut written, mut whole, mut fields) = (0, 0, 0);
+        for (i, (bytes, frame)) in record_bytes(&records).iter().enumerate() {
+            println!(
+                "{i:3} {:7} {:6} {:7} {:10} {:5} {:11}",
+                bytes.written,
+                bytes.whole,
+                bytes.history,
+                bytes.principals,
+                bytes.state,
+                bytes.field_delta
+            );
+            written += bytes.written;
+            whole += bytes.whole;
+            fields += bytes.field_delta;
+            if let Some(dir) = &dump {
+                std::fs::write(dir.join(format!("{activities:02}-{i:03}-frame.bin")), frame)
+                    .unwrap();
+            }
+        }
+        println!("  total written={written} whole={whole} field_delta={fields}");
+    }
 }

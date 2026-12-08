@@ -29,7 +29,7 @@ already-clean suites `TestWorkflowTypeEncodingSuite`, `TestPrematureEosTestSuite
 
 This spec is a fidelity delta on top of implemented features. It adds no crate, no
 dependency, and no kernel transition kind. Where a change needs a new kernel command
-field (continue-as-new backoff) or a new kernel-visible flag (manual schedule
+(the continue-as-new backoff envelope) or a new kernel-visible flag (manual schedule
 actions live in the runtime, not the kernel), the design says so explicitly.
 
 ### Sibling work this spec depends on or defers to
@@ -146,10 +146,14 @@ Sanctioned exceptions, each returning exactly what `1.32.0` returns:
   (`runtime/mod.rs:360-383, 447-460`) carry only `run_id`; the edge emits empty
   strings (`crates/tokeira-edge/src/grpc/translate.rs:3257-3264, 4762-4769`,
   `grpc/errors.rs:282-289`).
-- **Continue-as-new backoff dropped.** `WorkflowCommand::ContinueAsNew`
-  (`crates/tokeira-kernel/src/command.rs:1925-1945`) has no backoff field; the edge
-  drops `backoff_start_interval` (`grpc/translate.rs:4969-5000`); the kernel computes
-  the successor delay with `None` (`kernel.rs:5399-5410`).
+- **Continue-as-new backoff.** A command that carries `backoff_start_interval` reaches
+  the kernel as `WorkflowCommand::ContinueAsNewWithBackoff`, a separate command that
+  wraps `ContinueAsNew` so the existing command's encoding is unchanged
+  (`crates/tokeira-kernel/src/command.rs:2469-2479`, `grpc/translate.rs:5843-5849`).
+  The kernel records the delay in the close event as sent (`kernel.rs:5690-5693,
+  6194-6199`). The runtime holds the successor's first workflow task to the minimum
+  interval between runs (`crates/tokeira-runtime/src/successor.rs:370-384`) through
+  the pure `continue_as_new_successor_backoff` (`kernel.rs:232-272`).
 - **Updates.** `history.maxTotalUpdates` is read only for the suggest-continue-as-new
   threshold (`runtime/workflow_task.rs:104-117`); `execute_multi_operation`
   (`crates/tokeira-edge/src/workflow_service.rs:6555-6670`) maps a Closing_Abort to
@@ -279,13 +283,18 @@ restarts behave like `1.32.0`.
    (`historybuilder/event_factory.go:491 @ v1.32.0`; `tests/continue_as_new_test.go:559`).
 2. WHEN the successor run starts, THE successor's `first_workflow_task_backoff` SHALL
    equal the command backoff, raised to `min_interval − lifetime` only when
-   `lifetime + backoff < history.workflowIdReuseMinimalInterval`
-   (`mutable_state_impl.go:2786, 2868-2894`; `tests/continue_as_new_test.go:580`).
+   `lifetime + backoff < history.workflowIdReuseMinimalInterval`. The lifetime is the
+   time since the closing run's execution time (its start plus its first workflow
+   task's delay), or since its start while the execution time is still ahead, and is
+   never negative (`mutable_state_impl.go:2786, 2868-2894`;
+   `tests/continue_as_new_test.go:580`).
 3. WHEN the successor's first workflow task is scheduled, THE scheduled time SHALL be
    at least the backoff after the run start (`:592-594`).
-4. THE kernel `WorkflowCommand::ContinueAsNew` SHALL gain a
-   `backoff_start_interval: Option<Duration>` field, threaded from the edge; the
-   existing minimum-interval arithmetic SHALL be preserved.
+4. THE kernel SHALL receive the backoff as `WorkflowCommand::ContinueAsNewWithBackoff`,
+   a separate command that wraps `ContinueAsNew` and leaves its encoding unchanged;
+   the edge SHALL send it only when the command carries a backoff. The
+   minimum-interval arithmetic SHALL stay in pure kernel functions that the runtime
+   calls when it builds the successor.
 
 ### Requirement 3: Update-with-start admission and retry
 

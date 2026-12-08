@@ -34,14 +34,16 @@ here. Each phase below is one Codex slice.
   that become `Wired` are conformance-only overrides.
 - Implementing update completion callbacks, signal-with-start from a workflow, or
   worker-command activity cancellation.
-- Changing the kernel beyond one optional field on `WorkflowCommand::ContinueAsNew`.
+- Changing the kernel beyond the continue-as-new backoff: the
+  `WorkflowCommand::ContinueAsNewWithBackoff` envelope and the pure functions that
+  compute the successor's minimum delay.
 - The `TestHTTPAPIHeaders` assertion (expected until the claim flips).
 
 ## Architecture
 
 Every change sits on an existing request path. The diagram marks where each
 requirement lands; nothing new crosses the kernel boundary except the continue-as-new
-backoff field.
+backoff envelope.
 
 ```mermaid
 flowchart LR
@@ -69,7 +71,7 @@ flowchart LR
     end
     RT --> K
     subgraph K["tokeira-kernel (pure)"]
-        K2["R2 ContinueAsNew.backoff_start_interval"]
+        K2["R2 ContinueAsNewWithBackoff"]
     end
     RT --> P["tokeira-projection filter (R14)"]
 ```
@@ -98,17 +100,24 @@ pub enum StartWorkflowResult {
 }
 ```
 
-**A2. Continue-as-new backoff (Req 2).** `crates/tokeira-kernel/src/command.rs`
-`WorkflowCommand::ContinueAsNew` gains `backoff_start_interval: Option<Duration>`
-(serde default, appended last). The edge fills it from
-`ContinueAsNewWorkflowExecutionCommandAttributes.backoff_start_interval`
-(`grpc/translate.rs` command translation). The kernel records the requested value
-unchanged in the continued-as-new event
-(`service/history/historybuilder/event_factory.go:476-499 @ v1.32.0`). When creating
-that event's successor, the runtime lane calls the existing pure
-`continue_as_new_min_backoff` helper with the requested value and the predecessor's
-execution lifetime. Its result becomes the successor's `workflow_start_delay`
+**A2. Continue-as-new backoff (Req 2).** When
+`ContinueAsNewWorkflowExecutionCommandAttributes.backoff_start_interval` is set, the
+edge sends `WorkflowCommand::ContinueAsNewWithBackoff { command, backoff }`
+(`crates/tokeira-kernel/src/command.rs`), a separate command that wraps the
+unchanged `ContinueAsNew`, so the existing command's positional encoding stays as
+it was; without a backoff the edge sends `ContinueAsNew` alone. The kernel unwraps
+the envelope and records the requested value unchanged in the continued-as-new
+event (`service/history/historybuilder/event_factory.go:476-499 @ v1.32.0`). When
+creating that event's successor, the runtime lane calls the pure kernel function
+`continue_as_new_successor_backoff`. It measures the closing run's lifetime as
+`1.32.0` does: from its execution time (the start plus the first workflow task's
+delay) once that has passed, and from its start while the execution time is still
+ahead, never negative (`continue_as_new_lifetime`). It then applies
+`continue_as_new_min_backoff` to the requested value. The result becomes the
+successor's `workflow_start_delay`
 (`service/history/workflow/mutable_state_impl.go:2778-2794, 2868-2894 @ v1.32.0`).
+Retry and cron successors go through the same function with the delay selected for
+them.
 
 **A3. Update-with-start (Req 3).** Runtime update admission (`crates/tokeira-runtime`
 update registry) gains a per-run counter `admitted + completed` distinct update ids
@@ -235,7 +244,7 @@ basics after the fork's synchronized read; Ledger rows.
 | Type | Change | Contract source |
 |---|---|---|
 | `StartWorkflowResult`, `SignalWithStartResult` (runtime) | `+ first_execution_run_id: RunId`; `Rejected` also `+ start_request_id: String` | `WorkflowExecutionStartedEventAttributes.first_execution_run_id`; `WorkflowExecutionAlreadyStartedFailure` |
-| `WorkflowCommand::ContinueAsNew` (kernel) | `+ backoff_start_interval: Option<Duration>` (serde default, last) | `ContinueAsNewWorkflowExecutionCommandAttributes.backoff_start_interval` |
+| `WorkflowCommand::ContinueAsNewWithBackoff` (kernel) | `{ command: Box<WorkflowCommand>, backoff: Duration }`, wrapping `ContinueAsNew` only | `ContinueAsNewWorkflowExecutionCommandAttributes.backoff_start_interval` |
 | Update registry entry (runtime) | `+ distinct_update_count` per run | `history.maxTotalUpdates` |
 | Request-id info (runtime) | signal entries `{event_type: SIGNALED, event_id: Option, buffered: bool}` behind the override | `WorkflowExtendedInfo.request_id_infos` |
 | `ScheduleDueAction` (runtime) | `+ manual: bool` | `workflow.go:750-753` |
@@ -276,7 +285,9 @@ run's Chain_Head, and the failure carries the run's start request id.
 
 *For any* command backoff `b ≥ 0`, lifetime `l ≥ 0`, and minimum interval `m`, the
 continued-as-new event carries `b`, and the successor's first-task backoff equals
-`max(b, m − l)` when `l + b < m` and `b` otherwise.
+`max(b, m − l)` when `l + b < m` and `b` otherwise. *For any* closing time `now`,
+start `s` and execution time `e`, the lifetime `l` is `now − e` when `now ≥ e` and
+`max(0, now − s)` otherwise.
 
 **Validates: Requirements 2.1, 2.2, 2.3**
 

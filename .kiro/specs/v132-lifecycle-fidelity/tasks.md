@@ -21,10 +21,11 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       reference model = event 1 of the resolved run.
     - Tag: `// Feature: v132-lifecycle-fidelity, Property 1: chain head propagates to every start-path outcome`
     - _Requirements: 1.1–1.6_
-  - [x] 1.4 Continue-as-new backoff field
-    - `WorkflowCommand::ContinueAsNew.backoff_start_interval` (serde default, last);
-      edge fills it; kernel preserves it in the close event; runtime calls the pure
-      `continue_as_new_min_backoff` helper when constructing the successor delay.
+  - [x] 1.4 Continue-as-new backoff envelope
+    - `WorkflowCommand::ContinueAsNewWithBackoff` wraps `ContinueAsNew` when the
+      command carries a backoff; edge sends it; kernel preserves the backoff in the
+      close event; runtime calls the pure `continue_as_new_successor_backoff` when
+      constructing the successor delay.
     - _Requirements: 2.1, 2.2, 2.3, 2.4_
   - [x] 1.5 Property test: Property 2 — continue-as-new backoff arithmetic
     - Tag: `// Feature: v132-lifecycle-fidelity, Property 2: continue-as-new backoff arithmetic`
@@ -200,7 +201,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
 ## Notes
 
 - Slices: Phase A = tasks 1.x; Phase B = 2.x; Phase C = 3.x plus 5.3; Phase D+E =
-  4.x plus 5.1, 5.2, 5.4, 5.5. Phase A carries the only kernel change (1.4).
+  4.x plus 5.1, 5.2, 5.4, 5.5. The kernel changes only for the continue-as-new
+  backoff: the envelope in Phase A (1.4) and the pure lifetime function the Phase B
+  review correction adds beside it.
 - Task 3.7's successor tracking depends on the pause override (Phase B) only for the
   pause-interaction suites; the describe fidelity itself does not.
 - The `TestHTTPAPIHeaders` leaf is not a D6 defect; it is re-verified at the claim
@@ -281,3 +284,15 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   `frontend.WorkflowPauseEnabled` became a conformance-only override owned by this
   spec in the same change; the backlinks row was already in place from Phase A.
   `check-temporal` is clean.
+- Continue-as-new lifetime (review correction). `1.32.0` measures the closing run's
+  lifetime from its execution time once that has passed and from its start while the
+  execution time is still ahead, never negative
+  (`service/history/workflow/mutable_state_impl.go:2872-2879 @ v1.32.0`). The
+  runtime measured only from the execution time, so a run closing before its delayed
+  first task held its successor for the whole minimum interval. The kernel's pure
+  `continue_as_new_lifetime` and `continue_as_new_successor_backoff` now carry the
+  rule for the continue-as-new, retry and cron successors; Property 2 covers the
+  fallback and a runtime unit test covers the retry and cron successors.
+- The continue-as-new text in both documents states the envelope as built
+  (`WorkflowCommand::ContinueAsNewWithBackoff`, task 1.4) in place of the field the
+  first draft planned.

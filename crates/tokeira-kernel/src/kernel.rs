@@ -203,18 +203,19 @@ fn positive_start_delay(delay: Option<time::Duration>) -> Option<time::Duration>
 /// `WorkflowIdReuseMinimalInterval` default (1s). Not an override — the DEFAULT.
 const CONTINUE_AS_NEW_MIN_INTERVAL: time::Duration = time::Duration::seconds(1);
 
-/// v1.31.0 `ContinueAsNewMinBackoff` (mutable_state_impl.go:2675-2695): throttle
+/// `ContinueAsNewMinBackoff`
+/// (`service/history/workflow/mutable_state_impl.go:2868-2894 @ v1.32.0`): throttle
 /// a rapid continue-as-new so each generation lives at least
 /// `WorkflowIdReuseMinimalInterval`, preventing tight CaN loops. When the
 /// predecessor's lifetime plus the command's own backoff is under that minimum,
-/// the successor's first workflow task is delayed by `min_interval - lifetime`
-/// (so it fires ~`min_interval` after the predecessor started). A generation
-/// terminated during that window shows only `WorkflowExecutionStarted` — the
-/// WFT is pending on the delay timer, not yet scheduled
+/// the successor's first workflow task is delayed by `min_interval - lifetime`, so
+/// it fires ~`min_interval` after the moment the lifetime is measured from. A
+/// generation terminated during that window shows only `WorkflowExecutionStarted`
+/// — the WFT is pending on the delay timer, not yet scheduled
 /// (`TestChildWorkflowWithContinueAsNewParentTerminate`,
-/// `TestContinueAsNewRunExecutionTimeout`). Callers measure lifetime from the
-/// predecessor execution time (start plus first-task delay); negative ages clamp
-/// to zero. An absent backoff stays absent when no minimum delay is needed.
+/// `TestContinueAsNewRunExecutionTimeout`). Callers measure lifetime with
+/// [`continue_as_new_lifetime`]; negative ages clamp to zero. An absent backoff
+/// stays absent when no minimum delay is needed.
 pub fn continue_as_new_min_backoff(
     command_backoff: Option<time::Duration>,
     lifetime: time::Duration,
@@ -226,6 +227,48 @@ pub fn continue_as_new_min_backoff(
     } else {
         command_backoff
     }
+}
+
+/// The closing run's lifetime for [`continue_as_new_min_backoff`], measured as
+/// `1.32.0` measures it at `now`: from the execution time (the start plus the
+/// first workflow task's delay) once that has passed, and otherwise from the
+/// run's start, never negative (`ContinueAsNewMinBackoff`,
+/// `service/history/workflow/mutable_state_impl.go:2868-2878 @ v1.32.0`).
+///
+/// The fallback matters for a run that closes while its first workflow task is
+/// still delayed: measuring from the future execution time would give zero and
+/// hold the successor for the whole minimum interval, where `1.32.0` credits
+/// the time the run has already existed.
+pub fn continue_as_new_lifetime(
+    now: OffsetDateTime,
+    started_at: OffsetDateTime,
+    execution_time: OffsetDateTime,
+) -> time::Duration {
+    let execution_lifetime = now - execution_time;
+    if execution_lifetime >= time::Duration::ZERO {
+        execution_lifetime
+    } else {
+        (now - started_at).max(time::Duration::ZERO)
+    }
+}
+
+/// The successor's first-task delay for `state` closing at `now`: the minimum
+/// interval between runs applied to `command_backoff`, with the run's lifetime
+/// per [`continue_as_new_lifetime`]. The execution time is the run's start plus
+/// its recorded first-task delay, as the runtime scheduled it.
+pub fn continue_as_new_successor_backoff(
+    state: &WorkflowState,
+    now: OffsetDateTime,
+    command_backoff: Option<time::Duration>,
+) -> Option<time::Duration> {
+    let execution_time = deadline_after(
+        state.started_at,
+        state.workflow_start_delay.unwrap_or(time::Duration::ZERO),
+    );
+    continue_as_new_min_backoff(
+        command_backoff,
+        continue_as_new_lifetime(now, state.started_at, execution_time),
+    )
 }
 
 /// Pure transition engine.
@@ -6149,7 +6192,7 @@ fn apply_workflow_command(
                 "ContinueAsNewWorkflowExecutionCommandAttributes. Memo exceeds size limit.",
             )?;
             // The close event records the requested delay verbatim. The runtime
-            // applies continue_as_new_min_backoff when it constructs the successor,
+            // applies continue_as_new_successor_backoff when it constructs the successor,
             // keeping public history distinct from throttled task dispatch
             // (service/history/historybuilder/event_factory.go:491 and
             // service/history/workflow/mutable_state_impl.go:2786 @ v1.32.0).

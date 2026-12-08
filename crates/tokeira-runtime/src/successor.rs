@@ -2,13 +2,11 @@
 //! Original metadata comes from start history; the closing transition supplies
 //! the actual outcome. Frozen evaluation and start clocks survive OCC and fallback.
 
-use tokeira_kernel::deadline_after;
-
 use anyhow::{Context as _, Result, anyhow, ensure};
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
     HistoryEvent, HistoryEventKind, Link, StartRequest, Transition, WorkflowState,
-    WorkflowVersioningInfo, continue_as_new_min_backoff,
+    WorkflowVersioningInfo, continue_as_new_successor_backoff,
 };
 use tokeira_storage::RunRepository;
 use tokeira_types::{Headers, Memo, Payloads, RunKey, SearchAttributes};
@@ -96,13 +94,10 @@ pub(crate) struct SuccessorTiming {
 }
 
 impl SuccessorTiming {
-    /// Apply the shared minimum after selection, anchored on execution rather than wall-clock start.
+    /// Apply the shared minimum between runs after selection, with the closing
+    /// run's lifetime measured as the kernel's `continue_as_new_lifetime` defines it.
     pub(crate) fn minimum_backoff(self, state: &WorkflowState) -> Option<Duration> {
-        let execution_time = deadline_after(
-            state.started_at,
-            state.workflow_start_delay.unwrap_or(Duration::ZERO),
-        );
-        continue_as_new_min_backoff(Some(self.backoff), self.now - execution_time)
+        continue_as_new_successor_backoff(state, self.now, Some(self.backoff))
     }
 }
 
@@ -374,17 +369,15 @@ fn build_continue_as_new_start(
             versioning_override: None,
             // The close event keeps the requested delay; only the successor's
             // first workflow task is held to the minimum interval between runs,
-            // measured from the closing run's execution time
+            // measured from the closing run's execution time, or from its start
+            // while that is still ahead
             // (service/history/workflow/mutable_state_impl.go:2786,2868-2894 @ v1.32.0).
             // Cron and retry successors carry a delay already selected for them.
             workflow_start_delay: if initiator == tokeira_kernel::ContinueAsNewInitiator::Workflow {
-                continue_as_new_min_backoff(
+                continue_as_new_successor_backoff(
+                    new_state,
+                    new_state.closed_at.unwrap_or(new_state.started_at),
                     backoff_start_interval,
-                    new_state.closed_at.unwrap_or(new_state.started_at)
-                        - deadline_after(
-                            new_state.started_at,
-                            new_state.workflow_start_delay.unwrap_or(Duration::ZERO),
-                        ),
                 )
             } else {
                 backoff_start_interval

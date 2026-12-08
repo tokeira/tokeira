@@ -421,12 +421,15 @@ encoding and so is still carried whole. Cutting the principals too, by knowing
 the workflow's fields, would have written 57 KB instead of 67 KB at 20
 activities, and almost the same as the prefix at 1 activity.
 
-The real SDK's one-activity workflow wrote 9.8 KB in seven records on DSQL
-(*Results*), larger than these test inputs, so its saving in bytes is larger
-too. DSQL bills writes by bytes, and the log was most of a short workflow's
-write DPU, so a short workflow's write DPU should fall by about a third. That is
-not yet measured on DSQL. Nor is the CPU: applying a shared write reads the
-run's nodes from memory once more, as the fence check already does.
+**Bytes, measured on DSQL.** The real SDK's one-activity workflow wrote 9.8 KB
+in seven records when records carried their data whole (*Results*). Run again at
+200 and 400 a second with the writer off and the existing storage on the
+cluster, as the earlier writer-off ladder was (*More cores*), its seven records
+averaged 903 bytes against 1,308. The cluster counted 6.6 KB and 0.325 write DPU
+a workflow, against 9.2 KB and 0.449 for the same steps carrying data whole: 28%
+less. CPU per workflow did not move measurably (1.75 ms a workflow on one core,
+within the 1.6 to 1.9 ms measured before), though applying a shared write reads
+the run's nodes from memory once more, as the fence check already does.
 
 ## Measurements against DSQL
 
@@ -490,11 +493,11 @@ rather than fixed on this branch.
 
 ### Sticky polls
 
-Every fast-path figure below is from a build that stripped sticky affinity, so
-it never put a task on a worker's sticky queue, and that served a sticky poll
-from its normal queue. The fast path now keeps sticky queues as v1.31.0 does
-(*Sticky queues*, under *The edge bridge*), and the measurements have not been
-repeated since.
+The fast-path figures under *Results* and *Visibility on DSQL* are from a build
+that stripped sticky affinity, so it never put a task on a worker's sticky
+queue, and that served a sticky poll from its normal queue. The fast path now
+keeps sticky queues as v1.31.0 does (*Sticky queues*, under *The edge bridge*);
+the runs under *More cores* use it.
 
 That build needed the second half because of the first. An SDK worker with a
 workflow cache still polls its sticky queue, and the Rust SDK's core gives the
@@ -514,8 +517,16 @@ processes one workflow at a time. Serving sticky polls from the normal queue,
 the same two default workers finished 10,000 workflows in under 24 seconds.
 
 With sticky queues kept, a cached worker's sticky polls receive its own runs'
-next tasks, as on v1.31.0. How that build behaves under the same load is not
-measured yet.
+next tasks, as on v1.31.0, and the same split now limits how fast one worker
+takes new runs. A run's first workflow task waits on the normal queue, which
+gets one in five of the worker's workflow-task polls; the sticky polls that
+take the rest hold task slots too (100 a worker by default). On one core, one
+worker with 50 pollers held 400 a second with a p99 of 724 ms and fell behind
+at 500; 250 pollers fell behind at 500 as well, because the slots, not the
+pollers, ran out. Five workers held 500 with a p99 of 255 ms. So the runs under
+*More cores* split the load across several workers (`sdk-run --workers`), each
+with its own connection, pollers, slots and sticky queue, as separate worker
+processes would have.
 
 ### Results
 
@@ -857,6 +868,134 @@ this branch:
 - A larger projection share of the pool, which is engine configuration. With
   shared transactions the default share carried every rate the engine held.
 
+### More cores
+
+These runs measured how the fast path's ceiling moves with cores, with records
+carrying what changed and sticky queues kept.
+
+- **Machines.** The engine ran on a c7g.xlarge (4 Graviton3 vCPUs, 8 GiB),
+  pinned to its first 1, 2 or 4 CPUs (`taskset`) with as many Tokio worker
+  threads (`TOKIO_WORKER_THREADS`). The SDK workers and starter ran on a
+  c7g.4xlarge (16 vCPUs) in the same subnet, whose load average stayed under
+  3.3. One fresh cluster held both the existing storage and the log, as under
+  *Visibility on DSQL*, so the existing path's background work ran too.
+- **Workload.** The one-activity workflow, open-loop, on a fresh engine and log
+  id each step: 20 seconds of warm-up, a measured window of 180 seconds on one
+  core and 120 seconds on two and four, then up to 60 seconds to finish.
+  Every worker ran 50 workflow-task and 50 activity pollers, with as many
+  workers as *Sticky polls* calls for: 5 on one core, 12 on two, 30 on four.
+  The visibility writer was off unless stated.
+
+| Cores | Held | Workflow p50 / p99 (ms) | Cores used | CPU per workflow | The next step |
+|---:|---:|---:|---:|---:|---|
+| 1 | 500 | 182 / 255 | 0.87 | 1.75 ms | 600: 565 a second finished, at the full core |
+| 2 | 1,000 | 195 / 265 | 1.86 | 1.86 ms | 1,200: fell over at 1.99 cores |
+| 4 | 1,600 | 196 / 258 | 3.36 | 2.10 ms | 2,000: fell over at 3.90 cores |
+
+The limit at every size is CPU: four cores carry about 1,800 to 1,900 a
+second. Nothing else was near its limit. At each size's highest held rate the
+durable step took 12.3 to 13.6 ms on average. The log made 109 to 116 appends a
+second, each taking 8.5 to 8.7 ms, and carried the rising load in larger
+batches: 30 records an append on one core, 63 on two, 103 on four. CPU per
+workflow rises with cores, by a fifth from one to four, so something the cores
+share is contended; it was not profiled.
+
+**DSQL per workflow.** Batching cut the cluster's read-write transactions from
+0.44 a workflow on one core to 0.09 on four. Bytes did not follow: 6.6 KB and
+0.325 write DPU a workflow on one core, 6.4 KB and 0.311 on two. The four-core
+figure, 7.2 KB and 0.351, includes the tail of the two-core step that fell over
+just before it, so it is an upper bound.
+
+**Shared visibility on four cores.** With the writer on, 1,200 a second held
+with a p99 of 281 ms and 1,600 with 347 ms. After each step's drain, the count
+found every run within 6.5 and 7.7 seconds. A pass took 0.58 and 0.83 seconds,
+and a transaction carried 87 and 119 images. The images' writes slowed the log
+on the shared cluster: at 1,600, appends took 11.6 ms and the durable step
+18.6 ms, against 8.7 and 13.6 with the writer off. The cluster counted 8.4 KB
+and 0.411 write DPU a workflow, against 9.1 KB and 0.445 for the writer on at
+200 and 400 on one core.
+
+**Past the ceiling, the connection goes.** At 600 on one core, 1,200 on two,
+and 2,000 and 2,400 on four, the engine closed the starter's connection: a
+`GOAWAY` with `ENHANCE_YOUR_CALM` and `too_many_data_frames`, or a broken pipe
+as it closed. Every request on that connection failed at once. The steps on
+two and four cores finished only 537, 1,208 and 731 a second in their windows. The cause is h2 0.4.16, under
+tonic.
+It charges each DATA frame shorter than 256 bytes against a connection's budget
+of 25,600 bytes, at 256 less the frame's length, and refunds it once the
+frame is read (`record_data_frame` and `release_data_frame` in
+`proto/streams/counts.rs`). A unary gRPC request is one short DATA frame, so
+about 100 requests that arrive before the server reads them close the
+connection. The budget is a constant, with no setting. v1.31.0's server
+(grpc-go) has no such limit, so a saturated server slows its clients rather
+than dropping them. It is the existing server's edge too: a defect reported
+rather than fixed on this branch.
+
+#### Graviton5 at 8, 16 and 32 cores
+
+- **Machines.** The engine ran on a c9g.8xlarge (32 Graviton5 vCPUs), pinned to
+  its first 8, 16 or 32 CPUs as above. The SDK workers and starter ran on a
+  c9g.16xlarge (64 vCPUs) in the same subnet. One fresh cluster held both the
+  existing storage and the log.
+- **Workload.** As above, with a 120-second window: 64 workers, each with 50
+  workflow-task and 50 activity pollers, and the starts spread over 8
+  connections (`sdk-run --starters`), so that each carried an eighth of the
+  requests h2's budget counts. The visibility writer was off.
+
+| Cores | 5,600: p50 / p99 (ms) | 6,000: p50 / p99 (ms) | Cores used at 6,000 | CPU per workflow | The next step |
+|---:|---:|---:|---:|---:|---|
+| 8 | 360 / 645 | 587 / 4,188, and 1,818 starts failed | 5.65 | 0.94 ms | 6,800 (96 workers, 12 connections): fell over in its warm-up |
+| 16 | 366 / 666 | 454 / 1,072 | 6.01 | 1.00 ms | 6,400: fell over; 2,704 a second finished |
+| 32 | 365 / 675 | 481 / 1,368 | 6.77 | 1.11 ms | 6,400: 6,393 a second finished, with 776 failed starts and a p50 of 3.4 s |
+
+Every size ran to about 6,000 a second and no further. A Graviton5 core did a
+workflow's work in 0.9 to 1.1 ms, about half a Graviton3 core's 1.75 to 2.10
+ms, and as there it rose with the cores. No size used more than 7.4 of its
+cores, so CPU is not the limit, and four times the cores bought only a cleaner
+6,000: sixteen and thirty-two cores finished every workflow there, and eight
+finished 5,985 a second but closed some starter connections. In each step
+with failures, the first was a starter connection the engine closed (a broken
+pipe), as under *Past the ceiling, the connection goes*; the harness keeps only
+the first error.
+
+**Where it stops.** The log's one writer keeps one append in flight and, once
+it commits, applies and answers its records before taking the next batch (*The
+write path*). The eight-core steps:
+
+| Rate | Workflow p50 / p99 (ms) | Appends a second | Records an append | Append (ms) | Durable step (ms) |
+|---:|---:|---:|---:|---:|---:|
+| 2,400 | 203 / 266 | 99 | 170 | 9.6 | 17.0 |
+| 3,200 | 235 / 290 | 83 | 270 | 11.3 | 18.7 |
+| 4,000 | 253 / 354 | 70 | 398 | 12.9 | 22.2 |
+| 4,800 | 291 / 467 | 58 | 581 | 15.3 | 25.7 |
+| 5,600 | 360 / 645 | 45 | 868 | 18.8 | 31.2 |
+| 6,000 | 587 / 4,188 | 35 | 1,209 | 23.5 | 38.2 |
+| 6,800 | fell over | 36 | 1,090 | 23.6 | 40.0 |
+
+A workflow wrote seven records of about 910 bytes. At every rate here records
+arrived faster than an append took, so the writer was never idle and carried
+the rising rate by making each batch larger: 42,000 records (38 MB) a second at
+6,000, on every size. An append takes longer the more it carries, though less
+than in proportion, so the batch size sets no cap on throughput. What grows is
+the wait: each of a workflow's seven durable steps waits on a longer append,
+from 17 ms at 2,400 to 38 ms at 6,000, so latency climbs with the rate while
+most cores are idle. Past 6,000 the engine closed starter connections and
+latency ran away. Which gives way first, the writer's lengthening cycle or the
+engine's reading of its busiest connections, was not separated; at 6,400 on 32
+cores the writer wrote 43,500 records a second, 3% short of the rate offered.
+
+Going further needs both: more than one append stream (several appends in
+flight, or several logs, each with its own writer, over a share of the runs),
+so a durable step stops lengthening with load, and the edge's h2 fix, so a
+busy engine slows its clients instead of dropping them. Fewer bytes a record
+would shorten appends in proportion. None was tried.
+
+**DSQL per workflow.** Over the whole eight-core ladder, the cluster counted
+6.4 KB and 0.312 write DPU a workflow, as on Graviton3. Bytes, not
+transactions, set the cost: read-write transactions fell to 0.019 a workflow
+over the ladder and 0.009 at 5,600, against 0.09 on four Graviton3 cores. At
+5,600 one append carried 868 records, as many as 124 workflows write.
+
 ## Findings
 
 ### The seven claims
@@ -867,7 +1006,7 @@ this branch:
 | 2. Conformant | Not held | The functional corpus's in-scope suites ran on both paths. Each fast-path failure that is not a refusal of an out-of-scope feature is one of the open deviations. Beside the corpus: the SDK worker completes every stage 1 operation; the one-activity and stage 1 histories match v1.31.0's event for event; the Temporal CLI reads them back; the SDK's queries-and-updates check passes on both paths with matching histories; out-of-scope calls are refused (`Unimplemented`, `Unsupported`), and a refused transition commits nothing. Three deviations remain open, listed under *Conformance with v1.31.0*. |
 | 3. One write per batch | Held | At every rate, appends, statements and round trips were the same number: one `INSERT` per batch. No read on the hot path: no resolution read in any run, the only read being replay's at start. The cluster's transactions tracked the appends. Idle: an hour with a worker connected made no store operation. Visibility is written outside the log (*Visibility*), in transactions that many runs share: a short workflow's images cost about 0.12 DPU (*Visibility on DSQL*). |
 | 4. Faster per step | Held | The fast path's durable step averaged 10.8 to 12.5 ms at every rate up to 500, waiting for the append in flight included. The existing backend's successful commit averaged 21.3 to 31.4 ms. A workflow's durable writes: 7 records in 7 or fewer appends, against 12 commits and 2 conflicts. Same machine, same cluster. |
-| 5. A known ceiling | Held | The fast path: about 600 workflows a second on a c7g.medium (1 Graviton vCPU, 2 GiB), limited by CPU; the log was not the limit. Past it, nothing refuses work, and latency grows without bound. With the existing storage on DSQL as well, that engine's own background work lowers it to about 500, and the visibility writer's few points of the core to between 400 and 500. With `tokeirad`'s default connection pool, the writer kept lists current at every rate the engine held (*Visibility on DSQL*). The existing backend: about 75 a second, limited by its DSQL connection pool. |
+| 5. A known ceiling | Held | The fast path: about 600 workflows a second on a c7g.medium (1 Graviton vCPU, 2 GiB), limited by CPU; the log was not the limit. Past it, nothing refuses work, and latency grows without bound. With the existing storage on DSQL as well, that engine's own background work lowers it to about 500, and the visibility writer's few points of the core to between 400 and 500. With `tokeirad`'s default connection pool, the writer kept lists current at every rate the engine held (*Visibility on DSQL*). More cores raise it, still limited by CPU: on Graviton3 cores, about 565 a second on one, 1,000 to 1,100 on two and 1,800 to 1,900 on four, with CPU per workflow rising from 1.75 to 2.10 ms; on four cores the shared writer kept lists current at 1,600 (*More cores*). On Graviton5 cores, CPU per workflow halves, and 8, 16 and 32 cores all stop at about 6,000 a second with no more than 7.4 cores busy: there the log's one writer carries 42,000 records (38 MB) a second in ever larger batches, each durable step waits 38 ms on an append, and past it the engine closes starter connections (*Graviton5 at 8, 16 and 32 cores*). Past it, h2 closes the busiest client's connection. The existing backend: about 75 a second, limited by its DSQL connection pool. |
 | 6. Bounded memory | Held, as measured | 7.3 KiB per open run, from 5,000 held open (the existing backend: 9.9 KiB). Not bounded over time: closed runs stay in memory at about 6.3 KiB each, because eviction is outside the spike. |
 | 7. Fenced | Held | Over the in-memory log, a second process stops the first and no segment is written twice (`tests/durable.rs`). On DSQL, two engines on one log, both ways round: a newcomer that wrote behind a busy engine stopped, and an engine that woke on a log taken over stopped. The survivor ran on without error. |
 
@@ -915,7 +1054,9 @@ this branch:
    first, so consecutive versions of a run share their earlier history as a
    byte prefix, and records now carry only what follows it (*Records carry what
    changed*): bytes written grow with the run's length, at 0.6 to 0.8 KB a
-   record with tiny payloads. The rewrite remains in memory, where it costs CPU:
+   record with tiny payloads. On DSQL the one-activity workflow's records fell
+   to 903 bytes on average, and its write DPU by 28%. The rewrite remains in
+   memory, where it costs CPU:
    each transition encodes the whole history again. Limits:
    - a record must fit in one append, at most 8 MiB, under DSQL's 10 MiB a
      transaction;
@@ -957,8 +1098,12 @@ this branch:
    - **Matching that works without the existing runtime's tables.** The fast
      path has its own, in memory.
    - **Eviction, and admission control** (claims 5 and 6).
-   - **Two edge fixes.** `TCP_NODELAY` (*The network stall*) and the history
-     long poll's lost notify.
+   - **More than one append stream.** At 6,000 a second one writer carries
+     42,000 records a second and each durable step waits 38 ms on an append,
+     whatever the cores (*Graviton5 at 8, 16 and 32 cores*).
+   - **Three edge fixes.** `TCP_NODELAY` (*The network stall*), the history
+     long poll's lost notify, and h2's data-frame budget, which closes a busy
+     client's connection rather than slowing it (*More cores*).
 9. **What the control plane spike taught.**
    - Applied:
      - **A fence must be a write.** That spike found that a fence which only
@@ -1340,7 +1485,8 @@ every variable.
 `sdk-run/` is a standalone package with its own lockfile (the workspace pins SDK
 1.0): a real SDK 1.3.0 worker and a starter in one process. It also drives the
 measurements: open-loop rate steps, closed runs, held-open populations and an
-idle mode, each printing one JSON summary line. It returns without waiting for
+idle mode, each printing one JSON summary line. `--workers` runs several workers
+in the process, each with its own connection (*Sticky polls*). It returns without waiting for
 its worker to finish shutting down, so the SDK's core sometimes panics as the
 process exits (`poll_buffer.rs` unwraps a poller task the closing runtime
 cancelled). The summary line is printed before that and stands.

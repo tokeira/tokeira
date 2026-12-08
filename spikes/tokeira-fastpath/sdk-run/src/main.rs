@@ -148,7 +148,19 @@ struct Args {
     /// Seconds the worker runs idle (idle mode).
     #[arg(long, default_value_t = 3600)]
     idle_secs: u64,
-    /// Concurrent workflow-task polls.
+    /// Workers serving the task queue, each with its own connection, pollers,
+    /// task slots and sticky queue, as separate worker processes would have.
+    /// With temporalio-sdk 1.3.0 a worker gives a run's first workflow task a
+    /// fifth of its workflow-task polls (see `--nonsticky-ratio`), so more
+    /// workers, not more polls, is how a load raises that share.
+    #[arg(long, default_value_t = 1)]
+    workers: usize,
+    /// Connections the starter spreads a rate step's workflows over, in turn.
+    /// One HTTP/2 connection is read by one task on the server, so at high
+    /// rates one starter connection measures that task, not the engine.
+    #[arg(long, default_value_t = 1)]
+    starters: usize,
+    /// Concurrent workflow-task polls, per worker.
     #[arg(long, default_value_t = 5)]
     wft_pollers: usize,
     /// Concurrent activity-task polls.
@@ -160,9 +172,8 @@ struct Args {
     #[arg(long, default_value_t = 0.2)]
     nonsticky_ratio: f32,
     /// Workflows the worker keeps cached. Zero turns sticky queues off, so every
-    /// workflow-task poll goes to the normal queue. The fast path serves no sticky
-    /// queue (it strips sticky affinity), so a cached worker parks most of its
-    /// workflow-task slots on a sticky queue that never receives a task.
+    /// workflow-task poll goes to the normal queue (and the SDK's core then sizes
+    /// its run cache at one, so it processes one workflow at a time).
     #[arg(long, default_value_t = 1000)]
     max_cached: usize,
     /// Prefix for workflow ids; a fresh one per run keeps ids unique.
@@ -691,7 +702,13 @@ async fn await_visible(client: &Client, args: &Args, expected: i64) -> Result<(i
     }
 }
 
-async fn rate_step(client: &Client, args: &Arc<Args>, prefix: &str, rate: f64) -> Result<String> {
+async fn rate_step(
+    clients: &[Client],
+    args: &Arc<Args>,
+    prefix: &str,
+    rate: f64,
+) -> Result<String> {
+    let client = &clients[0];
     let visible_before = if args.visibility_check {
         Some(count_completed(client, args).await?)
     } else {
@@ -729,9 +746,10 @@ async fn rate_step(client: &Client, args: &Arc<Args>, prefix: &str, rate: f64) -
         }
         let counted = at.into_std() >= window_open;
         let id = format!("{prefix}-r{rate}-{n}");
+        let lane = n as usize % clients.len();
         n += 1;
         let (client, args, in_flight, retries) = (
-            client.clone(),
+            clients[lane].clone(),
             args.clone(),
             in_flight.clone(),
             retries.clone(),
@@ -868,7 +886,8 @@ async fn closed(client: Client, args: Arc<Args>, prefix: String) -> Result<()> {
     Ok(())
 }
 
-async fn drive(client: Client, args: Arc<Args>, prefix: String) -> Result<()> {
+async fn drive(starters: Vec<Client>, args: Arc<Args>, prefix: String) -> Result<()> {
+    let client = starters[0].clone();
     match args.mode {
         Mode::Closed => closed(client, args, prefix).await,
         Mode::Held => {
@@ -879,7 +898,7 @@ async fn drive(client: Client, args: Arc<Args>, prefix: String) -> Result<()> {
         Mode::Rate => {
             std::fs::create_dir_all(&args.out_dir)?;
             for rate in args.rates.clone() {
-                let line = rate_step(&client, &args, &prefix, rate).await?;
+                let line = rate_step(&starters, &args, &prefix, rate).await?;
                 println!("{line}");
             }
             Ok(())
@@ -934,23 +953,25 @@ async fn main() -> Result<()> {
             Err(status) => bail!("register namespace {}: {status}", args.namespace),
         }
     }
-    let worker_client = connect().await?;
-
     let runtime = Runtime::from_current_tokio(Default::default())?;
-    let worker_options = WorkerOptions::new(args.task_queue.clone())
-        .register_workflow::<StageOne>()?
-        .register_workflow::<OneActivity>()?
-        .register_workflow::<Failing>()?
-        .register_workflow::<Held>()?
-        .register_workflow::<Messages>()?
-        .register_activities(Activities)
-        .workflow_task_poller_behavior(PollerBehavior::SimpleMaximum(args.wft_pollers))
-        .activity_task_poller_behavior(PollerBehavior::SimpleMaximum(args.activity_pollers))
-        .nonsticky_to_sticky_poll_ratio(args.nonsticky_ratio)
-        .max_cached_workflows(args.max_cached)
-        .build();
-    let mut worker = Worker::new(&runtime, worker_client, worker_options)?;
-    let shutdown = worker.shutdown_handle();
+    let mut workers = Vec::with_capacity(args.workers.max(1));
+    for _ in 0..args.workers.max(1) {
+        let worker_client = connect().await?;
+        let worker_options = WorkerOptions::new(args.task_queue.clone())
+            .register_workflow::<StageOne>()?
+            .register_workflow::<OneActivity>()?
+            .register_workflow::<Failing>()?
+            .register_workflow::<Held>()?
+            .register_workflow::<Messages>()?
+            .register_activities(Activities)
+            .workflow_task_poller_behavior(PollerBehavior::SimpleMaximum(args.wft_pollers))
+            .activity_task_poller_behavior(PollerBehavior::SimpleMaximum(args.activity_pollers))
+            .nonsticky_to_sticky_poll_ratio(args.nonsticky_ratio)
+            .max_cached_workflows(args.max_cached)
+            .build();
+        workers.push(Worker::new(&runtime, worker_client, worker_options)?);
+    }
+    let shutdowns: Vec<_> = workers.iter().map(Worker::shutdown_handle).collect();
 
     let prefix = args.id_prefix.clone().unwrap_or_else(|| {
         let nanos = SystemTime::now()
@@ -959,12 +980,19 @@ async fn main() -> Result<()> {
             .unwrap_or_default();
         format!("sdk-run-{nanos}")
     });
-    let driver = tokio::spawn(drive(starter, args.clone(), prefix));
+    let mut starters = vec![starter];
+    for _ in 1..args.starters.max(1) {
+        starters.push(connect().await?);
+    }
+    let driver = tokio::spawn(drive(starters, args.clone(), prefix));
 
+    let runs = futures::future::select_all(workers.iter_mut().map(|w| Box::pin(w.run())));
     let outcome = tokio::select! {
-        run = worker.run() => run.map_err(anyhow::Error::from).and_then(|()| bail!("the worker stopped early")),
+        (run, _, _) = runs => run.map_err(anyhow::Error::from).and_then(|()| bail!("a worker stopped early")),
         driven = driver => driven.map_err(anyhow::Error::from).and_then(|r| r),
     };
-    shutdown();
+    for shutdown in shutdowns {
+        shutdown();
+    }
     outcome
 }

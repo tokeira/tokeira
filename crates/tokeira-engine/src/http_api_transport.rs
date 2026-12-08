@@ -12,7 +12,6 @@ use std::{
     task::{Context, Poll},
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Response, Version, header};
 use http_body_util::{BodyExt as _, Full};
@@ -20,8 +19,8 @@ use percent_encoding::percent_decode_str;
 use tokeira_edge::{
     http_api::{
         HttpApiCatalog, HttpApiDispatch, HttpApiError, HttpApiPolicy, HttpApiRenderedResponse,
-        HttpApiTranscoder, JsonRepresentation, MAX_HTTP_API_REQUEST_BYTES, render_error,
-        render_success,
+        HttpApiTranscoder, JsonRepresentation, MAX_HTTP_API_REQUEST_BYTES, decode_binary_metadata,
+        render_error, render_success,
     },
     metrics::record_http_service_request,
 };
@@ -360,8 +359,9 @@ async fn render_grpc_response(
         let message = percent_decode_str(encoded_message)
             .decode_utf8_lossy()
             .into_owned();
+        // Tonic writes this trailer unpadded, which `decode_binary_metadata` accepts.
         let details = header(&trailers, &parts.headers, "grpc-status-details-bin")
-            .and_then(|value| STANDARD.decode(value).ok());
+            .and_then(|value| decode_binary_metadata(value.as_bytes()).ok());
         return match render_error(
             &dispatch.output,
             dispatch.representation,
@@ -516,6 +516,8 @@ mod tests {
     use http_body::Frame;
     use http_body_util::StreamBody;
     use proptest::prelude::*;
+    use prost::Message as _;
+    use tokeira_proto::public::temporal::api::errordetails::v1::WorkflowExecutionAlreadyStartedFailure;
     use tokio_stream::StreamExt as _;
 
     use super::*;
@@ -789,6 +791,88 @@ mod tests {
         assert!(!inner.dropped.load(Ordering::SeqCst));
         drop(future);
         assert!(inner.dropped.load(Ordering::SeqCst));
+    }
+
+    /// Answers every call with Tonic's own trailers-only error response.
+    #[derive(Clone, Debug)]
+    struct StatusInner {
+        details: Bytes,
+    }
+
+    impl Service<Request<Body>> for StatusInner {
+        type Response = Response<Body>;
+        type Error = Infallible;
+        type Future = Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _request: Request<Body>) -> Self::Future {
+            ready(Ok(tonic::Status::with_details(
+                tonic::Code::AlreadyExists,
+                "Workflow execution is already running.",
+                self.details.clone(),
+            )
+            .into_http()))
+        }
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct RpcStatus {
+        #[prost(int32, tag = "1")]
+        code: i32,
+        #[prost(string, tag = "2")]
+        message: String,
+        #[prost(message, repeated, tag = "3")]
+        details: Vec<prost_types::Any>,
+    }
+
+    // The error body keeps the status's typed details whatever the details' length, so
+    // whether or not Tonic's unpadded trailer would need padding
+    // (`service/frontend/http_api_server.go:287-318 @ v1.31.0`).
+    #[tokio::test]
+    async fn error_body_keeps_details_from_tonic_unpadded_trailer() {
+        let mut residues = std::collections::BTreeSet::new();
+        for run_id in ["run-1", "run-12", "run-123"] {
+            let details = RpcStatus {
+                code: tonic::Code::AlreadyExists as i32,
+                message: "Workflow execution is already running.".to_owned(),
+                details: vec![prost_types::Any {
+                    type_url: "type.googleapis.com/temporal.api.errordetails.v1.WorkflowExecutionAlreadyStartedFailure".to_owned(),
+                    value: WorkflowExecutionAlreadyStartedFailure {
+                        start_request_id: String::new(),
+                        run_id: run_id.to_owned(),
+                    }
+                    .encode_to_vec(),
+                }],
+            }
+            .encode_to_vec();
+            residues.insert(details.len() % 3);
+            let mut service = HttpApiLayer::new(
+                HttpApiCatalog::pinned().expect("catalog"),
+                HttpApiPolicy::permissive(),
+            )
+            .layer(StatusInner {
+                details: details.into(),
+            });
+            let response = service
+                .call(request("GET", "/system-info", Vec::new()))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), 409);
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
+            assert_eq!(json["code"], 6, "{json}");
+            assert_eq!(json["details"][0]["runId"], run_id, "{json}");
+        }
+        // Every padding case of the unpadded trailer was exercised.
+        assert_eq!(residues.len(), 3);
     }
 
     proptest! {

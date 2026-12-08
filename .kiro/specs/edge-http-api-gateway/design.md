@@ -205,7 +205,9 @@ v1.31.0:
 - `x-forwarded-host` is derived from the incoming value or Host, and `x-forwarded-for` combines the
   supplied chain with the available peer address;
 - invalid metadata names, invalid non-ASCII text values, and malformed `-bin` base64 values follow
-  the v1.31.0 skip/error behavior.
+  the v1.31.0 skip/error behavior. A `-bin` value is padded base64 when its length is a multiple
+  of four and unpadded otherwise, as gRPC reads it (`decodeBinHeader`, `runtime/context.go` @
+  v2.27.1), so a value with partial padding is malformed.
 
 Missing `client-name` and `client-version` values are filled with `temporal-server-http` and
 `TEMPORAL_SERVER_COMPAT`. The result is installed as ordinary gRPC headers; there is no parallel
@@ -274,7 +276,9 @@ message are typed transport failures rather than partial successes.
 On success, the gateway decodes the frame with the binding's output descriptor and renders the
 selected JSON mode. On failure, it obtains code and percent-decoded message from the gRPC headers or
 trailers. If `grpc-status-details-bin` contains a serialized `google.rpc.Status`, the gateway
-decodes that dynamic message with the shared pool so typed `Any` details—including
+reads it by the same padding rule as a `-bin` header, since Tonic writes it unpadded and grpc-go
+reads it that way (`internal/transport/http_util.go` @ grpc-go v1.79.3), and decodes that dynamic
+message with the shared pool so typed `Any` details—including
 `WorkflowExecutionAlreadyStarted.runId`—retain canonical JSON. Otherwise it builds the same status
 from code and message.
 

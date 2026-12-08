@@ -2,8 +2,7 @@
 
 use std::collections::HashSet;
 
-use super::HttpApiError;
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use super::{HttpApiError, decode_binary_metadata};
 
 #[cfg(feature = "conformance")]
 const HTTP_ALLOWED_HOSTS_KEY: &str = "frontend.httpAllowedHosts";
@@ -137,7 +136,9 @@ impl HttpApiPolicy {
                 continue;
             };
             if target.ends_with("-bin") {
-                STANDARD.decode(value).map_err(|error| {
+                // Validated only: the value is forwarded as the client wrote it, and
+                // Tonic decodes both paddings when the handler reads it.
+                decode_binary_metadata(value).map_err(|error| {
                     HttpApiError::InvalidRequest(format!(
                         "invalid binary header `{}`: {error}",
                         name
@@ -338,6 +339,37 @@ mod tests {
             find("client-name"),
             Some(b"temporal-server-http".as_slice())
         );
+    }
+
+    #[test]
+    fn binary_headers_are_admitted_padded_or_unpadded() {
+        // `decodeBinHeader`, runtime/context.go @ grpc-gateway v2.27.1.
+        let policy = HttpApiPolicy::permissive();
+        let forward = |value: &str| {
+            policy.forward_headers(
+                &[(
+                    "grpc-metadata-trace-bin".to_owned(),
+                    value.as_bytes().to_vec(),
+                )],
+                "host",
+                None,
+            )
+        };
+        for value in ["YQ", "YQ==", "YWI", "YWI=", "YWJj"] {
+            let outgoing = forward(value).expect("binary header admitted");
+            assert!(
+                outgoing
+                    .iter()
+                    .any(|entry| entry.name == "trace-bin" && entry.value == value.as_bytes()),
+                "{value}"
+            );
+        }
+        for value in ["YQ=", "Y"] {
+            assert!(
+                matches!(forward(value), Err(HttpApiError::InvalidRequest(_))),
+                "{value}"
+            );
+        }
     }
 
     #[cfg(feature = "conformance")]

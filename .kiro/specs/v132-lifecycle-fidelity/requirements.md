@@ -251,8 +251,8 @@ workflow's lineage the way `1.32.0` lets them.
 1. WHEN a Start_Path creates a new run, THE response SHALL carry
    `first_execution_run_id` equal to the new run id
    (`startworkflow/api.go:545 @ v1.32.0`; `tests/workflow_test.go:1950`).
-2. WHEN a Start_Path resolves to an existing run by request-id dedup or by
-   `USE_EXISTING`, THE response SHALL carry that run's Chain_Head
+2. WHEN `StartWorkflowExecution` resolves to an existing run by request-id dedup or
+   by `USE_EXISTING`, THE response SHALL carry that run's Chain_Head
    (`:353, 579, 600, 755`; `tests/workflow_test.go:1974, 2020`).
 3. WHEN a Start_Path fails with `ALREADY_EXISTS`, THE AlreadyStarted_Failure SHALL
    carry `run_id` of the current run, `first_execution_run_id` of its Chain_Head, and
@@ -269,6 +269,11 @@ workflow's lineage the way `1.32.0` lets them.
    (`signalwithstartworkflow/api.go:96-99`; `tests/workflow_test.go:2197, 2232, 2279`).
 7. THE kernel SHALL NOT change: the value is read from the existing
    `first_execution_run_id` state field.
+8. WHEN the start leg of `ExecuteMultiOperation` does not start a run, THE start leg
+   SHALL carry an empty `first_execution_run_id`. `1.32.0` builds that leg without one
+   both when the update is applied to the running run and when the update had already
+   completed (`service/history/api/multioperation/api.go:193-205, 333-339 @ v1.32.0`);
+   on this leg only a new run names a chain head (`startworkflow/api.go:543-549`).
 
 ### Requirement 2: Continue-as-new backoff pass-through
 
@@ -320,12 +325,21 @@ link, so that the multi-operation contract matches `1.32.0`.
    (`multioperation/api.go:126-147`; `tests/update_workflow_test.go:5645-5692`).
 4. IF the re-execution is aborted again, THEN THE service SHALL return `ABORTED`
    (`multioperation/api.go:151-163`).
-5. WHEN an update-with-start with `USE_EXISTING` attaches to a running workflow
-   without starting one, THE start leg SHALL report `started = false`,
-   `status = RUNNING`, and a Started_Event_Ref_Link for the running run
-   (`multioperation/api.go:334-339`; `tests/update_workflow_test.go:5169-5175, 5226`).
+5. WHEN an update-with-start applies its update to a running workflow without
+   starting one, because the start request id is the run's own, the update id is
+   already on the run, or the conflict policy is `USE_EXISTING`, THE start leg SHALL
+   report `started = false`, `status = RUNNING`, a Started_Event_Ref_Link for the
+   running run, and an empty `first_execution_run_id`
+   (`multioperation/api.go:207-223, 333-339, 420-422`;
+   `tests/update_workflow_test.go:5169-5175, 5226`).
 6. WHEN a retried request with the same request id and update id arrives, THE retried
    request SHALL NOT count against the Total_Updates_Limit.
+7. WHEN an update-with-start finds its update already completed on the workflow's
+   current run, THE service SHALL change nothing and SHALL return a start leg with the
+   run's id, `started = false`, the run's current status, no link, and an empty
+   `first_execution_run_id`, and an update leg with the stored outcome at stage
+   `COMPLETED` and no link (`multioperation/api.go:189-205`;
+   `service/history/api/updateworkflow/api.go:344-362 @ v1.32.0`).
 
 ### Requirement 4: Update response link
 

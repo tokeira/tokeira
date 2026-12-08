@@ -22,8 +22,9 @@ use tokeira_kernel::{
 };
 use tokeira_runtime::{
     InvalidWorkflowCommand, KernelRejected, LaneConfig, MultiOperationError, StartedWorkflowTask,
-    TimerScannerConfig, TokeiraRuntime, UpdateLifecycleSnapshot, UpdatePaused, UpdateWaitPolicy,
-    WorkflowClosing, WorkflowNotReady, WorkflowTimeoutScannerConfig,
+    TimerScannerConfig, TokeiraRuntime, UpdateLifecycleSnapshot, UpdateLifecycleStage,
+    UpdateOutcome, UpdatePaused, UpdateWaitPolicy, WorkflowClosing, WorkflowNotReady,
+    WorkflowTimeoutScannerConfig,
 };
 use tokeira_storage::{CommitResult, InMemoryStore, RunRepository};
 use tokeira_types::{
@@ -644,6 +645,48 @@ async fn update_with_start_refuses_an_admitted_update_at_attempt_three() -> Resu
 #[tokio::test]
 async fn update_with_start_refuses_an_admitted_update_while_closing() -> Result<()> {
     assert_multi_operation_refused(0, true, false, Answer::Closing).await
+}
+
+/// An update-with-start whose update already completed returns the stored
+/// outcome and changes nothing
+/// (`service/history/api/multioperation/api.go:193-205 @ v1.32.0`).
+#[tokio::test]
+async fn update_with_start_returns_an_already_completed_update_unchanged() -> Result<()> {
+    let store = Arc::new(InMemoryStore::default());
+    let runtime = runtime(store.clone());
+    let namespace_id = NamespaceId::new();
+    let run_key = start(&runtime, namespace_id).await?;
+    completed_update(&runtime, namespace_id).await?;
+    let LoadedRun::Existing(before) = store.load_run(run_key).await? else {
+        panic!("the run is stored");
+    };
+    let history_before = store.read_history_to_end(run_key, 0).await?;
+    let result = runtime
+        .execute_multi_operation(
+            start_request(namespace_id),
+            UPDATE_ID.to_string(),
+            UPDATE_NAME.to_string(),
+            payloads("input"),
+            context("repeat-with-start"),
+            Duration::milliseconds(50),
+            UpdateWaitPolicy::Admitted,
+            0,
+        )
+        .await?;
+    assert!(!result.started);
+    assert!(result.update_already_completed);
+    assert_eq!(result.run_id, before.run_id);
+    assert_eq!(result.update.stage, UpdateLifecycleStage::Completed);
+    assert!(matches!(
+        &result.update.outcome,
+        Some(UpdateOutcome::Completed { result, .. }) if *result == payloads("done")
+    ));
+    let LoadedRun::Existing(after) = store.load_run(run_key).await? else {
+        panic!("the run is stored");
+    };
+    assert_eq!(after, before);
+    assert_eq!(store.read_history_to_end(run_key, 0).await?, history_before);
+    Ok(())
 }
 
 async fn closing_retry(

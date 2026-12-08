@@ -112,21 +112,31 @@ proptest! {
     }
 
     // Feature: v132-lifecycle-fidelity, Property 5: running-workflow start leg
-    // Resolved runtime outcomes retain the running leg and event 1 link
-    // (service/history/api/multioperation/api.go:334-339; service/history/api/link_util.go:12-31 @ v1.32.0).
+    // Only a started run names the chain head; only an already-completed update drops
+    // both links (service/history/api/multioperation/api.go:193-205, 333-339;
+    // service/history/api/startworkflow/api.go:543-549 @ v1.32.0).
     #[test]
-    fn running_start_leg_keeps_lineage_and_event_reference(run in any::<u128>(), chain in any::<u128>(), namespace in "[a-z]{1,20}", workflow_id in "[a-z]{1,20}") {
+    fn start_leg_shape_follows_how_it_resolved(leg in 0u8..3, outcome in 0u8..5, run in any::<u128>(), chain in any::<u128>(), namespace in "[a-z]{1,20}", workflow_id in "[a-z]{1,20}") {
         let run = RunId(Uuid::from_u128(run));
         let chain = RunId(Uuid::from_u128(chain));
+        let (started, update_already_completed) = (leg == 0, leg == 2);
+        let status = if update_already_completed { ExecutionStatus::Completed } else { ExecutionStatus::Running };
         let response = multi_operation_response_to_proto(ExecuteMultiOperationResponse {
-            run_id: run, first_execution_run_id: chain, started: false, status: ExecutionStatus::Running,
-            update: update_response(run, &workflow_id, 0),
+            run_id: run, first_execution_run_id: chain, started, update_already_completed, status,
+            update: update_response(run, &workflow_id, outcome),
         }, &namespace, "request");
         let Some(workflowservice::execute_multi_operation_response::response::Response::StartWorkflow(start)) = response.responses[0].response.as_ref() else { panic!("start leg") };
-        prop_assert!(!start.started);
-        prop_assert_eq!(start.status, enums::WorkflowExecutionStatus::Running as i32);
+        let Some(workflowservice::execute_multi_operation_response::response::Response::UpdateWorkflow(update)) = response.responses[1].response.as_ref() else { panic!("update leg") };
+        prop_assert_eq!(start.started, started);
+        prop_assert_eq!(start.status, execution_status_to_proto(status));
         prop_assert_eq!(&start.run_id, &run.0.to_string());
-        prop_assert_eq!(&start.first_execution_run_id, &chain.0.to_string());
+        prop_assert_eq!(&start.first_execution_run_id, &if started { chain.0.to_string() } else { String::new() });
+        if update_already_completed {
+            prop_assert!(start.link.is_none());
+            prop_assert!(update.link.is_none());
+            return Ok(());
+        }
+        prop_assert_eq!(&update.link, &update_response_to_proto(update_response(run, &workflow_id, outcome), &namespace, "request").link);
         let Some(proto_common::link::Variant::WorkflowEvent(event)) = start.link.as_ref().and_then(|link| link.variant.as_ref()) else { panic!("start link") };
         prop_assert_eq!(&event.namespace, &namespace);
         prop_assert_eq!(&event.workflow_id, &workflow_id);

@@ -1,0 +1,5 @@
+kind: fixed
+body: Update-with-start leaves first_execution_run_id empty on a start leg that did not start a run, and answers an update that had already completed without a link on either leg, as in v1.32.0.
+time: 2026-12-09T00:10:00+00:00
+custom:
+    Slice: 366da9e6-335a-4105-bf34-4c52f6422cdf

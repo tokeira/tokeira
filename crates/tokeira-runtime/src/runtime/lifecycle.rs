@@ -524,11 +524,12 @@ where
             };
             let run_id = state.run_id;
             let execution_status = state.status;
+            let update_already_completed = snapshot.stage == UpdateLifecycleStage::Completed;
             // Only a completed outcome bypasses ApplyRequest. An in-flight
             // update on an open run must pass the same refusals as a new one
             // (service/history/api/multioperation/api.go:196-224, 306-327
             // @ v1.31.0), before waiting can attach a caller.
-            if snapshot.stage != UpdateLifecycleStage::Completed {
+            if !update_already_completed {
                 self.refuse_update(run_key, &state).map_err(|source| {
                     MultiOperationError::UpdateFailed {
                         started: false,
@@ -554,6 +555,7 @@ where
                 run_id,
                 first_execution_run_id: state.first_execution_run_id.unwrap_or(run_id),
                 started: false,
+                update_already_completed,
                 execution_status,
                 update,
             });
@@ -649,6 +651,7 @@ where
                         run_id,
                         first_execution_run_id,
                         started: false,
+                        update_already_completed: false,
                         execution_status: ExecutionStatus::Running,
                         update,
                     });
@@ -777,6 +780,7 @@ where
             run_id: request.run_id,
             first_execution_run_id: request.first_execution_run_id.unwrap_or(request.run_id),
             started: true,
+            update_already_completed: false,
             execution_status: ExecutionStatus::Running,
             update,
         }))

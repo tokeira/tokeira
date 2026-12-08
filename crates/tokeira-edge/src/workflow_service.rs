@@ -7126,6 +7126,7 @@ impl WorkflowService {
                                 run_id: result.run_id,
                                 first_execution_run_id: result.first_execution_run_id,
                                 started: result.started,
+                                update_already_completed: result.update_already_completed,
                                 status: result.execution_status,
                                 update: from_internal::update_response(result.update),
                             },

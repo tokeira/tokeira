@@ -517,6 +517,7 @@ proptest! {
             assert_eq!(multi.run_id, start.run_id);
             assert_eq!(multi.first_execution_run_id, expected);
             assert!(!multi.started);
+            assert!(!multi.update_already_completed);
             assert_eq!(multi.execution_status, ExecutionStatus::Running);
         });
     }

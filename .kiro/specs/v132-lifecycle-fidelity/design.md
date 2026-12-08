@@ -88,8 +88,9 @@ resolved run's `state.first_execution_run_id.unwrap_or(run_id)`. The edge DTOs
 `EdgeError::WorkflowStartRejected`) carry it; the three proto builders
 (`grpc/translate.rs` start response, signal-with-start response, `grpc/errors.rs`
 `workflow_already_started_status`) emit it together with `start_request_id`. The
-multi-operation start leg (`workflow_service.rs` `execute_multi_operation`) uses the
-same DTO. No kernel change: reset already forks the value (`kernel.rs:1435-1445`).
+runtime's multi-operation result (`MultiOperationResult`) carries the resolved run's
+chain head too; the edge puts it on the start leg only when that leg started a run
+(Req 1.8, A3). No kernel change: reset already forks the value (`kernel.rs:1435-1445`).
 
 ```rust
 pub enum StartWorkflowResult {
@@ -128,8 +129,17 @@ and rejects a new id at or above a non-zero `history.maxTotalUpdates` consult va
 `(request_id, update_id)` does not count. The edge's `execute_multi_operation`
 re-executes the whole operation once when the update leg reports a closing abort and
 the start leg did not start a run; a second abort maps to `ABORTED`
-(`multioperation/api.go:126-163`). The running-workflow leg returns
-`started = false`, `status = RUNNING`, and `Link = StartedEventRef(run)`.
+(`multioperation/api.go:126-163`). `MultiOperationResult` and the edge's
+`ExecuteMultiOperationResponse` say which way the start leg resolved, through
+`started` and `update_already_completed`, and `multi_operation_response_to_proto`
+builds the leg `1.32.0` builds for each. A started run names itself as the chain head
+and links its start (`startworkflow/api.go:543-549`). An update applied to the running
+run, by start dedup, an update id already on the run, or `USE_EXISTING`, returns
+`started = false`, `status = RUNNING`, `Link = StartedEventRef(run)`, and an empty
+`first_execution_run_id` (`multioperation/api.go:207-223, 333-339`). An update that
+had already completed returns `started = false`, the run's status, the stored outcome,
+no link on either leg, and an empty `first_execution_run_id`, and changes nothing
+(`:189-205`; `updateworkflow/api.go:344-362 @ v1.32.0`).
 
 **A4. Links (Req 4, 5).** `grpc/translate.rs` gains two constructors mirroring
 `link_util.go`: `started_event_ref_link(ns, wf, run)` and
@@ -282,9 +292,12 @@ between the specification and a machine-checkable guarantee.*
 ### Property 1: Chain head propagates to every start-path outcome
 
 *For any* lineage built from starts, retries, cron successors, continue-as-new
-successors, and resets, and any Start_Path request resolving to a run in it, the
-response or AlreadyStarted_Failure carries `first_execution_run_id` equal to that
-run's Chain_Head, and the failure carries the run's start request id.
+successors, and resets, and any `StartWorkflowExecution` or
+`SignalWithStartWorkflowExecution` request resolving to a run in it, the response or
+AlreadyStarted_Failure carries `first_execution_run_id` equal to that run's
+Chain_Head, and the failure carries the run's start request id. The runtime's
+update-with-start result carries the same Chain_Head; Property 5 states which start
+legs put it on the wire.
 
 **Validates: Requirements 1.1, 1.2, 1.3, 1.4, 1.5, 1.6**
 
@@ -320,11 +333,15 @@ no run started by the request, exactly one re-execution occurs; a second abort y
 
 ### Property 5: Running-workflow start leg
 
-*For any* update-with-start with `USE_EXISTING` attaching to a running run, the start
-leg reports `started = false`, `status = RUNNING`, and the Started_Event_Ref_Link of
-that run.
+*For any* update-with-start that applies its update to a running run without
+starting one, the start leg reports `started = false`, `status = RUNNING`, the
+Started_Event_Ref_Link of that run, and an empty `first_execution_run_id`. *For any*
+whose update had already completed, the start leg reports `started = false` and the
+run's status with no link and an empty `first_execution_run_id`, and the update leg
+carries no link. *For any* that started a run, the start leg names that run's
+Chain_Head.
 
-**Validates: Requirements 3.5**
+**Validates: Requirements 1.8, 3.5, 3.7**
 
 ### Property 6: Update response link by outcome
 

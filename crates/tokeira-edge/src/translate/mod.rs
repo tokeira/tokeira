@@ -1233,6 +1233,10 @@ pub struct ExecuteMultiOperationResponse {
     /// Whether the start leg created a new run (false on attach/dedup/replay
     /// paths — `multioperation/api.go @ v1.31.0`).
     pub started: bool,
+    /// The update had already completed when the request arrived, so the
+    /// response reports the stored outcome and carries no link on either leg
+    /// (`service/history/api/multioperation/api.go:193-205 @ v1.32.0`).
+    pub update_already_completed: bool,
     /// Execution status reported on the start response (proto
     /// `StartWorkflowExecutionResponse.status`).
     pub status: ExecutionStatus,

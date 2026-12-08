@@ -34,15 +34,16 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - Distinct-update counter per run against the `history.maxTotalUpdates` consult
       site; exact message; retried requests do not count; multi-operation error shape.
     - _Requirements: 3.1, 3.2, 3.6_
-  - [x] 1.7 Update-with-start retry-once and running-workflow leg
+  - [x] 1.7 Update-with-start retry-once and start legs
     - Re-execute once on a closing abort with no started run; `ABORTED` on the second;
-      running leg `started = false`, `status = RUNNING`, Started_Event_Ref_Link.
-    - _Requirements: 3.3, 3.4, 3.5_
+      running leg `started = false`, `status = RUNNING`, Started_Event_Ref_Link, no
+      chain head; an already-completed update answered unchanged with no links.
+    - _Requirements: 1.8, 3.3, 3.4, 3.5, 3.7_
   - [x] 1.8 Property tests: Property 3, Property 4, Property 5
     - Tags: `// Feature: v132-lifecycle-fidelity, Property 3: total-updates limit at admission`,
       `… Property 4: update-with-start re-executes once on a closing abort`,
       `… Property 5: running-workflow start leg`
-    - _Requirements: 3.1–3.6_
+    - _Requirements: 1.8, 3.1–3.7_
   - [x] 1.9 Link constructors and response links
     - `started_event_ref_link`, `request_id_ref_link`; update response link by
       outcome; signal and signal-with-start links; query link stays unset.
@@ -299,3 +300,14 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
 - A7 names where the eager guards live as built (task 1.16): the kernel's completion
   transition applies the versioning guard and `start_completion_activity` the pause
   guard (`workflow_task_completed_handler.go:528-550 @ v1.32.0`).
+- Update-with-start start legs (review correction to tasks 1.7 and 1.8). `1.32.0`'s
+  history service names a chain head only on the start of a new run; a leg that
+  applied the update to the running run carries the start link and an empty
+  `first_execution_run_id`, and a request whose update had already completed gets
+  the stored outcome with no link on either leg
+  (`service/history/api/multioperation/api.go:189-205, 333-339 @ v1.32.0`). The
+  runtime result says which way the leg resolved (`update_already_completed`), and
+  the edge translation builds each leg's shape. Requirement 1.2 now names
+  `StartWorkflowExecution`, Requirement 1.8 and 3.7 are new, 3.5 adds the empty
+  chain head, and Properties 1 and 5 state the split. Property 5 covers all three
+  legs; a runtime test answers an already-completed update without a change.

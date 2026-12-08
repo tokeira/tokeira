@@ -7768,35 +7768,48 @@ pub fn multi_operation_response_to_proto(
         Response, response::Response as ResponseVariant,
     };
 
+    // v1.32.0's history service builds the start leg three ways, and the
+    // frontend copies each verbatim (service/frontend/workflow_handler.go:578-601,
+    // 917-948 @ v1.32.0). A new run names itself as the chain head and links its
+    // start (service/history/api/startworkflow/api.go:543-549). An update applied
+    // to the running run, by start dedup, an update id already on the run, or
+    // USE_EXISTING, links the run's start but names no chain head
+    // (service/history/api/multioperation/api.go:207-223, 333-339). An update that
+    // had already completed returns its stored outcome with no link on either leg
+    // and no chain head (:193-205; service/history/api/updateworkflow/api.go:344-362
+    // @ v1.32.0).
+    let run_id = resp.run_id.0.to_string();
+    let first_execution_run_id = if resp.started {
+        resp.first_execution_run_id.0.to_string()
+    } else {
+        String::new()
+    };
+    let start_link = (!resp.update_already_completed)
+        .then(|| started_event_ref_link(namespace, &resp.update.update_ref.workflow_id, &run_id));
+    // The update leg otherwise serializes exactly like standalone
+    // UpdateWorkflowExecution (outcome mapping incl. the AcceptedRunClosed
+    // server-authored failure).
+    let mut update = update_response_to_proto(resp.update, namespace, update_request_id);
+    if resp.update_already_completed {
+        update.link = None;
+    }
+
     workflowservice::ExecuteMultiOperationResponse {
         responses: vec![
             Response {
                 response: Some(ResponseVariant::StartWorkflow(
                     workflowservice::StartWorkflowExecutionResponse {
-                        run_id: resp.run_id.0.to_string(),
-                        first_execution_run_id: resp.first_execution_run_id.0.to_string(),
-                        link: Some(started_event_ref_link(
-                            namespace,
-                            &resp.update.update_ref.workflow_id,
-                            &resp.run_id.0.to_string(),
-                        )),
+                        run_id,
+                        first_execution_run_id,
+                        link: start_link,
                         started: resp.started,
-                        // Running-workflow links reference the resolved run's start
-                        // (service/history/api/multioperation/api.go:334-339 @ v1.32.0).
                         status: execution_status_to_proto(resp.status),
                         ..Default::default()
                     },
                 )),
             },
             Response {
-                // The update leg serializes exactly like standalone
-                // UpdateWorkflowExecution (outcome mapping incl. the
-                // AcceptedRunClosed server-authored failure).
-                response: Some(ResponseVariant::UpdateWorkflow(update_response_to_proto(
-                    resp.update,
-                    namespace,
-                    update_request_id,
-                ))),
+                response: Some(ResponseVariant::UpdateWorkflow(update)),
             },
         ],
     }
@@ -11562,6 +11575,7 @@ mod tests {
                 run_id,
                 first_execution_run_id: run_id,
                 started: false,
+                update_already_completed: true,
                 status: ExecutionStatus::Completed,
                 update: crate::translate::UpdateWorkflowExecutionResponse {
                     update_ref: crate::translate::UpdateRefDto {
@@ -11589,6 +11603,8 @@ mod tests {
                     start.status,
                     enums::WorkflowExecutionStatus::Completed as i32
                 );
+                assert!(start.first_execution_run_id.is_empty());
+                assert!(start.link.is_none());
             }
             other => panic!("responses[0] must be the start response, got {other:?}"),
         }
@@ -11603,6 +11619,7 @@ mod tests {
                     enums::UpdateWorkflowExecutionLifecycleStage::Completed as i32
                 );
                 assert_eq!(update.update_ref.as_ref().unwrap().update_id, "upd-1");
+                assert!(update.link.is_none());
             }
             other => panic!("responses[1] must be the update response, got {other:?}"),
         }

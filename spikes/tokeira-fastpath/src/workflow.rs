@@ -973,12 +973,19 @@ impl WorkflowRun {
                 // deadline, the five seconds v1.31.0 gives a speculative task on
                 // the normal queue (`workflow_task_timer.go:14-19` @ v1.31.0) or a
                 // sticky task's window, is the kernel's, armed here as a timer.
-                DispatchOp::EnqueueWorkflowTask { logical_seq, .. } => {
+                // The queue is the one the kernel scheduled the task on: the
+                // run's sticky queue for a first attempt while the run is sticky,
+                // its normal queue otherwise.
+                DispatchOp::EnqueueWorkflowTask {
+                    queue, logical_seq, ..
+                } => {
                     stage(
                         ctx,
                         &WorkflowTaskDispatch {
                             logical_seq: logical_seq.0,
-                            task_queue: state.current_workflow_task_queue().0.clone(),
+                            task_queue: queue.task_queue.0.clone(),
+                            normal_task_queue: (queue.task_queue != state.task_queue)
+                                .then(|| state.task_queue.0.clone()),
                             run_key: state.run_key,
                             last_event_id: state.last_event_id,
                             speculative_timeout: speculative_timeout(transition),
@@ -1496,6 +1503,9 @@ pub struct WorkflowTaskDispatch {
     pub logical_seq: u64,
     /// The task queue it goes to.
     pub task_queue: String,
+    /// The run's normal task queue, set only when `task_queue` is its sticky
+    /// queue: where the task goes instead when no worker polls the sticky one.
+    pub normal_task_queue: Option<String>,
     /// The run, so the dispatcher can wake history long-polls without a read.
     pub run_key: RunKey,
     /// The run's last event when the task was scheduled. A transition a pure

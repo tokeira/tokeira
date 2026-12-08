@@ -81,9 +81,12 @@ The failures are encoded in the wire shape (`failure.rs`) from local message
 definitions whose tags match the vendored protos, so the spike needs no new
 dependency.
 
-A speculative workflow task (an update's) is dispatched as a normal one is. An
-eager start's first task is dispatched nowhere: the kernel schedules and starts
-it in the start's own transition, and it goes back in the start's response.
+A workflow task is dispatched to the queue the kernel schedules it on: the
+worker's sticky queue for a sticky run's first attempt, the normal queue
+otherwise. A speculative workflow task (an update's) is dispatched as a normal
+one is. An eager start's first task is dispatched nowhere: the kernel schedules
+and starts it in the start's own transition, and it goes back in the start's
+response.
 Work on another run is carried out after the commit (*Work on other runs*), and
 so are Nexus calls and completion callbacks (*Nexus operations and completion
 callbacks*). Every effect the kernel can ask for has a task; none is refused.
@@ -368,8 +371,9 @@ before the fast path wrote visibility.
   refused by its validator, one completed after a timer, three concurrent updates
   with a query between them, a query and an update after the run closed, and the
   update events in history. 200 runs at 20 in flight pass on both paths, and the
-  two histories match except for ids, inputs and the sticky queue name (*Open
-  deviations*).
+  two histories match except for ids, inputs and the sticky queue name. That run
+  predates sticky queues on the fast path: its histories named the normal queue
+  where the existing path's named the worker's sticky one.
 
 ## Records carry what changed
 
@@ -486,29 +490,32 @@ rather than fixed on this branch.
 
 ### Sticky polls
 
-The fast path strips sticky affinity, so it never puts a task on a worker's
-sticky queue. An SDK worker with a workflow cache still polls its sticky queue,
-and the Rust SDK's core gives the sticky queue four of every five workflow-task
-pollers. (Temporal Rust SDK 1.3.0 does not pass `nonsticky_to_sticky_poll_ratio`
-on to its core, which keeps its default of 0.2 whatever the worker sets;
-reported as [temporalio/sdk-rust#1897](https://github.com/temporalio/sdk-rust/issues/1897).) Each
-sticky poll then held one of the worker's workflow-task slots for its whole
-timeout, and within a minute of load about 99 of a worker's 100 slots sat on a
-sticky queue that would never receive a task, leaving about one for real work.
-Runs did not stop, but they crawled: two workers with 300 workflows in flight
-each finished about 18 workflows a second, with about 600 workflow tasks
-waiting in the normal queue for up to 19 seconds.
+Every fast-path figure below is from a build that stripped sticky affinity, so
+it never put a task on a worker's sticky queue, and that served a sticky poll
+from its normal queue. The fast path now keeps sticky queues as v1.31.0 does
+(*Sticky queues*, under *The edge bridge*), and the measurements have not been
+repeated since.
 
-Turning the worker's cache off (`max_cached_workflows` 0) removes the sticky
-poller but does not help: the SDK's core then sizes its run cache at one and
-processes one workflow at a time.
+That build needed the second half because of the first. An SDK worker with a
+workflow cache still polls its sticky queue, and the Rust SDK's core gives the
+sticky queue four of every five workflow-task pollers. (Temporal Rust SDK 1.3.0
+does not pass `nonsticky_to_sticky_poll_ratio` on to its core, which keeps its
+default of 0.2 whatever the worker sets; reported as
+[temporalio/sdk-rust#1897](https://github.com/temporalio/sdk-rust/issues/1897).)
+With nothing on the sticky queue, each sticky poll held one of the worker's
+workflow-task slots for its whole timeout, and within a minute of load about 99
+of a worker's 100 slots sat on a sticky queue that would never receive a task,
+leaving about one for real work. Runs did not stop, but they crawled: two
+workers with 300 workflows in flight each finished about 18 workflows a second,
+with about 600 workflow tasks waiting in the normal queue for up to 19 seconds.
+Turning the worker's cache off (`max_cached_workflows` 0) removed the sticky
+poller but did not help: the SDK's core then sizes its run cache at one and
+processes one workflow at a time. Serving sticky polls from the normal queue,
+the same two default workers finished 10,000 workflows in under 24 seconds.
 
-So the fast path serves a sticky poll from its normal queue: the poll names
-that queue, and the task it receives is the normal one with full history,
-which workers already take from either poller (as they do after a sticky
-schedule-to-start timeout). With that change the same two default workers
-finished 10,000 workflows in under 24 seconds. Every fast-path figure below is
-from a build with it.
+With sticky queues kept, a cached worker's sticky polls receive its own runs'
+next tasks, as on v1.31.0. How that build behaves under the same load is not
+measured yet.
 
 ### Results
 
@@ -857,7 +864,7 @@ this branch:
 | Claim | Result | Evidence |
 |---|---|---|
 | 1. Durable | Held | Over the in-memory log, a kill at every fault point for generated workloads, then replay, reaches the uninterrupted state (`tests/durable.rs`). Through the server on DSQL, a kill at each of the four fault points under 2,000 stage 1 workflows, then replay by a second process: every workflow finished correctly. |
-| 2. Conformant | Not held | The functional corpus's in-scope suites ran on both paths. Each fast-path failure that is not a refusal of an out-of-scope feature is one of the open deviations. Beside the corpus: the SDK worker completes every stage 1 operation; the one-activity and stage 1 histories match v1.31.0's event for event; the Temporal CLI reads them back; the SDK's queries-and-updates check passes on both paths with matching histories; out-of-scope calls are refused (`Unimplemented`, `Unsupported`), and a refused transition commits nothing. Five deviations remain open, listed under *Conformance with v1.31.0*. |
+| 2. Conformant | Not held | The functional corpus's in-scope suites ran on both paths. Each fast-path failure that is not a refusal of an out-of-scope feature is one of the open deviations. Beside the corpus: the SDK worker completes every stage 1 operation; the one-activity and stage 1 histories match v1.31.0's event for event; the Temporal CLI reads them back; the SDK's queries-and-updates check passes on both paths with matching histories; out-of-scope calls are refused (`Unimplemented`, `Unsupported`), and a refused transition commits nothing. Three deviations remain open, listed under *Conformance with v1.31.0*. |
 | 3. One write per batch | Held | At every rate, appends, statements and round trips were the same number: one `INSERT` per batch. No read on the hot path: no resolution read in any run, the only read being replay's at start. The cluster's transactions tracked the appends. Idle: an hour with a worker connected made no store operation. Visibility is written outside the log (*Visibility*), in transactions that many runs share: a short workflow's images cost about 0.12 DPU (*Visibility on DSQL*). |
 | 4. Faster per step | Held | The fast path's durable step averaged 10.8 to 12.5 ms at every rate up to 500, waiting for the append in flight included. The existing backend's successful commit averaged 21.3 to 31.4 ms. A workflow's durable writes: 7 records in 7 or fewer appends, against 12 commits and 2 conflicts. Same machine, same cluster. |
 | 5. A known ceiling | Held | The fast path: about 600 workflows a second on a c7g.medium (1 Graviton vCPU, 2 GiB), limited by CPU; the log was not the limit. Past it, nothing refuses work, and latency grows without bound. With the existing storage on DSQL as well, that engine's own background work lowers it to about 500, and the visibility writer's few points of the core to between 400 and 500. With `tokeirad`'s default connection pool, the writer kept lists current at every rate the engine held (*Visibility on DSQL*). The existing backend: about 75 a second, limited by its DSQL connection pool. |
@@ -1080,8 +1087,13 @@ large fan-outs, and Nexus with callbacks costs the most.
 
 ## The edge bridge
 
-The edge is unchanged. `tokeirad` built with `--features fastpath` hands it two
-routers in place of the runtime and repository it would otherwise get:
+The edge changes in one place: its `WorkflowRuntimeApi` gains
+`unload_sticky_task_queue`, which `ShutdownWorker` calls after denying the worker
+on the in-memory broker, so a runtime with matching of its own can unload the
+worker's sticky queue there. The trait's default does nothing, which leaves the
+existing runtime as it was. `tokeirad` built with `--features fastpath` hands
+the edge two routers in place of the runtime and repository it would otherwise
+get:
 
 - `RoutedRuntime` implements every method of the edge's `WorkflowRuntimeApi`, so
   none of the existing runtime's overrides is lost to a trait default. A method
@@ -1103,17 +1115,22 @@ completion, `respondactivitytaskcompleted/api.go:89-105` @ v1.31.0), the
 sticky reset, terminate and cancel, Nexus outcomes and cancel attempts, and
 answers the rest
 `Unimplemented`: signal-with-start, reset, and the operator calls on activities (options, pause, unpause, reset) and on a run
-(delete, options, pause, unpause). `ResetStickyTaskQueue` writes nothing: the
-fast path strips sticky affinity, so a run never holds a sticky queue, and
-v1.31.0's own reset persists nothing; it answers success on a running run and
-`ErrWorkflowCompleted` on a closed one, as v1.31.0 does.
+(delete, options, pause, unpause). `ResetStickyTaskQueue` clears a running
+run's stickiness and answers `ErrWorkflowCompleted` on a closed one, as v1.31.0
+does. v1.31.0 clears it in its cached copy of the run and writes it with the
+run's next change; the fast path writes it at once, and writes nothing for a
+run that is not sticky.
 
 `FastPath` (`backend.rs`) holds what the bridge needs beside the component:
 
-- **Matching.** One in-memory list per task queue with long-poll waiters. The
-  dispatch executors push to it; a poll pops an entry and runs the started
-  transition. Matching is disposable: after replay the outbox scanner pushes
-  every pending dispatch again, and a stale entry is refused by the transition.
+- **Matching.** One in-memory list per task queue with long-poll waiters, a
+  worker's sticky queue being one more. The dispatch executors push to it; a
+  poll pops an entry and runs the started transition. Each list remembers when
+  its last poll began, so dispatch can tell whether a sticky queue has a worker.
+  Matching is disposable: after replay the outbox scanner pushes every pending
+  dispatch again, and a stale entry is refused by the transition. A restart
+  forgets every poll, so a sticky task pending across it goes to the normal
+  queue, as after v1.31.0 reloads a sticky queue with no pollers.
 - **The run index.** Run key to CHASM execution, rebuilt from memory at start.
   A run is indexed before its start commits, because a worker can complete the
   first workflow task before the start call returns.
@@ -1121,14 +1138,19 @@ v1.31.0's own reset persists nothing; it answers success on a running run and
   registry: from the API path; for a timer or timeout that schedules a workflow
   task, from the dispatch executor; and for a timeout that closes the run, from
   the sweeper's `RunTimers` (*A run its timeout closes*).
-- **Queries.** A query writes nothing. It goes straight to a worker when the run
-  is quiescent and a worker has seen it; otherwise it waits behind the workflow
-  task in flight, in the edge's own buffered-query registry, so the edge attaches
-  it to the next task's poll response as it does on the existing path. Direct
-  queries sit in the queue's matching list beside its workflow tasks, which go
-  first. When a completion leaves the run quiescent, the fast path releases the
-  waiting queries itself: the edge's own release would publish them to the
-  existing runtime's matching, which fast-path workers never poll.
+- **Queries.** A query goes straight to a worker when the run is quiescent and
+  a worker has seen it; otherwise it waits behind the workflow task in flight,
+  in the edge's own buffered-query registry, so the edge attaches it to the next
+  task's poll response as it does on the existing path. Direct queries sit in
+  the queue's matching list beside its workflow tasks, which go first. A sticky
+  run's direct query goes to its sticky queue first, and the edge sends the
+  sticky worker no history; if that queue has no worker, or no answer comes
+  within the sticky schedule-to-start window, the run's stickiness is cleared
+  (the only write a query makes) and the query goes to the normal queue with
+  the whole history (`queryworkflow/api.go:311-404` @ v1.31.0). When a
+  completion leaves the run quiescent, the fast path releases the waiting
+  queries itself: the edge's own release would publish them to the existing
+  runtime's matching, which fast-path workers never poll.
 - **Updates** (`update.rs`). The kernel keeps only an update's id; its request
   and the callers waiting on it live in a registry, as in v1.31.0. The edge puts
   the requests on a started workflow task and the worker's accept, complete and
@@ -1221,6 +1243,34 @@ v1.31.0's own reset persists nothing; it answers success on a running run and
   that (`respondToRetriedRequest`, `startworkflow/api.go:538-576` @ v1.31.0).
   The task gets its start-to-close timeout like a polled one, and when it
   times out, its retry goes through matching.
+- **Sticky queues.** A completion's sticky attributes reach the kernel, which
+  schedules the run's next first-attempt task on the worker's sticky queue with
+  the sticky schedule-to-start deadline. Dispatch puts it there while a poll
+  waits on that queue or began on it within the last ten seconds, and on the
+  normal queue otherwise, leaving the run sticky and the deadline running
+  (`stickyWorkerAvailable`, `matching_engine.go:3386-3390`; transfer executor's
+  `StickyWorkerUnavailable` fallback @ v1.31.0). A sticky poll waits on its
+  sticky queue alone. A task started there carries the events after the run's
+  previous started event; one started from the normal queue clears the
+  stickiness and carries the whole history. A sticky poll is refused, as stale,
+  a task whose run is no longer sticky, and the task's schedule-to-start
+  timeout moves it to the normal queue (`recordworkflowtaskstarted/api.go:114-149`
+  @ v1.31.0). A speculative task's completion that fails with the run still
+  sticky clears the stickiness: the worker drops the run from its cache, so
+  the next task goes to the normal queue with the whole history rather than
+  to the sticky queue with part of it (`respondworkflowtaskcompleted/api.go:160-191`
+  @ v1.31.0).
+  A worker's `ShutdownWorker` unloads its sticky queue: the poll waiting there
+  ends empty and the queue forgets its pollers, so the worker's runs' next
+  tasks go to the normal queue at once (`ForceUnloadTaskQueuePartition`,
+  `workflow_handler.go:3024-3038` @ v1.31.0). `RoutedRuntime` hands the edge's
+  unload to the fast path when the namespace is on it.
+  In the corpus, the sticky tests now pass on the fast path, as they do on the
+  existing path: `TestStickyTqTestSuite`, the sticky speculative-task and
+  schedule-to-start tests in `TestWorkflowUpdateSuite`,
+  `TestQueryWorkflow_Sticky`, `TestStickyAutoReset`, `Test_BufferedQuery` and
+  `Test_StickyWorkerRestartWorkflowTask`. No test that passed before fails
+  now.
 - **A completion the server refuses.** An invalid command fails the workflow
   task with its cause, aborts the updates sent on it as `WorkflowNotReady`, and
   answers the worker `InvalidArgument` (`NotFound` for an unknown update);
@@ -1245,7 +1295,9 @@ and on a run (`DeleteWorkflowExecution`, `UpdateWorkflowExecutionOptions`,
 
 **Matches v1.31.0's default, not its other settings:** eager activities are
 stripped, which v1.31.0 also does by default (`system.enableActivityEagerExecution`
-is off, `common/dynamicconfig/constants.go` @ v1.31.0). The fast path reads no
+is off), and a sticky run's query goes to its sticky worker first
+(`system.enableStickyQuery` is on; both in `common/dynamicconfig/constants.go` @
+v1.31.0). The fast path reads no
 dynamic config, so the conformance harness's overrides (`--features conformance`)
 do not reach it. The corpus tests that lower a pending-work limit
 (`TestTooManyChildWorkflows`, `TestTooManyPendingActivities`,
@@ -1268,8 +1320,6 @@ Each of these is a defect to close.
 
 | Behaviour | v1.31.0 | Fast path |
 |---|---|---|
-| Sticky queues | a cached worker's next task goes to its sticky queue with the new events only; a speculative task no sticky worker takes times out schedule-to-start and moves to the normal queue | every workflow task but an inline or eager one goes to the normal queue with full history; the history names the normal queue; a speculative task never waits on a sticky queue, so never times out there |
-| Sticky polls | wait on the sticky queue | served from the poll's normal queue, so a sticky poll is not parked on a queue nothing feeds (*Sticky polls*) |
 | A chain's next run (continue-as-new, retry, cron) | created in the close's own transaction and dated at the close's time; its task ids still rise along the chain, drawn from the shard's sequence | started after the close commits and dated at that start, so its started event, its first task and its run timeout are a few milliseconds late, or, after a crash between the two, late by the time the fast path was down. The edge derives a task id from the event's time plus its event id, so a successor dated at the close would carry task ids below the close's (`TestWorkflowContinueAsNewTaskID`); closing this needs an edge task id that rises along a chain. The existing runtime dates its successors after the close too |
 | A schedule's runs in a fast-path namespace | start in that namespace as any run does | start on the existing runtime; moving them to the fast path needs a change to `tokeira-runtime` |
 | A worker endpoint's unanswered Nexus start or cancel | each request times out after `component.nexusoperations.request.timeout` (10 s) and is retried with backoff (`components/nexusoperations/executors.go:222-260, 514-531`) | the task waits for a worker until the operation's own deadline, without an attempt failure; the existing runtime does the same. An external endpoint's request gets v1.31.0's timeout from the shared HTTP client |
@@ -1399,8 +1449,18 @@ becoming schedule-to-close, and a failure whose heartbeat details the retry
 keeps.
 
 `tests/backend.rs` drives `FastPath` as the edge does: start, resolve, read and
-poll the first workflow task, and a sticky poll that takes its task from the
-normal queue. A five-activity run's records carry only what changed, and
+poll the first workflow task. For sticky queues, a sticky poll taking nothing
+from the normal queue; a sticky run's next task reaching its sticky worker with
+the events after its last start; one whose sticky queue has no worker going to
+the normal queue with the whole history and clearing the stickiness; one a
+reset left on the sticky queue refused to the sticky poll and timed out to the
+normal queue; a sticky run's query reaching its sticky worker, going to the
+normal queue at once when the sticky queue has no worker, and going there after
+the sticky window when the sticky worker is silent, clearing the stickiness;
+a speculative task's failed completion clearing it; and a shut-down worker's
+sticky queue ending its poll and sending the run's next task to the normal
+queue at once. A five-activity run's
+records carry only what changed, and
 applying its log from the start rebuilds the memory the run left. For the
 inline workflow task, a completion that asks for its successor getting it
 started and returned, with a held query kept for it, one that does not ask

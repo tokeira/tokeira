@@ -214,15 +214,8 @@ impl WorkflowRuntimeApi for FastPathRuntime {
             .await
     }
 
-    /// A sticky poll takes work from its normal queue. The fast path strips
-    /// sticky affinity, so nothing is ever dispatched to a sticky queue; a poll
-    /// left waiting there would hold one of the worker's workflow-task slots for
-    /// its whole timeout. SDK workers put most of their workflow-task polls on
-    /// the sticky queue (core's default split is one normal poll in five), so a
-    /// cached worker would otherwise run on a fraction of its slots. The task is
-    /// a normal one with full history either way; workers already take those
-    /// from either poller, as after a sticky schedule-to-start timeout.
-    /// `normal_queue` is set only for a sticky poll.
+    /// A poll whose kind is not given: `normal_queue` is set only for a sticky
+    /// one.
     async fn poll_workflow_activation(
         &self,
         queue: QueueKey,
@@ -230,9 +223,29 @@ impl WorkflowRuntimeApi for FastPathRuntime {
         worker_identity: tokeira_types::WorkerIdentity,
         timeout: std::time::Duration,
     ) -> Result<Option<WorkflowActivation>> {
-        let queue = normal_queue.unwrap_or(queue);
+        let sticky = normal_queue.is_some();
+        self.poll_workflow_activation_with_kind(
+            queue,
+            normal_queue,
+            sticky,
+            worker_identity,
+            timeout,
+        )
+        .await
+    }
+
+    /// A sticky poll waits on its sticky queue alone (`FastPath::poll_workflow_activation`);
+    /// the normal name it carries is not read.
+    async fn poll_workflow_activation_with_kind(
+        &self,
+        queue: QueueKey,
+        _normal_queue: Option<QueueKey>,
+        is_sticky: bool,
+        worker_identity: tokeira_types::WorkerIdentity,
+        timeout: std::time::Duration,
+    ) -> Result<Option<WorkflowActivation>> {
         self.backend
-            .poll_workflow_activation(&queue, worker_identity, timeout)
+            .poll_workflow_activation(&queue, is_sticky, worker_identity, timeout)
             .await
     }
 
@@ -398,7 +411,17 @@ impl WorkflowRuntimeApi for FastPathRuntime {
     }
 
     async fn reset_sticky_task_queue(&self, run_key: RunKey) -> Result<()> {
-        self.backend.reset_sticky_task_queue(run_key).await
+        self.detached(move |fast| async move { fast.reset_sticky_task_queue(run_key).await })
+            .await
+    }
+
+    async fn unload_sticky_task_queue(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        sticky_task_queue: tokeira_types::TaskQueueName,
+    ) {
+        self.backend
+            .unload_sticky_task_queue(namespace_id, &sticky_task_queue.0);
     }
 
     // The operator calls on activities and on a run below are outside the fast
@@ -750,6 +773,22 @@ impl WorkflowRuntimeApi for RoutedRuntime {
             self.fast.reset_sticky_task_queue(run_key).await
         } else {
             self.existing.reset_sticky_task_queue(run_key).await
+        }
+    }
+
+    async fn unload_sticky_task_queue(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        sticky_task_queue: tokeira_types::TaskQueueName,
+    ) {
+        if self.namespace(namespace_id) {
+            self.fast
+                .unload_sticky_task_queue(namespace_id, sticky_task_queue)
+                .await
+        } else {
+            self.existing
+                .unload_sticky_task_queue(namespace_id, sticky_task_queue)
+                .await
         }
     }
 

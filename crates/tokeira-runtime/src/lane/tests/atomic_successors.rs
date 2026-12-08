@@ -271,6 +271,44 @@ impl Kernel for FrozenClose {
 struct RejectSuccessor {
     kind: u8,
 }
+
+#[tokio::test]
+async fn rejected_replacement_leaves_incumbent_uncommitted() {
+    let state = sample_state(RunKey::new());
+    let repo = MockRepo::new(
+        LoadedRun::Existing(state.clone()),
+        vec![CommitBehavior::Applied],
+    );
+    let transition = closing(&state, 0);
+    let plan = plan(&state, 0, Payloads::default(), None, state.started_at);
+    let start = build_successor_start(&transition, plan.as_ref(), state.started_at)
+        .unwrap()
+        .unwrap();
+    let result = handle_message_with_replacement(
+        &RejectSuccessor { kind: 0 },
+        &repo,
+        &test_shard_owner(),
+        &UpdateRegistry::new(),
+        state.run_key,
+        sample_command("close"),
+        None,
+        Some(&Command::Start(start)),
+        None,
+        None,
+        None,
+        None,
+        &mut None,
+        5,
+        &mut LaneCache::new(&LaneConfig::default()),
+        &mut None,
+        &SystemClock,
+    )
+    .await;
+    assert!(result.is_err());
+    let (_, commits, loaded) = repo.snapshot().await;
+    assert_eq!(commits, 0);
+    assert_eq!(loaded, LoadedRun::Existing(state));
+}
 impl Kernel for RejectSuccessor {
     fn apply(&self, loaded: LoadedRun, command: Command) -> Result<Transition, Reject> {
         if matches!(command, Command::Start(_)) {

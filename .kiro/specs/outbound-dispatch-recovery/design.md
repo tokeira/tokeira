@@ -331,6 +331,13 @@ file; it neither generates credentials nor reads them into logs.
    The start persists `ChildStartGate`; it records Started history but creates no
    runnable first workflow task. Run/execution timeout anchors still begin at creation.
    Missing namespace/existing workflow produce only the verified failure causes.
+   Terminate-if-running replaces another workflow's running run and creates the child
+   in one source-guarded transaction, as in `service/history/transfer_queue_active_task_executor.go:1624-1646,1681`
+   and `service/history/api/startworkflow/api.go:464-530 @ v1.31.0`; only a transaction-size
+   refusal falls back to separate guarded terminate/start commits, exposing a gap.
+   If the incumbent is the parent itself, retry without an effect while it runs and
+   skip the unstarted child after it closes (`service/history/transfer_queue_active_task_executor.go:774-837,1032-1054`
+   and `service/history/workflow/cache/cache.go:318-348 @ v1.31.0`).
    The seed's preparation time is diagnostic, not the child's execution start clock:
    the destination supplies the creation clock for the committing attempt. Once created,
    that run's stored anchors win on retries. An outage before creation must not consume

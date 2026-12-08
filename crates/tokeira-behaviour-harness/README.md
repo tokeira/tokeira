@@ -208,9 +208,12 @@ The deterministic contract tests mutate accepted reset traces and compare schedu
 replacement/reset and completion-by-ID histories. Completion-by-ID comparisons
 cover a describe, a competing failure and a refused atomic write; a started-activity
 control passes in ordinary CI. Failure and cancellation by ID refuse unstarted
-activities with NotFound and no write. Completion comparisons pass with one commit;
-replacement differences retain failing comparisons with explicit schedules and
-`differs from v1.31.0:` ignore reasons. Raw incompatible policy pairs are refused
+activities with NotFound and no write. Completion and replacement comparisons pass
+with one commit; replacement schedules pin adjacent describe and contender reads
+on both sides of the pair. A replacement pair refused solely for transaction size
+falls back to separate termination and creation commits, exposing a possible gap
+before the successor is current. Child-start replacement uses a source-guarded pair with the same size exception;
+it is covered by runtime and storage tests, outside these comparisons. Raw incompatible policy pairs are refused
 before persistence on start, update-with-start and signal-with-start.
 
 Property 9 runs 100 fixed generated cases with one to three overlaps of two to four
@@ -223,11 +226,11 @@ effect, and later current reads must resolve it. Ten trace mutations assert thei
 typed rejection and aggregate nonzero coverage. Full replay data accompanies a
 failure; the fixed campaign does not mix shrink attempts into coverage counts.
 
-Terminate-existing, legacy reuse on possibly running executions and gated activity
-polls remain outside that generator. Legacy reuse still occurs on absent workflow
-IDs. The ignored replacement comparisons name the first two exclusions; pause rules
-and deployment transitions can make a gated poll write several runs without a public
-contract. By-ID completion can overlap its activity poll or run without one, with
+Starts and signal-with-start draw all conflict and reuse policies, including
+terminate-existing and legacy reuse on running workflows. Actual replacements and
+refused policy pairs each have nonzero coverage. Pause rules and deployment
+transitions remain excluded because a gated poll can write several runs without a
+public contract. By-ID completion can overlap its activity poll or run without one, with
 nonzero committed-fabrication coverage checked across the generated cases. Separate
 comparisons verify both incompatible policy pairs before persistence.
 Notification-discovery bounds, stale-decision revalidation and row-removal

@@ -108,10 +108,12 @@ started.
 
 #### Acceptance Criteria
 
-1. WHEN `TerminateExisting` resolves against a running run THEN the system SHALL terminate the
-   existing run and start the new run, transferring the current-execution pointer to the new run.
-2. THE termination and new start SHALL be observable as a terminated incumbent followed by a started
-   successor (no lost current-execution pointer, no two concurrent current executions).
+1. WHEN `TerminateExisting` resolves against a running run THEN the system SHALL commit its
+   termination, the new run's start and the current-execution pointer transfer in one transaction
+   (`service/history/api/startworkflow/api.go:464-530 @ v1.31.0`).
+2. THE termination and new start SHALL be observable together. IF the pair is refused solely for
+   transaction size THEN the system SHALL fall back to separate termination and start commits;
+   this exception can expose the terminated incumbent before the new run is current.
 
 ### Requirement 5: Request-id tracking is surfaced
 

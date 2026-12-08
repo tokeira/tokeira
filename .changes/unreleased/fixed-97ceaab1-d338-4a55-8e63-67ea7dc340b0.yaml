@@ -1,0 +1,5 @@
+kind: fixed
+body: A child started under its own parent's workflow ID with terminate-if-running now waits while the parent runs, as in v1.31.0, instead of terminating it.
+time: 2026-12-07T00:00:00+00:00
+custom:
+    Slice: 97ceaab1-d338-4a55-8e63-67ea7dc340b0

@@ -519,6 +519,52 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
         .await
     }
 
+    async fn commit_outbound_transition_pair(
+        &self,
+        run_key: RunKey,
+        closing: Transition,
+        successor_run_key: RunKey,
+        successor: Transition,
+        guard: crate::DeliveryGuard,
+        source_fence: WriteFence,
+        fence: WriteFence,
+    ) -> Result<PairCommitResult> {
+        let call = self.call(
+            "RunRepository",
+            "commit_outbound_transition_pair",
+            StoreAccess::Write(vec![WriteDomain::RunState, WriteDomain::Projections]),
+            resources::fenced(
+                {
+                    let mut keys = vec![
+                        ResourceKey::Run(run_key),
+                        ResourceKey::Run(successor_run_key),
+                    ];
+                    keys.extend(resources::transition(&closing));
+                    keys.extend(resources::transition(&successor));
+                    keys.extend(resources::guard(guard));
+                    resources::fenced(keys, &source_fence)
+                },
+                &fence,
+            ),
+        )?;
+        let call = call.writing([run_key, successor_run_key]);
+        self.invoke(
+            call,
+            self.inner.commit_outbound_transition_pair(
+                run_key,
+                closing,
+                successor_run_key,
+                successor,
+                guard,
+                source_fence,
+                fence,
+            ),
+            outcomes::pair,
+            faults::pair,
+        )
+        .await
+    }
+
     fn placement_ready(&self) -> bool {
         let call = self
             .call(

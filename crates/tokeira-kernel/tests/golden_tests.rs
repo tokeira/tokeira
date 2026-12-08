@@ -1465,6 +1465,21 @@ fn signal_with_start_from_absent() {
 }
 
 #[test]
+fn signal_with_start_records_the_started_request_for_describe() {
+    let req = make_signal_with_start_request();
+    let transition = kernel()
+        .apply(LoadedRun::Absent, Command::SignalWithStart(req.clone()))
+        .unwrap();
+    let info = &transition.next_state.request_id_infos[&req.request.request_id.0];
+    assert_eq!(info.event_id, transition.history_events[0].event_id);
+    assert_eq!(
+        info.event_type,
+        tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_STARTED
+    );
+    assert!(!info.buffered);
+}
+
+#[test]
 fn signal_with_start_rejects_existing_run() {
     let reject = kernel()
         .apply(

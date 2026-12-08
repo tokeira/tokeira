@@ -45,7 +45,7 @@ where
     /// the edge maps to the retryable not-owner status. Routing is by run key,
     /// so the same run always serializes on the same lane.
     pub async fn submit(&self, run_key: RunKey, command: Command) -> Result<CommitResult> {
-        self.submit_admitted(run_key, command, false, None, None)
+        self.submit_admitted(run_key, command, false, None, None, None)
             .await
     }
 
@@ -68,7 +68,7 @@ where
         command: Command,
         reservation: SubmitReservation,
     ) -> Result<CommitResult> {
-        self.submit_admitted(run_key, command, false, Some(reservation), None)
+        self.submit_admitted(run_key, command, false, Some(reservation), None, None)
             .await
     }
 
@@ -82,7 +82,7 @@ where
         command: Command,
         reserve_poller: bool,
     ) -> Result<CommitResult> {
-        self.submit_admitted(run_key, command, reserve_poller, None, None)
+        self.submit_admitted(run_key, command, reserve_poller, None, None, None)
             .await
     }
 
@@ -93,58 +93,104 @@ where
         command: Command,
         check: Option<super::workflow_task::WorkflowStartCheck>,
     ) -> Result<CommitResult> {
-        self.submit_admitted(run_key, command, false, None, check)
+        self.submit_admitted(run_key, command, false, None, check, None)
             .await
     }
 
-    async fn submit_admitted(
+    /// A replacement uses ordinary external admission on the incumbent's lane.
+    /// Return the new image only after reconciling the incumbent's close.
+    pub(super) async fn submit_replacement(
+        &self,
+        run_key: RunKey,
+        terminate: Command,
+        start: Command,
+        reserve_poller: bool,
+    ) -> Result<CommitResult> {
+        self.submit_admitted(run_key, terminate, reserve_poller, None, None, Some(start))
+            .await
+    }
+
+    // All admission variants share the same ownership and post-commit boundary.
+    #[allow(clippy::too_many_arguments)]
+    fn submit_admitted(
         &self,
         run_key: RunKey,
         command: Command,
         reserve_poller: bool,
         reservation: Option<SubmitReservation>,
         check: Option<super::workflow_task::WorkflowStartCheck>,
-    ) -> Result<CommitResult> {
-        self.ready().await?;
-        let shard_id = self.command_home(run_key, &command).await?;
-        // Drain check precedes the active check on purpose: a draining shard is
-        // still Active, so without this an external request would slip through
-        // and reopen work the drain is trying to quiesce.
-        if self.runtime_drain.is_draining() && is_externally_routed_command(&command) {
-            let current_epoch = self
-                .shard_owner
-                .read()
-                .expect("shard_owner lock poisoned")
-                .epoch_of(shard_id)
-                .unwrap_or(ShardEpoch::ZERO);
-            runtime_metrics::record_not_shard_owner(NotShardOwnerOperationLabel::SubmitDrain);
-            mark_error_biased_sample(ErrorBiasedSamplingReason::NotShardOwner);
-            return Err(NotShardOwner::local(shard_id, current_epoch).into());
-        }
-        {
-            let owner = self.shard_owner.read().expect("shard_owner lock poisoned");
-            if !owner.is_active(shard_id) {
-                let current_epoch = owner.epoch_of(shard_id).unwrap_or(ShardEpoch::ZERO);
-                runtime_metrics::record_not_shard_owner(
-                    NotShardOwnerOperationLabel::SubmitInactive,
-                );
+        replacement: Option<Command>,
+    ) -> impl std::future::Future<Output = Result<CommitResult>> + '_ {
+        // Keep two-run admission's owned commands and reply images out of each
+        // caller's future, including callers that only submit a single run.
+        Box::pin(async move {
+            self.ready().await?;
+            let shard_id = self.command_home(run_key, &command).await?;
+            // Drain check precedes the active check on purpose: a draining shard is
+            // still Active, so without this an external request would slip through
+            // and reopen work the drain is trying to quiesce.
+            if self.runtime_drain.is_draining() && is_externally_routed_command(&command) {
+                let current_epoch = self
+                    .shard_owner
+                    .read()
+                    .expect("shard_owner lock poisoned")
+                    .epoch_of(shard_id)
+                    .unwrap_or(ShardEpoch::ZERO);
+                runtime_metrics::record_not_shard_owner(NotShardOwnerOperationLabel::SubmitDrain);
                 mark_error_biased_sample(ErrorBiasedSamplingReason::NotShardOwner);
                 return Err(NotShardOwner::local(shard_id, current_epoch).into());
             }
-        }
-        let reservation = match reservation {
-            Some(reservation) => reservation,
-            None => self.pick_lane(run_key).reserve(run_key)?,
-        };
-        debug_assert_eq!(reservation.run_key(), run_key);
-        let lane_id = lane_index_for_run_key(run_key, self.lanes.len());
-        let started = std::time::Instant::now();
-        let result = reservation
-            .submit_checked_start(command, reserve_poller, check)
-            .await?;
-        runtime_metrics::record_lane_submit_duration(lane_id, started.elapsed());
-        self.handle_post_commit(run_key, &result);
-        Ok(result)
+            {
+                let owner = self.shard_owner.read().expect("shard_owner lock poisoned");
+                if !owner.is_active(shard_id) {
+                    let current_epoch = owner.epoch_of(shard_id).unwrap_or(ShardEpoch::ZERO);
+                    runtime_metrics::record_not_shard_owner(
+                        NotShardOwnerOperationLabel::SubmitInactive,
+                    );
+                    mark_error_biased_sample(ErrorBiasedSamplingReason::NotShardOwner);
+                    return Err(NotShardOwner::local(shard_id, current_epoch).into());
+                }
+            }
+            let reservation = match reservation {
+                Some(reservation) => reservation,
+                None => self.pick_lane(run_key).reserve(run_key)?,
+            };
+            debug_assert_eq!(reservation.run_key(), run_key);
+            let lane_id = lane_index_for_run_key(run_key, self.lanes.len());
+            let started = std::time::Instant::now();
+            let replacing = replacement.is_some();
+            let (result, successor) = match replacement {
+                Some(start) => {
+                    reservation
+                        .submit_replacement(command, start, reserve_poller)
+                        .await?
+                }
+                None => (
+                    reservation
+                        .submit_checked_start(command, reserve_poller, check)
+                        .await?,
+                    None,
+                ),
+            };
+            runtime_metrics::record_lane_submit_duration(lane_id, started.elapsed());
+            self.handle_post_commit(run_key, &result);
+            if replacing && matches!(result, CommitResult::Applied { .. }) {
+                match successor {
+                    Some(new_state) => {
+                        let result = CommitResult::Applied {
+                            new_state: *new_state,
+                        };
+                        if let CommitResult::Applied { new_state } = &result {
+                            self.handle_post_commit(new_state.run_key, &result);
+                        }
+                        Ok(result)
+                    }
+                    None => Err(super::lifecycle::ReplacementSizeFallback.into()),
+                }
+            } else {
+                Ok(result)
+            }
+        })
     }
 
     /// Submit a follow-up command for a shard this node owns, bypassing the

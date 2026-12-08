@@ -1001,3 +1001,37 @@ async fn advanced_attempt_settle_delay_does_not_read_a_page() {
     cancel.cancel();
     driver.await;
 }
+
+/// Feed a real delivery refusal through completion, including its backoff state.
+pub(crate) async fn assert_retrying(error: anyhow::Error) {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let (repo, source) = fixture(1, clock.clone()).await;
+    let row = tokeira_storage::derive_operations(&source, ShardId(0))
+        .unwrap()
+        .remove(0);
+    let key = Work::Operation(row).key();
+    let stream = (
+        ShardId(0),
+        StreamKind::Operation(OperationKind::ExternalSignal),
+    );
+    let mut pass = OutboundPass::new(
+        repo,
+        Arc::new(RecordingExecutor::new(false)),
+        owner(),
+        CancellationToken::new(),
+        clock,
+        None,
+    );
+    let task = pass.tasks.spawn(async move { Err(error) });
+    pass.task_keys
+        .insert(task.id(), (key, stream, PageStart::Operation(None)));
+    pass.home_in_flight.insert(ShardId(0), 1);
+    pass.busy.insert(key);
+    let now = Instant::now();
+    let result = pass.tasks.join_next_with_id().await.unwrap();
+    pass.complete(result);
+    let retry = &pass.retry[&key];
+    assert!(retry.pending);
+    assert_eq!(retry.failures, 1);
+    assert_eq!(retry.due, now + Duration::from_secs(2));
+}

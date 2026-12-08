@@ -31,7 +31,7 @@ use crate::{
 
 #[cfg(test)]
 #[path = "driver_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 const MAX_IN_FLIGHT: usize = 32;
 const MAX_PER_HOME: usize = 8;

@@ -1,0 +1,5 @@
+kind: fixed
+body: Replacing a running workflow by start, signal-with-start, update-with-start or a child start now ends it and starts the new run in one commit, as in v1.31.0.
+time: 2026-12-07T00:00:00+00:00
+custom:
+    Slice: 435b6000-128c-4e03-b148-e89ccaee9016

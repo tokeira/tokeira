@@ -69,10 +69,8 @@ fn client(id: &str, handle: &str, opcode: u8, argument: u8) -> Step {
                 unreachable!()
             };
             r.request_id = format!("request-{argument}");
-            // Terminate-existing and compatible legacy reuse can select the
-            // ignored model_start_replacement_* comparisons.
-            r.workflow_id_conflict_policy = 1 + i32::from(argument % 2);
-            r.workflow_id_reuse_policy = i32::from(argument % 4);
+            r.workflow_id_conflict_policy = i32::from(argument % 4);
+            r.workflow_id_reuse_policy = i32::from(argument % 5);
             return Step::Call { call };
         }
         1 | 2 => RpcRequest::SignalWorkflowExecution(api::SignalWorkflowExecutionRequest {
@@ -89,8 +87,6 @@ fn client(id: &str, handle: &str, opcode: u8, argument: u8) -> Step {
             let RpcRequest::StartWorkflowExecution(r) = call.request else {
                 unreachable!()
             };
-            // model_signal_with_start_replacement_* isolates the omitted
-            // terminate-existing mapping, including legacy unspecified conflict.
             RpcRequest::SignalWithStartWorkflowExecution(
                 api::SignalWithStartWorkflowExecutionRequest {
                     namespace: r.namespace,
@@ -98,8 +94,8 @@ fn client(id: &str, handle: &str, opcode: u8, argument: u8) -> Step {
                     workflow_type: r.workflow_type,
                     task_queue: r.task_queue,
                     workflow_task_timeout: r.workflow_task_timeout,
-                    workflow_id_conflict_policy: 1 + i32::from(argument % 2),
-                    workflow_id_reuse_policy: i32::from(argument % 4),
+                    workflow_id_conflict_policy: i32::from(argument % 4),
+                    workflow_id_reuse_policy: i32::from(argument % 5),
                     request_id: format!("sws-{argument}"),
                     signal_name: "initial".into(),
                     ..Default::default()
@@ -746,6 +742,8 @@ fn fault_candidates(run: &exploration::Run, parent: &[TaskSegment]) -> Vec<Opera
 fn generated_overlap_witnesses_and_invalid_traces() {
     let began = std::time::Instant::now();
     let unstarted_completions = Cell::new(0usize);
+    let replacements = RefCell::new([0usize; 2]);
+    let refused_pairs = Cell::new(0usize);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
@@ -815,6 +813,54 @@ fn generated_overlap_witnesses_and_invalid_traces() {
                                 })
                                 .count(),
                     );
+                    for contract in &checked.contracts {
+                        let kind = match contract.contract.rule.as_str() {
+                            "atomicity.start-replacement" => Some(0),
+                            "atomicity.signal-with-start-replacement" => Some(1),
+                            _ => None,
+                        };
+                        if let Some(kind) = kind
+                            && contract.applied
+                            && checked.commits.iter().any(|c| {
+                                c.owner == contract.owner && c.receipt.applied_runs.len() == 2
+                            })
+                        {
+                            replacements.borrow_mut()[kind] += 1;
+                        }
+                    }
+                    for event in &run.trace {
+                        let Event::Invoke { task, request, .. } = event else {
+                            continue;
+                        };
+                        let (conflict, reuse) = match request.as_ref() {
+                            RpcRequest::StartWorkflowExecution(r) => {
+                                (r.workflow_id_conflict_policy, r.workflow_id_reuse_policy)
+                            }
+                            RpcRequest::SignalWithStartWorkflowExecution(r) => {
+                                (r.workflow_id_conflict_policy, r.workflow_id_reuse_policy)
+                            }
+                            _ => continue,
+                        };
+                        if !(reuse == 4 && conflict != 0 || reuse == 3 && conflict == 3) {
+                            continue;
+                        }
+                        let refused = run.trace.iter().any(|event| {
+                            matches!(event,
+                            Event::Return { task: returned, result: Ok(reply) }
+                                if returned == task && reply.outcome.as_ref().is_err_and(|error|
+                                    error.code == tonic::Code::InvalidArgument as i32))
+                        });
+                        if refused {
+                            assert!(
+                                !checked
+                                    .commits
+                                    .iter()
+                                    .any(|c| c.call.origin.as_ref() == Some(task)
+                                        && !c.receipt.applied_runs.is_empty())
+                            );
+                            refused_pairs.set(refused_pairs.get() + 1);
+                        }
+                    }
                     mutate(&run, &mut counts.borrow_mut());
                     cases.set(cases.get() + 1);
                 });
@@ -839,7 +885,16 @@ fn generated_overlap_witnesses_and_invalid_traces() {
         arities.borrow()
     );
     assert!(unstarted_completions.get() > 0);
-    assert!(began.elapsed() < std::time::Duration::from_secs(30));
+    assert!(replacements.borrow().iter().sum::<usize>() > 0);
+    assert!(refused_pairs.get() > 0);
+    eprintln!(
+        "replacements_start_signal={:?} refused_policy_pairs={}",
+        replacements.borrow(),
+        refused_pairs.get()
+    );
+    // The fixed case count keeps a clean local run well under 30 seconds. The time
+    // is logged rather than asserted: run alongside the rest of the suite, the
+    // test can take several times as long.
     eprintln!(
         "unstarted_completions={} elapsed={:?}",
         unstarted_completions.get(),

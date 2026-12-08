@@ -35,6 +35,9 @@ use tracing::instrument::WithSubscriber;
 
 use super::{applied_state, queue, retryable_app_failure, start_request};
 
+#[path = "replacements.rs"]
+mod replacements;
+
 // Feature: atomic-successors, exploration 1: Continue-as-new survives a separate start failure.
 #[tokio::test(start_paused = true)]
 async fn continue_as_new_has_successor_when_separate_start_fails() -> Result<()> {
@@ -350,6 +353,7 @@ struct ExplorationRepo {
     failed_start: Mutex<Option<(RunKey, oneshot::Sender<()>)>>,
     close_pause: Mutex<Option<ClosePause>>,
     pair_mode: Mutex<u8>,
+    pair_before_pause: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     fail_any_start: Mutex<bool>,
     pair_keys: Mutex<Vec<RunKey>>,
     started: Mutex<Option<oneshot::Sender<()>>>,
@@ -547,7 +551,21 @@ impl RunRepository for ExplorationRepo {
         match *self.pair_mode.lock().expect("test hook lock poisoned") {
             1 => return Ok(PairCommitResult::SizeRefused),
             2 => bail!("injected pair connection error"),
+            3 => {
+                return Ok(PairCommitResult::Conflict {
+                    reason: "injected pair refusal".into(),
+                });
+            }
             _ => {}
+        }
+        let before = self
+            .pair_before_pause
+            .lock()
+            .expect("pair hook lock")
+            .take();
+        if let Some((entered, resume)) = before {
+            entered.send(()).expect("pair observer");
+            resume.await?;
         }
         let result = self
             .inner

@@ -99,6 +99,7 @@ pub(super) fn transition(call: &StoreCall) -> bool {
                 | "commit_transition_for_bundle"
                 | "commit_transition_pair"
                 | "commit_outbound_transition"
+                | "commit_outbound_transition_pair"
                 | "commit_successor_fallback"
                 | "publish_prepared_run"
                 | "delete_run_for_bundle"

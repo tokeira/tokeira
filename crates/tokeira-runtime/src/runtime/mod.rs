@@ -126,6 +126,7 @@ mod dsql_tests;
 #[cfg(test)]
 mod lease_fence_tests;
 mod lifecycle;
+pub(crate) use lifecycle::replacement_termination;
 #[cfg(test)]
 mod lost_publication_tests;
 mod membership;
@@ -155,6 +156,7 @@ mod successor_semantics_tests;
 mod timer_deadline_tests;
 pub(crate) mod workflow_task;
 
+pub use ramp::fingerprint32;
 pub use workflow_task::{PreparedWorkflowStart, continue_as_new_advice_policy};
 
 pub(crate) use activity::{

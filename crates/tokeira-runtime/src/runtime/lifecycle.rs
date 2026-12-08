@@ -4,12 +4,12 @@
 //! starting runs (plain, policy-resolved, and signal-with-start), and the
 //! external mutations that steer a live run — signal, terminate, cancel,
 //! pause/unpause, and reset. Each public method resolves the target run and
-//! applies a single kernel command through [`submit`](TokeiraRuntime::submit),
-//! so history remains the authority and dispatch is a derived effect.
+//! applies kernel commands through the run's lane. Replacements commit both
+//! runs together, so history remains authority and dispatch is a derived effect.
 //!
 //! The non-obvious weight here is WorkflowId conflict/reuse resolution: before
 //! a start is admitted, [`resolve_conflict`](TokeiraRuntime::resolve_conflict)
-//! decides whether to start fresh, reuse an existing run, terminate-then-start,
+//! decides whether to start fresh, reuse an existing run, replace it atomically,
 //! or reject — matching Temporal's `WorkflowIdConflictPolicy` (against an
 //! *open* run) and `WorkflowIdReusePolicy` (against the *latest closed* run).
 use tokeira_kernel::deadline_after;
@@ -41,6 +41,11 @@ fn workflow_deletion_termination(request: &DeleteWorkflowRequest) -> TerminateRe
         now: request.now,
     }
 }
+
+/// Only a size refusal may commit the close without its replacement.
+#[derive(Debug, thiserror::Error)]
+#[error("replacement requires a separate start after the committed close")]
+pub(super) struct ReplacementSizeFallback;
 
 #[derive(Debug)]
 struct StartCommitOutcome {
@@ -82,13 +87,15 @@ where
         allow_eager_response: bool,
     ) -> Result<StartCommitOutcome> {
         prepare_start_request(&mut request, allow_eager_response)?;
-        self.start_workflow_prepared(request, update_fold).await
+        self.start_workflow_prepared(request, update_fold, None)
+            .await
     }
 
     async fn start_workflow_prepared(
         &self,
         mut request: StartRequest,
         update_fold: Option<String>,
+        replacement: Option<RunKey>,
     ) -> Result<StartCommitOutcome> {
         let eager_worker_identity = request.eager_execution_accepted.then(|| {
             // Temporal passes the request identity straight into the eager
@@ -112,9 +119,15 @@ where
             }),
             None => Command::Start(request.clone()),
         };
-        let result = self
-            .submit_start(request.run_key, command, reserve_poller)
-            .await?;
+        let result = match replacement {
+            Some(incumbent) => {
+                Box::pin(self.replace_running_run(incumbent, command, reserve_poller)).await?
+            }
+            None => {
+                self.submit_start(request.run_key, command, reserve_poller)
+                    .await?
+            }
+        };
         let eager_workflow_task = match (&result, eager_worker_identity) {
             (CommitResult::Applied { new_state }, Some(worker_identity)) => Some(
                 self.started_workflow_task_from_state(new_state, false, worker_identity)
@@ -133,7 +146,7 @@ where
     /// This is the policy-aware entry point behind StartWorkflowExecution. It
     /// consults `resolve_conflict` and then either
     /// starts a new run, returns the existing run (UseExisting), terminates the
-    /// running execution before starting (TerminateExisting), or rejects. A
+    /// running execution atomically with its replacement (TerminateExisting), or rejects. A
     /// `Duplicate` commit here is treated as a hard error rather than success:
     /// conflict resolution already established that a fresh start was warranted,
     /// so a dedupe hit indicates an unexpected racing start for the same run key.
@@ -182,6 +195,7 @@ where
                     &request.request.request_id.0,
                     request.conflict_policy,
                     request.reuse_policy,
+                    None,
                 )
                 .await?;
             match resolution {
@@ -189,7 +203,9 @@ where
                     let StartCommitOutcome {
                         commit_result,
                         eager_workflow_task,
-                    } = self.start_workflow_prepared(request.clone(), None).await?;
+                    } = self
+                        .start_workflow_prepared(request.clone(), None, None)
+                        .await?;
                     match commit_result {
                         CommitResult::Applied { new_state } => {
                             return Ok(StartWorkflowResult::Started {
@@ -200,13 +216,11 @@ where
                             });
                         }
                         CommitResult::Duplicate => {
-                            return Err(anyhow!(
-                                "unexpected duplicate start commit for {:?}",
-                                request.run_key
-                            ));
+                            return Err(anyhow!("unexpected duplicate start commit"));
                         }
                         CommitResult::Conflict { reason } => {
-                            return Err(anyhow!("conflict: {reason}"));
+                            tracing::warn!(%reason, "workflow start conflicted");
+                            return Err(anyhow!("workflow start conflicted"));
                         }
                         // Lost the start race; the incumbent is now committed, so
                         // re-resolve and apply the conflict policy against it.
@@ -223,17 +237,12 @@ where
                     return Ok(StartWorkflowResult::UsedExisting { run_key, run_id });
                 }
                 ConflictResolution::TerminateAndStart { run_key } => {
-                    self.terminate_existing_for_conflict(
-                        request.namespace_id,
-                        request.workflow_id.clone(),
-                        run_key,
-                        request.request.clone(),
-                    )
-                    .await?;
                     let StartCommitOutcome {
                         commit_result,
                         eager_workflow_task,
-                    } = self.start_workflow_prepared(request.clone(), None).await?;
+                    } = self
+                        .start_workflow_prepared(request.clone(), None, Some(run_key))
+                        .await?;
                     match commit_result {
                         CommitResult::Applied { new_state } => {
                             return Ok(StartWorkflowResult::Started {
@@ -244,15 +253,10 @@ where
                             });
                         }
                         CommitResult::Duplicate => {
-                            return Err(anyhow!(
-                                "unexpected duplicate start commit for {:?}",
-                                request.run_key
-                            ));
+                            return Err(anyhow!("unexpected duplicate start commit"));
                         }
-                        CommitResult::Conflict { reason } => {
-                            return Err(anyhow!("conflict: {reason}"));
-                        }
-                        // Another start claimed the slot we just freed; re-resolve.
+                        CommitResult::Conflict { .. } => continue,
+                        // The current pointer moved; re-resolve the conflict policy.
                         CommitResult::CurrentExecutionConflict { .. } => continue,
                     }
                 }
@@ -285,8 +289,7 @@ where
             }
         }
         Err(anyhow!(
-            "workflow start for {:?} did not converge after {MAX_RESOLUTION_ATTEMPTS} conflict-resolution attempts",
-            request.run_key
+            "workflow start did not converge after {MAX_RESOLUTION_ATTEMPTS} conflict-resolution attempts"
         ))
     }
 
@@ -387,24 +390,16 @@ where
             .await?
         {
             CommitResult::Applied { .. } | CommitResult::Duplicate => Ok(()),
-            CommitResult::Conflict { reason } => Err(anyhow!("conflict: {reason}")),
-            CommitResult::CurrentExecutionConflict {
-                existing_run_key, ..
-            } => Err(anyhow!(
-                "current execution already exists: {existing_run_key:?}"
-            )),
+            CommitResult::Conflict { reason } => {
+                tracing::warn!(%reason, "start conflict options changed");
+                Err(anyhow!("start conflict options changed"))
+            }
+            CommitResult::CurrentExecutionConflict { .. } => {
+                Err(anyhow!("current execution changed"))
+            }
         }
     }
 
-    /// Signal a workflow, starting it first if it does not already exist.
-    ///
-    /// Resolves the WorkflowId conflict/reuse policy the same way as
-    /// [`start_workflow_with_policy`](Self::start_workflow_with_policy): an
-    /// absent-or-reusable target is signal-with-started atomically; an existing
-    /// open run is signalled in place (UseExisting); TerminateExisting
-    /// terminates then starts. Signalling an existing run tolerates a
-    /// `Duplicate` commit as success because the signal request may be retried,
-    /// whereas the start branches reject duplicates as unexpected.
     /// Execute the composed Update-with-Start: exactly `[Start, Update]`.
     ///
     /// Decision ladder mirrors `multioperation/api.go @ v1.31.0`, consulting
@@ -497,6 +492,7 @@ where
                     &request.request.request_id.0,
                     request.conflict_policy,
                     request.reuse_policy,
+                    None,
                 )
                 .await?;
             match resolution {
@@ -511,6 +507,7 @@ where
                             update_timeout,
                             wait_policy.clone(),
                             update_request_bytes,
+                            None,
                         )
                         .await?
                     {
@@ -519,13 +516,6 @@ where
                     }
                 }
                 ConflictResolution::TerminateAndStart { run_key } => {
-                    self.terminate_existing_for_conflict(
-                        request.namespace_id,
-                        request.workflow_id.clone(),
-                        run_key,
-                        request.request.clone(),
-                    )
-                    .await?;
                     match self
                         .start_and_update_fresh(
                             &request,
@@ -536,6 +526,7 @@ where
                             update_timeout,
                             wait_policy.clone(),
                             update_request_bytes,
+                            Some(run_key),
                         )
                         .await?
                     {
@@ -611,7 +602,10 @@ where
         update_timeout: Duration,
         wait_policy: UpdateWaitPolicy,
         update_request_bytes: u64,
+        replacement: Option<RunKey>,
     ) -> Result<Option<MultiOperationResult>> {
+        let mut request = request.clone();
+        prepare_start_request(&mut request, false)?;
         let (wait_tx, wait_rx) = oneshot::channel();
         self.update_registry.register(
             request.run_key,
@@ -624,7 +618,7 @@ where
             wait_tx,
         );
         match self
-            .start_workflow_inner(request.clone(), Some(update_id.to_string()), false)
+            .start_workflow_prepared(request.clone(), Some(update_id.to_string()), replacement)
             .await
         {
             Ok(StartCommitOutcome {
@@ -643,7 +637,11 @@ where
                 ..
             }) => {
                 self.update_registry.remove(request.run_key, update_id);
-                return Err(anyhow!("update-with-start start conflicted: {reason}"));
+                tracing::warn!(%reason, "update-with-start start conflicted");
+                if replacement.is_some() {
+                    return Ok(None);
+                }
+                return Err(anyhow!("update-with-start start conflicted"));
             }
             Err(error) => {
                 self.update_registry.remove(request.run_key, update_id);
@@ -678,132 +676,103 @@ where
         }))
     }
 
+    /// Start with its signal in one transition, replacing an incumbent atomically.
+    /// A moved current pointer re-enters policy resolution within the start bound.
     pub async fn signal_with_start_workflow(
         &self,
         mut request: SignalWithStartRequest,
     ) -> Result<SignalWithStartResult> {
         apply_client_cron_signal_backoff(&mut request)?;
-        let resolution = self
-            .resolve_conflict(
-                request.namespace_id,
-                &request.workflow_id,
-                &request.request.request_id.0,
-                request.conflict_policy,
-                request.reuse_policy,
-            )
-            .await?;
-        match resolution {
-            ConflictResolution::Absent | ConflictResolution::ClosedAllowReuse => {
-                match self
-                    .submit(request.run_key, Command::SignalWithStart(request.clone()))
-                    .await?
-                {
-                    CommitResult::Applied { .. } => Ok(SignalWithStartResult::Started {
-                        run_key: request.run_key,
-                        run_id: request.run_id,
-                    }),
-                    // A duplicate here means THIS run already accepted this
-                    // request id (the dedupe table is run-scoped) — a redriven
-                    // commit of the same start. Effectively unreachable (the
-                    // OCC seq check fires first for an existing run), mapped
-                    // to idempotent success defensively rather than erroring.
-                    CommitResult::Duplicate => Ok(SignalWithStartResult::Started {
-                        run_key: request.run_key,
-                        run_id: request.run_id,
-                    }),
-                    CommitResult::Conflict { reason } => Err(anyhow!("conflict: {reason}")),
-                    CommitResult::CurrentExecutionConflict {
-                        existing_run_key, ..
-                    } => Err(anyhow!(
-                        "current execution already exists: {existing_run_key:?}"
-                    )),
-                }
-            }
-            ConflictResolution::UseExisting { run_key, run_id } => {
-                let execution = ExecutionRef {
-                    namespace_id: request.namespace_id,
-                    workflow_id: request.workflow_id.clone(),
-                    run_id: Some(run_id),
-                };
-                // v1.31.0 checks this signal's count and closing before its
-                // request id (`signal_with_start_workflow.go:273-300 @
-                // v1.31.0`), so a repeat at the limit or to a closing run is
-                // refused, not answered as a duplicate.
-                match self
-                    .signal_run(
-                        execution,
-                        SignalRequest {
-                            signal_name: request.signal_name,
-                            input: request.signal_input,
-                            header: request.header,
-                            links: request.links,
-                            request: request.request,
-                            now: request.now,
-                        },
-                        DuplicateOrder::AfterRefusals,
-                        None,
-                    )
-                    .await?
-                {
-                    CommitResult::Applied { .. } | CommitResult::Duplicate => {
-                        Ok(SignalWithStartResult::Signaled { run_key, run_id })
-                    }
-                    CommitResult::Conflict { reason } => Err(anyhow!("conflict: {reason}")),
-                    CommitResult::CurrentExecutionConflict {
-                        existing_run_key, ..
-                    } => Err(anyhow!(
-                        "current execution already exists: {existing_run_key:?}"
-                    )),
-                }
-            }
-            ConflictResolution::TerminateAndStart { run_key } => {
-                self.terminate_existing_for_conflict(
+        const MAX_RESOLUTION_ATTEMPTS: usize = 5;
+        for _ in 0..MAX_RESOLUTION_ATTEMPTS {
+            let resolution = self
+                .resolve_conflict(
                     request.namespace_id,
-                    request.workflow_id.clone(),
-                    run_key,
-                    request.request.clone(),
+                    &request.workflow_id,
+                    &request.request.request_id.0,
+                    request.conflict_policy,
+                    request.reuse_policy,
+                    Some(request.run_key),
                 )
                 .await?;
-                match self
-                    .submit(request.run_key, Command::SignalWithStart(request.clone()))
-                    .await?
-                {
-                    CommitResult::Applied { .. } => Ok(SignalWithStartResult::Started {
+            let incumbent = match resolution {
+                ConflictResolution::Absent | ConflictResolution::ClosedAllowReuse => None,
+                ConflictResolution::TerminateAndStart { run_key } => Some(run_key),
+                ConflictResolution::UseExisting { run_key, run_id } => {
+                    // Refusals precede request-id deduplication for this signal
+                    // (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:273-300 @ v1.31.0).
+                    let result = self
+                        .signal_run(
+                            ExecutionRef {
+                                namespace_id: request.namespace_id,
+                                workflow_id: request.workflow_id.clone(),
+                                run_id: Some(run_id),
+                            },
+                            SignalRequest {
+                                signal_name: request.signal_name.clone(),
+                                input: request.signal_input.clone(),
+                                header: request.header.clone(),
+                                links: request.links.clone(),
+                                request: request.request.clone(),
+                                now: request.now,
+                            },
+                            DuplicateOrder::AfterRefusals,
+                            None,
+                        )
+                        .await?;
+                    match result {
+                        CommitResult::Applied { .. } | CommitResult::Duplicate => {
+                            return Ok(SignalWithStartResult::Signaled { run_key, run_id });
+                        }
+                        CommitResult::CurrentExecutionConflict { .. } => continue,
+                        CommitResult::Conflict { reason } => {
+                            tracing::warn!(%reason, "signal-with-start signal conflicted");
+                            return Err(anyhow!("signal-with-start signal conflicted"));
+                        }
+                    }
+                }
+                ConflictResolution::Rejected {
+                    run_key,
+                    run_id,
+                    reason,
+                } => {
+                    return Ok(SignalWithStartResult::Rejected {
+                        run_key,
+                        run_id,
+                        reason,
+                    });
+                }
+                ConflictResolution::DedupRetried {
+                    run_key, run_id, ..
+                } => return Ok(SignalWithStartResult::Started { run_key, run_id }),
+            };
+            let command = Command::SignalWithStart(request.clone());
+            let result = match incumbent {
+                Some(run_key) => {
+                    Box::pin(self.replace_running_run(run_key, command, false)).await?
+                }
+                None => self.submit(request.run_key, command).await?,
+            };
+            match result {
+                CommitResult::Applied { .. } | CommitResult::Duplicate => {
+                    return Ok(SignalWithStartResult::Started {
                         run_key: request.run_key,
                         run_id: request.run_id,
-                    }),
-                    // A duplicate here means THIS run already accepted this
-                    // request id (the dedupe table is run-scoped) — a redriven
-                    // commit of the same start. Effectively unreachable (the
-                    // OCC seq check fires first for an existing run), mapped
-                    // to idempotent success defensively rather than erroring.
-                    CommitResult::Duplicate => Ok(SignalWithStartResult::Started {
-                        run_key: request.run_key,
-                        run_id: request.run_id,
-                    }),
-                    CommitResult::Conflict { reason } => Err(anyhow!("conflict: {reason}")),
-                    CommitResult::CurrentExecutionConflict {
-                        existing_run_key, ..
-                    } => Err(anyhow!(
-                        "current execution already exists: {existing_run_key:?}"
-                    )),
+                    });
+                }
+                CommitResult::CurrentExecutionConflict { .. } => continue,
+                CommitResult::Conflict { reason } => {
+                    if incumbent.is_some() {
+                        continue;
+                    }
+                    tracing::warn!(%reason, "signal-with-start start conflicted");
+                    return Err(anyhow!("signal-with-start start conflicted"));
                 }
             }
-            ConflictResolution::Rejected {
-                run_key,
-                run_id,
-                reason,
-            } => Ok(SignalWithStartResult::Rejected {
-                run_key,
-                run_id,
-                reason,
-            }),
-            // A retried signal-with-start whose RequestId authored the incumbent's start is
-            // idempotent: return the existing run (mirrors the start dedup path, api.go:332).
-            ConflictResolution::DedupRetried {
-                run_key, run_id, ..
-            } => Ok(SignalWithStartResult::Started { run_key, run_id }),
         }
+        Err(anyhow!(
+            "signal-with-start exceeded conflict resolution attempts"
+        ))
     }
 
     /// Deliver a client's signal (SignalWorkflowExecution, or a batch
@@ -1409,7 +1378,7 @@ where
     /// Two tiers, in order:
     /// 1. If there is a *currently-open* run for this WorkflowId, the
     ///    `WorkflowIdConflictPolicy` decides: Fail → Rejected, UseExisting →
-    ///    reuse it, TerminateExisting → terminate-then-start. Reuse policy never
+    ///    reuse it, TerminateExisting → atomic replacement. Reuse policy never
     ///    enters into it, because reuse only concerns *closed* runs.
     /// 2. Otherwise the `WorkflowIdReusePolicy` is evaluated against the latest
     ///    run: AllowDuplicate always permits, AllowDuplicateFailedOnly permits
@@ -1419,7 +1388,9 @@ where
     /// The open-run lookup uses the current-execution pointer while the reuse
     /// check uses `find_latest_run`; both reload the run because the pointer can
     /// race a just-closed run, and the status read must come from authoritative
-    /// state, not the index.
+    /// state, not the index. Signal-with-start restricts deduplication to the
+    /// same attempt: a new call replaces again even with the same request id
+    /// (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:57-174,260-266 @ v1.31.0).
     async fn resolve_conflict(
         &self,
         namespace_id: NamespaceId,
@@ -1427,6 +1398,7 @@ where
         request_id: &str,
         conflict_policy: WorkflowIdConflictPolicy,
         reuse_policy: WorkflowIdReusePolicy,
+        dedupe_run: Option<RunKey>,
     ) -> Result<ConflictResolution> {
         let current_execution = ExecutionRef {
             namespace_id,
@@ -1441,7 +1413,8 @@ where
                 // v1.31.0 handleConflict (startworkflow/api.go:328-336): a retried start whose
                 // RequestId already authored this run's WorkflowExecutionStarted is deduped to the
                 // incumbent BEFORE any conflict policy applies.
-                if let Some(info) = state.request_id_infos.get(request_id)
+                if dedupe_run.is_none_or(|expected| expected == run_key)
+                    && let Some(info) = state.request_id_infos.get(request_id)
                     && info.event_type == tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_STARTED
                 {
                     return Ok(ConflictResolution::DedupRetried {
@@ -1474,7 +1447,8 @@ where
             return Ok(ConflictResolution::Absent);
         };
         if state.status.is_open() {
-            if let Some(info) = state.request_id_infos.get(request_id)
+            if dedupe_run.is_none_or(|expected| expected == run_key)
+                && let Some(info) = state.request_id_infos.get(request_id)
                 && info.event_type == tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_STARTED
             {
                 return Ok(ConflictResolution::DedupRetried {
@@ -1507,7 +1481,8 @@ where
         // signal_with_start_workflow.go:264-266 @ v1.31.0). Without this, a
         // network-retried start after a fast-closing first run would silently
         // create a second run.
-        if let Some(info) = state.request_id_infos.get(request_id)
+        if dedupe_run.is_none_or(|expected| expected == run_key)
+            && let Some(info) = state.request_id_infos.get(request_id)
             && info.event_type == tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_STARTED
         {
             return Ok(ConflictResolution::DedupRetried {
@@ -1549,70 +1524,77 @@ where
         })
     }
 
-    /// Terminate the open run that a TerminateExisting conflict policy is
-    /// displacing, before a replacement start is committed.
-    ///
-    /// Resolves the live run id from durable state and issues a terminate
-    /// carrying a policy-derived reason/identity. A `Conflict` is surfaced as an
-    /// error so the caller does not start a replacement over a run that failed
-    /// to terminate; `Duplicate` is tolerated as already-terminated.
-    async fn terminate_existing_for_conflict(
+    /// The successor identity is fixed before either history is built. Only a
+    /// size refusal may expose a closed incumbent before the new run is current.
+    async fn replace_running_run(
         &self,
-        namespace_id: NamespaceId,
-        workflow_id: tokeira_types::WorkflowId,
-        run_key: RunKey,
-        request: RequestContext,
-    ) -> Result<()> {
-        let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
-            return Err(anyhow!("execution not found"));
+        incumbent: RunKey,
+        command: Command,
+        reserve_poller: bool,
+    ) -> Result<CommitResult> {
+        let (new_key, new_id, request) = match &command {
+            Command::Start(start) => (start.run_key, start.run_id, &start.request),
+            Command::StartAndUpdate(start) => (
+                start.start.run_key,
+                start.start.run_id,
+                &start.start.request,
+            ),
+            Command::SignalWithStart(start) => (start.run_key, start.run_id, &start.request),
+            _ => unreachable!("replacement carries a start command"),
         };
-        let execution = ExecutionRef {
-            namespace_id,
-            workflow_id,
-            run_id: Some(state.run_id),
+        let LoadedRun::Existing(state) = self.repo.load_run(incumbent).await? else {
+            return Ok(CommitResult::Conflict {
+                reason: "replacement incumbent changed".into(),
+            });
         };
+        let mut context = request.clone();
+        // Keep the start request id free for the new run, and retain the old
+        // termination's stable identity across retries.
+        context.request_id = tokeira_types::RequestId(format!(
+            "conflict-terminate:{}:{}",
+            request.request_id.0, state.run_id.0
+        ));
+        let terminate = replacement_termination(new_id, context, self.clock.now());
         match self
-            .terminate_workflow(
-                execution,
-                TerminateRequest {
-                    reason: "terminated by workflow id conflict policy".to_string(),
-                    details: None,
-                    identity: request
-                        .caller_identity
-                        .clone()
-                        .unwrap_or_else(|| "workflow-id-conflict-policy".to_string()),
-                    links: Vec::new(),
-                    request: RequestContext {
-                        // v1.31.0's internal conflict-terminate (workflow_id_dedup.go:202
-                        // terminateWorkflowAction) runs under IdentityHistoryService and does NOT
-                        // consume the start's RequestId — that id is reserved for the new run's
-                        // WorkflowExecutionStarted. tokeira records a request-dedupe op for every
-                        // terminate (kernel.rs apply_terminate); the start's id must stay free to
-                        // author the replacement run's start event (and its request_id_infos
-                        // entry, which the retry-dedup path reads). Derive a distinct,
-                        // deterministic id keyed on the displaced run so retries of the same
-                        // terminate stay idempotent while the start's id stays free.
-                        request_id: tokeira_types::RequestId(format!(
-                            "conflict-terminate:{}:{}",
-                            request.request_id.0, state.run_id.0
-                        )),
-                        caller_identity: request.caller_identity,
-                        principal: request.principal,
-                        received_at: request.received_at,
-                    },
-                    now: self.clock.now(),
-                },
+            .submit_replacement(
+                incumbent,
+                Command::Terminate(terminate),
+                command.clone(),
+                reserve_poller,
             )
-            .await?
+            .await
         {
-            CommitResult::Applied { .. } | CommitResult::Duplicate => Ok(()),
-            CommitResult::Conflict { reason } => Err(anyhow!("conflict: {reason}")),
-            CommitResult::CurrentExecutionConflict {
-                existing_run_key, ..
-            } => Err(anyhow!(
-                "current execution already exists: {existing_run_key:?}"
-            )),
+            Err(error) if error.is::<ReplacementSizeFallback>() => {
+                self.submit_start(new_key, command, reserve_poller).await
+            }
+            result => result,
         }
+    }
+}
+
+/// Match the history service's replacement event independently of the caller.
+/// The request identity remains caller-selected for durable deduplication.
+/// See service/history/api/workflow_id_dedup.go:202-231 and
+/// common/payloads/payloads.go:15-19 @ v1.31.0.
+pub(crate) fn replacement_termination(
+    new_run_id: RunId,
+    request: RequestContext,
+    now: OffsetDateTime,
+) -> TerminateRequest {
+    let mut payload = tokeira_types::Payload::new(
+        serde_json::to_vec(&format!("terminated by new runID: {}", new_run_id.0))
+            .expect("a string always encodes as JSON"),
+    );
+    payload
+        .metadata
+        .insert("encoding".into(), "json/plain".into());
+    TerminateRequest {
+        reason: "TerminateIfRunning WorkflowIdReusePolicy".into(),
+        details: Some(Payloads(vec![payload])),
+        identity: "history-service".into(),
+        links: Vec::new(),
+        request,
+        now,
     }
 }
 

@@ -581,6 +581,26 @@ URL-gated test. They run on a credentialed operator host; the managed runbook ad
 longer override for its lifecycle test to the `dsql-live` profile, because cluster
 lifecycle operations take longer still.
 
+## Child replacement
+
+The `dsql::run_repository::pair::child_replacement_live_tests` entries use
+`dsql-integration` and return before connecting when `TOKEIRA_DSQL_TEST_DATABASE_URL`
+is unset. Run them serially on the disposable cluster:
+
+```bash
+cargo nextest run -p tokeira-storage --features dsql-integration --locked --offline --profile dsql-live -E 'test(child_replacement_live_)'
+```
+
+- `child_replacement_live_all_or_nothing`: a refused successor rolls back both runs;
+  an accepted pair closes the incumbent, creates the child and moves current together.
+- `child_replacement_live_source_close_conflicts_with_guard_read`: source close after
+  the transaction's guard read invalidates its entire destination pair at commit.
+- `child_replacement_live_moved_pointer`: a displaced current execution refuses both writes.
+- `child_replacement_live_duplicate`: provenance identifies an exact repeat after the
+  source operation has retired, without repeating either effect.
+
+Compilation alone does not establish live coverage.
+
 ## Atomic successors
 
 `dsql::run_repository::atomic_successors_live_tests::atomic_successors_live` is gated by

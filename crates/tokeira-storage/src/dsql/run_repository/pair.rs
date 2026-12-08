@@ -8,6 +8,9 @@ use crate::{PairCommitResult, api::validate_transition_pair};
 #[async_trait]
 trait PairTransaction: Send + Sized {
     async fn fence(&mut self) -> Result<()>;
+    async fn check_guard(&mut self) -> Result<Option<PairCommitResult>> {
+        Ok(None)
+    }
     async fn check_closing(&mut self) -> Result<Option<PairCommitResult>>;
     async fn check_successor(&mut self) -> Result<Option<PairCommitResult>>;
     async fn check_pointer(&mut self) -> Result<Option<PairCommitResult>>;
@@ -21,6 +24,9 @@ async fn execute_pair<T: PairTransaction>(mut transaction: T) -> Result<PairComm
         // No run-state read may precede this lease read. The same transaction
         // retains the fence until both write sets commit (bundle-lease-fence).
         transaction.fence().await?;
+        if let Some(result) = transaction.check_guard().await? {
+            return Ok(result);
+        }
         if let Some(result) = transaction.check_closing().await? {
             return Ok(result);
         }
@@ -87,6 +93,8 @@ struct SqlPair<'a> {
     home: ShardId,
     fence: WriteFence,
     partitions: u32,
+    shard_count: u32,
+    guard: Option<(crate::DeliveryGuard, WriteFence)>,
     prior_history_size: i64,
     prior_state_parts: Option<i32>,
     /// The closing run's derived-row record, read in its hot-row lock.
@@ -100,6 +108,7 @@ impl DsqlRunRepository {
         closing: Transition,
         successor_run_key: RunKey,
         successor: Transition,
+        guard: Option<(crate::DeliveryGuard, WriteFence)>,
         fence: WriteFence,
     ) -> impl std::future::Future<Output = Result<PairCommitResult>> + Send + '_ {
         let span = tracing::info_span!(
@@ -133,6 +142,8 @@ impl DsqlRunRepository {
                 home,
                 fence,
                 partitions: self.projection_partition_count,
+                shard_count: self.shard_count,
+                guard,
                 prior_history_size: 0,
                 prior_state_parts: None,
                 prior_derived: None,
@@ -153,6 +164,48 @@ impl PairTransaction for SqlPair<'_> {
             return Err(lost.into());
         }
         Ok(())
+    }
+
+    async fn check_guard(&mut self) -> Result<Option<PairCommitResult>> {
+        let Some((guard, source_fence)) = &self.guard else {
+            return Ok(None);
+        };
+        if let Some(incarnation) = guard.operation() {
+            if let Some(lost) = DsqlRunRepository::check_fence(
+                &mut self.tx,
+                source_fence,
+                incarnation.key.source_run,
+            )
+            .await?
+            {
+                return Err(lost.into());
+            }
+            // A completed delivery can outlive its source operation. Both exact
+            // provenance records prove an earlier pair, never permission to write.
+            if pair_delivery_recorded(&mut self.tx, &self.closing, incarnation).await?
+                && pair_delivery_recorded(&mut self.tx, &self.successor, incarnation).await?
+            {
+                if let Some(source) =
+                    super::outbound::read_source(&mut self.tx, incarnation.key.source_run).await?
+                {
+                    source_fence.ensure_home(tokeira_types::execution_home_bundle(
+                        source.namespace_id.0.as_bytes(),
+                        source.workflow_id.0.as_bytes(),
+                        self.shard_count,
+                    ))?;
+                }
+                return Ok(Some(PairCommitResult::Duplicate));
+            }
+        }
+        super::outbound::validate_guard(
+            &mut self.tx,
+            *guard,
+            source_fence,
+            self.shard_count,
+            &self.successor_state,
+        )
+        .await?;
+        Ok(None)
     }
 
     async fn check_closing(&mut self) -> Result<Option<PairCommitResult>> {
@@ -232,6 +285,12 @@ impl PairTransaction for SqlPair<'_> {
             self.prior_state_parts,
             self.prior_derived,
         )
+        .await?;
+        record_origin(
+            &mut self.tx,
+            &self.closing,
+            self.guard.as_ref().and_then(|(guard, _)| guard.operation()),
+        )
         .await
     }
 
@@ -248,6 +307,12 @@ impl PairTransaction for SqlPair<'_> {
             // The successor's hot row is absent until this transaction.
             None,
         )
+        .await?;
+        record_origin(
+            &mut self.tx,
+            &self.successor,
+            self.guard.as_ref().and_then(|(guard, _)| guard.operation()),
+        )
         .await
     }
 
@@ -258,6 +323,46 @@ impl PairTransaction for SqlPair<'_> {
             successor_state: self.successor_state,
         })
     }
+}
+
+async fn pair_delivery_recorded(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    transition: &Transition,
+    incarnation: tokeira_kernel::OperationIncarnation,
+) -> Result<bool> {
+    if transition.request_dedupe_ops.is_empty() {
+        return Ok(false);
+    }
+    let state = &transition.next_state;
+    for op in &transition.request_dedupe_ops {
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM request_dedupe WHERE key=$1 AND run_key=$2 AND run_id=$3 AND outbound_source_run_key=$4 AND outbound_kind=$5 AND outbound_initiating_event_id=$6 AND outbound_requested_event_id=$7 AND outbound_attempt=$8)")
+            .bind(DsqlRunRepository::request_dedupe_key(state.namespace_id, &state.workflow_id, &op.request_id))
+            .bind(state.run_key.0).bind(state.run_id.0).bind(incarnation.key.source_run.0)
+            .bind(incarnation.key.kind as i16).bind(incarnation.key.initiating_event)
+            .bind(incarnation.requested_event).bind(i64::from(incarnation.attempt))
+            .fetch_one(&mut **tx).await?;
+        if !exists {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+async fn record_origin(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    transition: &Transition,
+    incarnation: Option<tokeira_kernel::OperationIncarnation>,
+) -> Result<()> {
+    if let Some(incarnation) = incarnation {
+        let state = &transition.next_state;
+        for op in &transition.request_dedupe_ops {
+            sqlx::query("UPDATE request_dedupe SET outbound_source_run_key=$2,outbound_kind=$3,outbound_initiating_event_id=$4,outbound_requested_event_id=$5,outbound_attempt=$6 WHERE key=$1")
+                .bind(DsqlRunRepository::request_dedupe_key(state.namespace_id, &state.workflow_id, &op.request_id))
+                .bind(incarnation.key.source_run.0).bind(incarnation.key.kind as i16).bind(incarnation.key.initiating_event)
+                .bind(incarnation.requested_event).bind(i64::from(incarnation.attempt)).execute(&mut **tx).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn check_dedupe(
@@ -419,3 +524,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "dsql-integration"))]
+#[path = "child_replacement_live_tests.rs"]
+mod child_replacement_live_tests;

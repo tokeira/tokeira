@@ -1581,16 +1581,42 @@ impl RunRepository for InMemoryStore {
             .await
     }
 
-    async fn commit_transition_pair(
-        &self,
+    fn commit_transition_pair<'life0, 'async_trait>(
+        &'life0 self,
         run_key: RunKey,
         closing: Transition,
         successor_run_key: RunKey,
         successor: Transition,
         fence: WriteFence,
-    ) -> Result<crate::PairCommitResult> {
-        self.commit_pair(run_key, closing, successor_run_key, successor, fence)
-            .await
+    ) -> crate::api::ForwardedCommit<'async_trait, crate::PairCommitResult>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(self.commit_pair(run_key, closing, successor_run_key, successor, None, fence))
+    }
+    fn commit_outbound_transition_pair<'life0, 'async_trait>(
+        &'life0 self,
+        run_key: RunKey,
+        closing: Transition,
+        successor_run_key: RunKey,
+        successor: Transition,
+        guard: crate::DeliveryGuard,
+        source_fence: WriteFence,
+        fence: WriteFence,
+    ) -> crate::api::ForwardedCommit<'async_trait, crate::PairCommitResult>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(self.commit_pair(
+            run_key,
+            closing,
+            successor_run_key,
+            successor,
+            Some((guard, source_fence)),
+            fence,
+        ))
     }
     fn recovery_is_empty(&self) -> bool {
         self.inner.try_lock().is_ok_and(|state| {
@@ -9629,3 +9655,7 @@ mod commit_ceiling_tests {
         assert_eq!(RunRepository::commit_concurrency_ceiling(&shared), Some(7));
     }
 }
+
+#[cfg(test)]
+#[path = "memory/child_replacement_tests.rs"]
+mod child_replacement_tests;

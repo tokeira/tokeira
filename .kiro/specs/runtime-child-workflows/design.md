@@ -220,8 +220,14 @@ DispatchOp::StartChildWorkflow {
 
     // Retry until a definitive outcome (Requirement 7.1). The run key, run id
     // and request id stay fixed, so a repeat of a start that committed is
-    // recognised as the runtime's own (Requirement 1.7). TERMINATE_EXISTING
-    // terminates the incumbent once and retries; that path is not shown.
+    // recognised as the runtime's own (Requirement 1.7). A running incumbent
+    // and its replacing child commit atomically, guarded by the source initiation
+    // (service/history/transfer_queue_active_task_executor.go:1624-1646, 1681;
+    // service/history/api/startworkflow/api.go:464-530 @ v1.31.0); only a transaction-size
+    // refusal falls back to separate guarded terminate/start commits, with a gap.
+    // If the incumbent is the parent itself, retry without an effect while it
+    // runs and skip the unstarted child once it closes (service/history/transfer_queue_active_task_executor.go:
+    // 774-837, 1032-1054; service/history/workflow/cache/cache.go:318-348 @ v1.31.0).
     let mut backoff = TaskRescheduleBackoff::new(); // 1 s, x1.1, at most 3 min
     let confirm_result = loop {
         match self.pick_lane(child_run_key)

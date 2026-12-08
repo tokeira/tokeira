@@ -296,3 +296,6 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
 - The continue-as-new text in both documents states the envelope as built
   (`WorkflowCommand::ContinueAsNewWithBackoff`, task 1.4) in place of the field the
   first draft planned.
+- A7 names where the eager guards live as built (task 1.16): the kernel's completion
+  transition applies the versioning guard and `start_completion_activity` the pause
+  guard (`workflow_task_completed_handler.go:528-550 @ v1.32.0`).

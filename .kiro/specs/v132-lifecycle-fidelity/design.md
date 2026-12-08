@@ -156,9 +156,16 @@ unconditionally (`describeworkflow/api.go:254-259`).
 `completion_callbacks` without `request_id` with the exact `update.go:390-395`
 message; callbacks otherwise remain ignored.
 
-**A7. Eager guards (Req 8).** `collect_eager_activity_specs` drops the numeric cap,
-skips eager dispatch for a paused workflow and for versioned routing without
-`use_workflow_build_id`, and the inline task carries the retry policy.
+**A7. Eager guards (Req 8).** The kernel's workflow-task completion decides which
+activities start inline. It takes a `ScheduleActivity` that requests eager execution
+only while the runtime has eager execution on for the call and the run is unversioned
+or the command sets `use_workflow_build_id`
+(`crates/tokeira-kernel/src/kernel.rs`, the completion's command loop;
+`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:528-543
+@ v1.32.0`). `start_completion_activity` starts none for a paused run (`:545-550`).
+Nothing limits how many activities one response starts inline, and the inline task
+carries the activity's retry policy through both edge translations
+(`crates/tokeira-edge/src/translate/from_internal.rs`).
 
 **A8. Truncation (Req 9).** A tonic interceptor (or the existing status mapping in
 `grpc/errors.rs`) applies `truncate_utf8(msg, 4000 − suffix.len()) + "... <truncated>"`

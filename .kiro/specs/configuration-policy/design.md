@@ -275,7 +275,7 @@ generated documentation:
 
 | Temporal key | Implementation status | Treatment |
 |---|---|---|
-| `system.enableActivityEagerExecution` | Implemented | `deployment-policy`, override `wired`: typed `policy.compatibility.enable_activity_eager_execution`, default false, startup-static and applying to every namespace; per-test bool override wins. |
+| `system.enableActivityEagerExecution` | Implemented | `deployment-policy`, override `wired`: typed `policy.compatibility.enable_activity_eager_execution`, default true as the setting ships in `common/dynamicconfig/constants.go:203-207 @ v1.32.0`, and `false` turns eager execution off; startup-static and applying to every namespace; per-test bool override wins. |
 | `history.workflowTaskHeartbeatTimeout` | Implemented | `pinned-behavioral-constant`, override `wired`: fixed 30 minutes in production, no deployment field; per-test duration override only. |
 
 Preserve the upstream `Namespace` scope and defaults in the source inventory:

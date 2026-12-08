@@ -177,12 +177,17 @@ Nothing limits how many activities one response starts inline, and the inline ta
 carries the activity's retry policy through both edge translations
 (`crates/tokeira-edge/src/translate/from_internal.rs`).
 
-**A8. Truncation (Req 9).** A tonic interceptor (or the existing status mapping in
-`grpc/errors.rs`) applies `truncate_utf8(msg, 4000 − suffix.len()) + "... <truncated>"`
-to every outgoing `Status` message longer than 4000 bytes, preserving code and details.
-The result has at most 4000 bytes and never splits a code point
-(`common/util/strings.go:9-20`,
-`common/rpc/interceptor/service_error_interceptor.go:57-60 @ v1.32.0`).
+**A8. Truncation (Req 9).** `StatusMessageLimit`
+(`crates/tokeira-edge/src/grpc/status_limit.rs`) wraps each gRPC service and rewrites
+the status in initial headers and in trailers. A message longer than 4000 bytes
+becomes `truncate_utf8(msg, 4000 − suffix.len()) + "... <truncated>"`, both in
+`grpc-message` and in the `google.rpc.Status` that `grpc-status-details-bin` carries;
+the code, each detail, and other metadata stay as they were. `1.32.0` truncates the
+message of the one status proto that also carries the details, so a client that reads
+the details sees the truncated message too. Details that do not decode as a status
+pass through untouched. The result has at most 4000 bytes and never splits a code
+point (`common/util/strings.go:9-20`,
+`common/rpc/interceptor/service_error_interceptor.go:54-63 @ v1.32.0`).
 
 ### Phase B — workflow pause
 
@@ -395,9 +400,10 @@ off.
 
 *For any* outgoing status, the message is unchanged when at most 4000 bytes and equals
 the UTF-8-safe prefix plus `"... <truncated>"` with at most 4000 bytes otherwise,
-and never splits a code point; code and details are unchanged
+and never splits a code point; the code is unchanged, and the status carried in
+`grpc-status-details-bin` keeps its code and details and takes the same message
 (`common/util/strings.go:9-20`,
-`common/rpc/interceptor/service_error_interceptor.go:57-60 @ v1.32.0`).
+`common/rpc/interceptor/service_error_interceptor.go:54-63 @ v1.32.0`).
 
 **Validates: Requirements 9.1, 9.2**
 

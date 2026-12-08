@@ -461,7 +461,11 @@ behaviour, which is now enabled, including its guards.
    with at most 4000 bytes, never splitting a code point
    (`common/util/strings.go:9-20`;
    `common/rpc/interceptor/service_error_interceptor.go:17, 54-60 @ v1.32.0`).
-2. THE truncation SHALL preserve the status code and error details.
+2. THE truncation SHALL preserve the status code and the error details, and SHALL put
+   the same truncated message in the `google.rpc.Status` that
+   `grpc-status-details-bin` carries: `1.32.0` truncates the message of the one status
+   proto that also carries the details
+   (`service_error_interceptor.go:54-63 @ v1.32.0`).
 
 ### Requirement 10: Workflow pause gate and validation
 

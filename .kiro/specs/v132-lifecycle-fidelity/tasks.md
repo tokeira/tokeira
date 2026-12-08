@@ -77,7 +77,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       retry policy on the inline task.
     - _Requirements: 8.1, 8.2, 8.3_
   - [x] 1.17 Status truncation
-    - UTF-8-safe truncation at 4000 bytes with the `"... <truncated>"` suffix.
+    - UTF-8-safe truncation at 4000 bytes with the `"... <truncated>"` suffix, in
+      `grpc-message` and in the status `grpc-status-details-bin` carries.
     - _Requirements: 9.1, 9.2_
   - [x] 1.18 Property tests: Property 11, Property 12, Property 20
     - Tags: `… Property 11: callback precondition`, `… Property 12: status message truncation`,
@@ -311,3 +312,11 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   `StartWorkflowExecution`, Requirement 1.8 and 3.7 are new, 3.5 adds the empty
   chain head, and Properties 1 and 5 state the split. Property 5 covers all three
   legs; a runtime test answers an already-completed update without a change.
+- Status truncation reaches the details (review correction to task 1.17). `1.32.0`
+  truncates the message of the status proto that also carries the details
+  (`common/rpc/interceptor/service_error_interceptor.go:54-63 @ v1.32.0`), so the
+  `google.rpc.Status` in `grpc-status-details-bin` carries the truncated message
+  too. `StatusMessageLimit` rewrites that embedded message and leaves the code and
+  every detail as they were; details that do not decode as a status pass through.
+  Requirement 9.2, A8 and Property 12 state it, and Property 12 checks the
+  embedded status.

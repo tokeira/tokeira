@@ -1,8 +1,13 @@
 //! Bound outgoing gRPC status messages at the transport boundary.
 //!
 //! Both initial headers and trailing status frames pass here, including errors
-//! produced by tonic before a handler is entered. Response data, status codes,
-//! structured details, and other metadata pass through unchanged.
+//! produced by tonic before a handler is entered. A message over the bound is
+//! truncated in `grpc-message` and in the `google.rpc.Status` that
+//! `grpc-status-details-bin` carries. `1.32.0` truncates the message of that one
+//! status proto, the proto that also carries the details
+//! (`common/rpc/interceptor/service_error_interceptor.go:54-63 @ v1.32.0`), so a
+//! client reading the details sees the truncated message too. Response data,
+//! status codes, the details themselves, and other metadata pass through unchanged.
 
 use std::{
     future::Future,
@@ -10,18 +15,49 @@ use std::{
     task::{Context, Poll},
 };
 
+use bytes::Bytes;
 use http::{HeaderMap, Request, Response};
 use http_body_util::BodyExt as _;
+use prost::Message as _;
 use tonic::{Status, body::Body, server::NamedService};
 use tower::Service;
 
 const MAX_MESSAGE_BYTES: usize = 4_000;
 const TRUNCATED_SUFFIX: &str = "... <truncated>";
+const DETAILS_HEADER: &str = "grpc-status-details-bin";
 
-fn limited_status(status: Status) -> Status {
+/// The `google.rpc.Status` that `grpc-status-details-bin` carries. Each detail is
+/// kept as the encoded `google.protobuf.Any` it arrived as: a repeated `bytes`
+/// field has the wire form of a repeated message, so re-encoding after a message
+/// change leaves every detail byte for byte as it was.
+#[derive(Clone, PartialEq, ::prost::Message)]
+struct EncodedStatus {
+    #[prost(int32, tag = "1")]
+    code: i32,
+    #[prost(string, tag = "2")]
+    message: String,
+    #[prost(bytes = "vec", repeated, tag = "3")]
+    details: Vec<Vec<u8>>,
+}
+
+/// `details` with the message of the status they encode replaced by `message`.
+/// `None` when there are no details or they do not decode as a status; such
+/// details pass through untouched.
+fn details_with_message(details: &[u8], message: &str) -> Option<Bytes> {
+    if details.is_empty() {
+        return None;
+    }
+    let mut status = EncodedStatus::decode(details).ok()?;
+    status.message = message.to_owned();
+    Some(status.encode_to_vec().into())
+}
+
+/// `status` with its message truncated to the bound, and the same message in
+/// the status its details encode; `None` when the message is within the bound.
+fn limited_status(status: &Status) -> Option<(Status, bool)> {
     let message = status.message();
     if message.len() <= MAX_MESSAGE_BYTES {
-        return status;
+        return None;
     }
     let mut end = MAX_MESSAGE_BYTES - TRUNCATED_SUFFIX.len();
     // Back up only to a code-point boundary, never pad the result to 4000
@@ -30,28 +66,36 @@ fn limited_status(status: Status) -> Status {
     while !message.is_char_boundary(end) {
         end -= 1;
     }
-    Status::with_details_and_metadata(
+    let message = format!("{}{}", &message[..end], TRUNCATED_SUFFIX);
+    let details = details_with_message(status.details(), &message);
+    let rewrote_details = details.is_some();
+    let limited = Status::with_details_and_metadata(
         status.code(),
-        format!("{}{}", &message[..end], TRUNCATED_SUFFIX),
-        status.details().to_vec().into(),
+        message,
+        details.unwrap_or_else(|| Bytes::copy_from_slice(status.details())),
         status.metadata().clone(),
-    )
+    );
+    Some((limited, rewrote_details))
 }
 
 fn limit_headers(headers: &mut HeaderMap) {
     let Some(status) = Status::from_header_map(headers) else {
         return;
     };
-    if status.message().len() <= MAX_MESSAGE_BYTES {
+    let Some((limited, rewrote_details)) = limited_status(&status) else {
+        return;
+    };
+    let mut encoded = HeaderMap::new();
+    if limited.add_header(&mut encoded).is_err() {
         return;
     }
-    let mut encoded = HeaderMap::new();
-    if limited_status(status).add_header(&mut encoded).is_ok()
-        && let Some(message) = encoded.remove("grpc-message")
-    {
-        // Replace this header alone: grpc-status-details-bin must remain byte
-        // identical, even when its embedded message differs from the outer one.
+    if let Some(message) = encoded.remove("grpc-message") {
         headers.insert("grpc-message", message);
+    }
+    // Details that do not decode as a status keep their original header bytes;
+    // only details whose embedded message changed are re-sent.
+    if rewrote_details && let Some(details) = encoded.remove(DETAILS_HEADER) {
+        headers.insert(DETAILS_HEADER, details);
     }
 }
 
@@ -105,22 +149,30 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
     use proptest::prelude::*;
     use std::convert::Infallible;
     use tonic::{Code, metadata::MetadataMap};
 
+    fn embedded(headers: &HeaderMap) -> EncodedStatus {
+        EncodedStatus::decode(Status::from_header_map(headers).unwrap().details()).unwrap()
+    }
+
     #[tokio::test]
-    async fn service_limits_initial_and_trailing_status_without_changing_details() {
+    async fn service_limits_initial_and_trailing_status_and_its_embedded_message() {
         for trailing in [false, true] {
+            let message = "🦀".repeat(1100);
+            let details = EncodedStatus {
+                code: Code::InvalidArgument as i32,
+                message: message.clone(),
+                details: vec![b"first-detail".to_vec(), b"second-detail".to_vec()],
+            };
             let original = Status::with_details(
                 Code::InvalidArgument,
-                "🦀".repeat(1100),
-                Bytes::from_static(b"structured-details"),
+                message,
+                details.encode_to_vec().into(),
             );
             let mut headers = HeaderMap::new();
             original.add_header(&mut headers).unwrap();
-            let details = headers.get("grpc-status-details-bin").cloned();
             let mut service = StatusMessageLimit::new(tower::service_fn(move |_request| {
                 let headers = headers.clone();
                 async move {
@@ -153,26 +205,55 @@ mod tests {
             assert!(limited.message().len() <= MAX_MESSAGE_BYTES);
             assert!(limited.message().ends_with(TRUNCATED_SUFFIX));
             assert_eq!(limited.code(), Code::InvalidArgument);
-            assert_eq!(headers.get("grpc-status-details-bin"), details.as_ref());
+            assert_eq!(
+                embedded(&headers),
+                EncodedStatus {
+                    message: limited.message().to_owned(),
+                    ..details
+                }
+            );
         }
+    }
+
+    #[test]
+    fn details_that_are_not_a_status_pass_through_untouched() {
+        let original = Status::with_details(
+            Code::Internal,
+            "x".repeat(5000),
+            Bytes::from_static(&[0xff]),
+        );
+        let mut headers = HeaderMap::new();
+        original.add_header(&mut headers).unwrap();
+        let before = headers.get(DETAILS_HEADER).cloned();
+        limit_headers(&mut headers);
+        assert!(
+            Status::from_header_map(&headers)
+                .unwrap()
+                .message()
+                .ends_with(TRUNCATED_SUFFIX)
+        );
+        assert_eq!(headers.get(DETAILS_HEADER), before.as_ref());
     }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
 
         // Feature: v132-lifecycle-fidelity, Property 12: status message truncation
-        // Compare a code-point model, preserving details and metadata exactly
-        // (common/util/strings.go:9-20; common/rpc/interceptor/service_error_interceptor.go:57-60 @ v1.32.0).
+        // Compare a code-point model; the embedded status takes the same message and
+        // keeps its code and details (common/util/strings.go:9-20;
+        // common/rpc/interceptor/service_error_interceptor.go:54-63 @ v1.32.0).
         #[test]
         fn status_message_truncation(chars in prop::collection::vec(any::<char>(), 0..2200), code in 0i32..17,
-            details in prop::collection::vec(any::<u8>(), 0..80)) {
+            details in prop::option::of(prop::collection::vec(prop::collection::vec(any::<u8>(), 0..40), 0..4))) {
             let message: String = chars.into_iter().collect();
             let mut metadata = MetadataMap::new();
             metadata.insert("test-metadata", "preserved".parse().unwrap());
-            let status = Status::with_details_and_metadata(Code::from_i32(code), &message, details.clone().into(), metadata.clone());
+            let carried = details.map(|details| EncodedStatus { code, message: message.clone(), details });
+            let encoded = carried.as_ref().map(|status| status.encode_to_vec()).unwrap_or_default();
+            let status = Status::with_details_and_metadata(Code::from_i32(code), &message, encoded.into(), metadata.clone());
             let mut headers = HeaderMap::new();
             status.add_header(&mut headers).unwrap();
-            let previous_details = headers.get("grpc-status-details-bin").cloned();
+            let previous_details = headers.get(DETAILS_HEADER).cloned();
             limit_headers(&mut headers);
             let result = Status::from_header_map(&headers).unwrap();
             let expected = if message.len() > 4000 {
@@ -182,13 +263,16 @@ mod tests {
                     bytes <= 4000 - "... <truncated>".len()
                 }).collect();
                 prefix + "... <truncated>"
-            } else { message };
-            prop_assert_eq!(result.message(), expected);
+            } else { message.clone() };
+            prop_assert_eq!(result.message(), expected.as_str());
             prop_assert!(result.message().len() <= 4000);
             prop_assert_eq!(result.code(), Code::from_i32(code));
-            prop_assert_eq!(result.details(), details.as_slice());
-            prop_assert_eq!(headers.get("grpc-status-details-bin"), previous_details.as_ref());
             prop_assert_eq!(result.metadata().get("test-metadata"), metadata.get("test-metadata"));
+            match carried {
+                None => prop_assert!(headers.get(DETAILS_HEADER).is_none()),
+                Some(_) if message.len() <= 4000 => prop_assert_eq!(headers.get(DETAILS_HEADER), previous_details.as_ref()),
+                Some(carried) => prop_assert_eq!(embedded(&headers), EncodedStatus { message: expected, ..carried }),
+            }
         }
     }
 }

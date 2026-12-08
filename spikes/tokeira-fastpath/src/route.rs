@@ -133,7 +133,12 @@ impl FastPathRuntime {
 
 #[async_trait]
 impl WorkflowRuntimeApi for FastPathRuntime {
-    async fn start_workflow(&self, req: StartRequest) -> Result<WorkflowMutationOutcome> {
+    async fn start_workflow(&self, mut req: StartRequest) -> Result<WorkflowMutationOutcome> {
+        // This answer has no room for an eager task, so a start through it
+        // runs without one, as the existing runtime's `start_workflow` does: a
+        // task started for a caller that never receives it would only wait
+        // out its timeout.
+        req.eager_execution_accepted = false;
         match self
             .detached(move |fast| async move { fast.start(req).await })
             .await?

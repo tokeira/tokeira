@@ -81,7 +81,9 @@ The failures are encoded in the wire shape (`failure.rs`) from local message
 definitions whose tags match the vendored protos, so the spike needs no new
 dependency.
 
-A speculative workflow task (an update's) is dispatched as a normal one is.
+A speculative workflow task (an update's) is dispatched as a normal one is. An
+eager start's first task is dispatched nowhere: the kernel schedules and starts
+it in the start's own transition, and it goes back in the start's response.
 Work on another run is carried out after the commit (*Work on other runs*), and
 so are Nexus calls and completion callbacks (*Nexus operations and completion
 callbacks*). Every effect the kernel can ask for has a task; none is refused.
@@ -855,7 +857,7 @@ this branch:
 | Claim | Result | Evidence |
 |---|---|---|
 | 1. Durable | Held | Over the in-memory log, a kill at every fault point for generated workloads, then replay, reaches the uninterrupted state (`tests/durable.rs`). Through the server on DSQL, a kill at each of the four fault points under 2,000 stage 1 workflows, then replay by a second process: every workflow finished correctly. |
-| 2. Conformant | Not held | The functional corpus's in-scope suites ran on both paths. Each fast-path failure that is not a refusal of an out-of-scope feature is one of the open deviations. Beside the corpus: the SDK worker completes every stage 1 operation; the one-activity and stage 1 histories match v1.31.0's event for event; the Temporal CLI reads them back; the SDK's queries-and-updates check passes on both paths with matching histories; out-of-scope calls are refused (`Unimplemented`, `Unsupported`), and a refused transition commits nothing. Six deviations remain open, listed under *Conformance with v1.31.0*. |
+| 2. Conformant | Not held | The functional corpus's in-scope suites ran on both paths. Each fast-path failure that is not a refusal of an out-of-scope feature is one of the open deviations. Beside the corpus: the SDK worker completes every stage 1 operation; the one-activity and stage 1 histories match v1.31.0's event for event; the Temporal CLI reads them back; the SDK's queries-and-updates check passes on both paths with matching histories; out-of-scope calls are refused (`Unimplemented`, `Unsupported`), and a refused transition commits nothing. Five deviations remain open, listed under *Conformance with v1.31.0*. |
 | 3. One write per batch | Held | At every rate, appends, statements and round trips were the same number: one `INSERT` per batch. No read on the hot path: no resolution read in any run, the only read being replay's at start. The cluster's transactions tracked the appends. Idle: an hour with a worker connected made no store operation. Visibility is written outside the log (*Visibility*), in transactions that many runs share: a short workflow's images cost about 0.12 DPU (*Visibility on DSQL*). |
 | 4. Faster per step | Held | The fast path's durable step averaged 10.8 to 12.5 ms at every rate up to 500, waiting for the append in flight included. The existing backend's successful commit averaged 21.3 to 31.4 ms. A workflow's durable writes: 7 records in 7 or fewer appends, against 12 commits and 2 conflicts. Same machine, same cluster. |
 | 5. A known ceiling | Held | The fast path: about 600 workflows a second on a c7g.medium (1 Graviton vCPU, 2 GiB), limited by CPU; the log was not the limit. Past it, nothing refuses work, and latency grows without bound. With the existing storage on DSQL as well, that engine's own background work lowers it to about 500, and the visibility writer's few points of the core to between 400 and 500. With `tokeirad`'s default connection pool, the writer kept lists current at every rate the engine held (*Visibility on DSQL*). The existing backend: about 75 a second, limited by its DSQL connection pool. |
@@ -1206,6 +1208,19 @@ v1.31.0's own reset persists nothing; it answers success on a running run and
   with the worker: the next task does not send them again, and only a retried
   attempt does, because in v1.31.0 a sent update never goes back to admitted
   (`update.go:411-430` @ v1.31.0).
+- **Eager workflow start.** A start that asks for eager execution gets its
+  first workflow task in the response, started for the caller in the start's
+  own transition and never queued, with the whole history. As in v1.31.0, the
+  start runs eagerly unless its first task backs off (a start delay, or a cron
+  schedule's first time); `system.enableEagerWorkflowStart` is on by default,
+  and the fast path reads no dynamic config (`startworkflow/api.go:144-157`,
+  `create_workflow_util.go` @ v1.31.0). An update-with-start never runs eagerly;
+  the edge refuses the combination as v1.31.0's frontend does. A retry of the
+  start that asks for eager execution gets the same task while it is still
+  the first attempt, started and before its deadline, and the run alone after
+  that (`respondToRetriedRequest`, `startworkflow/api.go:538-576` @ v1.31.0).
+  The task gets its start-to-close timeout like a polled one, and when it
+  times out, its retry goes through matching.
 - **A completion the server refuses.** An invalid command fails the workflow
   task with its cause, aborts the updates sent on it as `WorkflowNotReady`, and
   answers the worker `InvalidArgument` (`NotFound` for an unknown update);
@@ -1253,9 +1268,8 @@ Each of these is a defect to close.
 
 | Behaviour | v1.31.0 | Fast path |
 |---|---|---|
-| Sticky queues | a cached worker's next task goes to its sticky queue with the new events only; a speculative task no sticky worker takes times out schedule-to-start and moves to the normal queue | every workflow task but an inline one goes to the normal queue with full history; the history names the normal queue; a speculative task never waits on a sticky queue, so never times out there |
+| Sticky queues | a cached worker's next task goes to its sticky queue with the new events only; a speculative task no sticky worker takes times out schedule-to-start and moves to the normal queue | every workflow task but an inline or eager one goes to the normal queue with full history; the history names the normal queue; a speculative task never waits on a sticky queue, so never times out there |
 | Sticky polls | wait on the sticky queue | served from the poll's normal queue, so a sticky poll is not parked on a queue nothing feeds (*Sticky polls*) |
-| Eager workflow start | on by default (`system.enableEagerWorkflowStart`): the first task returns in the start response | stripped; the worker polls for it |
 | A chain's next run (continue-as-new, retry, cron) | created in the close's own transaction and dated at the close's time; its task ids still rise along the chain, drawn from the shard's sequence | started after the close commits and dated at that start, so its started event, its first task and its run timeout are a few milliseconds late, or, after a crash between the two, late by the time the fast path was down. The edge derives a task id from the event's time plus its event id, so a successor dated at the close would carry task ids below the close's (`TestWorkflowContinueAsNewTaskID`); closing this needs an edge task id that rises along a chain. The existing runtime dates its successors after the close too |
 | A schedule's runs in a fast-path namespace | start in that namespace as any run does | start on the existing runtime; moving them to the fast path needs a change to `tokeira-runtime` |
 | A worker endpoint's unanswered Nexus start or cancel | each request times out after `component.nexusoperations.request.timeout` (10 s) and is retried with backoff (`components/nexusoperations/executors.go:222-260, 514-531`) | the task waits for a worker until the operation's own deadline, without an attempt failure; the existing runtime does the same. An external endpoint's request gets v1.31.0's timeout from the shared HTTP client |
@@ -1372,8 +1386,9 @@ for generated data, and to refusing a base memory does not hold.
 
 `tests/workflow.rs` drives the workflow component through the CHASM engine over
 the durable store: the one-activity workflow with a retry, a timer, a
-workflow-task timeout, an inline workflow task dispatched to no queue and
-timing out like a polled one, an effect on another run committed with its
+workflow-task timeout, an inline workflow task and an eager start's first task
+each dispatched to no queue and timing out like a polled one, an effect on
+another run committed with its
 pending entry, and the rebuild from the log. For timeouts, a run timeout, an execution timeout counted from the chain's
 first run, a speculative task nobody starts timing out after five seconds, and
 one started in time that its deadline leaves alone. For heartbeats, one that
@@ -1392,7 +1407,11 @@ started and returned, with a held query kept for it, one that does not ask
 leaving it to a poll, an update admitted mid-task riding it, and a
 heartbeat's inline task not sending its update again; unit tests in
 `update.rs` hold an update a heartbeat left with the worker to being sent on
-no later task until a retried attempt. For queries, a direct query and one held behind a workflow task.
+no later task until a retried attempt. For eager workflow start, a start
+getting its first task started and returned with the whole history, one that
+backs off not running eagerly, a retry getting the task again only while it is
+the first attempt and live, and an update-with-start not running eagerly.
+For queries, a direct query and one held behind a workflow task.
 For updates, an update accepted and completed on a speculative task, a rejected
 one that leaves no trace in history, one the worker ignores (rejected as
 unprocessed), a repeated update id, update-with-start, an update whose

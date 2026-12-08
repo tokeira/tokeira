@@ -45,9 +45,9 @@ use tokeira_runtime::{
     NexusEndpointSpecTarget, NexusEndpointStore, NexusNamespaceResolver, NexusTaskBroker,
     NexusTaskRequest, QueryResult, SPECULATIVE_START_TO_CLOSE_TIMEOUT_TOTAL,
     SPECULATIVE_TIMER_TASK_REQUESTS_TOTAL, SPECULATIVE_WFT_COMMITS_TOTAL,
-    SPECULATIVE_WFT_ROLLBACKS_TOTAL, StartWorkflowResult, UpdateAbortedByClosingWorkflow,
-    UpdateLifecycleSnapshot, UpdateLifecycleStage, UpdateOutcome, UpdateWaitPolicy,
-    WorkflowActivation, WorkflowClosing, WorkflowNotReady,
+    SPECULATIVE_WFT_ROLLBACKS_TOTAL, StartWorkflowResult, StartedWorkflowTask,
+    UpdateAbortedByClosingWorkflow, UpdateLifecycleSnapshot, UpdateLifecycleStage, UpdateOutcome,
+    UpdateWaitPolicy, WorkflowActivation, WorkflowClosing, WorkflowNotReady,
 };
 use tokeira_storage::{
     ChasmNodeRepository, InMemoryChasmNodeStore, InMemoryStore, NodePersistOutcome, RunRepository,
@@ -642,6 +642,153 @@ async fn a_heartbeat_s_inline_task_does_not_resend_its_update() {
         matches!(snapshot.outcome, Some(UpdateOutcome::Rejected { .. })),
         "{snapshot:?}"
     );
+}
+
+fn eager_start(now: OffsetDateTime) -> StartRequest {
+    StartRequest {
+        eager_execution_accepted: true,
+        ..start_request(now)
+    }
+}
+
+/// The eager task a start answered with, or `None` for a plain answer.
+fn eager_task_of(result: StartWorkflowResult) -> Option<StartedWorkflowTask> {
+    match result {
+        StartWorkflowResult::Started {
+            eager_workflow_task,
+            ..
+        }
+        | StartWorkflowResult::Deduped {
+            eager_workflow_task,
+            ..
+        } => eager_workflow_task,
+        other => panic!("start was not answered: {other:?}"),
+    }
+}
+
+async fn started_event(fast: &Arc<FastPath>) -> HistoryEventKind {
+    let history = fast.history(ids().3, 0, usize::MAX).await.unwrap();
+    history[0].0.kind.clone()
+}
+
+// A start that asks for eager execution gets its first task started for its
+// caller in the start's own transition and returned with the whole history,
+// and the worker completes it like a polled one (`startworkflow/api.go:144-157,
+// 751-805`, `create_workflow_util.go` @ v1.31.0).
+#[tokio::test]
+async fn an_eager_start_returns_its_first_task_started() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    let task = eager_task_of(
+        fast.start(eager_start(OffsetDateTime::now_utc()))
+            .await
+            .unwrap(),
+    )
+    .expect("the start returned its first task");
+    assert_eq!(task.token.started_event_id, 3);
+    assert_eq!(task.token.attempt, 1);
+    assert_eq!(task.previous_started_event_id, 0);
+    assert_eq!(task.last_event_id_at_start, 3);
+    assert!(!task.is_sticky_match);
+    assert_eq!(
+        kinds(&fast).await,
+        [
+            "WorkflowExecutionStartedV2",
+            "WorkflowTaskScheduled",
+            "WorkflowTaskStarted",
+        ]
+    );
+    assert!(started_event(&fast).await.eager_execution_accepted());
+    let history = fast.history(ids().3, 0, usize::MAX).await.unwrap();
+    assert!(matches!(
+        &history[2].0.kind,
+        HistoryEventKind::WorkflowTaskStarted { identity, .. } if identity.0 == "tester"
+    ));
+
+    complete(&fast, vec![complete_workflow()]).await;
+    assert_eq!(status(&fast).await, ExecutionStatus::Completed);
+}
+
+// A first task that backs off (a start delay, or a cron schedule's first time)
+// cannot run eagerly, and v1.31.0 turns the request down without an error.
+#[tokio::test]
+async fn a_start_that_backs_off_does_not_run_eagerly() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    let result = fast
+        .start(StartRequest {
+            workflow_start_delay: Some(Duration::seconds(30)),
+            ..eager_start(OffsetDateTime::now_utc())
+        })
+        .await
+        .unwrap();
+    assert!(eager_task_of(result).is_none());
+    assert_eq!(kinds(&fast).await, ["WorkflowExecutionStartedV2"]);
+    assert!(!started_event(&fast).await.eager_execution_accepted());
+}
+
+// A retry of an eager start answers with the same task while it is still the
+// first attempt, started and live; a retry that does not ask for it, or one
+// that comes after the task's deadline or its completion, gets the run alone
+// (`respondToRetriedRequest`, `startworkflow/api.go:538-576` @ v1.31.0).
+#[tokio::test]
+async fn a_retried_eager_start_returns_its_task_while_it_is_the_first_attempt() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    let now = OffsetDateTime::now_utc();
+    let first = eager_task_of(fast.start(eager_start(now)).await.unwrap()).unwrap();
+
+    let again = eager_task_of(fast.start(eager_start(now)).await.unwrap())
+        .expect("the retry returned the task again");
+    assert_eq!(again.token, first.token);
+    assert!(
+        eager_task_of(fast.start(start_request(now)).await.unwrap()).is_none(),
+        "a retry that does not ask for the task got it"
+    );
+    assert!(
+        eager_task_of(
+            fast.start(eager_start(now + Duration::seconds(11)))
+                .await
+                .unwrap()
+        )
+        .is_none(),
+        "a retry after the task's deadline got it"
+    );
+
+    complete_empty(&fast).await;
+    assert!(
+        eager_task_of(fast.start(eager_start(now)).await.unwrap()).is_none(),
+        "a retry after the task completed got it"
+    );
+}
+
+// An update-with-start never runs eagerly (`errMultiOpEagerWorkflow`,
+// `workflow_handler.go` @ v1.31.0): its first task goes through matching and
+// carries the update.
+#[tokio::test]
+async fn an_update_with_start_does_not_run_eagerly() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    let runtime = FastPathRuntime::new(fast.clone());
+    let operation = tokio::spawn(async move {
+        runtime
+            .execute_multi_operation(
+                eager_start(OffsetDateTime::now_utc()),
+                "u1".into(),
+                "set".into(),
+                payloads("update-input"),
+                request("u1", OffsetDateTime::now_utc()),
+                StdDuration::from_secs(5),
+                UpdateWaitPolicy::Completed,
+                64,
+            )
+            .await
+    });
+    assert_eq!(deliver(&fast).await, vec!["u1".to_owned()]);
+    assert!(!started_event(&fast).await.eager_execution_accepted());
+    let state = fast.load_run(ids().3).await.unwrap().unwrap();
+    complete(
+        &fast,
+        vec![accept("u1", state.last_event_id), respond("u1", "started")],
+    )
+    .await;
+    assert!(operation.await.unwrap().unwrap().started);
 }
 
 fn accept(update_id: &str, sequencing_event_id: i64) -> WorkflowCommand {

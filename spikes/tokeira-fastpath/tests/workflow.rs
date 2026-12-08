@@ -667,6 +667,37 @@ async fn an_inline_task_is_not_dispatched_and_times_out() {
     assert_eq!(stack.workflow_tasks(), 2);
 }
 
+// An eager start's first task is started for the start's caller and dispatched
+// nowhere, as v1.31.0 writes no transfer task for it (`create_workflow_util.go`
+// @ v1.31.0); it times out like a polled one, and its retry goes through
+// matching (`TestEagerWorkflowStart_RetryTaskAfterTimeout`).
+#[tokio::test]
+async fn an_eager_first_task_is_not_dispatched_and_times_out() {
+    let log = Arc::new(MemoryLog::new());
+    let stack = Stack::open(&log, T0).await;
+    start_from(
+        &stack,
+        StartRequest {
+            eager_execution_accepted: true,
+            reserved_poller_identity: Some(WorkerIdentity("starter".into())),
+            ..start_request(stack.now())
+        },
+    )
+    .await;
+    assert_eq!(stack.workflow_tasks(), 0, "the eager task was dispatched");
+    assert_eq!(pending(&stack).await.unwrap().started_event_id, Some(3));
+
+    stack.advance(Duration::seconds(10));
+    stack.sweeper.sweep_once().await;
+    let kinds = kinds(&stack).await;
+    assert_eq!(
+        kinds[kinds.len() - 2..],
+        ["WorkflowTaskStarted", "WorkflowTaskTimedOut"]
+    );
+    assert_eq!(pending(&stack).await.unwrap().attempt, 2);
+    assert_eq!(stack.workflow_tasks(), 1);
+}
+
 // An effect on another run commits with the source's pending entry, which the
 // cross-run delivery resolves later (the backend's tests cover the delivery).
 #[tokio::test]

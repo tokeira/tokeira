@@ -250,6 +250,14 @@ Property-based tests validate all 15 correctness properties from the revised des
     `by_id_activity_calls_on_a_closed_run_answer_workflow_completed`.
   - _Requirements: 1.7_
 
+- [x] 18. Check a response's attempt against the state it changes
+  - Carry the token's schedule event and attempt into the lane with a completion, terminal failure
+    or cancellation; make the same check in the retry commit; refuse an unstarted attempt.
+  - Refuse in the kernel a worker's response applied to an unstarted attempt.
+  - Apply a response by ID to the attempt that is current when it is written: resolve the activity
+    again when its write is refused because the attempt changed.
+  - _Requirements: 13.1, 13.2, 13.3, 13.4, 13.5_
+
 ## Notes
 
 - All property tests are required — they validate externally-visible correctness contracts.
@@ -289,7 +297,8 @@ Property-based tests validate all 15 correctness properties from the revised des
     { "id": 12, "tasks": ["14.1", "14.2", "14.3", "14.4", "14.5"] },
     { "id": 13, "tasks": ["15"] },
     { "id": 14, "tasks": ["16.1", "16.2"] },
-    { "id": 15, "tasks": ["17"] }
+    { "id": 15, "tasks": ["17"] },
+    { "id": 16, "tasks": ["18"] }
   ]
 }
 ```

@@ -30,12 +30,12 @@ use tokeira_clock::{Clock, system_clock};
 use tokeira_types::{EventPrincipal, NamespaceId, WorkerTaskClass};
 
 use crate::{
-    errors::{EdgeError, EdgeResult},
+    errors::{EdgeError, EdgeResult, NAMESPACE_STATES_DEFAULT, NAMESPACE_STATES_REGISTERED},
     metrics::{
         record_authorization_denied, record_authorization_duration, record_authorization_error,
         record_scoped_worker_authorization_denied,
     },
-    namespace_cache::{NamespaceCache, ResolvedNamespace},
+    namespace_cache::{NamespaceCache, NamespaceState, ResolvedNamespace},
     request_id::{RequestId, RequestIdGenerator, UuidRequestIdGenerator, extract_or_generate},
 };
 
@@ -91,6 +91,7 @@ pub enum Action {
     ListNamespaces,
     RegisterNamespace,
     UpdateNamespace,
+    DeprecateNamespace,
     GetWorkflowExecutionHistoryReverse,
     DescribeTaskQueue,
     ListTaskQueuePartitions,
@@ -176,6 +177,7 @@ impl Action {
         Self::ListNamespaces,
         Self::RegisterNamespace,
         Self::UpdateNamespace,
+        Self::DeprecateNamespace,
         Self::GetWorkflowExecutionHistoryReverse,
         Self::DescribeTaskQueue,
         Self::ListTaskQueuePartitions,
@@ -261,6 +263,7 @@ impl Action {
             Action::ListNamespaces => "list_namespaces",
             Action::RegisterNamespace => "register_namespace",
             Action::UpdateNamespace => "update_namespace",
+            Action::DeprecateNamespace => "deprecate_namespace",
             Action::GetWorkflowExecutionHistoryReverse => "get_workflow_execution_history_reverse",
             Action::DescribeTaskQueue => "describe_task_queue",
             Action::ListTaskQueuePartitions => "list_task_queue_partitions",
@@ -363,6 +366,7 @@ impl Action {
             Action::ListNamespaces => "ListNamespaces",
             Action::RegisterNamespace => "RegisterNamespace",
             Action::UpdateNamespace => "UpdateNamespace",
+            Action::DeprecateNamespace => "DeprecateNamespace",
             Action::GetWorkflowExecutionHistoryReverse => "GetWorkflowExecutionHistoryReverse",
             Action::DescribeTaskQueue => "DescribeTaskQueue",
             Action::ListTaskQueuePartitions => "ListTaskQueuePartitions",
@@ -572,6 +576,9 @@ impl Action {
                 "UpdateNamespace" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/UpdateNamespace"
                 }
+                "DeprecateNamespace" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/DeprecateNamespace"
+                }
                 "GetWorkflowExecutionHistoryReverse" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/GetWorkflowExecutionHistoryReverse"
                 }
@@ -635,6 +642,21 @@ impl Action {
         }
     }
 
+    /// The namespace states that accept this call. A call that starts new work
+    /// needs a registered namespace; every other call that reaches the state
+    /// check also accepts a deprecated one, `UpdateNamespace` included
+    /// (`common/rpc/interceptor/namespace_validator.go:41-56, 359-379 @ v1.31.0`).
+    /// The Nexus HTTP dispatch checks the state itself, after it authorizes.
+    #[must_use]
+    pub const fn allowed_namespace_states(self) -> &'static [NamespaceState] {
+        match self {
+            Self::StartWorkflowExecution | Self::SignalWithStartWorkflowExecution => {
+                NAMESPACE_STATES_REGISTERED
+            }
+            _ => NAMESPACE_STATES_DEFAULT,
+        }
+    }
+
     /// Authorization metadata verified against `common/api/metadata.go @ v1.31.0`.
     pub const fn classification(self) -> CallClassification {
         let (scope, access) = match self {
@@ -674,6 +696,7 @@ impl Action {
             | Action::PollActivityExecution => (Scope::Namespace, Access::ReadOnly),
             Action::RegisterNamespace
             | Action::UpdateNamespace
+            | Action::DeprecateNamespace
             | Action::AddSearchAttributes
             | Action::RemoveSearchAttributes
             | Action::DeleteNamespace => (Scope::Namespace, Access::Admin),
@@ -783,6 +806,7 @@ impl Action {
             | Self::ListNamespaces
             | Self::RegisterNamespace
             | Self::UpdateNamespace
+            | Self::DeprecateNamespace
             | Self::GetWorkflowExecutionHistoryReverse
             | Self::ListTaskQueuePartitions
             | Self::DeleteWorkflowExecution
@@ -818,6 +842,23 @@ impl Action {
             | Self::HealthRead => None,
         }
     }
+}
+
+/// Refuse a namespace whose state is not one of `allowed`, with the state and
+/// the allowed states (`common/rpc/interceptor/namespace_validator.go:359-379
+/// @ v1.31.0`).
+pub(crate) fn check_namespace_state(
+    namespace: &ResolvedNamespace,
+    allowed: &'static [NamespaceState],
+) -> EdgeResult<()> {
+    if allowed.contains(&namespace.state) {
+        return Ok(());
+    }
+    Err(EdgeError::NamespaceInvalidState {
+        namespace: namespace.name.clone(),
+        state: namespace.state,
+        allowed,
+    })
 }
 
 /// Edge authentication and authorization pipeline.
@@ -1257,7 +1298,30 @@ impl EdgeInterceptors {
         action: Action,
         is_long_poll: bool,
     ) -> EdgeResult<EdgeContext> {
-        self.begin_with_worker_target(headers, namespace_name, action, is_long_poll, None)
+        self.begin_with_worker_target(
+            headers,
+            namespace_name,
+            action,
+            is_long_poll,
+            None,
+            action.allowed_namespace_states(),
+        )
+        .await
+    }
+
+    /// [`Self::begin`] for a call that is authorized as `action` but whose own
+    /// API accepts `allowed` namespace states. `ExecuteMultiOperation` is
+    /// authorized as its start leg, yet v1.31.0 names only the two start calls
+    /// as registered-only, so the composition accepts a deprecated namespace
+    /// (`common/rpc/interceptor/namespace_validator.go:41-56 @ v1.31.0`).
+    pub async fn begin_accepting_states(
+        &self,
+        headers: &HeaderMap,
+        namespace_name: Option<&str>,
+        action: Action,
+        allowed: &'static [NamespaceState],
+    ) -> EdgeResult<EdgeContext> {
+        self.begin_with_worker_target(headers, namespace_name, action, false, None, allowed)
             .await
     }
 
@@ -1286,6 +1350,7 @@ impl EdgeInterceptors {
                 operation,
                 target: WorkerTarget::Preflight,
             }),
+            action.allowed_namespace_states(),
         )
         .await
     }
@@ -1297,6 +1362,7 @@ impl EdgeInterceptors {
         action: Action,
         is_long_poll: bool,
         worker: Option<WorkerCallTarget<'_>>,
+        allowed_states: &'static [NamespaceState],
     ) -> EdgeResult<EdgeContext> {
         let request_id = extract_or_generate(headers, self.request_ids.as_ref());
         let started = Instant::now();
@@ -1342,27 +1408,22 @@ impl EdgeInterceptors {
         .filter(|_| principal_propagation_enabled(self.principal_attribution));
         record_authorization_duration(action.api_name(), "allowed", started.elapsed());
 
-        // Namespace lifecycle metadata RPCs authorize the requested/resolved
-        // name but perform their own lookup because creation has no record yet
-        // and Describe/Update must remain able to observe deleted tombstones.
+        // Register and Describe authorize the requested name but stay outside
+        // the state check: creation has no record yet, and Describe reads
+        // persistence itself so that it can observe a deleted namespace.
+        // DeleteNamespace accepts every state and resolves by name or ID itself
+        // (`common/rpc/interceptor/namespace_validator.go:41-46, 252-283 @ v1.31.0`).
         let namespace = match namespace_name.filter(|_| {
             !matches!(
                 action,
-                Action::RegisterNamespace
-                    | Action::DescribeNamespace
-                    | Action::UpdateNamespace
-                    | Action::DeleteNamespace
+                Action::RegisterNamespace | Action::DescribeNamespace | Action::DeleteNamespace
             )
         }) {
             Some(name) => {
                 let Some(ns) = self.namespaces.get(name).await.map_err(EdgeError::from)? else {
                     return Err(EdgeError::NamespaceNotFound(name.to_string()));
                 };
-
-                if ns.deleted {
-                    return Err(EdgeError::NamespaceDeleted(name.to_string()));
-                }
-
+                check_namespace_state(&ns, allowed_states)?;
                 Some(ns)
             }
             None => None,
@@ -2370,6 +2431,147 @@ mod tests {
                 .await
                 .expect("v1.31 health API is allowed before role checks");
         }
+    }
+
+    /// The namespace state check follows v1.31.0's per-call table for every call
+    /// admitted with a namespace name
+    /// (`common/rpc/interceptor/namespace_validator.go:41-56, 252-283, 359-379
+    /// @ v1.31.0`).
+    #[tokio::test]
+    async fn begin_checks_the_namespace_state_each_call_accepts() {
+        let namespaces = Arc::new(crate::namespace_cache::InMemoryNamespaceCache::new());
+        let states = [
+            ("registered", NamespaceState::Registered),
+            ("deprecated", NamespaceState::Deprecated),
+            ("deleted", NamespaceState::Deleted),
+        ];
+        for (name, state) in states {
+            namespaces
+                .insert(ResolvedNamespace {
+                    state,
+                    ..ResolvedNamespace::active(name)
+                })
+                .await
+                .expect("seed namespace");
+        }
+        let edge = EdgeInterceptors::permissive(namespaces);
+
+        for action in Action::ALL.iter().copied() {
+            let allowed: &[NamespaceState] = match action {
+                Action::RegisterNamespace | Action::DescribeNamespace | Action::DeleteNamespace => {
+                    &[
+                        NamespaceState::Registered,
+                        NamespaceState::Deprecated,
+                        NamespaceState::Deleted,
+                    ]
+                }
+                Action::StartWorkflowExecution | Action::SignalWithStartWorkflowExecution => {
+                    &[NamespaceState::Registered]
+                }
+                _ => &[NamespaceState::Registered, NamespaceState::Deprecated],
+            };
+            for (name, state) in states {
+                let outcome = edge
+                    .begin(&HeaderMap::new(), Some(name), action, false)
+                    .await;
+                if allowed.contains(&state) {
+                    assert!(outcome.is_ok(), "{action:?} accepts a {state:?} namespace");
+                    continue;
+                }
+                let error = outcome.expect_err("the state refuses the call");
+                let EdgeError::NamespaceInvalidState {
+                    namespace,
+                    state: reported,
+                    allowed: reported_allowed,
+                } = &error
+                else {
+                    panic!("{action:?} on a {state:?} namespace: {error:?}");
+                };
+                assert_eq!(namespace, name);
+                assert_eq!(*reported, state);
+                assert_eq!(*reported_allowed, allowed, "{action:?}");
+            }
+        }
+
+        // The messages name the state and the allowed states, joined with " or ".
+        let start = edge
+            .begin(
+                &HeaderMap::new(),
+                Some("deprecated"),
+                Action::StartWorkflowExecution,
+                false,
+            )
+            .await
+            .expect_err("a deprecated namespace starts nothing");
+        assert_eq!(
+            start.to_string(),
+            "Namespace has invalid state: Deprecated. Must be Registered."
+        );
+        let update = edge
+            .begin(
+                &HeaderMap::new(),
+                Some("deleted"),
+                Action::UpdateNamespace,
+                false,
+            )
+            .await
+            .expect_err("a deleted namespace takes no update");
+        assert_eq!(
+            update.to_string(),
+            "Namespace has invalid state: Deleted. Must be Registered or Deprecated."
+        );
+
+        // A call authorized as a start may carry its own API's states.
+        edge.begin_accepting_states(
+            &HeaderMap::new(),
+            Some("deprecated"),
+            Action::StartWorkflowExecution,
+            NAMESPACE_STATES_DEFAULT,
+        )
+        .await
+        .expect("the composition accepts a deprecated namespace");
+    }
+
+    /// A task token's namespace is resolved by ID and then checked like the
+    /// request's (`common/rpc/interceptor/namespace_validator.go:226-250 @ v1.31.0`).
+    #[tokio::test]
+    async fn task_token_backfill_checks_the_namespace_state() {
+        let namespaces = Arc::new(crate::namespace_cache::InMemoryNamespaceCache::new());
+        let deprecated = ResolvedNamespace {
+            state: NamespaceState::Deprecated,
+            ..ResolvedNamespace::active("deprecated")
+        };
+        let deleted = ResolvedNamespace {
+            state: NamespaceState::Deleted,
+            ..ResolvedNamespace::active("deleted")
+        };
+        for namespace in [deprecated.clone(), deleted.clone()] {
+            namespaces.insert(namespace).await.expect("seed namespace");
+        }
+        let edge = EdgeInterceptors::permissive(namespaces);
+
+        let (_, name) = edge
+            .begin_with_task_token_backfill(
+                &HeaderMap::new(),
+                Some(deprecated.namespace_id),
+                Action::RespondActivityTaskCompleted,
+            )
+            .await
+            .expect("a deprecated namespace still takes task responses");
+        assert_eq!(name, "deprecated");
+
+        let error = edge
+            .begin_with_task_token_backfill(
+                &HeaderMap::new(),
+                Some(deleted.namespace_id),
+                Action::RespondActivityTaskCompleted,
+            )
+            .await
+            .expect_err("a deleted namespace refuses task responses");
+        assert_eq!(
+            error.to_string(),
+            "Namespace has invalid state: Deleted. Must be Registered or Deprecated."
+        );
     }
 
     #[tokio::test]

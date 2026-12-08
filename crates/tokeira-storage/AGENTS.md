@@ -45,8 +45,9 @@ Migration* (the root keeps the name and points here). The rules:
   V128–V132 add the activity queue digest and complete discovery indexes, then
   retire the superseded raw-queue and shard-due indexes. V133–V134 add the derived-row
   record to `workflow_hot` (`dsql-derived-row-record`). V135–V136 add durable namespace records and their unique name index. Namespace
-  document version 1 includes the requested deletion delay and the conditional
-  post-reclaim removal deadline; this unreleased document needs no version bump.
+  document version 2 holds the namespace's state apart from a `DeleteNamespace` in
+  progress, with its delay and conditional post-reclaim removal deadline. Version 1,
+  with one deleted flag, still decodes; only version 2 is written, and no column changed.
   The next schema change is V137. The
   release target must include every migration needed by unconditional startup,
   including CHASM backfill with activity gates off.

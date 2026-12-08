@@ -1,0 +1,5 @@
+kind: changed
+body: History page tokens now carry their run, so a client paging through history across an upgrade starts again from the first page.
+time: 2026-12-08T00:04:00+00:00
+custom:
+    Slice: 73469a7f-d0c7-4bc3-8a17-64724d651d04

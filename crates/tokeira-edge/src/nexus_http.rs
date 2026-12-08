@@ -43,12 +43,13 @@ use tokio::sync::oneshot;
 use url::form_urlencoded;
 
 use crate::{
+    errors::NAMESPACE_STATES_DEFAULT,
     interceptors::authorizer_errors_exposed,
     metrics::{
         record_nexus_latency, record_nexus_request, record_nexus_request_preprocess_error,
         record_service_request,
     },
-    namespace_cache::{NamespaceCache, ResolvedNamespace},
+    namespace_cache::{NamespaceCache, NamespaceState, ResolvedNamespace},
 };
 
 /// v1.31.0's global namespace ID limit
@@ -352,6 +353,8 @@ impl NexusHttpAuthorizer for PolicyNexusHttpAuthorizer {
 struct ResolvedTarget {
     namespace: String,
     namespace_id: NamespaceId,
+    /// The namespace's state, checked once the caller is authorized.
+    namespace_state: NamespaceState,
     task_queue: String,
     endpoint_name: Option<String>,
     api_name: &'static str,
@@ -501,15 +504,19 @@ impl NexusHttpHandler {
             PreprocessedTarget::Endpoint(target) => target,
             PreprocessedTarget::Namespace(target) => {
                 match self.namespaces.get(&target.namespace).await {
-                    Ok(Some(namespace)) if !namespace.deleted => ResolvedTarget {
+                    // The registry resolves a namespace in any state; the state
+                    // is checked after authorization
+                    // (`nexus_handler.go:181-184, 333-379 @ v1.31.0`).
+                    Ok(Some(namespace)) => ResolvedTarget {
                         namespace_id: namespace_id(&namespace),
+                        namespace_state: namespace.state,
                         namespace: namespace.name,
                         task_queue: target.task_queue,
                         endpoint_name: None,
                         api_name: NAMESPACE_API,
                         operation_path: target.operation_path,
                     },
-                    Ok(_) => {
+                    Ok(None) => {
                         // getOperationContext records this outcome itself because it
                         // fails before the deferred latency/service metrics are armed
                         // (`nexus_handler.go:333-379 @ v1.31.0`).
@@ -600,6 +607,24 @@ impl NexusHttpHandler {
                 return HandlerError::new(error_type, message)
                     .into_response(caller_failure_support);
             }
+        }
+
+        // The state check follows authorization. Both dispatch API names fall
+        // under the validator's default, a registered or deprecated namespace:
+        // its registered-only entry names `DispatchNexusTask`, which neither
+        // HTTP route passes. The refusal converts to a bad request that carries
+        // no detail (`nexus_handler.go:181-184`; `service/frontend/configs/
+        // quotas.go:24-25`; `common/rpc/interceptor/namespace_validator.go:41-56,
+        // 359-379`; `common/nexus/failure.go:314-337 @ v1.31.0`).
+        if !NAMESPACE_STATES_DEFAULT.contains(&target.namespace_state) {
+            record_terminal(
+                &target,
+                endpoint_metric,
+                operation.method(),
+                "invalid_namespace_state",
+                metric_started.elapsed(),
+            );
+            return HandlerError::bad_request("bad request").into_response(caller_failure_support);
         }
 
         if operation.is_start() {
@@ -734,12 +759,12 @@ impl NexusHttpHandler {
                     .get_by_id(&target_namespace_id)
                     .await
                     .map_err(|_| HandlerError::internal("internal error"))?
-                    .filter(|namespace| !namespace.deleted)
                     .ok_or_else(|| {
                         HandlerError::not_found("invalid endpoint target").with_retryable(true)
                     })?;
                 Ok(PreprocessedTarget::Endpoint(ResolvedTarget {
                     namespace_id: namespace_id(&namespace),
+                    namespace_state: namespace.state,
                     namespace: namespace.name,
                     task_queue,
                     endpoint_name: Some(endpoint.spec.name),
@@ -2271,6 +2296,7 @@ mod tests {
             let target = ResolvedTarget {
                 namespace: "default".to_owned(),
                 namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
+                namespace_state: NamespaceState::Registered,
                 task_queue: "queue".to_owned(),
                 endpoint_name: None,
                 api_name: NAMESPACE_API,
@@ -2347,6 +2373,108 @@ mod tests {
             serde_json::from_slice(&response.body).expect("failure JSON");
         assert_eq!(failure["message"], "unauthorized");
         assert_eq!(failure["details"]["type"], "UNAUTHENTICATED");
+    }
+
+    /// A namespace in any state resolves, and its state is checked once the
+    /// caller is authorized: a deleted namespace is a bad request with no
+    /// detail, and a deprecated one is dispatched to
+    /// (`nexus_handler.go:160-184`; `common/nexus/failure.go:314-337 @ v1.31.0`).
+    #[tokio::test]
+    async fn namespace_state_is_checked_after_authorization() {
+        let namespaces = Arc::new(InMemoryNamespaceCache::new());
+        let deleted = ResolvedNamespace {
+            state: NamespaceState::Deleted,
+            ..ResolvedNamespace::active("deleted")
+        };
+        for namespace in [
+            deleted.clone(),
+            ResolvedNamespace {
+                state: NamespaceState::Deprecated,
+                ..ResolvedNamespace::active("deprecated")
+            },
+        ] {
+            namespaces.insert(namespace).await.expect("namespace");
+        }
+        let endpoints = Arc::new(InMemoryNexusEndpointStore::new());
+        let endpoint = endpoints
+            .create(
+                tokeira_runtime::nexus::NexusEndpointSpec {
+                    name: "to-deleted".to_owned(),
+                    description: Vec::new(),
+                    target: tokeira_runtime::nexus::NexusEndpointSpecTarget::Worker {
+                        namespace_name: "deleted".to_owned(),
+                        namespace_id: deleted.namespace_id.0.to_string(),
+                        task_queue: "queue".to_owned(),
+                    },
+                },
+                0,
+            )
+            .expect("endpoint");
+        let handler = |decision| {
+            let authorizer = Arc::new(RecordingAuthorizer {
+                decision,
+                targets: Mutex::new(Vec::new()),
+            });
+            (
+                NexusHttpHandler::new(
+                    namespaces.clone(),
+                    endpoints.clone(),
+                    NexusTaskBroker::default(),
+                    NexusHttpWaiterRegistry::default(),
+                    authorizer.clone(),
+                ),
+                authorizer,
+            )
+        };
+        let by_namespace = |namespace: &str| {
+            format!("/namespaces/{namespace}/task-queues/queue/nexus-services/service/operation")
+        };
+        let failure = |response: &NexusHttpResponse| -> serde_json::Value {
+            serde_json::from_slice(&response.body).expect("failure JSON")
+        };
+
+        // Both routes refuse the deleted namespace after asking the authorizer.
+        for path in [
+            by_namespace("deleted"),
+            format!(
+                "/nexus/endpoints/{}/services/service/operation",
+                endpoint.id
+            ),
+        ] {
+            let (handler, authorizer) = handler(NexusAuthorizationDecision::Allow);
+            let response = handler
+                .handle(start_request(path, b"\"input\"".to_vec()))
+                .await;
+            assert_eq!(response.status, 400);
+            let failure = failure(&response);
+            assert_eq!(failure["message"], "bad request");
+            assert_eq!(failure["details"]["type"], "BAD_REQUEST");
+            let targets = authorizer
+                .targets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].namespace, "deleted");
+        }
+
+        // A caller without access learns nothing about the state.
+        let (denying, _) = handler(NexusAuthorizationDecision::Deny { reason: None });
+        let response = denying
+            .handle(start_request(
+                by_namespace("deleted"),
+                b"\"input\"".to_vec(),
+            ))
+            .await;
+        assert_eq!(failure(&response)["details"]["type"], "UNAUTHORIZED");
+
+        // A deprecated namespace passes the check: the request goes on to the
+        // input check that follows it.
+        let (handler, _) = handler(NexusAuthorizationDecision::Allow);
+        let mut oversized = start_request(by_namespace("deprecated"), Vec::new());
+        oversized.body_too_large = true;
+        let response = handler.handle(oversized).await;
+        assert_eq!(response.status, 400);
+        assert_eq!(failure(&response)["message"], "invalid input");
     }
 
     #[test]

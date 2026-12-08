@@ -122,11 +122,13 @@ impl DeliverCallbackExecutor {
     ) -> anyhow::Result<CompletionDeliveryOutcome> {
         let mut links = Vec::new();
         match self.namespaces.get_by_id(&key.namespace_id).await? {
-            Some(namespace) if !namespace.deleted => links.push(tokeira_kernel::Link::Activity {
-                namespace: namespace.name,
-                activity_id: key.business_id.clone(),
-                run_id: key.run_id.clone(),
-            }),
+            Some(namespace) if !namespace.is_deleted() => {
+                links.push(tokeira_kernel::Link::Activity {
+                    namespace: namespace.name,
+                    activity_id: key.business_id.clone(),
+                    run_id: key.run_id.clone(),
+                })
+            }
             // Links are best-effort headers, not completion-resolution authority.
             // A missing/tombstoned namespace must not prevent delivering the result.
             _ => tracing::debug!(

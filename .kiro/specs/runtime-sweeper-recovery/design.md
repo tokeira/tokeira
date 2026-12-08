@@ -358,6 +358,8 @@ if token.shard_epoch != current_epoch {
 }
 ```
 
+This read checks the epoch before the response reaches its lane. It does not fence the token's attempt: the attempt is checked again against the state the response changes (`api-conformance-activity-by-id` Requirement 13).
+
 Note: completion validation uses `epoch_of()` (returns epoch in any state including Draining), not `owns()` (returns epoch only when Active). This allows in-flight completions to succeed during the Draining phase, consistent with Requirement 15.3. Command admission uses `is_active()` to gate new work.
 
 ### Shard-to-Run Mapping

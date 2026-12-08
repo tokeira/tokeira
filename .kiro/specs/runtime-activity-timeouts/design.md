@@ -530,7 +530,7 @@ TokeiraRuntime::shutdown (or Drop):
 
 ### Stale heartbeat token
 
-When `record_activity_heartbeat` receives a token that fails `validate_activity_token` (activity not found, attempt mismatch, or shard epoch mismatch), the runtime returns an `anyhow::Error`. No tracking state is modified. This is the expected path for late-arriving heartbeats after failover or retry.
+When `record_activity_heartbeat` receives a token that fails its check (activity not found, attempt mismatch, an attempt no worker has started, or shard epoch mismatch), the runtime returns an `anyhow::Error`. The heartbeat checks the token on the state it loads for its own commit, which that commit's sequence fences; completion, failure and cancellation check theirs where they are written (`api-conformance-activity-by-id` Requirement 13). No tracking state is modified. This is the expected path for late-arriving heartbeats after failover or retry.
 
 ### Activity not in tracking state during heartbeat
 

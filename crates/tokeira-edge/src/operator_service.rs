@@ -17,7 +17,7 @@ use tokio::sync::RwLock;
 use crate::{
     errors::{EdgeError, EdgeResult},
     interceptors::{Action, EdgeInterceptors},
-    namespace_cache::{NamespaceCache, ResolvedNamespace},
+    namespace_cache::{NamespaceCache, NamespaceDeletion, NamespaceState, ResolvedNamespace},
     nexus_endpoint::NexusEndpointAdmin,
 };
 
@@ -85,57 +85,76 @@ impl NamespaceDeletionConfig {
         }
     }
 
+    /// One pass over a deletion in progress: reclaim, choose the removal
+    /// deadline once, wait for it, remove. A record without a deletion is left
+    /// alone, whatever its state: an update that marked it deleted started none
+    /// (`service/frontend/namespace_handler.go:434-440`;
+    /// `service/worker/deletenamespace/workflow.go:170-188 @ v1.31.0`).
+    ///
+    /// A repeated `DeleteNamespace` replaces the deletion, as v1.31.0's reclaim
+    /// workflow is started under terminate-if-running
+    /// (`service/worker/deletenamespace/workflow.go:63-70 @ v1.31.0`). This pass
+    /// then finds another deadline than the one it waited for and starts again
+    /// with the new delay rather than removing the record early.
     async fn deletion_step(
         &self,
         namespace_id: tokeira_types::NamespaceId,
         clock: &dyn tokeira_clock::Clock,
     ) -> Result<()> {
         let id = namespace_id.0.to_string();
-        let Some(mut namespace) = self.namespaces.load_by_id(&id).await? else {
-            return Ok(());
-        };
-        if !namespace.deleted {
-            return Ok(());
-        }
-        // Always prove the namespace empty, including recovery after its deadline
-        // was persisted. Another node may have completed the same reclaim already.
-        self.deletion.reclaim_namespace_runs(namespace_id).await?;
-        let remove_after = loop {
-            if let Some(deadline) = namespace.remove_after {
-                break deadline;
-            }
-            let delay = if namespace.delete_delay.is_zero() {
-                time::Duration::try_from(NAMESPACE_TOMBSTONE_OBSERVATION_GRACE)?
-            } else {
-                namespace.delete_delay
+        loop {
+            let Some(mut namespace) = self.namespaces.load_by_id(&id).await? else {
+                return Ok(());
             };
-            namespace.remove_after = Some(deadline_after(clock.now(), delay));
-            match self
-                .namespaces
-                .replace(namespace.clone(), namespace.revision)
-                .await
-            {
-                Ok(stored) => {
-                    break stored
-                        .remove_after
-                        .expect("replacement retained removal deadline");
-                }
-                Err(error)
-                    if error.downcast_ref::<tokeira_storage::NamespaceWriteError>()
-                        == Some(&tokeira_storage::NamespaceWriteError::Conflict) =>
-                {
-                    // Never overwrite another node's deadline with a later one.
-                    let Some(stored) = self.namespaces.load_by_id(&id).await? else {
-                        return Ok(());
-                    };
-                    namespace = stored;
-                }
-                Err(error) => return Err(error),
+            if namespace.deletion.is_none() {
+                return Ok(());
             }
-        };
-        tokeira_runtime::deadline::sleep_until(clock, remove_after).await;
-        self.namespaces.remove_by_id(namespace_id).await?;
-        Ok(())
+            // Always prove the namespace empty, including recovery after its deadline
+            // was persisted. Another node may have completed the same reclaim already.
+            self.deletion.reclaim_namespace_runs(namespace_id).await?;
+            let remove_after = loop {
+                let Some(mut deletion) = namespace.deletion else {
+                    return Ok(());
+                };
+                if let Some(deadline) = deletion.remove_after {
+                    break deadline;
+                }
+                let delay = if deletion.delay.is_zero() {
+                    time::Duration::try_from(NAMESPACE_TOMBSTONE_OBSERVATION_GRACE)?
+                } else {
+                    deletion.delay
+                };
+                let deadline = deadline_after(clock.now(), delay);
+                deletion.remove_after = Some(deadline);
+                namespace.deletion = Some(deletion);
+                match self
+                    .namespaces
+                    .replace(namespace.clone(), namespace.revision)
+                    .await
+                {
+                    Ok(_) => break deadline,
+                    Err(error)
+                        if error.downcast_ref::<tokeira_storage::NamespaceWriteError>()
+                            == Some(&tokeira_storage::NamespaceWriteError::Conflict) =>
+                    {
+                        // Never overwrite another node's deadline with a later one.
+                        let Some(stored) = self.namespaces.load_by_id(&id).await? else {
+                            return Ok(());
+                        };
+                        namespace = stored;
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            tokeira_runtime::deadline::sleep_until(clock, remove_after).await;
+            let Some(current) = self.namespaces.load_by_id(&id).await? else {
+                return Ok(());
+            };
+            if current.deletion.and_then(|deletion| deletion.remove_after) == Some(remove_after) {
+                self.namespaces.remove_by_id(namespace_id).await?;
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -157,13 +176,22 @@ fn namespace_selector(req: &DeleteNamespaceRequest) -> EdgeResult<NamespaceSelec
     }
 }
 
+/// The name a deleted namespace takes: its name with `-deleted-` and a prefix of
+/// its ID, five characters to begin with and one more after each collision. At
+/// each length a name that already ends with that suffix is kept as it is, and
+/// that test comes before the collision lookup
+/// (`service/worker/deletenamespace/activities.go:171-205 @ v1.31.0`).
 async fn deleted_namespace_name(
     namespaces: &dyn NamespaceCache,
     namespace: &ResolvedNamespace,
 ) -> EdgeResult<String> {
     let namespace_id = namespace.namespace_id.0.to_string();
-    for suffix_len in 5..=namespace_id.len() {
-        let candidate = format!("{}-deleted-{}", namespace.name, &namespace_id[..suffix_len]);
+    for suffix_len in 5..namespace_id.len() {
+        let suffix = format!("-deleted-{}", &namespace_id[..suffix_len]);
+        if namespace.name.ends_with(&suffix) {
+            return Ok(namespace.name.clone());
+        }
+        let candidate = format!("{}{suffix}", namespace.name);
         if namespaces
             .load(&candidate)
             .await
@@ -371,11 +399,22 @@ impl OperatorService {
             .ok_or_else(|| EdgeError::Unimplemented("delete_namespace".to_owned()))
     }
 
-    /// Mark, rename, and asynchronously reclaim a namespace.
+    /// Mark, rename, and asynchronously reclaim a namespace, in v1.31.0's order:
+    /// refuse the system namespace, refuse a namespace a Nexus endpoint targets,
+    /// mark it deleted whatever its state, rename it unless it already carries
+    /// its deleted suffix, then start the reclaim with the request's delay
+    /// (`service/worker/deletenamespace/workflow.go:82-197`;
+    /// `service/worker/deletenamespace/activities.go:99-205 @ v1.31.0`).
     ///
     /// Resolve persistence directly and conditionally replace the read revision,
     /// retaining the ID (`service/worker/deletenamespace/activities.go:143-163,
     /// 207-219 @ v1.31.0`).
+    ///
+    /// A namespace an update marked deleted is renamed like any other. A delete
+    /// repeated while a reclaim is in progress replaces that deletion: the new
+    /// delay applies and the removal deadline is computed afresh, as the reclaim
+    /// workflow is started under terminate-if-running
+    /// (`service/worker/deletenamespace/workflow.go:63-70, 170-188 @ v1.31.0`).
     ///
     /// The response waits for mark-and-rename but not execution reclaim, matching
     /// `DeleteNamespaceWorkflow` starting `ReclaimResourcesWorkflow` and returning
@@ -419,26 +458,40 @@ impl OperatorService {
 
         let namespace_id = namespace.namespace_id;
 
-        let original_name = namespace.name.clone();
-        let deleted_name = if namespace.deleted {
-            namespace.name.clone()
-        } else {
-            deleted_namespace_name(config.namespaces.as_ref(), &namespace).await?
-        };
+        // v1.31.0's `frontend.allowDeleteNamespaceIfNexusEndpointTarget` lifts
+        // this refusal and defaults to false; Tokeira pins the default
+        // (`service/worker/deletenamespace/activities.go:106-134`;
+        // `common/dynamicconfig/constants.go:936-940 @ v1.31.0`).
+        if let Some(endpoints) = &self.nexus_endpoints
+            && let Some(endpoint) = endpoints
+                .endpoint_targeting_namespace(&namespace_id.0.to_string())
+                .map_err(|_| {
+                    EdgeError::Internal(format!(
+                        "unable to list Nexus endpoints for namespace {}",
+                        namespace.name
+                    ))
+                })?
+        {
+            return Err(EdgeError::FailedPrecondition(format!(
+                "cannot delete a namespace that is a target of a Nexus endpoint {endpoint}"
+            )));
+        }
+
+        let deleted_name = deleted_namespace_name(config.namespaces.as_ref(), &namespace).await?;
         namespace.name.clone_from(&deleted_name);
-        if !namespace.deleted {
-            namespace.delete_delay =
-                time::Duration::try_from(namespace_delete_delay(req.namespace_delete_delay))
-                    .unwrap_or(time::Duration::MAX);
-        }
-        namespace.deleted = true;
-        if original_name != deleted_name {
-            config
-                .namespaces
-                .replace(namespace.clone(), namespace.revision)
-                .await
-                .map_err(EdgeError::from)?;
-        }
+        namespace.state = NamespaceState::Deleted;
+        // Always a new deletion: a repeat restarts the reclaim with this
+        // request's delay and no deadline yet.
+        namespace.deletion = Some(NamespaceDeletion {
+            delay: time::Duration::try_from(namespace_delete_delay(req.namespace_delete_delay))
+                .unwrap_or(time::Duration::MAX),
+            remove_after: None,
+        });
+        config
+            .namespaces
+            .replace(namespace.clone(), namespace.revision)
+            .await
+            .map_err(EdgeError::from)?;
 
         let response_name = deleted_name;
         let clock = self.interceptors.clock().clone();
@@ -452,6 +505,9 @@ impl OperatorService {
     }
 
     /// Resume durable deletion intents only for stacks running background work.
+    /// Only a record with a deletion in progress is resumed: a namespace that an
+    /// update marked deleted has none and keeps its runs
+    /// (`service/frontend/namespace_handler.go:434-440 @ v1.31.0`).
     /// Each record supplies its immutable ID, delay and committed removal deadline,
     /// replacing the durable workflow/timer in
     /// `service/worker/deletenamespace/reclaimresources/workflow.go:157-200 @ v1.31.0`.
@@ -474,7 +530,10 @@ impl OperatorService {
             }
         };
         let mut tasks = tokio::task::JoinSet::new();
-        for namespace in records.into_iter().filter(|namespace| namespace.deleted) {
+        for namespace in records
+            .into_iter()
+            .filter(|namespace| namespace.deletion.is_some())
+        {
             let config = config.clone();
             let clock = self.interceptors.clock().clone();
             tasks.spawn(async move {
@@ -641,6 +700,85 @@ mod tests {
             api.cluster_info().await.expect("cluster info").version,
             "0.1.0+abcdef12"
         );
+    }
+
+    /// The rename follows v1.31.0's loop: at each prefix length the already
+    /// suffixed test comes first, then the collision lookup
+    /// (`service/worker/deletenamespace/activities.go:171-205 @ v1.31.0`).
+    #[tokio::test]
+    async fn deleted_namespace_name_follows_the_v1_31_0_loop() {
+        let id = uuid::Uuid::parse_str("12345678-1234-1234-1234-123456789abc").unwrap();
+        let named = |name: &str| ResolvedNamespace {
+            namespace_id: tokeira_types::NamespaceId(id),
+            ..ResolvedNamespace::active(name)
+        };
+        let namespaces = InMemoryNamespaceCache::new();
+
+        // Five characters of the ID to begin with.
+        assert_eq!(
+            deleted_namespace_name(&namespaces, &named("orders"))
+                .await
+                .unwrap(),
+            "orders-deleted-12345"
+        );
+        // A name that already ends with the suffix is kept.
+        assert_eq!(
+            deleted_namespace_name(&namespaces, &named("orders-deleted-12345"))
+                .await
+                .unwrap(),
+            "orders-deleted-12345"
+        );
+
+        // A taken name lengthens the prefix by one character at a time.
+        for taken in ["orders-deleted-12345", "orders-deleted-123456"] {
+            namespaces
+                .insert(ResolvedNamespace::active(taken))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            deleted_namespace_name(&namespaces, &named("orders"))
+                .await
+                .unwrap(),
+            "orders-deleted-1234567"
+        );
+        // The suffix test at the longer length keeps a name renamed that way,
+        // once every shorter candidate is taken.
+        namespaces
+            .insert(ResolvedNamespace::active(
+                "orders-deleted-1234567-deleted-12345",
+            ))
+            .await
+            .unwrap();
+        namespaces
+            .insert(ResolvedNamespace::active(
+                "orders-deleted-1234567-deleted-123456",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            deleted_namespace_name(&namespaces, &named("orders-deleted-1234567"))
+                .await
+                .unwrap(),
+            "orders-deleted-1234567"
+        );
+
+        // The prefix stops one character short of the whole ID.
+        let full = id.to_string();
+        let exhausted = InMemoryNamespaceCache::new();
+        for length in 5..full.len() {
+            exhausted
+                .insert(ResolvedNamespace::active(format!(
+                    "orders-deleted-{}",
+                    &full[..length]
+                )))
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            deleted_namespace_name(&exhausted, &named("orders")).await,
+            Err(EdgeError::Internal(_))
+        ));
     }
 
     proptest! {

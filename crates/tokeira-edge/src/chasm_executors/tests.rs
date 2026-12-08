@@ -465,7 +465,7 @@ async fn nexus_resolved_namespace_preserves_backlink_headers_and_first_payload()
 #[tokio::test]
 async fn nexus_missing_or_tombstoned_namespace_delivers_without_backlink() {
     let mut deleted = ResolvedNamespace::active("deleted");
-    deleted.deleted = true;
+    deleted.state = crate::namespace_cache::NamespaceState::Deleted;
     for namespace in [None, Some(deleted)] {
         let fixture = Fixture::new(namespace, false, Default::default());
         let (key, task) = fixture.ready_callback().await;

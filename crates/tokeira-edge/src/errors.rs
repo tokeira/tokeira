@@ -8,7 +8,46 @@
 
 use http::StatusCode;
 use thiserror::Error;
+use tokeira_storage::NamespaceState;
 use tokeira_types::{BundleId, IncarnationId, ShardEpoch};
+
+/// The states every call accepts unless v1.31.0 names the call
+/// (`common/rpc/interceptor/namespace_validator.go:53-56 @ v1.31.0`).
+pub const NAMESPACE_STATES_DEFAULT: &[NamespaceState] =
+    &[NamespaceState::Registered, NamespaceState::Deprecated];
+
+/// The only state that accepts a call that starts new work
+/// (`common/rpc/interceptor/namespace_validator.go:41-46 @ v1.31.0`).
+pub const NAMESPACE_STATES_REGISTERED: &[NamespaceState] = &[NamespaceState::Registered];
+
+/// A state as v1.31.0's enum prints it in an error message
+/// (`enums/v1/namespace.pb.go:57-70 @ go.temporal.io/api v1.62.8`).
+#[must_use]
+fn namespace_state_name(state: NamespaceState) -> &'static str {
+    match state {
+        NamespaceState::Registered => "Registered",
+        NamespaceState::Deprecated => "Deprecated",
+        NamespaceState::Deleted => "Deleted",
+    }
+}
+
+/// The refusal message for a namespace in a state the call does not accept
+/// (`serviceerror/namespace_invalid_state.go:26-41 @ go.temporal.io/api v1.62.8`).
+#[must_use]
+pub(crate) fn namespace_invalid_state_message(
+    state: NamespaceState,
+    allowed: &[NamespaceState],
+) -> String {
+    let allowed = allowed
+        .iter()
+        .map(|state| namespace_state_name(*state))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    format!(
+        "Namespace has invalid state: {}. Must be {allowed}.",
+        namespace_state_name(state)
+    )
+}
 
 /// Common error surface for edge handlers.
 ///
@@ -132,10 +171,20 @@ pub enum EdgeError {
     #[error("namespace not found: {0}")]
     NamespaceNotFound(String),
 
-    #[error("namespace is deleted: {0}")]
-    NamespaceDeleted(String),
+    /// The namespace is in a state the call does not accept. The transport emits
+    /// v1.31.0's message and a typed `NamespaceInvalidStateFailure`
+    /// (`common/rpc/interceptor/namespace_validator.go:359-379 @ v1.31.0`).
+    #[error("{}", namespace_invalid_state_message(*.state, .allowed))]
+    NamespaceInvalidState {
+        namespace: String,
+        state: NamespaceState,
+        allowed: &'static [NamespaceState],
+    },
 
-    #[error("namespace already exists: {0}")]
+    /// A registration named an existing namespace. The transport emits a typed
+    /// `NamespaceAlreadyExistsFailure`
+    /// (`service/frontend/namespace_handler.go:116-122 @ v1.31.0`).
+    #[error("Namespace {} already exists", crate::go_quote::go_quote(.0))]
     NamespaceAlreadyExists(String),
 
     #[error("workflow not found: {namespace}/{workflow_id}")]
@@ -250,7 +299,7 @@ impl EdgeError {
             | EdgeError::WorkflowStartRejected { .. }
             | EdgeError::BatchOperationAlreadyExists { .. } => StatusCode::CONFLICT,
             EdgeError::ActivityExecutionAlreadyStarted { .. } => StatusCode::CONFLICT,
-            EdgeError::NamespaceDeleted(_) => StatusCode::GONE,
+            EdgeError::NamespaceInvalidState { .. } => StatusCode::PRECONDITION_FAILED,
             EdgeError::NamespaceAlreadyExists(_) => StatusCode::CONFLICT,
             EdgeError::TooManyLongPolls => StatusCode::TOO_MANY_REQUESTS,
             EdgeError::LongPollAdmissionTimeout => StatusCode::REQUEST_TIMEOUT,
@@ -292,7 +341,7 @@ impl EdgeError {
             EdgeError::PermissionDenied { .. } => "permission_denied",
             EdgeError::Forbidden { .. } => "forbidden",
             EdgeError::NamespaceNotFound(_) => "namespace_not_found",
-            EdgeError::NamespaceDeleted(_) => "namespace_deleted",
+            EdgeError::NamespaceInvalidState { .. } => "namespace_invalid_state",
             EdgeError::NamespaceAlreadyExists(_) => "namespace_already_exists",
             EdgeError::WorkflowNotFound { .. } => "workflow_not_found",
             EdgeError::ActivityNotFound { .. } => "activity_not_found",
@@ -622,6 +671,32 @@ impl From<anyhow::Error> for EdgeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn namespace_errors_carry_the_v1_31_0_messages() {
+        assert_eq!(
+            EdgeError::NamespaceAlreadyExists("my \"ns\"".to_owned()).to_string(),
+            r#"Namespace "my \"ns\"" already exists"#
+        );
+        assert_eq!(
+            EdgeError::NamespaceInvalidState {
+                namespace: "ns".to_owned(),
+                state: NamespaceState::Deleted,
+                allowed: NAMESPACE_STATES_DEFAULT,
+            }
+            .to_string(),
+            "Namespace has invalid state: Deleted. Must be Registered or Deprecated."
+        );
+        assert_eq!(
+            EdgeError::NamespaceInvalidState {
+                namespace: "ns".to_owned(),
+                state: NamespaceState::Deprecated,
+                allowed: NAMESPACE_STATES_REGISTERED,
+            }
+            .to_string(),
+            "Namespace has invalid state: Deprecated. Must be Registered."
+        );
+    }
 
     #[test]
     fn pending_successor_publication_is_retryable() {

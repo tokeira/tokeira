@@ -274,6 +274,35 @@ impl NexusEndpointAdmin {
         })
     }
 
+    /// The name of the first endpoint, in ID order, whose Worker target is the
+    /// namespace `namespace_id`, or `None`. `DeleteNamespace` refuses such a
+    /// namespace, paging through the whole registry at the default page size
+    /// (`service/worker/deletenamespace/activities.go:106-134 @ v1.31.0`).
+    pub fn endpoint_targeting_namespace(
+        &self,
+        namespace_id: &str,
+    ) -> Result<Option<String>, NexusEndpointStoreError> {
+        let mut start_after: Option<String> = None;
+        loop {
+            let page = self
+                .store
+                .list(start_after.as_deref(), self.limits.list_default_page_size)?;
+            for record in page.entries {
+                if matches!(
+                    &record.spec.target,
+                    NexusEndpointSpecTarget::Worker { namespace_id: target, .. }
+                        if target == namespace_id
+                ) {
+                    return Ok(Some(record.spec.name));
+                }
+            }
+            match page.next_page_token {
+                Some(token) => start_after = Some(token),
+                None => return Ok(None),
+            }
+        }
+    }
+
     /// `validateUpsertSpec @ v1.31.0`: accumulate name/target/description issues into
     /// a single `INVALID_ARGUMENT` (not fail-fast), then translate the spec to the
     /// stored form. The one exception is the Worker namespace-existence check, which

@@ -15,8 +15,15 @@ single-cluster product scope.
   state and configuration.
 - **Namespace ID:** Stable UUID identity of a namespace. Renaming a namespace does not
   change this identity.
+- **Namespace state:** One of `REGISTERED`, `DEPRECATED` or `DELETED`, stored on the
+  namespace record. `UpdateNamespace`, `DeprecateNamespace` and `DeleteNamespace` set it.
+- **Deletion in progress:** A `DeleteNamespace` that has been admitted and not yet
+  finished, stored on the namespace record apart from its state, with the selected delete
+  delay and, once reclaim has finished, the removal deadline. Only `DeleteNamespace` sets
+  it.
 - **Deleted-name tombstone:** The temporary renamed namespace record, in state
-  `DELETED`, used while namespace-owned executions are reclaimed.
+  `DELETED` with a deletion in progress, used while namespace-owned executions are
+  reclaimed.
 - **Reclaim:** Authoritative deletion of every workflow execution owned by a namespace,
   followed by removal of the namespace record.
 - **Delete delay:** Time between successful execution reclaim and final namespace-record
@@ -32,21 +39,34 @@ open or closed executions: it marks and renames the namespace synchronously, sta
 reclaim asynchronously, and removes the tombstone after reclaim and the selected delete
 delay. The v1.31.0 default delete delay is zero. Tokeira does not expose Temporal's
 dynamic-config system; its default protected-namespace list is empty, while its system
-namespace remains undeletable.
+namespace remains undeletable. `frontend.allowDeleteNamespaceIfNexusEndpointTarget` is
+pinned at its v1.31.0 default of false, so a namespace that a Nexus endpoint targets is
+never deleted.
+
+A namespace's state and a deletion in progress are separate facts. An update or a
+deprecation changes the state and nothing else; only `DeleteNamespace` reclaims
+executions.
 
 ## Evidence From Current Code
 
 - **Contract shape (authoritative):**
   `proto/upstream/temporal/api/operatorservice/v1/request_response.proto`,
   `DeleteNamespaceRequest` and `DeleteNamespaceResponse`.
-- **Request validation and task-token namespace behaviour:**
-  `common/rpc/interceptor/namespace_validator.go @ v1.31.0`.
+- **Request validation, the state each call accepts, and task-token namespace
+  behaviour:** `common/rpc/interceptor/namespace_validator.go:41-56, 226-283, 359-379 @ v1.31.0`.
+- **State updates and deprecation:**
+  `service/frontend/namespace_handler.go:60, 434-440, 619-663, 1117-1152 @ v1.31.0`.
+- **Duplicate registration:** `service/frontend/namespace_handler.go:116-122 @ v1.31.0`.
+- **Error messages and typed details:** `serviceerror/namespace_invalid_state.go` and
+  `serviceerror/namespace_already_exists.go` in `go.temporal.io/api` v1.62.8.
 - **Delete orchestration and response timing:**
   `service/frontend/operator_handler.go`,
   `service/worker/deletenamespace/workflow.go`, and
   `service/worker/deletenamespace/reclaimresources/workflow.go @ v1.31.0`.
-- **Mark, rename, collision handling, and protection:**
-  `service/worker/deletenamespace/activities.go @ v1.31.0`.
+- **Mark, rename, collision handling, protection, and the Nexus endpoint check:**
+  `service/worker/deletenamespace/activities.go:99-205 @ v1.31.0`.
+- **A repeated delete replaces the reclaim in progress:**
+  `service/worker/deletenamespace/workflow.go:63-70, 170-188 @ v1.31.0`.
 - **Delete-delay default:**
   `common/dynamicconfig/constants.go @ v1.31.0`
   (`frontend.deleteNamespaceNamespaceDeleteDelay = 0`).
@@ -97,6 +117,19 @@ namespace behaviour can change without recreation.
    `INVALID_ARGUMENT`.
 7. IF `is_global_namespace` is true, THEN THE Namespace Service SHALL return
    `INVALID_ARGUMENT`.
+8. WHEN `update_info.state` is unspecified or equals the stored state, THE Namespace
+   Service SHALL leave the state unchanged.
+9. WHEN `update_info.state` moves the namespace from `REGISTERED` to `DEPRECATED`, from
+   `REGISTERED` to `DELETED`, or from `DEPRECATED` to `DELETED`, THE Namespace Service
+   SHALL store the new state.
+10. IF `update_info.state` asks for any other change of state, THEN THE Namespace Service
+    SHALL return `INVALID_ARGUMENT` with message `Invalid namespace state update.` and
+    leave the record unchanged.
+11. WHEN an update stores `DEPRECATED` or `DELETED`, THE Namespace Service SHALL change
+    the state only: it SHALL NOT rename the namespace, record a deletion in progress, or
+    reclaim any execution, then or after a restart.
+12. IF the namespace is in state `DELETED`, THEN THE admission layer SHALL refuse
+    `UpdateNamespace` with the state error of Requirement 5.
 
 ### Requirement 2: DeprecateNamespace
 
@@ -105,13 +138,18 @@ are blocked while existing data remains inspectable.
 
 #### Acceptance Criteria
 
-1. WHEN an active namespace is deprecated, THE Namespace Service SHALL persist the
-   `DEPRECATED` lifecycle state.
-2. WHILE a namespace is deprecated, THE admission layer SHALL reject new workflow starts
-   with `FAILED_PRECONDITION`.
-3. WHILE a namespace is deprecated, THE admission layer SHALL continue to permit reads.
+1. WHEN `DeprecateNamespace` names a namespace in state `REGISTERED` or `DEPRECATED`,
+   THE Namespace Service SHALL store the `DEPRECATED` state and answer with an empty
+   response.
+2. WHILE a namespace is deprecated, THE admission layer SHALL reject
+   `StartWorkflowExecution` and `SignalWithStartWorkflowExecution` with the state error of
+   Requirement 5.
+3. WHILE a namespace is deprecated, THE admission layer SHALL continue to permit every
+   other call, reads included.
 4. WHEN deprecation is repeated for an already-deprecated namespace, THE Namespace
-   Service SHALL treat the request idempotently.
+   Service SHALL change nothing and answer with an empty response.
+5. IF the namespace is in state `DELETED`, THEN THE admission layer SHALL refuse
+   `DeprecateNamespace` with the state error of Requirement 5.
 
 ### Requirement 3: DeleteNamespace
 
@@ -131,10 +169,14 @@ so that administrative namespaces can be fully reclaimed.
 5. IF the selected namespace is Tokeira's system namespace, THEN THE Operator Service
    SHALL return `FAILED_PRECONDITION`.
 6. WHEN deletion is admitted, THE Namespace Service SHALL mark the namespace `DELETED`
-   before returning success.
+   before returning success, including a namespace that is already in state `DELETED`.
 7. WHEN deletion is admitted, THE Namespace Service SHALL atomically rename the namespace
-   to a collision-free `<original>-deleted-<namespace-id-prefix>` name without changing
-   its namespace ID.
+   to `<name>-deleted-<namespace-id-prefix>` without changing its namespace ID, choosing
+   the prefix as v1.31.0 does: starting at five characters of the namespace ID, a name
+   that already ends with `-deleted-<prefix>` is kept as it is, and a candidate name that
+   another namespace holds lengthens the prefix by one character
+   (`service/worker/deletenamespace/activities.go:171-205 @ v1.31.0`). A namespace that an
+   update marked `DELETED` is renamed like any other.
 8. WHEN mark-and-rename succeeds, THE Operator Service SHALL return the temporary name in
    `deleted_namespace` without waiting for execution reclaim.
 9. WHILE the deleted-name tombstone exists, THE Namespace Service SHALL return state
@@ -156,6 +198,23 @@ so that administrative namespaces can be fully reclaimed.
     `NamespaceNotFound` for workflow operations using the original namespace name.
 17. WHILE normal `ListNamespaces` omits deleted namespaces, THE Namespace Service SHALL
     exclude deleted-name tombstones unless `include_deleted` is requested.
+18. IF a Nexus endpoint targets the selected namespace, THEN THE Operator Service SHALL
+    return `FAILED_PRECONDITION` with message
+    `cannot delete a namespace that is a target of a Nexus endpoint <endpoint name>` and
+    leave the namespace unchanged. This check follows the system-namespace check and
+    precedes the mark.
+19. WHEN deletion is admitted, THE Namespace Service SHALL record a deletion in progress
+    with the selected delete delay, replacing any deletion already in progress.
+20. WHEN `DeleteNamespace` is repeated while a reclaim is in progress, THE reclaim
+    coordinator SHALL start the reclaim again with the new request's delay, and SHALL
+    compute the removal deadline afresh from that delay.
+21. THE reclaim coordinator SHALL reclaim only namespaces with a deletion in progress, at
+    the request and after a restart. A namespace in state `DELETED` with no deletion in
+    progress keeps its executions.
+22. WHEN a namespace record written before state and deletion were stored apart is read,
+    THE Namespace Service SHALL read a record marked deleted as state `DELETED`, and SHALL
+    treat it as a deletion in progress only if its name already ends with its deleted
+    suffix or it holds a removal deadline. Records are written only in the current form.
 
 ### Requirement 4: Task-Token Namespace Enforcement
 
@@ -174,7 +233,57 @@ namespace, so that a token cannot mutate a workflow through another namespace.
 4. WHEN a task-token request omits the request namespace, THE admission layer SHALL use
    the task-token namespace as the authoritative namespace.
 
+### Requirement 5: Namespace State Admission
+
+**User Story:** As an operator, I want every call checked against the namespace's state
+as Temporal checks it, so that a deprecated or deleted namespace behaves as clients
+expect.
+
+#### Acceptance Criteria
+
+1. WHEN a call names a namespace, in its request or through a task token, THE admission
+   layer SHALL compare the namespace's state with the states the call accepts:
+   `StartWorkflowExecution` and `SignalWithStartWorkflowExecution` accept `REGISTERED`;
+   `DeleteNamespace` accepts all three states; every other call, `UpdateNamespace`,
+   `DeprecateNamespace` and `ExecuteMultiOperation` included, accepts `REGISTERED` or
+   `DEPRECATED` (`common/rpc/interceptor/namespace_validator.go:41-56, 359-379 @ v1.31.0`).
+2. THE admission layer SHALL NOT check the state for `RegisterNamespace` or
+   `DescribeNamespace` (`namespace_validator.go:252-283 @ v1.31.0`).
+3. WHEN a request carries a task token, THE admission layer SHALL check the state of the
+   task token's namespace (`namespace_validator.go:226-250 @ v1.31.0`).
+4. IF the namespace's state is not one the call accepts, THEN THE admission layer SHALL
+   return `FAILED_PRECONDITION` with message
+   `Namespace has invalid state: <state>. Must be <allowed>.`, where the states print as
+   `Registered`, `Deprecated` and `Deleted` and the allowed states are joined with ` or `,
+   and with a `NamespaceInvalidStateFailure` detail that carries the namespace, its state
+   and the allowed states.
+5. WHEN a Nexus task is dispatched over HTTP, by namespace and task queue or by endpoint,
+   THE admission layer SHALL accept a namespace in state `REGISTERED` or `DEPRECATED`, and
+   SHALL answer any other state, after authorization, as a bad request with message
+   `bad request`. v1.31.0's validator names a `REGISTERED`-only rule for
+   `DispatchNexusTask`, but the HTTP handler checks the state under the API names
+   `DispatchByNamespaceAndTaskQueue` and `DispatchByEndpoint`, which that rule does not
+   match (`service/frontend/nexus_handler.go:181-184`,
+   `service/frontend/configs/quotas.go:24-25 @ v1.31.0`).
+
+### Requirement 6: Duplicate Registration Error
+
+**User Story:** As a client, I want a duplicate registration reported as Temporal reports
+it, so that existing error handling works unchanged.
+
+#### Acceptance Criteria
+
+1. IF `RegisterNamespace` names a namespace that exists, THEN THE Namespace Service SHALL
+   return `ALREADY_EXISTS` with message `Namespace "<name>" already exists`, the name
+   quoted as Go's `%q` quotes it, and with a `NamespaceAlreadyExistsFailure` detail
+   (`service/frontend/namespace_handler.go:116-122 @ v1.31.0`).
+
 ## Iteration and Feedback Notes
+
+- Earlier text treated the `DELETED` state and a deletion in progress as one fact, left
+  the deprecated state and the per-call state check unspecified, and gave neither
+  namespace error its v1.31.0 message. Requirements 1.8–1.12, 2, 3.6, 3.7, 3.18–3.22, 5
+  and 6 state the v1.31.0 behaviour.
 
 - The previous deletion requirements incorrectly rejected namespaces with open
   executions and prohibited history deletion. Temporal v1.31.0 does the opposite:

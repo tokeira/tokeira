@@ -1,0 +1,5 @@
+kind: fixed
+body: A worker's response to an activity attempt that never started or was replaced is refused as not found, and a response by ID applies to the current attempt, as in v1.31.0.
+time: 2026-12-08T00:05:00+00:00
+custom:
+    Slice: 42b3f41e-0104-47c7-a8d9-9f8c3f16a0ed

@@ -674,7 +674,8 @@ pub struct NamespaceDescription {
     pub namespace_id: Option<String>,
     pub is_global: bool,
     pub visibility_enabled: bool,
-    pub deleted: bool,
+    /// Lifecycle state, reported as stored.
+    pub state: crate::namespace_cache::NamespaceState,
     pub description: String,
     pub owner_email: String,
     /// Stored caller metadata returned unchanged by Describe, List, and Update

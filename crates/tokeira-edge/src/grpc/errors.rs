@@ -2,8 +2,12 @@ use prost::Message as _;
 use tokeira_proto::{
     conversions::ProtoConversionError,
     public::temporal::api::{
-        enums::v1::{ResourceExhaustedCause, ResourceExhaustedScope},
-        errordetails::v1::PermissionDeniedFailure,
+        enums::v1::{
+            NamespaceState as ProtoNamespaceState, ResourceExhaustedCause, ResourceExhaustedScope,
+        },
+        errordetails::v1::{
+            NamespaceAlreadyExistsFailure, NamespaceInvalidStateFailure, PermissionDeniedFailure,
+        },
     },
 };
 use tonic::{
@@ -11,7 +15,9 @@ use tonic::{
     metadata::{MetadataMap, MetadataValue},
 };
 
-use crate::errors::EdgeError;
+use tokeira_storage::NamespaceState;
+
+use crate::errors::{EdgeError, namespace_invalid_state_message};
 
 impl From<EdgeError> for Status {
     fn from(err: EdgeError) -> Self {
@@ -64,8 +70,14 @@ impl From<EdgeError> for Status {
                 Status::permission_denied(message)
             }
             EdgeError::NamespaceNotFound(namespace) => namespace_not_found_status(namespace),
-            EdgeError::NamespaceDeleted(namespace) => Status::failed_precondition(namespace),
-            EdgeError::NamespaceAlreadyExists(namespace) => Status::already_exists(namespace),
+            EdgeError::NamespaceInvalidState {
+                namespace,
+                state,
+                allowed,
+            } => namespace_invalid_state_status(namespace, state, allowed),
+            error @ EdgeError::NamespaceAlreadyExists(_) => {
+                namespace_already_exists_status(error.to_string())
+            }
             EdgeError::WorkflowNotFound {
                 namespace: _,
                 workflow_id,
@@ -172,6 +184,75 @@ pub(crate) fn namespace_not_found_status(namespace: String) -> Status {
     };
     Status::with_details_and_metadata(
         Code::NotFound,
+        message,
+        rpc_status.encode_to_vec().into(),
+        MetadataMap::new(),
+    )
+}
+
+/// The wire value of a namespace state (`temporal/api/enums/v1/namespace.proto`).
+fn namespace_state_to_proto(state: NamespaceState) -> i32 {
+    (match state {
+        NamespaceState::Registered => ProtoNamespaceState::Registered,
+        NamespaceState::Deprecated => ProtoNamespaceState::Deprecated,
+        NamespaceState::Deleted => ProtoNamespaceState::Deleted,
+    }) as i32
+}
+
+/// Build v1.31.0's refusal of a call the namespace's state does not accept:
+/// `FailedPrecondition` with the state, the allowed states, and a typed
+/// `NamespaceInvalidStateFailure` naming all three
+/// (`common/rpc/interceptor/namespace_validator.go:359-379 @ v1.31.0`;
+/// `serviceerror/namespace_invalid_state.go:25-62 @ go.temporal.io/api v1.62.8`).
+pub(crate) fn namespace_invalid_state_status(
+    namespace: String,
+    state: NamespaceState,
+    allowed: &[NamespaceState],
+) -> Status {
+    let message = namespace_invalid_state_message(state, allowed);
+    let detail = ProtoAny {
+        type_url: "type.googleapis.com/temporal.api.errordetails.v1.NamespaceInvalidStateFailure"
+            .to_owned(),
+        value: NamespaceInvalidStateFailure {
+            namespace,
+            state: namespace_state_to_proto(state),
+            allowed_states: allowed
+                .iter()
+                .map(|state| namespace_state_to_proto(*state))
+                .collect(),
+        }
+        .encode_to_vec(),
+    };
+    let rpc_status = RpcStatus {
+        code: Code::FailedPrecondition as i32,
+        message: message.clone(),
+        details: vec![detail],
+    };
+    Status::with_details_and_metadata(
+        Code::FailedPrecondition,
+        message,
+        rpc_status.encode_to_vec().into(),
+        MetadataMap::new(),
+    )
+}
+
+/// Build v1.31.0's refusal of a registration that names an existing namespace:
+/// `AlreadyExists` with a typed, empty `NamespaceAlreadyExistsFailure`
+/// (`service/frontend/namespace_handler.go:116-122 @ v1.31.0`;
+/// `serviceerror/namespace_already_exists.go:28-49 @ go.temporal.io/api v1.62.8`).
+pub(crate) fn namespace_already_exists_status(message: String) -> Status {
+    let detail = ProtoAny {
+        type_url: "type.googleapis.com/temporal.api.errordetails.v1.NamespaceAlreadyExistsFailure"
+            .to_owned(),
+        value: NamespaceAlreadyExistsFailure {}.encode_to_vec(),
+    };
+    let rpc_status = RpcStatus {
+        code: Code::AlreadyExists as i32,
+        message: message.clone(),
+        details: vec![detail],
+    };
+    Status::with_details_and_metadata(
+        Code::AlreadyExists,
         message,
         rpc_status.encode_to_vec().into(),
         MetadataMap::new(),
@@ -460,6 +541,17 @@ struct ProtoAny {
     value: Vec<u8>,
 }
 
+/// The typed details a status carries, as type URL and encoded message pairs.
+#[cfg(test)]
+pub(crate) fn status_details(status: &Status) -> Vec<(String, Vec<u8>)> {
+    RpcStatus::decode(status.details())
+        .expect("decode google.rpc.Status")
+        .details
+        .into_iter()
+        .map(|detail| (detail.type_url, detail.value))
+        .collect()
+}
+
 fn err_static(message: &'static str) -> &'static str {
     message
 }
@@ -545,7 +637,11 @@ mod tests {
                 Code::AlreadyExists,
             ),
             (
-                EdgeError::NamespaceDeleted("default".to_string()),
+                EdgeError::NamespaceInvalidState {
+                    namespace: "default".to_string(),
+                    state: NamespaceState::Deleted,
+                    allowed: crate::errors::NAMESPACE_STATES_DEFAULT,
+                },
                 Code::FailedPrecondition,
             ),
             (
@@ -783,6 +879,82 @@ mod tests {
             ResourceExhaustedCause::PersistenceLimit as i32
         );
         assert_eq!(failure.scope, ResourceExhaustedScope::System as i32);
+    }
+
+    #[test]
+    fn namespace_invalid_state_status_carries_typed_detail() {
+        let status: Status = EdgeError::NamespaceInvalidState {
+            namespace: "orders".to_owned(),
+            state: NamespaceState::Deprecated,
+            allowed: crate::errors::NAMESPACE_STATES_REGISTERED,
+        }
+        .into();
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert_eq!(
+            status.message(),
+            "Namespace has invalid state: Deprecated. Must be Registered."
+        );
+
+        let rpc_status = RpcStatus::decode(status.details()).expect("decode google.rpc.Status");
+        assert_eq!(rpc_status.code, Code::FailedPrecondition as i32);
+        assert_eq!(rpc_status.message, status.message());
+        assert_eq!(rpc_status.details.len(), 1);
+        let detail = &rpc_status.details[0];
+        assert_eq!(
+            detail.type_url,
+            "type.googleapis.com/temporal.api.errordetails.v1.NamespaceInvalidStateFailure"
+        );
+        let failure = NamespaceInvalidStateFailure::decode(detail.value.as_slice())
+            .expect("decode namespace-invalid-state detail");
+        assert_eq!(failure.namespace, "orders");
+        assert_eq!(failure.state, ProtoNamespaceState::Deprecated as i32);
+        assert_eq!(
+            failure.allowed_states,
+            vec![ProtoNamespaceState::Registered as i32]
+        );
+
+        let status: Status = EdgeError::NamespaceInvalidState {
+            namespace: "orders".to_owned(),
+            state: NamespaceState::Deleted,
+            allowed: crate::errors::NAMESPACE_STATES_DEFAULT,
+        }
+        .into();
+        assert_eq!(
+            status.message(),
+            "Namespace has invalid state: Deleted. Must be Registered or Deprecated."
+        );
+        let rpc_status = RpcStatus::decode(status.details()).expect("decode google.rpc.Status");
+        let failure = NamespaceInvalidStateFailure::decode(rpc_status.details[0].value.as_slice())
+            .expect("decode namespace-invalid-state detail");
+        assert_eq!(failure.state, ProtoNamespaceState::Deleted as i32);
+        assert_eq!(
+            failure.allowed_states,
+            vec![
+                ProtoNamespaceState::Registered as i32,
+                ProtoNamespaceState::Deprecated as i32
+            ]
+        );
+    }
+
+    #[test]
+    fn namespace_already_exists_status_carries_typed_detail() {
+        let status: Status = EdgeError::NamespaceAlreadyExists("my \"orders\"".to_owned()).into();
+        assert_eq!(status.code(), Code::AlreadyExists);
+        assert_eq!(
+            status.message(),
+            r#"Namespace "my \"orders\"" already exists"#
+        );
+
+        let rpc_status = RpcStatus::decode(status.details()).expect("decode google.rpc.Status");
+        assert_eq!(rpc_status.code, Code::AlreadyExists as i32);
+        assert_eq!(rpc_status.message, status.message());
+        assert_eq!(rpc_status.details.len(), 1);
+        let detail = &rpc_status.details[0];
+        assert_eq!(
+            detail.type_url,
+            "type.googleapis.com/temporal.api.errordetails.v1.NamespaceAlreadyExistsFailure"
+        );
+        assert!(detail.value.is_empty());
     }
 
     #[test]

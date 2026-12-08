@@ -40,7 +40,7 @@ The authoritative specifications are [010-history-as-authority](../../../docs/ar
 2. WHEN a valid heartbeat is received, THE Runtime SHALL update the last-heartbeat timestamp for the activity in the Activity_Tracking_State.
 3. WHEN a heartbeat is received for an activity that has a pending cancellation, THE Runtime SHALL return a Cancellation_Indicator set to true.
 4. WHEN a heartbeat is received for an activity that has no pending cancellation, THE Runtime SHALL return a Cancellation_Indicator set to false.
-5. WHEN a heartbeat is received with a stale token (activity not found, attempt mismatch, or shard epoch mismatch), THE Runtime SHALL reject the heartbeat with an error and SHALL NOT update any state.
+5. WHEN a heartbeat is received with a stale token (activity not found, attempt mismatch, an attempt no worker has started, or shard epoch mismatch), THE Runtime SHALL reject the heartbeat with an error and SHALL NOT update any state. THE Runtime SHALL make that check against the state the heartbeat's own commit is fenced on.
 6. THE Runtime SHALL NOT submit any command to the kernel or produce any history event when processing a heartbeat.
 
 ---

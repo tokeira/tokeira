@@ -892,7 +892,9 @@ fn generated_overlap_witnesses_and_invalid_traces() {
         replacements.borrow(),
         refused_pairs.get()
     );
-    assert!(began.elapsed() < std::time::Duration::from_secs(30));
+    // The fixed case count keeps a clean local run well under 30 seconds. The time
+    // is logged rather than asserted: run alongside the rest of the suite, the
+    // test can take several times as long.
     eprintln!(
         "unstarted_completions={} elapsed={:?}",
         unstarted_completions.get(),

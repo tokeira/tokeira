@@ -341,6 +341,13 @@ impl WorkflowRuntimeApi for FastPathRuntime {
         self.backend.task_queue_backlog(queue)
     }
 
+    async fn task_queue_rates_by_priority(
+        &self,
+        queue: &QueueKey,
+    ) -> tokeira_edge::workflow_service::PriorityRates {
+        self.backend.task_queue_rates(queue)
+    }
+
     async fn complete_activity_task(
         &self,
         token: ActivityTaskToken,
@@ -1199,6 +1206,17 @@ impl WorkflowRuntimeApi for RoutedRuntime {
             self.existing
                 .task_queue_backlog_stats_by_priority(queue)
                 .await
+        }
+    }
+
+    async fn task_queue_rates_by_priority(
+        &self,
+        queue: &tokeira_types::QueueKey,
+    ) -> tokeira_edge::workflow_service::PriorityRates {
+        if self.namespace(queue.namespace_id) {
+            self.fast.task_queue_rates_by_priority(queue).await
+        } else {
+            self.existing.task_queue_rates_by_priority(queue).await
         }
     }
 

@@ -277,6 +277,8 @@ where
     async fn workflow_poller_scaling_decision(
         &self,
         queue: &tokeira_types::QueueKey,
+        _poll_started: tokio::time::Instant,
+        _recent_pollers: usize,
     ) -> Option<i32> {
         self.runtime
             .broker()
@@ -398,6 +400,8 @@ where
     async fn activity_poller_scaling_decision(
         &self,
         queue: &tokeira_types::QueueKey,
+        _poll_started: tokio::time::Instant,
+        _recent_pollers: usize,
     ) -> Option<i32> {
         self.runtime
             .activity_broker()

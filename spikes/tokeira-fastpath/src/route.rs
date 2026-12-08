@@ -312,6 +312,33 @@ impl WorkflowRuntimeApi for FastPathRuntime {
             .await
     }
 
+    async fn workflow_poller_scaling_decision(
+        &self,
+        queue: &QueueKey,
+        poll_started: tokio::time::Instant,
+        recent_pollers: usize,
+    ) -> Option<i32> {
+        self.backend
+            .poller_scaling_decision(queue, poll_started, recent_pollers)
+    }
+
+    async fn activity_poller_scaling_decision(
+        &self,
+        queue: &QueueKey,
+        poll_started: tokio::time::Instant,
+        recent_pollers: usize,
+    ) -> Option<i32> {
+        self.backend
+            .poller_scaling_decision(queue, poll_started, recent_pollers)
+    }
+
+    async fn task_queue_backlog_stats(
+        &self,
+        queue: &QueueKey,
+    ) -> tokeira_runtime::BrokerBacklogStats {
+        self.backend.task_queue_backlog(queue)
+    }
+
     async fn complete_activity_task(
         &self,
         token: ActivityTaskToken,
@@ -894,12 +921,18 @@ impl WorkflowRuntimeApi for RoutedRuntime {
 
     async fn workflow_poller_scaling_decision(
         &self,
-        _queue: &tokeira_types::QueueKey,
+        queue: &tokeira_types::QueueKey,
+        poll_started: tokio::time::Instant,
+        recent_pollers: usize,
     ) -> Option<i32> {
-        if self.namespace(_queue.namespace_id) {
-            self.fast.workflow_poller_scaling_decision(_queue).await
+        if self.namespace(queue.namespace_id) {
+            self.fast
+                .workflow_poller_scaling_decision(queue, poll_started, recent_pollers)
+                .await
         } else {
-            self.existing.workflow_poller_scaling_decision(_queue).await
+            self.existing
+                .workflow_poller_scaling_decision(queue, poll_started, recent_pollers)
+                .await
         }
     }
 
@@ -1059,12 +1092,18 @@ impl WorkflowRuntimeApi for RoutedRuntime {
 
     async fn activity_poller_scaling_decision(
         &self,
-        _queue: &tokeira_types::QueueKey,
+        queue: &tokeira_types::QueueKey,
+        poll_started: tokio::time::Instant,
+        recent_pollers: usize,
     ) -> Option<i32> {
-        if self.namespace(_queue.namespace_id) {
-            self.fast.activity_poller_scaling_decision(_queue).await
+        if self.namespace(queue.namespace_id) {
+            self.fast
+                .activity_poller_scaling_decision(queue, poll_started, recent_pollers)
+                .await
         } else {
-            self.existing.activity_poller_scaling_decision(_queue).await
+            self.existing
+                .activity_poller_scaling_decision(queue, poll_started, recent_pollers)
+                .await
         }
     }
 

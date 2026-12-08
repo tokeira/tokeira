@@ -1003,7 +1003,7 @@ over the ladder and 0.009 at 5,600, against 0.09 on four Graviton3 cores. At
 | Claim | Result | Evidence |
 |---|---|---|
 | 1. Durable | Held | Over the in-memory log, a kill at every fault point for generated workloads, then replay, reaches the uninterrupted state (`tests/durable.rs`). Through the server on DSQL, a kill at each of the four fault points under 2,000 stage 1 workflows, then replay by a second process: every workflow finished correctly. |
-| 2. Conformant | Not held | The functional corpus's in-scope suites ran on both paths. Each fast-path failure that is not a refusal of an out-of-scope feature is one of the open deviations. Beside the corpus: the SDK worker completes every stage 1 operation; the one-activity and stage 1 histories match v1.31.0's event for event; the Temporal CLI reads them back; the SDK's queries-and-updates check passes on both paths with matching histories; out-of-scope calls are refused (`Unimplemented`, `Unsupported`), and a refused transition commits nothing. Three deviations remain open, listed under *Conformance with v1.31.0*. |
+| 2. Conformant | Not held | The functional corpus's in-scope suites ran on both paths. Each fast-path failure that is not a refusal of an out-of-scope feature is one of the open deviations. Beside the corpus: the SDK worker completes every stage 1 operation; the one-activity and stage 1 histories match v1.31.0's event for event; the Temporal CLI reads them back; the SDK's queries-and-updates check passes on both paths with matching histories; out-of-scope calls are refused (`Unimplemented`, `Unsupported`), and a refused transition commits nothing. Four deviations remain open, listed under *Conformance with v1.31.0*. |
 | 3. One write per batch | Held | At every rate, appends, statements and round trips were the same number: one `INSERT` per batch. No read on the hot path: no resolution read in any run, the only read being replay's at start. The cluster's transactions tracked the appends. Idle: an hour with a worker connected made no store operation. Visibility is written outside the log (*Visibility*), in transactions that many runs share: a short workflow's images cost about 0.12 DPU (*Visibility on DSQL*). |
 | 4. Faster per step | Held | The fast path's durable step averaged 10.8 to 12.5 ms at every rate up to 500, waiting for the append in flight included. The existing backend's successful commit averaged 21.3 to 31.4 ms. A workflow's durable writes: 7 records in 7 or fewer appends, against 12 commits and 2 conflicts. Same machine, same cluster. |
 | 5. A known ceiling | Held | The fast path: about 600 workflows a second on a c7g.medium (1 Graviton vCPU, 2 GiB), limited by CPU; the log was not the limit. Past it, nothing refuses work, and latency grows without bound. With the existing storage on DSQL as well, that engine's own background work lowers it to about 500, and the visibility writer's few points of the core to between 400 and 500. With `tokeirad`'s default connection pool, the writer kept lists current at every rate the engine held (*Visibility on DSQL*). More cores raise it, still limited by CPU: on Graviton3 cores, about 565 a second on one, 1,000 to 1,100 on two and 1,800 to 1,900 on four, with CPU per workflow rising from 1.75 to 2.10 ms; on four cores the shared writer kept lists current at 1,600 (*More cores*). On Graviton5 cores, CPU per workflow halves, and 8, 16 and 32 cores all stop at about 6,000 a second with no more than 7.4 cores busy: there the log's one writer carries 42,000 records (38 MB) a second in ever larger batches, each durable step waits 38 ms on an append, and past it the engine closes starter connections (*Graviton5 at 8, 16 and 32 cores*). Past it, h2 closes the busiest client's connection. The existing backend: about 75 a second, limited by its DSQL connection pool. |
@@ -1232,13 +1232,17 @@ large fan-outs, and Nexus with callbacks costs the most.
 
 ## The edge bridge
 
-The edge changes in one place: its `WorkflowRuntimeApi` gains
+The edge changes in two places. Its `WorkflowRuntimeApi` gains
 `unload_sticky_task_queue`, which `ShutdownWorker` calls after denying the worker
 on the in-memory broker, so a runtime with matching of its own can unload the
-worker's sticky queue there. The trait's default does nothing, which leaves the
-existing runtime as it was. `tokeirad` built with `--features fastpath` hands
-the edge two routers in place of the runtime and repository it would otherwise
-get:
+worker's sticky queue there; the trait's default does nothing. And its two
+poller-scaling questions are told when the poll began and how many worker
+identities polled the queue within the poller history window
+(`PollerRegistry::recent_count`), two of the inputs v1.31.0's decision reads
+(`makePollerScalingDecisionImpl`, `physical_task_queue_manager.go:848-895` @
+v1.31.0). The existing runtime ignores both and answers as it did. `tokeirad`
+built with `--features fastpath` hands the edge two routers in place of the
+runtime and repository it would otherwise get:
 
 - `RoutedRuntime` implements every method of the edge's `WorkflowRuntimeApi`, so
   none of the existing runtime's overrides is lost to a trait default. A method
@@ -1388,6 +1392,26 @@ run that is not sticky.
   that (`respondToRetriedRequest`, `startworkflow/api.go:538-576` @ v1.31.0).
   The task gets its start-to-close timeout like a polled one, and when it
   times out, its retry goes through matching.
+- **Poller scaling and backlog.** A poll that returns a task or a query carries
+  v1.31.0's `PollerScalingDecision`, made from what its match saw, as v1.31.0
+  decides at the match and before the start (`PollTask`,
+  `task_queue_partition_manager.go:616-619`; `makePollerScalingDecisionImpl`,
+  `physical_task_queue_manager.go:848-895` @ v1.31.0): drop a poller after a
+  wait of a second or more, measured afresh after a stale task; otherwise,
+  if the queue's limiter grants a decision (ten a second, more with more
+  recent pollers), add one for a backlog older than 200 ms or for tasks added
+  more than 1.2 times as fast as they are dispatched over the last 30 seconds.
+  Only a task no poll was waiting for is backlog, as v1.31.0 writes to its
+  backlog only a task it cannot hand to a waiting poll (`MatchTaskImmediately`,
+  `matcher_data.go:362-384` @ v1.31.0), and it stays backlog until its start
+  ends. `DescribeTaskQueue` reports that backlog's count and age. The edge asks
+  for the decision after the start, from the task that ran the poll, and the
+  fast path finds the match by that task. The poller count comes from the
+  edge's poller registry, which counts the identities seen within the
+  five-minute window; v1.31.0's cache also counts an identity silent for
+  longer until the queue next lists its pollers. In the corpus,
+  `TestPollerScalingFunctionalSuite`'s scaling tests pass on the fast path; its
+  two worker-versioning tests are outside the spike's scope.
 - **Sticky queues.** A completion's sticky attributes reach the kernel, which
   schedules the run's next first-attempt task on the worker's sticky queue with
   the sticky schedule-to-start deadline. Dispatch puts it there while a poll
@@ -1440,15 +1464,21 @@ and on a run (`DeleteWorkflowExecution`, `UpdateWorkflowExecutionOptions`,
 
 **Matches v1.31.0's default, not its other settings:** eager activities are
 stripped, which v1.31.0 also does by default (`system.enableActivityEagerExecution`
-is off), and a sticky run's query goes to its sticky worker first
-(`system.enableStickyQuery` is on; both in `common/dynamicconfig/constants.go` @
-v1.31.0). The fast path reads no
+is off), a sticky run's query goes to its sticky worker first
+(`system.enableStickyQuery` is on), and poller-scaling decisions use
+`matching.pollerScalingWaitTime` (1 s), `matching.pollerScalingMinimumBacklog`
+(200 ms) and `matching.pollerScalingDecisionsPerSecond` (10), and a worker's
+`ShutdownWorker` leaves its polls on the normal queue to finish on their own
+(`frontend.enableCancelWorkerPollsOnShutdown` is off) (all in
+`common/dynamicconfig/constants.go` @ v1.31.0). The fast path reads no
 dynamic config, so the conformance harness's overrides (`--features conformance`)
-do not reach it. The corpus tests that lower a pending-work limit
+do not reach it; `TestPollerScalingFunctionalSuite` lowers the backlog age to
+50 ms, and the fast path keeps 200 ms. The corpus tests that lower a pending-work limit
 (`TestTooManyChildWorkflows`, `TestTooManyPendingActivities`,
 `TestTooManyPendingSignals`, `TestTooManyCancelRequests`) therefore fail on the
 fast path: it keeps v1.31.0's default of 2,000 for each, which is also what a
-production server uses.
+production server uses. So does `TestShutdownWorkerCancelsOutstandingPolls`,
+which turns poll cancellation on.
 
 **Not visible to clients:** a speculative task's admission, start and completion
 are each a log record, where v1.31.0 writes nothing until an acceptance; history
@@ -1468,6 +1498,7 @@ Each of these is a defect to close.
 | A chain's next run (continue-as-new, retry, cron) | created in the close's own transaction and dated at the close's time; its task ids still rise along the chain, drawn from the shard's sequence | started after the close commits and dated at that start, so its started event, its first task and its run timeout are a few milliseconds late, or, after a crash between the two, late by the time the fast path was down. The edge derives a task id from the event's time plus its event id, so a successor dated at the close would carry task ids below the close's (`TestWorkflowContinueAsNewTaskID`); closing this needs an edge task id that rises along a chain. The existing runtime dates its successors after the close too |
 | A schedule's runs in a fast-path namespace | start in that namespace as any run does | start on the existing runtime; moving them to the fast path needs a change to `tokeira-runtime` |
 | A worker endpoint's unanswered Nexus start or cancel | each request times out after `component.nexusoperations.request.timeout` (10 s) and is retried with backoff (`components/nexusoperations/executors.go:222-260, 514-531`) | the task waits for a worker until the operation's own deadline, without an attempt failure; the existing runtime does the same. An external endpoint's request gets v1.31.0's timeout from the shared HTTP client |
+| A task queue's rate limits set by `UpdateTaskQueueConfig` | matching hands tasks out at the queue's rate, which takes precedence over the worker's, and at each fairness key's; a rate of zero hands out none (`computeEffectiveRPSAndSourceLocked`, `trySetRPSFromUserDataLocked`, `service/matching/ratelimit_manager.go:134-161, 219-245`) | the configuration is stored and described, but fast-path matching ignores it. The edge paces an activity poll at the worker's own rate only while no queue rate is set, leaving a set one to matching, so setting a queue rate removes all pacing on the fast path (`TestTaskQueueAPIRateLimitZero`). The existing runtime's matching applies both (`dispatch_rate_limit.rs`) |
 
 ### Running it
 

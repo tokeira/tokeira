@@ -33,15 +33,15 @@ tokio.workspace = true
 tokio-util = "0.7"
 tonic.workspace = true
 tracing.workspace = true
-tokeira-chasm = { path = "../../crates/tokeira-chasm", version = "0.8.0" }
-tokeira-edge = { path = "../../crates/tokeira-edge", version = "0.8.0" }
-tokeira-chasm-derive = { path = "../../crates/tokeira-chasm-derive", version = "0.8.0" }
-tokeira-kernel = { path = "../../crates/tokeira-kernel", version = "0.8.0" }
-tokeira-observability = { path = "../../crates/tokeira-observability", version = "0.8.0" }
-tokeira-projection = { path = "../../crates/tokeira-projection", version = "0.8.0" }
-tokeira-runtime = { path = "../../crates/tokeira-runtime", version = "0.8.0" }
-tokeira-storage = { path = "../../crates/tokeira-storage", version = "0.8.0" }
-tokeira-types = { path = "../../crates/tokeira-types", version = "0.8.0" }
+tokeira-chasm = { path = "../../crates/tokeira-chasm", version = "0.9.0" }
+tokeira-edge = { path = "../../crates/tokeira-edge", version = "0.9.0" }
+tokeira-chasm-derive = { path = "../../crates/tokeira-chasm-derive", version = "0.9.0" }
+tokeira-kernel = { path = "../../crates/tokeira-kernel", version = "0.9.0" }
+tokeira-observability = { path = "../../crates/tokeira-observability", version = "0.9.0" }
+tokeira-projection = { path = "../../crates/tokeira-projection", version = "0.9.0" }
+tokeira-runtime = { path = "../../crates/tokeira-runtime", version = "0.9.0" }
+tokeira-storage = { path = "../../crates/tokeira-storage", version = "0.9.0" }
+tokeira-types = { path = "../../crates/tokeira-types", version = "0.9.0" }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres"], optional = true }
 
 [dev-dependencies]

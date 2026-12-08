@@ -46,7 +46,7 @@ use std::{
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 use serde::Serialize;
-use tokeira_chasm::{ChasmNode, ExecutionKey, LifecycleState, VersionedTransition};
+use tokeira_chasm::{ChasmNode, ExecutionKey, LifecycleState};
 use tokeira_storage::{
     ChasmNodeRepository, CurrentExecution, CurrentExecutionCursor, CurrentRun, ExpectedVersion,
     InMemoryChasmNodeStore, NodePersistOutcome, NodeWrite,
@@ -249,18 +249,9 @@ impl DurableNodeStore {
         done.await.map_err(|_| stopped())
     }
 
-    /// The versioned transition of each node of `key` in memory.
-    async fn node_versions(
-        &self,
-        key: &ExecutionKey,
-    ) -> Result<HashMap<Vec<u8>, VersionedTransition>> {
-        Ok(self
-            .memory
-            .load_execution(key)
-            .await?
-            .into_iter()
-            .map(|(path, node)| (path, node.metadata.versioned_transition))
-            .collect())
+    /// The nodes of `key` in memory, by encoded path.
+    async fn stored_nodes(&self, key: &ExecutionKey) -> Result<HashMap<Vec<u8>, ChasmNode>> {
+        Ok(self.memory.load_execution(key).await?.into_iter().collect())
     }
 }
 
@@ -278,16 +269,15 @@ fn execution_lock(key: &ExecutionKey) -> u64 {
     hash_of(&("execution", key))
 }
 
-/// The first fence in `batch` that memory's `versions` do not satisfy.
-fn failed_fence(
-    versions: &HashMap<Vec<u8>, VersionedTransition>,
-    batch: &[NodeWrite],
-) -> Option<String> {
+/// The first fence in `batch` that the `stored` nodes do not satisfy.
+fn failed_fence(stored: &HashMap<Vec<u8>, ChasmNode>, batch: &[NodeWrite]) -> Option<String> {
     batch.iter().find_map(|write| {
-        let stored = versions.get(&write.encoded_path);
+        let stored = stored
+            .get(&write.encoded_path)
+            .map(|node| node.metadata.versioned_transition);
         match (write.expected, stored) {
             (ExpectedVersion::Absent, None) => None,
-            (ExpectedVersion::Vt(expected), Some(stored)) if *stored == expected => None,
+            (ExpectedVersion::Vt(expected), Some(stored)) if stored == expected => None,
             (expected, stored) => Some(format!(
                 "node at {:?} expected {expected:?}, stored {stored:?}",
                 write.encoded_path
@@ -296,8 +286,18 @@ fn failed_fence(
     })
 }
 
-fn record_writes(batch: Vec<NodeWrite>) -> Vec<RecordWrite> {
-    batch.into_iter().map(RecordWrite::from).collect()
+/// The record writes of a batch whose fences the `stored` nodes satisfy, each
+/// carrying only what it adds to its stored node. The caller holds the
+/// execution's lock until the record is applied, so `stored` is still memory's
+/// state when the record applies.
+fn record_writes(stored: &HashMap<Vec<u8>, ChasmNode>, batch: Vec<NodeWrite>) -> Vec<RecordWrite> {
+    batch
+        .into_iter()
+        .map(|write| {
+            let node = stored.get(&write.encoded_path);
+            RecordWrite::new(write, node)
+        })
+        .collect()
 }
 
 #[async_trait]
@@ -308,13 +308,14 @@ impl ChasmNodeRepository for DurableNodeStore {
         batch: Vec<NodeWrite>,
     ) -> Result<NodePersistOutcome> {
         let guards = self.lock(&[execution_lock(key)]).await;
-        if let Some(reason) = failed_fence(&self.node_versions(key).await?, &batch) {
+        let stored = self.stored_nodes(key).await?;
+        if let Some(reason) = failed_fence(&stored, &batch) {
             return Ok(NodePersistOutcome::Conflict { reason });
         }
         self.submit(
             Record::PersistDirty {
                 key: key.clone(),
-                writes: record_writes(batch),
+                writes: record_writes(&stored, batch),
             },
             guards,
         )
@@ -345,14 +346,15 @@ impl ChasmNodeRepository for DurableNodeStore {
                 reason: "current-run pointer changed during start admission".into(),
             });
         }
-        if let Some(reason) = failed_fence(&self.node_versions(key).await?, &batch) {
+        let stored = self.stored_nodes(key).await?;
+        if let Some(reason) = failed_fence(&stored, &batch) {
             return Ok(NodePersistOutcome::Conflict { reason });
         }
         self.submit(
             Record::PersistNewExecution {
                 key: key.clone(),
                 archetype_id,
-                writes: record_writes(batch),
+                writes: record_writes(&stored, batch),
                 current,
                 expected_current,
             },

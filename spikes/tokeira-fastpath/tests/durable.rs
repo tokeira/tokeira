@@ -32,12 +32,19 @@ fn vt(step: u64) -> VersionedTransition {
     }
 }
 
+/// The root at `step`. Its data grows as a workflow's does — one entry per step,
+/// then a part every step rewrites — so most steps' records share bytes with the
+/// step before, and the crash tests replay shared writes.
 fn root(step: u64, seed: u64, i: usize) -> ChasmNode {
     let mut metadata = NodeMetadata::new(ARCHETYPE, Some(LifecycleState::Running), vt(1));
     metadata.versioned_transition = vt(step);
+    let mut data: String = (1..=step)
+        .map(|s| format!("event {s:04} of {seed:020}:{i};"))
+        .collect();
+    data.push_str(&format!("state at {step}"));
     ChasmNode {
         metadata,
-        data: Some(format!("{seed}:{i}:{step}").into_bytes()),
+        data: Some(data.into_bytes()),
     }
 }
 

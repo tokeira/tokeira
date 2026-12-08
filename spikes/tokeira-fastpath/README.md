@@ -345,9 +345,9 @@ before the fast path wrote visibility.
   completes writes the same history Temporal v1.31.0 writes for that lineage,
   with dense event ids, and a process holding only the log rebuilds the same run.
 - Driven one request at a time, that workflow is ten transitions and ten log
-  inserts. With tiny payloads the records grow from about 0.7 KB to 1.1 KB, about
-  9 KB in all: each record carries the whole history so far, so record size grows
-  with the run.
+  inserts. Each record carries what its transition adds, not the whole run, so
+  with tiny payloads records stay at about 0.6 to 0.8 KB however long the run
+  grows (*Records carry what changed*).
 - Timers, workflow-task timeouts and the retry backoff fire through the engine's
   sweeper. A timed-out workflow task comes back as a transient attempt 2, as
   Temporal's does (`service/history/workflow/mutable_state_impl.go` @ v1.31.0).
@@ -370,6 +370,59 @@ before the fast path wrote visibility.
   update events in history. 200 runs at 20 in flight pass on both paths, and the
   two histories match except for ids, inputs and the sticky queue name (*Open
   deviations*).
+
+## Records carry what changed
+
+The engine rewrites a run's node whole at every transition: the workflow's data
+holds its state and its whole history. A record used to carry all of it, so a
+run's records grew with its history and the bytes it wrote grew with the square
+of its length (finding 5). Now a write whose fence names the stored version
+carries only the length of the byte prefix its data shares with that version,
+and the bytes after it (`RecordData::Shared` in `record.rs`). History is the
+first field of the workflow's data and only grows, so the shared prefix is the
+history the run already had; the record carries the new events, the state and
+the rest. A write with nothing to share — a start, a node new to its run, or one
+that shares fewer than 32 bytes — carries its data whole.
+
+The log stays blind to the workflow's encoding: the prefix is found by comparing
+bytes, so any node whose data keeps its older bytes in front gains the same way.
+
+**Why it is correct.** Applying a shared write takes the prefix from memory. The
+store checks a write against memory under its execution's lock and holds the
+lock until the record is applied, and records apply in log order, so the
+version the fence names is the version memory holds when the writer applies the
+record, and again on replay, which rebuilt it from the records before. That is
+the guarantee the fences already rest on. The writer and replay still share one
+apply path (R3), and applying still needs no clock, randomness or registry (R4).
+Before using the prefix, apply checks the stored node's version and length; a
+mismatch stops the store as a disagreement between memory and the log, rather
+than rebuilding the node from the wrong bytes. The kill-anywhere tests now
+replay shared writes: their node data grows as a history does.
+
+**Bytes, measured on the in-memory log.** Workflows of 1, 5 and 20 sequential
+activities, with tiny payloads, run to completion (`record_bytes_by_run_length`
+in `tests/backend.rs`, run with `--ignored --nocapture`). "Whole" is the same
+records with every node's data carried in full, as before:
+
+| Activities | Records | Whole | Written | Saved |
+|---|---|---|---|---|
+| 1 | 7 | 7.0 KB | 4.7 KB | 33% |
+| 5 | 23 | 39.9 KB | 16.4 KB | 59% |
+| 20 | 83 | 368 KB | 67 KB | 82% |
+
+A record now costs about 0.6 to 0.8 KB at every length. What is left in it is
+mostly the run's state (300 to 450 bytes), each node's metadata, and the
+principals list, one entry per history entry, which follows history in the
+encoding and so is still carried whole. Cutting the principals too, by knowing
+the workflow's fields, would have written 57 KB instead of 67 KB at 20
+activities, and almost the same as the prefix at 1 activity.
+
+The real SDK's one-activity workflow wrote 9.8 KB in seven records on DSQL
+(*Results*), larger than these test inputs, so its saving in bytes is larger
+too. DSQL bills writes by bytes, and the log was most of a short workflow's
+write DPU, so a short workflow's write DPU should fall by about a third. That is
+not yet measured on DSQL. Nor is the CPU: applying a shared write reads the
+run's nodes from memory once more, as the fence check already does.
 
 ## Measurements against DSQL
 
@@ -519,9 +572,11 @@ background is most of the total, and the subtraction is too noisy to use.
 
 **DSQL usage follows bytes, not transactions.** The fast path wrote 9.8 KB a
 workflow at every rate: seven records of 1.4 KB on average, each carrying the
-run's whole history so far. Batching cut transactions per workflow thirtyfold
-(7 to 0.23), and DPU per workflow did not move (0.40 to 0.56, 95% of it write
-DPU). The lever for the fast path's DSQL usage is record size (finding 5).
+run's whole history so far, as records then did. Batching cut transactions per
+workflow thirtyfold (7 to 0.23), and DPU per workflow did not move (0.40 to
+0.56, 95% of it write DPU). The lever for the fast path's DSQL usage is record
+size (finding 5); records now carry only what changed (*Records carry what
+changed*), which these runs predate.
 
 **CPU per workflow.** The fast path used 1.6 to 1.9 ms of one Graviton vCPU per
 workflow at every rate. The existing backend used about 7.4 ms over its
@@ -847,24 +902,27 @@ this branch:
    kernel, which the counter would show.
 5. **History as a field.** The engine builds a component from its root node
    alone, so the run's state and its whole history are rewritten by every
-   transition, and every record carries them. The one-activity workflow wrote
-   9.8 KB in seven records; the stage 1 workflow's history is 20 events. Bytes
-   written grow with the square of a run's length, and DSQL's write DPU follows
-   bytes. Limits:
+   transition. Records used to carry all of it: the one-activity workflow wrote
+   9.8 KB in seven records, and bytes written grew with the square of a run's
+   length, while DSQL's write DPU follows bytes. The encoding puts history
+   first, so consecutive versions of a run share their earlier history as a
+   byte prefix, and records now carry only what follows it (*Records carry what
+   changed*): bytes written grow with the run's length, at 0.6 to 0.8 KB a
+   record with tiny payloads. The rewrite remains in memory, where it costs CPU:
+   each transition encodes the whole history again. Limits:
    - a record must fit in one append, at most 8 MiB, under DSQL's 10 MiB a
      transaction;
-   - so a run's history and state must stay under about 8 MiB, where v1.31.0
-     allows 50 MiB of history, 51,200 events and 2 MiB a payload
-     (`common/dynamicconfig/constants.go` @ v1.31.0);
-   - four payloads at v1.31.0's limit would already be too much.
+   - so one transition's new events, with the run's state, must stay under
+     about 8 MiB, where v1.31.0 allows 50 MiB of history, 51,200 events and
+     2 MiB a payload (`common/dynamicconfig/constants.go` @ v1.31.0);
+   - four payloads at v1.31.0's limit in one transition would already be too
+     much.
    
    The spike does not check a record's size before the writer. DSQL would
    refuse an oversized append every time, and since the writer retries an
    append it finds absent, the log would stall behind it. A product store must
    refuse the transition before it is logged, as v1.31.0 fails a workflow at
-   its limit. The encoding puts history first, so consecutive versions of a
-   run share their earlier history as a byte prefix. Per-event records would
-   make bytes grow linearly.
+   its limit.
 6. **The write surface.** Five mutating methods on `ChasmNodeRepository`, four
    logged: `persist_dirty`, `persist_new_execution` (nodes and the business
    id's current-run pointer), `delete_execution` and `set_backfill_marker`.
@@ -880,7 +938,8 @@ this branch:
    - task tokens, derived from state.
 8. **What Tokeira lacked** for a built-in component of this kind:
    - **A component built from more than its root node.** Without it, the whole
-     run is rewritten every transition (finding 5).
+     run is encoded again every transition (finding 5). The log no longer
+     carries the repetition, but the encoding work remains.
    - **A narrow seam for a workflow backend.** The edge takes the whole
      `WorkflowRuntimeApi` (53 methods) and `RunRepository` (72), so the two
      routers implement 125 methods, nearly all of them one-line forwards to the
@@ -938,8 +997,10 @@ uses none of them pays nothing extra; the cost lands on the workflows that do.
 
 The stage 1 figures it uses:
 
-- **Records.** Every record rewrites the run's whole state and history. The
-  one-activity workflow wrote 9.8 KB for about 0.5 DPU: roughly 0.05 DPU a KB.
+- **Records.** When this was written, every record carried the run's whole
+  state and history. The one-activity workflow wrote 9.8 KB for about 0.5 DPU:
+  roughly 0.05 DPU a KB. Records now carry only what changed (*Records carry
+  what changed*), so the record costs below are upper bounds.
 - **Durable steps.** About 11 to 13 ms each on a waiting caller's path.
   Batching keeps them from costing a transaction each.
 - **CPU.** About 0.25 ms a record, against a ceiling of about 600 workflows a
@@ -987,15 +1048,18 @@ history.
 task on the parent (`recordChildExecutionStarted`,
 `service/history/transfer_queue_active_task_executor.go` @ v1.31.0), which is
 why a child costs the parent two records more than an activity. The two
-executions' locks are taken in a fixed order (finding 3). Every parent record
-carries the parent's whole history, which grows with each child, so the bytes
-a parent writes grow with the square of its children. Roughly, at about 120
-bytes an event (what 9.8 KB in seven records implies), a parent waiting on 100
-children writes on the order of 10 MB: roughly 500 DPU, about ten times what
-the 100 children cost together (about 50 DPU). Child results, as payloads in
-the parent's history, also reach the fast path's limit of about 8 MiB a run
-(finding 5) long before v1.31.0's 50 MiB. Large fan-outs need records that
-carry only new events (finding 5), and promotion as the way out (finding 10).
+executions' locks are taken in a fixed order (finding 3). With whole records,
+every parent record carried the parent's whole history, which grows with each
+child, so the bytes a parent wrote grew with the square of its children.
+Roughly, at about 120 bytes an event (what 9.8 KB in seven records implies), a
+parent waiting on 100 children wrote on the order of 10 MB: roughly 500 DPU,
+about ten times what the 100 children cost together (about 50 DPU). Records now
+carry only new events (*Records carry what changed*), so the parent's history
+no longer rides on every record; its state, which lists the children still
+pending, still does. Not measured. Child results, as payloads in the parent's
+history, no longer meet the 8 MiB append limit together, only one transition's
+at a time (finding 5); the whole history still lives in memory, and promotion
+remains the way out for a run that outgrows it (finding 10).
 
 **Completion callbacks and Nexus.** v1.31.0 builds both as CHASM components
 (`chasm/lib/callback` and `chasm/lib/nexusoperation` @ v1.31.0), so they fit
@@ -1225,8 +1289,10 @@ store never holds, so it changes nothing and is not logged.
 
 A CHASM node carries its own task outbox, so a record is just the call's
 arguments: the dirty nodes, already stamped by the engine, and for a start the
-pointer. Applying a record installs those nodes; it needs no clock, randomness
-or registry, so replay is deterministic by construction.
+pointer. A node's data is carried as what it adds to the stored version its
+fence names (*Records carry what changed*). Applying a record installs those
+nodes; it needs no clock, randomness or registry, only the state the earlier
+records built, so replay is deterministic by construction.
 
 Each mutating call takes the lock of its execution (and of the pointer, for a
 start or delete), checks its fences against memory, submits its record, waits
@@ -1292,6 +1358,8 @@ nothing. A unit test in `writer.rs` holds a stopped writer to answering every
 waiter, including one whose submission lands just after the stop. Before that
 fix, such a submission sat in the closed channel with its caller waiting and its
 execution locks held, and the kill-anywhere test hung about one run in fifty.
+Unit tests in `record.rs` hold a shared write to rebuilding its node exactly,
+for generated data, and to refusing a base memory does not hold.
 
 `tests/workflow.rs` drives the workflow component through the CHASM engine over
 the durable store: the one-activity workflow with a retry, a timer, a
@@ -1307,7 +1375,8 @@ keeps.
 
 `tests/backend.rs` drives `FastPath` as the edge does: start, resolve, read and
 poll the first workflow task, and a sticky poll that takes its task from the
-normal queue. For queries, a direct query and one held behind a workflow task.
+normal queue. A five-activity run's records carry only what changed, and
+applying its log from the start rebuilds the memory the run left. For queries, a direct query and one held behind a workflow task.
 For updates, an update accepted and completed on a speculative task, a rejected
 one that leaves no trace in history, one the worker ignores (rejected as
 unprocessed), a repeated update id, update-with-start, an update whose

@@ -1443,6 +1443,11 @@ pub struct WorkflowService {
     batch_store: Arc<BatchOperationStore>,
     workflow_rules: WorkflowRuleStore,
     task_queue_rate_limiter: TaskQueueRateLimiter,
+    /// Fixture-only replacement for the workflow-pause gate. Production and
+    /// conformance builds have no such field: there the gate is
+    /// `crate::workflow_pause::workflow_pause_enabled`.
+    #[cfg(any(test, feature = "test-support"))]
+    workflow_pause_gate: Option<bool>,
 }
 
 const MAX_NEXUS_OPERATION_TOKEN_LENGTH: usize = 4096;
@@ -1986,7 +1991,26 @@ impl WorkflowService {
             batch_store,
             workflow_rules,
             task_queue_rate_limiter: TaskQueueRateLimiter::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            workflow_pause_gate: None,
         }
+    }
+
+    /// Turn the workflow-pause gate on or off for this service, the way the
+    /// conformance override turns it on for the functional corpus. Fixtures
+    /// that exercise pause itself need it on; the stock answer is off.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_workflow_pause_gate(mut self, enabled: bool) -> Self {
+        self.workflow_pause_gate = Some(enabled);
+        self
+    }
+
+    fn workflow_pause_enabled(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(enabled) = self.workflow_pause_gate {
+            return enabled;
+        }
+        crate::workflow_pause::workflow_pause_enabled()
     }
 
     /// Attach the edge-owned waiters used by caller-facing Nexus HTTP dispatch.
@@ -8328,6 +8352,17 @@ impl WorkflowService {
                     )
                     .await?;
 
+                // Gate, then field lengths, then the workflow: nothing about the
+                // workflow is examined for a call the gate refuses
+                // (`crate::workflow_pause`).
+                crate::workflow_pause::admit_pause(
+                    &req.namespace,
+                    self.workflow_pause_enabled(),
+                    &req.reason,
+                    req.request_id.as_deref().unwrap_or_default(),
+                    &req.identity,
+                )?;
+
                 if req.workflow_id.is_empty() {
                     return Err(EdgeError::BadRequest(
                         "pause_workflow_execution requires workflow_id".to_string(),
@@ -8380,6 +8415,12 @@ impl WorkflowService {
                         false,
                     )
                     .await?;
+
+                crate::workflow_pause::admit_unpause(
+                    &req.reason,
+                    req.request_id.as_deref().unwrap_or_default(),
+                    &req.identity,
+                )?;
 
                 if req.workflow_id.is_empty() {
                     return Err(EdgeError::BadRequest(

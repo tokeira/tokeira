@@ -2348,7 +2348,7 @@ fn require_non_empty(value: &str, field: &'static str) -> Result<(), ProtoConver
 /// `common/dynamicconfig/constants.go:423 @ v1.31.0`). Tokeira holds this as a
 /// constant rather than dynamic config: it is a behavioural limit, not a
 /// deployment-environment policy.
-const MAX_ID_LENGTH_LIMIT: usize = 1000;
+pub(crate) const MAX_ID_LENGTH_LIMIT: usize = 1000;
 /// Fixed overhead of a worker-deployment version workflow id
 /// (`WorkerDeploymentVersionWorkflowIDInitialSize = 39`,
 /// `common/worker_versioning/worker_versioning.go:59 @ v1.31.0`). The deployment
@@ -7241,14 +7241,12 @@ pub fn terminate_response_to_proto() -> workflowservice::TerminateWorkflowExecut
     workflowservice::TerminateWorkflowExecutionResponse {}
 }
 
+/// Translate without validating: the pause gate and the field-length checks
+/// must decide before anything about the workflow is examined, so the edge
+/// handler owns every check, the workflow id included (`crate::workflow_pause`).
 pub fn pause_request_to_edge(
     req: workflowservice::PauseWorkflowExecutionRequest,
 ) -> Result<crate::translate::PauseWorkflowExecutionRequest, ProtoConversionError> {
-    if req.workflow_id.is_empty() {
-        return Err(ProtoConversionError::MissingField(
-            "PauseWorkflowExecutionRequest.workflow_id",
-        ));
-    }
     Ok(crate::translate::PauseWorkflowExecutionRequest {
         namespace: req.namespace,
         workflow_id: req.workflow_id,
@@ -7263,14 +7261,11 @@ pub fn pause_response_to_proto() -> workflowservice::PauseWorkflowExecutionRespo
     workflowservice::PauseWorkflowExecutionResponse {}
 }
 
+/// Translate without validating, for the same ordering reason as
+/// [`pause_request_to_edge`]: the length checks precede the workflow id check.
 pub fn unpause_request_to_edge(
     req: workflowservice::UnpauseWorkflowExecutionRequest,
 ) -> Result<crate::translate::UnpauseWorkflowExecutionRequest, ProtoConversionError> {
-    if req.workflow_id.is_empty() {
-        return Err(ProtoConversionError::MissingField(
-            "UnpauseWorkflowExecutionRequest.workflow_id",
-        ));
-    }
     Ok(crate::translate::UnpauseWorkflowExecutionRequest {
         namespace: req.namespace,
         workflow_id: req.workflow_id,

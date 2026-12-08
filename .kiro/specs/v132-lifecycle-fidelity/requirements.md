@@ -450,16 +450,20 @@ the same order, so that pause is stock-compatible.
 
 1. WHILE the Pause_Gate is off, WHEN `PauseWorkflowExecution` is called, THE edge SHALL
    return `UNIMPLEMENTED` `"workflow pause is not enabled for namespace: <ns>"` before
-   resolving the namespace or the workflow
-   (`workflow_handler.go:7554-7556 @ v1.32.0`;
-   `tests/pause_workflow_execution_test.go:1129-1143`).
+   validating any request field or resolving the workflow
+   (`workflow_handler.go:7547-7556 @ v1.32.0`;
+   `tests/pause_workflow_execution_test.go:1129-1143`). Only the checks every call
+   passes first, authorization and namespace validation, come before the gate, as
+   `1.32.0`'s interceptor chain runs before its handler
+   (`common/rpc/interceptor/namespace_validator.go:202-219 @ v1.32.0`).
 2. WHEN `UnpauseWorkflowExecution` is called, THE edge SHALL reject `reason`,
    `request_id`, and `identity` longer than 1000 bytes with `INVALID_ARGUMENT`
    `"reason is too long."`, `"request id is too long."`, `"identity is too long."`, in
    that order, before resolving the workflow (`:7583-7595`;
-   `tests/pause_workflow_execution_test.go:1150-1175`).
+   `tests/pause_workflow_execution_test.go:1150-1175`). Unpause has no gate.
 3. WHEN `PauseWorkflowExecution` is called with the gate on, THE same length
-   validation SHALL apply before resolution.
+   validation, in the same order, SHALL apply after the gate and before the workflow
+   resolves (`service/history/api/pauseworkflow/api.go:34-36, 99-111 @ v1.32.0`).
 4. THE key `frontend.WorkflowPauseEnabled` SHALL be `Wired` in the Override_Bridge and
    consulted by an edge gate whose production default is `false`.
 

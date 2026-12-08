@@ -160,12 +160,22 @@ The result has at most 4000 bytes and never splits a code point
 
 ### Phase B — workflow pause
 
-**B1. Gate and validation (Req 10).** `workflow_service.rs` pause handler checks a
-`WorkflowPausePolicy` read from `tokeira-config` (production default `false`) through
-the same consult-site shape the other conformance-only overrides use; the bridge maps
-`frontend.WorkflowPauseEnabled` to it. Order for pause: request-not-set → gate → length
-checks → namespace → workflow. Order for unpause: request-not-set → reason → request id
-→ identity → namespace → workflow (`workflow_handler.go:7540-7600`).
+**B1. Gate and validation (Req 10).** `crates/tokeira-edge/src/workflow_pause.rs` owns
+pause admission. Its gate has the consult-site shape the other conformance-only
+overrides use: a production build answers `false`, the `1.32.0` default, and has no
+control for it; a conformance build reads `frontend.WorkflowPauseEnabled` live through
+the bridge on every pause call. There is no `tokeira-config` field, per the Non-goals.
+In `1.32.0` the interceptor chain validates the namespace before any handler runs
+(`common/rpc/interceptor/namespace_validator.go:202-219`); the pause handler then
+checks the gate (`workflow_handler.go:7547-7556`), and history checks reason, request
+id and identity, in that order, before loading the workflow
+(`service/history/api/pauseworkflow/api.go:23-36, 99-111 @ v1.32.0`). Unpause has no
+gate and checks the same three lengths in the frontend
+(`workflow_handler.go:7574-7595`). Tokeira's `EdgeInterceptors::begin` plays the
+interceptor chain's part, so the edge handlers run: interceptors → gate (pause only)
+→ reason → request id → identity → workflow id → workflow. The proto translation
+does no validation of its own, so nothing about the workflow is examined for a call
+the gate refuses.
 
 **B2. Describe projection (Req 11).** The `TemporalPauseInfo` keyword list that
 `crates/tokeira-storage/src/api.rs:2009-2038` derives for visibility is factored into a
@@ -230,7 +240,7 @@ basics after the fork's synchronized read; Ledger rows.
 | Request-id info (runtime) | signal entries `{event_type: SIGNALED, event_id: Option, buffered: bool}` behind the override | `WorkflowExtendedInfo.request_id_infos` |
 | `ScheduleDueAction` (runtime) | `+ manual: bool` | `workflow.go:750-753` |
 | Schedule record (runtime) | resolved `catchup_window`; `state_size_bytes` derived | `spec_processor.go:243-249`, `scheduler.go:745` |
-| `WorkflowPausePolicy` (config) | `enabled: bool`, default `false`; conformance override `frontend.WorkflowPauseEnabled` | `constants.go:3634-3638` |
+| Pause gate (edge consult site) | production `false`; conformance override `frontend.WorkflowPauseEnabled` | `constants.go:3634-3638` |
 | Backlinks policy (config) | conformance override `history.enableCHASMSignalBacklinks`, default `false` | `constants.go:3224-3231` |
 | Batch reset operation (edge DTO) | `+ post_reset_operations` | `BatchOperationReset.post_reset_operations` |
 
@@ -359,7 +369,9 @@ and never splits a code point; code and details are unchanged
 ### Property 13: Pause gate and validation order
 
 *For any* pause or unpause request, the first violated rule in the documented order
-determines the error, and the gate is consulted before any resolution.
+determines the error: for pause the gate, then reason, request id and identity length;
+for unpause the three lengths. The gate is consulted before any field is validated or
+the workflow is resolved.
 
 **Validates: Requirements 10.1, 10.2, 10.3, 10.4**
 
@@ -429,8 +441,8 @@ id, in which case none are.
 | Multi-op limit failure | `MultiOperationError` | first `"Operation was aborted."`, second the limit message |
 | Second closing abort | `MultiOperationAborted` | `ABORTED` |
 | Callbacks without request id | `ProtoConversionError::InvalidArgument` | `INVALID_ARGUMENT` `"invalid *update.Request: request_id is required when completion_callbacks are set"` |
-| Pause with gate off | `EdgeError::FeatureDisabled` | `UNIMPLEMENTED` `"workflow pause is not enabled for namespace: <ns>"` |
-| Pause/unpause field too long | `ProtoConversionError::InvalidArgument` | `INVALID_ARGUMENT` `"reason is too long."` / `"request id is too long."` / `"identity is too long."` |
+| Pause with gate off | `EdgeError::Unimplemented` | `UNIMPLEMENTED` `"workflow pause is not enabled for namespace: <ns>"` |
+| Pause/unpause field too long | `EdgeError::BadRequest` | `INVALID_ARGUMENT` `"reason is too long."` / `"request id is too long."` / `"identity is too long."` |
 | Schedule request id too long | same | `INVALID_ARGUMENT` `"RequestId length exceeds limit."` |
 | Schedule payload over blob limit | same | `INVALID_ARGUMENT` per `CheckEventBlobSizeLimit` |
 | Invalid schedule duration | same | `INVALID_ARGUMENT` `"Invalid schedule spec: interval is not a valid duration: …"` / `"… phase …"` |

@@ -577,13 +577,14 @@
       "temporal_key": "frontend.WorkflowPauseEnabled",
       "temporal_default": "false",
       "temporal_scope": "Namespace",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
-      "owner": ".kiro/specs/configuration-policy",
-      "conformance_override": "none",
+      "classification": "conformance-only-override",
+      "tokeira_treatment": "Stock default false: PauseWorkflowExecution answers the stock rejection before any validation. Conformance builds read the gate live on every pause call; unpause is ungated.",
+      "owner": ".kiro/specs/v132-lifecycle-fidelity",
+      "conformance_override": "wired",
       "evidence": [
         "common/dynamicconfig/constants.go:3634 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        "service/frontend/workflow_handler.go:7554 @ v1.32.0",
+        ".kiro/specs/v132-lifecycle-fidelity"
       ]
     },
     {

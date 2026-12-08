@@ -88,12 +88,12 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - _Requirements: 18.4_
 
 - [ ] 2. Phase B — workflow pause
-  - [ ] 2.1 Gate and validation order
-    - `WorkflowPausePolicy` (default `false`) consulted first by pause; bridge wires
-      `frontend.WorkflowPauseEnabled`; length checks in the documented order for pause
-      and unpause before resolution.
+  - [x] 2.1 Gate and validation order
+    - Pause gate (production `false`) consulted first by pause, after the interceptor
+      chain; bridge wires `frontend.WorkflowPauseEnabled`; length checks in the
+      documented order for pause and unpause before the workflow resolves.
     - _Requirements: 10.1, 10.2, 10.3, 10.4_
-  - [ ] 2.2 Property test: Property 13 — pause gate and validation order
+  - [x] 2.2 Property test: Property 13 — pause gate and validation order
     - Tag: `… Property 13: pause gate and validation order`
     - _Requirements: 10.1–10.4_
   - [ ] 2.3 `TemporalPauseInfo` on describe
@@ -165,7 +165,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
 - [ ] 5. Phase E — registry, ledger, kept-clean suites
   - [ ] 5.1 Registry skip for the in-process metric leaf, with the cited reason
     - _Requirements: 18.1_
-  - [ ] 5.2 Ledger amendments: `frontend.WorkflowPauseEnabled` and
+  - [x] 5.2 Ledger amendments: `frontend.WorkflowPauseEnabled` and
     `history.enableCHASMSignalBacklinks` to conformance-only overrides, `Wired`,
     D6 owner, `v1.32.0` evidence; `check-temporal` clean.
     - _Requirements: 18.2_
@@ -266,3 +266,18 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   from `TestWFTFailureReportedProblemsTestSuite`) both panicked on an absent
   message. Requirement 6.4 now covers history events only, Requirement 6.6 states
   the describe rule, and Property 10 checks both shapes.
+- Tasks 2.1 and 2.2 are complete. `crates/tokeira-edge/src/workflow_pause.rs` admits
+  pause and unpause, Property 13 runs 256 cases against a reference model of the
+  order, and two gRPC tests cover the stock rejection and the length order against
+  a workflow that does not exist. `1.32.0` validates the namespace in its interceptor
+  chain before the pause handler checks the gate, and checks the pause field lengths
+  in history after that (`common/rpc/interceptor/namespace_validator.go:202-219`,
+  `service/frontend/workflow_handler.go:7547-7556`,
+  `service/history/api/pauseworkflow/api.go:23-36 @ v1.32.0`). B1, Requirements 10.1
+  and 10.3, the Data Models row and the Error Handling rows state that order and
+  the edge consult site; the Non-goals exclude a `tokeira-config` setting.
+- Task 5.2 lands with 2.1. The bridge and the ledger must agree on every `Wired` key
+  (`validate_conformance`, `crates/tokeira-compatibility/src/configuration.rs`), so
+  `frontend.WorkflowPauseEnabled` became a conformance-only override owned by this
+  spec in the same change; the backlinks row was already in place from Phase A.
+  `check-temporal` is clean.

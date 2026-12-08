@@ -1,0 +1,5 @@
+kind: changed
+body: PauseWorkflowExecution answers the stock UNIMPLEMENTED rejection, as Temporal does by default; pause and unpause check field lengths before resolving the workflow.
+time: 2026-12-08T23:40:00+00:00
+custom:
+    Slice: aae4f790-9175-4519-80d2-6de27d97ac78

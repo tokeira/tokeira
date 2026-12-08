@@ -18,9 +18,9 @@ Counts below include dynamic settings and the separately audited static groups.
 | Tokeira treatment | Count |
 |---|---:|
 | deployment policy | 11 |
-| pinned behavioral constant | 237 |
+| pinned behavioral constant | 236 |
 | auto-tuned mechanical setting | 377 |
-| conformance-only override | 48 |
+| conformance-only override | 49 |
 | architecturally irrelevant or excluded | 22 |
 
 ## Changes from v1.31.0
@@ -209,7 +209,7 @@ These historical records are excluded from target counts. A wired override here 
 | `frontend.MaxExecutionCountBatchOperationPerNamespace` | namespace / `Int` | `1000` | pinned behavioral constant — No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog. | none | `.kiro/specs/configuration-policy` | `common/dynamicconfig/constants.go:1125` |
 | `frontend.WorkerCommandsEnabled` | namespace / `Bool` | `false` | pinned behavioral constant — No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog. | none | `.kiro/specs/configuration-policy` | `common/dynamicconfig/constants.go:3622` |
 | `frontend.WorkerHeartbeatsEnabled` | namespace / `Bool` | `true` | pinned behavioral constant — No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog. | none | `.kiro/specs/configuration-policy` | `common/dynamicconfig/constants.go:3591` |
-| `frontend.WorkflowPauseEnabled` | namespace / `Bool` | `false` | pinned behavioral constant — No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog. | none | `.kiro/specs/configuration-policy` | `common/dynamicconfig/constants.go:3634` |
+| `frontend.WorkflowPauseEnabled` | namespace / `Bool` | `false` | conformance-only override — Stock default false: PauseWorkflowExecution answers the stock rejection before any validation. Conformance builds read the gate live on every pause call; unpause is ungated. | wired | `.kiro/specs/v132-lifecycle-fidelity` | `common/dynamicconfig/constants.go:3634` |
 | `frontend.WorkflowTimeSkippingEnabled` | namespace / `Bool` | `false` | pinned behavioral constant — Target default false: time-skipping RPCs must answer the stock rejection. The gated-surfaces delta owns the response contract. | none | `.kiro/specs/v132-gated-surfaces` | `common/dynamicconfig/constants.go:3639` |
 | `frontend.WorkflowTimeSkippingMaxSkipPerSession` | namespace / `Int` | `200` | pinned behavioral constant — Target default 200 skips per session applies only to the gated time-skipping surface; its delta owns rejection and request-shape handling. | none | `.kiro/specs/v132-gated-surfaces` | `common/dynamicconfig/constants.go:3644` |
 | `frontend.allowDeleteNamespaceIfNexusEndpointTarget` | global / `Bool` | `false` | pinned behavioral constant — No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog. | none | `.kiro/specs/configuration-policy` | `common/dynamicconfig/constants.go:1025` |

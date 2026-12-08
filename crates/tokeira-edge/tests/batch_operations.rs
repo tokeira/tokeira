@@ -440,6 +440,7 @@ fn outcome() -> WorkflowMutationOutcome {
         was_duplicate: false,
         execution_status: ExecutionStatus::Running,
         new_run_id: None,
+        run_id: None,
     }
 }
 

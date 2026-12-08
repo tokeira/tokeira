@@ -179,6 +179,9 @@ pub struct WorkflowMutationOutcome {
     pub was_duplicate: bool,
     pub execution_status: ExecutionStatus,
     pub new_run_id: Option<RunId>,
+    /// The run the mutation committed to, taken from the committed image.
+    /// `None` when the commit was a duplicate and returned no image.
+    pub run_id: Option<RunId>,
 }
 
 /// Response data bound to the completion commit, never to a later run reload.
@@ -4726,6 +4729,7 @@ impl WorkflowService {
                                 was_duplicate: false,
                                 execution_status: mutation_metadata.execution_status,
                                 new_run_id: None,
+                                run_id: Some(internal.run_id),
                             },
                         );
                         response.first_execution_run_id = first_execution_run_id;
@@ -4927,6 +4931,7 @@ impl WorkflowService {
                     )
                     .await?;
 
+                let requested_run_id = parse_request_run_id(req.run_id.as_deref())?;
                 let internal = to_internal::signal_request(req, &ctx, self.clock().now());
                 let request_id = internal.request.request_id.0.clone();
                 let outcome = self
@@ -4937,15 +4942,25 @@ impl WorkflowService {
                 self.notify_history_run_key(run_key, outcome.last_event_id)
                     .await;
 
+                // The response link names the run the signal was applied to,
+                // taken from the commit rather than a later read: v1.32.0
+                // captures it from the mutable state under the workflow lock
+                // (service/history/api/signalworkflow/api.go:31-44, 115-122
+                // @ v1.32.0).
+                let committed_run_id = outcome.run_id;
                 let mut response = from_internal::signal_response(outcome);
-                // The response link names the run the signal reached. Read it
-                // after the signal: the runtime has already answered a missing
-                // or refused run, so this read changes no error or its order.
-                if let LoadedRun::Existing(state) =
-                    self.repo.load_run(run_key).await.map_err(EdgeError::from)?
-                {
-                    response.run_id = Some(state.run_id);
-                }
+                response.run_id = match committed_run_id.or(requested_run_id) {
+                    Some(run_id) => Some(run_id),
+                    // A repeated request id commits nothing and returns no
+                    // image, and the link is still returned. With no run id in
+                    // the request, read it after the signal: the runtime has
+                    // already answered a missing or refused run, so this read
+                    // changes no error or its order.
+                    None => match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
+                        LoadedRun::Existing(state) => Some(state.run_id),
+                        LoadedRun::Absent => None,
+                    },
+                };
                 response.request_id = request_id;
                 Ok(response)
             },
@@ -13502,6 +13517,27 @@ mod tests {
 
         assert!(matches!(error, EdgeError::BadRequest(_)));
         assert_eq!(error.status_code(), http::StatusCode::BAD_REQUEST);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn signal_response_names_the_run_for_fresh_and_repeated_requests() -> Result<()> {
+        let (service, _runtime, _namespace_id, workflow_id, run_id) = update_test_service().await?;
+        for (request_run_id, request_id) in [
+            (None, "link-current"),
+            (None, "link-current"),
+            (Some(run_id.0.to_string()), "link-exact"),
+            (Some(run_id.0.to_string()), "link-exact"),
+        ] {
+            let response = service
+                .signal_workflow_execution(
+                    &HeaderMap::new(),
+                    signal_request_with_request_id(&workflow_id, request_run_id, request_id),
+                )
+                .await?;
+            assert_eq!(response.run_id, Some(run_id));
+            assert_eq!(response.request_id, request_id);
+        }
         Ok(())
     }
 

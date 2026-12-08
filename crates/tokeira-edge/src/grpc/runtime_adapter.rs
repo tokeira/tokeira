@@ -1181,6 +1181,7 @@ pub fn commit_result_to_outcome(result: CommitResult) -> Result<WorkflowMutation
                 was_duplicate: false,
                 execution_status: new_state.status,
                 new_run_id,
+                run_id: Some(new_state.run_id),
             })
         }
         CommitResult::Duplicate => Ok(WorkflowMutationOutcome {
@@ -1191,6 +1192,7 @@ pub fn commit_result_to_outcome(result: CommitResult) -> Result<WorkflowMutation
             was_duplicate: true,
             execution_status: tokeira_types::ExecutionStatus::Running,
             new_run_id: None,
+            run_id: None,
         }),
         CommitResult::Conflict { reason } => Err(anyhow!("conflict: {reason}")),
         CommitResult::CurrentExecutionConflict {

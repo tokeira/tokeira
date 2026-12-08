@@ -108,6 +108,7 @@ macro_rules! public_methods {
             TriggerWorkflowRule, workflowservice, trigger_workflow_rule, TriggerWorkflowRuleRequest, TriggerWorkflowRuleResponse;
             RecordWorkerHeartbeat, workflowservice, record_worker_heartbeat, RecordWorkerHeartbeatRequest, RecordWorkerHeartbeatResponse;
             ListWorkers, workflowservice, list_workers, ListWorkersRequest, ListWorkersResponse;
+            CountWorkers, workflowservice, count_workers, CountWorkersRequest, CountWorkersResponse;
             UpdateTaskQueueConfig, workflowservice, update_task_queue_config, UpdateTaskQueueConfigRequest, UpdateTaskQueueConfigResponse;
             FetchWorkerConfig, workflowservice, fetch_worker_config, FetchWorkerConfigRequest, FetchWorkerConfigResponse;
             UpdateWorkerConfig, workflowservice, update_worker_config, UpdateWorkerConfigRequest, UpdateWorkerConfigResponse;
@@ -128,8 +129,13 @@ macro_rules! public_methods {
             RequestCancelNexusOperationExecution, workflowservice, request_cancel_nexus_operation_execution, RequestCancelNexusOperationExecutionRequest, RequestCancelNexusOperationExecutionResponse;
             TerminateActivityExecution, workflowservice, terminate_activity_execution, TerminateActivityExecutionRequest, TerminateActivityExecutionResponse;
             DeleteActivityExecution, workflowservice, delete_activity_execution, DeleteActivityExecutionRequest, DeleteActivityExecutionResponse;
+            PauseActivityExecution, workflowservice, pause_activity_execution, PauseActivityExecutionRequest, PauseActivityExecutionResponse;
+            ResetActivityExecution, workflowservice, reset_activity_execution, ResetActivityExecutionRequest, ResetActivityExecutionResponse;
+            UnpauseActivityExecution, workflowservice, unpause_activity_execution, UnpauseActivityExecutionRequest, UnpauseActivityExecutionResponse;
+            UpdateActivityExecutionOptions, workflowservice, update_activity_execution_options, UpdateActivityExecutionOptionsRequest, UpdateActivityExecutionOptionsResponse;
             TerminateNexusOperationExecution, workflowservice, terminate_nexus_operation_execution, TerminateNexusOperationExecutionRequest, TerminateNexusOperationExecutionResponse;
             DeleteNexusOperationExecution, workflowservice, delete_nexus_operation_execution, DeleteNexusOperationExecutionRequest, DeleteNexusOperationExecutionResponse;
+            PollWorkflowExecutionTimeSkipping, workflowservice, poll_workflow_execution_time_skipping, PollWorkflowExecutionTimeSkippingRequest, PollWorkflowExecutionTimeSkippingResponse;
             AddSearchAttributes, operatorservice, add_search_attributes, AddSearchAttributesRequest, AddSearchAttributesResponse;
             RemoveSearchAttributes, operatorservice, remove_search_attributes, RemoveSearchAttributesRequest, RemoveSearchAttributesResponse;
             ListSearchAttributes, operatorservice, list_search_attributes, ListSearchAttributesRequest, ListSearchAttributesResponse;

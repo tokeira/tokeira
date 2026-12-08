@@ -262,8 +262,8 @@ fn source_check_rejects_missing_test_or_wrong_ignore_disposition() {
 #[test]
 fn descriptor_partition_and_all_three_kinds_are_retained() {
     let rpcs = surface::rpcs().unwrap();
-    assert_eq!(rpcs.len(), 129);
-    assert_eq!(rpcs.iter().filter(|rpc| rpc.newer).count(), 8);
+    assert_eq!(rpcs.len(), 135);
+    assert_eq!(rpcs.iter().filter(|rpc| rpc.newer).count(), 14);
     let (ledger, catalog) = fixture();
     let page = render_page(PAGE, &ledger, &catalog).unwrap();
     assert_eq!(
@@ -276,7 +276,7 @@ fn descriptor_partition_and_all_three_kinds_are_retained() {
         page.lines()
             .filter(|line| line.starts_with("| /temporal."))
             .count(),
-        129
+        135
     );
     assert!(page.contains("17 decision rows | 15 | 2 |"));
 }
@@ -385,7 +385,7 @@ proptest! {
                 for citation in &branch.citations { prop_assert!(row.contains(&citation.path)); }
             }
         }
-        prop_assert_eq!(first.lines().filter(|line| line.starts_with("| /temporal.")).count(), 129);
+        prop_assert_eq!(first.lines().filter(|line| line.starts_with("| /temporal.")).count(), 135);
         prop_assert!(first.lines().filter(|line| line.starts_with("| /temporal.")).all(|line| line.ends_with("| no behavioural evidence yet |")));
         prop_assert!(first.contains("rule catalog"));
         prop_assert!(first.contains("17 decision rows | 15 | 2 |"));

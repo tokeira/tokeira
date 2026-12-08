@@ -192,13 +192,33 @@ pub struct QueueScaling {
     /// Tokens in the decision limiter's bucket, and when it last filled.
     tokens: f64,
     filled: Instant,
-    /// v1.31.0 keeps a tracker per priority key, made on that key's first
+    /// v1.31.0 keeps trackers per priority key, made on that key's first
     /// task, and reports every key it has tracked
     /// (`getOrCreateTaskTracker`, `physical_task_queue_manager.go:903-937` @
     /// v1.31.0).
-    added: BTreeMap<i32, TaskRate>,
-    dispatched: BTreeMap<i32, TaskRate>,
+    trackers: BTreeMap<i32, KeyRates>,
     used: Instant,
+}
+
+/// One priority key's add and dispatch trackers. They are made together, on
+/// the key's first add or dispatch, as v1.31.0 makes them "or the timeframes
+/// won't line up" (`physical_task_queue_manager.go:932-934` @ v1.31.0). A rate
+/// divides by its tracker's age, so a dispatch tracker made at a queue's first
+/// dispatch would read that one task as thousands a second and the
+/// add-to-dispatch ratio would never ask for a poller.
+#[derive(Clone, Debug)]
+struct KeyRates {
+    added: TaskRate,
+    dispatched: TaskRate,
+}
+
+impl KeyRates {
+    fn new(now: Instant) -> Self {
+        Self {
+            added: TaskRate::new(now),
+            dispatched: TaskRate::new(now),
+        }
+    }
 }
 
 impl QueueScaling {
@@ -208,40 +228,40 @@ impl QueueScaling {
         Self {
             tokens: SCALING_DECISIONS_PER_SECOND * SCALING_TOKENS_PER_DECISION,
             filled: now,
-            added: BTreeMap::new(),
-            dispatched: BTreeMap::new(),
+            trackers: BTreeMap::new(),
             used: now,
         }
     }
 
+    fn key(&mut self, priority_key: i32, now: Instant) -> &mut KeyRates {
+        self.used = self.used.max(now);
+        self.trackers
+            .entry(priority_key)
+            .or_insert_with(|| KeyRates::new(now))
+    }
+
     /// Count a task added at `now` under `priority_key`.
     pub fn added(&mut self, priority_key: i32, now: Instant) {
-        self.used = self.used.max(now);
-        self.added
-            .entry(priority_key)
-            .or_insert_with(|| TaskRate::new(now))
-            .count(now);
+        self.key(priority_key, now).added.count(now);
     }
 
     /// Count a task dispatched at `now` under `priority_key`.
     pub fn dispatched(&mut self, priority_key: i32, now: Instant) {
-        self.used = self.used.max(now);
-        self.dispatched
-            .entry(priority_key)
-            .or_insert_with(|| TaskRate::new(now))
-            .count(now);
+        self.key(priority_key, now).dispatched.count(now);
     }
 
     /// The rates at `now` for every priority key this queue has tracked.
     pub fn rates_by_priority(&mut self, now: Instant) -> BTreeMap<i32, TaskRates> {
-        let mut rates = BTreeMap::<i32, TaskRates>::new();
-        for (key, rate) in &mut self.added {
-            rates.entry(*key).or_default().add = rate.per_second(now);
-        }
-        for (key, rate) in &mut self.dispatched {
-            rates.entry(*key).or_default().dispatch = rate.per_second(now);
-        }
-        rates
+        self.trackers
+            .iter_mut()
+            .map(|(key, rates)| {
+                let rates = TaskRates {
+                    add: rates.added.per_second(now),
+                    dispatch: rates.dispatched.per_second(now),
+                };
+                (*key, rates)
+            })
+            .collect()
     }
 
     /// The queue's rates at `now`: the sum over its priority keys, as
@@ -452,6 +472,21 @@ mod tests {
         balanced.added(3, now);
         balanced.dispatched(3, now);
         assert_eq!(balanced.decide(now, 1, true, || false), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_dispatch_is_rated_over_the_keys_age() {
+        let start = Instant::now();
+        let mut scaling = QueueScaling::new(start);
+        for _ in 0..5 {
+            scaling.added(3, start);
+        }
+        let later = start + Duration::from_millis(500);
+        scaling.dispatched(3, later);
+        let rates = scaling.rates(later);
+        assert!((rates.add - 10.0).abs() < 1e-3);
+        assert!((rates.dispatch - 2.0).abs() < 1e-3);
+        assert_eq!(scaling.decide(later, 1, true, || false), Some(1));
     }
 
     #[tokio::test(start_paused = true)]

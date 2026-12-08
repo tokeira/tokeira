@@ -46,6 +46,30 @@ async fn commit_command(
     new_state
 }
 
+async fn start_task(repo: &InMemoryStore, state: WorkflowState, backlinks: bool) -> WorkflowState {
+    let pending = state.pending_workflow_task.as_ref().unwrap();
+    let request = StartWorkflowTaskRequest {
+        logical_seq: pending.logical_seq,
+        worker_identity: WorkerIdentity("worker".into()),
+        request_id: format!("start-task-{}", pending.logical_seq.0),
+        history_size_bytes: 0,
+        advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+        deployment_transition: None,
+        deployment_transition_revision_number: None,
+        polled_task_queue: state.task_queue.clone(),
+        now: state.started_at,
+        target_version_changed_enabled: false,
+        target_deployment_version: None,
+    };
+    commit_command(
+        repo,
+        LoadedRun::Existing(state),
+        Command::WorkflowTaskStarted(request),
+        backlinks,
+    )
+    .await
+}
+
 async fn complete_commands(
     repo: &InMemoryStore,
     mut state: WorkflowState,
@@ -54,26 +78,7 @@ async fn complete_commands(
 ) -> WorkflowState {
     let pending = state.pending_workflow_task.as_ref().unwrap();
     if pending.started_event_id.is_none() {
-        let request = StartWorkflowTaskRequest {
-            logical_seq: pending.logical_seq,
-            worker_identity: WorkerIdentity("worker".into()),
-            request_id: format!("start-task-{}", pending.logical_seq.0),
-            history_size_bytes: 0,
-            advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
-            deployment_transition: None,
-            deployment_transition_revision_number: None,
-            polled_task_queue: state.task_queue.clone(),
-            now: state.started_at,
-            target_version_changed_enabled: false,
-            target_deployment_version: None,
-        };
-        state = commit_command(
-            repo,
-            LoadedRun::Existing(state),
-            Command::WorkflowTaskStarted(request),
-            backlinks,
-        )
-        .await;
+        state = start_task(repo, state, backlinks).await;
     }
     let pending = state.pending_workflow_task.as_ref().unwrap();
     let request = WorkflowTaskCompletedRequest {
@@ -217,6 +222,109 @@ async fn reset_run_signal_backlinks(enabled: bool) {
         })
         .collect();
     assert_eq!(recorded, if enabled { signals } else { Vec::new() });
+}
+
+fn signaled_infos(state: &WorkflowState) -> Vec<(String, i64, bool)> {
+    state
+        .request_id_infos
+        .iter()
+        .filter(|(_, info)| {
+            info.event_type == tokeira_proto::enums::EventType::WorkflowExecutionSignaled as i32
+        })
+        .map(|(id, info)| (id.clone(), info.event_id, info.buffered))
+        .collect()
+}
+
+async fn signaled_events(repo: &InMemoryStore, key: RunKey) -> Vec<(String, i64, bool)> {
+    repo.read_history(key, 0, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            HistoryEventKind::WorkflowExecutionSignaled { request_id, .. } => {
+                Some((request_id, event.event_id, false))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+async fn reset_resolves_buffered_backlinks(enabled: bool) {
+    let repo = Arc::new(InMemoryStore::default());
+    let runtime = deletion_runtime(repo.clone());
+    let mut start = deletion_start_request();
+    start.run_key = RunKey::derive(start.namespace_id, &start.workflow_id, start.run_id);
+    let now = start.now;
+    let mut state = commit_command(&repo, LoadedRun::Absent, Command::Start(start), enabled).await;
+    // Completing the first task schedules the second, which a worker starts.
+    state = complete_commands(&repo, state, Vec::new(), enabled).await;
+    state = start_task(&repo, state, enabled).await;
+    state = commit_command(&repo, LoadedRun::Existing(state), signal("X", now), enabled).await;
+    let buffered = if enabled {
+        vec![("X".to_owned(), 0, true)]
+    } else {
+        Vec::new()
+    };
+    assert_eq!(signaled_infos(&state), buffered);
+    let fork = repo
+        .read_history(state.run_key, 0, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskCompleted { .. }))
+        .unwrap()
+        .event_id;
+
+    let new_run_id = RunId::new();
+    crate::signal_backlinks::force(Some(enabled));
+    runtime
+        .reset_workflow(
+            ExecutionRef {
+                namespace_id: state.namespace_id,
+                workflow_id: state.workflow_id.clone(),
+                run_id: Some(state.run_id),
+            },
+            tokeira_kernel::ResetRequest {
+                fork_event_id: fork,
+                new_run_id,
+                reapply_exclude_signal: false,
+                reapply_exclude_update: false,
+                post_reset_versioning_overrides: Vec::new(),
+                expected_current_run_key: None,
+                reason: "reset".into(),
+                request: RequestContext::unattributed(now),
+                now,
+            },
+        )
+        .await
+        .unwrap();
+    crate::signal_backlinks::force(None);
+
+    let new_key = RunKey::derive(state.namespace_id, &state.workflow_id, new_run_id);
+    for key in [state.run_key, new_key] {
+        let LoadedRun::Existing(run) = repo.load_run(key).await.unwrap() else {
+            panic!("the run exists")
+        };
+        let events = signaled_events(&repo, key).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "X");
+        assert_eq!(
+            signaled_infos(&run),
+            if enabled { events } else { Vec::new() }
+        );
+    }
+}
+
+// Feature: v132-lifecycle-fidelity, Property 9: a reset resolves the closed run's buffered signals
+// (service/history/workflow/mutable_state_impl.go:1136-1141, 8604-8644 @ v1.32.0).
+#[tokio::test]
+async fn reset_resolves_the_current_runs_buffered_backlinks() {
+    reset_resolves_buffered_backlinks(true).await;
+}
+
+#[tokio::test]
+async fn reset_leaves_no_backlinks_with_backlinks_off() {
+    reset_resolves_buffered_backlinks(false).await;
 }
 
 // Feature: v132-lifecycle-fidelity, Property 9: a reset run records the signals in its own events

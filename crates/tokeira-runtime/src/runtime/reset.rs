@@ -408,9 +408,10 @@ fn reset_participant(
         .then(|| state.completion_callbacks.clone());
         let mut context = request.request.clone();
         context.request_id = RequestId(format!("reset-terminate:{}", request.new_run_id.0));
+        let prior = LoadedRun::Existing(state);
         let mut transition = BasicKernel
             .apply(
-                LoadedRun::Existing(state),
+                prior.clone(),
                 Command::Terminate(TerminateRequest {
                     reason: request.reason.clone(),
                     details: None,
@@ -421,6 +422,9 @@ fn reset_participant(
                 }),
             )
             .map_err(crate::KernelRejected)?;
+        // The close flushes the run's buffered signals; their backlinks are
+        // resolved on this transition, so they commit with the reset.
+        crate::signal_backlinks::record_applied(&prior, &mut transition);
         // Child close actions are suppressed for reset; the final publication
         // derives obligations from history and sees the resetter identity.
         transition.dispatch_ops.clear();

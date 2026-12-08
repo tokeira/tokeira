@@ -86,6 +86,17 @@ pub(crate) fn record_new_run(transition: &mut Transition) {
     record_transition(&LoadedRun::Absent, transition, enabled());
 }
 
+/// Record the signals of a transition applied to `previous` outside the lane,
+/// before it joins a fenced commit. A reset closes the current run this way:
+/// the close flushes the run's buffer, and each flushed signal's backlink
+/// takes its real event id, as v1.32.0's flush does when a reset terminates
+/// the current run (service/history/ndc/workflow_resetter.go:698-712;
+/// service/history/workflow/mutable_state_impl.go:1136-1141, 8604-8644
+/// @ v1.32.0).
+pub(crate) fn record_applied(previous: &LoadedRun, transition: &mut Transition) {
+    record_transition(previous, transition, enabled());
+}
+
 /// Apply an already-resolved recording policy to the fenced snapshot.
 /// Keeping the policy explicit also permits deterministic lifecycle tests.
 pub(crate) async fn record_with_mode<R: RunRepository + ?Sized>(

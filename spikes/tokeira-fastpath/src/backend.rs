@@ -15,18 +15,23 @@
 //! a fenced transition the kernel refuses, and the poll moves on.
 //!
 //! **What the fast path strips.** A completion's sticky attributes and its eager
-//! activity starts, and a start's eager execution, are dropped before the kernel
-//! sees them, so every activity, and every workflow task but an inline one, goes
-//! through dispatch, and a polled workflow task always carries full history.
-//! Eager activity execution is off by default in v1.31.0
-//! (`system.enableActivityEagerExecution`); stripping sticky affinity is a
-//! deliberate deviation, recorded in the crate README. With nothing ever on a
-//! sticky queue, a sticky poll is served from its normal queue (see the route).
+//! activity starts are dropped before the kernel sees them, so every activity,
+//! and every workflow task but an inline or eager one, goes through dispatch,
+//! and a polled workflow task always carries full history. Eager activity
+//! execution is off by default in v1.31.0 (`system.enableActivityEagerExecution`);
+//! stripping sticky affinity is a deliberate deviation, recorded in the crate
+//! README. With nothing ever on a sticky queue, a sticky poll is served from its
+//! normal queue (see the route).
 //!
 //! **The inline workflow task is kept.** A completion that asks for its
 //! successor (`ReturnNewWorkflowTask`) gets it started in the same transition
 //! and returned in the completion's response, never through matching
 //! ([`FastPath::complete_workflow_task`]).
+//!
+//! **So is eager workflow start.** A start that asks for eager execution, and
+//! that v1.31.0 would admit, gets its first workflow task started in the start's
+//! own transition and returned in the start's response, never through matching
+//! ([`FastPath::start`]).
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -54,8 +59,8 @@ use tokeira_kernel::{
     UpdateEventOutcome, UpdateExecutionOptionsRequest, UpdateProtocolBody, UpdateRequest,
     VersioningOverrideChange, WORKFLOW_START_DELAY_TIMER_ID, WorkflowCommand,
     WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest,
-    WorkflowTaskFailedCause, WorkflowTaskFailedRequest, limits::FAIL_UPDATE_WORKFLOW_TASK_ATTEMPT,
-    merge_priority,
+    WorkflowTaskFailedCause, WorkflowTaskFailedRequest, deadline_after,
+    limits::FAIL_UPDATE_WORKFLOW_TASK_ATTEMPT, merge_priority,
 };
 use tokeira_runtime::{
     ActivityHeartbeatOutcome, ActivityTaskNotFound, ActivityTokenResolutionError, BufferedQuery,
@@ -1031,6 +1036,11 @@ impl FastPath {
     /// existing runtime does (`runtime/lifecycle.rs`, `resolve_conflict`, after
     /// v1.31.0's `startworkflow/api.go` handleConflict). Terminate-existing is out
     /// of the spike's scope and refused.
+    ///
+    /// An eager start v1.31.0 admits (`admit_eager_start`) returns its first
+    /// workflow task, started for the caller in the start's own transition. A
+    /// retry of a start answers with that task again only while it is still the
+    /// first attempt, started and live (`retried_eager_task`).
     pub async fn start(&self, req: StartRequest) -> Result<StartWorkflowResult> {
         self.start_command(req, None, None).await
     }
@@ -1056,11 +1066,13 @@ impl FastPath {
     ) -> Result<StartWorkflowResult> {
         dedup_callback_links(&mut req);
         apply_client_cron(&mut req)?;
-        req.eager_execution_accepted = false;
-        req.reserved_poller_identity = None;
+        // An update-with-start never runs eagerly: v1.31.0's frontend refuses
+        // the combination before history sees it (`errMultiOpEagerWorkflow`,
+        // `workflow_handler.go` @ v1.31.0), and the edge does the same.
+        admit_eager_start(&mut req, update_id.is_none());
         let request_id = req.request.request_id.0.clone();
         if let Some((key, state)) = self.current(req.namespace_id, &req.workflow_id).await?
-            && let Some(result) =
+            && let Some(mut result) =
                 resolve_conflict(&state, &request_id, req.conflict_policy, req.reuse_policy)?
         {
             // An update-with-start attaches nothing: the existing runtime
@@ -1071,6 +1083,13 @@ impl FastPath {
                 && matches!(result, StartWorkflowResult::UsedExisting { .. })
             {
                 self.attach_on_conflict(&key, &req, callback_limit).await?;
+            }
+            if let StartWorkflowResult::Deduped {
+                eager_workflow_task,
+                ..
+            } = &mut result
+            {
+                *eager_workflow_task = retried_eager_task(&state, &req)?;
             }
             return Ok(result);
         }
@@ -1225,10 +1244,14 @@ impl FastPath {
                 run_key: state.run_key,
                 run_id: state.run_id,
                 execution_status: state.status,
-                eager_workflow_task: None,
+                eager_workflow_task: retried_eager_task(&state, &req)?,
             });
         }
         self.waits.notify(state.run_key, state.last_event_id).await;
+        let eager_workflow_task = match &req.reserved_poller_identity {
+            Some(identity) => eager_workflow_task(&state, identity.clone())?,
+            None => None,
+        };
         Ok(StartWorkflowResult::Started {
             run_key: state.run_key,
             run_id: state.run_id,
@@ -1237,7 +1260,7 @@ impl FastPath {
                 last_event_id: state.last_event_id,
                 execution_status: state.status,
             },
-            eager_workflow_task: None,
+            eager_workflow_task,
         })
     }
 
@@ -3268,6 +3291,92 @@ fn apply_client_cron(req: &mut StartRequest) -> Result<()> {
     }
     req.workflow_start_delay = Some(tokeira_runtime::cron_initial_backoff(schedule, req.now)?);
     Ok(())
+}
+
+/// Decide a start's eager execution as v1.31.0 does (`startworkflow/api.go:144-157`
+/// @ v1.31.0): a start that asks for it runs eagerly unless
+/// `system.enableEagerWorkflowStart` is off (on by default,
+/// `dynamicconfig/constants.go` @ v1.31.0, and the existing runtime never turns
+/// it off) or its first workflow task backs off, from a start delay or from a
+/// client cron schedule [`apply_client_cron`] has already turned into one.
+/// `allowed` is false for a start that may not run eagerly at all.
+///
+/// An admitted start names its caller as the worker its first task starts for:
+/// v1.31.0 records the request's identity, possibly empty, on that task's
+/// started event (`create_workflow_util.go` @ v1.31.0). The kernel records
+/// eager admission only for a start that names one, and starts the task in the
+/// start's own transition; a start that is not admitted names none.
+fn admit_eager_start(req: &mut StartRequest, allowed: bool) {
+    let backoff = req
+        .workflow_start_delay
+        .is_some_and(|delay| delay.is_positive());
+    req.eager_execution_accepted &= allowed && !backoff;
+    req.reserved_poller_identity = req
+        .eager_execution_accepted
+        .then(|| WorkerIdentity(req.request.caller_identity.clone().unwrap_or_default()));
+}
+
+/// The first workflow task an eager start's transition started, as its
+/// response carries it: a normal-queue task with the run's whole history,
+/// since nothing came before it (`generateResponse`, `startworkflow/api.go` @
+/// v1.31.0). `None` if the kernel did not start one.
+fn eager_workflow_task(
+    state: &WorkflowState,
+    worker_identity: WorkerIdentity,
+) -> Result<Option<StartedWorkflowTask>> {
+    if !state
+        .pending_workflow_task
+        .as_ref()
+        .is_some_and(|task| task.started_event_id.is_some())
+    {
+        return Ok(None);
+    }
+    // The run's own queue and deployment, as the existing runtime stamps its
+    // eager task's origin (`runtime/workflow_task.rs`, `started_workflow_task`).
+    let queue = QueueKey {
+        namespace_id: state.namespace_id,
+        task_queue: state.task_queue.clone(),
+        task_kind: TaskKind::Workflow,
+        deployment: state.deployment.clone(),
+        build_id: state.build_id.clone(),
+    };
+    started_workflow_task(state, worker_identity, &queue).map(Some)
+}
+
+/// A retried eager start's answer (`respondToRetriedRequest`,
+/// `startworkflow/api.go:538-576` @ v1.31.0): the first workflow task again,
+/// for a retry that is itself admitted eager, while that task is still started
+/// at event 3 on its first attempt. Once it timed out or completed the retry
+/// gets the run alone, and the worker polls for what follows.
+///
+/// v1.31.0 does not ask whether the original start ran eagerly, and neither
+/// does this: a first task a worker polled is answered the same way. The
+/// existing runtime also checks the original start's eager flag, because its
+/// lane can hand a non-eager start's first task straight to a parked poll; the
+/// fast path has no such hand-off. Like the existing runtime, it treats a task
+/// past its start-to-close deadline as gone: the timeout's own transition may
+/// land a moment after the deadline, and v1.31.0's timer would already have
+/// fired.
+fn retried_eager_task(
+    state: &WorkflowState,
+    req: &StartRequest,
+) -> Result<Option<StartedWorkflowTask>> {
+    let Some(identity) = &req.reserved_poller_identity else {
+        return Ok(None);
+    };
+    let Some(task) = &state.pending_workflow_task else {
+        return Ok(None);
+    };
+    let Some(started_at) = task.started_at else {
+        return Ok(None);
+    };
+    if task.started_event_id != Some(3)
+        || task.attempt != 1
+        || req.now >= deadline_after(started_at, state.workflow_task_timeout)
+    {
+        return Ok(None);
+    }
+    eager_workflow_task(state, identity.clone())
 }
 
 /// The kernel's paused and failing refusals, raised when the run changed between

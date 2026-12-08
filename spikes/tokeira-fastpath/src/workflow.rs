@@ -28,6 +28,8 @@
 //! | `DispatchOp::DispatchCompletionCallback` (a close) | side-effect [`CrossRunEffect::DeliverCallbacks`], also written to [`WorkflowData::post_close`] |
 //!
 //! A speculative workflow task (an update's) is dispatched as a normal one is.
+//! An eager start's first task is not dispatched at all: the kernel schedules
+//! and starts it in the start's own transition, for the caller.
 //!
 //! **Work on other runs.** A [`CrossRunEffect`] is carried out by the backend
 //! after the commit that owes it, as v1.31.0 carries out a transfer task, and
@@ -952,6 +954,16 @@ impl WorkflowRun {
         }
         for op in &transition.dispatch_ops {
             match op {
+                // An eager start's first task: the kernel scheduled it and then
+                // started it for the start's caller in the same transition, and
+                // it goes back in the start's response. v1.31.0 writes no
+                // transfer task for it (`AddFirstWorkflowTaskScheduled` with
+                // `bypassTaskGeneration`, `create_workflow_util.go` @ v1.31.0),
+                // so it never reaches a queue.
+                DispatchOp::EnqueueWorkflowTask { logical_seq, .. }
+                    if state.pending_workflow_task.as_ref().is_some_and(|task| {
+                        task.logical_seq == *logical_seq && task.started_event_id.is_some()
+                    }) => {}
                 // A speculative task (an update's, on a run with no task pending)
                 // goes through the same durable dispatch as a normal one, where
                 // v1.31.0 adds it to matching directly

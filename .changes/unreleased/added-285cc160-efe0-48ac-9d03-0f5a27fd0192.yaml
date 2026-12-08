@@ -1,0 +1,5 @@
+kind: added
+body: DeprecateNamespace now stores the deprecated state, which refuses new workflow starts while every other call continues, as in v1.31.0.
+time: 2026-12-08T00:00:00+00:00
+custom:
+    Slice: 285cc160-efe0-48ac-9d03-0f5a27fd0192

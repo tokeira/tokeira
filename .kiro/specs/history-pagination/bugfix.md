@@ -50,6 +50,12 @@ Each DSQL read also fetches every history batch after its cursor before decoding
 
 2.9 WHEN reset validation, batch reset, batch reset target resolution, a direct query's poll response, or the update lifecycle snapshot needs a run's history THEN it SHALL read it to the end (criterion 2.2).
 
+2.10 WHEN GetWorkflowExecutionHistory or GetWorkflowExecutionHistoryReverse returns a `next_page_token`, long-poll pages included, THEN the token SHALL carry the run ID of the run the page was read from, with the cursor: the last event id returned (forward) or the event id to read before (reverse). A token SHALL be opaque, versioned and of fixed size, and SHALL carry no storage identifier.
+
+2.11 WHEN either call receives a `next_page_token` THEN the edge SHALL decode it before it looks up the execution, and SHALL answer a token it cannot decode with `INVALID_ARGUMENT` "Invalid NextPageToken.", whether or not the workflow exists. IF the request names a run ID that is not the token's THEN the edge SHALL answer `INVALID_ARGUMENT` "RunId in the request does not match the NextPageToken.". Otherwise it SHALL read the token's run, whichever run the workflow ID names by then (`service/history/api/getworkflowexecutionhistory/api.go:230-276`; `service/history/api/getworkflowexecutionhistoryreverse/api.go:83-106`; `service/history/consts/const.go:119-120 @ v1.31.0`).
+
+2.12 WHEN either call receives no token THEN it SHALL resolve the run from the request as before, and the tokens it returns SHALL carry that run.
+
 ### Unchanged Behavior (Regression Prevention)
 
 3.1 WHEN a page has fewer events than the limit because the history ends THEN both repositories SHALL CONTINUE TO return exactly the remaining events
@@ -58,7 +64,7 @@ Each DSQL read also fetches every history batch after its cursor before decoding
 
 3.3 WHEN a workflow task is delivered THEN its poll response SHALL CONTINUE TO carry the history up to the event the task started at, read with an exact limit (`translate/from_internal.rs`)
 
-3.4 Page tokens SHALL CONTINUE TO encode the last event id returned (forward) or the event id to read before (reverse), so a token issued before the fix stays valid
+3.4 Page tokens SHALL CONTINUE TO page from the last event id returned (forward) or the event id to read before (reverse). A token that held only that event id, as releases before criterion 2.10 wrote it, is not valid: it answers "Invalid NextPageToken." (criterion 2.11), and a reader paging across the upgrade starts its read again.
 
 ### Out of Scope
 

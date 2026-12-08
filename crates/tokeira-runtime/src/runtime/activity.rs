@@ -180,6 +180,80 @@ fn activity_start_rejected_by_in_flight_transition(state: &WorkflowState) -> boo
 /// (recordactivitytaskheartbeat/api.go:51-53, respondactivitytaskcompleted/api.go:60,
 /// respondactivitytaskfailed/api.go:61, respondactivitytaskcanceled/api.go:59
 /// @ v1.31.0); the edge renders `RunClosed` as that error.
+/// The attempt a worker's response answers: what its task token names, and
+/// that a worker started it.
+///
+/// The response's lane checks this against the state the response will change,
+/// as v1.31.0 checks the token under the workflow lock
+/// (`IsActivityTaskNotFoundForToken`, service/history/api/activity_util.go:58-79;
+/// service/history/api/respondactivitytaskcompleted/api.go:84-86;
+/// service/history/api/respondactivitytaskfailed/api.go:83-85;
+/// service/history/api/respondactivitytaskcanceled/api.go:81-83 @ v1.31.0).
+/// That function's version checks compare failover versions, which exist only
+/// for replication across clusters; Tokeira has none, so they have no
+/// counterpart here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActivityResponseCheck {
+    activity_id: String,
+    schedule_event_id: i64,
+    attempt: u32,
+}
+
+impl ActivityResponseCheck {
+    pub(crate) fn new(token: &ActivityTaskToken) -> Self {
+        Self {
+            activity_id: token.activity_id.clone(),
+            schedule_event_id: token.schedule_event_id,
+            attempt: token.attempt,
+        }
+    }
+
+    /// Refuse a response whose attempt is not the activity's current, started
+    /// attempt. A missing or closed run and a missing activity are left to the
+    /// transition, which answers them as it does for any response.
+    pub(crate) fn validate(&self, loaded: &LoadedRun) -> Result<(), ActivityTaskNotFound> {
+        let LoadedRun::Existing(state) = loaded else {
+            return Ok(());
+        };
+        let Some(activity) = state
+            .activities
+            .get(&self.activity_id)
+            .filter(|_| state.is_open())
+        else {
+            return Ok(());
+        };
+        activity_answers_token(activity, self.schedule_event_id, self.attempt)
+    }
+}
+
+/// Whether `activity`'s current attempt is the started attempt a token names
+/// (service/history/api/activity_util.go:58-67 @ v1.31.0).
+fn activity_answers_token(
+    activity: &tokeira_kernel::ActivityState,
+    schedule_event_id: i64,
+    attempt: u32,
+) -> Result<(), ActivityTaskNotFound> {
+    if activity.schedule_event_id != schedule_event_id {
+        return Err(ActivityTaskNotFound {
+            reason: "activity schedule_event_id mismatch",
+            cause: ActivityTaskNotFoundCause::AttemptChanged,
+        });
+    }
+    if activity.attempt != attempt {
+        return Err(ActivityTaskNotFound {
+            reason: "activity attempt mismatch",
+            cause: ActivityTaskNotFoundCause::AttemptChanged,
+        });
+    }
+    if activity.started_event_id.is_none() {
+        return Err(ActivityTaskNotFound {
+            reason: "activity attempt has not started",
+            cause: ActivityTaskNotFoundCause::Other,
+        });
+    }
+    Ok(())
+}
+
 fn ensure_run_open(state: &WorkflowState) -> Result<()> {
     if state.is_open() {
         return Ok(());
@@ -674,16 +748,16 @@ where
                 runtime_metrics::record_activity_task_completed(OutcomeLabel::Rejected);
             })?;
         let result = self
-            .submit_for_owned_home(
-                token.run_key,
+            .submit_activity_response(
+                &token,
                 home,
-                Command::ActivityResolved(ActivityResolvedRequest {
+                ActivityResolvedRequest {
                     activity_id,
                     resolution: ActivityResolution::Completed { result },
                     worker_identity,
                     request,
                     now: self.clock.now(),
-                }),
+                },
             )
             .await?;
         match &result {
@@ -722,6 +796,7 @@ where
         let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
             return Err(ActivityTaskNotFound {
                 reason: "run not found for by-id completion",
+                cause: ActivityTaskNotFoundCause::Other,
             }
             .into());
         };
@@ -883,10 +958,10 @@ where
         // committed before the retry could ends the attempt the same way, with
         // the worker's failure, through the same fenced lane transition.
         let result = self
-            .submit_for_owned_home(
-                token.run_key,
+            .submit_activity_response(
+                &token,
                 home,
-                Command::ActivityResolved(ActivityResolvedRequest {
+                ActivityResolvedRequest {
                     activity_id,
                     resolution: ActivityResolution::Failed {
                         failure,
@@ -895,7 +970,7 @@ where
                     worker_identity,
                     request,
                     now: self.clock.now(),
-                }),
+                },
             )
             .await;
         match &result {
@@ -947,16 +1022,16 @@ where
         let activity_id = token.activity_id.clone();
         let (_, _, home) = self.validate_activity_token(&token).await?;
         let result = self
-            .submit_for_owned_home(
-                token.run_key,
+            .submit_activity_response(
+                &token,
                 home,
-                Command::ActivityResolved(ActivityResolvedRequest {
+                ActivityResolvedRequest {
                     activity_id,
                     resolution: ActivityResolution::Canceled { details },
                     worker_identity,
                     request,
                     now: self.clock.now(),
-                }),
+                },
             )
             .await?;
         if matches!(
@@ -1009,6 +1084,7 @@ where
             let LoadedRun::Existing(state) = self.repo.load_run(token.run_key).await? else {
                 return Err(ActivityTaskNotFound {
                     reason: "run not found for activity heartbeat",
+                    cause: ActivityTaskNotFoundCause::Other,
                 }
                 .into());
             };
@@ -1016,24 +1092,28 @@ where
             let Some(current) = state.activities.get(&token.activity_id).cloned() else {
                 return Err(ActivityTaskNotFound {
                     reason: "activity not found for heartbeat",
+                    cause: ActivityTaskNotFoundCause::Other,
                 }
                 .into());
             };
             if current.schedule_event_id != token.schedule_event_id {
                 return Err(ActivityTaskNotFound {
                     reason: "activity heartbeat schedule_event_id mismatch",
+                    cause: ActivityTaskNotFoundCause::AttemptChanged,
                 }
                 .into());
             }
             if current.attempt != token.attempt {
                 return Err(ActivityTaskNotFound {
                     reason: "activity heartbeat attempt mismatch",
+                    cause: ActivityTaskNotFoundCause::AttemptChanged,
                 }
                 .into());
             }
             if current.started_event_id.is_none() {
                 return Err(ActivityTaskNotFound {
                     reason: "activity heartbeat for activity that has not started",
+                    cause: ActivityTaskNotFoundCause::Other,
                 }
                 .into());
             }
@@ -1210,6 +1290,251 @@ where
         })
     }
 
+    /// The token a response by ID answers with: the held one, once, and after
+    /// that the activity's current attempt.
+    async fn by_id_token(
+        &self,
+        held: &mut Option<ActivityTaskToken>,
+        run_key: RunKey,
+        activity_id: &str,
+    ) -> std::result::Result<ActivityTaskToken, ActivityTokenResolutionError> {
+        match held.take() {
+            Some(token) => Ok(token),
+            None => self.resolve_activity_token(run_key, activity_id).await,
+        }
+    }
+
+    /// Whether a response by ID should resolve the activity again: its write
+    /// was refused because a retry or a new scheduling changed the attempt
+    /// after the response resolved it. The refusal wrote nothing, so the
+    /// response can apply to the attempt that is current now. The count is
+    /// bounded as the other optimistic retries are.
+    fn by_id_resolves_again(&self, error: &anyhow::Error, resolutions: &mut u32) -> bool {
+        let changed = error
+            .downcast_ref::<ActivityTaskNotFound>()
+            .is_some_and(|refusal| refusal.cause == ActivityTaskNotFoundCause::AttemptChanged);
+        if !changed || *resolutions >= self.config.max_occ_retries {
+            return false;
+        }
+        *resolutions += 1;
+        true
+    }
+
+    /// Complete the activity's current attempt, addressed by ID.
+    ///
+    /// A response by ID names no attempt: v1.31.0 finds the activity by its ID
+    /// under the workflow lock and skips the attempt comparison, so the
+    /// response applies to whichever attempt is current when it is written,
+    /// and a completion fabricates the start of an attempt no worker started
+    /// (`service/history/api/activity_util.go:58-79`;
+    /// `service/history/api/respondactivitytaskcompleted/api.go:84-110 @ v1.31.0`).
+    /// The token resolved here only carries the response to its lane; when a
+    /// retry moves the attempt on first, the response resolves again.
+    pub async fn complete_activity_task_by_id(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+        result: Payloads,
+        worker_identity: Option<WorkerIdentity>,
+        request: RequestContext,
+    ) -> Result<CommitResult> {
+        self.complete_activity_task_by_id_holding(
+            None,
+            run_key,
+            activity_id,
+            result,
+            worker_identity,
+            request,
+        )
+        .await
+    }
+
+    async fn complete_activity_task_by_id_holding(
+        &self,
+        mut held: Option<ActivityTaskToken>,
+        run_key: RunKey,
+        activity_id: &str,
+        result: Payloads,
+        worker_identity: Option<WorkerIdentity>,
+        request: RequestContext,
+    ) -> Result<CommitResult> {
+        let mut resolutions = 0u32;
+        loop {
+            let token = match self.by_id_token(&mut held, run_key, activity_id).await {
+                Ok(token) => token,
+                Err(ActivityTokenResolutionError::ActivityNotStarted { .. }) => {
+                    return self
+                        .complete_unstarted_activity_by_id(
+                            run_key,
+                            activity_id,
+                            result,
+                            worker_identity,
+                            request,
+                        )
+                        .await;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            match self
+                .complete_activity_task(
+                    token,
+                    result.clone(),
+                    worker_identity.clone(),
+                    request.clone(),
+                )
+                .await
+            {
+                Err(error) if self.by_id_resolves_again(&error, &mut resolutions) => {}
+                outcome => return outcome,
+            }
+        }
+    }
+
+    /// Fail the activity's current attempt, addressed by ID. An attempt no
+    /// worker started refuses the failure
+    /// (`service/history/api/activity_util.go:58-79`;
+    /// `service/history/api/respondactivitytaskfailed/api.go:83-85 @ v1.31.0`).
+    /// Each resolution decides the retry from the attempt it resolved.
+    pub async fn fail_activity_task_by_id(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+        failure: Payload,
+        failure_classification: crate::retry::ActivityFailure,
+        worker_identity: Option<WorkerIdentity>,
+        request: RequestContext,
+    ) -> Result<()> {
+        self.fail_activity_task_by_id_holding(
+            None,
+            run_key,
+            activity_id,
+            failure,
+            failure_classification,
+            worker_identity,
+            request,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fail_activity_task_by_id_holding(
+        &self,
+        mut held: Option<ActivityTaskToken>,
+        run_key: RunKey,
+        activity_id: &str,
+        failure: Payload,
+        failure_classification: crate::retry::ActivityFailure,
+        worker_identity: Option<WorkerIdentity>,
+        request: RequestContext,
+    ) -> Result<()> {
+        let mut resolutions = 0u32;
+        loop {
+            let token = self.by_id_token(&mut held, run_key, activity_id).await?;
+            // v1.31.0's frontend drops `last_heartbeat_details` on the by-ID
+            // path (service/frontend/workflow_handler.go:1965-1969 @ v1.31.0).
+            match self
+                .fail_activity_task(
+                    token,
+                    failure.clone(),
+                    failure_classification.clone(),
+                    None,
+                    worker_identity.clone(),
+                    request.clone(),
+                )
+                .await
+            {
+                Err(error) if self.by_id_resolves_again(&error, &mut resolutions) => {}
+                outcome => return outcome,
+            }
+        }
+    }
+
+    /// Cancel the activity's current attempt, addressed by ID. An attempt no
+    /// worker started refuses the cancellation
+    /// (`service/history/api/activity_util.go:58-79`;
+    /// `service/history/api/respondactivitytaskcanceled/api.go:81-88 @ v1.31.0`).
+    pub async fn cancel_activity_task_by_id(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+        details: Option<Payloads>,
+        worker_identity: Option<WorkerIdentity>,
+        request: RequestContext,
+    ) -> Result<CommitResult> {
+        self.cancel_activity_task_by_id_holding(
+            None,
+            run_key,
+            activity_id,
+            details,
+            worker_identity,
+            request,
+        )
+        .await
+    }
+
+    async fn cancel_activity_task_by_id_holding(
+        &self,
+        mut held: Option<ActivityTaskToken>,
+        run_key: RunKey,
+        activity_id: &str,
+        details: Option<Payloads>,
+        worker_identity: Option<WorkerIdentity>,
+        request: RequestContext,
+    ) -> Result<CommitResult> {
+        let mut resolutions = 0u32;
+        loop {
+            let token = self.by_id_token(&mut held, run_key, activity_id).await?;
+            match self
+                .cancel_activity_task(
+                    token,
+                    details.clone(),
+                    worker_identity.clone(),
+                    request.clone(),
+                )
+                .await
+            {
+                Err(error) if self.by_id_resolves_again(&error, &mut resolutions) => {}
+                outcome => return outcome,
+            }
+        }
+    }
+
+    /// Record a heartbeat for the activity's current attempt, addressed by ID.
+    /// An attempt no worker started refuses the heartbeat
+    /// (`service/history/api/activity_util.go:58-79`;
+    /// `service/history/api/recordactivitytaskheartbeat/api.go:73-75 @ v1.31.0`).
+    pub async fn record_activity_heartbeat_by_id(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+        details: Option<Payloads>,
+        identity: Option<WorkerIdentity>,
+    ) -> Result<ActivityHeartbeatOutcome> {
+        self.record_activity_heartbeat_by_id_holding(None, run_key, activity_id, details, identity)
+            .await
+    }
+
+    async fn record_activity_heartbeat_by_id_holding(
+        &self,
+        mut held: Option<ActivityTaskToken>,
+        run_key: RunKey,
+        activity_id: &str,
+        details: Option<Payloads>,
+        identity: Option<WorkerIdentity>,
+    ) -> Result<ActivityHeartbeatOutcome> {
+        let mut resolutions = 0u32;
+        loop {
+            let token = self.by_id_token(&mut held, run_key, activity_id).await?;
+            match self
+                .record_activity_heartbeat(token, details.clone(), identity.clone())
+                .await
+            {
+                Err(error) if self.by_id_resolves_again(&error, &mut resolutions) => {}
+                outcome => return outcome,
+            }
+        }
+    }
+
     /// Fabricate the `ActivityTaskStarted` event for a not-yet-started
     /// activity so a by-id completion can force-complete it, returning a
     /// token for the (now started) activity.
@@ -1264,6 +1589,7 @@ where
             let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
                 return Err(ActivityTaskNotFound {
                     reason: "run not found for by-id force start",
+                    cause: ActivityTaskNotFoundCause::Other,
                 }
                 .into());
             };
@@ -1271,6 +1597,7 @@ where
             let Some(current) = state.activities.get(activity_id).cloned() else {
                 return Err(ActivityTaskNotFound {
                     reason: "activity not found for by-id force start",
+                    cause: ActivityTaskNotFoundCause::Other,
                 }
                 .into());
             };
@@ -2018,22 +2345,31 @@ where
         }
     }
 
-    /// Revalidate a worker-presented activity token against durable state.
+    /// Read what a worker's response needs before it reaches its lane, and
+    /// refuse early a token that already cannot be honoured.
     ///
-    /// This is the front-line fence for every activity completion path: a token
-    /// is honoured only if its `(schedule_event_id, attempt)` still match the
-    /// live activity AND its `shard_epoch` matches the shard's current epoch.
-    /// The epoch check rejects completions from a worker that polled while this
-    /// node owned the shard but is reporting after ownership moved, so a stale
-    /// owner cannot resolve an activity on a shard it no longer owns. Returns
-    /// the activity state plus the workflow-level retry policy (the fallback
-    /// when the activity has no policy of its own).
+    /// A token is honoured only if its `(schedule_event_id, attempt)` name the
+    /// live activity's current attempt, a worker started that attempt, AND its
+    /// `shard_epoch` matches the shard's current epoch. The epoch check rejects
+    /// completions from a worker that polled while this node owned the shard
+    /// but is reporting after ownership moved, so a stale owner cannot resolve
+    /// an activity on a shard it no longer owns. Returns the activity state
+    /// plus the workflow-level retry policy (the fallback when the activity
+    /// has no policy of its own) and the run's home.
+    ///
+    /// This read is not the fence for the attempt: a retry or reset can commit
+    /// after it. The response's own write repeats the attempt check against
+    /// the state it changes ([`ActivityResponseCheck`] in the lane, and the
+    /// retry commit's reload). The read stays because the response needs the
+    /// home, the retry decision's inputs and the epoch check, and because a
+    /// missing run or activity is answered here as a missing task.
     ///
     /// Identity failures (gone run/activity, stale `schedule_event_id` or
-    /// `attempt`) are the typed [`ActivityTaskNotFound`] so the edge can
-    /// surface v1.31.0's `ErrActivityTaskNotFound` (`RespondActivityTask*` /
+    /// `attempt`, an attempt no worker started) are the typed
+    /// [`ActivityTaskNotFound`] so the edge can surface v1.31.0's
+    /// `ErrActivityTaskNotFound` (`RespondActivityTask*` /
     /// `RecordActivityTaskHeartbeat` all funnel token mismatches there via
-    /// `IsActivityTaskNotFoundForToken`, activity_util.go:58 @ v1.31.0). The
+    /// `IsActivityTaskNotFoundForToken`, activity_util.go:58-79 @ v1.31.0). The
     /// epoch check stays an internal error: it is tokeira placement fencing,
     /// not a Temporal-visible condition.
     async fn validate_activity_token(
@@ -2044,6 +2380,7 @@ where
         let LoadedRun::Existing(state) = self.repo.load_run(token.run_key).await? else {
             return Err(ActivityTaskNotFound {
                 reason: "run not found for activity token",
+                cause: ActivityTaskNotFoundCause::Other,
             }
             .into());
         };
@@ -2051,21 +2388,11 @@ where
         let Some(activity) = state.activities.get(&token.activity_id).cloned() else {
             return Err(ActivityTaskNotFound {
                 reason: "activity not found for token",
+                cause: ActivityTaskNotFoundCause::Other,
             }
             .into());
         };
-        if activity.schedule_event_id != token.schedule_event_id {
-            return Err(ActivityTaskNotFound {
-                reason: "activity schedule_event_id mismatch",
-            }
-            .into());
-        }
-        if activity.attempt != token.attempt {
-            return Err(ActivityTaskNotFound {
-                reason: "activity attempt mismatch",
-            }
-            .into());
-        }
+        activity_answers_token(&activity, token.schedule_event_id, token.attempt)?;
         if token.shard_epoch != self.shard_epoch_for_completion(&state).await? {
             return Err(anyhow!("activity shard epoch mismatch"));
         }
@@ -2281,9 +2608,29 @@ where
         // A closed run never schedules another attempt, whoever asks.
         ensure_run_open(&state)?;
         let Some(current) = state.activities.get(activity_id).cloned() else {
+            // A worker's failure for an activity that resolved since its token
+            // was read answers as a missing task; the scanner keeps its error.
+            if target.timeout.is_none() {
+                return Err(ActivityTaskNotFound {
+                    reason: "activity not found for retry",
+                    cause: ActivityTaskNotFoundCause::Other,
+                }
+                .into());
+            }
             return Err(anyhow!("activity not found for retry"));
         };
-        if current.attempt != target.expected_attempt
+        if target.timeout.is_none() {
+            // A worker's failure advances only the started attempt its token
+            // names. This reload is the transition's base, fenced by its
+            // sequence, so the check holds for the state the retry changes
+            // (service/history/api/respondactivitytaskfailed/api.go:83-85,
+            // service/history/api/activity_util.go:58-67 @ v1.31.0).
+            activity_answers_token(
+                &current,
+                target.expected_schedule_event_id,
+                target.expected_attempt,
+            )?;
+        } else if current.attempt != target.expected_attempt
             || current.schedule_event_id != target.expected_schedule_event_id
         {
             return Err(anyhow!("stale activity token for retry"));
@@ -5800,6 +6147,654 @@ mod tests {
                 runtime.runtime_shutdown.wait(std::time::Instant::now() + std::time::Duration::from_secs(10)).await.unwrap();
                 Ok(())
             })?;
+        }
+    }
+
+    // ── the attempt a response answers ──
+
+    fn task_not_found(error: &anyhow::Error) -> bool {
+        error.is::<ActivityTaskNotFound>()
+    }
+
+    fn response_request(label: &str) -> RequestContext {
+        RequestContext {
+            request_id: RequestId(format!("response-{label}")),
+            caller_identity: None,
+            principal: None,
+            received_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    fn terminal_failure() -> crate::retry::ActivityFailure {
+        crate::retry::ActivityFailure::Application {
+            error_type: "fatal".into(),
+            non_retryable: true,
+            next_retry_delay: None,
+        }
+    }
+
+    async fn history_kinds(repo: &InMemoryStore, run_key: RunKey) -> Vec<HistoryEventKind> {
+        repo.read_history_to_end(run_key, 0)
+            .await
+            .expect("history")
+            .into_iter()
+            .map(|event| event.kind)
+            .collect()
+    }
+
+    fn records_a_resolution(kinds: &[HistoryEventKind]) -> bool {
+        kinds.iter().any(|kind| {
+            matches!(
+                kind,
+                HistoryEventKind::ActivityTaskCompleted { .. }
+                    | HistoryEventKind::ActivityTaskFailed { .. }
+                    | HistoryEventKind::ActivityTaskCanceled { .. }
+            )
+        })
+    }
+
+    /// Run a command through the run's lane, which leaves the run's image in
+    /// the lane's cache.
+    async fn signal_through_the_lane(
+        runtime: &TokeiraRuntime<InMemoryStore>,
+        run_key: RunKey,
+        label: &str,
+    ) {
+        let now = OffsetDateTime::now_utc();
+        runtime
+            .submit_for_owned_shard(
+                run_key,
+                Command::Signal(tokeira_kernel::SignalRequest {
+                    signal_name: label.into(),
+                    input: Payloads::default(),
+                    header: None,
+                    links: Vec::new(),
+                    request: response_request(label),
+                    now,
+                }),
+            )
+            .await
+            .expect("signal");
+    }
+
+    /// Every response a token can carry, each refused as a missing task.
+    async fn assert_every_response_is_refused(
+        runtime: &TokeiraRuntime<InMemoryStore>,
+        token: &ActivityTaskToken,
+        case: &str,
+    ) {
+        let error = runtime
+            .complete_activity_task(
+                token.clone(),
+                payloads(b"result"),
+                None,
+                response_request(&format!("{case}-complete")),
+            )
+            .await
+            .expect_err("completion");
+        assert!(task_not_found(&error), "{case}: completion: {error:?}");
+        let error = runtime
+            .fail_activity_task(
+                token.clone(),
+                payload(b"fatal"),
+                terminal_failure(),
+                None,
+                None,
+                response_request(&format!("{case}-fail")),
+            )
+            .await
+            .expect_err("terminal failure");
+        assert!(task_not_found(&error), "{case}: failure: {error:?}");
+        let error = runtime
+            .fail_activity_task(
+                token.clone(),
+                payload(b"retryable"),
+                crate::retry::ActivityFailure::Other,
+                None,
+                None,
+                response_request(&format!("{case}-retry")),
+            )
+            .await
+            .expect_err("retrying failure");
+        assert!(
+            task_not_found(&error),
+            "{case}: retrying failure: {error:?}"
+        );
+        let error = runtime
+            .cancel_activity_task(
+                token.clone(),
+                None,
+                None,
+                response_request(&format!("{case}-cancel")),
+            )
+            .await
+            .expect_err("cancellation");
+        assert!(task_not_found(&error), "{case}: cancellation: {error:?}");
+    }
+
+    // A response to an attempt no worker started is a missing task, whatever
+    // the response (service/history/api/activity_util.go:58-67 @ v1.31.0).
+    #[tokio::test]
+    async fn no_response_by_token_applies_to_an_unstarted_attempt() {
+        let repo = Arc::new(InMemoryStore::default());
+        let runtime = quiet_runtime(repo.clone());
+        let (state, _queue, task) = seed_scheduled_activity(&runtime, &repo).await;
+        let token = ActivityTaskToken {
+            run_key: state.run_key,
+            activity_id: task.activity_id.clone(),
+            schedule_event_id: task.schedule_event_id,
+            attempt: task.attempt,
+            shard_epoch: runtime
+                .shard_epoch_for_completion(&state)
+                .await
+                .expect("runtime owns seeded run"),
+        };
+        let before = repo.load_run(state.run_key).await.unwrap();
+
+        assert_every_response_is_refused(&runtime, &token, "unstarted").await;
+        let error = runtime
+            .record_activity_heartbeat(token.clone(), Some(payloads(b"progress")), None)
+            .await
+            .expect_err("heartbeat");
+        assert!(task_not_found(&error), "heartbeat: {error:?}");
+
+        assert_eq!(repo.load_run(state.run_key).await.unwrap(), before);
+        assert!(!records_a_resolution(
+            &history_kinds(&repo, state.run_key).await
+        ));
+    }
+
+    // A reset returns a running activity to attempt 1
+    // (service/history/workflow/activity.go:322-325 @ v1.31.0), so the token of
+    // the attempt that was running names another attempt
+    // (service/history/api/activity_util.go:68-70 @ v1.31.0).
+    #[tokio::test]
+    async fn a_reset_running_attempts_token_cannot_complete_fail_or_cancel() {
+        let repo = Arc::new(InMemoryStore::default());
+        let runtime = quiet_runtime(repo.clone());
+        let (_state, first, _queue) = seed_started_activity(&runtime, &repo, None).await;
+        runtime
+            .fail_activity_task(
+                first.clone(),
+                payload(b"retryable"),
+                crate::retry::ActivityFailure::Other,
+                None,
+                None,
+                response_request("first-attempt"),
+            )
+            .await
+            .expect("the first attempt retries");
+        let second = start_current_attempt(&runtime, &repo, &first).await;
+        assert_eq!(second.attempt, 2);
+
+        let now = OffsetDateTime::now_utc();
+        runtime
+            .reset_activities(
+                second.run_key,
+                ResetActivitiesRequest {
+                    target: ActivityControlTarget::Id(second.activity_id.clone()),
+                    reset_heartbeat: false,
+                    keep_paused: false,
+                    jitter: None,
+                    restore_original_options: false,
+                    request: response_request("reset"),
+                    now,
+                },
+            )
+            .await
+            .expect("a running activity resets");
+        let reset = seeded_activity(&repo, &second).await;
+        assert_eq!(reset.attempt, 1);
+        assert!(reset.started_event_id.is_some(), "the attempt still runs");
+        let before = repo.load_run(second.run_key).await.unwrap();
+
+        assert_every_response_is_refused(&runtime, &second, "reset").await;
+
+        assert_eq!(repo.load_run(second.run_key).await.unwrap(), before);
+        assert!(!records_a_resolution(
+            &history_kinds(&repo, second.run_key).await
+        ));
+    }
+
+    // The read before the lane is not the check: a retry can commit after it.
+    // The lane refuses the response against the state it would change, even
+    // when its cached image still shows the attempt the token names
+    // (service/history/api/respondactivitytaskcompleted/api.go:84-86 @ v1.31.0).
+    #[tokio::test]
+    async fn a_response_read_before_a_retry_committed_is_refused_in_its_lane() {
+        for resolution in ["completed", "failed", "canceled"] {
+            let repo = Arc::new(InMemoryStore::default());
+            let runtime = quiet_runtime(repo.clone());
+            let (_state, token, _queue) = seed_started_activity(&runtime, &repo, None).await;
+            // The lane now caches the image in which the first attempt runs.
+            signal_through_the_lane(&runtime, token.run_key, "before").await;
+
+            let (_, _, home) = runtime
+                .validate_activity_token(&token)
+                .await
+                .expect("the read before the lane accepts the running attempt");
+            runtime
+                .fail_activity_task(
+                    token.clone(),
+                    payload(b"retryable"),
+                    crate::retry::ActivityFailure::Other,
+                    None,
+                    None,
+                    response_request("retry"),
+                )
+                .await
+                .expect("the retry commits");
+            let retried = repo.load_run(token.run_key).await.unwrap();
+            assert_eq!(seeded_activity(&repo, &token).await.attempt, 2);
+
+            let error = runtime
+                .submit_activity_response(
+                    &token,
+                    home,
+                    ActivityResolvedRequest {
+                        activity_id: token.activity_id.clone(),
+                        resolution: match resolution {
+                            "completed" => ActivityResolution::Completed {
+                                result: payloads(b"late"),
+                            },
+                            "failed" => ActivityResolution::Failed {
+                                failure: payload(b"late"),
+                                retry_state: RetryState::NonRetryableFailure,
+                            },
+                            _ => ActivityResolution::Canceled { details: None },
+                        },
+                        worker_identity: None,
+                        request: response_request("late"),
+                        now: OffsetDateTime::now_utc(),
+                    },
+                )
+                .await
+                .expect_err("the lane refuses the earlier attempt's response");
+            assert!(task_not_found(&error), "{resolution}: {error:?}");
+            assert_eq!(
+                repo.load_run(token.run_key).await.unwrap(),
+                retried,
+                "{resolution}: the retry stands"
+            );
+            assert!(
+                !records_a_resolution(&history_kinds(&repo, token.run_key).await),
+                "{resolution}"
+            );
+        }
+    }
+
+    // Starts commit outside the lane, so the lane's cached image can predate
+    // the attempt a response answers. Only the stored state refuses a response.
+    #[tokio::test]
+    async fn a_lane_image_older_than_the_start_does_not_refuse_the_response() {
+        let repo = Arc::new(InMemoryStore::default());
+        let runtime = quiet_runtime(repo.clone());
+        let (state, _queue, task) = seed_scheduled_activity(&runtime, &repo).await;
+        // The lane now caches the image in which no worker has started.
+        signal_through_the_lane(&runtime, state.run_key, "before").await;
+        let unstarted = ActivityTaskToken {
+            run_key: state.run_key,
+            activity_id: task.activity_id.clone(),
+            schedule_event_id: task.schedule_event_id,
+            attempt: task.attempt,
+            shard_epoch: ShardEpoch::ZERO,
+        };
+        let token = start_current_attempt(&runtime, &repo, &unstarted).await;
+
+        let committed = runtime
+            .complete_activity_task(
+                token.clone(),
+                payloads(b"result"),
+                None,
+                response_request("complete"),
+            )
+            .await
+            .expect("the started attempt completes");
+        assert!(matches!(committed, CommitResult::Applied { .. }));
+        assert!(
+            history_kinds(&repo, token.run_key)
+                .await
+                .iter()
+                .any(|kind| matches!(kind, HistoryEventKind::ActivityTaskCompleted { .. }))
+        );
+    }
+
+    /// Commit a retry of the attempt `token` names, as a worker's retryable
+    /// failure does.
+    async fn commit_a_retry(runtime: &TokeiraRuntime<InMemoryStore>, token: &ActivityTaskToken) {
+        runtime
+            .fail_activity_task(
+                token.clone(),
+                payload(b"retryable"),
+                crate::retry::ActivityFailure::Other,
+                None,
+                None,
+                response_request("retry"),
+            )
+            .await
+            .expect("the retry commits");
+    }
+
+    /// Record a cancellation request on the stored activity.
+    async fn request_cancellation(repo: &InMemoryStore, token: &ActivityTaskToken) {
+        let LoadedRun::Existing(state) = repo.load_run(token.run_key).await.unwrap() else {
+            panic!("seeded run should exist");
+        };
+        let mut next_state = state.clone();
+        next_state.transition_seq = state.transition_seq.next();
+        let activity = next_state
+            .activities
+            .get_mut(&token.activity_id)
+            .expect("seeded activity");
+        activity.cancel_requested = true;
+        let activity = activity.clone();
+        let transition = Transition {
+            expected_seq: state.transition_seq,
+            next_state,
+            history_events: SmallVec::new(),
+            event_principals: SmallVec::new(),
+            request_dedupe_ops: SmallVec::new(),
+            activity_ops: smallvec![ActivityOp::Upsert(activity)],
+            timer_ops: SmallVec::new(),
+            dispatch_ops: SmallVec::new(),
+            events_numbered_at_close: 0,
+            workflow_task_heartbeat_timed_out: false,
+            growth_limits: None,
+        };
+        repo.commit_transition(token.run_key, transition, WriteFence::Unfenced)
+            .await
+            .expect("request the cancellation");
+    }
+
+    fn count_starts(kinds: &[HistoryEventKind]) -> usize {
+        kinds
+            .iter()
+            .filter(|kind| matches!(kind, HistoryEventKind::ActivityTaskStarted { .. }))
+            .count()
+    }
+
+    // A response by ID names no attempt, so one that resolved the activity
+    // before a retry committed applies to the attempt running when it is
+    // written (service/history/api/activity_util.go:58-79 @ v1.31.0).
+    #[tokio::test]
+    async fn a_response_by_id_held_while_a_retry_commits_applies_to_the_next_attempt() {
+        for resolution in ["completed", "failed", "canceled"] {
+            let repo = Arc::new(InMemoryStore::default());
+            let runtime = quiet_runtime(repo.clone());
+            let (_state, held, _queue) = seed_started_activity(&runtime, &repo, None).await;
+            // The lane caches the image in which the first attempt runs.
+            signal_through_the_lane(&runtime, held.run_key, "before").await;
+            commit_a_retry(&runtime, &held).await;
+            let second = start_current_attempt(&runtime, &repo, &held).await;
+            assert_eq!(second.attempt, 2);
+            let run_key = held.run_key;
+            let activity_id = held.activity_id.clone();
+            let request = response_request(resolution);
+
+            match resolution {
+                "completed" => {
+                    let committed = runtime
+                        .complete_activity_task_by_id_holding(
+                            Some(held),
+                            run_key,
+                            &activity_id,
+                            payloads(b"result"),
+                            None,
+                            request,
+                        )
+                        .await
+                        .expect("completion applies to the second attempt");
+                    assert!(matches!(committed, CommitResult::Applied { .. }));
+                }
+                "failed" => runtime
+                    .fail_activity_task_by_id_holding(
+                        Some(held),
+                        run_key,
+                        &activity_id,
+                        payload(b"fatal"),
+                        terminal_failure(),
+                        None,
+                        request,
+                    )
+                    .await
+                    .expect("failure applies to the second attempt"),
+                _ => {
+                    request_cancellation(&repo, &second).await;
+                    let committed = runtime
+                        .cancel_activity_task_by_id_holding(
+                            Some(held),
+                            run_key,
+                            &activity_id,
+                            None,
+                            None,
+                            request,
+                        )
+                        .await
+                        .expect("cancellation applies to the second attempt");
+                    assert!(matches!(committed, CommitResult::Applied { .. }));
+                }
+            }
+
+            let kinds = history_kinds(&repo, run_key).await;
+            assert!(
+                kinds.iter().any(|kind| match resolution {
+                    "completed" => matches!(kind, HistoryEventKind::ActivityTaskCompleted { .. }),
+                    "failed" => matches!(kind, HistoryEventKind::ActivityTaskFailed { .. }),
+                    _ => matches!(kind, HistoryEventKind::ActivityTaskCanceled { .. }),
+                }),
+                "{resolution}: {kinds:?}"
+            );
+            let LoadedRun::Existing(state) = repo.load_run(run_key).await.unwrap() else {
+                panic!("seeded run should exist");
+            };
+            assert!(
+                !state.activities.contains_key(&activity_id),
+                "{resolution}: the activity resolved"
+            );
+        }
+    }
+
+    // A heartbeat by ID held the same way records progress on the attempt
+    // that is running (service/history/api/recordactivitytaskheartbeat/api.go:73-75
+    // @ v1.31.0).
+    #[tokio::test]
+    async fn a_heartbeat_by_id_held_while_a_retry_commits_applies_to_the_next_attempt() {
+        let repo = Arc::new(InMemoryStore::default());
+        let runtime = quiet_runtime(repo.clone());
+        let (_state, held, _queue) = seed_started_activity(&runtime, &repo, None).await;
+        commit_a_retry(&runtime, &held).await;
+        let second = start_current_attempt(&runtime, &repo, &held).await;
+        let run_key = held.run_key;
+        let activity_id = held.activity_id.clone();
+
+        runtime
+            .record_activity_heartbeat_by_id_holding(
+                Some(held),
+                run_key,
+                &activity_id,
+                Some(payloads(b"progress")),
+                None,
+            )
+            .await
+            .expect("the heartbeat applies to the second attempt");
+
+        let activity = seeded_activity(&repo, &second).await;
+        assert_eq!(activity.attempt, 2);
+        assert_eq!(activity.heartbeat_details, Some(payloads(b"progress")));
+    }
+
+    // A completion by ID fabricates the start of an attempt no worker started,
+    // also when it resolved the activity before the retry that left it
+    // unstarted (service/history/api/respondactivitytaskcompleted/api.go:84-110
+    // @ v1.31.0).
+    #[tokio::test]
+    async fn a_completion_by_id_held_while_a_retry_commits_fabricates_the_next_start() {
+        let repo = Arc::new(InMemoryStore::default());
+        let runtime = quiet_runtime(repo.clone());
+        let (_state, held, _queue) = seed_started_activity(&runtime, &repo, None).await;
+        signal_through_the_lane(&runtime, held.run_key, "before").await;
+        commit_a_retry(&runtime, &held).await;
+        let retried = seeded_activity(&repo, &held).await;
+        assert_eq!(retried.attempt, 2);
+        assert!(retried.started_event_id.is_none());
+        let starts_before = count_starts(&history_kinds(&repo, held.run_key).await);
+        let run_key = held.run_key;
+        let activity_id = held.activity_id.clone();
+
+        let committed = runtime
+            .complete_activity_task_by_id_holding(
+                Some(held),
+                run_key,
+                &activity_id,
+                payloads(b"result"),
+                Some(WorkerIdentity("worker-b".into())),
+                response_request("complete"),
+            )
+            .await
+            .expect("the completion fabricates the second attempt's start");
+        assert!(matches!(committed, CommitResult::Applied { .. }));
+
+        let kinds = history_kinds(&repo, run_key).await;
+        assert_eq!(count_starts(&kinds), starts_before + 1, "{kinds:?}");
+        assert!(
+            kinds
+                .iter()
+                .any(|kind| matches!(kind, HistoryEventKind::ActivityTaskCompleted { .. }))
+        );
+    }
+
+    // Failure, cancellation and heartbeat by ID refuse an attempt no worker
+    // started, also when they resolved the activity before the retry that left
+    // it unstarted (service/history/api/activity_util.go:58-67 @ v1.31.0).
+    #[tokio::test]
+    async fn other_responses_by_id_held_while_a_retry_commits_refuse_the_unstarted_attempt() {
+        for response in ["failed", "canceled", "heartbeat"] {
+            let repo = Arc::new(InMemoryStore::default());
+            let runtime = quiet_runtime(repo.clone());
+            let (_state, held, _queue) = seed_started_activity(&runtime, &repo, None).await;
+            signal_through_the_lane(&runtime, held.run_key, "before").await;
+            commit_a_retry(&runtime, &held).await;
+            let before = repo.load_run(held.run_key).await.unwrap();
+            let run_key = held.run_key;
+            let activity_id = held.activity_id.clone();
+            let request = response_request(response);
+
+            let error = match response {
+                "failed" => runtime
+                    .fail_activity_task_by_id_holding(
+                        Some(held),
+                        run_key,
+                        &activity_id,
+                        payload(b"fatal"),
+                        terminal_failure(),
+                        None,
+                        request,
+                    )
+                    .await
+                    .expect_err("failure"),
+                "canceled" => runtime
+                    .cancel_activity_task_by_id_holding(
+                        Some(held),
+                        run_key,
+                        &activity_id,
+                        None,
+                        None,
+                        request,
+                    )
+                    .await
+                    .map(|_| ())
+                    .expect_err("cancellation"),
+                _ => runtime
+                    .record_activity_heartbeat_by_id_holding(
+                        Some(held),
+                        run_key,
+                        &activity_id,
+                        Some(payloads(b"progress")),
+                        None,
+                    )
+                    .await
+                    .map(|_| ())
+                    .expect_err("heartbeat"),
+            };
+            assert!(
+                matches!(
+                    error.downcast_ref::<ActivityTokenResolutionError>(),
+                    Some(ActivityTokenResolutionError::ActivityNotStarted { .. })
+                ),
+                "{response}: {error:?}"
+            );
+            assert_eq!(
+                repo.load_run(run_key).await.unwrap(),
+                before,
+                "{response}: nothing is written"
+            );
+            assert!(
+                !records_a_resolution(&history_kinds(&repo, run_key).await),
+                "{response}"
+            );
+        }
+    }
+
+    // A response by token is refused when the attempt changed, and says so in
+    // a typed value a response by ID can act on.
+    #[tokio::test]
+    async fn a_token_refused_for_its_attempt_says_the_attempt_changed() {
+        let repo = Arc::new(InMemoryStore::default());
+        let runtime = quiet_runtime(repo.clone());
+        let (_state, first, _queue) = seed_started_activity(&runtime, &repo, None).await;
+        commit_a_retry(&runtime, &first).await;
+        let error = runtime
+            .complete_activity_task(
+                first.clone(),
+                payloads(b"late"),
+                None,
+                response_request("late"),
+            )
+            .await
+            .expect_err("the first attempt's token is refused");
+        assert_eq!(
+            error
+                .downcast_ref::<ActivityTaskNotFound>()
+                .map(|refusal| refusal.cause),
+            Some(ActivityTaskNotFoundCause::AttemptChanged)
+        );
+    }
+
+    #[test]
+    fn a_response_check_leaves_missing_runs_and_activities_to_the_transition() {
+        let mut state = open_state(None);
+        let activity = backoff_fixture_activity(2);
+        let token = ActivityTaskToken {
+            run_key: state.run_key,
+            activity_id: activity.activity_id.clone(),
+            schedule_event_id: activity.schedule_event_id,
+            attempt: 2,
+            shard_epoch: ShardEpoch::ZERO,
+        };
+        let check = ActivityResponseCheck::new(&token);
+        assert_eq!(check.validate(&LoadedRun::Absent), Ok(()));
+        assert_eq!(check.validate(&LoadedRun::Existing(state.clone())), Ok(()));
+
+        state
+            .activities
+            .insert(activity.activity_id.clone(), activity.clone());
+        assert!(
+            check.validate(&LoadedRun::Existing(state.clone())).is_err(),
+            "the attempt has not started"
+        );
+        let started = state
+            .activities
+            .get_mut(&activity.activity_id)
+            .expect("activity");
+        started.started_event_id = Some(9);
+        assert_eq!(check.validate(&LoadedRun::Existing(state.clone())), Ok(()));
+        for (schedule_event_id, attempt) in [(activity.schedule_event_id, 1), (99, 2)] {
+            let other = ActivityResponseCheck::new(&ActivityTaskToken {
+                schedule_event_id,
+                attempt,
+                ..token.clone()
+            });
+            assert!(other.validate(&LoadedRun::Existing(state.clone())).is_err());
         }
     }
 }

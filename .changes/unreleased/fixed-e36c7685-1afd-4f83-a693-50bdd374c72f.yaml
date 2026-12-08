@@ -1,0 +1,5 @@
+kind: fixed
+body: History pages read by workflow ID now stay on the first page's run after a continue-as-new, and page tokens are checked against the request's run ID, as in v1.31.0.
+time: 2026-12-08T00:03:00+00:00
+custom:
+    Slice: e36c7685-1afd-4f83-a693-50bdd374c72f

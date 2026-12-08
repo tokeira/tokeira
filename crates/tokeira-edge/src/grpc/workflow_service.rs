@@ -479,9 +479,6 @@ fn namespace_resolution_status(error: crate::errors::EdgeError) -> Status {
         crate::errors::EdgeError::NamespaceNotFound(name) => {
             crate::grpc::errors::namespace_not_found_status(name)
         }
-        crate::errors::EdgeError::NamespaceDeleted(_) => {
-            Status::failed_precondition("namespace is deleted")
-        }
         other => Status::from(other),
     }
 }
@@ -1735,9 +1732,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     }
     async fn deprecate_namespace(
         &self,
-        _request: Request<workflowservice::DeprecateNamespaceRequest>,
+        request: Request<workflowservice::DeprecateNamespaceRequest>,
     ) -> Result<Response<workflowservice::DeprecateNamespaceResponse>, Status> {
-        Err(Status::unimplemented("deprecate_namespace"))
+        let headers = metadata_to_header_map(request.metadata());
+        let req = request.into_inner();
+        self.inner
+            .deprecate_namespace(&headers, &req.namespace)
+            .await?;
+        Ok(Response::new(
+            workflowservice::DeprecateNamespaceResponse {},
+        ))
     }
     async fn execute_multi_operation(
         &self,
@@ -5229,7 +5233,11 @@ mod tests {
         let cache = Arc::new(InMemoryNamespaceCache::new());
         let namespace = ResolvedNamespace {
             namespace_id: NamespaceId(Uuid::parse_str(DESCRIBE_NAMESPACE_ID).unwrap()),
-            deleted,
+            state: if deleted {
+                crate::namespace_cache::NamespaceState::Deleted
+            } else {
+                crate::namespace_cache::NamespaceState::Registered
+            },
             ..ResolvedNamespace::default()
         };
         cache
@@ -5445,23 +5453,55 @@ mod tests {
         }
     }
 
+    /// The `NamespaceInvalidStateFailure` a refused call carries.
+    fn namespace_invalid_state_detail(
+        status: &Status,
+    ) -> tokeira_proto::public::temporal::api::errordetails::v1::NamespaceInvalidStateFailure {
+        let details = crate::grpc::errors::status_details(status);
+        assert_eq!(details.len(), 1);
+        assert_eq!(
+            details[0].0,
+            "type.googleapis.com/temporal.api.errordetails.v1.NamespaceInvalidStateFailure"
+        );
+        prost::Message::decode(details[0].1.as_slice())
+            .expect("decode namespace-invalid-state detail")
+    }
+
+    fn state_update(state: tokeira_proto::enums::NamespaceState) -> Option<UpdateNamespaceInfo> {
+        Some(UpdateNamespaceInfo {
+            state: state as i32,
+            ..Default::default()
+        })
+    }
+
     #[tokio::test]
     async fn namespace_info_state_updates_preserve_metadata_and_validate_before_mutation() {
         let grpc = describe_namespace_service(None, false).await;
         register_namespace_info(&grpc, BTreeMap::from([("k".to_owned(), "v".to_owned())])).await;
         let mut expected = describe_namespace_info(&grpc).await;
-        expected.state = tokeira_proto::enums::NamespaceState::Deleted as i32;
-        let deleted = update_namespace_info(
+
+        // Registered to Deprecated is stored and reported.
+        expected.state = tokeira_proto::enums::NamespaceState::Deprecated as i32;
+        let deprecated = update_namespace_info(
             &grpc,
-            Some(UpdateNamespaceInfo {
-                state: expected.state,
-                ..Default::default()
-            }),
+            state_update(tokeira_proto::enums::NamespaceState::Deprecated),
         )
         .await;
-        assert_eq!(deleted, expected);
+        assert_eq!(deprecated, expected);
         assert_eq!(describe_namespace_info(&grpc).await, expected);
 
+        // An unspecified or unchanged state is no change.
+        for state in [
+            tokeira_proto::enums::NamespaceState::Unspecified,
+            tokeira_proto::enums::NamespaceState::Deprecated,
+        ] {
+            assert_eq!(
+                update_namespace_info(&grpc, state_update(state)).await,
+                expected
+            );
+        }
+
+        // Deprecated back to Registered is refused before anything is stored.
         let error = grpc
             .update_namespace(Request::new(workflowservice::UpdateNamespaceRequest {
                 namespace: "metadata".to_owned(),
@@ -5474,9 +5514,209 @@ mod tests {
                 ..Default::default()
             }))
             .await
-            .expect_err("deleted namespace cannot become registered");
+            .expect_err("a deprecated namespace cannot become registered");
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(error.message(), "Invalid namespace state update.");
         assert_eq!(describe_namespace_info(&grpc).await, expected);
+
+        // Deprecated to Deleted is stored.
+        expected.state = tokeira_proto::enums::NamespaceState::Deleted as i32;
+        let deleted = update_namespace_info(
+            &grpc,
+            state_update(tokeira_proto::enums::NamespaceState::Deleted),
+        )
+        .await;
+        assert_eq!(deleted, expected);
+        assert_eq!(describe_namespace_info(&grpc).await, expected);
+
+        // A deleted namespace takes no update at all: admission refuses it
+        // (`common/rpc/interceptor/namespace_validator.go:41-56 @ v1.31.0`).
+        for update_info in [
+            state_update(tokeira_proto::enums::NamespaceState::Registered),
+            state_update(tokeira_proto::enums::NamespaceState::Deleted),
+            Some(UpdateNamespaceInfo {
+                description: "rejected description".to_owned(),
+                ..Default::default()
+            }),
+            None,
+        ] {
+            let error = grpc
+                .update_namespace(Request::new(workflowservice::UpdateNamespaceRequest {
+                    namespace: "metadata".to_owned(),
+                    update_info,
+                    ..Default::default()
+                }))
+                .await
+                .expect_err("a deleted namespace takes no update");
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+            assert_eq!(
+                error.message(),
+                "Namespace has invalid state: Deleted. Must be Registered or Deprecated."
+            );
+            let detail = namespace_invalid_state_detail(&error);
+            assert_eq!(detail.namespace, "metadata");
+            assert_eq!(
+                detail.state,
+                tokeira_proto::enums::NamespaceState::Deleted as i32
+            );
+            assert_eq!(
+                detail.allowed_states,
+                vec![
+                    tokeira_proto::enums::NamespaceState::Registered as i32,
+                    tokeira_proto::enums::NamespaceState::Deprecated as i32,
+                ]
+            );
+        }
+        assert_eq!(describe_namespace_info(&grpc).await, expected);
+    }
+
+    #[tokio::test]
+    async fn deprecate_namespace_stores_the_state_and_a_repeat_changes_nothing() {
+        let namespaces = Arc::new(InMemoryNamespaceCache::new());
+        let grpc = blocking_poll_grpc(namespaces.clone());
+        register_namespace_info(&grpc, BTreeMap::from([("k".to_owned(), "v".to_owned())])).await;
+        let mut expected = describe_namespace_info(&grpc).await;
+        let deprecate = || {
+            Request::new(workflowservice::DeprecateNamespaceRequest {
+                namespace: "metadata".to_owned(),
+                ..Default::default()
+            })
+        };
+
+        assert_eq!(
+            grpc.deprecate_namespace(deprecate())
+                .await
+                .expect("deprecate namespace")
+                .into_inner(),
+            workflowservice::DeprecateNamespaceResponse {}
+        );
+        expected.state = tokeira_proto::enums::NamespaceState::Deprecated as i32;
+        assert_eq!(describe_namespace_info(&grpc).await, expected);
+        let stored = namespaces
+            .get("metadata")
+            .await
+            .expect("lookup")
+            .expect("namespace record");
+        assert_eq!(stored.deletion, None);
+
+        grpc.deprecate_namespace(deprecate())
+            .await
+            .expect("a repeat is no change");
+        assert_eq!(
+            namespaces.get("metadata").await.expect("lookup"),
+            Some(stored)
+        );
+
+        // A deprecated namespace starts nothing new and keeps serving the rest.
+        let error = grpc
+            .start_workflow_execution(Request::new(
+                workflowservice::StartWorkflowExecutionRequest {
+                    namespace: "metadata".to_owned(),
+                    workflow_id: "workflow".to_owned(),
+                    workflow_type: Some(tokeira_proto::common::WorkflowType {
+                        name: "type".to_owned(),
+                    }),
+                    task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
+                        name: "queue".to_owned(),
+                        ..Default::default()
+                    }),
+                    request_id: "request".to_owned(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect_err("a deprecated namespace starts no workflow");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            error.message(),
+            "Namespace has invalid state: Deprecated. Must be Registered."
+        );
+        let detail = namespace_invalid_state_detail(&error);
+        assert_eq!(detail.namespace, "metadata");
+        assert_eq!(
+            detail.state,
+            tokeira_proto::enums::NamespaceState::Deprecated as i32
+        );
+        assert_eq!(
+            detail.allowed_states,
+            vec![tokeira_proto::enums::NamespaceState::Registered as i32]
+        );
+        update_namespace_info(
+            &grpc,
+            Some(UpdateNamespaceInfo {
+                description: "still updatable".to_owned(),
+                ..Default::default()
+            }),
+        )
+        .await;
+
+        // Deprecating a deleted namespace is refused like any other call.
+        update_namespace_info(
+            &grpc,
+            state_update(tokeira_proto::enums::NamespaceState::Deleted),
+        )
+        .await;
+        let error = grpc
+            .deprecate_namespace(deprecate())
+            .await
+            .expect_err("a deleted namespace cannot be deprecated");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            error.message(),
+            "Namespace has invalid state: Deleted. Must be Registered or Deprecated."
+        );
+
+        let error = grpc
+            .deprecate_namespace(Request::new(workflowservice::DeprecateNamespaceRequest {
+                namespace: "missing".to_owned(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("a missing namespace cannot be deprecated");
+        assert_eq!(error.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn duplicate_register_names_the_namespace_with_a_typed_detail() {
+        let grpc = describe_namespace_service(None, false).await;
+        for name in ["metadata", "my \"quoted\" (name)"] {
+            let register = || {
+                Request::new(workflowservice::RegisterNamespaceRequest {
+                    namespace: name.to_owned(),
+                    ..Default::default()
+                })
+            };
+            grpc.register_namespace(register())
+                .await
+                .expect("register namespace");
+            let error = grpc
+                .register_namespace(register())
+                .await
+                .expect_err("the name is taken");
+            assert_eq!(error.code(), tonic::Code::AlreadyExists);
+            assert_eq!(
+                error.message(),
+                format!(
+                    "Namespace {} already exists",
+                    crate::go_quote::go_quote(name)
+                )
+            );
+            let details = crate::grpc::errors::status_details(&error);
+            assert_eq!(details.len(), 1);
+            assert_eq!(
+                details[0].0,
+                "type.googleapis.com/temporal.api.errordetails.v1.NamespaceAlreadyExistsFailure"
+            );
+            assert!(details[0].1.is_empty());
+        }
+        let error = grpc
+            .register_namespace(Request::new(workflowservice::RegisterNamespaceRequest {
+                namespace: "metadata".to_owned(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("the name is taken");
+        assert_eq!(error.message(), r#"Namespace "metadata" already exists"#);
     }
 
     #[derive(Debug, Default)]
@@ -7728,6 +7968,15 @@ mod tests {
         assert!(matches!(result, CommitResult::Applied { .. }));
     }
 
+    /// The forward page token a read of `run_id` returns after `event_id`.
+    fn history_token_after(run_id: RunId, event_id: i64) -> Vec<u8> {
+        crate::workflow_service::encode_history_page_token(
+            crate::workflow_service::HistoryPageDirection::Forward,
+            run_id,
+            event_id,
+        )
+    }
+
     fn history_request(
         run_id: RunId,
         wait_new_event: bool,
@@ -7822,7 +8071,7 @@ mod tests {
             .await
             .expect("baseline history call should succeed")
             .into_inner();
-        assert_eq!(baseline.next_page_token, 2i64.to_be_bytes());
+        assert_eq!(baseline.next_page_token, history_token_after(run_id, 2));
 
         let task = tokio::spawn({
             let grpc = grpc.clone();
@@ -7845,7 +8094,7 @@ mod tests {
         let response = task.await.expect("join");
         let history = response.history.expect("history");
         assert_eq!(history.events.len(), 1);
-        assert_eq!(response.next_page_token, 3i64.to_be_bytes());
+        assert_eq!(response.next_page_token, history_token_after(run_id, 3));
     }
 
     #[tokio::test(start_paused = true)]
@@ -7891,7 +8140,7 @@ mod tests {
         let (mut entered, resume) = waits.pause_before_next_subscription();
         let started = tokio::time::Instant::now();
         let mut poll = std::pin::pin!(grpc.get_workflow_execution_history(Request::new(
-            history_request(run_id, true, 2i64.to_be_bytes().to_vec()),
+            history_request(run_id, true, history_token_after(run_id, 2)),
         )));
 
         assert_history_poll_pending(poll.as_mut());
@@ -7906,7 +8155,7 @@ mod tests {
         let events = response.history.expect("history").events;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_id, 3);
-        assert_eq!(response.next_page_token, 3i64.to_be_bytes());
+        assert_eq!(response.next_page_token, history_token_after(run_id, 3));
     }
 
     #[tokio::test(start_paused = true)]
@@ -7925,7 +8174,7 @@ mod tests {
         let response = poll.await.expect("history call succeeds").into_inner();
         assert_eq!(started.elapsed(), std::time::Duration::from_secs(20));
         assert!(response.history.expect("history").events.is_empty());
-        assert_eq!(response.next_page_token, 3i64.to_be_bytes());
+        assert_eq!(response.next_page_token, history_token_after(run_id, 3));
     }
 
     fn assert_history_poll_pending(future: std::pin::Pin<&mut impl std::future::Future>) {
@@ -7942,7 +8191,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let response = grpc
             .get_workflow_execution_history(with_grpc_timeout(
-                history_request(run_id, true, 2i64.to_be_bytes().to_vec()),
+                history_request(run_id, true, history_token_after(run_id, 2)),
                 "5S",
             ))
             .await
@@ -7951,7 +8200,7 @@ mod tests {
 
         assert_eq!(started.elapsed(), std::time::Duration::from_secs(4));
         assert!(response.history.expect("history").events.is_empty());
-        assert_eq!(response.next_page_token, 2i64.to_be_bytes());
+        assert_eq!(response.next_page_token, history_token_after(run_id, 2));
     }
 
     #[tokio::test(start_paused = true)]
@@ -7961,7 +8210,7 @@ mod tests {
             let started = tokio::time::Instant::now();
             let response = grpc
                 .get_workflow_execution_history(with_grpc_timeout(
-                    history_request(run_id, true, 2i64.to_be_bytes().to_vec()),
+                    history_request(run_id, true, history_token_after(run_id, 2)),
                     timeout,
                 ))
                 .await
@@ -7970,7 +8219,7 @@ mod tests {
 
             assert_eq!(started.elapsed(), std::time::Duration::ZERO, "{timeout}");
             assert!(response.history.expect("history").events.is_empty());
-            assert_eq!(response.next_page_token, 2i64.to_be_bytes());
+            assert_eq!(response.next_page_token, history_token_after(run_id, 2));
         }
     }
 
@@ -7982,7 +8231,7 @@ mod tests {
         let (mut entered, resume) = waits.pause_before_next_subscription();
         let started = tokio::time::Instant::now();
         let mut poll = std::pin::pin!(grpc.get_workflow_execution_history(with_grpc_timeout(
-            history_request(run_id, true, 2i64.to_be_bytes().to_vec()),
+            history_request(run_id, true, history_token_after(run_id, 2)),
             "5S",
         )));
         assert_history_poll_pending(poll.as_mut());
@@ -7995,7 +8244,7 @@ mod tests {
         let response = poll.await.expect("expiry is a success").into_inner();
         assert_eq!(started.elapsed(), std::time::Duration::from_secs(4));
         assert!(response.history.expect("history").events.is_empty());
-        assert_eq!(response.next_page_token, 2i64.to_be_bytes());
+        assert_eq!(response.next_page_token, history_token_after(run_id, 2));
     }
 
     #[tokio::test(start_paused = true)]
@@ -8048,7 +8297,7 @@ mod tests {
             .into_inner();
         let first_history = first.history.expect("history");
         assert_eq!(first_history.events.len(), 2);
-        assert_eq!(first.next_page_token, 2i64.to_be_bytes());
+        assert_eq!(first.next_page_token, history_token_after(run_id, 2));
 
         let second = grpc
             .get_workflow_execution_history(Request::new(paged(first.next_page_token)))
@@ -8087,7 +8336,14 @@ mod tests {
         let first_history = first.history.expect("history");
         assert_eq!(first_history.events.len(), 1);
         let newest_event_id = first_history.events[0].event_id;
-        assert_eq!(first.next_page_token, newest_event_id.to_be_bytes());
+        assert_eq!(
+            first.next_page_token,
+            crate::workflow_service::encode_history_page_token(
+                crate::workflow_service::HistoryPageDirection::Reverse,
+                run_id,
+                newest_event_id,
+            )
+        );
 
         let second = grpc
             .get_workflow_execution_history_reverse(Request::new(

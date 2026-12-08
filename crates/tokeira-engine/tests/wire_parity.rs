@@ -36,7 +36,7 @@ use tokeira_proto::{
     common::WorkflowType,
     enums::WorkflowIdReusePolicy,
     workflowservice::{
-        DeprecateNamespaceRequest, DescribeNamespaceRequest, DescribeWorkflowExecutionRequest,
+        DescribeDeploymentRequest, DescribeNamespaceRequest, DescribeWorkflowExecutionRequest,
         GetSystemInfoRequest, GetSystemInfoResponse, PollWorkflowTaskQueueRequest,
         QueryWorkflowRequest, RegisterNamespaceRequest, RespondWorkflowTaskCompletedRequest,
         SignalWorkflowExecutionRequest, StartWorkflowExecutionRequest,
@@ -358,9 +358,9 @@ fn catalogue_calls(
             .encode_to_vec()),
         ),
         (
-            "deprecate_namespace_unimplemented",
-            "DeprecateNamespace",
-            raw(DeprecateNamespaceRequest {
+            "describe_deployment_unimplemented",
+            "DescribeDeployment",
+            raw(DescribeDeploymentRequest {
                 namespace: NAMESPACE.to_owned(),
                 ..Default::default()
             }

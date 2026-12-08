@@ -294,6 +294,29 @@ Reset does not relax task-token validation. `RecordActivityTaskHeartbeat` calls
 helper. Consequently, a reset attempt-1 worker remains valid when the state is reset to one, while a
 higher-attempt token made stale by the reset is rejected as activity-task-not-found.
 
+### The attempt check and the state it guards
+
+The runtime reads a token's activity before the response reaches its lane. That read supplies the
+run's home, the inputs of the retry decision and the shard-epoch check, and it refuses early a
+token that already cannot be honoured. It is not the fence: a retry or reset can commit after it.
+
+The fence is where the response is written (Requirement 13.3). A completion, terminal failure or
+cancellation travels to its lane with the token's schedule event and attempt, and the lane checks
+them, and that a worker started the attempt, against each image it computes the transition from.
+Activity starts and retries commit outside the lane, so a cached image can be older than the
+stored state: a check that fails on a cached image, and a refusal the kernel gives on one, are
+judged again on the stored state before the response is refused. A check that passes is fenced by
+the transition's sequence. A failure that schedules a retry makes the same check on the state its
+own commit reloads.
+
+A response by ID names no attempt (Requirement 13.2). The runtime resolves the activity to a token
+only to carry the response to its lane. When the write refuses that token because a retry or a
+new scheduling changed the attempt, the refusal has written nothing, and the runtime resolves the
+activity again and applies the response to the attempt that is now current, a bounded number of
+times. The refusal carries a typed cause that says the attempt changed, which a response by token
+ignores. An attempt found unstarted on any resolution refuses a failure, cancellation or
+heartbeat, and a completion records its start.
+
 ### Shared ById Resolution Helper
 
 ```rust
@@ -510,7 +533,8 @@ The ById handlers validate in this order:
 5. Activity lookup (activity_id in run state)
 6. Started-state validation for completion/failure/cancel handlers
 7. Token construction (shard epoch)
-8. Runtime delegation (token validation, commit)
+8. Runtime delegation: an early read of the token, then the attempt check against the state the
+   response changes, then the commit (Requirement 13)
 
 This ensures the most specific error is returned first, and no mutation is submitted if the activity cannot be resolved. The `resolve_activity_token` call is a read-only lookup that returns `NOT_FOUND` if the activity is missing.
 

@@ -75,13 +75,13 @@ use uuid::Uuid;
 use crate::{
     batch_engine::{resolve_reset_target_from_history, run_batch_operation},
     chasm_activity::{ActivityBridge, PolledActivityTask},
-    errors::{EdgeError, EdgeResult},
+    errors::{EdgeError, EdgeResult, NAMESPACE_STATES_DEFAULT},
     grpc::tracing_interceptor,
     history_wait::HistoryWaitRegistry,
     interceptors::{Action, EdgeContext, EdgeInterceptors, cross_namespace_commands_enabled},
     long_poll::LongPollGate,
     metrics as edge_metrics,
-    namespace_cache::{NamespaceCache, ResolvedNamespace},
+    namespace_cache::{NamespaceCache, NamespaceState, ResolvedNamespace},
     nexus_http::{NexusHttpWaiterRegistry, NexusHttpWorkerOutcome},
     operator_service::{ClusterInfo, OperatorApi, SearchAttributeDefinition},
     pending_queries::{LEGACY_QUERY_ID, PendingQueryStore},
@@ -917,18 +917,12 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         identity: Option<tokeira_types::WorkerIdentity>,
     ) -> Result<tokeira_runtime::ActivityHeartbeatOutcome>;
 
-    async fn resolve_activity_token(
-        &self,
-        run_key: RunKey,
-        activity_id: &str,
-    ) -> std::result::Result<ActivityTaskToken, ActivityTokenResolutionError> {
-        let _ = activity_id;
-        Err(ActivityTokenResolutionError::RunNotFound { run_key })
-    }
-
-    /// Commit a by-ID completion together with its fabricated start, if needed
-    /// (`service/history/api/respondactivitytaskcompleted/api.go:90-128 @ v1.31.0`).
-    async fn complete_unstarted_activity_by_id(
+    /// The four responses addressed by ID apply to the activity's current
+    /// attempt, whatever commits while they wait
+    /// (`service/history/api/activity_util.go:58-79 @ v1.31.0`). A run or
+    /// activity that cannot be resolved is an
+    /// [`ActivityTokenResolutionError`].
+    async fn complete_activity_task_by_id(
         &self,
         run_key: RunKey,
         activity_id: &str,
@@ -936,11 +930,50 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         identity: Option<tokeira_types::WorkerIdentity>,
         request: RequestContext,
     ) -> Result<WorkflowMutationOutcome> {
-        let _ = (run_key, activity_id, result, identity, request);
-        Err(tokeira_runtime::ActivityTaskNotFound {
-            reason: "by-id completion unsupported by this runtime",
-        }
-        .into())
+        let _ = (activity_id, result, identity, request);
+        Err(ActivityTokenResolutionError::RunNotFound { run_key }.into())
+    }
+
+    async fn fail_activity_task_by_id(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+        failure: Payload,
+        failure_classification: tokeira_runtime::retry::ActivityFailure,
+        identity: Option<tokeira_types::WorkerIdentity>,
+        request: RequestContext,
+    ) -> Result<()> {
+        let _ = (
+            activity_id,
+            failure,
+            failure_classification,
+            identity,
+            request,
+        );
+        Err(ActivityTokenResolutionError::RunNotFound { run_key }.into())
+    }
+
+    async fn cancel_activity_task_by_id(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+        details: Option<Payloads>,
+        identity: Option<tokeira_types::WorkerIdentity>,
+        request: RequestContext,
+    ) -> Result<WorkflowMutationOutcome> {
+        let _ = (activity_id, details, identity, request);
+        Err(ActivityTokenResolutionError::RunNotFound { run_key }.into())
+    }
+
+    async fn record_activity_heartbeat_by_id(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+        details: Option<Payloads>,
+        identity: Option<tokeira_types::WorkerIdentity>,
+    ) -> Result<tokeira_runtime::ActivityHeartbeatOutcome> {
+        let _ = (activity_id, details, identity);
+        Err(ActivityTokenResolutionError::RunNotFound { run_key }.into())
     }
 
     async fn update_activity_options(
@@ -2398,7 +2431,29 @@ impl WorkflowService {
         self.workflow_rules.clone()
     }
 
+    /// Resolve a namespace for a call that accepts a registered or deprecated
+    /// namespace, which is every call but the two that start new work
+    /// (`common/rpc/interceptor/namespace_validator.go:41-56, 359-379 @ v1.31.0`).
     pub async fn resolve_namespace_id(
+        &self,
+        namespace: &str,
+    ) -> EdgeResult<tokeira_types::NamespaceId> {
+        let resolved = self
+            .namespaces
+            .get(namespace)
+            .await
+            .map_err(EdgeError::from)?
+            .ok_or_else(|| EdgeError::NamespaceNotFound(namespace.to_string()))?;
+        crate::interceptors::check_namespace_state(&resolved, NAMESPACE_STATES_DEFAULT)?;
+        Ok(resolved.namespace_id)
+    }
+
+    /// Resolve the namespace a workflow command targets. This lookup belongs to
+    /// workflow task completion, not to the admission state check: a deprecated
+    /// target resolves, and a deleted one is refused by its name alone
+    /// (the lookups are at `service/history/api/respondworkflowtaskcompleted/
+    /// workflow_task_completed_handler.go:878,1055,1163 @ v1.31.0`).
+    async fn resolve_command_target_namespace_id(
         &self,
         namespace: &str,
     ) -> EdgeResult<tokeira_types::NamespaceId> {
@@ -2408,8 +2463,8 @@ impl WorkflowService {
             .await
             .map_err(EdgeError::from)?
         {
-            Some(resolved) if !resolved.deleted => Ok(resolved.namespace_id),
-            Some(_) => Err(EdgeError::NamespaceDeleted(namespace.to_string())),
+            Some(resolved) if !resolved.is_deleted() => Ok(resolved.namespace_id),
+            Some(_) => Err(EdgeError::FailedPrecondition(namespace.to_string())),
             None => Err(EdgeError::NamespaceNotFound(namespace.to_string())),
         }
     }
@@ -5326,7 +5381,7 @@ impl WorkflowService {
                         *id = if name == req.namespace {
                             namespace_id
                         } else {
-                            self.resolve_namespace_id(name).await?
+                            self.resolve_command_target_namespace_id(name).await?
                         };
                     }
                 }
@@ -5947,7 +6002,7 @@ impl WorkflowService {
             Ok(EdgeListNamespacesResponse {
                 namespaces: namespaces
                     .into_iter()
-                    .filter(|namespace| !namespace.deleted)
+                    .filter(|namespace| !namespace.is_deleted())
                     .map(namespace_to_description)
                     .collect(),
                 next_page_token: None,
@@ -6126,11 +6181,10 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                // Resolve before `interceptors.begin`: begin() rejects a deleted
-                // namespace with NamespaceDeleted, but UpdateNamespace is the very
-                // RPC operators use to manage already-deleted namespaces. We must
-                // observe the current (possibly deleted) state to validate the
-                // transition rather than fail the lookup outright.
+                // Admission refuses a deleted namespace before this handler runs:
+                // UpdateNamespace accepts a registered or deprecated namespace,
+                // like every call v1.31.0 does not name
+                // (`common/rpc/interceptor/namespace_validator.go:41-56 @ v1.31.0`).
                 let _ctx = self
                     .interceptors
                     .begin(
@@ -6148,10 +6202,11 @@ impl WorkflowService {
                     .map_err(EdgeError::from)?
                     .ok_or_else(|| EdgeError::NamespaceNotFound(req.namespace.clone()))?;
 
-                validate_namespace_state_update(namespace.deleted, req.state)?;
-
-                if matches!(req.state, NamespaceStateUpdate::Deleted) {
-                    namespace.deleted = true;
+                // The state is stored and nothing else: an update starts no
+                // reclaim, which only DeleteNamespace does
+                // (`service/frontend/namespace_handler.go:434-440 @ v1.31.0`).
+                if let Some(state) = validate_namespace_state_update(namespace.state, req.state)? {
+                    namespace.state = state;
                 }
 
                 if let Some(description) = req.description.filter(|value| !value.is_empty()) {
@@ -6170,6 +6225,50 @@ impl WorkflowService {
                     .map_err(EdgeError::from)?;
 
                 Ok(namespace_to_description(namespace))
+            },
+        )
+        .await
+    }
+
+    /// Store the `DEPRECATED` state. A deprecated namespace refuses the calls
+    /// that start new work and keeps serving the rest; nothing is reclaimed
+    /// (`service/frontend/workflow_handler.go:508-524`;
+    /// `service/frontend/namespace_handler.go:619-663 @ v1.31.0`).
+    ///
+    /// Admission has already refused a deleted namespace, as it does for every
+    /// call v1.31.0 does not name. A repeat stores nothing.
+    pub async fn deprecate_namespace(
+        &self,
+        headers: &HeaderMap,
+        namespace: &str,
+    ) -> EdgeResult<()> {
+        self.observe_edge_call(
+            headers,
+            "deprecate_namespace",
+            Some(namespace),
+            None,
+            async move {
+                let _ctx = self
+                    .interceptors
+                    .begin(headers, Some(namespace), Action::DeprecateNamespace, false)
+                    .await?;
+
+                let mut record = self
+                    .namespaces
+                    .load(namespace)
+                    .await
+                    .map_err(EdgeError::from)?
+                    .ok_or_else(|| EdgeError::NamespaceNotFound(namespace.to_owned()))?;
+                if record.state == NamespaceState::Deprecated {
+                    return Ok(());
+                }
+                record.state = NamespaceState::Deprecated;
+                let expected_revision = record.revision;
+                self.namespaces
+                    .replace(record, expected_revision)
+                    .await
+                    .map_err(EdgeError::from)?;
+                Ok(())
             },
         )
         .await
@@ -6853,14 +6952,17 @@ impl WorkflowService {
             async move {
                 // No dedicated multi-operation Action exists: the composition
                 // is authorized as its opening start leg, matching how the
-                // request routes by `operations[0].workflow_id`.
+                // request routes by `operations[0].workflow_id`. Its namespace
+                // state check is its own call's, which accepts a deprecated
+                // namespace (`common/rpc/interceptor/namespace_validator.go:41-56
+                // @ v1.31.0`).
                 let ctx = self
                     .interceptors
-                    .begin(
+                    .begin_accepting_states(
                         headers,
                         Some(&req.namespace),
                         Action::StartWorkflowExecution,
-                        false,
+                        NAMESPACE_STATES_DEFAULT,
                     )
                     .await?;
 
@@ -7637,45 +7739,23 @@ impl WorkflowService {
                         req.run_id.as_deref(),
                     )
                     .await?;
-                let token = match self
-                    .runtime
-                    .resolve_activity_token(run_key, &req.activity_id)
-                    .await
-                {
-                    Ok(token) => token,
-                    Err(ActivityTokenResolutionError::ActivityNotStarted { .. }) => {
-                        // v1.31.0's by-id heartbeat builds a token with an empty
-                        // scheduled/started event id and calls the same history
-                        // RPC as the token path. `IsActivityTaskNotFoundForToken`
-                        // (activity_util.go:58 @ v1.31.0, invoked with nil
-                        // `isCompletedByID`) returns not-found whenever
-                        // `StartedEventId` is empty — there is no by-id exemption
-                        // for an unstarted activity, and the token heartbeat path
-                        // already rejects it the same way.
-                        return Err(EdgeError::NotFound(
-                            "invalid activityID or activity already timed out or invoking \
-                             workflow is completed"
-                                .to_string(),
-                        ));
-                    }
-                    Err(error) => {
-                        return Err(self.map_activity_resolution_error(
-                            error,
-                            &req.namespace,
-                            &req.workflow_id,
-                            &req.activity_id,
-                        ));
-                    }
-                };
                 let outcome = self
                     .runtime
-                    .record_activity_heartbeat(
-                        token,
+                    .record_activity_heartbeat_by_id(
+                        run_key,
+                        &req.activity_id,
                         req.details,
                         worker_identity_from_request(req.identity),
                     )
                     .await
-                    .map_err(EdgeError::from)?;
+                    .map_err(|error| {
+                        self.map_by_id_activity_error(
+                            error,
+                            &req.namespace,
+                            &req.workflow_id,
+                            &req.activity_id,
+                        )
+                    })?;
                 Ok(RecordActivityTaskHeartbeatByIdResponse {
                     cancel_requested: outcome.cancel_requested,
                     activity_paused: outcome.activity_paused,
@@ -7716,41 +7796,24 @@ impl WorkflowService {
                         req.run_id.as_deref(),
                     )
                     .await?;
-                let outcome = match self
+                let outcome = self
                     .runtime
-                    .resolve_activity_token(run_key, &req.activity_id)
+                    .complete_activity_task_by_id(
+                        run_key,
+                        &req.activity_id,
+                        req.result,
+                        worker_identity_from_request(req.identity),
+                        request,
+                    )
                     .await
-                {
-                    Ok(token) => self
-                        .runtime
-                        .complete_activity_task(
-                            token,
-                            req.result,
-                            worker_identity_from_request(req.identity),
-                            request,
-                        )
-                        .await
-                        .map_err(EdgeError::from)?,
-                    Err(ActivityTokenResolutionError::ActivityNotStarted { .. }) => self
-                        .runtime
-                        .complete_unstarted_activity_by_id(
-                            run_key,
-                            &req.activity_id,
-                            req.result,
-                            worker_identity_from_request(req.identity),
-                            request,
-                        )
-                        .await
-                        .map_err(EdgeError::from)?,
-                    Err(error) => {
-                        return Err(self.map_activity_resolution_error(
+                    .map_err(|error| {
+                        self.map_by_id_activity_error(
                             error,
                             &req.namespace,
                             &req.workflow_id,
                             &req.activity_id,
-                        ));
-                    }
-                };
+                        )
+                    })?;
                 self.notify_history_run_key(run_key, outcome.last_event_id)
                     .await;
                 Ok(RespondActivityTaskCompletedByIdResponse)
@@ -7789,27 +7852,24 @@ impl WorkflowService {
                         req.run_id.as_deref(),
                     )
                     .await?;
-                let token = self
-                    .resolve_activity_token_for_edge(
+                self.runtime
+                    .fail_activity_task_by_id(
                         run_key,
                         &req.activity_id,
-                        &req.namespace,
-                        &req.workflow_id,
-                    )
-                    .await?;
-                // v1.31.0's frontend drops `last_heartbeat_details` on the
-                // by-id path (frontend/workflow_handler.go:1965-1969).
-                self.runtime
-                    .fail_activity_task(
-                        token,
                         req.failure,
                         req.failure_classification,
-                        None,
                         worker_identity_from_request(req.identity),
                         request,
                     )
                     .await
-                    .map_err(EdgeError::from)?;
+                    .map_err(|error| {
+                        self.map_by_id_activity_error(
+                            error,
+                            &req.namespace,
+                            &req.workflow_id,
+                            &req.activity_id,
+                        )
+                    })?;
                 self.notify_history_run_key(
                     run_key,
                     read_last_event_id(self.repo.as_ref(), run_key).await?,
@@ -7851,24 +7911,24 @@ impl WorkflowService {
                         req.run_id.as_deref(),
                     )
                     .await?;
-                let token = self
-                    .resolve_activity_token_for_edge(
-                        run_key,
-                        &req.activity_id,
-                        &req.namespace,
-                        &req.workflow_id,
-                    )
-                    .await?;
                 let outcome = self
                     .runtime
-                    .cancel_activity_task(
-                        token,
+                    .cancel_activity_task_by_id(
+                        run_key,
+                        &req.activity_id,
                         req.details,
                         worker_identity_from_request(req.identity),
                         request,
                     )
                     .await
-                    .map_err(EdgeError::from)?;
+                    .map_err(|error| {
+                        self.map_by_id_activity_error(
+                            error,
+                            &req.namespace,
+                            &req.workflow_id,
+                            &req.activity_id,
+                        )
+                    })?;
                 self.notify_history_run_key(run_key, outcome.last_event_id)
                     .await;
                 Ok(RespondActivityTaskCanceledByIdResponse)
@@ -8641,15 +8701,16 @@ impl WorkflowService {
                         .await?,
                 )?;
 
-                let run_key = self
-                    .resolve_execution_run_key(
+                let (run_key, mut token_run_id, caller_last_event_id) = self
+                    .resolve_history_page(
+                        HistoryPageDirection::Forward,
                         &req.namespace,
                         &req.workflow_id,
                         req.run_id.as_deref(),
+                        &req.next_page_token,
                     )
                     .await?;
-                let caller_last_event_id = decode_history_page_token(&req.next_page_token)
-                    .map_err(EdgeError::BadRequest)?;
+                let caller_last_event_id = caller_last_event_id.unwrap_or(0);
                 // Transient events go to every client except the CLI/UI
                 // (`ClientSupportsTranOrSpecEvents`, get_history_util.go:427 @ v1.31.0).
                 let client_supports_transient_events = !matches!(
@@ -8715,7 +8776,14 @@ impl WorkflowService {
                         // send a following client to wait on a closed run.
                         let next_page_token =
                             if !reached_close && (more_events || req.wait_new_event) {
-                                encode_history_page_token(current_last_event_id)
+                                self.history_page_token(
+                                    HistoryPageDirection::Forward,
+                                    &mut token_run_id,
+                                    run_key,
+                                    current_last_event_id,
+                                    (&req.namespace, &req.workflow_id),
+                                )
+                                .await?
                             } else {
                                 Vec::new()
                             };
@@ -8758,7 +8826,15 @@ impl WorkflowService {
                         return Ok(crate::translate::GetWorkflowExecutionHistoryResponse {
                             history: Vec::new(),
                             history_principals: Vec::new(),
-                            next_page_token: encode_history_page_token(current_last_event_id),
+                            next_page_token: self
+                                .history_page_token(
+                                    HistoryPageDirection::Forward,
+                                    &mut token_run_id,
+                                    run_key,
+                                    current_last_event_id,
+                                    (&req.namespace, &req.workflow_id),
+                                )
+                                .await?,
                         });
                     }
 
@@ -8795,7 +8871,15 @@ impl WorkflowService {
                         return Ok(crate::translate::GetWorkflowExecutionHistoryResponse {
                             history: Vec::new(),
                             history_principals: Vec::new(),
-                            next_page_token: encode_history_page_token(current_last_event_id),
+                            next_page_token: self
+                                .history_page_token(
+                                    HistoryPageDirection::Forward,
+                                    &mut token_run_id,
+                                    run_key,
+                                    current_last_event_id,
+                                    (&req.namespace, &req.workflow_id),
+                                )
+                                .await?,
                         });
                     }
                 }
@@ -8832,18 +8916,18 @@ impl WorkflowService {
                         .await?,
                 )?;
 
-                let run_key = self
-                    .resolve_execution_run_key(
+                let (run_key, mut token_run_id, before_event_id) = self
+                    .resolve_history_page(
+                        HistoryPageDirection::Reverse,
                         &req.namespace,
                         &req.workflow_id,
                         req.run_id.as_deref(),
+                        &req.next_page_token,
                     )
                     .await?;
                 let page_size = effective_history_page_size(req.maximum_page_size);
                 // The first page ends at the run's last event, from its state.
-                let before_event_id = match decode_reverse_history_page_token(&req.next_page_token)
-                    .map_err(EdgeError::BadRequest)?
-                {
+                let before_event_id = match before_event_id {
                     Some(before_event_id) => before_event_id,
                     None => read_last_event_id(self.repo.as_ref(), run_key).await? + 1,
                 };
@@ -8862,7 +8946,14 @@ impl WorkflowService {
                 // Empty once the page reaches event 1: nothing is older.
                 let next_page_token = match page.last() {
                     Some(oldest) if oldest.event.event_id > 1 => {
-                        encode_reverse_history_page_token(oldest.event.event_id)
+                        self.history_page_token(
+                            HistoryPageDirection::Reverse,
+                            &mut token_run_id,
+                            run_key,
+                            oldest.event.event_id,
+                            (&req.namespace, &req.workflow_id),
+                        )
+                        .await?
                     }
                     _ => Vec::new(),
                 };
@@ -8900,19 +8991,22 @@ impl WorkflowService {
             })
     }
 
-    async fn resolve_activity_token_for_edge(
+    /// The answer to a response by ID the runtime refused: a run or activity
+    /// it could not resolve answers as the resolution failed, and anything
+    /// else as it does for a response by token.
+    fn map_by_id_activity_error(
         &self,
-        run_key: RunKey,
-        activity_id: &str,
+        error: anyhow::Error,
         namespace: &str,
         workflow_id: &str,
-    ) -> EdgeResult<ActivityTaskToken> {
-        self.runtime
-            .resolve_activity_token(run_key, activity_id)
-            .await
-            .map_err(|error| {
-                self.map_activity_resolution_error(error, namespace, workflow_id, activity_id)
-            })
+        activity_id: &str,
+    ) -> EdgeError {
+        match error.downcast::<ActivityTokenResolutionError>() {
+            Ok(resolution) => {
+                self.map_activity_resolution_error(resolution, namespace, workflow_id, activity_id)
+            }
+            Err(error) => EdgeError::from(error),
+        }
     }
 
     fn map_activity_resolution_error(
@@ -8938,8 +9032,8 @@ impl WorkflowService {
                 activity_id: activity_id.to_string(),
             },
             ActivityTokenResolutionError::ActivityNotStarted { .. } => {
-                // Failure and cancellation use the same missing-start check as
-                // heartbeat, before any write (service/history/api/activity_util.go:58-67
+                // Failure, cancellation and heartbeat share the missing-start
+                // check, before any write (service/history/api/activity_util.go:58-67
                 // and service/history/consts/const.go:44-45 @ v1.31.0).
                 EdgeError::NotFound(
                     "invalid activityID or activity already timed out or invoking workflow is completed"
@@ -8995,18 +9089,89 @@ impl WorkflowService {
         })
     }
 
+    /// Resolve the run a history page reads and the cursor it reads from, in
+    /// v1.31.0's order: decode the token, refuse a request run ID that is not the
+    /// token's, then read the token's run whatever the current run is now. The
+    /// token is checked before any read of the run, so one that does not decode
+    /// is refused even for a workflow that does not exist. Without a token the
+    /// run resolves as for any other read, and the cursor is `None`
+    /// (`service/history/api/getworkflowexecutionhistory/api.go:230-276`;
+    /// `service/history/api/getworkflowexecutionhistoryreverse/api.go:83-106`;
+    /// `service/history/consts/const.go:119-120 @ v1.31.0`).
+    ///
+    /// The second value is the run ID for the tokens this page returns, when it
+    /// is already known.
+    async fn resolve_history_page(
+        &self,
+        direction: HistoryPageDirection,
+        namespace: &str,
+        workflow_id: &str,
+        run_id: Option<&str>,
+        next_page_token: &[u8],
+    ) -> EdgeResult<(RunKey, Option<RunId>, Option<i64>)> {
+        let requested = parse_request_run_id(run_id)?;
+        let Some(token) = decode_history_page_token(direction, next_page_token)? else {
+            let run_key = self
+                .resolve_parsed_execution_run_key(namespace, workflow_id, requested)
+                .await?;
+            return Ok((run_key, requested, None));
+        };
+        if requested.is_some_and(|requested| requested != token.run_id) {
+            return Err(EdgeError::BadRequest(
+                NEXT_PAGE_TOKEN_RUN_ID_MISMATCH.to_owned(),
+            ));
+        }
+        let run_key = self
+            .resolve_parsed_execution_run_key(namespace, workflow_id, Some(token.run_id))
+            .await?;
+        Ok((run_key, Some(token.run_id), Some(token.event_id)))
+    }
+
+    /// A page token for `run_key` at `event_id`. Every token carries the run's
+    /// ID; a first page read by workflow ID alone learns it here, once.
+    async fn history_page_token(
+        &self,
+        direction: HistoryPageDirection,
+        run_id: &mut Option<RunId>,
+        run_key: RunKey,
+        event_id: i64,
+        execution: (&str, &str),
+    ) -> EdgeResult<Vec<u8>> {
+        let run_id = match *run_id {
+            Some(run_id) => run_id,
+            None => {
+                let LoadedRun::Existing(state) =
+                    self.repo.load_run(run_key).await.map_err(EdgeError::from)?
+                else {
+                    let (namespace, workflow_id) = execution;
+                    return Err(EdgeError::WorkflowNotFound {
+                        namespace: namespace.to_owned(),
+                        workflow_id: workflow_id.to_owned(),
+                    });
+                };
+                *run_id.insert(state.run_id)
+            }
+        };
+        Ok(encode_history_page_token(direction, run_id, event_id))
+    }
+
     async fn resolve_execution_run_key(
         &self,
         namespace: &str,
         workflow_id: &str,
         run_id: Option<&str>,
     ) -> EdgeResult<RunKey> {
-        let run_id = match run_id.filter(|value| !value.is_empty()) {
-            Some(value) => Some(Uuid::parse_str(value).map(RunId).map_err(|err| {
-                EdgeError::BadRequest(format!("invalid run_id `{value}`: {err}"))
-            })?),
-            None => None,
-        };
+        let run_id = parse_request_run_id(run_id)?;
+        self.resolve_parsed_execution_run_key(namespace, workflow_id, run_id)
+            .await
+    }
+
+    async fn resolve_parsed_execution_run_key(
+        &self,
+        namespace: &str,
+        workflow_id: &str,
+        run_id: Option<RunId>,
+    ) -> EdgeResult<RunKey> {
         let execution = ExecutionRef {
             namespace_id: self.resolve_namespace_id(namespace).await?,
             workflow_id: tokeira_types::WorkflowId(workflow_id.to_string()),
@@ -9436,7 +9601,7 @@ fn grpc_error_code(error: &EdgeError) -> &'static str {
         | EdgeError::BatchOperationAlreadyExists { .. }
         | EdgeError::NamespaceAlreadyExists(_) => "already_exists",
         EdgeError::ActivityExecutionAlreadyStarted { .. } => "already_exists",
-        EdgeError::NamespaceDeleted(_) => "failed_precondition",
+        EdgeError::NamespaceInvalidState { .. } => "failed_precondition",
         EdgeError::TooManyLongPolls => "resource_exhausted",
         EdgeError::LongPollAdmissionTimeout => "deadline_exceeded",
         EdgeError::RemoteRouteUnsupported { .. } => "unavailable",
@@ -9559,36 +9724,101 @@ async fn append_transient_suffix(
     Ok(())
 }
 
-fn decode_history_page_token(token: &[u8]) -> std::result::Result<i64, String> {
-    if token.is_empty() {
-        return Ok(0);
-    }
-    if token.len() != 8 {
-        return Err("invalid history next_page_token".to_string());
-    }
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(token);
-    Ok(i64::from_be_bytes(bytes))
+/// Which history call a page token belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HistoryPageDirection {
+    /// `GetWorkflowExecutionHistory`: the cursor is the last event ID read.
+    Forward,
+    /// `GetWorkflowExecutionHistoryReverse`: the cursor is the oldest event ID read.
+    Reverse,
 }
 
-fn encode_history_page_token(last_event_id: i64) -> Vec<u8> {
-    last_event_id.to_be_bytes().to_vec()
+/// What a history page token carries: the run the first page resolved, and the
+/// cursor within it. Later pages read that run whatever the current run is by
+/// then (`service/history/api/getworkflowexecutionhistory/api.go:230-276`;
+/// `service/history/api/getworkflowexecutionhistoryreverse/api.go:83-106 @ v1.31.0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HistoryPageToken {
+    pub(crate) run_id: RunId,
+    pub(crate) event_id: i64,
 }
 
-fn decode_reverse_history_page_token(token: &[u8]) -> std::result::Result<Option<i64>, String> {
+/// The only token layout in use: a version byte, a direction byte, the run ID's
+/// sixteen bytes and the cursor's eight. A token is opaque to its holder.
+const HISTORY_PAGE_TOKEN_VERSION: u8 = 1;
+const HISTORY_PAGE_TOKEN_LEN: usize = 2 + 16 + 8;
+
+/// v1.31.0's refusal of a page token it cannot decode
+/// (`service/history/consts/const.go:119 @ v1.31.0`).
+const INVALID_NEXT_PAGE_TOKEN: &str = "Invalid NextPageToken.";
+
+/// v1.31.0's refusal of a request whose run ID is not the token's
+/// (`service/history/consts/const.go:120 @ v1.31.0`).
+const NEXT_PAGE_TOKEN_RUN_ID_MISMATCH: &str =
+    "RunId in the request does not match the NextPageToken.";
+
+impl HistoryPageDirection {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::Forward => 1,
+            Self::Reverse => 2,
+        }
+    }
+
+    /// The smallest cursor a token of this direction can carry. A forward read
+    /// starts after event 0, and a reverse token follows a page that stopped
+    /// short of event 1.
+    const fn least_event_id(self) -> i64 {
+        match self {
+            Self::Forward => 0,
+            Self::Reverse => 2,
+        }
+    }
+}
+
+pub(crate) fn encode_history_page_token(
+    direction: HistoryPageDirection,
+    run_id: RunId,
+    event_id: i64,
+) -> Vec<u8> {
+    let mut token = Vec::with_capacity(HISTORY_PAGE_TOKEN_LEN);
+    token.push(HISTORY_PAGE_TOKEN_VERSION);
+    token.push(direction.tag());
+    token.extend_from_slice(run_id.0.as_bytes());
+    token.extend_from_slice(&event_id.to_be_bytes());
+    token
+}
+
+/// Decode a page token, `None` for the empty token that asks for the first page.
+/// Anything but a token this release wrote for this call is invalid, the eight
+/// bytes an earlier release wrote included.
+fn decode_history_page_token(
+    direction: HistoryPageDirection,
+    token: &[u8],
+) -> EdgeResult<Option<HistoryPageToken>> {
     if token.is_empty() {
         return Ok(None);
     }
-    if token.len() != 8 {
-        return Err("invalid reverse history next_page_token".to_string());
+    let invalid = || EdgeError::BadRequest(INVALID_NEXT_PAGE_TOKEN.to_owned());
+    let [version, tag, rest @ ..] = token else {
+        return Err(invalid());
+    };
+    if token.len() != HISTORY_PAGE_TOKEN_LEN
+        || *version != HISTORY_PAGE_TOKEN_VERSION
+        || *tag != direction.tag()
+    {
+        return Err(invalid());
     }
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(token);
-    Ok(Some(i64::from_be_bytes(bytes)))
-}
-
-fn encode_reverse_history_page_token(before_event_id: i64) -> Vec<u8> {
-    before_event_id.to_be_bytes().to_vec()
+    let (run_id, event_id) = rest.split_at(16);
+    let run_id = Uuid::from_slice(run_id).map_err(|_| invalid())?;
+    let event_id = i64::from_be_bytes(event_id.try_into().map_err(|_| invalid())?);
+    if event_id < direction.least_event_id() {
+        return Err(invalid());
+    }
+    Ok(Some(HistoryPageToken {
+        run_id: RunId(run_id),
+        event_id,
+    }))
 }
 
 fn filter_attributed_history_events(
@@ -9875,6 +10105,18 @@ fn map_update_lifecycle_error(
     }
 }
 
+/// A request's run ID: absent when empty, and a UUID otherwise.
+fn parse_request_run_id(run_id: Option<&str>) -> EdgeResult<Option<RunId>> {
+    run_id
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            Uuid::parse_str(value)
+                .map(RunId)
+                .map_err(|err| EdgeError::BadRequest(format!("invalid run_id `{value}`: {err}")))
+        })
+        .transpose()
+}
+
 /// The run's last event id, from its state rather than its history
 /// (`history-pagination` criterion 2.7).
 async fn read_last_event_id(repo: &dyn RunRepository, run_key: RunKey) -> Result<i64> {
@@ -9916,29 +10158,30 @@ fn reverse_history_window(before_event_id: i64, page_size: usize) -> (i64, usize
     (first_event_id - 1, count)
 }
 
-/// Validate a namespace state transition against the v1.31.0 rules.
+/// Validate a requested namespace state against the stored one, returning the
+/// state to store, or `None` for no change.
 ///
-/// Tokeira's scoped namespace model only tracks a boolean `deleted` flag, so
-/// the live states reduce to `Registered` (not deleted) and `Deleted`. The
-/// `Deprecated` intermediate state is accepted as a request target but, since
-/// it is not persisted, behaves as a no-op against a live namespace. The
-/// rejection surface still matches v1.31.0 `validateStateUpdate`
-/// (`service/frontend/namespace_handler.go @ v1.31.0`): any transition out of
-/// `Deleted` is rejected, and `Unspecified`/same-state targets are no-ops.
-fn validate_namespace_state_update(deleted: bool, target: NamespaceStateUpdate) -> EdgeResult<()> {
-    match (deleted, target) {
-        // No state change requested.
-        (_, NamespaceStateUpdate::Unspecified) => Ok(()),
-        // A deleted namespace cannot transition to any other state. This also
-        // covers the same-state `Deleted → Deleted` no-op, which is harmless.
-        (true, NamespaceStateUpdate::Deleted) => Ok(()),
-        (true, _) => Err(EdgeError::BadRequest(
-            "invalid namespace state update: namespace is deleted".to_string(),
+/// An unspecified or unchanged state is no change. `Registered` may move to
+/// `Deprecated` or `Deleted`, and `Deprecated` to `Deleted`; every other move,
+/// any move out of `Deleted` included, is refused
+/// (`service/frontend/namespace_handler.go:60, 1117-1152 @ v1.31.0`).
+fn validate_namespace_state_update(
+    current: NamespaceState,
+    target: NamespaceStateUpdate,
+) -> EdgeResult<Option<NamespaceState>> {
+    let target = match target {
+        NamespaceStateUpdate::Unspecified => return Ok(None),
+        NamespaceStateUpdate::Registered => NamespaceState::Registered,
+        NamespaceStateUpdate::Deprecated => NamespaceState::Deprecated,
+        NamespaceStateUpdate::Deleted => NamespaceState::Deleted,
+    };
+    match (current, target) {
+        (current, target) if current == target => Ok(None),
+        (NamespaceState::Registered, NamespaceState::Deprecated | NamespaceState::Deleted)
+        | (NamespaceState::Deprecated, NamespaceState::Deleted) => Ok(Some(target)),
+        _ => Err(EdgeError::BadRequest(
+            "Invalid namespace state update.".to_owned(),
         )),
-        // Registered (live) → {Registered, Deprecated, Deleted} are all
-        // permitted: Registered is a same-state no-op, Deprecated is accepted
-        // but not persisted, and Deleted is the real transition operators use.
-        (false, _) => Ok(()),
     }
 }
 
@@ -9949,7 +10192,7 @@ fn namespace_to_description(namespace: ResolvedNamespace) -> NamespaceDescriptio
         namespace_id,
         is_global: namespace.is_global,
         visibility_enabled: namespace.visibility_enabled,
-        deleted: namespace.deleted,
+        state: namespace.state,
         description: namespace.description,
         owner_email: namespace.owner_email,
         data: namespace.data,
@@ -10470,29 +10713,47 @@ mod tests {
     #[test]
     fn namespace_state_update_matches_v1_31_0_rules() {
         use super::validate_namespace_state_update;
-        use crate::translate::NamespaceStateUpdate;
+        use crate::{namespace_cache::NamespaceState, translate::NamespaceStateUpdate};
 
-        // Unspecified is always a no-op, regardless of current state.
-        assert!(validate_namespace_state_update(false, NamespaceStateUpdate::Unspecified).is_ok());
-        assert!(validate_namespace_state_update(true, NamespaceStateUpdate::Unspecified).is_ok());
-
-        // Registered (live) → {Registered, Deprecated, Deleted} all permitted.
-        assert!(validate_namespace_state_update(false, NamespaceStateUpdate::Registered).is_ok());
-        assert!(validate_namespace_state_update(false, NamespaceStateUpdate::Deprecated).is_ok());
-        assert!(validate_namespace_state_update(false, NamespaceStateUpdate::Deleted).is_ok());
-
-        // Deleted → Deleted is a harmless same-state no-op.
-        assert!(validate_namespace_state_update(true, NamespaceStateUpdate::Deleted).is_ok());
-
-        // Any other transition out of Deleted is rejected (INVALID_ARGUMENT).
-        assert!(matches!(
-            validate_namespace_state_update(true, NamespaceStateUpdate::Registered),
-            Err(EdgeError::BadRequest(_))
-        ));
-        assert!(matches!(
-            validate_namespace_state_update(true, NamespaceStateUpdate::Deprecated),
-            Err(EdgeError::BadRequest(_))
-        ));
+        let states = [
+            (NamespaceState::Registered, NamespaceStateUpdate::Registered),
+            (NamespaceState::Deprecated, NamespaceStateUpdate::Deprecated),
+            (NamespaceState::Deleted, NamespaceStateUpdate::Deleted),
+        ];
+        // The moves v1.31.0 allows; every other change of state is refused
+        // (`service/frontend/namespace_handler.go:1117-1152 @ v1.31.0`).
+        let allowed = [
+            (NamespaceState::Registered, NamespaceState::Deprecated),
+            (NamespaceState::Registered, NamespaceState::Deleted),
+            (NamespaceState::Deprecated, NamespaceState::Deleted),
+        ];
+        for (current, _) in states {
+            // Unspecified is no change, whatever the current state.
+            assert!(matches!(
+                validate_namespace_state_update(current, NamespaceStateUpdate::Unspecified),
+                Ok(None)
+            ));
+            for (target, requested) in states {
+                let outcome = validate_namespace_state_update(current, requested);
+                if current == target {
+                    assert!(matches!(outcome, Ok(None)), "{current:?} unchanged");
+                } else if allowed.contains(&(current, target)) {
+                    assert!(
+                        matches!(outcome, Ok(Some(stored)) if stored == target),
+                        "{current:?} to {target:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            &outcome,
+                            Err(EdgeError::BadRequest(message))
+                                if message == "Invalid namespace state update."
+                        ),
+                        "{current:?} to {target:?}: {outcome:?}"
+                    );
+                }
+            }
+        }
     }
 
     proptest! {
@@ -12383,6 +12644,202 @@ mod tests {
         Ok(())
     }
 
+    // A response by ID to an attempt no worker started is a missing task,
+    // except a completion, which records the start itself
+    // (service/history/api/activity_util.go:58-67,
+    // service/history/api/respondactivitytaskcompleted/api.go:84-110 @ v1.31.0).
+    #[tokio::test]
+    async fn by_id_activity_calls_on_an_unstarted_attempt() -> Result<()> {
+        let (service, runtime, namespace_id, workflow_id, run_id) = update_test_service().await?;
+        let task = runtime
+            .poll_workflow_task(
+                tokeira_types::QueueKey {
+                    namespace_id,
+                    task_queue: TaskQueueName("queue-a".to_string()),
+                    task_kind: TaskKind::Workflow,
+                    deployment: None,
+                    build_id: None,
+                },
+                WorkerIdentity("worker-a".to_string()),
+                tokio::time::Duration::from_secs(1),
+            )
+            .await?
+            .expect("workflow task");
+        let run_key = task.run_key;
+        let payload = |data: &[u8]| Payload {
+            metadata: Default::default(),
+            data: data.to_vec(),
+            external_payloads: Vec::new(),
+        };
+        runtime
+            .complete_workflow_task(tokeira_kernel::WorkflowTaskCompletedRequest {
+                client_discards_speculative_with_events: false,
+                token: task.token,
+                identity: WorkerIdentity("worker-a".to_string()),
+                sdk_metadata: None,
+                metering_metadata: None,
+                worker_version: None,
+                versioning_behavior: tokeira_kernel::VersioningBehavior::Unspecified,
+                deployment_version: None,
+                worker_deployment_name: None,
+                sticky: None,
+                commands: vec![WorkflowCommand::ScheduleActivity {
+                    activity_id: "activity-1".to_string(),
+                    activity_type: "activity-type".to_string(),
+                    task_queue: TaskQueueName("activity-q".to_string()),
+                    input: Payloads(vec![payload(b"input")]),
+                    header: None,
+                    request_eager_execution: false,
+                    use_workflow_build_id: false,
+                    retry_policy: Some(tokeira_types::RetryPolicy {
+                        initial_interval: Duration::seconds(1),
+                        backoff_coefficient: 2.0,
+                        maximum_interval: Some(Duration::seconds(10)),
+                        maximum_attempts: 3,
+                        non_retryable_error_types: Vec::new(),
+                    }),
+                    deployment: None,
+                    build_id: None,
+                    schedule_to_close_timeout: Some(Duration::minutes(5)),
+                    schedule_to_start_timeout: Some(Duration::seconds(30)),
+                    start_to_close_timeout: Some(Duration::minutes(1)),
+                    heartbeat_timeout: Some(Duration::seconds(20)),
+                    priority: None,
+                }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
+                force_new_workflow_task: false,
+                limits: Default::default(),
+                delivered_update_ids: Vec::new(),
+                request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
+                now: OffsetDateTime::now_utc(),
+                command_sizes: Vec::new(),
+            })
+            .await?;
+        let before = service.repo.load_run(run_key).await?;
+        let history = service.repo.read_history_to_end(run_key, 0).await?;
+
+        let headers = HeaderMap::new();
+        let run_id = Some(run_id.0.to_string());
+        let failed_by_id = |classification| {
+            service.respond_activity_task_failed_by_id(
+                &headers,
+                crate::translate::RespondActivityTaskFailedByIdRequest {
+                    namespace: "default".to_string(),
+                    workflow_id: workflow_id.0.clone(),
+                    run_id: run_id.clone(),
+                    activity_id: "activity-1".to_string(),
+                    failure: payload(b"failure"),
+                    failure_classification: classification,
+                    identity: "worker-b".to_string(),
+                },
+            )
+        };
+        let errors = [
+            (
+                "heartbeat",
+                service
+                    .record_activity_task_heartbeat_by_id(
+                        &headers,
+                        crate::translate::RecordActivityTaskHeartbeatByIdRequest {
+                            namespace: "default".to_string(),
+                            workflow_id: workflow_id.0.clone(),
+                            run_id: run_id.clone(),
+                            activity_id: "activity-1".to_string(),
+                            details: None,
+                            identity: "worker-b".to_string(),
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                    .expect_err("heartbeat by id"),
+            ),
+            (
+                "retrying failure",
+                failed_by_id(tokeira_runtime::retry::ActivityFailure::Other)
+                    .await
+                    .map(|_| ())
+                    .expect_err("retrying failure by id"),
+            ),
+            (
+                "failure",
+                failed_by_id(tokeira_runtime::retry::ActivityFailure::Application {
+                    error_type: "fatal".to_string(),
+                    non_retryable: true,
+                    next_retry_delay: None,
+                })
+                .await
+                .map(|_| ())
+                .expect_err("terminal failure by id"),
+            ),
+            (
+                "cancellation",
+                service
+                    .respond_activity_task_canceled_by_id(
+                        &headers,
+                        crate::translate::RespondActivityTaskCanceledByIdRequest {
+                            namespace: "default".to_string(),
+                            workflow_id: workflow_id.0.clone(),
+                            run_id: run_id.clone(),
+                            activity_id: "activity-1".to_string(),
+                            details: None,
+                            identity: "worker-b".to_string(),
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                    .expect_err("canceled by id"),
+            ),
+        ];
+        for (call, error) in errors {
+            assert!(
+                matches!(
+                    &error,
+                    EdgeError::NotFound(message)
+                        if message == "invalid activityID or activity already timed out or \
+                                       invoking workflow is completed"
+                ),
+                "{call}: {error:?}"
+            );
+        }
+        assert_eq!(service.repo.load_run(run_key).await?, before);
+        assert_eq!(service.repo.read_history_to_end(run_key, 0).await?, history);
+
+        service
+            .respond_activity_task_completed_by_id(
+                &headers,
+                crate::translate::RespondActivityTaskCompletedByIdRequest {
+                    namespace: "default".to_string(),
+                    workflow_id: workflow_id.0.clone(),
+                    run_id: run_id.clone(),
+                    activity_id: "activity-1".to_string(),
+                    result: Payloads(vec![payload(b"result")]),
+                    identity: "worker-b".to_string(),
+                },
+            )
+            .await?;
+        let completed = service.repo.read_history_to_end(run_key, 0).await?;
+        let started_event_id = completed
+            .iter()
+            .find_map(|event| match &event.kind {
+                tokeira_kernel::HistoryEventKind::ActivityTaskStarted { identity, .. } => {
+                    assert_eq!(identity.0, "worker-b", "the completing caller starts it");
+                    Some(event.event_id)
+                }
+                _ => None,
+            })
+            .expect("the completion records the start");
+        assert!(completed.iter().any(|event| matches!(
+            &event.kind,
+            tokeira_kernel::HistoryEventKind::ActivityTaskCompleted {
+                started_event_id: recorded,
+                ..
+            } if *recorded == started_event_id
+        )));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn scoped_completion_rejects_cross_namespace_atomically_and_preserves_optional_work()
     -> Result<()> {
@@ -13664,5 +14121,335 @@ mod tests {
             last
         );
         Ok(())
+    }
+
+    /// Continue the open run of `execution` as new, so its workflow ID names a
+    /// successor run, and return the successor's run ID.
+    async fn continue_as_new(
+        runtime: &TokeiraRuntime<InMemoryStore>,
+        execution: &ExecutionRef,
+    ) -> Result<RunId> {
+        let task = runtime
+            .poll_workflow_task(
+                tokeira_types::QueueKey {
+                    namespace_id: execution.namespace_id,
+                    task_queue: TaskQueueName("queue-a".into()),
+                    task_kind: TaskKind::Workflow,
+                    deployment: None,
+                    build_id: None,
+                },
+                WorkerIdentity("history-worker".into()),
+                std::time::Duration::from_secs(1),
+            )
+            .await?
+            .expect("the run has a workflow task");
+        let successor = RunId::new();
+        let now = OffsetDateTime::now_utc();
+        runtime
+            .complete_workflow_task(tokeira_kernel::WorkflowTaskCompletedRequest {
+                client_discards_speculative_with_events: false,
+                token: task.token,
+                identity: WorkerIdentity("history-worker".into()),
+                sdk_metadata: None,
+                metering_metadata: None,
+                worker_version: None,
+                versioning_behavior: Default::default(),
+                deployment_version: None,
+                worker_deployment_name: None,
+                sticky: None,
+                commands: vec![WorkflowCommand::ContinueAsNew {
+                    new_run_id: successor,
+                    workflow_type: WorkflowType("workflow-type".into()),
+                    task_queue: TaskQueueName("queue-a".into()),
+                    input: Payloads::default(),
+                    memo: Memo::default(),
+                    search_attributes: SearchAttributes::default(),
+                    workflow_execution_timeout: None,
+                    workflow_run_timeout: None,
+                    workflow_task_timeout: Duration::seconds(10),
+                    retry_policy: None,
+                    header: None,
+                    initial_versioning_behavior: Default::default(),
+                    successor_versioning_info: None,
+                }],
+                eager_activities: Default::default(),
+                inline_workflow_task: None,
+                heartbeat: Default::default(),
+                force_new_workflow_task: false,
+                limits: Default::default(),
+                delivered_update_ids: Vec::new(),
+                request: RequestContext::unattributed(now),
+                now,
+                command_sizes: Vec::new(),
+            })
+            .await?;
+        Ok(successor)
+    }
+
+    fn reverse_history_request(
+        execution: &ExecutionRef,
+        maximum_page_size: usize,
+        next_page_token: Vec<u8>,
+    ) -> crate::translate::GetWorkflowExecutionHistoryReverseRequest {
+        crate::translate::GetWorkflowExecutionHistoryReverseRequest {
+            namespace: "default".to_string(),
+            workflow_id: execution.workflow_id.0.clone(),
+            run_id: execution.run_id.map(|run_id| run_id.0.to_string()),
+            maximum_page_size,
+            next_page_token,
+        }
+    }
+
+    fn event_ids(history: &[tokeira_kernel::HistoryEvent]) -> Vec<i64> {
+        history.iter().map(|event| event.event_id).collect()
+    }
+
+    fn bad_request_message(error: EdgeError) -> String {
+        match error {
+            EdgeError::BadRequest(message) => message,
+            other => panic!("expected an invalid argument, got {other:?}"),
+        }
+    }
+
+    // A reader that names only the workflow ID keeps reading the run its first
+    // page came from: the token carries that run
+    // (service/history/api/getworkflowexecutionhistory/api.go:230-276 @ v1.31.0).
+    #[tokio::test]
+    async fn forward_pages_by_workflow_id_stay_on_the_first_run_across_continue_as_new()
+    -> Result<()> {
+        let (service, runtime, execution, run_key, _history) = run_with_signals(10).await?;
+        let first_run = execution.run_id.expect("run id");
+        let by_workflow_id = ExecutionRef {
+            run_id: None,
+            ..execution.clone()
+        };
+        let first = service
+            .get_workflow_execution_history(
+                &HeaderMap::new(),
+                history_request(&by_workflow_id, 4, Vec::new()),
+            )
+            .await?;
+        assert_eq!(event_ids(&first.history), vec![1, 2, 3, 4]);
+
+        let successor = continue_as_new(&runtime, &execution).await?;
+        assert_ne!(successor, first_run);
+        let current = service
+            .get_workflow_execution_history(
+                &HeaderMap::new(),
+                history_request(&by_workflow_id, 4, Vec::new()),
+            )
+            .await?;
+        assert_ne!(
+            current.history.first(),
+            first.history.first(),
+            "the workflow ID now names the successor"
+        );
+
+        let second = service
+            .get_workflow_execution_history(
+                &HeaderMap::new(),
+                history_request(&by_workflow_id, 4, first.next_page_token.clone()),
+            )
+            .await?;
+        let first_run_history = service.repo.read_history_to_end(run_key, 0).await?;
+        assert_eq!(event_ids(&second.history), vec![5, 6, 7, 8]);
+        assert_eq!(second.history, first_run_history[4..8]);
+        // The same token with the first run named reads the same page.
+        let named = service
+            .get_workflow_execution_history(
+                &HeaderMap::new(),
+                history_request(&execution, 4, first.next_page_token),
+            )
+            .await?;
+        assert_eq!(named.history, second.history);
+        Ok(())
+    }
+
+    // The reverse call reads the token's run as well
+    // (service/history/api/getworkflowexecutionhistoryreverse/api.go:83-106 @ v1.31.0).
+    #[tokio::test]
+    async fn reverse_pages_by_workflow_id_stay_on_the_first_run_across_continue_as_new()
+    -> Result<()> {
+        let (service, runtime, execution, run_key, _history) = run_with_signals(10).await?;
+        let by_workflow_id = ExecutionRef {
+            run_id: None,
+            ..execution.clone()
+        };
+        let first = service
+            .get_workflow_execution_history_reverse(
+                &HeaderMap::new(),
+                reverse_history_request(&by_workflow_id, 4, Vec::new()),
+            )
+            .await?;
+        assert_eq!(event_ids(&first.history), vec![12, 11, 10, 9]);
+
+        continue_as_new(&runtime, &execution).await?;
+        let current = service
+            .get_workflow_execution_history_reverse(
+                &HeaderMap::new(),
+                reverse_history_request(&by_workflow_id, 4, Vec::new()),
+            )
+            .await?;
+        assert!(
+            current.history.len() < 4
+                && current.history.last().map(|event| event.event_id) == Some(1),
+            "the workflow ID now names the successor, a run shorter than one page"
+        );
+
+        let second = service
+            .get_workflow_execution_history_reverse(
+                &HeaderMap::new(),
+                reverse_history_request(&by_workflow_id, 4, first.next_page_token),
+            )
+            .await?;
+        let first_run_history = service.repo.read_history_to_end(run_key, 0).await?;
+        assert_eq!(event_ids(&second.history), vec![8, 7, 6, 5]);
+        let expected: Vec<_> = first_run_history[4..8].iter().rev().cloned().collect();
+        assert_eq!(second.history, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_run_id_that_is_not_the_page_tokens_is_refused() -> Result<()> {
+        let (service, _runtime, execution, _run_key, _history) = run_with_signals(10).await?;
+        let other = ExecutionRef {
+            run_id: Some(RunId::new()),
+            ..execution.clone()
+        };
+        let forward = service
+            .get_workflow_execution_history(
+                &HeaderMap::new(),
+                history_request(&execution, 4, Vec::new()),
+            )
+            .await?;
+        let error = service
+            .get_workflow_execution_history(
+                &HeaderMap::new(),
+                history_request(&other, 4, forward.next_page_token),
+            )
+            .await
+            .expect_err("the run ID is not the token's");
+        assert_eq!(
+            bad_request_message(error),
+            "RunId in the request does not match the NextPageToken."
+        );
+        let reverse = service
+            .get_workflow_execution_history_reverse(
+                &HeaderMap::new(),
+                reverse_history_request(&execution, 4, Vec::new()),
+            )
+            .await?;
+        let error = service
+            .get_workflow_execution_history_reverse(
+                &HeaderMap::new(),
+                reverse_history_request(&other, 4, reverse.next_page_token),
+            )
+            .await
+            .expect_err("the run ID is not the token's");
+        assert_eq!(
+            bad_request_message(error),
+            "RunId in the request does not match the NextPageToken."
+        );
+        Ok(())
+    }
+
+    // The token is decoded before the execution is looked up, so a token that
+    // does not decode is the error even when the workflow does not exist.
+    #[tokio::test]
+    async fn an_undecodable_page_token_is_refused_before_the_workflow_is_looked_up() -> Result<()> {
+        let (service, _runtime, execution, _run_key, _history) = run_with_signals(0).await?;
+        let missing = ExecutionRef {
+            workflow_id: WorkflowId("no-such-workflow".into()),
+            run_id: None,
+            ..execution
+        };
+        let error = service
+            .get_workflow_execution_history(
+                &HeaderMap::new(),
+                history_request(&missing, 4, vec![0xff, 0x00, 0x7f]),
+            )
+            .await
+            .expect_err("undecodable token");
+        assert_eq!(bad_request_message(error), "Invalid NextPageToken.");
+        let error = service
+            .get_workflow_execution_history_reverse(
+                &HeaderMap::new(),
+                reverse_history_request(&missing, 4, vec![0xff, 0x00, 0x7f]),
+            )
+            .await
+            .expect_err("undecodable token");
+        assert_eq!(bad_request_message(error), "Invalid NextPageToken.");
+        // Without a token the missing workflow is the error.
+        let error = service
+            .get_workflow_execution_history(
+                &HeaderMap::new(),
+                history_request(&missing, 4, Vec::new()),
+            )
+            .await
+            .expect_err("missing workflow");
+        assert!(matches!(error, EdgeError::WorkflowNotFound { .. }));
+        Ok(())
+    }
+
+    // Tokens written before tokens carried a run were the cursor alone, eight
+    // big-endian bytes. They are invalid now; the reader starts again.
+    #[tokio::test]
+    async fn an_earlier_releases_page_token_is_invalid() -> Result<()> {
+        let (service, _runtime, execution, _run_key, _history) = run_with_signals(10).await?;
+        let earlier = 4i64.to_be_bytes().to_vec();
+        let error = service
+            .get_workflow_execution_history(
+                &HeaderMap::new(),
+                history_request(&execution, 4, earlier.clone()),
+            )
+            .await
+            .expect_err("an earlier release's token");
+        assert_eq!(bad_request_message(error), "Invalid NextPageToken.");
+        let error = service
+            .get_workflow_execution_history_reverse(
+                &HeaderMap::new(),
+                reverse_history_request(&execution, 4, earlier),
+            )
+            .await
+            .expect_err("an earlier release's token");
+        assert_eq!(bad_request_message(error), "Invalid NextPageToken.");
+        Ok(())
+    }
+
+    #[test]
+    fn history_page_tokens_round_trip_and_are_bound_to_their_call() {
+        let run_id = RunId::new();
+        for (direction, other) in [
+            (
+                super::HistoryPageDirection::Forward,
+                super::HistoryPageDirection::Reverse,
+            ),
+            (
+                super::HistoryPageDirection::Reverse,
+                super::HistoryPageDirection::Forward,
+            ),
+        ] {
+            let token = super::encode_history_page_token(direction, run_id, 7);
+            assert_eq!(token.len(), 26);
+            let decoded = super::decode_history_page_token(direction, &token)
+                .expect("decodes")
+                .expect("a token");
+            assert_eq!((decoded.run_id, decoded.event_id), (run_id, 7));
+            assert!(super::decode_history_page_token(other, &token).is_err());
+            let mut longer = token.clone();
+            longer.push(0);
+            assert!(super::decode_history_page_token(direction, &longer).is_err());
+            assert!(super::decode_history_page_token(direction, &token[..25]).is_err());
+            let mut version = token.clone();
+            version[0] = 2;
+            assert!(super::decode_history_page_token(direction, &version).is_err());
+            let negative = super::encode_history_page_token(direction, run_id, -1);
+            assert!(super::decode_history_page_token(direction, &negative).is_err());
+            assert!(
+                super::decode_history_page_token(direction, &[])
+                    .expect("the empty token")
+                    .is_none()
+            );
+        }
     }
 }

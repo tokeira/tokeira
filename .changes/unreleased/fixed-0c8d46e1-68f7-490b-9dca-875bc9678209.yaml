@@ -1,0 +1,5 @@
+kind: fixed
+body: Every call checks the namespace state as v1.31.0 does, UpdateNamespace and Nexus HTTP dispatch included, with its typed invalid-state and already-exists errors.
+time: 2026-12-08T00:02:00+00:00
+custom:
+    Slice: 0c8d46e1-68f7-490b-9dca-875bc9678209

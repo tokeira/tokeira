@@ -61,6 +61,11 @@ pub struct VisibilityConfig {
     pub partition_count: u32,
     /// How often the writer applies what changed.
     pub interval: Duration,
+    /// Whether a lane hands its pass's images to the sink together
+    /// (`ProjectionSink::apply_many`), so the DSQL store can share transactions
+    /// among them, or applies each alone, as the projector does. Both leave the
+    /// same rows; shared takes far fewer round trips.
+    pub shared: bool,
 }
 
 impl std::fmt::Debug for VisibilityConfig {
@@ -68,6 +73,7 @@ impl std::fmt::Debug for VisibilityConfig {
         f.debug_struct("VisibilityConfig")
             .field("partition_count", &self.partition_count)
             .field("interval", &self.interval)
+            .field("shared", &self.shared)
             .finish_non_exhaustive()
     }
 }
@@ -80,6 +86,7 @@ impl VisibilityConfig {
             sink,
             partition_count,
             interval: Duration::from_secs(1),
+            shared: true,
         }
     }
 
@@ -146,6 +153,8 @@ pub const PASS_RUNS: &str = "tokeira_fastpath_visibility_pass_runs";
 /// Runs the passes handled, by `outcome`: `advanced`, `current`, `unchanged` or
 /// `failed` (the fields of [`VisibilityPass`]).
 pub const RUNS_TOTAL: &str = "tokeira_fastpath_visibility_runs_total";
+/// Images one lane handed the sink together in a pass, when lanes share.
+pub const LANE_IMAGES: &str = "tokeira_fastpath_visibility_lane_images";
 
 /// What one pass of the writer did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -239,10 +248,11 @@ impl VisibilityWriter {
         )))
     }
 
-    /// Apply `records`, the runs of each rollup stripe one at a time and the
-    /// stripes concurrently, as the projector does: two runs of one stripe would
-    /// contend on its counter rows (`tokeira-projection` `projector.rs`,
-    /// `apply_page`). A failed run is noted again for the next pass.
+    /// Apply `records`, the runs of each rollup stripe in one lane and the stripes
+    /// concurrently, as the projector does: two runs of one stripe would contend on
+    /// its counter rows (`tokeira-projection` `projector.rs`, `apply_page`). A lane
+    /// hands its images to the sink together when the config shares, else one at a
+    /// time. A failed run is noted again for the next pass.
     pub(crate) async fn apply(
         &self,
         records: Vec<(ExecutionKey, ProjectionRecord, u64)>,
@@ -260,11 +270,30 @@ impl VisibilityWriter {
         for lane in lanes.into_values() {
             let keys: Vec<ExecutionKey> = lane.iter().map(|(key, ..)| key.clone()).collect();
             let sink = self.config.sink.clone();
+            let shared = self.config.shared;
             let task = tasks.spawn(async move {
                 let mut outcomes = Vec::with_capacity(lane.len());
-                for (key, record, fingerprint) in lane {
-                    let outcome = sink.apply(&record, record.partition_id).await;
-                    outcomes.push((key, record.run_key, fingerprint, outcome));
+                if shared {
+                    #[allow(clippy::cast_precision_loss)]
+                    metrics::histogram!(LANE_IMAGES).record(lane.len() as f64);
+                    let records: Vec<ProjectionRecord> =
+                        lane.iter().map(|(_, record, _)| record.clone()).collect();
+                    let mut applied = sink.apply_many(&records).await.into_iter();
+                    for (key, record, fingerprint) in lane {
+                        // A short answer would otherwise drop a run's note; it fails
+                        // instead, and the next pass retries it.
+                        let outcome = applied.next().unwrap_or_else(|| {
+                            Err(anyhow::anyhow!(
+                                "the sink answered fewer images than it was given"
+                            ))
+                        });
+                        outcomes.push((key, record.run_key, fingerprint, outcome));
+                    }
+                } else {
+                    for (key, record, fingerprint) in lane {
+                        let outcome = sink.apply(&record, record.partition_id).await;
+                        outcomes.push((key, record.run_key, fingerprint, outcome));
+                    }
                 }
                 outcomes
             });

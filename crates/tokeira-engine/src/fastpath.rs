@@ -20,7 +20,7 @@
 //! | `TOKEIRA_FASTPATH_DSQL_REGION` | The cluster's region; defaults to `AWS_REGION`. |
 //! | `TOKEIRA_FASTPATH_LOG_ID` | The log's name within the table; defaults to `tokeirad`. |
 //! | `TOKEIRA_FASTPATH_FAULT` | A fault point, `<point>:<n>` (see `tokeira_fastpath::fault`). |
-//! | `TOKEIRA_FASTPATH_VISIBILITY` | `on` (default) or `off`. Off, fast-path runs never reach list, count or scan; it exists only so a measurement can run the same engine with and without visibility writes. |
+//! | `TOKEIRA_FASTPATH_VISIBILITY` | `on` (default), `single` or `off`. On, a pass's small images share DSQL transactions; `single` applies each in its own, as the projector does. Off, fast-path runs never reach list, count or scan. `single` and `off` exist only so a measurement can compare the same engine's writes. |
 
 use std::sync::Arc;
 
@@ -129,7 +129,7 @@ pub(crate) async fn open(
     config.buffered_queries = buffered_queries;
     config.namespace_names = Some(namespace_names);
     config.nexus = nexus;
-    config.visibility = visibility_on()?.then_some(visibility);
+    config.visibility = visibility_mode(visibility)?;
     let (fast, report) = FastPath::open(log, faults, config, waits).await?;
     tracing::info!(
         namespaces = ?names,
@@ -192,19 +192,24 @@ async fn export_stats(fast: Arc<FastPath>) {
     }
 }
 
-/// Whether the fast path writes its runs' visibility. Off breaks list, count and
-/// scan for fast-path runs (a v1.31.0 deviation); it is a measurement control, so
-/// an unknown value fails the open rather than silently picking one.
-fn visibility_on() -> Result<bool> {
+/// How the fast path writes its runs' visibility, or `None` when it doesn't. Off
+/// breaks list, count and scan for fast-path runs (a v1.31.0 deviation); off and
+/// `single` are measurement controls, so an unknown value fails the open rather than
+/// silently picking one.
+fn visibility_mode(mut visibility: VisibilityConfig) -> Result<Option<VisibilityConfig>> {
     match std::env::var(VISIBILITY).as_deref() {
-        Err(_) | Ok("") | Ok("on") => Ok(true),
+        Err(_) | Ok("") | Ok("on") => Ok(Some(visibility)),
+        Ok("single") => {
+            visibility.shared = false;
+            Ok(Some(visibility))
+        }
         Ok("off") => {
             tracing::warn!(
                 "{VISIBILITY}=off: fast-path runs will not appear in list, count or scan"
             );
-            Ok(false)
+            Ok(None)
         }
-        Ok(other) => bail!("{VISIBILITY}={other}: expected `on` or `off`"),
+        Ok(other) => bail!("{VISIBILITY}={other}: expected `on`, `single` or `off`"),
     }
 }
 

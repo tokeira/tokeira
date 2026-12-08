@@ -948,6 +948,11 @@ impl ProjectionSink for DsqlVisibilityStore {
         projection_metrics::record_sink_write_duration(partition_id, sink_started.elapsed());
         Ok(outcome)
     }
+
+    /// Small images share transactions (`dsql_batch.rs`); the rest apply alone.
+    async fn apply_many(&self, records: &[ProjectionRecord]) -> Vec<Result<ApplyOutcome>> {
+        self.apply_shared(records).await
+    }
 }
 
 /// Retain the probe's exact statement and binds for a snapshot reread.
@@ -1119,6 +1124,61 @@ async fn hydrate_component_attributes(
     Ok(())
 }
 
+/// The columns of an `execution_visibility_current` write, in the order every writer
+/// binds them. `upsert_execution_row` and the shared apply (`dsql_batch.rs`) both
+/// write through these three macros, so their rows cannot drift apart.
+macro_rules! execution_row_columns {
+    () => {
+        "namespace_id, archetype_id, run_key, business_id, run_id, authority_epoch, \
+         source_transition_seq, status_keyword, lifecycle_state, start_time, update_time, \
+         close_time, execution_type, task_queue, transition_count, memo_blob, execution_time, \
+         execution_duration, history_length, history_size_bytes, parent_workflow_id, \
+         parent_run_id, root_workflow_id, root_run_id, memo_parts"
+    };
+}
+
+/// What a newer image's write replaces in the stored row. A write without a memo keeps
+/// the stored memo and its parts.
+macro_rules! execution_row_upsert {
+    () => {
+        "ON CONFLICT (namespace_id, archetype_id, run_key) DO UPDATE \
+         SET business_id = EXCLUDED.business_id, \
+             run_id = EXCLUDED.run_id, \
+             authority_epoch = EXCLUDED.authority_epoch, \
+             source_transition_seq = EXCLUDED.source_transition_seq, \
+             status_keyword = EXCLUDED.status_keyword, \
+             lifecycle_state = EXCLUDED.lifecycle_state, \
+             start_time = EXCLUDED.start_time, \
+             update_time = EXCLUDED.update_time, \
+             close_time = EXCLUDED.close_time, \
+             execution_type = EXCLUDED.execution_type, \
+             task_queue = EXCLUDED.task_queue, \
+             transition_count = EXCLUDED.transition_count, \
+             memo_blob = COALESCE(EXCLUDED.memo_blob, execution_visibility_current.memo_blob), \
+             memo_parts = CASE WHEN EXCLUDED.memo_blob IS NULL \
+                 THEN execution_visibility_current.memo_parts ELSE EXCLUDED.memo_parts END, \
+             execution_time = EXCLUDED.execution_time, \
+             execution_duration = EXCLUDED.execution_duration, \
+             history_length = EXCLUDED.history_length, \
+             history_size_bytes = EXCLUDED.history_size_bytes, \
+             parent_workflow_id = EXCLUDED.parent_workflow_id, \
+             parent_run_id = EXCLUDED.parent_run_id, \
+             root_workflow_id = EXCLUDED.root_workflow_id, \
+             root_run_id = EXCLUDED.root_run_id"
+    };
+}
+
+/// The version guard: the write replaces the stored row only when its
+/// `(authority_epoch, source_transition_seq)` is strictly newer.
+macro_rules! execution_row_newer {
+    () => {
+        "(execution_visibility_current.authority_epoch < EXCLUDED.authority_epoch \
+          OR (execution_visibility_current.authority_epoch = EXCLUDED.authority_epoch \
+              AND execution_visibility_current.source_transition_seq \
+                  < EXCLUDED.source_transition_seq))"
+    };
+}
+
 async fn upsert_execution_row(
     connection: &mut PgConnection,
     row: &ExecutionRow,
@@ -1133,67 +1193,15 @@ async fn upsert_execution_row(
     // (reference/DECISION-visibility-dsql-schema.md). The row's version columns are
     // also the search-attribute generation pointer.
     let value = memo.as_deref().map(value_parts::split);
-    let result = sqlx::query(
-        r#"
-        INSERT INTO execution_visibility_current (
-            namespace_id,
-            archetype_id,
-            run_key,
-            business_id,
-            run_id,
-            authority_epoch,
-            source_transition_seq,
-            status_keyword,
-            lifecycle_state,
-            start_time,
-            update_time,
-            close_time,
-            execution_type,
-            task_queue,
-            transition_count,
-            memo_blob,
-            execution_time,
-            execution_duration,
-            history_length,
-            history_size_bytes,
-            parent_workflow_id,
-            parent_run_id,
-            root_workflow_id,
-            root_run_id,
-            memo_parts
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
-        ON CONFLICT (namespace_id, archetype_id, run_key) DO UPDATE
-        SET business_id = EXCLUDED.business_id,
-            run_id = EXCLUDED.run_id,
-            authority_epoch = EXCLUDED.authority_epoch,
-            source_transition_seq = EXCLUDED.source_transition_seq,
-            status_keyword = EXCLUDED.status_keyword,
-            lifecycle_state = EXCLUDED.lifecycle_state,
-            start_time = EXCLUDED.start_time,
-            update_time = EXCLUDED.update_time,
-            close_time = EXCLUDED.close_time,
-            execution_type = EXCLUDED.execution_type,
-            task_queue = EXCLUDED.task_queue,
-            transition_count = EXCLUDED.transition_count,
-            memo_blob = COALESCE(EXCLUDED.memo_blob, execution_visibility_current.memo_blob),
-            memo_parts = CASE WHEN EXCLUDED.memo_blob IS NULL
-                THEN execution_visibility_current.memo_parts ELSE EXCLUDED.memo_parts END,
-            execution_time = EXCLUDED.execution_time,
-            execution_duration = EXCLUDED.execution_duration,
-            history_length = EXCLUDED.history_length,
-            history_size_bytes = EXCLUDED.history_size_bytes,
-            parent_workflow_id = EXCLUDED.parent_workflow_id,
-            parent_run_id = EXCLUDED.parent_run_id,
-            root_workflow_id = EXCLUDED.root_workflow_id,
-            root_run_id = EXCLUDED.root_run_id
-        WHERE (NOT $26 OR execution_visibility_current.memo_parts IS NULL)
-          AND (execution_visibility_current.authority_epoch < EXCLUDED.authority_epoch
-           OR (execution_visibility_current.authority_epoch = EXCLUDED.authority_epoch
-               AND execution_visibility_current.source_transition_seq
-                   < EXCLUDED.source_transition_seq))
-        "#,
-    )
+    let result = sqlx::query(concat!(
+        "INSERT INTO execution_visibility_current (",
+        execution_row_columns!(),
+        ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
+         $17, $18, $19, $20, $21, $22, $23, $24, $25) ",
+        execution_row_upsert!(),
+        " WHERE (NOT $26 OR execution_visibility_current.memo_parts IS NULL) AND ",
+        execution_row_newer!(),
+    ))
     .bind(row.namespace_id.0)
     .bind(i64::from(row.archetype_id.0))
     .bind(row.run_key.0)
@@ -1214,7 +1222,11 @@ async fn upsert_execution_row(
     .bind(row.execution_duration)
     .bind(row.history_length)
     .bind(row.history_size_bytes)
-    .bind(row.parent_workflow_id.as_ref().map(|value| value.0.as_str()))
+    .bind(
+        row.parent_workflow_id
+            .as_ref()
+            .map(|value| value.0.as_str()),
+    )
     .bind(row.parent_run_id.map(|value| value.0))
     .bind(&row.root_workflow_id.0)
     .bind(row.root_run_id.0)
@@ -2202,6 +2214,15 @@ macro_rules! execution_row_select {
 /// The apply's read of a run's stored row, by the table's whole primary key (V050).
 const READ_EXECUTION_ROW_SQL: &str =
     execution_row_select!("namespace_id = $1 AND archetype_id = $2 AND run_key = $3");
+
+// Declared here, after the row macros it uses: `macro_rules!` is in scope only below
+// its definition.
+#[path = "dsql_batch.rs"]
+mod batch;
+
+#[cfg(all(test, feature = "dsql-integration"))]
+#[path = "dsql_batch_tests.rs"]
+mod batch_tests;
 
 async fn get_execution_row(
     permit: &mut DsqlPermit,

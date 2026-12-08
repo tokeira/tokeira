@@ -6401,11 +6401,18 @@ fn workflow_execution_info_from_description(
             .first_run_id
             .map(|run_id| run_id.0.to_string())
             .unwrap_or_default(),
-        memo: tokeira_proto::conversions::common::filtered_memo_from_domain(&value.memo),
-        search_attributes:
-            tokeira_proto::conversions::common::filtered_search_attributes_from_domain(
+        // Describe always carries both messages, possibly empty; only history
+        // events omit them (`service/history/api/describeworkflow/api.go:254-259
+        // @ v1.32.0`). Clients read the search-attribute map without a presence
+        // check (`internal/internal_workflow_client.go:2679 @ go.temporal.io/sdk
+        // v1.44.0`; `tests/advanced_visibility_test.go:2715 @ v1.32.0`), so an
+        // absent message is a client panic, not an empty answer.
+        memo: Some(tokeira_proto::conversions::common::memo_without_nil_from_domain(&value.memo)),
+        search_attributes: Some(
+            tokeira_proto::conversions::common::search_attributes_without_nil_from_domain(
                 &value.search_attributes,
             ),
+        ),
         auto_reset_points: reset_points_to_proto(&value.auto_reset_points),
         most_recent_worker_version_stamp: value.most_recent_worker_version_stamp.as_ref().map(
             |stamp| proto_common::WorkerVersionStamp {
@@ -10085,10 +10092,10 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
         // Feature: v132-lifecycle-fidelity, Property 10: nil-map omission
-        // Describe applies the same snapshot omission as start/continue/child
-        // history (common/payload/payload.go:84-126 @ v1.32.0).
+        // Describe keeps both messages, even when empty or all-nil, and drops
+        // only nil entries (service/history/api/describeworkflow/api.go:254-259 @ v1.32.0).
         #[test]
-        fn describe_omits_all_nil_maps(values in prop::collection::vec(any::<bool>(), 0..20)) {
+        fn describe_keeps_maps_and_drops_nil_entries(values in prop::collection::vec(any::<bool>(), 0..20)) {
             let mut description = description_with_versioning(&VersioningProjectionCase { versioning_info: None, worker_deployment_name: None });
             let mut expected = Vec::new();
             for (index, live) in values.into_iter().enumerate() {
@@ -10099,14 +10106,12 @@ mod tests {
             }
             expected.sort();
             let info = describe_response_to_proto(description).workflow_execution_info.unwrap();
-            prop_assert_eq!(info.memo.is_none(), expected.is_empty());
-            prop_assert_eq!(info.search_attributes.is_none(), expected.is_empty());
-            if let (Some(memo), Some(search)) = (info.memo, info.search_attributes) {
-                let mut memo_keys = memo.fields.keys().cloned().collect::<Vec<_>>(); memo_keys.sort();
-                let mut search_keys = search.indexed_fields.keys().cloned().collect::<Vec<_>>(); search_keys.sort();
-                prop_assert_eq!(&memo_keys, &expected);
-                prop_assert_eq!(&search_keys, &expected);
-            }
+            let memo = info.memo.expect("describe always carries a memo message");
+            let search = info.search_attributes.expect("describe always carries a search-attribute message");
+            let mut memo_keys = memo.fields.keys().cloned().collect::<Vec<_>>(); memo_keys.sort();
+            let mut search_keys = search.indexed_fields.keys().cloned().collect::<Vec<_>>(); search_keys.sort();
+            prop_assert_eq!(&memo_keys, &expected);
+            prop_assert_eq!(&search_keys, &expected);
         }
     }
 

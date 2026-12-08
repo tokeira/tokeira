@@ -195,15 +195,17 @@ proptest! {
         prop_assert_eq!(info.history_length, edge.history_length);
         prop_assert_eq!(info.history_size_bytes, edge.history_size_bytes);
         prop_assert_eq!(info.state_transition_count, edge.state_transition_count);
-        // Describe omits nil entries and absent maps (common/payload/payload.go:84-126 @ v1.32.0).
+        // Describe always carries both messages and drops only nil entries
+        // (service/history/api/describeworkflow/api.go:254-259 @ v1.32.0).
         let memo_count = edge.memo.0.values()
             .filter(|payload| !matches!(payload.data.as_slice(), b"" | b"null" | b"[]"))
             .count();
-        prop_assert_eq!(info.memo.is_some(), memo_count > 0);
-        prop_assert_eq!(info.memo.map_or(0, |memo| memo.fields.len()), memo_count);
+        prop_assert_eq!(info.memo.expect("memo").fields.len(), memo_count);
         // This generator emits non-nil search values, including non-empty lists.
-        prop_assert_eq!(info.search_attributes.is_some(), !edge.search_attributes.0.is_empty());
-        prop_assert_eq!(info.search_attributes.map_or(0, |attributes| attributes.indexed_fields.len()), edge.search_attributes.0.len());
+        prop_assert_eq!(
+            info.search_attributes.expect("search attributes").indexed_fields.len(),
+            edge.search_attributes.0.len()
+        );
     }
 
     #[test]

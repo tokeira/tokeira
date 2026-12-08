@@ -135,9 +135,13 @@ from the reapplied signals.
 
 **A5. Nil maps (Req 6).** `crates/tokeira-proto/src/conversions/common.rs`
 `is_temporal_nil_payload` matches `isNilPayload` (`payload.go:88-93`): nil data, or
-data `null` / `[]`, regardless of encoding. `translate/history_serializer.rs` and
-describe emit `memo`/`search_attributes` as `None` when the filtered map is empty, for
-start, continue-as-new, and child-start events.
+data `null` / `[]`, regardless of encoding. `translate/history_serializer.rs` emits
+`memo`/`search_attributes` as `None` when the filtered map is empty, for the start,
+continue-as-new, and child-start events (`filtered_memo_from_domain`,
+`filtered_search_attributes_from_domain`). Describe always emits both messages with
+nil entries dropped (`memo_without_nil_from_domain`,
+`search_attributes_without_nil_from_domain`), because `1.32.0` sets them
+unconditionally (`describeworkflow/api.go:254-259`).
 
 **A6. Update callbacks precondition (Req 7).** `update_request_to_edge` rejects
 `completion_callbacks` without `request_id` with the exact `update.go:390-395`
@@ -327,11 +331,12 @@ is absent.
 
 ### Property 10: Nil-map omission
 
-*For any* memo or search-attribute map, the emitted message is absent when every value
-is nil under `isNilPayload`, present without the nil keys otherwise, on every
-event kind and on describe.
+*For any* memo or search-attribute map, on the start, continue-as-new and child-start
+history events the emitted message is absent when every value is nil under
+`isNilPayload`, and present without the nil keys otherwise. On describe the message is
+always present, without the nil keys.
 
-**Validates: Requirements 6.1, 6.2, 6.3, 6.4, 6.5**
+**Validates: Requirements 6.1, 6.2, 6.3, 6.4, 6.5, 6.6**
 
 ### Property 11: Callback precondition
 

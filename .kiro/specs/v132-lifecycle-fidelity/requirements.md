@@ -102,7 +102,9 @@ actions live in the runtime, not the kernel), the design says so explicitly.
 - Update admission enforces the Total_Updates_Limit; update-with-start re-executes
   once on a Closing_Abort; the running-workflow start leg carries a
   Started_Event_Ref_Link; `UpdateWorkflowExecutionResponse.link` is populated.
-- All-nil memo and search-attribute maps are omitted, not emitted empty.
+- All-nil memo and search-attribute maps are omitted from the start, continue-as-new
+  and child-start history events. `DescribeWorkflowExecution` always carries both
+  messages, possibly empty, with nil entries dropped.
 - `PauseWorkflowExecution` is gated exactly as `1.32.0` stock; when enabled through
   the Override_Bridge, the pause suite passes.
 - Schedules: Manual_Actions bypass pause, remaining-actions, and catchup; paused
@@ -209,7 +211,8 @@ Sanctioned exceptions, each returning exactly what `1.32.0` returns:
 | `WorkflowExtendedInfo.request_id_infos[signal request id]` | present only with the Backlinks_Override on | populate iff the override is on |
 | `WorkflowExtendedInfo.reset_run_id` | set on the base run by a reset | populate |
 | `WorkflowExecutionInfo.versioning_info.versioning_override` deprecated `behavior`, `pinned_version` | populated alongside `pinned` (`common/worker_versioning/worker_versioning.go:1141`) | populate (rule owned by D4) |
-| `WorkflowExecutionStartedEventAttributes.memo` / `.search_attributes`, `DescribeWorkflowExecution` memo / search attributes | absent when every value is nil (`historybuilder/event_factory.go:73-74, 498-499, 872-873`; `common/payload/payload.go:97-131`) | omit |
+| `WorkflowExecutionStartedEventAttributes.memo` / `.search_attributes`, and the same fields on the continue-as-new and child-start events | absent when every value is nil (`historybuilder/event_factory.go:73-74, 498-499, 872-873`; `common/payload/payload.go:97-131`) | omit |
+| `DescribeWorkflowExecutionResponse.workflow_execution_info.memo` / `.search_attributes` | always present, possibly empty (`describeworkflow/api.go:254-259`) | keep present; drop nil entries |
 | `ScheduleListEntry.info.recent_actions`, `.future_action_times` | last 5 / first 5 (`scheduler/workflow.go:207-209, 1218`) | cap |
 | `DescribeScheduleResponse.schedule.policies.catchup_window` | resolved Catchup_Window (`scheduler.go:718-720`) | resolve |
 | `DescribeScheduleResponse.info.state_size_bytes` | positive approximate size (`scheduler.go:745`) | populate |
@@ -367,8 +370,8 @@ be describable when backlinks are enabled, so that `1.32.0` link semantics hold.
 ### Requirement 6: Nil memo and search-attribute omission
 
 **User Story:** As an SDK user, I want a memo or search-attribute map whose values are
-all nil to be absent from history and describe responses, so that clients see what
-`1.32.0` emits.
+all nil to be absent from history events, and describe to carry both maps every time,
+so that clients see what `1.32.0` emits.
 
 #### Acceptance Criteria
 
@@ -380,10 +383,14 @@ all nil to be absent from history and describe responses, so that clients see wh
    (`:130`).
 3. WHEN a memo or search-attribute map mixes nil and non-nil values, THE nil keys
    SHALL be dropped and the message SHALL be present (`:72-75, 247`).
-4. THE same rule SHALL apply to continue-as-new and child-start events
-   (`event_factory.go:498-499, 872-873`) and to `DescribeWorkflowExecution`.
+4. THE same rule SHALL apply to the continue-as-new and child-start events
+   (`event_factory.go:498-499, 872-873`). No other response takes this omission.
 5. THE nil predicate SHALL match `isNilPayload` (`payload.go:88-93`): a nil payload, a
    payload with nil data, or data equal to `null` or `[]`, regardless of encoding.
+6. WHEN `DescribeWorkflowExecution` answers, THE `workflow_execution_info.memo` and
+   `.search_attributes` SHALL both be present, possibly empty, with nil entries
+   dropped (`describeworkflow/api.go:254-259 @ v1.32.0`). Clients read these maps
+   without a presence check (`tests/advanced_visibility_test.go:2715`).
 
 ### Requirement 7: Update completion callbacks, stock posture
 

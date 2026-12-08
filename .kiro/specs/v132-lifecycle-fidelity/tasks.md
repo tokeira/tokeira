@@ -60,11 +60,12 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - _Requirements: 4.1, 4.2, 5.1–5.7_
   - [x] 1.13 Nil-map omission and predicate alignment
     - `is_temporal_nil_payload` per `isNilPayload`; `None` for empty filtered maps on
-      start, continue-as-new, child-start events and describe.
-    - _Requirements: 6.1, 6.2, 6.3, 6.4, 6.5_
+      the start, continue-as-new and child-start events; describe always carries
+      both messages with nil entries dropped.
+    - _Requirements: 6.1, 6.2, 6.3, 6.4, 6.5, 6.6_
   - [x] 1.14 Property test: Property 10 — nil-map omission
     - Tag: `… Property 10: nil-map omission`
-    - _Requirements: 6.1–6.5_
+    - _Requirements: 6.1–6.6_
   - [x] 1.15 Update callbacks precondition
     - Exact `INVALID_ARGUMENT` message; callbacks otherwise ignored; reassign the SDK
       dedup leaf to D5 in the findings owner table.
@@ -252,3 +253,16 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   snapshot boundary, alongside admitted/pending ids. This preserves correctness
   after legacy completions and cold replay without a second kernel state change;
   the tradeoff is a history scan for each new update id.
+
+### Phase B gate and review corrections — 2026-12-08
+
+- Describe keeps `memo` and `search_attributes`. `1.32.0` sets both messages on
+  every `DescribeWorkflowExecution` response
+  (`service/history/api/describeworkflow/api.go:254-259 @ v1.32.0`); only the
+  start, continue-as-new and child-start events omit an all-nil map. Clients read
+  the describe maps without a presence check: the corpus at
+  `tests/advanced_visibility_test.go:2715` and the Go SDK at
+  `internal/internal_workflow_client.go:2679` (`go.temporal.io/sdk` v1.44.0, reached
+  from `TestWFTFailureReportedProblemsTestSuite`) both panicked on an absent
+  message. Requirement 6.4 now covers history events only, Requirement 6.6 states
+  the describe rule, and Property 10 checks both shapes.

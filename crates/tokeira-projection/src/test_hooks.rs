@@ -381,6 +381,63 @@ impl<S: ProjectionSink> ProjectionSink for HookedVisibility<S> {
             )
             .await
     }
+
+    /// One operation for the whole call, over every image's run, namespace and
+    /// partition: the DSQL store answers the call in transactions its images
+    /// share, so a fault at this boundary fails every image in it.
+    async fn apply_many(&self, records: &[ProjectionRecord]) -> Vec<Result<ApplyOutcome>> {
+        let resources = records
+            .iter()
+            .flat_map(|record| {
+                [
+                    ResourceKey::Run(record.run_key),
+                    ResourceKey::Namespace(record.context.namespace_id),
+                    named("projection-partition", record.partition_id.to_string()),
+                ]
+            })
+            .collect();
+        let call = match self.boundary.call(
+            "ProjectionSink",
+            "apply_many",
+            StoreAccess::Write(vec![WriteDomain::Projections]),
+            resources,
+        ) {
+            Ok(call) => call,
+            Err(error) => return failed_each(records, &error),
+        };
+        match self
+            .boundary
+            .invoke(
+                call,
+                async { Ok(self.inner.apply_many(records).await) },
+                |outcomes| {
+                    completion(
+                        if outcomes
+                            .iter()
+                            .any(|outcome| matches!(outcome, Ok(ApplyOutcome::Advanced)))
+                        {
+                            StoreOutcome::Applied
+                        } else {
+                            StoreOutcome::Duplicate
+                        },
+                    )
+                },
+                backend_fault,
+            )
+            .await
+        {
+            Ok(outcomes) => outcomes,
+            Err(error) => failed_each(records, &error),
+        }
+    }
+}
+
+/// `error` as every record's answer, for a failure of the call as a whole.
+fn failed_each(records: &[ProjectionRecord], error: &anyhow::Error) -> Vec<Result<ApplyOutcome>> {
+    records
+        .iter()
+        .map(|_| Err(anyhow::anyhow!("{error:#}")))
+        .collect()
 }
 #[cfg(test)]
 mod tests;

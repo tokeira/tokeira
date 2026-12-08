@@ -2599,8 +2599,23 @@ impl BasicKernel {
                         last_failure: activity.last_failure.clone(),
                     },
                 )
+            } else if let Some(started_event_id) = activity.started_event_id {
+                started_event_id
+            } else if matches!(req.resolution, ActivityResolution::TimedOut { .. }) {
+                // Only a timeout ends an attempt no worker started, and its
+                // event carries the empty started event ID
+                // (service/history/timer_queue_active_task_executor.go:350-356
+                // @ v1.31.0).
+                0
             } else {
-                activity.started_event_id.unwrap_or(0)
+                // A worker's response reaches this transition only after the
+                // check that its attempt started, made against this same state
+                // (service/history/api/activity_util.go:58-67 @ v1.31.0). An
+                // unstarted attempt here is a caller's fault, never an event
+                // with an empty started event ID.
+                return Err(Reject::ActivityResponseBeforeStart(
+                    activity.activity_id.clone(),
+                ));
             };
         match req.resolution {
             ActivityResolution::Completed { result } => {
@@ -9294,6 +9309,11 @@ pub enum Reject {
     /// in the open set.
     #[error("unknown activity: {0}")]
     UnknownActivity(String),
+    /// A worker's completion, failure or cancellation was applied to an
+    /// attempt that no worker started. The runtime checks the start against
+    /// the same state first, so this is an internal fault.
+    #[error("activity response applied before the attempt started: {0}")]
+    ActivityResponseBeforeStart(String),
     /// A prevalidated activity-options request is internally inconsistent.
     ///
     /// Public field validation belongs at the edge; this protects the pure

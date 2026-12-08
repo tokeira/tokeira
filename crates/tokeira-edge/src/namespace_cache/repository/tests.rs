@@ -1,7 +1,7 @@
 //! Admission staleness is bounded; management reads always observe persistence.
 
 use super::*;
-use crate::store_hooks::HookedControlPlane;
+use crate::{namespace_cache::NamespaceState, store_hooks::HookedControlPlane};
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
@@ -88,7 +88,7 @@ async fn repository_cache_refreshes_updates_renames_and_removals() -> Result<()>
     assert_eq!(second.get("shared").await?, Some(updated.clone()));
     let mut renamed = updated;
     renamed.name = "shared-deleted".into();
-    renamed.deleted = true;
+    renamed.state = NamespaceState::Deleted;
     let renamed = first.replace(renamed, 2).await?;
     second.refresh_once().await?;
     assert!(second.get("shared").await?.is_none());
@@ -112,7 +112,7 @@ async fn default_creation_never_overwrites_an_existing_record() -> Result<()> {
     let second = RepositoryBackedNamespaceCache::new(repository.clone());
     let original = ResolvedNamespace {
         description: "keep this".into(),
-        deleted: true,
+        state: NamespaceState::Deleted,
         ..ResolvedNamespace::default()
     };
     first.ensure_namespace(original).await?;

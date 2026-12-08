@@ -1043,7 +1043,9 @@ mod tests {
             prop_assert_eq!(fields.fields_size, fields_size);
             let set: BTreeMap<String, tokeira_kernel::PayloadSize> = upserted
                 .iter()
-                .filter(|(_, payload)| payload.data != b"null")
+                // Empty, `null` and `[]` data all remove the key
+                // (common/payload/payload.go:84-94 @ v1.32.0).
+                .filter(|(_, payload)| !matches!(payload.data.as_slice(), b"" | b"null" | b"[]"))
                 .map(|(key, payload)| (key.clone(), tokeira_kernel::PayloadSize {
                     data: payload.data.len(),
                     encoded: payload.encoded_len(),

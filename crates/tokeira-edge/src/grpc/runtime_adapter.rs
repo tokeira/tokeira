@@ -7,15 +7,14 @@ use tokeira_kernel::{
     TerminateRequest, WorkflowTaskCompletedRequest,
 };
 use tokeira_runtime::{
-    ActivityTokenResolutionError, CreateDeployment, CreateVersion, DeleteDeployment, DeleteVersion,
-    DeleteWorkflowRequest, DeploymentPage, DeploymentRegistry, DeploymentView, DescribeVersion,
-    ListDeployments, MultiOperationResult, PendingUpdateTransport, QueryResult,
-    RegisterPolledDeployment, RegistryError, ResetWorkflowResult, SetCurrent, SetCurrentOutcome,
-    SetManager, SetManagerOutcome, SetRamping, SetRampingOutcome, SignalWithStartResult,
-    StartWorkflowResult, StartedActivityTask, TaskQueueVersioningView, TokeiraRuntime,
-    UpdateActivitiesOptionsRequest, UpdateComputeConfig, UpdateLifecycleSnapshot, UpdateMetadata,
-    UpdateTransportResolution, UpdateWaitPolicy, ValidateComputeConfig, VersionMetadataView,
-    VersionView, WorkflowDeletion,
+    CreateDeployment, CreateVersion, DeleteDeployment, DeleteVersion, DeleteWorkflowRequest,
+    DeploymentPage, DeploymentRegistry, DeploymentView, DescribeVersion, ListDeployments,
+    MultiOperationResult, PendingUpdateTransport, QueryResult, RegisterPolledDeployment,
+    RegistryError, ResetWorkflowResult, SetCurrent, SetCurrentOutcome, SetManager,
+    SetManagerOutcome, SetRamping, SetRampingOutcome, SignalWithStartResult, StartWorkflowResult,
+    StartedActivityTask, TaskQueueVersioningView, TokeiraRuntime, UpdateActivitiesOptionsRequest,
+    UpdateComputeConfig, UpdateLifecycleSnapshot, UpdateMetadata, UpdateTransportResolution,
+    UpdateWaitPolicy, ValidateComputeConfig, VersionMetadataView, VersionView, WorkflowDeletion,
 };
 use tokeira_storage::{
     CommitResult, ConflictToken, DeploymentKey, DeploymentTaskQueueType, RunRepository,
@@ -557,17 +556,7 @@ where
         commit_result_to_outcome(result)
     }
 
-    async fn resolve_activity_token(
-        &self,
-        run_key: RunKey,
-        activity_id: &str,
-    ) -> std::result::Result<ActivityTaskToken, ActivityTokenResolutionError> {
-        self.runtime
-            .resolve_activity_token(run_key, activity_id)
-            .await
-    }
-
-    async fn complete_unstarted_activity_by_id(
+    async fn complete_activity_task_by_id(
         &self,
         run_key: RunKey,
         activity_id: &str,
@@ -577,9 +566,57 @@ where
     ) -> Result<WorkflowMutationOutcome> {
         let commit = self
             .runtime
-            .complete_unstarted_activity_by_id(run_key, activity_id, result, identity, request)
+            .complete_activity_task_by_id(run_key, activity_id, result, identity, request)
             .await?;
         commit_result_to_outcome(commit)
+    }
+
+    async fn fail_activity_task_by_id(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+        failure: Payload,
+        failure_classification: tokeira_runtime::retry::ActivityFailure,
+        identity: Option<tokeira_types::WorkerIdentity>,
+        request: RequestContext,
+    ) -> Result<()> {
+        self.runtime
+            .fail_activity_task_by_id(
+                run_key,
+                activity_id,
+                failure,
+                failure_classification,
+                identity,
+                request,
+            )
+            .await
+    }
+
+    async fn cancel_activity_task_by_id(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+        details: Option<Payloads>,
+        identity: Option<tokeira_types::WorkerIdentity>,
+        request: RequestContext,
+    ) -> Result<WorkflowMutationOutcome> {
+        let commit = self
+            .runtime
+            .cancel_activity_task_by_id(run_key, activity_id, details, identity, request)
+            .await?;
+        commit_result_to_outcome(commit)
+    }
+
+    async fn record_activity_heartbeat_by_id(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+        details: Option<Payloads>,
+        identity: Option<tokeira_types::WorkerIdentity>,
+    ) -> Result<tokeira_runtime::ActivityHeartbeatOutcome> {
+        self.runtime
+            .record_activity_heartbeat_by_id(run_key, activity_id, details, identity)
+            .await
     }
 
     async fn update_activity_options(

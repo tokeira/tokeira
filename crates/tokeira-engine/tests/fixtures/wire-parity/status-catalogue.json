@@ -1,22 +1,22 @@
 {
   "cases": {
-    "deprecate_namespace_unimplemented": {
+    "describe_deployment_unimplemented": {
       "host-listener": {
         "code": 12,
         "details_base64": "",
-        "message": "deprecate_namespace",
+        "message": "Deployments are deprecated and no longer supported, use Worker Deployments instead",
         "metadata": {}
       },
       "in-process": {
         "code": 12,
         "details_base64": "",
-        "message": "deprecate_namespace",
+        "message": "Deployments are deprecated and no longer supported, use Worker Deployments instead",
         "metadata": {}
       },
       "public-listener": {
         "code": 12,
         "details_base64": "",
-        "message": "deprecate_namespace",
+        "message": "Deployments are deprecated and no longer supported, use Worker Deployments instead",
         "metadata": {
           "access-control-allow-origin": "*",
           "access-control-expose-headers": "*",
@@ -147,20 +147,20 @@
     "register_namespace_duplicate": {
       "host-listener": {
         "code": 6,
-        "details_base64": "",
-        "message": "default",
+        "details_base64": "CAYSIk5hbWVzcGFjZSAiZGVmYXVsdCIgYWxyZWFkeSBleGlzdHMaUApOdHlwZS5nb29nbGVhcGlzLmNvbS90ZW1wb3JhbC5hcGkuZXJyb3JkZXRhaWxzLnYxLk5hbWVzcGFjZUFscmVhZHlFeGlzdHNGYWlsdXJl",
+        "message": "Namespace \"default\" already exists",
         "metadata": {}
       },
       "in-process": {
         "code": 6,
-        "details_base64": "",
-        "message": "default",
+        "details_base64": "CAYSIk5hbWVzcGFjZSAiZGVmYXVsdCIgYWxyZWFkeSBleGlzdHMaUApOdHlwZS5nb29nbGVhcGlzLmNvbS90ZW1wb3JhbC5hcGkuZXJyb3JkZXRhaWxzLnYxLk5hbWVzcGFjZUFscmVhZHlFeGlzdHNGYWlsdXJl",
+        "message": "Namespace \"default\" already exists",
         "metadata": {}
       },
       "public-listener": {
         "code": 6,
-        "details_base64": "",
-        "message": "default",
+        "details_base64": "CAYSIk5hbWVzcGFjZSAiZGVmYXVsdCIgYWxyZWFkeSBleGlzdHMaUApOdHlwZS5nb29nbGVhcGlzLmNvbS90ZW1wb3JhbC5hcGkuZXJyb3JkZXRhaWxzLnYxLk5hbWVzcGFjZUFscmVhZHlFeGlzdHNGYWlsdXJl",
+        "message": "Namespace \"default\" already exists",
         "metadata": {
           "access-control-allow-origin": "*",
           "access-control-expose-headers": "*",

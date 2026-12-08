@@ -242,16 +242,7 @@ where
         command: Command,
         successor_plan: Option<SuccessorPlan>,
     ) -> Result<CommitResult> {
-        {
-            let owner = self.shard_owner.read().expect("shard_owner lock poisoned");
-            if owner.epoch_of(shard_id).is_none() {
-                runtime_metrics::record_not_shard_owner(
-                    NotShardOwnerOperationLabel::SubmitForOwnedShard,
-                );
-                mark_error_biased_sample(ErrorBiasedSamplingReason::NotShardOwner);
-                return Err(NotShardOwner::local(shard_id, ShardEpoch::ZERO).into());
-            }
-        }
+        self.ensure_home_recorded(shard_id)?;
         let lane = self.pick_lane(run_key);
         let lane_id = lane_index_for_run_key(run_key, self.lanes.len());
         let started = std::time::Instant::now();
@@ -261,6 +252,45 @@ where
         runtime_metrics::record_lane_submit_duration(lane_id, started.elapsed());
         self.handle_post_commit(run_key, &result);
         Ok(result)
+    }
+
+    /// Submit a worker's activity response under owned-home admission. The
+    /// lane applies it only while the token's attempt is the activity's
+    /// current, started attempt in the state the response changes.
+    pub(super) async fn submit_activity_response(
+        &self,
+        token: &tokeira_types::ActivityTaskToken,
+        shard_id: ShardId,
+        request: tokeira_kernel::ActivityResolvedRequest,
+    ) -> Result<CommitResult> {
+        self.ensure_home_recorded(shard_id)?;
+        let run_key = token.run_key;
+        let lane = self.pick_lane(run_key);
+        let lane_id = lane_index_for_run_key(run_key, self.lanes.len());
+        let started = std::time::Instant::now();
+        let result = lane
+            .submit_activity_response(
+                run_key,
+                request,
+                super::activity::ActivityResponseCheck::new(token),
+            )
+            .await?;
+        runtime_metrics::record_lane_submit_duration(lane_id, started.elapsed());
+        self.handle_post_commit(run_key, &result);
+        Ok(result)
+    }
+
+    /// Refuse a submission for a home this node has no recorded ownership of.
+    fn ensure_home_recorded(&self, shard_id: ShardId) -> Result<()> {
+        let owner = self.shard_owner.read().expect("shard_owner lock poisoned");
+        if owner.epoch_of(shard_id).is_none() {
+            runtime_metrics::record_not_shard_owner(
+                NotShardOwnerOperationLabel::SubmitForOwnedShard,
+            );
+            mark_error_biased_sample(ErrorBiasedSamplingReason::NotShardOwner);
+            return Err(NotShardOwner::local(shard_id, ShardEpoch::ZERO).into());
+        }
+        Ok(())
     }
 
     /// Reconcile runtime-local tracking state after a successful commit.

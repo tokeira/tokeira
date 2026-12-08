@@ -479,7 +479,26 @@ impl LaneHandle {
             Command::ActivityResolved(request),
             reply,
         );
-        message.activity_timeout = Some(check);
+        message.activity_check = Some(ActivityCheck::Timeout(check));
+        self.send(message, received).await
+    }
+
+    /// Apply a worker's activity response only to the attempt it answers. The
+    /// lane checks the attempt against each state the response would change.
+    pub(crate) async fn submit_activity_response(
+        &self,
+        run_key: RunKey,
+        request: tokeira_kernel::ActivityResolvedRequest,
+        check: crate::runtime::activity::ActivityResponseCheck,
+    ) -> Result<CommitResult> {
+        let (reply, received) = oneshot::channel();
+        let mut message = LaneMessage::new(
+            self.lane_id,
+            run_key,
+            Command::ActivityResolved(request),
+            reply,
+        );
+        message.activity_check = Some(ActivityCheck::Response(check));
         self.send(message, received).await
     }
 
@@ -648,8 +667,18 @@ struct LaneMessage {
     replacement_reply: Option<oneshot::Sender<Option<Box<tokeira_kernel::WorkflowState>>>>,
     outbound: Option<OutboundSubmission>,
     observed: Option<ObservedSubmission>,
-    activity_timeout: Option<crate::activity_timeout::ActivityTimeoutCheck>,
+    activity_check: Option<ActivityCheck>,
     workflow_start: Option<crate::runtime::workflow_task::WorkflowStartCheck>,
+}
+
+/// What an activity resolution claims about its activity. The lane checks the
+/// claim against every image it computes the resolution from.
+#[derive(Clone, Debug)]
+pub(crate) enum ActivityCheck {
+    /// A scanner's timeout observation.
+    Timeout(crate::activity_timeout::ActivityTimeoutCheck),
+    /// The attempt a worker's response answers.
+    Response(crate::runtime::activity::ActivityResponseCheck),
 }
 
 impl LaneMessage {
@@ -678,7 +707,7 @@ impl LaneMessage {
             replacement_reply: None,
             outbound: None,
             observed: None,
-            activity_timeout: None,
+            activity_check: None,
             workflow_start: None,
         }
     }
@@ -1470,7 +1499,7 @@ async fn run_activation_with_cache<K, R, P, C>(
                 message.replacement.as_deref(),
                 message.outbound.as_ref(),
                 message.observed.as_ref(),
-                message.activity_timeout.as_ref(),
+                message.activity_check.as_ref(),
                 message.workflow_start.as_ref(),
                 &mut successor_effect,
                 config.max_occ_retries,
@@ -2071,7 +2100,7 @@ async fn handle_message_with_successor<K, R, C>(
     successor_plan: Option<&SuccessorPlan>,
     outbound: Option<&OutboundSubmission>,
     observed: Option<&ObservedSubmission>,
-    activity_timeout: Option<&crate::activity_timeout::ActivityTimeoutCheck>,
+    activity_check: Option<&ActivityCheck>,
     workflow_start: Option<&crate::runtime::workflow_task::WorkflowStartCheck>,
     successor_effect: &mut Option<SuccessorEffect>,
     max_retries: u32,
@@ -2101,7 +2130,7 @@ where
         None,
         outbound,
         observed,
-        activity_timeout,
+        activity_check,
         workflow_start,
         successor_effect,
         max_retries,
@@ -2362,7 +2391,7 @@ async fn handle_message_with_replacement<K, R, C>(
     replacement: Option<&Command>,
     outbound: Option<&OutboundSubmission>,
     observed: Option<&ObservedSubmission>,
-    activity_timeout: Option<&crate::activity_timeout::ActivityTimeoutCheck>,
+    activity_check: Option<&ActivityCheck>,
     workflow_start: Option<&crate::runtime::workflow_task::WorkflowStartCheck>,
     successor_effect: &mut Option<SuccessorEffect>,
     max_retries: u32,
@@ -2402,13 +2431,17 @@ where
             transition_seq = tracing::field::Empty,
         );
         cache.synchronize_generation(shard_owner);
+        // Whether this turn's image came from the cache, not from the store.
+        let mut cached = true;
         let mut loaded = match cache.get(run_key) {
             Some(loaded)
-                if activity_timeout.is_none_or(|check| !check.predates_observation(&loaded)) =>
+                if !matches!(activity_check, Some(ActivityCheck::Timeout(check))
+                    if check.predates_observation(&loaded)) =>
             {
                 loaded
             }
             _ => {
+                cached = false;
                 let loaded = tokeira_storage::read_probe::scope(
                     "execution-owner/lane-cache-or-retry",
                     repo.load_run(run_key),
@@ -2485,6 +2518,7 @@ where
         // Refresh after admission, before applying the kernel: stale state can
         // otherwise return a false no-op or rejection without any OCC check.
         if cache.synchronize_generation(shard_owner) {
+            cached = false;
             loaded = tokeira_storage::read_probe::scope(
                 "execution-owner/lane-cache-or-retry",
                 repo.load_run(run_key),
@@ -2505,7 +2539,7 @@ where
                 }));
             }
         }
-        if let Some(check) = activity_timeout
+        if let Some(ActivityCheck::Timeout(check)) = activity_check
             && let Err(error) = check.validate(&loaded)
         {
             // This rejected image may itself have been superseded. Evict it
@@ -2513,6 +2547,22 @@ where
             // the transition sequence; OCC conflicts reload and revalidate.
             cache.evict(run_key);
             return Err(error.into());
+        }
+        if let Some(ActivityCheck::Response(check)) = activity_check
+            && check.validate(&loaded).is_err()
+        {
+            // Activity starts and retries commit outside the lane, so a cached
+            // image may predate the attempt this response answers. Only the
+            // stored state refuses a response. A check that passes is fenced by
+            // the transition sequence; an OCC conflict reloads and rechecks.
+            cached = false;
+            loaded = tokeira_storage::read_probe::scope(
+                "execution-owner/lane-cache-or-retry",
+                repo.load_run(run_key),
+            )
+            .await?;
+            cache.insert(run_key, loaded.clone());
+            check.validate(&loaded)?;
         }
         if let Some(check) = workflow_start {
             // Re-derive decisions synchronously from this image, including after
@@ -2529,14 +2579,26 @@ where
         // to; resolving an already recorded one does not. Keep the image only
         // while recording is on, so the usual commit takes no extra state copy.
         let backlink_previous = crate::signal_backlinks::enabled().then(|| loaded.clone());
-        let mut transition = apply_attempt(
+        let mut transition = match apply_attempt(
             kernel,
             loaded,
             &command,
             update_registry,
             run_key,
             &transition_span,
-        )?;
+        ) {
+            Ok(transition) => transition,
+            // A refusal writes nothing, so no sequence check tells a cached
+            // image from the stored state. A response refused on a cached image
+            // is judged again on the stored state, where the attempt check
+            // comes first, as it does under v1.31.0's workflow lock
+            // (service/history/api/respondactivitytaskcanceled/api.go:81-88 @ v1.31.0).
+            Err(_) if cached && matches!(activity_check, Some(ActivityCheck::Response(_))) => {
+                cache.evict(run_key);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         // The backlinks join the transition before its fenced commit: they are
         // part of the run's image, never a side map.
         crate::signal_backlinks::record(
@@ -6514,5 +6576,140 @@ mod tests {
             Some(crate::broker::WorkflowPollResult::Queued(task, _)) => assert_eq!(task, next),
             other => panic!("expected the queue's next task, got {other:?}"),
         }
+    }
+
+    fn running_activity(attempt: u32) -> tokeira_kernel::ActivityState {
+        let scheduled_at = OffsetDateTime::now_utc();
+        tokeira_kernel::ActivityState {
+            last_attempt_complete_time: None,
+            cancel_requested: false,
+            activity_reset: false,
+            reset_heartbeats: false,
+            started_identity: None,
+            retry_last_worker_identity: None,
+            activity_id: "activity-1".into(),
+            activity_type: "activity-type".into(),
+            schedule_event_id: 7,
+            task_queue: TaskQueueName("activity-q".into()),
+            deployment: None,
+            build_id: None,
+            retired_input: Default::default(),
+            retired_header: Default::default(),
+            last_failure: None,
+            heartbeat_details: None,
+            attempt,
+            retry_policy: None,
+            schedule_to_close_timeout: None,
+            schedule_to_start_timeout: None,
+            start_to_close_timeout: None,
+            heartbeat_timeout: None,
+            scheduled_at,
+            current_attempt_scheduled_at: Some(scheduled_at),
+            started_at: Some(scheduled_at),
+            started_event_id: Some(8),
+            pause_info: None,
+            stamp: 0,
+            priority: None,
+            last_heartbeat_at: None,
+        }
+    }
+
+    // A worker's response waits in its run's lane behind a command in flight
+    // while a retry commits outside the lane. The lane checks the response's
+    // attempt against the state it would change, so the response is refused
+    // and the retry stands
+    // (service/history/api/respondactivitytaskcompleted/api.go:84-86 @ v1.31.0).
+    #[tokio::test]
+    async fn a_response_held_in_its_lane_while_a_retry_commits_is_refused() {
+        let run_key = RunKey::new();
+        let mut state = sample_state(run_key);
+        let activity = running_activity(1);
+        state
+            .activities
+            .insert(activity.activity_id.clone(), activity.clone());
+        // The command in flight loses its first commit to the retry, as a
+        // store does for a write that expects an earlier sequence.
+        let repo = MockRepo::new(
+            LoadedRun::Existing(state.clone()),
+            vec![CommitBehavior::Conflict, CommitBehavior::Applied],
+        );
+        let (commit_held, release_commit) = repo.hold_next_commit().await;
+        let kernel = MockKernel::new(SmallVec::new());
+        let lane = spawn_test_lane(kernel.clone(), repo.clone());
+
+        let in_flight = enqueue_signal(&lane, run_key, "in-flight");
+        commit_held.await.unwrap();
+
+        // The response's token names the running first attempt, which the
+        // lane's cached image still shows.
+        let (reply_tx, response) = oneshot::channel();
+        let mut message = LaneMessage::new(
+            0,
+            run_key,
+            Command::ActivityResolved(tokeira_kernel::ActivityResolvedRequest {
+                activity_id: activity.activity_id.clone(),
+                resolution: tokeira_kernel::ActivityResolution::Completed {
+                    result: Payloads::default(),
+                },
+                worker_identity: None,
+                request: RequestContext::unattributed(OffsetDateTime::now_utc()),
+                now: OffsetDateTime::now_utc(),
+            }),
+            reply_tx,
+        );
+        message.activity_check = Some(ActivityCheck::Response(
+            crate::runtime::activity::ActivityResponseCheck::new(
+                &tokeira_types::ActivityTaskToken {
+                    run_key,
+                    activity_id: activity.activity_id.clone(),
+                    schedule_event_id: activity.schedule_event_id,
+                    attempt: 1,
+                    shard_epoch: ShardEpoch::ZERO,
+                },
+            ),
+        ));
+        lane.try_enqueue(message).unwrap();
+        assert_eq!(lane.queued_depth(), 1);
+
+        // The retry: the second attempt, which no worker has started.
+        let mut retried = state.clone();
+        retried.transition_seq = state.transition_seq.next();
+        let next = retried
+            .activities
+            .get_mut(&activity.activity_id)
+            .expect("activity");
+        next.attempt = 2;
+        next.started_at = None;
+        next.started_event_id = None;
+        let retried_activity = next.clone();
+        repo.state.lock().await.loaded = LoadedRun::Existing(retried);
+
+        release_commit.send(()).unwrap();
+        assert!(matches!(
+            in_flight.await.unwrap().unwrap(),
+            CommitResult::Applied { .. }
+        ));
+        let error = response
+            .await
+            .unwrap()
+            .expect_err("the first attempt's response is refused");
+        assert!(error.is::<crate::ActivityTaskNotFound>(), "{error:?}");
+
+        let (applied, _) = kernel.snapshot();
+        assert!(
+            applied
+                .iter()
+                .all(|command| matches!(command, Command::Signal(_))),
+            "the response reached no transition"
+        );
+        let (_, commit_calls, loaded) = repo.snapshot().await;
+        assert_eq!(commit_calls, 2, "only the command in flight commits");
+        let LoadedRun::Existing(stored) = loaded else {
+            panic!("the run exists");
+        };
+        assert_eq!(
+            stored.activities[&activity.activity_id], retried_activity,
+            "the retry stands"
+        );
     }
 }

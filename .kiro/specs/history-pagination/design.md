@@ -31,7 +31,7 @@ A read misbehaves when it asks the DSQL repository for `usize::MAX` events and t
 - A page that ends with the history still returns exactly the remaining events (3.1).
 - `wait_new_event` and the close-event filter keep today's per-page rules, except that a close-event read reads on past full pages that hold no close event, and the close event's page ends the read (3.2, 2.5).
 - A workflow task's poll response still carries the history up to the event the task started at, read with an exact limit (3.3).
-- Page tokens keep their encoding, so tokens issued before the fix stay valid (3.4).
+- Page tokens keep paging from the same cursors (3.4). Their encoding gained the run ID (2.10), so a token an earlier release issued is invalid and its reader starts again.
 
 ## Root Cause
 
@@ -79,6 +79,8 @@ The edge's last event id SHALL equal the run state's `last_event_id`, and each r
 - A close-event read skips a full page that holds no close event and reads the next one, rather than returning that page or waiting on it (criterion 3.2). Waiting there would hold a long poll for its 20 s expiry once per page before it reached the close event.
 - GetWorkflowExecutionHistoryReverse takes `before` from the token, or as the run's `last_event_id` plus 1 from `load_run`. It reads the events from `max(1, before - size)` to `before - 1`, which works because event ids are dense, reverses them, and sets the token to the page's smallest event id unless that id is 1.
 - `read_last_event_id` returns the run state's `last_event_id`, or 0 for an absent run.
+- A page token is 26 bytes: a version byte, a byte for the call it belongs to (forward or reverse), the run ID's 16 bytes and the cursor's 8. The run ID is the public one; the token holds no run key, bundle or shard. Anything else is "Invalid NextPageToken.": another length or version, a token of the other call, a cursor the call could not have issued, and the 8 bytes an earlier release wrote.
+- Both calls decode the token first, then compare its run ID with the request's, then resolve the token's run under the request's workflow ID (2.11). A first page read by workflow ID alone takes the run ID for its token from the run it resolved (2.12). v1.31.0 uses one token type for both calls; the byte for the call makes a token given to the other call invalid, where v1.31.0 would read from a cursor the other call wrote.
 - Reset validation, batch reset, batch reset target resolution and the direct query's poll response read the history with the to-end methods.
 
 ### Runtime (`tokeira-runtime`)
@@ -114,6 +116,7 @@ Poll responses still carry the whole history in one message, where v1.31.0 sends
 - `effective_history_page_size` at 0, 1, 256, 257 and a large value.
 - Property 4: the last event id on a run whose history is longer than a page, and an activity options restore that reads its scheduled event by id.
 - A closed run whose close event ends a full page: that page carries no token, with either filter, with and without `wait_new_event`.
+- Page tokens: a continue-as-new between two pages read by workflow ID alone, forward and reverse, leaves the second page on the first run; a request run ID that is not the token's; an undecodable token for a workflow that does not exist; an earlier release's 8-byte token; the token's round trip and its binding to one call.
 - A close-event long poll on a closed run whose close event lies past the first page returns at once, with the close event.
 
 ### Preservation Checking

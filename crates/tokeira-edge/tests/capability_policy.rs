@@ -17,7 +17,7 @@ fn capability_literals_match_policy_table() {
                 namespace_id: Some("ns".to_string()),
                 is_global: false,
                 visibility_enabled: true,
-                deleted: false,
+                state: tokeira_edge::namespace_cache::NamespaceState::Registered,
                 description: String::new(),
                 owner_email: String::new(),
                 data: BTreeMap::new(),

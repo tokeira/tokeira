@@ -50,7 +50,8 @@ use crate::{
     deployment_registry::DeploymentRegistry,
     drain::RuntimeDrain,
     errors::{
-        ActivityTaskNotFound, ActivityTokenResolutionError, NotShardOwner, WorkflowDeletionNotFound,
+        ActivityTaskNotFound, ActivityTaskNotFoundCause, ActivityTokenResolutionError,
+        NotShardOwner, WorkflowDeletionNotFound,
     },
     fairness::{DeliveryMetrics, FairnessState, run_control_loop},
     heartbeat::{InMemoryHeartbeatStore, spawn_heartbeat_maintenance},

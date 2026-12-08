@@ -726,6 +726,15 @@ fn make_paused_state() -> WorkflowState {
     state
 }
 
+/// Mark `id`'s attempt started by a worker: a worker's response is applied only
+/// to a started attempt.
+fn started(mut state: WorkflowState, id: &str) -> WorkflowState {
+    let activity = state.activities.get_mut(id).expect("fixture activity");
+    activity.started_at = Some(activity.scheduled_at);
+    activity.started_event_id = Some(8);
+    state
+}
+
 fn make_paused_state_with_activity(id: &str) -> WorkflowState {
     let mut state = make_paused_state();
     state.activities.insert(
@@ -2622,7 +2631,10 @@ fn terminate_paused_workflow() {
 fn activity_resolved_paused_workflow_no_wft() {
     let transition = kernel()
         .apply(
-            LoadedRun::Existing(make_paused_state_with_activity("activity-1")),
+            LoadedRun::Existing(started(
+                make_paused_state_with_activity("activity-1"),
+                "activity-1",
+            )),
             Command::ActivityResolved(ActivityResolvedRequest {
                 activity_id: "activity-1".into(),
                 resolution: tokeira_kernel::event::ActivityResolution::Completed {
@@ -3999,7 +4011,7 @@ fn fail_workflow_without_retry_policy() {
 
 #[test]
 fn activity_resolved_completed_schedules_wft() {
-    let state = make_open_state_with_activity("activity-1");
+    let state = started(make_open_state_with_activity("activity-1"), "activity-1");
     let transition = kernel()
         .apply(
             LoadedRun::Existing(state),
@@ -4071,9 +4083,79 @@ fn activity_resolved_timed_out_schedules_wft() {
     assert!(transition.next_state.pending_workflow_task.is_some());
 }
 
+// A worker's response is checked against the attempt's start before it reaches
+// this transition (service/history/api/activity_util.go:58-67 @ v1.31.0), so
+// one applied to an unstarted attempt is refused, never recorded with an empty
+// started event ID. Only a timeout ends an attempt no worker started.
+#[test]
+fn a_workers_response_to_an_unstarted_attempt_is_refused() {
+    let resolutions = [
+        tokeira_kernel::ActivityResolution::Completed {
+            result: payloads("done"),
+        },
+        tokeira_kernel::ActivityResolution::Failed {
+            failure: payload("failed"),
+            retry_state: tokeira_kernel::RetryState::NonRetryableFailure,
+        },
+        tokeira_kernel::ActivityResolution::Canceled { details: None },
+    ];
+    for resolution in resolutions {
+        let mut state = make_open_state_with_activity("activity-1");
+        state
+            .activities
+            .get_mut("activity-1")
+            .unwrap()
+            .cancel_requested = true;
+        let reject = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::ActivityResolved(ActivityResolvedRequest {
+                    activity_id: "activity-1".into(),
+                    resolution,
+                    worker_identity: None,
+                    request: tokeira_types::RequestContext::unattributed(
+                        time::OffsetDateTime::UNIX_EPOCH,
+                    ),
+                    now: now(),
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(
+            reject,
+            Reject::ActivityResponseBeforeStart("activity-1".into())
+        );
+    }
+
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(make_open_state_with_activity("activity-1")),
+            Command::ActivityResolved(ActivityResolvedRequest {
+                activity_id: "activity-1".into(),
+                resolution: tokeira_kernel::ActivityResolution::TimedOut {
+                    timeout_type: "SCHEDULE_TO_START".into(),
+                    retry_state: tokeira_kernel::RetryState::NonRetryableFailure,
+                    failure: None,
+                },
+                worker_identity: None,
+                request: tokeira_types::RequestContext::unattributed(
+                    time::OffsetDateTime::UNIX_EPOCH,
+                ),
+                now: now(),
+            }),
+        )
+        .unwrap();
+    assert!(transition.history_events.iter().any(|event| matches!(
+        event.kind,
+        HistoryEventKind::ActivityTaskTimedOut {
+            started_event_id: 0,
+            ..
+        }
+    )));
+}
+
 #[test]
 fn activity_resolved_canceled_schedules_wft() {
-    let mut state = make_open_state_with_activity("activity-1");
+    let mut state = started(make_open_state_with_activity("activity-1"), "activity-1");
     // service/history/api/respondactivitytaskcanceled/api.go:85-88 @ v1.31.0.
     state
         .activities

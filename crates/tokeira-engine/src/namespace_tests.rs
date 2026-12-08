@@ -299,6 +299,10 @@ async fn start(stack: &ManualStack, namespace: &str, workflow: &str) -> Result<(
     Ok(())
 }
 
+fn removal_deadline(record: &tokeira_storage::StoredNamespace) -> Option<time::OffsetDateTime> {
+    record.deletion.and_then(|deletion| deletion.remove_after)
+}
+
 async fn deletion_progress(
     store: &InMemoryStore,
     id: NamespaceId,
@@ -308,7 +312,7 @@ async fn deletion_progress(
             .load_namespace_by_id(id)
             .await?
             .expect("deletion delay retains record");
-        if record.remove_after.is_some() {
+        if removal_deadline(&record).is_some() {
             return Ok(record);
         }
         tokio::task::yield_now().await;
@@ -439,8 +443,8 @@ async fn namespace_restart_during_delay_retains_the_committed_deadline() -> Resu
     tokio::time::advance(std::time::Duration::from_secs(10)).await;
     let restarted = background_node(&store, clock).await?;
     assert_eq!(
-        store.load_namespace_by_id(id).await?.unwrap().remove_after,
-        marked.remove_after
+        store.load_namespace_by_id(id).await?.unwrap().deletion,
+        marked.deletion
     );
     tokio::time::advance(std::time::Duration::from_secs(19)).await;
     assert!(store.load_namespace_by_id(id).await?.is_some());
@@ -460,8 +464,11 @@ async fn namespace_two_stacks_resume_reclaim_without_touching_other_namespaces()
     start(&stack, "default", "workflow").await?;
     let mut marked = store.load_namespace_by_id(id).await?.unwrap();
     marked.name = "interrupted-deleted".into();
-    marked.deleted = true;
-    marked.delete_delay = time::Duration::seconds(30);
+    marked.state = tokeira_storage::NamespaceState::Deleted;
+    marked.deletion = Some(tokeira_storage::NamespaceDeletion {
+        delay: time::Duration::seconds(30),
+        remove_after: None,
+    });
     store
         .replace_namespace(marked.clone(), marked.revision)
         .await?;
@@ -491,7 +498,11 @@ async fn namespace_manual_startup_does_not_resume_a_deletion() -> Result<()> {
     let id = register(&stack, &store, "manual").await?;
     start(&stack, "manual", "workflow").await?;
     let mut marked = store.load_namespace_by_id(id).await?.unwrap();
-    marked.deleted = true;
+    marked.state = tokeira_storage::NamespaceState::Deleted;
+    marked.deletion = Some(tokeira_storage::NamespaceDeletion {
+        delay: time::Duration::ZERO,
+        remove_after: None,
+    });
     let marked = store
         .replace_namespace(marked.clone(), marked.revision)
         .await?;
@@ -501,6 +512,61 @@ async fn namespace_manual_startup_does_not_resume_a_deletion() -> Result<()> {
     assert_eq!(store.load_namespace_by_id(id).await?, Some(marked));
     assert_eq!(store.list_runs_for_namespace(id).await?.len(), 1);
     restarted.tasks.cancel_and_join().await;
+    Ok(())
+}
+
+/// An update stores the deleted state and starts nothing: a restart with
+/// background work leaves the namespace and its runs in place, and only a
+/// `DeleteNamespace` reclaims them
+/// (`service/frontend/namespace_handler.go:434-440`;
+/// `service/worker/deletenamespace/workflow.go:140-188 @ v1.31.0`).
+#[tokio::test(start_paused = true)]
+async fn namespace_marked_deleted_by_an_update_keeps_its_runs_across_a_restart() -> Result<()> {
+    let clock = Arc::new(TestClock::new());
+    let store = InMemoryStore::default();
+    let stack = node(&store, 40, None).await?;
+    let id = register(&stack, &store, "marked").await?;
+    start(&stack, "marked", "workflow").await?;
+    stack
+        .workflow
+        .update_namespace(Request::new(api::UpdateNamespaceRequest {
+            namespace: "marked".into(),
+            update_info: Some(namespace::UpdateNamespaceInfo {
+                state: tokeira_proto::enums::NamespaceState::Deleted as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await?;
+    let marked = store.load_namespace_by_id(id).await?.unwrap();
+    assert_eq!(marked.name, "marked");
+    assert_eq!(marked.state, tokeira_storage::NamespaceState::Deleted);
+    assert_eq!(marked.deletion, None);
+    stack.tasks.cancel_and_join().await;
+
+    let restarted = background_node(&store, clock).await?;
+    tokio::time::advance(std::time::Duration::from_secs(3600)).await;
+    for _ in 0..1_000 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(store.load_namespace_by_id(id).await?, Some(marked));
+    assert_eq!(store.list_runs_for_namespace(id).await?.len(), 1);
+    restarted.stop().await;
+
+    // The delete renames it and reclaims its runs.
+    let stack = node(&store, 41, None).await?;
+    delete(&stack, "marked", 0).await?;
+    let deleted = store
+        .load_namespace_by_id(id)
+        .await?
+        .expect("the record outlives the delete call");
+    assert!(deleted.name.starts_with("marked-deleted-"));
+    assert!(deleted.deletion.is_some());
+    deletion_progress(&store, id).await?;
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    removed(&store, id).await?;
+    assert!(store.list_runs_for_namespace(id).await?.is_empty());
+    stack.tasks.cancel_and_join().await;
     Ok(())
 }
 
@@ -607,14 +673,7 @@ async fn namespace_failed_reclaim_retries_before_starting_the_delete_delay() -> 
             hook.armed.store(true, Ordering::SeqCst);
             delete(&stack, "retry", 30).await?;
             hook.failed.notified().await;
-            assert!(
-                store
-                    .load_namespace_by_id(id)
-                    .await?
-                    .unwrap()
-                    .remove_after
-                    .is_none()
-            );
+            assert!(removal_deadline(&store.load_namespace_by_id(id).await?.unwrap()).is_none());
             assert_eq!(store.list_runs_for_namespace(id).await?.len(), 1);
             tokio::time::advance(std::time::Duration::from_secs(2)).await;
             deletion_progress(&store, id).await?;
@@ -644,7 +703,10 @@ async fn namespace_restart_recreates_default_without_aliasing_its_pending_deleti
     let replacement = store.load_namespace("default").await?.unwrap();
     assert_ne!(replacement.namespace_id, old);
     assert_eq!(replacement.namespace_id.0.get_version_num(), 4);
-    assert!(!replacement.deleted);
+    assert_eq!(
+        replacement.state,
+        tokeira_storage::NamespaceState::Registered
+    );
     assert_eq!(store.load_namespace_by_id(old).await?, Some(marked));
     let request = api::StartWorkflowExecutionRequest {
         namespace: "default".into(),

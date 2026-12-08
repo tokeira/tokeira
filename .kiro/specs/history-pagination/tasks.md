@@ -28,7 +28,9 @@ Make history reads honour their limits on both repositories, read whole historie
     - _Requirements: 2.7_
   - [x] 2.5 Read to the end in reset validation, batch reset, batch reset target resolution and the direct query's poll response
     - _Requirements: 2.9_
-  - [x] 2.6 Write property tests for Properties 2 and 3 and the reverse window, and unit tests for the effective page size and the close-event reads
+  - [x] 2.7 Carry the run ID in both calls' page tokens, decode the token before the execution lookup, refuse a mismatched run ID, and read the token's run
+    - _Requirements: 2.10, 2.11, 2.12, 3.4_
+  - [x] 2.6 Write property tests for Properties 2 and 3 and the reverse window, and unit tests for the effective page size, the close-event reads and the page tokens
     - **Property 2: Forward pages follow v1.31.0's page size**
     - **Property 3: Reverse pages start at the last event**
     - **Validates: Requirements 2.4, 2.5, 2.6**

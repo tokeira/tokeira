@@ -1023,9 +1023,15 @@ pub const BULK_WRITE_SECTION: u32 = 2;
 /// Physical placement and startup progress, outside the frozen run-state layout.
 pub const PLACEMENT_SECTION: u32 = 3;
 
-/// Namespace records in ID order, outside the existing positional snapshot layout.
-/// Older snapshots have no section and startup seeds the default namespace.
+/// Namespace records as an earlier release wrote them: a postcard
+/// `Vec<(NamespaceId, record)>` in ID order whose record has one `deleted` flag.
+/// Still read, never written; its layout is frozen.
 pub const NAMESPACE_SECTION: u32 = 4;
+
+/// Namespace records in ID order, each a versioned namespace document, outside
+/// the positional snapshot layout. A snapshot with neither namespace section
+/// restores none, and startup seeds the default namespace.
+pub const NAMESPACE_DOCUMENT_SECTION: u32 = 5;
 
 /// Errors from the [`InMemoryStore`] snapshot persist/restore surface.
 #[derive(Debug, thiserror::Error)]
@@ -1138,10 +1144,14 @@ fn snapshot_extension(state: &StoreState) -> Result<Vec<u8>, SnapshotError> {
     }
     placement::capture_extension(state, &mut sections)?;
     if !state.namespaces.is_empty() {
+        let documents = sorted_pairs(&state.namespaces)
+            .iter()
+            .map(|(_, record)| crate::namespace::encode_namespace_document(record))
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map_err(|_| SnapshotError::Extension("unencodable namespace record"))?;
         sections.push(ExtensionSection {
-            tag: NAMESPACE_SECTION,
-            payload: postcard::to_allocvec(&sorted_pairs(&state.namespaces))
-                .map_err(SnapshotError::Encode)?,
+            tag: NAMESPACE_DOCUMENT_SECTION,
+            payload: postcard::to_allocvec(&documents).map_err(SnapshotError::Encode)?,
         });
     }
     encode_extension(SNAPSHOT_EXTENSION_MAGIC, &sections).map_err(SnapshotError::Encode)
@@ -1150,16 +1160,36 @@ fn snapshot_extension(state: &StoreState) -> Result<Vec<u8>, SnapshotError> {
 /// Apply a snapshot extension to the store restored from the same snapshot.
 fn apply_snapshot_extension(state: &mut StoreState, bytes: &[u8]) -> Result<(), &'static str> {
     for section in decode_extension(SNAPSHOT_EXTENSION_MAGIC, bytes)? {
-        if section.tag == NAMESPACE_SECTION {
-            let records =
-                decode_exact::<Vec<(NamespaceId, crate::StoredNamespace)>>(&section.payload)
-                    .ok_or("undecodable namespace section")?;
-            let mut names = BTreeSet::new();
-            for (id, record) in records {
-                if id != record.namespace_id
-                    || record.revision == 0
-                    || !names.insert(record.name.clone())
-                    || state.namespaces.insert(id, record).is_some()
+        if section.tag == NAMESPACE_SECTION || section.tag == NAMESPACE_DOCUMENT_SECTION {
+            let records: Vec<crate::StoredNamespace> = if section.tag == NAMESPACE_SECTION {
+                decode_exact::<Vec<(NamespaceId, crate::namespace::NamespaceDocumentV1)>>(
+                    &section.payload,
+                )
+                .ok_or("undecodable namespace section")?
+                .into_iter()
+                .map(|(id, record)| (id == record.namespace_id).then(|| record.into()))
+                .collect::<Option<_>>()
+                .ok_or("invalid or duplicate namespace in snapshot extension")?
+            } else {
+                decode_exact::<Vec<Vec<u8>>>(&section.payload)
+                    .ok_or("undecodable namespace section")?
+                    .iter()
+                    .map(|document| crate::namespace::decode_namespace_document(document).ok())
+                    .collect::<Option<_>>()
+                    .ok_or("undecodable namespace section")?
+            };
+            // One snapshot holds one of the two sections, so names and IDs are
+            // checked across both.
+            for record in records {
+                if record.revision == 0
+                    || state
+                        .namespaces
+                        .values()
+                        .any(|stored| stored.name == record.name)
+                    || state
+                        .namespaces
+                        .insert(record.namespace_id, record)
+                        .is_some()
                 {
                     return Err("invalid or duplicate namespace in snapshot extension");
                 }
@@ -8751,8 +8781,9 @@ mod tests {
         #[test]
         fn property_malformed_snapshot_extensions_are_rejected(
             malformed in arb_malformed_snapshot_extension(),
-            // Tags 1–4 hold run state, bulk writes, physical placement and namespaces.
-            unknown_tag in (NAMESPACE_SECTION + 1)..64,
+            // Tags 1–5 hold run state, bulk writes, physical placement, the earlier
+            // namespace records and the namespace documents.
+            unknown_tag in (NAMESPACE_DOCUMENT_SECTION + 1)..64,
         ) {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

@@ -56,7 +56,10 @@ silently broaden the v1.31.0 claim.
 - **Token validation:** `RecordActivityTaskHeartbeat`, Complete, Failed, and Canceled all call
   `IsActivityTaskNotFoundForToken`; for a non-empty scheduled event id it rejects an attempt mismatch
   (`service/history/api/activity_util.go:58-78 @ v1.31.0`). Reset does not create an exception to this
-  shared validator.
+  shared validator. The same helper rejects a response to an attempt that has not started, except a
+  completion by ID, which records the start itself
+  (`service/history/api/respondactivitytaskcompleted/api.go:84-110 @ v1.31.0`). v1.31.0 runs it under
+  the workflow lock, against the state the response changes (Requirement 13).
 - **Spec ownership:** this revision supersedes stale activity-management assumptions without
   reopening the completed `kernel-pause-activity-management` Feature-11 record.
 
@@ -292,3 +295,34 @@ with optional attempt, heartbeat, and jitter reset behavior.
    workflow task.
 9. WHEN a paused activity is actually unpaused, THE kernel SHALL increment its activity stamp even
    if the activity is currently running.
+
+### Requirement 13: The Attempt a Response Answers
+
+**User Story:** As a workflow author, I want a worker's response applied only to the attempt it
+answers, so that a retry or reset is never resolved by an earlier attempt's response.
+
+#### Acceptance Criteria
+
+1. WHEN a completion, failure, cancellation or heartbeat carries a task token, THE runtime SHALL
+   apply it only if the token's schedule event and attempt name the activity's current attempt and
+   a worker has started that attempt. Otherwise THE Edge SHALL return `NOT_FOUND` with
+   `ErrActivityTaskNotFound`'s message, and nothing SHALL be written
+   (`service/history/api/activity_util.go:58-79`; `service/history/consts/const.go:44-45 @ v1.31.0`).
+2. WHEN a response names its activity by ID, THE runtime SHALL apply it to the attempt that is
+   current when it is written, whatever retry or start commits while the response waits: a
+   response by ID names no attempt, and v1.31.0 compares the attempt only for a token that carries
+   a scheduled event ID (`service/history/api/activity_util.go:58-79 @ v1.31.0`). A failure,
+   cancellation or heartbeat by ID SHALL be refused as in criterion 1 only when that attempt has
+   not started. A completion by ID SHALL keep recording the start itself (Requirement 3).
+3. THE runtime SHALL make the check of criterion 1 against the state the response changes: in the
+   response's lane for a completion, a terminal failure and a cancellation, in the retry's own
+   commit for a failure that schedules a retry, and in the heartbeat's own commit. A retry or reset
+   that commits after an earlier read of the token SHALL leave a response by token refused and
+   the retry or reset in place.
+4. THE attempt check SHALL come before the check that cancellation was requested
+   (`service/history/api/respondactivitytaskcanceled/api.go:81-88 @ v1.31.0`).
+5. THE kernel SHALL refuse, as an internal error, a completion, failure or cancellation applied to
+   an attempt no worker started. It SHALL NOT record one with an empty started event ID. Only a
+   timeout ends an unstarted attempt, and its event carries the empty started event ID.
+6. v1.31.0's helper also compares failover versions, which exist for replication across clusters.
+   Tokeira has no such replication, so those comparisons have no counterpart.

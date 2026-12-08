@@ -605,7 +605,7 @@ fn expected_code(err: &EdgeError) -> Code {
         | EdgeError::WorkflowStartRejected { .. }
         | EdgeError::BatchOperationAlreadyExists { .. } => Code::AlreadyExists,
         EdgeError::ActivityExecutionAlreadyStarted { .. } => Code::AlreadyExists,
-        EdgeError::NamespaceDeleted(_) => Code::FailedPrecondition,
+        EdgeError::NamespaceInvalidState { .. } => Code::FailedPrecondition,
         EdgeError::NamespaceAlreadyExists(_) => Code::AlreadyExists,
         EdgeError::TooManyLongPolls => Code::ResourceExhausted,
         EdgeError::LongPollAdmissionTimeout => Code::DeadlineExceeded,
@@ -1462,7 +1462,11 @@ fn arb_edge_error() -> impl Strategy<Value = EdgeError> {
         )
             .prop_map(|(action, namespace)| EdgeError::Forbidden { action, namespace }),
         arb_small_string().prop_map(EdgeError::NamespaceNotFound),
-        arb_small_string().prop_map(EdgeError::NamespaceDeleted),
+        arb_small_string().prop_map(|namespace| EdgeError::NamespaceInvalidState {
+            namespace,
+            state: tokeira_edge::namespace_cache::NamespaceState::Deleted,
+            allowed: tokeira_edge::errors::NAMESPACE_STATES_DEFAULT,
+        }),
         (arb_small_string(), arb_small_string()).prop_map(|(namespace, workflow_id)| {
             EdgeError::WorkflowNotFound {
                 namespace,

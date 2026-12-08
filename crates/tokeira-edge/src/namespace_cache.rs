@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use tokeira_runtime::{
     WorkerComputeCatalogError, WorkerComputeNamespace, WorkerComputeNamespaceCatalog,
 };
+pub use tokeira_storage::{NamespaceDeletion, NamespaceState};
 use tokeira_storage::{NamespaceWriteError, StoredNamespace};
 use tokeira_types::NamespaceId;
 use tokio::sync::RwLock;
@@ -54,14 +55,16 @@ pub struct ResolvedNamespace {
     pub revision: u64,
     pub is_global: bool,
     pub visibility_enabled: bool,
-    pub deleted: bool,
-    /// Requested delay after execution reclaim, persisted when marking deleted
-    /// (`service/worker/deletenamespace/reclaimresources/workflow.go:178-193 @ v1.31.0`).
-    pub delete_delay: time::Duration,
-    /// Earliest record removal, set once with a revision check after reclaim.
-    /// Recovery retains this deadline rather than restarting the delay
+    /// Lifecycle state. `UpdateNamespace` and `DeprecateNamespace` change only
+    /// this (`service/frontend/namespace_handler.go:434-440, 619-663 @ v1.31.0`).
+    pub state: NamespaceState,
+    /// The `DeleteNamespace` in progress, if any. Only `DeleteNamespace` sets it,
+    /// and only a record that has it is reclaimed: the delay is the request's
+    /// (`service/worker/deletenamespace/workflow.go:170-188 @ v1.31.0`), and the
+    /// removal deadline is set once with a revision check after reclaim, so
+    /// recovery retains it rather than restarting the delay
     /// (`service/worker/deletenamespace/reclaimresources/workflow.go:175-200 @ v1.31.0`).
-    pub remove_after: Option<time::OffsetDateTime>,
+    pub deletion: Option<NamespaceDeletion>,
 
     /// Workflow-execution retention period for this namespace, echoed on
     /// `DescribeNamespace`/`ListNamespaces`. Set from the `RegisterNamespace`
@@ -91,11 +94,16 @@ impl ResolvedNamespace {
             revision: 0,
             is_global: false,
             visibility_enabled: true,
-            deleted: false,
-            delete_delay: time::Duration::ZERO,
-            remove_after: None,
+            state: NamespaceState::Registered,
+            deletion: None,
             retention: time::Duration::seconds(DEFAULT_NAMESPACE_RETENTION_SECONDS),
         }
+    }
+
+    /// Whether the namespace is in the `DELETED` state, by an update or a delete.
+    #[must_use]
+    pub fn is_deleted(&self) -> bool {
+        self.state == NamespaceState::Deleted
     }
 }
 
@@ -220,7 +228,7 @@ impl WorkerComputeNamespaceCatalog for WorkerComputeNamespaceCatalogAdapter {
             .await
             .map_err(worker_compute_catalog_error)?
             .into_iter()
-            .filter(|namespace| !namespace.deleted)
+            .filter(|namespace| !namespace.is_deleted())
             .map(|namespace| {
                 Ok(WorkerComputeNamespace {
                     namespace_id: namespace.namespace_id,
@@ -246,7 +254,7 @@ impl WorkerComputeNamespaceCatalog for WorkerComputeNamespaceCatalogAdapter {
             .get_by_id(&namespace_id.0.to_string())
             .await
             .map_err(worker_compute_catalog_error)?
-            .filter(|namespace| !namespace.deleted)
+            .filter(|namespace| !namespace.is_deleted())
             .map(|namespace| namespace.name))
     }
 }
@@ -349,9 +357,8 @@ impl ResolvedNamespace {
             data: self.data.clone(),
             is_global: self.is_global,
             visibility_enabled: self.visibility_enabled,
-            deleted: self.deleted,
-            delete_delay: self.delete_delay,
-            remove_after: self.remove_after,
+            state: self.state,
+            deletion: self.deletion,
             retention: self.retention,
             revision: self.revision,
         })
@@ -368,9 +375,8 @@ impl From<StoredNamespace> for ResolvedNamespace {
             data: record.data,
             is_global: record.is_global,
             visibility_enabled: record.visibility_enabled,
-            deleted: record.deleted,
-            delete_delay: record.delete_delay,
-            remove_after: record.remove_after,
+            state: record.state,
+            deletion: record.deletion,
             retention: record.retention,
             revision: record.revision,
         }
@@ -400,7 +406,7 @@ mod worker_compute_tests {
             ResolvedNamespace {
                 name: "deleted".to_owned(),
                 namespace_id: NamespaceId::new(),
-                deleted: true,
+                state: NamespaceState::Deleted,
                 ..ResolvedNamespace::active("deleted")
             },
         ] {

@@ -2443,5 +2443,5 @@ mod seeded_jitter_tests {
     }
 }
 #[cfg(test)]
-#[path = "lifecycle_properties.rs"]
+#[path = "lifecycle_fidelity_tests.rs"]
 mod fidelity_tests;

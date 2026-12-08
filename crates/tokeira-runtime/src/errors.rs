@@ -110,6 +110,21 @@ pub struct WorkflowDeletionNotFound {
 pub struct ActivityTaskNotFound {
     /// Which revalidation check failed (diagnostic detail; never on the wire).
     pub reason: &'static str,
+    /// Why the task was not found, for a caller that can act on it.
+    pub cause: ActivityTaskNotFoundCause,
+}
+
+/// Why an activity task was not found.
+///
+/// A response by ID names no attempt, so one refused because the attempt
+/// changed applies to the attempt that is current instead; a response by token
+/// is refused either way (`service/history/api/activity_util.go:58-79 @ v1.31.0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityTaskNotFoundCause {
+    /// The activity exists, and its current attempt is not the one named.
+    AttemptChanged,
+    /// Any other reason: the run or activity is gone, or the attempt has not started.
+    Other,
 }
 
 /// Runtime could not construct an activity task token from authoritative state.

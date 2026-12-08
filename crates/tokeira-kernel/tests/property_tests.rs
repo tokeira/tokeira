@@ -380,6 +380,20 @@ fn with_paused_status(
     state
 }
 
+/// `with_activity`, with the attempt started by a worker: a worker's response
+/// is applied only to a started attempt.
+fn with_started_activity(state: WorkflowState, activity_id: &str) -> WorkflowState {
+    let started_at = state.started_at + Duration::seconds(1);
+    let mut state = with_activity(state, activity_id);
+    let activity = state
+        .activities
+        .get_mut(activity_id)
+        .expect("activity was just inserted");
+    activity.started_at = Some(started_at);
+    activity.started_event_id = Some(8);
+    state
+}
+
 fn with_activity(mut state: WorkflowState, activity_id: &str) -> WorkflowState {
     state.activities.insert(
         activity_id.into(),
@@ -1677,7 +1691,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
             )
         }),
         arb_activity_resolution().prop_map(move |resolution| {
-            let mut state = with_activity(make_open_state(now), "activity-1");
+            let mut state = with_started_activity(make_open_state(now), "activity-1");
             // Valid cancellation requires a request (service/history/api/respondactivitytaskcanceled/api.go:85-88 @ v1.31.0).
             state
                 .activities
@@ -2294,7 +2308,7 @@ proptest! {
     #[test]
     fn property_2_activity_resolution_event_matches_variant(resolution in arb_activity_resolution()) {
         let now = fixed_now();
-        let mut state = with_activity(make_open_state(now), "activity-1");
+        let mut state = with_started_activity(make_open_state(now), "activity-1");
         // service/history/api/respondactivitytaskcanceled/api.go:85-88 @ v1.31.0.
         state.activities.get_mut("activity-1").unwrap().cancel_requested = matches!(resolution, ActivityResolution::Canceled { .. });
         let transition = kernel().apply(
@@ -3074,7 +3088,7 @@ proptest! {
         );
 
         let activity_transition = kernel().apply(
-            LoadedRun::Existing(with_activity(base.clone(), "activity-1")),
+            LoadedRun::Existing(with_started_activity(base.clone(), "activity-1")),
             Command::ActivityResolved(ActivityResolvedRequest {
                 activity_id: "activity-1".into(),
                 resolution: ActivityResolution::Completed { result: payloads("done") },
@@ -4325,7 +4339,7 @@ proptest! {
         prop_assert_eq!(no_wft(&cancel_transition), true);
 
         let activity_transition = kernel().apply(
-            LoadedRun::Existing(with_activity(paused.clone(), "activity-1")),
+            LoadedRun::Existing(with_started_activity(paused.clone(), "activity-1")),
             Command::ActivityResolved(ActivityResolvedRequest {
                 activity_id: "activity-1".into(),
                 resolution: ActivityResolution::Completed { result: completed },

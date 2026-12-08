@@ -59,26 +59,28 @@ use tokeira_chasm::{
 };
 use tokeira_edge::HistoryWaitRegistry;
 use tokeira_kernel::{
-    ActivityResolution, ActivityResolvedRequest, ActivityStartMode, ActivityStartRequest,
-    CallbackSpec, CancelRequest, Command, CompletionWorkflowTaskStart, ContinueAsNewAdvicePolicy,
-    CronContinuation, DispatchOp, FieldChange, HistoryEvent, HistoryEventKind, Reject,
-    ResetStickyRequest, RetryContinuation, SignalRequest, StartAndUpdateRequest, StartRequest,
-    StartWorkflowTaskRequest, TerminateOnWorkflowTaskFailedRequest, TerminateRequest,
-    UpdateEventOutcome, UpdateExecutionOptionsRequest, UpdateProtocolBody, UpdateRequest,
-    VersioningOverrideChange, WORKFLOW_START_DELAY_TIMER_ID, WorkflowCommand,
-    WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest,
-    WorkflowTaskFailedCause, WorkflowTaskFailedRequest, WorkflowTaskType, deadline_after,
+    ActivityCompletedByIdRequest, ActivityResolution, ActivityResolvedRequest, ActivityStartMode,
+    ActivityStartRequest, CallbackSpec, CancelRequest, Command, CompletionWorkflowTaskStart,
+    ContinueAsNewAdvicePolicy, CronContinuation, DispatchOp, FieldChange, HistoryEvent,
+    HistoryEventKind, Reject, ResetStickyRequest, RetryContinuation, SignalRequest,
+    StartAndUpdateRequest, StartRequest, StartWorkflowTaskRequest,
+    TerminateOnWorkflowTaskFailedRequest, TerminateRequest, UpdateEventOutcome,
+    UpdateExecutionOptionsRequest, UpdateProtocolBody, UpdateRequest, VersioningOverrideChange,
+    WORKFLOW_START_DELAY_TIMER_ID, WorkflowCommand, WorkflowIdConflictPolicy,
+    WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest, WorkflowTaskFailedCause,
+    WorkflowTaskFailedRequest, WorkflowTaskType, deadline_after,
     limits::FAIL_UPDATE_WORKFLOW_TASK_ATTEMPT, merge_priority,
 };
 use tokeira_runtime::{
-    ActivityHeartbeatOutcome, ActivityTaskNotFound, ActivityTokenResolutionError, BufferedQuery,
-    BufferedQueryRegistry, ConsistentQueryBufferExceeded, InvalidWorkflowCommand, KernelRejected,
-    MultiOperationError, MultiOperationResult, MutationMetadata, NexusNamespaceResolver,
-    QueryResult, QueryTask, QueryTimedOut, StartRejectReason, StartWorkflowResult,
-    StartedActivityTask, StartedWorkflowTask, UPDATE_WORKFLOW_TASK_FAILING,
-    UpdateAbortedByClosingWorkflow, UpdateLifecycleError, UpdateLifecycleSnapshot,
-    UpdateLifecycleStage, UpdateMessageNotFound, UpdateOutcome, UpdatePaused, UpdateWaitPolicy,
-    WorkflowActivation, WorkflowClosing, WorkflowNotReady,
+    ActivityHeartbeatOutcome, ActivityTaskNotFound, ActivityTaskNotFoundCause,
+    ActivityTokenResolutionError, BufferedQuery, BufferedQueryRegistry,
+    ConsistentQueryBufferExceeded, InvalidWorkflowCommand, KernelRejected, MultiOperationError,
+    MultiOperationResult, MutationMetadata, NexusNamespaceResolver, QueryResult, QueryTask,
+    QueryTimedOut, StartRejectReason, StartWorkflowResult, StartedActivityTask,
+    StartedWorkflowTask, UPDATE_WORKFLOW_TASK_FAILING, UpdateAbortedByClosingWorkflow,
+    UpdateLifecycleError, UpdateLifecycleSnapshot, UpdateLifecycleStage, UpdateMessageNotFound,
+    UpdateOutcome, UpdatePaused, UpdateWaitPolicy, WorkflowActivation, WorkflowClosing,
+    WorkflowNotReady,
     chasm::{
         ChasmEngine, ChasmTimerSweeper, DispatchMultiplexer, NoopVisibilitySink,
         OutboxRebuildScanner, SideEffectExecutor, TimeoutEvaluator, TypedEngine, VisibilitySink,
@@ -122,6 +124,13 @@ const EPOCH: ShardEpoch = ShardEpoch::ZERO;
 
 /// How many owed successors one lookup starts before it gives up.
 const MAX_SUCCESSOR_HOPS: usize = 100;
+
+/// How many times one response by ID resolves its activity again after the
+/// attempt it resolved moved on. Only a retry or a new scheduling committed
+/// between the resolution and the write moves it, so a response that loses
+/// this many races in a row is refused, as the existing runtime bounds the
+/// same loop by its optimistic-retry limit (`runtime/activity.rs`).
+const BY_ID_RESOLUTIONS: u32 = 5;
 
 /// Which namespaces' workflows run on the fast path.
 #[derive(Debug, Clone)]
@@ -1138,7 +1147,7 @@ impl SideEffectExecutor for ActivityExecutor {
 /// edge receives the same typed errors the existing runtime returns.
 enum Refusal {
     Kernel(Reject),
-    NotFound(&'static str),
+    NotFound(ActivityTaskNotFound),
 }
 
 /// Runs a run's due timers for the sweeper, then tells the run's callers when
@@ -1506,7 +1515,7 @@ impl FastPath {
         &self,
         key: &ExecutionKey,
         mut f: impl FnMut(&mut WorkflowRun, &mut dyn MutableContext) -> Result<R, WorkflowError> + Send,
-        mut check: impl FnMut(&WorkflowRun) -> Result<(), &'static str> + Send,
+        mut check: impl FnMut(&WorkflowRun) -> Result<(), ActivityTaskNotFound> + Send,
     ) -> Result<R> {
         let mut refusal = None;
         // Boxed: the engine's update future is large, and inline it sat in the
@@ -1514,8 +1523,9 @@ impl FastPath {
         // stack in debug builds once the closed-run answer below was added.
         let outcome = Box::pin(self.typed.update(&reference(key), |c, ctx| {
             refusal = None;
-            if let Err(reason) = check(c) {
-                refusal = Some(Refusal::NotFound(reason));
+            if let Err(refused) = check(c) {
+                let reason = refused.reason;
+                refusal = Some(Refusal::NotFound(refused));
                 return Err(ChasmError::FailedPrecondition(reason.into()));
             }
             match f(c, ctx) {
@@ -1531,9 +1541,7 @@ impl FastPath {
         match (outcome, refusal) {
             (Ok((value, _)), _) => Ok(value),
             (Err(_), Some(Refusal::Kernel(reject))) => Err(KernelRejected(reject).into()),
-            (Err(_), Some(Refusal::NotFound(reason))) => {
-                Err(ActivityTaskNotFound { reason }.into())
-            }
+            (Err(_), Some(Refusal::NotFound(refused))) => Err(refused.into()),
             (Err(ChasmError::ExecutionClosed), None) => Err(Box::pin(self.closed(key)).await),
             (Err(error), None) => Err(anyhow!("fast-path transition on {key:?}: {error:?}")),
         }
@@ -2121,7 +2129,7 @@ impl FastPath {
                             .flatten()
                             .is_some_and(|state| sticky_of(&state).is_none())
                     {
-                        return Err("the run has moved to its normal queue");
+                        return Err(not_found("the run has moved to its normal queue"));
                     }
                     Ok(())
                 },
@@ -3369,7 +3377,7 @@ impl FastPath {
                     if waiting {
                         Ok(())
                     } else {
-                        Err("stale activity dispatch")
+                        Err(not_found("stale activity dispatch"))
                     }
                 },
             )
@@ -3598,9 +3606,7 @@ impl FastPath {
     ) -> Result<ActivityHeartbeatOutcome> {
         let key = self
             .key_of(token.run_key)
-            .map_err(|_| ActivityTaskNotFound {
-                reason: "run not found for activity heartbeat",
-            })?;
+            .map_err(|_| not_found("run not found for activity heartbeat"))?;
         self.transition(
             &key,
             |c, ctx| c.record_heartbeat(&token.activity_id, details.clone(), identity.clone(), ctx),
@@ -3660,78 +3666,199 @@ impl FastPath {
         })
     }
 
-    /// Start `activity_id`'s attempt that no worker has started, for a
-    /// completed-by-id, and return the token the completion then uses.
+    /// Complete `activity_id`'s current attempt, addressed by ID
+    /// (`RespondActivityTaskCompletedById`).
     ///
-    /// v1.31.0 writes a started event carrying the completing caller's
-    /// identity, then the completion (`respondactivitytaskcompleted/api.go:89-105`
-    /// @ v1.31.0); only that verb does, so the edge calls this from it alone.
-    /// The kernel's `CompletedById` start writes the event whatever the retry
-    /// policy, and its stamp bump makes the attempt's queued dispatch stale.
-    /// A worker that starts the attempt first wins: its token is returned, as
-    /// the existing runtime does (`runtime/activity.rs`).
-    pub async fn force_start_activity_for_completion(
+    /// A response by ID names no attempt: v1.31.0 finds the activity by its ID
+    /// under the workflow lock and skips the attempt comparison, so it applies
+    /// to whichever attempt is current when it is written
+    /// (`service/history/api/activity_util.go:58-79 @ v1.31.0`). The token
+    /// resolved here only carries it there; when a retry moves the attempt on
+    /// first, it resolves again. An attempt no worker started is completed with
+    /// a start fabricated for it ([`Self::complete_unstarted_activity_by_id`]).
+    /// The same steps as the existing runtime's `complete_activity_task_by_id`
+    /// (`runtime/activity.rs`).
+    pub async fn complete_activity_by_id(
         &self,
         run_key: RunKey,
         activity_id: &str,
-        identity: WorkerIdentity,
+        result: Payloads,
+        identity: Option<WorkerIdentity>,
         request: RequestContext,
-    ) -> Result<ActivityTaskToken> {
+    ) -> Result<WorkflowState> {
+        let mut resolutions = 0;
+        loop {
+            let token = match self.resolve_activity_token(run_key, activity_id).await {
+                Ok(token) => token,
+                Err(ActivityTokenResolutionError::ActivityNotStarted { .. }) => {
+                    return self
+                        .complete_unstarted_activity_by_id(
+                            run_key,
+                            activity_id,
+                            result,
+                            identity,
+                            request,
+                        )
+                        .await;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            match self
+                .complete_activity(token, result.clone(), identity.clone(), request.clone())
+                .await
+            {
+                Err(error) if attempt_changed(&error) && resolutions < BY_ID_RESOLUTIONS => {
+                    resolutions += 1;
+                }
+                outcome => return outcome,
+            }
+        }
+    }
+
+    /// Fail `activity_id`'s current attempt, addressed by ID
+    /// (`RespondActivityTaskFailedById`). An attempt no worker started refuses
+    /// it (`respondactivitytaskfailed/api.go:83-85 @ v1.31.0`), and v1.31.0's
+    /// frontend drops the request's heartbeat details on this path
+    /// (`service/frontend/workflow_handler.go:1965-1969 @ v1.31.0`).
+    pub async fn fail_activity_by_id(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+        failure: Payload,
+        classification: ActivityFailure,
+        identity: Option<WorkerIdentity>,
+        request: RequestContext,
+    ) -> Result<FailOutcome> {
+        self.by_id(run_key, activity_id, |token| {
+            self.fail_activity(
+                token,
+                failure.clone(),
+                classification.clone(),
+                None,
+                identity.clone(),
+                request.clone(),
+            )
+        })
+        .await
+    }
+
+    /// Cancel `activity_id`'s current attempt, addressed by ID
+    /// (`RespondActivityTaskCanceledById`). An attempt no worker started refuses
+    /// it (`respondactivitytaskcanceled/api.go:81-88 @ v1.31.0`).
+    pub async fn cancel_activity_by_id(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+        details: Option<Payloads>,
+        identity: Option<WorkerIdentity>,
+        request: RequestContext,
+    ) -> Result<WorkflowState> {
+        self.by_id(run_key, activity_id, |token| {
+            self.cancel_activity(token, details.clone(), identity.clone(), request.clone())
+        })
+        .await
+    }
+
+    /// Record a heartbeat for `activity_id`'s current attempt, addressed by ID
+    /// (`RecordActivityTaskHeartbeatById`). An attempt no worker started
+    /// refuses it (`recordactivitytaskheartbeat/api.go:73-75 @ v1.31.0`).
+    pub async fn record_heartbeat_by_id(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+        details: Option<Payloads>,
+        identity: Option<WorkerIdentity>,
+    ) -> Result<ActivityHeartbeatOutcome> {
+        self.by_id(run_key, activity_id, |token| {
+            self.record_heartbeat(token, details.clone(), identity.clone())
+        })
+        .await
+    }
+
+    /// Answer a by-ID response with `answer` for the attempt current now,
+    /// resolving again while a retry or a new scheduling moves the attempt on
+    /// between the resolution and the write. The refused write changed
+    /// nothing, so the response can still apply to the attempt that replaced it.
+    async fn by_id<T, Fut>(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+        mut answer: impl FnMut(ActivityTaskToken) -> Fut,
+    ) -> Result<T>
+    where
+        Fut: Future<Output = Result<T>>,
+    {
+        let mut resolutions = 0;
+        loop {
+            let token = self.resolve_activity_token(run_key, activity_id).await?;
+            match answer(token).await {
+                Err(error) if attempt_changed(&error) && resolutions < BY_ID_RESOLUTIONS => {
+                    resolutions += 1;
+                }
+                outcome => return outcome,
+            }
+        }
+    }
+
+    /// Complete by ID an activity whose current attempt no worker started.
+    ///
+    /// v1.31.0 writes a started event carrying the completing caller's
+    /// identity and then the completion, in one update of the run
+    /// (`respondactivitytaskcompleted/api.go:89-105 @ v1.31.0`); only that verb
+    /// does. The kernel's `ActivityCompletedById` computes both in one
+    /// transition, so neither half commits alone, and a worker that started the
+    /// attempt first keeps its own start. Its start's stamp bump makes the
+    /// attempt's queued dispatch stale.
+    ///
+    /// A refusal whose request the run already recorded is the success it was,
+    /// as the existing runtime answers a repeat (`runtime/activity.rs`).
+    async fn complete_unstarted_activity_by_id(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+        result: Payloads,
+        identity: Option<WorkerIdentity>,
+        request: RequestContext,
+    ) -> Result<WorkflowState> {
         let key = self.key_of(run_key)?;
-        let started = self
+        let request_id = request.request_id.0.clone();
+        let completed = self
             .transition(
                 &key,
                 |c, ctx| {
                     let now = at(ctx.now_unix_nanos());
-                    c.start_activity(
-                        ActivityStartRequest {
-                            request_id: None,
+                    c.apply(
+                        Command::ActivityCompletedById(ActivityCompletedByIdRequest {
                             activity_id: activity_id.to_owned(),
-                            identity: identity.clone(),
-                            principal: request.principal.clone(),
-                            mode: ActivityStartMode::CompletedById,
+                            result: result.clone(),
+                            worker_identity: identity.clone(),
+                            request: request.clone(),
                             now,
-                        },
+                        }),
                         ctx,
                     )
                     .map(|t| t.next_state)
                 },
-                |c| {
-                    let started = c.state().ok().flatten().and_then(|s| {
-                        s.activities
-                            .get(activity_id)
-                            .map(|a| a.started_event_id.is_some())
-                    });
-                    match started {
-                        Some(false) => Ok(()),
-                        Some(true) => Err("activity already started"),
-                        None => Err("activity not found for by-id force start"),
-                    }
-                },
+                |_| Ok(()),
             )
             .await;
-        match started {
-            Ok(state) => {
-                let activity = state
-                    .activities
-                    .get(activity_id)
-                    .ok_or_else(|| anyhow!("activity {activity_id} is missing after its start"))?;
-                Ok(ActivityTaskToken {
-                    run_key,
-                    activity_id: activity_id.to_owned(),
-                    schedule_event_id: activity.schedule_event_id,
-                    attempt: activity.attempt,
-                    shard_epoch: EPOCH,
-                })
+        let state = match completed {
+            Ok(state) => state,
+            Err(error) if error.is::<KernelRejected>() && !request_id.is_empty() => {
+                let repeat = self
+                    .read(&key, |c| {
+                        Ok(match c.has_request(&request_id)? {
+                            true => c.state()?,
+                            false => None,
+                        })
+                    })
+                    .await?;
+                return repeat.ok_or(error);
             }
-            Err(error) if error.is::<ActivityTaskNotFound>() => {
-                match self.resolve_activity_token(run_key, activity_id).await {
-                    Ok(token) => Ok(token),
-                    Err(_) => Err(error),
-                }
-            }
-            Err(error) => Err(error),
-        }
+            Err(error) => return Err(error),
+        };
+        self.waits.notify(state.run_key, state.last_event_id).await;
+        Ok(state)
     }
 
     /// A fast-path run's state; `None` when `run_key` is not one.
@@ -4386,23 +4513,49 @@ fn resolve_conflict(
 
 /// The existing runtime's activity-token fence, minus the shard epoch (see
 /// [`EPOCH`]): the token's attempt must still be the live, started attempt.
-fn check_token(c: &WorkflowRun, token: &ActivityTaskToken) -> Result<(), &'static str> {
+fn check_token(c: &WorkflowRun, token: &ActivityTaskToken) -> Result<(), ActivityTaskNotFound> {
     let Some(state) = c.state().ok().flatten() else {
-        return Err("run not found");
+        return Err(not_found("run not found"));
     };
     let Some(activity) = state.activities.get(&token.activity_id) else {
-        return Err("activity not found");
+        return Err(not_found("activity not found"));
     };
+    // A token naming an earlier schedule or attempt of an activity that still
+    // exists is the one refusal a by-ID response resolves again from, as the
+    // existing runtime marks it (`activity_answers_token`, `runtime/activity.rs`).
     if activity.schedule_event_id != token.schedule_event_id {
-        return Err("schedule event id mismatch");
+        return Err(ActivityTaskNotFound {
+            reason: "schedule event id mismatch",
+            cause: ActivityTaskNotFoundCause::AttemptChanged,
+        });
     }
     if activity.attempt != token.attempt {
-        return Err("attempt mismatch");
+        return Err(ActivityTaskNotFound {
+            reason: "attempt mismatch",
+            cause: ActivityTaskNotFoundCause::AttemptChanged,
+        });
     }
     if activity.started_at.is_none() {
-        return Err("activity not started");
+        return Err(not_found("activity not started"));
     }
     Ok(())
+}
+
+/// A refusal no fresh resolution can change: the run or activity is gone, the
+/// attempt has not started, or a queued task is stale.
+fn not_found(reason: &'static str) -> ActivityTaskNotFound {
+    ActivityTaskNotFound {
+        reason,
+        cause: ActivityTaskNotFoundCause::Other,
+    }
+}
+
+/// Whether `error` refused a by-ID response only because the attempt it
+/// resolved has moved on, so resolving again can apply it to the current one.
+fn attempt_changed(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ActivityTaskNotFound>()
+        .is_some_and(|refused| refused.cause == ActivityTaskNotFoundCause::AttemptChanged)
 }
 
 /// What an activity's scheduled event carries that its state does not.

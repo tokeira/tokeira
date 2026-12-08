@@ -1905,8 +1905,8 @@ async fn heartbeats_and_by_id_tokens_follow_v1_31_0() {
         RunId(tokeira_types::Uuid::from_u128(9)),
     );
     let resolve = |run_key, activity_id: &'static str| {
-        let runtime = &runtime;
-        async move { runtime.resolve_activity_token(run_key, activity_id).await }
+        let fast = &fast;
+        async move { fast.resolve_activity_token(run_key, activity_id).await }
     };
     assert!(matches!(
         resolve(elsewhere, "a1").await,
@@ -2039,8 +2039,9 @@ async fn a_fast_path_run_reports_its_history_size() {
 }
 
 // Completed-by-id on an activity no worker started writes a started event with
-// the caller's identity, then the completion; an attempt already started keeps
-// its own start (respondactivitytaskcompleted/api.go:89-105 @ v1.31.0).
+// the caller's identity and the completion in one commit, while the other by-id
+// responses refuse that attempt (respondactivitytaskcompleted/api.go:89-105,
+// recordactivitytaskheartbeat/api.go:73-75 @ v1.31.0).
 #[tokio::test]
 async fn completed_by_id_starts_an_unstarted_activity() {
     let fast = open_with(BufferedQueryRegistry::default()).await;
@@ -2055,41 +2056,34 @@ async fn completed_by_id_starts_an_unstarted_activity() {
     ));
     complete(&fast, vec![schedule_activity()]).await;
     let now = OffsetDateTime::now_utc();
-
-    let token = runtime
-        .force_start_activity_for_completion(
-            run_key,
-            "a1",
-            WorkerIdentity("by-id".into()),
-            request("force-1", now),
-        )
-        .await
-        .unwrap();
     let before = kinds(&fast).await;
-    let again = runtime
-        .force_start_activity_for_completion(
-            run_key,
-            "a1",
-            WorkerIdentity("other".into()),
-            request("force-2", now),
-        )
+
+    let error = runtime
+        .record_activity_heartbeat_by_id(run_key, "a1", None, None)
         .await
-        .unwrap();
-    assert_eq!(again, token);
+        .unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<ActivityTokenResolutionError>(),
+            Some(ActivityTokenResolutionError::ActivityNotStarted { .. })
+        ),
+        "{error:?}"
+    );
     assert_eq!(kinds(&fast).await, before);
 
     runtime
-        .complete_activity_task(
-            token,
+        .complete_activity_task_by_id(
+            run_key,
+            "a1",
             payloads("done"),
             Some(WorkerIdentity("by-id".into())),
             request("complete-1", now),
         )
         .await
         .unwrap();
-    let kinds = kinds(&fast).await;
+    let after = kinds(&fast).await;
     assert_eq!(
-        kinds[kinds.len() - 3..],
+        after[before.len()..],
         [
             "ActivityTaskStarted",
             "ActivityTaskCompleted",
@@ -2102,6 +2096,25 @@ async fn completed_by_id_starts_an_unstarted_activity() {
         _ => None,
     });
     assert_eq!(identity, Some(WorkerIdentity("by-id".into())));
+
+    let error = runtime
+        .complete_activity_task_by_id(
+            run_key,
+            "a1",
+            payloads("again"),
+            None,
+            request("complete-2", now),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<ActivityTokenResolutionError>(),
+            Some(ActivityTokenResolutionError::ActivityNotFound { .. })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(kinds(&fast).await, after);
 }
 
 // A run its run timeout closes tells the callers waiting on it, as v1.31.0's

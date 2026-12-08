@@ -39,11 +39,10 @@ use tokeira_kernel::{
     WorkflowState, WorkflowTaskCompletedRequest,
 };
 use tokeira_runtime::{
-    ActivityTokenResolutionError, DeleteWorkflowRequest, MultiOperationResult,
-    PendingUpdateTransport, QueryResult, ResetWorkflowResult, SignalWithStartResult,
-    StartWorkflowResult, StartedActivityTask, StartedWorkflowTask, UpdateActivitiesOptionsRequest,
-    UpdateLifecycleSnapshot, UpdateTransportResolution, UpdateWaitPolicy, WorkflowActivation,
-    WorkflowDeletion,
+    DeleteWorkflowRequest, MultiOperationResult, PendingUpdateTransport, QueryResult,
+    ResetWorkflowResult, SignalWithStartResult, StartWorkflowResult, StartedActivityTask,
+    StartedWorkflowTask, UpdateActivitiesOptionsRequest, UpdateLifecycleSnapshot,
+    UpdateTransportResolution, UpdateWaitPolicy, WorkflowActivation, WorkflowDeletion,
 };
 use tokeira_storage::{
     ActivityDispatchIdentity, AttributedHistoryEvent, BacklogBandStats, BacklogEntry,
@@ -393,28 +392,82 @@ impl WorkflowRuntimeApi for FastPathRuntime {
         .await
     }
 
-    /// Fast-path runs resolve here: the trait's default answers `RunNotFound`,
-    /// which the edge renders as "workflow not found" for a run that exists.
-    async fn resolve_activity_token(
+    // The trait's defaults answer `RunNotFound`, which the edge renders as
+    // "workflow not found" for a run that exists, so fast-path runs answer here.
+    async fn complete_activity_task_by_id(
         &self,
         run_key: RunKey,
         activity_id: &str,
-    ) -> std::result::Result<ActivityTaskToken, ActivityTokenResolutionError> {
-        self.backend
-            .resolve_activity_token(run_key, activity_id)
-            .await
+        result: Payloads,
+        identity: Option<tokeira_types::WorkerIdentity>,
+        request: RequestContext,
+    ) -> Result<WorkflowMutationOutcome> {
+        let activity_id = activity_id.to_owned();
+        Ok(outcome(
+            &self
+                .detached(move |fast| async move {
+                    fast.complete_activity_by_id(run_key, &activity_id, result, identity, request)
+                        .await
+                })
+                .await?,
+        ))
     }
 
-    async fn force_start_activity_for_completion(
+    async fn fail_activity_task_by_id(
         &self,
         run_key: RunKey,
         activity_id: &str,
-        identity: tokeira_types::WorkerIdentity,
+        failure: Payload,
+        failure_classification: tokeira_runtime::retry::ActivityFailure,
+        identity: Option<tokeira_types::WorkerIdentity>,
         request: RequestContext,
-    ) -> Result<ActivityTaskToken> {
+    ) -> Result<()> {
+        let activity_id = activity_id.to_owned();
+        let _: FailOutcome = self
+            .detached(move |fast| async move {
+                fast.fail_activity_by_id(
+                    run_key,
+                    &activity_id,
+                    failure,
+                    failure_classification,
+                    identity,
+                    request,
+                )
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn cancel_activity_task_by_id(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+        details: Option<Payloads>,
+        identity: Option<tokeira_types::WorkerIdentity>,
+        request: RequestContext,
+    ) -> Result<WorkflowMutationOutcome> {
+        let activity_id = activity_id.to_owned();
+        Ok(outcome(
+            &self
+                .detached(move |fast| async move {
+                    fast.cancel_activity_by_id(run_key, &activity_id, details, identity, request)
+                        .await
+                })
+                .await?,
+        ))
+    }
+
+    async fn record_activity_heartbeat_by_id(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+        details: Option<Payloads>,
+        identity: Option<tokeira_types::WorkerIdentity>,
+    ) -> Result<tokeira_runtime::ActivityHeartbeatOutcome> {
         let activity_id = activity_id.to_owned();
         self.detached(move |fast| async move {
-            fast.force_start_activity_for_completion(run_key, &activity_id, identity, request)
+            fast.record_heartbeat_by_id(run_key, &activity_id, details, identity)
                 .await
         })
         .await
@@ -1253,34 +1306,92 @@ impl WorkflowRuntimeApi for RoutedRuntime {
         }
     }
 
-    async fn resolve_activity_token(
+    async fn complete_activity_task_by_id(
         &self,
         run_key: RunKey,
         activity_id: &str,
-    ) -> std::result::Result<ActivityTaskToken, ActivityTokenResolutionError> {
+        result: Payloads,
+        identity: Option<tokeira_types::WorkerIdentity>,
+        request: RequestContext,
+    ) -> Result<WorkflowMutationOutcome> {
         if self.run(run_key) {
-            self.fast.resolve_activity_token(run_key, activity_id).await
+            self.fast
+                .complete_activity_task_by_id(run_key, activity_id, result, identity, request)
+                .await
         } else {
             self.existing
-                .resolve_activity_token(run_key, activity_id)
+                .complete_activity_task_by_id(run_key, activity_id, result, identity, request)
                 .await
         }
     }
 
-    async fn force_start_activity_for_completion(
+    async fn fail_activity_task_by_id(
         &self,
         run_key: RunKey,
         activity_id: &str,
-        identity: tokeira_types::WorkerIdentity,
+        failure: Payload,
+        failure_classification: tokeira_runtime::retry::ActivityFailure,
+        identity: Option<tokeira_types::WorkerIdentity>,
         request: RequestContext,
-    ) -> Result<ActivityTaskToken> {
+    ) -> Result<()> {
         if self.run(run_key) {
             self.fast
-                .force_start_activity_for_completion(run_key, activity_id, identity, request)
+                .fail_activity_task_by_id(
+                    run_key,
+                    activity_id,
+                    failure,
+                    failure_classification,
+                    identity,
+                    request,
+                )
                 .await
         } else {
             self.existing
-                .force_start_activity_for_completion(run_key, activity_id, identity, request)
+                .fail_activity_task_by_id(
+                    run_key,
+                    activity_id,
+                    failure,
+                    failure_classification,
+                    identity,
+                    request,
+                )
+                .await
+        }
+    }
+
+    async fn cancel_activity_task_by_id(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+        details: Option<Payloads>,
+        identity: Option<tokeira_types::WorkerIdentity>,
+        request: RequestContext,
+    ) -> Result<WorkflowMutationOutcome> {
+        if self.run(run_key) {
+            self.fast
+                .cancel_activity_task_by_id(run_key, activity_id, details, identity, request)
+                .await
+        } else {
+            self.existing
+                .cancel_activity_task_by_id(run_key, activity_id, details, identity, request)
+                .await
+        }
+    }
+
+    async fn record_activity_heartbeat_by_id(
+        &self,
+        run_key: RunKey,
+        activity_id: &str,
+        details: Option<Payloads>,
+        identity: Option<tokeira_types::WorkerIdentity>,
+    ) -> Result<tokeira_runtime::ActivityHeartbeatOutcome> {
+        if self.run(run_key) {
+            self.fast
+                .record_activity_heartbeat_by_id(run_key, activity_id, details, identity)
+                .await
+        } else {
+            self.existing
+                .record_activity_heartbeat_by_id(run_key, activity_id, details, identity)
                 .await
         }
     }

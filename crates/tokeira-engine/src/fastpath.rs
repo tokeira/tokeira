@@ -26,8 +26,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
 use tokeira_edge::{
-    HistoryWaitRegistry, NamespaceCache, ResolvedNamespace,
-    translate::to_internal::namespace_id_for, workflow_service::WorkflowRuntimeApi,
+    HistoryWaitRegistry, NamespaceCache, ResolvedNamespace, workflow_service::WorkflowRuntimeApi,
 };
 use tokeira_fastpath::{
     FaultPlan, Log, MemoryLog,
@@ -47,7 +46,9 @@ const LOG_ID: &str = "TOKEIRA_FASTPATH_LOG_ID";
 const VISIBILITY: &str = "TOKEIRA_FASTPATH_VISIBILITY";
 /// `TOKEIRA_FASTPATH_NAMESPACES`'s value for every namespace but the system one.
 const EVERY_NAMESPACE: &str = "*";
-/// The engine's own namespace, whose internal workflows stay on the existing path.
+/// The system namespace, whose workflows stay on the existing path. `*` excludes
+/// it by the ID it is registered with when the fast path opens; one registered
+/// later is not excluded.
 const SYSTEM_NAMESPACE: &str = "temporal-system";
 /// When set, every 15 seconds the engine logs where open fast-path runs wait.
 const STALL_REPORT: &str = "TOKEIRA_FASTPATH_STALL_REPORT";
@@ -99,28 +100,39 @@ pub(crate) async fn open(
     if names.is_empty() {
         return Ok(None);
     }
+    // A namespace's ID comes from its registry record, allocated when it is
+    // registered (`service/frontend/namespace_handler.go:185 @ v1.31.0`), so the
+    // selection holds the IDs the records carry, read back after registering.
     let selection = if names == [EVERY_NAMESPACE] {
-        NamespaceSelection::AllBut(vec![namespace_id_for(SYSTEM_NAMESPACE)])
+        let system = namespaces
+            .get(SYSTEM_NAMESPACE)
+            .await?
+            .map(|namespace| namespace.namespace_id);
+        NamespaceSelection::AllBut(system.into_iter().collect())
     } else {
+        let mut selected = Vec::with_capacity(names.len());
         for name in &names {
             if namespaces.get(name).await?.is_none() {
                 namespaces
                     .insert(ResolvedNamespace::active(name.clone()))
                     .await?;
             }
+            let namespace_id = namespaces
+                .get(name)
+                .await?
+                .with_context(|| format!("namespace {name} is missing after its registration"))?
+                .namespace_id;
             // `RegisterNamespace` gives a namespace the predefined search
             // attributes; one registered here by name gets them the same way.
             // The sink refuses an image with an attribute the namespace does not
             // know, so without them a run's first upsert of one would never
             // become visible. Seeding is an idempotent upsert.
-            tokeira_projection::seed_predefined_search_attributes(
-                visibility_store,
-                namespace_id_for(name),
-            )
-            .await
-            .with_context(|| format!("seed the predefined search attributes of {name}"))?;
+            tokeira_projection::seed_predefined_search_attributes(visibility_store, namespace_id)
+                .await
+                .with_context(|| format!("seed the predefined search attributes of {name}"))?;
+            selected.push(namespace_id);
         }
-        NamespaceSelection::Only(names.iter().map(|name| namespace_id_for(name)).collect())
+        NamespaceSelection::Only(selected)
     };
     let log = open_log(engine_dsql_endpoint).await?;
     let faults = Arc::new(FaultPlan::from_env().context("parse TOKEIRA_FASTPATH_FAULT")?);

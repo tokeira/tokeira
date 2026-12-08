@@ -284,8 +284,22 @@ does: a little after the change, from the run's state as it is then
 - **Write.** Once a second, the writer reads each noted run from memory. It
   builds the run's image with the existing path's own builder
   (`tokeira_storage::prepare_workflow_projection`, made public for this) and
-  applies it through the engine's projection sink. Runs in one rollup stripe
-  are applied one at a time, as the projector applies them.
+  applies it through the engine's projection sink. Each rollup stripe has its
+  own lane, and a lane hands its stripe's images to the sink in one call
+  (`ProjectionSink::apply_many`). The answer for each image is what applying
+  it alone would give.
+- **Shared transactions.** On DSQL the sink writes a call's images in a few
+  transactions rather than one each (`crates/tokeira-projection/src/dsql_batch.rs`).
+  Under the stripe's lock, one transaction reads every run's stored row and
+  attribute versions, keeps only the images newer than what is stored, and
+  writes them as multi-row statements: the rows, the attribute cells and
+  values, the older versions' removal, and the rollup counters summed per
+  counter row. Each counter row belongs to one stripe, so two lanes never write
+  the same one. Four kinds of image are applied alone, as before: one whose
+  memo is split into parts, one too large for a single transaction, a
+  deletion, and a second image of a run already in the call.
+  `TOKEIRA_FASTPATH_VISIBILITY=single` applies every image alone; `off` turns
+  the writer off.
 - **Only visible changes.** An image is written only when its visible fields
   changed since the run's last applied image. Those changes are v1.31.0's write
   moments:
@@ -316,12 +330,14 @@ reasons outside visibility:
 - one memo test starts its run with signal-with-start, which is refused;
 - the four delete tests call `DeleteWorkflowExecution`, which is refused.
 
-On DSQL, a run costs one visibility transaction for each pass in which
-something visible changed, plus a registry lookup for each search attribute in
-its image. A short workflow measured 1.15 of them, about 0.14 DPU, a quarter
-more than its log writes. With `tokeirad`'s default connection pool the writer
-keeps lists current up to about 100 workflows a second (*Visibility on DSQL*).
-The other DSQL measurements were taken before the fast path wrote visibility.
+On DSQL, a run gets one image for each pass in which something visible
+changed: a short workflow measured 1.12. With shared transactions those images
+write about 2.2 KB a workflow, about 0.12 DPU, a quarter more than its log
+writes. With `tokeirad`'s default connection pool, the writer kept lists
+current at every rate the engine held, up to 400 workflows a second, and
+through its overload at 500. One image per transaction kept them current only
+up to about 100 (*Visibility on DSQL*). The other DSQL measurements were taken
+before the fast path wrote visibility.
 
 ## What the tests show so far
 
@@ -620,12 +636,13 @@ The runs above kept the existing storage in memory. The projection sink was in
 memory too, so DSQL never saw a visibility write. These runs put the existing
 storage on the cluster (`storage = "dsql"`), so the writer applies its images
 to DSQL through the engine's projection sink, as the existing projector does.
-That engine also runs the existing path's background work. So each rate ran
-twice on the same setup: with the writer on, and with
-`TOKEIRA_FASTPATH_VISIBILITY=off` as the control.
+That engine also runs the existing path's background work, so each run has a
+control ladder with `TOKEIRA_FASTPATH_VISIBILITY=off` on the same cluster.
 
-The machines, build, workload and window are those under *Method*, on a fresh
-cluster. Each step also recorded:
+There were two runs, each on a fresh cluster. The first applied one image per
+transaction (`single`), the second shared transactions (`on`, the default).
+The machines, build, workload and window are those under *Method*. Each step
+also recorded:
 - the writer's pass times and outcomes (`tokeira_fastpath_visibility_*`);
 - the projection apply's statement times and connection waits;
 - after the drain, `CountWorkflowExecutions` of completed runs, every 5 seconds
@@ -634,6 +651,82 @@ cluster. Each step also recorded:
 Idle, with a worker connected, the DSQL-backed engine used 120 DPU a minute,
 almost all of it reads by the existing path's scanners. In that time the fast
 path made no append and the writer wrote nothing.
+
+#### Shared transactions
+
+Before the ladders, two live tests ran against the run's cluster
+(`crates/tokeira-projection/src/dsql_batch_tests.rs`). The first applies the
+starts and closes of 40 runs, stale images among them, both one at a time and
+in shared calls. Both ways gave the same outcomes, rows, attribute matches and
+rollup counts, and left no rows below any run's version. The second checks
+that each shared statement reads by its table's key and that none scans a
+table. The existing live projection tests passed too.
+
+The shared ladder ran from 10 to 600 a second. After it, on the same cluster,
+one image per transaction ran at 100 and 200, and the writer was off at 200,
+400 and 500.
+
+| Workflows a second | CPU: shared / one image / off | A pass: runs, seconds | Every run visible |
+|---:|---:|---:|---|
+| 10 | 6% / – / – | 12, 0.06 | at the second count |
+| 50 | 14% / – / – | 57, 0.11 | at the second count |
+| 100 | 24% / 28% / – | 115, 0.13 | at the second count |
+| 200 | 41% / 47% / 40% | 222, 0.17 | at the second count; one image: 78 s after the last run finished |
+| 300 | 58% / – / – | 336, 0.23 | at the second count |
+| 400 | 76% / – / 73% | 451, 0.31 | at the second count |
+| 500 | overloaded / – / 88% | 834, 0.56 | every run it finished, at the second count |
+
+The second count is 5 seconds after the first. The first comes as the last run
+finishes, before the writer's next pass.
+
+The DSQL figures below are per workflow, each summed over a whole ladder. A
+step's own minutes would not do: CloudWatch's minutes do not line up with the
+steps, so each step's writes spill into its neighbours'.
+
+| Writer | Bytes written | Write DPU |
+|---|---:|---:|
+| off (200 to 500) | 9.2 KB | 0.448 |
+| one image per transaction (100, 200) | 11.4 KB | 0.560 |
+| shared (100 to 600) | 11.4 KB | 0.558 |
+
+Read DPU is left out. The counts after each drain read heavily, and the
+writer-off ladder counted for two minutes after every step, because its runs
+never appear. Compute DPU per workflow falls as the rate rises, so it is
+compared at one rate. At 200 a second it was 0.008 with the writer off, 0.012
+shared, and 0.031 with one image per transaction.
+
+**What sharing changed.**
+- **Throughput.** Lists stayed current at every rate the engine held. Each
+  lane made one transaction a pass, 16 a second at any rate. At 400 a second a
+  transaction carried 28 images in about 64 ms of statements: about 2.3 ms of
+  connection time an image, against about 18 ms for an image alone. By
+  connection time alone, the projection's five connections would carry about
+  2,000 images a second at that size; the run did not reach it. The lanes waited
+  44 ms on average for a connection, as all 16 start their pass together.
+- **Cost.** The write cost did not move. Both ways a workflow's images wrote
+  about 2.2 KB, about 0.11 write DPU, over the writer-off engine. Sharing
+  changes how many transactions carry the bytes, not the bytes. One image per
+  transaction made a transaction for each image, 114 a second at 100 workflows
+  a second, and a registry lookup for each of its attributes. Sharing made 16
+  a second and read the registry once a call. Visibility's compute DPU at 200
+  a second fell from 0.023 a workflow to 0.004. All told, visibility added
+  about 0.12 DPU to a short workflow, a quarter more than its log writes.
+- **CPU.** The shared writer used about one point of the core at 200 a second
+  and three at 400. One image per transaction used seven at 200.
+- **Conflicts.** None. Each counter row belongs to one stripe, and each stripe
+  to one lane, so no two shared transactions write the same counter row.
+
+**The top rate.** With the writer off, this run's engine held 500 a second, at
+88% of the core with a p99 of 419 ms. With the shared writer on, 400 held at
+76%. At 500 it ran for about 85 seconds, then overloaded at 89%, and its
+latency grew without bound. The writer kept up even then, with passes of 834
+runs taking 0.56 s. So the difference at 500 is the writer's few points of a
+core that is already nearly full. With or without visibility, this machine's
+limit is CPU, at about 500 a second.
+
+#### One image per transaction
+
+These are the first run's figures.
 
 | Workflows a second | DPU per workflow, on / off | Record writes per workflow | CPU, on / off | Every run visible |
 |---:|---:|---:|---:|---|
@@ -650,10 +743,10 @@ the writer fell behind, so the window holds fewer writes than its workflows
 will need and the writer-on DPU understates their cost. The idle cost is in
 every figure, which is why the lowest rate costs most.
 
-**What a record write costs.** It is one read-write transaction, writing about
-1.9 KB: the row, the search-attribute cells and values, and the rollup
-counters. It also needs one read-only transaction for each search attribute in
-the image, to look it up in the registry, uncached
+**What a record write costs.** It is one read-write transaction for the image,
+writing about 1.9 KB: the row, the search-attribute cells and values, and the
+rollup counters. It also needs one read-only transaction for each search
+attribute in the image, to look it up in the registry, uncached
 (`crates/tokeira-projection/src/dsql_store.rs`, `resolve_attr`). The workflow
 task's `BuildIds` puts one in every image. In the steady minutes each write
 added about 0.09 write DPU and 0.03 compute DPU. Its reads were lost in the
@@ -673,7 +766,10 @@ gives projection work 5 of its 50 connections, shared with the existing
 projector.
 With that pool, lists keep up with a fast-path namespace of about 100 workflows
 a second. Above that the backlog grows without bound: at 200 the last runs
-became visible 99 seconds after they finished.
+became visible 99 seconds after they finished. The second run's one-image
+ladder repeated this: its writes peaked at 143 a second, and at 200 the last
+runs became visible 78 seconds after they finished, after passes of up to 56
+seconds.
 
 Each step ran on a fresh engine and log id. So a backlog the writer had not
 written when its engine stopped was never written: a reopened log notes every
@@ -688,14 +784,16 @@ on, 400 held, at 79% of the core. At 500 it overloaded within 40 seconds and
 finished only 105 a second. A writer that has fallen behind reads, builds and
 hashes passes of 4,000 to 6,000 runs, which takes the headroom.
 
-**What would lift the writer's ceiling.**
-- One transaction for many runs' images: a new sink method in
-  `tokeira-projection`.
+#### What is left
+
+Shared transactions are the change that most lifted the writer's ceiling. Two
+others are findings about the existing server, reported rather than made on
+this branch:
 - Search attributes resolved from a cache rather than one query each per
-  apply. That saves a read-only transaction per write, but frees little
-  connection time. The existing projector makes the same lookups, so this is a
-  finding about the existing server, reported rather than fixed on this branch.
-- A larger projection share of the pool, which is engine configuration.
+  apply. The shared path already reads the registry once a call, but an image
+  applied alone, and the existing projector, still look each one up.
+- A larger projection share of the pool, which is engine configuration. With
+  shared transactions the default share carried every rate the engine held.
 
 ## Findings
 
@@ -705,9 +803,9 @@ hashes passes of 4,000 to 6,000 runs, which takes the headroom.
 |---|---|---|
 | 1. Durable | Held | Over the in-memory log, a kill at every fault point for generated workloads, then replay, reaches the uninterrupted state (`tests/durable.rs`). Through the server on DSQL, a kill at each of the four fault points under 2,000 stage 1 workflows, then replay by a second process: every workflow finished correctly. |
 | 2. Conformant | Not held | The functional corpus's in-scope suites ran on both paths. Each fast-path failure that is not a refusal of an out-of-scope feature is one of the open deviations. Beside the corpus: the SDK worker completes every stage 1 operation; the one-activity and stage 1 histories match v1.31.0's event for event; the Temporal CLI reads them back; the SDK's queries-and-updates check passes on both paths with matching histories; out-of-scope calls are refused (`Unimplemented`, `Unsupported`), and a refused transition commits nothing. Seven deviations remain open, listed under *Conformance with v1.31.0*. |
-| 3. One write per batch | Held | At every rate, appends, statements and round trips were the same number: one `INSERT` per batch. No read on the hot path: no resolution read in any run, the only read being replay's at start. The cluster's transactions tracked the appends. Idle: an hour with a worker connected made no store operation. Visibility is written outside the log (*Visibility*): a short workflow measured 1.15 record writes, each one read-write transaction and a registry lookup, about 0.14 DPU in all (*Visibility on DSQL*). |
+| 3. One write per batch | Held | At every rate, appends, statements and round trips were the same number: one `INSERT` per batch. No read on the hot path: no resolution read in any run, the only read being replay's at start. The cluster's transactions tracked the appends. Idle: an hour with a worker connected made no store operation. Visibility is written outside the log (*Visibility*), in transactions that many runs share: a short workflow's images cost about 0.12 DPU (*Visibility on DSQL*). |
 | 4. Faster per step | Held | The fast path's durable step averaged 10.8 to 12.5 ms at every rate up to 500, waiting for the append in flight included. The existing backend's successful commit averaged 21.3 to 31.4 ms. A workflow's durable writes: 7 records in 7 or fewer appends, against 12 commits and 2 conflicts. Same machine, same cluster. |
-| 5. A known ceiling | Held | The fast path: about 600 workflows a second on a c7g.medium (1 Graviton vCPU, 2 GiB), limited by CPU; the log was not the limit. Past it, nothing refuses work, and latency grows without bound. With the existing storage on DSQL as well, that engine's own background work lowers it to about 500, and visibility to between 400 and 500. With `tokeirad`'s default connection pool, the visibility writer keeps lists current up to about 100 a second (*Visibility on DSQL*). The existing backend: about 75 a second, limited by its DSQL connection pool. |
+| 5. A known ceiling | Held | The fast path: about 600 workflows a second on a c7g.medium (1 Graviton vCPU, 2 GiB), limited by CPU; the log was not the limit. Past it, nothing refuses work, and latency grows without bound. With the existing storage on DSQL as well, that engine's own background work lowers it to about 500, and the visibility writer's few points of the core to between 400 and 500. With `tokeirad`'s default connection pool, the writer kept lists current at every rate the engine held (*Visibility on DSQL*). The existing backend: about 75 a second, limited by its DSQL connection pool. |
 | 6. Bounded memory | Held, as measured | 7.3 KiB per open run, from 5,000 held open (the existing backend: 9.9 KiB). Not bounded over time: closed runs stay in memory at about 6.3 KiB each, because eviction is outside the spike. |
 | 7. Fenced | Held | Over the in-memory log, a second process stops the first and no segment is written twice (`tests/durable.rs`). On DSQL, two engines on one log, both ways round: a newcomer that wrote behind a busy engine stopped, and an engine that woke on a log taken over stopped. The survivor ran on without error. |
 

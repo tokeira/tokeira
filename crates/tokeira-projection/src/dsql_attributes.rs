@@ -196,7 +196,7 @@ pub(super) fn cell_batches(cells: usize) -> Vec<Range<usize>> {
         .collect()
 }
 
-const CELL_COLUMNS: &str = "namespace_id, run_key, authority_epoch, source_transition_seq, \
+pub(super) const CELL_COLUMNS: &str = "namespace_id, run_key, authority_epoch, source_transition_seq, \
     attr_id, attr_type, value_discriminator, keyword_value, int_value, bool_value, \
     double_value, datetime_value, text_token";
 

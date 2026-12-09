@@ -909,6 +909,10 @@ fn control_plane_case() -> Scenario {
     case.setup.namespaces.push(RpcRequest::RegisterNamespace(
         api::RegisterNamespaceRequest {
             namespace: "catalog".into(),
+            workflow_execution_retention_period: Some(prost_types::Duration {
+                seconds: 86_400,
+                nanos: 0,
+            }),
             ..Default::default()
         },
     ));

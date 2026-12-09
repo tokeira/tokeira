@@ -115,8 +115,11 @@ namespace behaviour can change without recreation.
    Service SHALL accept the request.
 6. IF `replication_config` names another cluster, THEN THE Namespace Service SHALL return
    `INVALID_ARGUMENT`.
-7. IF `is_global_namespace` is true, THEN THE Namespace Service SHALL return
-   `INVALID_ARGUMENT`.
+7. IF `promote_namespace` is true, THEN THE Namespace Service SHALL return
+   `INVALID_ARGUMENT` with message `global namespace is not enabled on this cluster,
+   cannot update global namespace or promote local namespace: <name>`, after the state
+   and the retention have been checked, and SHALL leave the record unchanged
+   (`service/frontend/namespace_handler.go:368, 520-533 @ v1.31.0`).
 8. WHEN `update_info.state` is unspecified or equals the stored state, THE Namespace
    Service SHALL leave the state unchanged.
 9. WHEN `update_info.state` moves the namespace from `REGISTERED` to `DEPRECATED`, from
@@ -130,6 +133,37 @@ namespace behaviour can change without recreation.
     reclaim any execution, then or after a restart.
 12. IF the namespace is in state `DELETED`, THEN THE admission layer SHALL refuse
     `UpdateNamespace` with the state error of Requirement 5.
+13. WHEN `config.workflow_execution_retention_ttl` is present, THE Namespace Service SHALL
+    validate it after the state and store it: a negative or mixed-sign period, or one
+    below the minimum, SHALL return `INVALID_ARGUMENT` with message `A valid retention
+    period is not set on request.` and leave the record unchanged. The minimum is 1 hour
+    (`system.namespaceMinRetentionLocal`), or 24 hours (`system.namespaceMinRetentionGlobal`)
+    when the request also asks for a promotion. A period over 100 years is capped. A
+    request without a config, or with a config that carries no retention, SHALL leave the
+    stored retention unchanged (`service/frontend/namespace_handler.go:59, 368, 439-451,
+    1065-1081`; `common/dynamicconfig/constants.go:198-207 @ v1.31.0`).
+14. `RegisterNamespace` SHALL refuse `is_global_namespace` with `INVALID_ARGUMENT` and
+    message `Cannot register global namespace when not enabled`; then validate
+    `workflow_execution_retention_period` as criterion 13 does against the 1 hour minimum,
+    a missing period counting as zero and being refused; and only then look the name up
+    (Requirement 6). There is no default retention on a request
+    (`service/frontend/namespace_handler.go:92-130 @ v1.31.0`). The bootstrap `default`
+    namespace keeps its 24 hours.
+15. A stored retention SHALL NOT be validated again: a record keeps the retention it has,
+    and retention is checked only when a request sets it.
+16. THE other `config` fields SHALL NOT be honoured: bad binaries, `delete_bad_binary`,
+    the archival settings and custom search attribute aliases are accepted and ignored,
+    because Tokeira stores none of them. `DescribeNamespace`, `ListNamespaces` and the
+    `UpdateNamespace` response SHALL carry an empty `bad_binaries`, not an absent one
+    (`service/frontend/namespace_handler.go:198, 885 @ v1.31.0`).
+17. WHEN a request names a namespace longer than 1,000 bytes, THE admission layer SHALL
+    return `INVALID_ARGUMENT` with message `Namespace length exceeds limit.`, after
+    authorization and before the name is looked up; `RegisterNamespace` SHALL give the same
+    answer. An empty name on `RegisterNamespace` SHALL be refused next, by the admission
+    layer and before the request's own checks, with `INVALID_ARGUMENT` and message
+    `Namespace not set on request.`
+    (`common/rpc/interceptor/namespace_validator.go:34, 110-129, 273-279`;
+    `service/frontend/workflow_handler.go:451, 6676-6685 @ v1.31.0`).
 
 ### Requirement 2: DeprecateNamespace
 
@@ -277,6 +311,9 @@ it, so that existing error handling works unchanged.
    return `ALREADY_EXISTS` with message `Namespace "<name>" already exists`, the name
    quoted as Go's `%q` quotes it, and with a `NamespaceAlreadyExistsFailure` detail
    (`service/frontend/namespace_handler.go:116-122 @ v1.31.0`).
+2. THE global flag and the retention (Requirement 1.14) SHALL be checked before the name
+   is looked up, so a registration with a bad retention on a name that exists SHALL return
+   the retention error (`service/frontend/namespace_handler.go:97-122 @ v1.31.0`).
 
 ## Iteration and Feedback Notes
 

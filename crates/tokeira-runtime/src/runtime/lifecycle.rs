@@ -168,14 +168,56 @@ where
             .await
     }
 
+    /// [`Self::start_workflow_with_policy_and_callback_limit`] for a start
+    /// that carries a refusal of Tokeira's own, of a field v1.31.0 does not
+    /// check. The refusal is answered as [`NewRunRefused`] only where the
+    /// call is about to start a run, after the ID policies and before
+    /// anything is written, so TERMINATE_EXISTING leaves the running workflow
+    /// alone. A deduplicated request, USE_EXISTING on a running workflow and
+    /// a policy's rejection are answered as v1.31.0 answers them
+    /// (`service/history/api/startworkflow/api.go:329-347, 412-462 @ v1.31.0`).
+    pub async fn start_workflow_with_policy_refusing_new_run(
+        &self,
+        request: StartRequest,
+        completion_callback_limit: usize,
+        own_refusal: Option<String>,
+    ) -> Result<StartWorkflowResult> {
+        self.start_workflow_with_policy_at_callback_limit_refusing(
+            request,
+            Some(completion_callback_limit),
+            own_refusal,
+        )
+        .await
+    }
+
     async fn start_workflow_with_policy_at_callback_limit(
+        &self,
+        request: StartRequest,
+        completion_callback_limit: Option<usize>,
+    ) -> Result<StartWorkflowResult> {
+        self.start_workflow_with_policy_at_callback_limit_refusing(
+            request,
+            completion_callback_limit,
+            None,
+        )
+        .await
+    }
+
+    async fn start_workflow_with_policy_at_callback_limit_refusing(
         &self,
         mut request: StartRequest,
         completion_callback_limit: Option<usize>,
+        own_refusal: Option<String>,
     ) -> Result<StartWorkflowResult> {
+        let refuse_new_run = || match &own_refusal {
+            Some(message) => Err(NewRunRefused {
+                message: message.clone(),
+            }),
+            None => Ok(()),
+        };
         // v1.31.0 applies the effective first-WFT backoff before eager gating
         // and conflict handling, including the request-id retry path
-        // (service/history/api/startworkflow/api.go:137-158 @ v1.31.0).
+        // (service/history/api/startworkflow/api.go:144-158 @ v1.31.0).
         prepare_start_request(&mut request, true)?;
         // Bounded re-resolution loop. `resolve_conflict` is a pre-check that can
         // race a concurrent start: N starts for the same workflow id can all see
@@ -200,6 +242,7 @@ where
                 .await?;
             match resolution {
                 ConflictResolution::Absent | ConflictResolution::ClosedAllowReuse => {
+                    refuse_new_run()?;
                     let StartCommitOutcome {
                         commit_result,
                         eager_workflow_task,
@@ -237,6 +280,7 @@ where
                     return Ok(StartWorkflowResult::UsedExisting { run_key, run_id });
                 }
                 ConflictResolution::TerminateAndStart { run_key } => {
+                    refuse_new_run()?;
                     let StartCommitOutcome {
                         commit_result,
                         eager_workflow_task,
@@ -424,6 +468,62 @@ where
         wait_policy: UpdateWaitPolicy,
         update_request_bytes: u64,
     ) -> Result<MultiOperationResult> {
+        self.execute_multi_operation_refusing_new_run(
+            request,
+            update_id,
+            update_name,
+            update_input,
+            update_request,
+            update_timeout,
+            wait_policy,
+            update_request_bytes,
+            NewRunRefusals::default(),
+        )
+        .await
+    }
+
+    /// [`Self::execute_multi_operation`] for a start that carries refusals
+    /// which do not apply on every path. v1.31.0's history service checks a
+    /// start (its input, memo and versioning override) only when the call
+    /// goes on to start a run, so a completed update's replay and, on a
+    /// running workflow, an attach to a known update, a start whose request
+    /// ID the workflow records as its start and USE_EXISTING all proceed
+    /// without those checks, and every other path answers
+    /// `refusals.history`, then an absent pinned version, as the start's
+    /// error before the ID policies are applied
+    /// (`service/history/api/multioperation/api.go:186-236, 360-368`;
+    /// `service/history/api/startworkflow/api.go:119-142, 182-189, 329-347, 412-462
+    /// @ v1.31.0`).
+    ///
+    /// This method also skips the checks where the latest run is closed and
+    /// records the start's request ID as its start: it applies the update to
+    /// that closed run. v1.31.0 makes the checks there and then answers the
+    /// start with Unavailable, `Workflow was not started: StartDeduped`
+    /// (`multioperation/api.go:370-383 @ v1.31.0`).
+    ///
+    /// Tokeira's own refusal, `refusals.own`, follows the ID policies: a
+    /// policy's rejection is answered as v1.31.0 answers it, and the refusal
+    /// is given only where a run is about to be started, before anything is
+    /// written, so TERMINATE_EXISTING leaves the running workflow alone.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_multi_operation_refusing_new_run(
+        &self,
+        request: StartRequest,
+        update_id: String,
+        update_name: String,
+        update_input: Payloads,
+        update_request: RequestContext,
+        update_timeout: Duration,
+        wait_policy: UpdateWaitPolicy,
+        update_request_bytes: u64,
+        refusals: NewRunRefusals,
+    ) -> Result<MultiOperationResult> {
+        let refuse = |refusal: &Option<String>| match refusal {
+            Some(message) => Err(MultiOperationError::StartRefused {
+                message: message.clone(),
+            }),
+            None => Ok(()),
+        };
         let current = ExecutionRef {
             namespace_id: request.namespace_id,
             workflow_id: request.workflow_id.clone(),
@@ -497,6 +597,10 @@ where
                 .await?;
             match resolution {
                 ConflictResolution::Absent | ConflictResolution::ClosedAllowReuse => {
+                    refuse(&refusals.history)?;
+                    self.refuse_absent_pinned_version(&request, &refusals)
+                        .await?;
+                    refuse(&refusals.own)?;
                     match self
                         .start_and_update_fresh(
                             &request,
@@ -516,6 +620,10 @@ where
                     }
                 }
                 ConflictResolution::TerminateAndStart { run_key } => {
+                    refuse(&refusals.history)?;
+                    self.refuse_absent_pinned_version(&request, &refusals)
+                        .await?;
+                    refuse(&refusals.own)?;
                     match self
                         .start_and_update_fresh(
                             &request,
@@ -572,6 +680,12 @@ where
                     run_id,
                     reason,
                 } => {
+                    // History's checks of the start come before its ID
+                    // policies; Tokeira's own refusal does not apply, since
+                    // no run is started.
+                    refuse(&refusals.history)?;
+                    self.refuse_absent_pinned_version(&request, &refusals)
+                        .await?;
                     return Err(MultiOperationError::StartRejected {
                         run_key,
                         run_id,
@@ -584,6 +698,38 @@ where
         Err(anyhow!(
             "update-with-start exceeded conflict resolution attempts"
         ))
+    }
+
+    /// History's last check of a start: a pinned override's version must be
+    /// present in the start's task queue
+    /// (`service/history/api/startworkflow/api.go:133-142`;
+    /// `common/worker_versioning/worker_versioning.go:626-670, 685-706
+    /// @ v1.31.0`). A runtime without a deployment registry makes no check.
+    async fn refuse_absent_pinned_version(
+        &self,
+        request: &StartRequest,
+        refusals: &NewRunRefusals,
+    ) -> Result<()> {
+        if !refusals.pinned_version_membership {
+            return Ok(());
+        }
+        let Some(tokeira_kernel::VersioningOverride::Pinned { version }) =
+            request.versioning_override.as_ref()
+        else {
+            return Ok(());
+        };
+        let Some(registry) = self.deployment_registry() else {
+            return Ok(());
+        };
+        registry
+            .validate_pinned_workflow_version(
+                request.namespace_id,
+                &request.task_queue.0,
+                &version.deployment_name,
+                &version.build_id,
+            )
+            .await
+            .map_err(|error| MultiOperationError::StartVersionRefused(error).into())
     }
 
     /// Fresh-start leg: register the update transport BEFORE the commit (the
@@ -680,7 +826,23 @@ where
     /// A moved current pointer re-enters policy resolution within the start bound.
     pub async fn signal_with_start_workflow(
         &self,
+        request: SignalWithStartRequest,
+    ) -> Result<SignalWithStartResult> {
+        self.signal_with_start_workflow_refusing_new_run(request, None)
+            .await
+    }
+
+    /// [`Self::signal_with_start_workflow`] for a request that carries a
+    /// refusal of Tokeira's own, of a field v1.31.0 does not check. The
+    /// refusal is answered as [`NewRunRefused`] only where the call is about
+    /// to start a run, after the ID policies and before anything is written;
+    /// a running workflow is signalled without it
+    /// (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:30-55
+    /// @ v1.31.0`).
+    pub async fn signal_with_start_workflow_refusing_new_run(
+        &self,
         mut request: SignalWithStartRequest,
+        own_refusal: Option<String>,
     ) -> Result<SignalWithStartResult> {
         apply_client_cron_signal_backoff(&mut request)?;
         const MAX_RESOLUTION_ATTEMPTS: usize = 5;
@@ -746,6 +908,12 @@ where
                     run_key, run_id, ..
                 } => return Ok(SignalWithStartResult::Started { run_key, run_id }),
             };
+            if let Some(message) = &own_refusal {
+                return Err(NewRunRefused {
+                    message: message.clone(),
+                }
+                .into());
+            }
             let command = Command::SignalWithStart(request.clone());
             let result = match incumbent {
                 Some(run_key) => {
@@ -1410,7 +1578,7 @@ where
                 return Ok(ConflictResolution::Absent);
             };
             if state.status.is_open() {
-                // v1.31.0 handleConflict (startworkflow/api.go:328-336): a retried start whose
+                // v1.31.0 handleConflict (startworkflow/api.go:329-338): a retried start whose
                 // RequestId already authored this run's WorkflowExecutionStarted is deduped to the
                 // incumbent BEFORE any conflict policy applies.
                 if dedupe_run.is_none_or(|expected| expected == run_key)

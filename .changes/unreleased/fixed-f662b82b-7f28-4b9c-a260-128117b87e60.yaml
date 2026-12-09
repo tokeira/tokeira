@@ -1,0 +1,5 @@
+kind: fixed
+body: Client and worker requests are now checked as in v1.31.0, with the same checks, order, error texts and status codes.
+time: 2026-12-09T00:00:00+00:00
+custom:
+    Slice: f662b82b-7f28-4b9c-a260-128117b87e60

@@ -549,6 +549,38 @@ pub struct MultiOperationResult {
     pub update: UpdateLifecycleSnapshot,
 }
 
+/// Refusals of an Update-with-Start's start that apply only on some of the
+/// call's paths. None applies where the call uses a workflow that exists and
+/// starts no run: a completed update's replay; on a running workflow, a known
+/// update or USE_EXISTING; and a start whose request ID the latest run,
+/// running or closed, records as its start.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewRunRefusals {
+    /// A fault among the checks v1.31.0's history service makes of a start
+    /// (its input, memo and versioning override). It is answered on every
+    /// path that would start a run or apply the ID policies, before those
+    /// policies.
+    pub history: Option<String>,
+    /// Whether to check, after `history` and on the same paths, that the
+    /// start's pinned version is present in its task queue: the last of
+    /// history's checks of a start
+    /// (`common/worker_versioning/worker_versioning.go:685-706 @ v1.31.0`).
+    pub pinned_version_membership: bool,
+    /// A refusal of Tokeira's own, of a field v1.31.0 does not check. It is
+    /// answered only where a run is about to be started, after the ID
+    /// policies and before any write.
+    pub own: Option<String>,
+}
+
+/// A start or signal-with-start refused where it was about to start a run,
+/// by a refusal of Tokeira's own that the caller handed in. Nothing has been
+/// written. The message is the refusal's public text.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct NewRunRefused {
+    pub message: String,
+}
+
 /// The failing leg of an Update-with-Start, so the edge can serialize the
 /// per-operation `MultiOperationExecutionFailure`: the failing op carries its
 /// own error, the sibling carries Aborted + `MultiOperationExecutionAborted`,
@@ -565,6 +597,16 @@ pub enum MultiOperationError {
         run_id: RunId,
         reason: StartRejectReason,
     },
+    /// The START leg is refused by a check that applies only when the call
+    /// would start a new run; the update leg aborts as the sibling. The
+    /// message is the refusal's public text.
+    #[error("update-with-start start leg refused: {message}")]
+    StartRefused { message: String },
+    /// The START leg pins a version that is not present in its task queue,
+    /// found on a path where history checks the start; the update leg aborts
+    /// as the sibling.
+    #[error("update-with-start start leg refused: {0}")]
+    StartVersionRefused(#[source] crate::deployment_registry::RegistryError),
     /// The UPDATE leg failed. `started` records whether the start leg
     /// created a run (its op serializes OK) or aborts as the sibling.
     #[error("update-with-start update leg failed: {source}")]
@@ -639,7 +681,7 @@ enum ConflictResolution {
     /// The incoming RequestId already authored the open incumbent's
     /// `WorkflowExecutionStarted`: this is a retry of the original start and is
     /// deduped to the incumbent before any conflict policy applies (v1.31.0
-    /// handleConflict, startworkflow/api.go:328-336).
+    /// handleConflict, startworkflow/api.go:329-338).
     DedupRetried {
         run_key: RunKey,
         run_id: RunId,

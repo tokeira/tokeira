@@ -256,6 +256,35 @@ impl WorkflowServiceGrpc {
             .is_some_and(|bridge| bridge.is_enabled())
     }
 
+    /// v1.31.0's request checks of an activity response by ID, in its order: an
+    /// activity ID, the identity's length where the call checks it, and a
+    /// workflow ID unless standalone activities can take the response
+    /// (`service/frontend/workflow_handler.go:1472-1484, 1662-1678, 1871-1886,
+    /// 2071-2086; errors.go:13,14,40 @ v1.31.0`). They come before the payload
+    /// limits, so a response they refuse fails no activity. A response with no
+    /// workflow ID that passes goes to the standalone bridge as before.
+    fn validate_activity_by_id(
+        &self,
+        activity_id: &str,
+        identity: Option<&str>,
+        workflow_id: &str,
+    ) -> Result<(), Status> {
+        if activity_id.is_empty() {
+            return Err(Status::invalid_argument(
+                "ActivityId is not set on request.",
+            ));
+        }
+        if let Some(identity) = identity {
+            translate::validate_identity_length(identity).map_err(proto_conversion_status)?;
+        }
+        if workflow_id.is_empty() && !self.standalone_activities_enabled() {
+            return Err(Status::invalid_argument(
+                "WorkflowId is not set on request.",
+            ));
+        }
+        Ok(())
+    }
+
     async fn resolve_namespace_id(&self, namespace: &str) -> Result<NamespaceId, Status> {
         // An empty namespace is rejected InvalidArgument "Namespace is empty." before
         // any lookup, matching v1.31.0's namespace registry
@@ -275,10 +304,17 @@ impl WorkflowServiceGrpc {
     /// completion, cancellation or heartbeat is over the blob size limit, so
     /// that call is admitted as RespondActivityTaskFailed
     /// (`payload-admission-limits` criterion 2.5).
+    ///
+    /// `non_application_failure` is the caller's verdict on the worker's own
+    /// failure ([`translate::is_non_application_failure`]), raised once the
+    /// token is admitted, followed by the identity's length
+    /// (`service/frontend/workflow_handler.go:1791-1797 @ v1.31.0`). A caller
+    /// failing the activity with a server failure passes `false`.
     async fn fail_activity_task(
         &self,
         headers: &http::HeaderMap,
         req: workflowservice::RespondActivityTaskFailedRequest,
+        non_application_failure: bool,
     ) -> Result<(), Status> {
         if let Some(bridge) = &self.chasm_activity
             && bridge.owns_task_token(&req.task_token)
@@ -300,6 +336,12 @@ impl WorkflowServiceGrpc {
                     &req.task_token,
                 )
                 .await?;
+            if non_application_failure {
+                return Err(Status::invalid_argument(
+                    translate::FAILURE_MUST_HAVE_APPLICATION_FAILURE_INFO,
+                ));
+            }
+            translate::validate_identity_length(&req.identity).map_err(proto_conversion_status)?;
             let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
             let failure = req
                 .failure
@@ -332,8 +374,9 @@ impl WorkflowServiceGrpc {
                 .await;
             return Ok(());
         }
-        let edge_req =
+        let mut edge_req =
             translate::respond_activity_failed_to_edge(req).map_err(proto_conversion_status)?;
+        edge_req.non_application_failure = non_application_failure;
         let _edge_resp = self
             .inner
             .respond_activity_task_failed(headers, edge_req)
@@ -450,7 +493,7 @@ fn schedule_error_status(error: ScheduleError) -> Status {
     }
 }
 
-fn batch_translate_error_status(error: batch::BatchTranslateError) -> Status {
+pub(super) fn batch_translate_error_status(error: batch::BatchTranslateError) -> Status {
     match error {
         batch::BatchTranslateError::MissingField(_)
         | batch::BatchTranslateError::InvalidArgument(_) => {
@@ -1182,6 +1225,10 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::RespondWorkflowTaskCompletedRequest>,
     ) -> Result<Response<workflowservice::RespondWorkflowTaskCompletedResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
+        // The identity's length is this call's first check, ahead of the task
+        // token (service/frontend/workflow_handler.go:1164-1166 @ v1.31.0).
+        translate::validate_identity_length(&request.get_ref().identity)
+            .map_err(proto_conversion_status)?;
         // Temporal forwards the original completion/failure to its history
         // owner (service/frontend/workflow_handler.go @ v1.31.0). Keep this
         // transport decision before owner-local queries and update hydration.
@@ -1392,6 +1439,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                     identity: req.identity,
                     ..Default::default()
                 },
+                false,
             )
             .await?;
             return Ok(Response::new(
@@ -1420,6 +1468,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                     &req.task_token,
                 )
                 .await?;
+            // service/frontend/workflow_handler.go:1599-1601 @ v1.31.0.
+            translate::validate_identity_length(&req.identity).map_err(proto_conversion_status)?;
             let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
             let result = req.result.map(|p| p.encode_to_vec()).unwrap_or_default();
             bridge
@@ -1457,13 +1507,18 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::RespondActivityTaskFailedResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let mut req = request.into_inner();
+        // Judged on the failure the worker sent, before an oversized one is
+        // replaced below by a server failure
+        // (`service/frontend/workflow_handler.go:1791-1838 @ v1.31.0`).
+        let non_application_failure = translate::is_non_application_failure(req.failure.as_ref());
         // `payload-admission-limits` criteria 2.6 and 2.8.
         let failures = payload_limits::limit_activity_failure(
             &mut req.last_heartbeat_details,
             &mut req.failure,
             "RespondActivityTaskFailed",
         );
-        self.fail_activity_task(&headers, req).await?;
+        self.fail_activity_task(&headers, req, non_application_failure)
+            .await?;
         Ok(Response::new(
             workflowservice::RespondActivityTaskFailedResponse { failures },
         ))
@@ -1491,6 +1546,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                     identity: req.identity,
                     ..Default::default()
                 },
+                false,
             )
             .await?;
             return Ok(Response::new(
@@ -1753,11 +1809,35 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         // INVALID_ARGUMENT, per-operation failures return the structured
         // `MultiOperationExecutionFailure` (workflow_handler.go:718-726,
         // 766-785 @ v1.31.0).
-        let edge_req = translate::multi_operation_request_to_edge_with_identities(
+        let edge_req = match translate::multi_operation_request_to_edge_with_identities(
             request.into_inner(),
             self.inner.identities().as_ref(),
-        )
-        .map_err(translate::multi_operation_request_error_to_status)?;
+        ) {
+            Ok(edge_req) => edge_req,
+            // The update operation is refused and the start sent search
+            // attributes: v1.31.0 reports both operations' faults, so the
+            // start's attributes are checked before the answer is built
+            // (workflow_handler.go:754-791 @ v1.31.0).
+            Err(translate::MultiOperationRequestError::StartUnsettled {
+                namespace,
+                admission,
+                update,
+            }) => {
+                let start_fault = self
+                    .inner
+                    .multi_operation_start_refusal(&headers, &namespace, (*admission).clone())
+                    .await?;
+                return Err(translate::multi_operation_request_error_to_status(
+                    translate::MultiOperationRequestError::StartUnsettled {
+                        namespace,
+                        admission,
+                        update,
+                    }
+                    .settle_start(start_fault),
+                ));
+            }
+            Err(error) => return Err(translate::multi_operation_request_error_to_status(error)),
+        };
         debug!(
             workflow_id = %edge_req.start.workflow_id,
             update_id = %edge_req.update.update_id,
@@ -1859,6 +1939,9 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::RecordActivityTaskHeartbeatByIdResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
+        // The heartbeat has no identity check
+        // (service/frontend/workflow_handler.go:1472-1484 @ v1.31.0).
+        self.validate_activity_by_id(&req.activity_id, None, &req.workflow_id)?;
         // `payload-admission-limits` criterion 2.7.
         if payload_limits::blob_exceeds_limit(
             payload_limits::encoded_size(req.details.as_ref()),
@@ -1932,6 +2015,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::RespondActivityTaskCompletedByIdResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
+        self.validate_activity_by_id(&req.activity_id, Some(&req.identity), &req.workflow_id)?;
         // `payload-admission-limits` criterion 2.5.
         if payload_limits::blob_exceeds_limit(
             payload_limits::encoded_size(req.result.as_ref()),
@@ -2002,6 +2086,10 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::RespondActivityTaskFailedByIdResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let mut req = request.into_inner();
+        // The call by ID accepts any kind of failure: only the call by task
+        // token requires an application failure
+        // (service/frontend/workflow_handler.go:1857-1962 @ v1.31.0).
+        self.validate_activity_by_id(&req.activity_id, Some(&req.identity), &req.workflow_id)?;
         // `payload-admission-limits` criteria 2.6 and 2.8.
         let failures = payload_limits::limit_activity_failure(
             &mut req.last_heartbeat_details,
@@ -2035,6 +2123,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                     identity: req.identity,
                     ..Default::default()
                 },
+                false,
             )
             .await?;
             return Ok(Response::new(
@@ -2064,6 +2153,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                     &req.task_token,
                 )
                 .await?;
+            // service/frontend/workflow_handler.go:2008-2010 @ v1.31.0.
+            translate::validate_identity_length(&req.identity).map_err(proto_conversion_status)?;
             let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
             let details = req.details.map(|p| p.encode_to_vec()).unwrap_or_default();
             bridge
@@ -2096,6 +2187,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::RespondActivityTaskCanceledByIdResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
+        self.validate_activity_by_id(&req.activity_id, Some(&req.identity), &req.workflow_id)?;
         // `payload-admission-limits` criterion 2.5.
         if payload_limits::blob_exceeds_limit(
             payload_limits::encoded_size(req.details.as_ref()),
@@ -2326,16 +2418,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::ResetStickyTaskQueueResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        let execution = req
-            .execution
-            .ok_or_else(|| Status::invalid_argument("execution is required"))?;
-        let run_id = if execution.run_id.is_empty() {
-            None
-        } else {
-            Some(execution.run_id)
-        };
+        // service/frontend/workflow_handler.go:2964-2966 @ v1.31.0.
+        let (workflow_id, run_id) = translate::execution_to_edge(req.execution.as_ref())
+            .map_err(proto_conversion_status)?;
         self.inner
-            .reset_sticky_task_queue(&headers, req.namespace, execution.workflow_id, run_id)
+            .reset_sticky_task_queue(&headers, req.namespace, workflow_id, run_id)
             .await?;
         Ok(Response::new(
             workflowservice::ResetStickyTaskQueueResponse {},
@@ -3640,34 +3727,27 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             &req.request_id,
             &req.identity,
         )?;
-        // The input, then the search attribute count, the registered-key check
-        // and the search attribute sizes, as v1.31.0's validator orders them
-        // (`chasm/lib/activity/validator.go:344-363` and `common/searchattribute/
-        // validator.go:60-175 @ v1.31.0`; `payload-admission-limits` criteria
-        // 2.3 and 2.9).
-        if bridge.is_enabled() {
-            if payload_limits::standalone_blob_exceeds_limit(
+        // The input, then the search attributes, which close v1.31.0's
+        // validator: un-aliased, then validated and sized
+        // (`chasm/lib/activity/validator.go:248-271, 344-363 @ v1.31.0`;
+        // `payload-admission-limits` criteria 2.3 and 2.9).
+        if bridge.is_enabled()
+            && payload_limits::standalone_blob_exceeds_limit(
                 payload_limits::encoded_size(req.input.as_ref()),
                 "StartActivityExecution",
-            ) {
-                return Err(Status::invalid_argument("input exceeds length limit"));
-            }
-            payload_limits::check_search_attribute_count(req.search_attributes.as_ref())
-                .map_err(Status::invalid_argument)?;
+            )
+        {
+            return Err(Status::invalid_argument("input exceeds length limit"));
         }
         let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
-        // Reject unregistered search-attribute keys before the start commits
-        // (`standalone_activity_test.go:521`). Keys are read here, before the
-        // SearchAttributes are encoded into the StartActivity below.
-        if let Some(sa) = req.search_attributes.as_ref() {
-            let keys: Vec<String> = sa.indexed_fields.keys().cloned().collect();
-            self.inner
-                .validate_search_attribute_keys(namespace_id, &keys)
-                .await?;
-        }
         if bridge.is_enabled() {
-            payload_limits::check_search_attribute_sizes(req.search_attributes.as_ref())
-                .map_err(Status::invalid_argument)?;
+            self.inner
+                .validate_request_search_attributes(
+                    namespace_id,
+                    &req.namespace,
+                    req.search_attributes.as_ref(),
+                )
+                .await?;
         }
         // Map the id reuse/conflict policy before minting a run id — an unsupported
         // policy is rejected with InvalidArgument, mirroring the chasm activity
@@ -5295,6 +5375,10 @@ mod tests {
             description: " namespace description \n".to_owned(),
             owner_email: "owner (primary)".to_owned(),
             data,
+            workflow_execution_retention_period: Some(prost_types::Duration {
+                seconds: 86_400,
+                nanos: 0,
+            }),
             ..Default::default()
         }))
         .await
@@ -5685,6 +5769,10 @@ mod tests {
             let register = || {
                 Request::new(workflowservice::RegisterNamespaceRequest {
                     namespace: name.to_owned(),
+                    workflow_execution_retention_period: Some(prost_types::Duration {
+                        seconds: 86_400,
+                        nanos: 0,
+                    }),
                     ..Default::default()
                 })
             };
@@ -5714,6 +5802,10 @@ mod tests {
         let error = grpc
             .register_namespace(Request::new(workflowservice::RegisterNamespaceRequest {
                 namespace: "metadata".to_owned(),
+                workflow_execution_retention_period: Some(prost_types::Duration {
+                    seconds: 86_400,
+                    nanos: 0,
+                }),
                 ..Default::default()
             }))
             .await
@@ -6231,27 +6323,55 @@ mod tests {
             .unwrap_err();
         assert_eq!(not_found.code(), tonic::Code::NotFound);
 
-        // Malformed run id → INVALID_ARGUMENT (validated before lookup).
+        // Malformed run id → INVALID_ARGUMENT with history's text, before the
+        // lookup (service/history/workflow/cache/cache.go:427-429 @ v1.31.0).
         let bad_run = grpc
             .update_workflow_execution_options(Request::new(request("not-a-uuid")))
             .await
             .unwrap_err();
         assert_eq!(bad_run.code(), tonic::Code::InvalidArgument);
+        assert_eq!(bad_run.message(), "RunId is not valid UUID.");
 
-        // Empty mask still resolves the execution before returning the unchanged options.
+        // An absent mask, then absent options, are refused before the lookup
+        // (service/frontend/workflow_handler.go:6811-6817 @ v1.31.0).
+        let partial = |workflow_execution_options, update_mask| {
+            workflowservice::UpdateWorkflowExecutionOptionsRequest {
+                namespace: "default".to_string(),
+                workflow_execution: Some(common::WorkflowExecution {
+                    workflow_id: "wf".to_string(),
+                    run_id: String::new(),
+                }),
+                workflow_execution_options,
+                update_mask,
+                identity: String::new(),
+            }
+        };
+        for (request, text) in [
+            (partial(None, None), "UpdateMask is required"),
+            (
+                partial(Some(workflow::WorkflowExecutionOptions::default()), None),
+                "UpdateMask is required",
+            ),
+            (
+                partial(None, Some(prost_types::FieldMask::default())),
+                "WorkflowExecutionOptions is required",
+            ),
+        ] {
+            let refused = grpc
+                .update_workflow_execution_options(Request::new(request))
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+            assert_eq!(refused.message(), text);
+        }
+
+        // A mask that is present and empty still resolves the execution before
+        // returning the unchanged options.
         let empty_mask = grpc
-            .update_workflow_execution_options(Request::new(
-                workflowservice::UpdateWorkflowExecutionOptionsRequest {
-                    namespace: "default".to_string(),
-                    workflow_execution: Some(common::WorkflowExecution {
-                        workflow_id: "wf".to_string(),
-                        run_id: String::new(),
-                    }),
-                    workflow_execution_options: None,
-                    update_mask: None,
-                    identity: String::new(),
-                },
-            ))
+            .update_workflow_execution_options(Request::new(partial(
+                Some(workflow::WorkflowExecutionOptions::default()),
+                Some(prost_types::FieldMask::default()),
+            )))
             .await
             .unwrap_err();
         assert_eq!(empty_mask.code(), tonic::Code::NotFound);

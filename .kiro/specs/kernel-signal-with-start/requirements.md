@@ -80,6 +80,7 @@ These policies apply to both `StartWorkflowExecution` and `SignalWithStartWorkfl
 2. THE edge layer SHALL migrate the deprecated `WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING` to `ConflictPolicy::TerminateExisting` + `ReusePolicy::AllowDuplicate` (matching Temporal's migration logic).
 3. THE `StartRequest` and `SignalWithStartRequest` structs SHALL carry both policies as fields.
 4. THE runtime SHALL pass the policies to the conflict resolution logic before calling the kernel.
+5. THE edge layer SHALL refuse `WORKFLOW_ID_CONFLICT_POLICY_FAIL` on `SignalWithStartWorkflowExecution` with `INVALID_ARGUMENT` and the text `Invalid WorkflowIDConflictPolicy: WORKFLOW_ID_CONFLICT_POLICY_FAIL is not supported for this operation.` (`service/frontend/workflow_handler.go:2332-2336`; `service/frontend/errors.go:113 @ v1.31.0`). The request's other checks, their order and their texts are stated in `api-conformance-start-fields` Requirement 6.
 
 ### Requirement 5: History event order correctness
 

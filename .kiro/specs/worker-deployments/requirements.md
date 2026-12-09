@@ -974,7 +974,12 @@ so that pinned routing is safe without adding latency or partial side effects.
    signal-with-start, update-options, batch update, or post-reset operation concretely
    pins a workflow, THE runtime SHALL best-effort reactivate an `INACTIVE` or `DRAINED`
    target Version to `DRAINING` after the run mutation commits. Reactivation failure
-   SHALL NOT fail or roll back the already committed workflow operation.
+   SHALL NOT fail or roll back the already committed workflow operation. A start, a
+   signal-with-start and the start of ExecuteMultiOperation SHALL reactivate only where
+   the call starts a run, not where it uses or signals a running workflow or repeats a
+   request ID; the start of ExecuteMultiOperation SHALL do so also when its update then
+   fails (`service/history/api/startworkflow/api.go:212-217, 224`;
+   `service/history/api/signalwithstartworkflow/api.go:92-94 @ v1.31.0`).
 4. THE runtime SHALL TTL-deduplicate reactivation by namespace, deployment name, and
    build id using `history.versionReactivationSignalCacheTTL` (v1.31.0 default ten
    seconds, clamped to at least one second). Concurrent or repeated operations inside

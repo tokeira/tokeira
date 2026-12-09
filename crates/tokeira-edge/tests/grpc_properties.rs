@@ -60,8 +60,19 @@ proptest! {
         mut edge in arb_start_request()
     ) {
         let proto = start_request_to_proto(&edge);
-        let roundtrip = start_request_to_edge(proto).unwrap();
+        let mut roundtrip = start_request_to_edge(proto).unwrap();
         edge.completion_callback_limit = roundtrip.completion_callback_limit;
+        // Translation carries the search attributes as sent: the edge checks
+        // them against the namespace's registry and only then converts them.
+        let admission = roundtrip
+            .search_attribute_admission
+            .take()
+            .expect("search attributes carried as sent");
+        prop_assert_eq!(admission.later_refusal, None);
+        prop_assert!(roundtrip.search_attributes.0.is_empty());
+        roundtrip.search_attributes =
+            tokeira_proto::conversions::common::search_attributes_to_domain(&admission.sent)
+                .unwrap();
         prop_assert_eq!(roundtrip, edge);
     }
 
@@ -725,6 +736,7 @@ fn arb_start_request() -> impl Strategy<Value = StartWorkflowExecutionRequest> {
                 request_id,
                 memo,
                 search_attributes,
+                search_attribute_admission: None,
                 identity: None,
                 request_eager_execution,
                 workflow_start_delay: None,
@@ -744,6 +756,7 @@ fn arb_start_request() -> impl Strategy<Value = StartWorkflowExecutionRequest> {
                 on_conflict_options: None,
                 priority: None,
                 cron_schedule: None,
+                own_refusal: None,
                 run_key: None,
                 run_id: None,
                 now: None,

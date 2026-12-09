@@ -124,19 +124,19 @@
       "host-listener": {
         "code": 3,
         "details_base64": "",
-        "message": "missing required field: QueryWorkflowRequest.query",
+        "message": "WorkflowQuery is not set on request.",
         "metadata": {}
       },
       "in-process": {
         "code": 3,
         "details_base64": "",
-        "message": "missing required field: QueryWorkflowRequest.query",
+        "message": "WorkflowQuery is not set on request.",
         "metadata": {}
       },
       "public-listener": {
         "code": 3,
         "details_base64": "",
-        "message": "missing required field: QueryWorkflowRequest.query",
+        "message": "WorkflowQuery is not set on request.",
         "metadata": {
           "access-control-allow-origin": "*",
           "access-control-expose-headers": "*",
@@ -242,21 +242,21 @@
     },
     "start_missing_workflow_type": {
       "host-listener": {
-        "code": 0,
+        "code": 3,
         "details_base64": "",
-        "message": "",
+        "message": "WorkflowType is not set on request.",
         "metadata": {}
       },
       "in-process": {
-        "code": 0,
+        "code": 3,
         "details_base64": "",
-        "message": "",
+        "message": "WorkflowType is not set on request.",
         "metadata": {}
       },
       "public-listener": {
-        "code": 0,
+        "code": 3,
         "details_base64": "",
-        "message": "",
+        "message": "WorkflowType is not set on request.",
         "metadata": {
           "access-control-allow-origin": "*",
           "access-control-expose-headers": "*",
@@ -324,19 +324,19 @@
       "host-listener": {
         "code": 3,
         "details_base64": "",
-        "message": "missing required field: UpdateWorkflowExecutionRequest.request",
+        "message": "Update meta is not set on request.",
         "metadata": {}
       },
       "in-process": {
         "code": 3,
         "details_base64": "",
-        "message": "missing required field: UpdateWorkflowExecutionRequest.request",
+        "message": "Update meta is not set on request.",
         "metadata": {}
       },
       "public-listener": {
         "code": 3,
         "details_base64": "",
-        "message": "missing required field: UpdateWorkflowExecutionRequest.request",
+        "message": "Update meta is not set on request.",
         "metadata": {
           "access-control-allow-origin": "*",
           "access-control-expose-headers": "*",

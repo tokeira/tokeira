@@ -10,7 +10,7 @@ use crate::visibility_api::{
     ActivityExecutionSummary, CountActivityExecutionsRequest, CountActivityExecutionsResponse,
     CountWorkflowExecutionsRequest, CountWorkflowExecutionsResponse, GroupCount,
     ListActivityExecutionsRequest, ListActivityExecutionsResponse, ListWorkflowExecutionsRequest,
-    ListWorkflowExecutionsResponse, VisibilityApi, WorkflowExecutionSummary,
+    ListWorkflowExecutionsResponse, SearchAttributeLookup, VisibilityApi, WorkflowExecutionSummary,
 };
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -219,21 +219,26 @@ where
         self.store.apply_deletion(&tombstone).await
     }
 
-    async fn unknown_search_attribute(
+    async fn search_attribute_types(
         &self,
         namespace_id: NamespaceId,
         keys: &[String],
-    ) -> Result<Option<String>> {
-        // A key is registered iff the store resolves it (system predefined keys are
-        // seeded at namespace registration; custom keys arrive via AddSearchAttributes).
-        // The query path uses the same resolution to compile filters, so admission and
-        // query agree on what "defined" means.
+    ) -> Result<SearchAttributeLookup> {
+        // A key is registered iff the store resolves it (predefined keys are
+        // seeded at namespace registration; custom keys arrive via
+        // AddSearchAttributes). The query path uses the same resolution to
+        // compile filters, so admission and query agree on what "defined"
+        // means. Reading stops at the first unregistered key: a request can
+        // name only as many registered keys as the namespace has, so the reads
+        // are bounded by the registry's size however many keys it sends.
+        let mut types = Vec::with_capacity(keys.len());
         for key in keys {
-            if self.store.resolve_attr(namespace_id, key).await?.is_none() {
-                return Ok(Some(key.clone()));
+            match self.store.resolve_attr(namespace_id, key).await? {
+                Some(descriptor) => types.push(descriptor.attr_type),
+                None => return Ok(SearchAttributeLookup::Unknown(key.clone())),
             }
         }
-        Ok(None)
+        Ok(SearchAttributeLookup::Registered(types))
     }
 }
 
@@ -347,35 +352,52 @@ mod tests {
     use uuid::Uuid;
 
     #[tokio::test]
-    async fn unknown_search_attribute_rejects_only_unregistered_keys() {
-        // A registered key (system predefined or custom-added) is accepted; an
-        // unregistered key is returned so the edge can raise
-        // "search attribute <key> is not defined" (standalone_activity_test.go:521).
+    async fn search_attribute_types_reports_types_and_the_first_unregistered_key() {
         let store = InMemoryVisibilityStore::default();
         let namespace_id = NamespaceId(Uuid::from_u128(7));
-        store
-            .register_attr(
-                namespace_id,
-                "CustomKeywordField".to_owned(),
-                SearchAttrType::Keyword,
-            )
-            .await
-            .expect("register custom SA");
+        for (name, attr_type) in [
+            ("CustomKeywordField", SearchAttrType::Keyword),
+            ("CustomIntField", SearchAttrType::Int),
+        ] {
+            store
+                .register_attr(namespace_id, name.to_owned(), attr_type)
+                .await
+                .expect("register custom SA");
+        }
         let svc = VisibilityQueryService::new(store);
+        let keys = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>()
+        };
 
         assert_eq!(
-            svc.unknown_search_attribute(namespace_id, &["CustomKeywordField".to_owned()])
-                .await
-                .unwrap(),
-            None,
-            "a registered key is accepted"
+            svc.search_attribute_types(
+                namespace_id,
+                &keys(&["CustomIntField", "CustomKeywordField"])
+            )
+            .await
+            .unwrap(),
+            SearchAttributeLookup::Registered(vec![SearchAttrType::Int, SearchAttrType::Keyword]),
+            "registered keys answer with their types, in the order asked"
         );
         assert_eq!(
-            svc.unknown_search_attribute(namespace_id, &["InvalidSearchAttributeKey".to_owned()])
+            svc.search_attribute_types(
+                namespace_id,
+                &keys(&["CustomIntField", "MissingA", "MissingB"])
+            )
+            .await
+            .unwrap(),
+            SearchAttributeLookup::Unknown("MissingA".to_owned()),
+            "the first unregistered key is reported"
+        );
+        assert_eq!(
+            svc.search_attribute_types(NamespaceId(Uuid::from_u128(8)), &keys(&["CustomIntField"]))
                 .await
                 .unwrap(),
-            Some("InvalidSearchAttributeKey".to_owned()),
-            "an unregistered key is reported"
+            SearchAttributeLookup::Unknown("CustomIntField".to_owned()),
+            "registration is per namespace"
         );
     }
 

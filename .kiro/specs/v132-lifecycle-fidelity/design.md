@@ -74,6 +74,7 @@ flowchart LR
     RT --> K
     subgraph K["tokeira-kernel (pure)"]
         K2["R2 ContinueAsNewWithBackoff"]
+        K7["R7 callbacks without a request id refused after the update limits"]
     end
     RT --> P["tokeira-projection filter (R14)"]
 ```
@@ -524,8 +525,10 @@ id, in which case none are.
   suites: 1, 9, 19 in `tokeira-runtime` (lineage and reapply over generated chains);
   2 in `tokeira-kernel` (pure arithmetic); 3, 4, 5, 15, 16, 17, 18 in
   `tokeira-runtime` and `tokeira-projection` (reference models over generated
-  sequences); 6, 7, 8, 10, 11, 12, 13, 14, 20 in `tokeira-edge` (translation and
-  ordering). Tags: `// Feature: v132-lifecycle-fidelity, Property N: <name>`.
+  sequences); 6, 7, 8, 10, 12, 13, 14, 20 in `tokeira-edge` (translation and
+  ordering); 11 in `tokeira-kernel`, `tokeira-runtime` and `tokeira-edge` (each
+  layer's part of the refusal order). Tags:
+  `// Feature: v132-lifecycle-fidelity, Property N: <name>`.
 - **Unit tests:** exact message strings; the four link shapes; the pause validation
   order; the catchup resolution table.
 - **Corpus:** each phase ends with the owning tiers re-run three times on the

@@ -16,8 +16,8 @@ conformance subset, and stages 2 and 3. Since those measurements, the store
 spreads its runs over several logs and applies each batch while the next one
 appends (*Several logs*). On DSQL, four logs halve the durable step at 6,000
 workflows a second. Workflows stopped there because the load tool ran every
-worker's workflow code on one thread; with that fixed, the engine's own ceiling
-is still to be measured (*Four logs on 16 Graviton5 cores*).
+worker's workflow code on one thread. With that fixed, 16 Graviton5 cores held
+12,000 a second, limited by CPU (*The engine's own ceiling*).
 
 ## Shape
 
@@ -1111,16 +1111,17 @@ step, so it fires about 60 timeouts a second on DSQL. A burst of timeouts
 drains slowly: a workflow task sat started for 65 s, past its 10-second
 timeout, where in memory the oldest was 3 s. v1.31.0 runs timer tasks on a
 pool of 512 workers per history host (`history.timerProcessorSchedulerWorkerCount`,
-`common/dynamicconfig/constants.go` @ v1.31.0). The sweeper is not changed
-here.
+`common/dynamicconfig/constants.go` @ v1.31.0). The sweeper now evaluates up
+to 32 due timers at once, starting them in deadline order and never two for one
+execution (`MAX_CONCURRENT_EVALUATIONS`); the runs in *The engine's own
+ceiling* used it.
 
 **The fix.** `sdk-run` now runs each worker on its own thread, as separate
 worker processes would. On a 10-core development machine, at the same load (32
 workers, 3,500 a second, in-memory logs), refused completions fell from 3,384
 to none, and no thread of the tool stood out. That machine runs the engine and
-the tool together and holds them only to about 3,000 a second. So the engine's
-own ceiling with four logs on 16 Graviton5 cores is not yet measured; it needs
-these steps again with the fixed tool.
+the tool together and holds them only to about 3,000 a second. The steps run
+again with the fixed tool are in *The engine's own ceiling*.
 
 **DSQL per workflow.** Over every step, the bytes the cluster wrote equalled
 the bytes the logs appended, to within 0.1%: 6.3 KB a workflow, on one log or
@@ -1128,6 +1129,77 @@ four, at every rate. The cluster counted 0.30 write DPU and 0.31 DPU in all per
 workflow, as on the one-log ladders. Four logs made seven times the appends of
 one at 6,000, but bytes, not appends, set the cost, so the cost per workflow did
 not change.
+
+#### The engine's own ceiling
+
+These runs repeated the four-log steps with the fixed load tool and the
+concurrent sweeper. Everything else was as above: the engine pinned to 16 CPUs
+of a c9g.8xlarge, the load from a c9g.16xlarge, one fresh cluster, a fresh
+engine on fresh log ids every step, visibility off, and 50 workflow-task and 50
+activity pollers on each worker.
+
+**16 Graviton5 cores hold 12,000 workflows a second.** Every step up to 12,000
+finished every workflow, with no error and no refused completion. At 6,000,
+where the old tool's steps ranged from 150 / 1,511 to 2,371 / 18,276 ms, a
+workflow now took 137 / 339:
+
+| Rate | Workers | p50 / p99 (ms) | Appends a second | Records an append | Append (ms) | The model (ms) | Durable step (ms) | Cores used | CPU per workflow |
+|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 2,400 | 64 | 117 / 214 | 471 | 36 | 8.5 | 8.1 | 16.0 | 2.53 | 1.04 ms |
+| 6,000 | 64 | 137 / 339 | 419 | 100 | 9.4 | 8.9 | 17.5 | 6.13 | 1.01 ms |
+| 8,000 | 80 | 157 / 485 | 395 | 142 | 10.0 | 9.4 | 18.3 | 8.21 | 1.02 ms |
+| 10,000 | 100 | 195 / 677 | 367 | 191 | 10.7 | 10.1 | 19.4 | 10.31 | 1.02 ms |
+| 12,000 | 120 | 581 / 1,695 | 323 | 260 | 12.1 | 11.0 | 21.5 | 12.91 | 1.07 ms |
+| 12,000 | 80 | 312 / 1,387 | 324 | 260 | 12.2 | 11.0 | 21.8 | 12.65 | 1.05 ms |
+| 13,000 | 80 | 3,586 / 6,117 | 311 | 287 | 12.6 | 11.4 | 22.5 | 13.77 | 1.05 ms |
+
+**CPU sets the ceiling.** A workflow cost 1.01 to 1.07 ms of CPU at every
+rate, so 12,000 a second took about 13 cores. At 13,000 the engine used 13.8
+to 14.1 cores. In a 60-second step at that rate, each of the 16 runtime
+threads was busy 0.89 of the time, sampled over 20 s, and no thread was busier
+than another: no single task held the engine back. Past 12,000, latency grew
+with the step's length: 1,025 / 2,598 ms over 60 s at 13,000, and 3,586 /
+6,117 over 120 s. At 14,000, 15,000 and 16,000 the workflows in flight reached
+the tool's limit of 100,000 before the step ended, with the engine on 13 to 14
+cores.
+
+**The store was not the limit.** From 2,400 to 13,000 a second the durable
+step rose only from 16.0 to 22.5 ms, as the batches grew from 36 to 287
+records. Appends took 0.4 to 1.2 ms longer than the one-log model at the same
+batch size, the gap widening as the cores filled.
+
+**The edge's long-poll limit.** The first ladder grew the workers with the rate,
+one for every 100 workflows a second, so at 14,000 the tool opened 14,000 task
+polls. The edge admits at most 10,000 task polls at once, workflow, activity
+and Nexus polls together (`LongPollConfig`, `crates/tokeira-edge/src/long_poll.rs`).
+It refuses a poll that waits 250 ms for a place with `DEADLINE_EXCEEDED`. At
+14,000 it refused 22,097 workflow-task polls and 10,450 activity polls within
+the warm-up. The SDK backs off from an error, so workers' sticky polls went
+missing, and second workflow tasks waited out their sticky timeout. In flight
+reached 100,000 while the engine used 2.4 to 4.4 cores. The 16,000 step went
+the same way. With 80 workers, 8,000 polls, nothing was refused at any rate,
+and the CPU limit above showed. The limit cost something below the stall too.
+At 12,000 with 12,000 polls it refused 1,461 and a workflow took 581 / 1,695 ms;
+with 8,000 polls it refused none and a workflow took 312 / 1,387.
+
+v1.31.0 limits long polls differently:
+
+- **Per method.** It counts each method's long polls per namespace on each
+  frontend (`frontend.namespaceCount`, 1,200 by default,
+  `common/dynamicconfig/constants.go` @ v1.31.0), so one kind of poll cannot
+  take another's places.
+- **Refused at once.** A poll over the limit is refused immediately with
+  `RESOURCE_EXHAUSTED`, cause `CONCURRENT_LIMIT` and scope `NAMESPACE`
+  (`common/rpc/interceptor/concurrent_request_limit.go` @ v1.31.0).
+
+The gate belongs to the existing edge, not the fast path, and is not changed
+here.
+
+**DSQL per workflow.** Over 10.8 million runs, the cluster wrote 68.0 GB
+against the logs' 68.2 GB, 6.3 KB a workflow, and counted 0.31 DPU a workflow,
+0.308 of it write. That matches the earlier ladders: the cost per workflow did
+not move with the rate. Closed runs stay in memory (claim 6): a 12,000 step's
+1.7 million runs left the engine at 11 GB.
 
 ## Findings
 
@@ -1139,7 +1211,7 @@ not change.
 | 2. Conformant | Not held | The functional corpus's in-scope suites ran on both paths. Each fast-path failure that is not a refusal of an out-of-scope feature is one of the open deviations. Beside the corpus: the SDK worker completes every stage 1 operation; the one-activity and stage 1 histories match v1.31.0's event for event; the Temporal CLI reads them back; the SDK's queries-and-updates check passes on both paths with matching histories; out-of-scope calls are refused (`Unimplemented`, `Unsupported`), and a refused transition commits nothing. Four deviations remain open, listed under *Conformance with v1.31.0*. |
 | 3. One write per batch | Held | At every rate, appends, statements and round trips were the same number: one `INSERT` per batch. No read on the hot path: no resolution read in any run, the only read being replay's at start. The cluster's transactions tracked the appends. Idle: an hour with a worker connected made no store operation. Visibility is written outside the log (*Visibility*), in transactions that many runs share: a short workflow's images cost about 0.12 DPU (*Visibility on DSQL*). |
 | 4. Faster per step | Held | The fast path's durable step averaged 10.8 to 12.5 ms at every rate up to 500, waiting for the append in flight included. The existing backend's successful commit averaged 21.3 to 31.4 ms. A workflow's durable writes: 7 records in 7 or fewer appends, against 12 commits and 2 conflicts. Same machine, same cluster. |
-| 5. A known ceiling | Held | The fast path: about 600 workflows a second on a c7g.medium (1 Graviton vCPU, 2 GiB), limited by CPU; the log was not the limit. Past it, nothing refuses work, and latency grows without bound. With the existing storage on DSQL as well, that engine's own background work lowers it to about 500, and the visibility writer's few points of the core to between 400 and 500. With `tokeirad`'s default connection pool, the writer kept lists current at every rate the engine held (*Visibility on DSQL*). More cores raise it, still limited by CPU: on Graviton3 cores, about 565 a second on one, 1,000 to 1,100 on two and 1,800 to 1,900 on four, with CPU per workflow rising from 1.75 to 2.10 ms; on four cores the shared writer kept lists current at 1,600 (*More cores*). On Graviton5 cores, CPU per workflow halves, and 8, 16 and 32 cores all stop at about 6,000 a second with no more than 7.4 cores busy: there the log's one writer carries 42,000 records (38 MB) a second in ever larger batches, each durable step waits 38 ms on an append, and past it the engine closed starter connections under h2 0.4.16 (*Graviton5 at 8, 16 and 32 cores*); under 0.4.21 it slows them instead (*More cores*). With four logs on 16 Graviton5 cores, the durable step holds at 16 to 17 ms to 8,000 a second. Workflows still stopped at about 6,000, but that limit was the load tool's: it ran every worker's workflow code on one thread, which also capped the 8-, 16- and 32-core runs. Fixed in the tool; the engine's own ceiling on four logs is not yet measured (*Four logs on 16 Graviton5 cores*). The existing backend: about 75 a second, limited by its DSQL connection pool. |
+| 5. A known ceiling | Held | The fast path: about 600 workflows a second on a c7g.medium (1 Graviton vCPU, 2 GiB), limited by CPU; the log was not the limit. Past it, nothing refuses work, and latency grows without bound. With the existing storage on DSQL as well, that engine's own background work lowers it to about 500, and the visibility writer's few points of the core to between 400 and 500. With `tokeirad`'s default connection pool, the writer kept lists current at every rate the engine held (*Visibility on DSQL*). More cores raise it, still limited by CPU: on Graviton3 cores, about 565 a second on one, 1,000 to 1,100 on two and 1,800 to 1,900 on four, with CPU per workflow rising from 1.75 to 2.10 ms; on four cores the shared writer kept lists current at 1,600 (*More cores*). On Graviton5 cores, CPU per workflow halves, and 8, 16 and 32 cores all stop at about 6,000 a second with no more than 7.4 cores busy: there the log's one writer carries 42,000 records (38 MB) a second in ever larger batches, each durable step waits 38 ms on an append, and past it the engine closed starter connections under h2 0.4.16 (*Graviton5 at 8, 16 and 32 cores*); under 0.4.21 it slows them instead (*More cores*). With four logs on 16 Graviton5 cores, the durable step holds at 16 to 17 ms to 8,000 a second. Workflows still stopped at about 6,000, but that limit was the load tool's: it ran every worker's workflow code on one thread, which also capped the 8-, 16- and 32-core runs. With the tool fixed, 16 Graviton5 cores hold 12,000 a second on four logs at 1.0 to 1.1 ms of CPU a workflow, limited by CPU, with all 16 runtime threads equally busy. Past it, latency grows (*The engine's own ceiling*). The existing backend: about 75 a second, limited by its DSQL connection pool. |
 | 6. Bounded memory | Held, as measured | 7.3 KiB per open run, from 5,000 held open (the existing backend: 9.9 KiB). Not bounded over time: closed runs stay in memory at about 6.3 KiB each, because eviction is outside the spike. |
 | 7. Fenced | Held | Over the in-memory log, a second process stops the first and no segment is written twice; over four, a newcomer's claims stop the older process at its next append to any log (`tests/durable.rs`). On DSQL, two engines on one log, both ways round: a newcomer that wrote behind a busy engine stopped, and an engine that woke on a log taken over stopped. The survivor ran on without error. |
 
@@ -1242,6 +1314,11 @@ not change.
      sizes that budget at half the 1 MiB connection window, and the starter
      is now slowed at every step that lost its connection; unread requests
      under 171 bytes can still exhaust it.
+   - **A long-poll limit counted per method and refused at once.** The edge
+     shares one limit of 10,000 among every kind of task poll and answers a
+     poll left waiting 250 ms with `DEADLINE_EXCEEDED`; v1.31.0 counts each
+     method's polls per namespace and refuses over the limit at once with
+     `RESOURCE_EXHAUSTED` (*The engine's own ceiling*).
 9. **What the control plane spike taught.**
    - Applied:
      - **A fence must be a write.** That spike found that a fence which only
@@ -1791,7 +1868,9 @@ otherwise. The count is fixed once the logs are written.
   log's limit near 8,400 workflows a second, or about 10,900 with the applier.
   With four logs and the applier, the durable step is about 14 ms at 6,000 a
   second and under 20 ms at 16,000, about where 16 Graviton5 cores run out of
-  CPU. Eight logs buy little more and cost four more connections.
+  CPU. Measured, it was 17.5 ms at 6,000 and 22.5 ms at 13,000, where the 16
+  cores ran out (*The engine's own ceiling*). Eight logs buy little more and
+  cost four more connections.
 - **Key ranges.** Four logs spread appends over four key ranges. One log's
   ascending segment numbers put every append on one partition, the pattern
   DSQL's guide advises against for write-heavy tables

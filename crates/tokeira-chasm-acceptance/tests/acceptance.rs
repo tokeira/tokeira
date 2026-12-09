@@ -97,29 +97,29 @@ fn request<M: Message>(rpc: &str, identity: &str, message: M) -> InProcessGrpcRe
 }
 
 async fn poll(engine: &Engine, identity: &str) -> PollActivityTaskQueueResponse {
-    let response = engine
-        .endpoint()
-        .call(request(
-            "PollActivityTaskQueue",
-            identity,
-            PollActivityTaskQueueRequest {
-                namespace: "default".into(),
-                task_queue: Some(TaskQueue {
-                    name: QUEUE.into(),
-                    ..Default::default()
-                }),
-                identity: identity.into(),
-                worker_instance_key: format!("instance-{identity}"),
-                deployment_options: (identity != "observer").then(|| WorkerDeploymentOptions {
-                    worker_versioning_mode: WorkerVersioningMode::Versioned as i32,
-                    deployment_name: "acceptance".into(),
-                    build_id: identity.into(),
-                }),
+    let mut call = request(
+        "PollActivityTaskQueue",
+        identity,
+        PollActivityTaskQueueRequest {
+            namespace: "default".into(),
+            task_queue: Some(TaskQueue {
+                name: QUEUE.into(),
                 ..Default::default()
-            },
-        ))
-        .await
-        .unwrap();
+            }),
+            identity: identity.into(),
+            worker_instance_key: format!("instance-{identity}"),
+            deployment_options: (identity != "observer").then(|| WorkerDeploymentOptions {
+                worker_versioning_mode: WorkerVersioningMode::Versioned as i32,
+                deployment_name: "acceptance".into(),
+                build_id: identity.into(),
+            }),
+            ..Default::default()
+        },
+    );
+    // Temporal's Go SDK gives a poll 70 seconds; the edge refuses a poll without a deadline.
+    call.headers
+        .insert("grpc-timeout", "70S".parse().expect("ASCII timeout"));
+    let response = engine.endpoint().call(call).await.unwrap();
     PollActivityTaskQueueResponse::decode(response.proto.as_slice()).expect("poll response")
 }
 

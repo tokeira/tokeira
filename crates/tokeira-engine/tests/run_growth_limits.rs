@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context as _, Result, ensure};
-use http::HeaderMap;
+use http::{HeaderMap, HeaderValue};
 use tokeira_engine::{Engine, InProcessGrpcRequest, TemporalEndpoint};
 use tokeira_proto::{
     common::{ActivityType, Payload, Payloads, RetryPolicy, WorkflowExecution, WorkflowType},
@@ -61,7 +61,7 @@ where
         .call(InProcessGrpcRequest {
             service: WORKFLOW_SERVICE.to_owned(),
             rpc: rpc.to_owned(),
-            headers: HeaderMap::new(),
+            headers: request_metadata(rpc),
             proto: request.encode_to_vec().into(),
         })
         .await?;
@@ -76,6 +76,19 @@ where
     try_call(endpoint, rpc, request)
         .await
         .with_context(|| format!("{rpc} failed"))
+}
+
+/// Request metadata for `rpc`. A task poll carries the 70-second deadline Temporal's Go SDK
+/// gives one: the edge refuses a task poll without a deadline.
+fn request_metadata(rpc: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if matches!(
+        rpc,
+        "PollWorkflowTaskQueue" | "PollActivityTaskQueue" | "PollNexusTaskQueue"
+    ) {
+        headers.insert("grpc-timeout", HeaderValue::from_static("70S"));
+    }
+    headers
 }
 
 fn task_queue(name: &str) -> Option<TaskQueue> {

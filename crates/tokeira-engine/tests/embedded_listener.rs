@@ -16,7 +16,7 @@ use std::{
 
 use anyhow::{Context as _, Result, bail, ensure};
 use listener_support::{
-    STEP, Transport, WORKFLOW_SERVICE, execution, payloads, runtime, seconds,
+    POLL_DEADLINE, STEP, Transport, WORKFLOW_SERVICE, execution, payloads, runtime, seconds,
     start_engine_with_listener, task_queue, wait_until_refused,
 };
 use proptest::prelude::*;
@@ -83,7 +83,7 @@ async fn poll_wft(
                 identity: identity.to_owned(),
                 ..Default::default()
             },
-            &[],
+            &[POLL_DEADLINE],
         ),
     )
     .await
@@ -134,7 +134,7 @@ async fn poll_activity(
                 identity: identity.to_owned(),
                 ..Default::default()
             },
-            &[],
+            &[POLL_DEADLINE],
         ),
     )
     .await
@@ -1065,7 +1065,7 @@ async fn engine_shutdown_resets_parked_long_polls_within_the_deadline() -> Resul
                         identity: "parked-worker".to_owned(),
                         ..Default::default()
                     },
-                    &[],
+                    &[POLL_DEADLINE],
                 )
                 .await
         })
@@ -1111,7 +1111,7 @@ async fn engine_shutdown_resets_parked_long_polls_within_the_deadline() -> Resul
                         identity: "abandoned-worker".to_owned(),
                         ..Default::default()
                     },
-                    &[],
+                    &[POLL_DEADLINE],
                 )
                 .await
         })

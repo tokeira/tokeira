@@ -21,6 +21,9 @@ pub(crate) const WORKFLOW_SERVICE: &str = "temporal.api.workflowservice.v1.Workf
 /// Every step is bounded well below the 60 s server long poll so a wrong
 /// assumption fails fast instead of hanging the suite.
 pub(crate) const STEP: Duration = Duration::from_secs(20);
+/// A task poll's deadline: the 70 seconds Temporal's Go SDK gives one. The edge refuses a
+/// task poll without a deadline.
+pub(crate) const POLL_DEADLINE: (&str, &str) = ("grpc-timeout", "70S");
 
 /// A way to reach one engine: its in-process endpoint or a bound listener.
 #[derive(Clone)]

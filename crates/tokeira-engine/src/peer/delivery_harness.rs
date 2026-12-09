@@ -696,6 +696,9 @@ impl<R: RunRepository + 'static> Node<R> {
             "authorization",
             "Bearer integration-worker".parse().unwrap(),
         );
+        // Temporal's Go SDK gives a poll 70 seconds; the edge refuses a poll without a
+        // deadline.
+        request.set_timeout(Duration::from_secs(70));
         tokio::time::timeout(
             Duration::from_secs(3),
             client.poll_workflow_task_queue(request),

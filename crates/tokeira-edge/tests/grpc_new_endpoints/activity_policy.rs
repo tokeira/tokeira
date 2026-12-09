@@ -31,7 +31,7 @@ async fn schedule(initial_years: i64, attempts: i32) -> (Option<tonic::Status>, 
         .unwrap()
         .into_inner();
     let task = grpc
-        .poll_workflow_task_queue(Request::new(PollWorkflowTaskQueueRequest {
+        .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
             namespace: "default".into(),
             task_queue: queue.clone(),
             identity: "worker".into(),

@@ -24,7 +24,7 @@ use std::{
 
 use anyhow::{Context as _, Result, bail, ensure};
 use listener_support::{
-    STEP, Transport, execution, runtime, start_engine_with_listener, task_queue,
+    POLL_DEADLINE, STEP, Transport, execution, runtime, start_engine_with_listener, task_queue,
 };
 use proptest::prelude::*;
 use tokeira_engine::Engine;
@@ -158,7 +158,7 @@ async fn poll(worker: &Transport, queue: &str) -> Result<PollWorkflowTaskQueueRe
                 identity: IDENTITY.to_owned(),
                 ..Default::default()
             },
-            &[],
+            &[POLL_DEADLINE],
         ),
     )
     .await

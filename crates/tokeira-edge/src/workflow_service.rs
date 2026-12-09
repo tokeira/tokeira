@@ -12964,7 +12964,9 @@ mod tests {
                     build_id: workflow_queue.build_id.clone(),
                     sticky_run: None,
                     timeout: std::time::Duration::from_secs(1),
-                    caller_deadline: None,
+                    caller_deadline: Some(
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(70),
+                    ),
                     sticky_ttl: std::time::Duration::from_secs(10),
                 },
             )

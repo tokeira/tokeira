@@ -99,6 +99,10 @@ const RETRY_DELAY: Duration = Duration::from_millis(500);
 /// How long one poll may wait on a node for a task, when there is another
 /// node to try.
 const POLL_TIMEOUT: Duration = Duration::from_secs(10);
+/// A poll's deadline when there is no other node to try: the 70 seconds
+/// Temporal's Go SDK gives a poll, so the node's own 60-second long-poll
+/// timeout ends an empty poll.
+const SINGLE_NODE_POLL_TIMEOUT: Duration = Duration::from_secs(70);
 /// How long the worker waits on one node's reply, when there is another node
 /// to try, before it counts the call as refused. It outlasts a poll, so it
 /// cuts off only a node that will never answer, such as a crashed one, as a
@@ -700,13 +704,16 @@ impl Worker {
     }
 
     /// A poll that, when there is another node to try, gives up on this one
-    /// after [`POLL_TIMEOUT`]. With one node, the node's own long-poll
-    /// timeout ends an empty poll.
+    /// after [`POLL_TIMEOUT`]. With one node it carries
+    /// [`SINGLE_NODE_POLL_TIMEOUT`], and the node's own long-poll timeout ends
+    /// an empty poll. A node refuses a poll that carries no deadline.
     fn poll_request<T>(&self, message: T) -> tonic::Request<T> {
         let mut request = tonic::Request::new(message);
-        if self.nodes.len() > 1 {
-            request.set_timeout(POLL_TIMEOUT);
-        }
+        request.set_timeout(if self.nodes.len() > 1 {
+            POLL_TIMEOUT
+        } else {
+            SINGLE_NODE_POLL_TIMEOUT
+        });
         request
     }
 }

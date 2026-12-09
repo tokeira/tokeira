@@ -1053,59 +1053,84 @@ async fn empty_poll_returns_on_the_edges_schedule_before_the_call_deadline() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn explicit_and_missing_server_deadlines_keep_the_fixture_backstop() {
-    for header in [None, Some("120S")] {
-        let mut cluster = TestCluster::new(&scenario(), 2).await.unwrap();
-        let Step::Call { mut call } = call(
-            "empty",
-            RpcRequest::PollActivityTaskQueue(api::PollActivityTaskQueueRequest {
-                namespace: "default".into(),
-                task_queue: Some(taskqueue::TaskQueue {
-                    name: "work".into(),
-                    ..Default::default()
-                }),
+fn empty_activity_poll() -> Call {
+    let Step::Call { call } = call(
+        "empty",
+        RpcRequest::PollActivityTaskQueue(api::PollActivityTaskQueueRequest {
+            namespace: "default".into(),
+            task_queue: Some(taskqueue::TaskQueue {
+                name: "work".into(),
                 ..Default::default()
             }),
-        ) else {
-            unreachable!()
-        };
-        call.deadline_ns = 5 * SECOND;
-        call.pending = true;
-        call.send_deadline = header.is_some();
-        if let Some(header) = header {
-            call.metadata
-                .entries
-                .push(("grpc-timeout".into(), header.as_bytes().to_vec()));
-        }
-        cluster.step(Step::Call { call }).await.unwrap();
-        cluster
-            .step(Step::Advance {
-                by: Advance::Duration { nanos: 4 * SECOND },
-            })
-            .await
-            .unwrap();
-        assert!(cluster.slots["empty"].reply.is_none());
-        cluster
-            .step(Step::Advance {
-                by: Advance::NextDeadline {},
-            })
-            .await
-            .unwrap();
-        let reply = cluster.slots["empty"].reply.as_ref().unwrap();
-        assert_eq!(reply.source, adapter::ReplySource::FixtureDeadline);
-        assert_eq!(
-            reply.outcome.as_ref().unwrap_err().code,
-            tonic::Code::DeadlineExceeded as i32
-        );
-        assert_eq!(
-            serde_json::from_str::<Reply>(&serde_json::to_string(reply).unwrap()).unwrap(),
-            *reply
-        );
-        let service = Reply::status(tonic::Status::deadline_exceeded("server deadline"));
-        assert_eq!(service.source, adapter::ReplySource::Service);
-        cluster.shutdown().await.unwrap();
-    }
+            ..Default::default()
+        }),
+    ) else {
+        unreachable!()
+    };
+    call
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_explicit_server_deadline_keeps_the_fixture_backstop() {
+    let mut cluster = TestCluster::new(&scenario(), 2).await.unwrap();
+    let mut call = empty_activity_poll();
+    call.deadline_ns = 5 * SECOND;
+    call.pending = true;
+    call.metadata
+        .entries
+        .push(("grpc-timeout".into(), b"120S".to_vec()));
+    cluster.step(Step::Call { call }).await.unwrap();
+    cluster
+        .step(Step::Advance {
+            by: Advance::Duration { nanos: 4 * SECOND },
+        })
+        .await
+        .unwrap();
+    assert!(cluster.slots["empty"].reply.is_none());
+    cluster
+        .step(Step::Advance {
+            by: Advance::NextDeadline {},
+        })
+        .await
+        .unwrap();
+    let reply = cluster.slots["empty"].reply.as_ref().unwrap();
+    assert_eq!(reply.source, adapter::ReplySource::FixtureDeadline);
+    assert_eq!(
+        reply.outcome.as_ref().unwrap_err().code,
+        tonic::Code::DeadlineExceeded as i32
+    );
+    assert_eq!(
+        serde_json::from_str::<Reply>(&serde_json::to_string(reply).unwrap()).unwrap(),
+        *reply
+    );
+    let service = Reply::status(tonic::Status::deadline_exceeded("server deadline"));
+    assert_eq!(service.source, adapter::ReplySource::Service);
+    cluster.shutdown().await.unwrap();
+}
+
+// A task poll that sends no deadline is refused by the service at once, as v1.31.0
+// refuses it (`ValidateLongPollContextTimeoutIsSet`, `common/util.go @ v1.31.0`), so the
+// reply is the service's rather than the fixture's backstop.
+#[tokio::test(start_paused = true)]
+async fn a_task_poll_without_a_server_deadline_gets_the_services_refusal() {
+    let mut cluster = TestCluster::new(&scenario(), 2).await.unwrap();
+    let mut call = empty_activity_poll();
+    call.deadline_ns = 5 * SECOND;
+    call.pending = true;
+    call.send_deadline = false;
+    cluster.step(Step::Call { call }).await.unwrap();
+    cluster
+        .step(Step::Advance {
+            by: Advance::Duration { nanos: 1_000_000 },
+        })
+        .await
+        .unwrap();
+    let reply = cluster.slots["empty"].reply.as_ref().unwrap();
+    assert_eq!(reply.source, adapter::ReplySource::Service);
+    let status = reply.outcome.as_ref().unwrap_err();
+    assert_eq!(status.code, tonic::Code::InvalidArgument as i32);
+    assert_eq!(status.message, "Context timeout is not set.");
+    cluster.shutdown().await.unwrap();
 }
 
 #[test]

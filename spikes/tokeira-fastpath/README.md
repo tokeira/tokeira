@@ -1182,18 +1182,16 @@ and the CPU limit above showed. The limit cost something below the stall too.
 At 12,000 with 12,000 polls it refused 1,461 and a workflow took 581 / 1,695 ms;
 with 8,000 polls it refused none and a workflow took 312 / 1,387.
 
-v1.31.0 limits long polls differently:
-
-- **Per method.** It counts each method's long polls per namespace on each
-  frontend (`frontend.namespaceCount`, 1,200 by default,
-  `common/dynamicconfig/constants.go` @ v1.31.0), so one kind of poll cannot
-  take another's places.
-- **Refused at once.** A poll over the limit is refused immediately with
-  `RESOURCE_EXHAUSTED`, cause `CONCURRENT_LIMIT` and scope `NAMESPACE`
-  (`common/rpc/interceptor/concurrent_request_limit.go` @ v1.31.0).
-
-The gate belongs to the existing edge, not the fast path, and is not changed
-here.
+The gate refused work the engine could have taken, because its limit is a fixed
+count rather than a sign of load. Tokeira does not take Temporal's dynamic
+configuration, including its request-rate and concurrency limits. It should
+refuse work only when signals show it cannot take more. A parked poll holds an
+h2 stream and a waiter, not runtime state or a DSQL session (the gate's own
+module notes), so a count of them says little about load. v1.31.0 still decides
+how a refusal looks on the wire: a long poll over its limit is refused at once
+with `RESOURCE_EXHAUSTED`, cause `CONCURRENT_LIMIT` and scope `NAMESPACE`
+(`common/rpc/interceptor/concurrent_request_limit.go` @ v1.31.0). The gate
+belongs to the existing edge, not the fast path, and is not changed here.
 
 **DSQL per workflow.** Over 10.8 million runs, the cluster wrote 68.0 GB
 against the logs' 68.2 GB, 6.3 KB a workflow, and counted 0.31 DPU a workflow,
@@ -1314,11 +1312,10 @@ not move with the rate. Closed runs stay in memory (claim 6): a 12,000 step's
      sizes that budget at half the 1 MiB connection window, and the starter
      is now slowed at every step that lost its connection; unread requests
      under 171 bytes can still exhaust it.
-   - **A long-poll limit counted per method and refused at once.** The edge
-     shares one limit of 10,000 among every kind of task poll and answers a
-     poll left waiting 250 ms with `DEADLINE_EXCEEDED`; v1.31.0 counts each
-     method's polls per namespace and refuses over the limit at once with
-     `RESOURCE_EXHAUSTED` (*The engine's own ceiling*).
+   - **Admission driven by load, not a count.** The edge's long-poll gate
+     refuses on a fixed count of task polls. At 14,000 a second it refused
+     32,547 polls while the engine used 2.4 to 4.4 of its 16 cores (*The
+     engine's own ceiling*).
 9. **What the control plane spike taught.**
    - Applied:
      - **A fence must be a write.** That spike found that a fence which only

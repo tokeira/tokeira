@@ -98,7 +98,7 @@ fn service(
         crate::PendingQueryStore::default(),
         runtime.buffered_queries(),
         runtime.broker(),
-        crate::LongPollGate::new(crate::LongPollConfig::default()),
+        crate::LongPollGate::new(None),
         Arc::new(crate::LocalOnlyRouter),
         crate::HistoryWaitRegistry::default(),
     );

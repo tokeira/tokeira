@@ -110,12 +110,16 @@ impl From<EdgeError> for Status {
             EdgeError::BatchOperationNotFound { namespace, job_id } => {
                 Status::not_found(format!("{namespace}/{job_id}"))
             }
-            EdgeError::TooManyLongPolls => {
-                Status::resource_exhausted(err_static("too many concurrent long polls"))
-            }
-            EdgeError::LongPollAdmissionTimeout => Status::deadline_exceeded(err_static(
-                "long poll timed out while waiting for admission",
-            )),
+            // The shape of `ErrNamespaceCountLimitServerBusy`
+            // (`common/rpc/interceptor/concurrent_request_limit.go @ v1.32.0`, the same at
+            // v1.31.0), so an SDK backs off as it does from v1.32.0's poll limit. The
+            // message stays Tokeira's: v1.32.0's names a per-namespace poller limit, while
+            // the emergency cap counts every task poll in the process together.
+            error @ EdgeError::TooManyLongPolls => resource_exhausted_status(
+                ResourceExhaustedCause::ConcurrentLimit,
+                ResourceExhaustedScope::Namespace,
+                error.to_string(),
+            ),
             EdgeError::RemoteRouteUnsupported { target } => Status::unavailable(format!(
                 "request routed to remote target `{target}` but forwarding is not wired yet"
             )),
@@ -649,7 +653,6 @@ mod tests {
                 Code::AlreadyExists,
             ),
             (EdgeError::TooManyLongPolls, Code::ResourceExhausted),
-            (EdgeError::LongPollAdmissionTimeout, Code::DeadlineExceeded),
             (
                 EdgeError::RemoteRouteUnsupported {
                     target: "other".to_string(),
@@ -807,6 +810,22 @@ mod tests {
             ResourceExhaustedCause::ConcurrentLimit as i32
         );
         assert_eq!(failure.scope, ResourceExhaustedScope::Namespace as i32);
+    }
+
+    #[test]
+    fn a_poll_over_the_emergency_cap_answers_the_concurrent_limit_shape() {
+        // `ErrNamespaceCountLimitServerBusy`
+        // (`common/rpc/interceptor/concurrent_request_limit.go @ v1.32.0`).
+        let status: Status = EdgeError::TooManyLongPolls.into();
+        assert_eq!(status.code(), Code::ResourceExhausted);
+        assert_eq!(status.message(), "too many concurrent long polls");
+        assert_eq!(
+            decode_resource_exhausted(&status),
+            (
+                ResourceExhaustedCause::ConcurrentLimit as i32,
+                ResourceExhaustedScope::Namespace as i32
+            )
+        );
     }
 
     fn decode_resource_exhausted(status: &Status) -> (i32, i32) {

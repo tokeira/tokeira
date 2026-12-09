@@ -2909,7 +2909,10 @@ impl WorkflowService {
                         })
                         .await?;
                 }
-                let _permit = self.long_polls.acquire().await?;
+                // Never waits: over the emergency poll cap the poll is refused at once. The permit
+                // lives as long as this future, so every end of the poll, the caller's disconnect
+                // included, releases its place.
+                let _permit = self.long_polls.try_acquire()?;
                 let (_, task_queue) =
                     crate::translate::nexus::broker_queue(context.namespace_id()?, &req.task_queue);
                 let queue_key =
@@ -5146,7 +5149,10 @@ impl WorkflowService {
                 ) else {
                     return Ok(None);
                 };
-                let _permit = self.long_polls.acquire().await?;
+                // Never waits: over the emergency poll cap the poll is refused at once. The permit
+                // lives as long as this future, so every end of the poll, the caller's disconnect
+                // included, releases its place.
+                let _permit = self.long_polls.try_acquire()?;
                 let poller = self.poller_registry.register(
                     queue_key_for_poll(
                         namespace_id,
@@ -7577,7 +7583,10 @@ impl WorkflowService {
                 }) else {
                     return Ok(ActivityPollResult::Workflow(None));
                 };
-                let _permit = self.long_polls.acquire().await?;
+                // Never waits: over the emergency poll cap the poll is refused at once. The permit
+                // lives as long as this future, so every end of the poll, the caller's disconnect
+                // included, releases its place.
+                let _permit = self.long_polls.try_acquire()?;
                 let poller = self.poller_registry.register(
                     queue_key_for_poll(
                         namespace_id,
@@ -9985,7 +9994,6 @@ fn grpc_error_code(error: &EdgeError) -> &'static str {
         EdgeError::ActivityExecutionAlreadyStarted { .. } => "already_exists",
         EdgeError::NamespaceInvalidState { .. } => "failed_precondition",
         EdgeError::TooManyLongPolls => "resource_exhausted",
-        EdgeError::LongPollAdmissionTimeout => "deadline_exceeded",
         EdgeError::RemoteRouteUnsupported { .. } => "unavailable",
         EdgeError::ServiceUnavailable(_) => "unavailable",
         EdgeError::NotShardOwner { .. } => "aborted",
@@ -10905,7 +10913,7 @@ mod tests {
         errors::EdgeError,
         grpc::runtime_adapter::RuntimeAdapter,
         interceptors::{Action, EdgeContext, EdgeInterceptors, PolicyAuthenticator},
-        long_poll::{LongPollConfig, LongPollGate},
+        long_poll::LongPollGate,
         namespace_cache::{InMemoryNamespaceCache, NamespaceCache, ResolvedNamespace},
         operator_service::InMemoryOperatorApi,
         poller_registry::PollerRegistry,
@@ -11530,7 +11538,7 @@ mod tests {
             PollerRegistry::default(),
             crate::PendingQueryStore::default(),
             InMemoryBroker::default(),
-            LongPollGate::new(LongPollConfig::default()),
+            LongPollGate::new(None),
             Arc::new(LocalOnlyRouter),
         );
 

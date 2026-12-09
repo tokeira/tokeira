@@ -6,10 +6,10 @@ use http::HeaderMap;
 use tokeira_edge::{
     BatchDispatchContext, EdgeContext, EdgeInterceptors, EmptyVisibilityApi,
     InMemoryExecutionResolver, InMemoryNamespaceCache, InMemoryOperatorApi,
-    ListWorkflowExecutionsRequest, ListWorkflowExecutionsResponse, LocalOnlyRouter, LongPollConfig,
-    LongPollGate, NamespaceCache, PendingQueryStore, PollerRegistry, RequestId, ResolvedNamespace,
-    VisibilityApi, WorkflowExecutionSummary, WorkflowMutationOutcome, WorkflowRuntimeApi,
-    WorkflowService, batch_engine,
+    ListWorkflowExecutionsRequest, ListWorkflowExecutionsResponse, LocalOnlyRouter, LongPollGate,
+    NamespaceCache, PendingQueryStore, PollerRegistry, RequestId, ResolvedNamespace, VisibilityApi,
+    WorkflowExecutionSummary, WorkflowMutationOutcome, WorkflowRuntimeApi, WorkflowService,
+    batch_engine,
     translate::batch::{
         DescribeBatchOperationRequest, ListBatchOperationsRequest, StartBatchOperationRequest,
         StopBatchOperationRequest,
@@ -477,7 +477,7 @@ async fn build_service(
         BufferedQueryRegistry::default(),
         InMemoryBroker::default(),
         tokeira_runtime::NexusTaskBroker::default(),
-        LongPollGate::new(LongPollConfig::default()),
+        LongPollGate::new(None),
         Arc::new(LocalOnlyRouter),
         tokeira_edge::HistoryWaitRegistry::default(),
         WorkerRegistry::default(),

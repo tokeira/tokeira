@@ -18,8 +18,8 @@ an argument, and the tick-loop tests use Tokio's paused time.
 
 ## Tasks
 
-- [ ] 1. The poll gate
-  - [ ] 1.1 Property test: Property 11 — the poll gate counts open polls exactly
+- [x] 1. The poll gate
+  - [x] 1.1 Property test: Property 11 — the poll gate counts open polls exactly
     - In `crates/tokeira-edge/src/long_poll.rs`, generate a cap or none, and interleavings of task polls of
       the three kinds across a few namespaces. Each poll ends by a task, an empty response, an error or a
       dropped future. Assert that a poll is refused exactly when the cap is reached as it arrives, that
@@ -27,7 +27,11 @@ an argument, and the tick-loop tests use Tokio's paused time.
       Without a cap, assert that no poll is refused.
     - Tag: `// Feature: load-driven-admission, Property 11: The poll gate counts open polls exactly`
     - _Requirements: 6.1, 6.2, 6.3, 6.4, 6.5_
-  - [ ] 1.2 Reshape `LongPollGate`
+    - DONE — 256 cases of a cap from 1 to 6 or none and up to 64 steps. Each poll is a future shaped like
+      the handlers: it takes a place, keeps the permit and waits on a oneshot for its end. It is polled with
+      a no-op waker, so no runtime or clock is involved. A refusal is the future's first step; an admitted
+      poll is pending after it. After every step the places taken equal the polls still open.
+  - [x] 1.2 Reshape `LongPollGate`
     - `LongPollGate::new(cap: Option<NonZeroU32>)` and `try_acquire() -> EdgeResult<LongPollPermit>`. The
       permit holds a semaphore permit only under a cap.
     - Remove `LongPollConfig`, the 250 ms `acquire_timeout` and `EdgeError::LongPollAdmissionTimeout`.
@@ -35,30 +39,51 @@ an argument, and the tick-loop tests use Tokio's paused time.
       keep the permit in the handler's future.
     - Update every constructor and test that built the gate with `LongPollConfig`.
     - _Requirements: 6.1, 6.2, 6.4, 6.5_
-  - [ ] 1.3 The concurrent-limit refusal
+    - DONE — as listed, with `available_permits` removed too (nothing read it). Every other constructor,
+      in the edge, the engine's delivery harness and `tokeirad`'s round-trip test, builds an uncapped gate.
+      The edge test that held the gate's only place now expects the activity poll's concurrent-limit
+      refusal instead of DEADLINE_EXCEEDED.
+  - [x] 1.3 The concurrent-limit refusal
     - In `grpc/errors.rs`, map `EdgeError::TooManyLongPolls` to
       `resource_exhausted_status(ConcurrentLimit, Namespace, message)`. Remove the
       `LongPollAdmissionTimeout` arm.
     - Add one example test asserting RESOURCE_EXHAUSTED, the `ResourceExhaustedFailure` detail's cause and
       scope, and the message.
     - _Requirements: 6.3_
+    - DONE — the message stays `too many concurrent long polls`, as the design's error table says. v1.32.0's
+      reads `namespace concurrent poller limit exceeded`; the mapping's comment records why Tokeira's
+      differs: the emergency cap counts every task poll in the process together.
 
-- [ ] 2. The cap from configuration
-  - [ ] 2.1 Refuse a cap of 0
+- [x] 2. The cap from configuration
+  - [x] 2.1 Refuse a cap of 0
     - In `TokeiraConfig::validate`, refuse `emergency.cap_poll_admission = 0` with an error naming the field.
       Add an example test, and keep the existing config proptest generating caps of at least 1.
     - _Requirements: 6.6_
-  - [ ] 2.2 Build the gate from the cap
+    - DONE — the message is `must be positive; leave it unset for no cap`. The emergency-warnings proptest
+      already generated caps from 1. The key reference's description, "Emergency-only cap on concurrent
+      poll admission.", still holds and is unchanged.
+  - [x] 2.2 Build the gate from the cap
     - In `build_service_stack_with_storage` (`crates/tokeira-engine/src/lib.rs`), build the gate from
       `effective_config.emergency.cap_poll_admission`.
     - Add engine tests. With a cap of 1, a second open task poll is refused at once with the concurrent-limit
       refusal. Without a cap, 64 concurrent task polls are all accepted.
     - _Requirements: 6.1, 6.3, 6.4_
+    - DONE — `crates/tokeira-engine/tests/poll_admission.rs`, over the in-process endpoint on the in-memory
+      store. With a cap of 1 and a workflow poll open, an activity poll and a Nexus poll on another queue
+      are each refused with the exact status, detail and message, inside a bound well short of the 59 s an
+      admitted poll would park. The open poll then gets a task, and the next poll is admitted. Without a
+      cap, 64 workflow polls with distinct identities all show as pollers and stay parked. Admission is
+      observed through `DescribeTaskQueue`, which lists a poller only once the gate has admitted it.
 
-- [ ] 3. Checkpoint: first PR green
+- [x] 3. Checkpoint: first PR green
   - Run the §10.4 bar. Add a hand-written `changed` changie fragment: task polls are no longer refused for
     their number, and a poll over the emergency cap gets RESOURCE_EXHAUSTED with cause CONCURRENT_LIMIT.
   - Tick tasks 1–3 with DONE records in this PR.
+  - DONE — the bar passed: fmt, `cargo lint` with no warnings, check, 5,372 tests passed and 11 skipped
+    under nextest, doctests and docs. The fragment also says a cap of 0 is refused. `cargo test -p
+    tokeira-edge` on its own does not build the edge's unit tests, because
+    `namespace_cache/repository/tests.rs` needs `tokeira-runtime`'s `test-support`, which only the
+    workspace build turns on; that predates this change and the workspace bar is unaffected.
 
 - [ ] 4. Measurements
   - [ ] 4.1 Property test: Property 7 — the histogram's p99 is close and never low

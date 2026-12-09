@@ -536,7 +536,7 @@ async fn node_with_activity<R: RunRepository + 'static>(
         tokeira_edge::PendingQueryStore::default(),
         runtime.buffered_queries(),
         runtime.broker(),
-        tokeira_edge::LongPollGate::new(tokeira_edge::LongPollConfig::default()),
+        tokeira_edge::LongPollGate::new(None),
         Arc::new(tokeira_edge::LocalOnlyRouter),
         tokeira_edge::HistoryWaitRegistry::default(),
     );

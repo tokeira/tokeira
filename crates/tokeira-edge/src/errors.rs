@@ -236,11 +236,11 @@ pub enum EdgeError {
     #[error("batch operation not found: {namespace}/{job_id}")]
     BatchOperationNotFound { namespace: String, job_id: String },
 
+    /// A task poll arrived while every place under the emergency poll cap
+    /// (`emergency.cap_poll_admission`) was taken. Without that cap no task poll is
+    /// refused for the number already open.
     #[error("too many concurrent long polls")]
     TooManyLongPolls,
-
-    #[error("long poll timed out while waiting for admission")]
-    LongPollAdmissionTimeout,
 
     #[error("request routed to remote target `{target}` but forwarding is not wired yet")]
     RemoteRouteUnsupported { target: String },
@@ -302,7 +302,6 @@ impl EdgeError {
             EdgeError::NamespaceInvalidState { .. } => StatusCode::PRECONDITION_FAILED,
             EdgeError::NamespaceAlreadyExists(_) => StatusCode::CONFLICT,
             EdgeError::TooManyLongPolls => StatusCode::TOO_MANY_REQUESTS,
-            EdgeError::LongPollAdmissionTimeout => StatusCode::REQUEST_TIMEOUT,
             EdgeError::RemoteRouteUnsupported { .. } => StatusCode::BAD_GATEWAY,
             EdgeError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             EdgeError::NotShardOwner { .. } => StatusCode::CONFLICT,
@@ -353,7 +352,6 @@ impl EdgeError {
             EdgeError::BatchOperationAlreadyExists { .. } => "batch_operation_already_exists",
             EdgeError::BatchOperationNotFound { .. } => "batch_operation_not_found",
             EdgeError::TooManyLongPolls => "too_many_long_polls",
-            EdgeError::LongPollAdmissionTimeout => "long_poll_admission_timeout",
             EdgeError::RemoteRouteUnsupported { .. } => "remote_route_unsupported",
             EdgeError::ServiceUnavailable(_) => "service_unavailable",
             EdgeError::NotShardOwner { .. } => "not_shard_owner",

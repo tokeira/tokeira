@@ -385,13 +385,19 @@ be describable when backlinks are enabled, so that `1.32.0` link semantics hold.
 5. WHILE the Backlinks_Override is on, WHEN a signal is recorded, THE
    `WorkflowExtendedInfo.request_id_infos[request_id]` SHALL name
    `WORKFLOW_EXECUTION_SIGNALED` with `buffered = true` and no event id while a
-   workflow task is in flight, and the real event id once flushed
-   (`mutable_state_impl.go:708-710, 6174-6185`; `tests/links_test.go:488-534`).
+   workflow task is in flight, and the real event id once a flush runs while the
+   override is on (`mutable_state_impl.go:708-710, 6174-6185, 8621-8643`;
+   `tests/links_test.go:488-534`).
 6. WHILE the Backlinks_Override is on, WHEN a run is reset, THE reset run's
    `request_id_infos` SHALL be rebuilt from the reapplied signals
    (`tests/links_test.go:286-365`).
-7. WHILE the Backlinks_Override is off, THE signal request ids SHALL be absent from
-   `request_id_infos`.
+7. WHILE the Backlinks_Override is off, THE runtime SHALL record no signal request id
+   in `request_id_infos` and SHALL resolve none at a flush, a reset's included: a
+   signal admitted while it is off has no entry, even once the override is on, and an
+   entry buffered while it was on keeps `buffered = true` and no event id, which
+   describe reports as it stands (`mutable_state_impl.go:6174-6190, 8621-8643`;
+   `chasm/lib/workflow/workflow.go:290-303`;
+   `service/history/api/describeworkflow/api.go:295-307 @ v1.32.0`).
 
 ### Requirement 6: Nil memo and search-attribute omission
 

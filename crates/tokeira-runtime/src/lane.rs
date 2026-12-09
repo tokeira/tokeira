@@ -2575,9 +2575,10 @@ where
         let processing_span = tracing::Span::current();
         processing_span.record("tokeira.shard_id", execution_home_bundle.0);
         processing_span.record("tokeira.bundle_id", execution_home_bundle.0);
-        // Recording a new signal backlink needs the image the command applied
-        // to; resolving an already recorded one does not. Keep the image only
-        // while recording is on, so the usual commit takes no extra state copy.
+        // Recording a new signal backlink, or resolving a buffered one at a
+        // flush, needs the image the command applied to, and both happen only
+        // while the override is on. Keep the image only then, so the usual
+        // commit takes no extra state copy.
         let backlink_previous = crate::signal_backlinks::enabled().then(|| loaded.clone());
         let mut transition = match apply_attempt(
             kernel,

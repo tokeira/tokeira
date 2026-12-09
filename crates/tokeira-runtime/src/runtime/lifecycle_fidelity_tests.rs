@@ -29,9 +29,15 @@ async fn commit_command(
     backlinks: bool,
 ) -> WorkflowState {
     let mut transition = BasicKernel.apply(loaded.clone(), command.clone()).unwrap();
-    crate::signal_backlinks::record_with_mode(repo, &loaded, &command, &mut transition, backlinks)
-        .await
-        .unwrap();
+    // As the lane records: with the image only while the override is on.
+    crate::signal_backlinks::record(
+        repo,
+        backlinks.then_some(&loaded),
+        &command,
+        &mut transition,
+    )
+    .await
+    .unwrap();
     let result = repo
         .commit_transition(
             transition.next_state.run_key,
@@ -249,18 +255,25 @@ async fn signaled_events(repo: &InMemoryStore, key: RunKey) -> Vec<(String, i64,
         .collect()
 }
 
-async fn reset_resolves_buffered_backlinks(enabled: bool) {
+async fn reset_resolves_buffered_backlinks(buffered_on: bool, reset_on: bool) {
     let repo = Arc::new(InMemoryStore::default());
     let runtime = deletion_runtime(repo.clone());
     let mut start = deletion_start_request();
     start.run_key = RunKey::derive(start.namespace_id, &start.workflow_id, start.run_id);
     let now = start.now;
-    let mut state = commit_command(&repo, LoadedRun::Absent, Command::Start(start), enabled).await;
+    let mut state =
+        commit_command(&repo, LoadedRun::Absent, Command::Start(start), buffered_on).await;
     // Completing the first task schedules the second, which a worker starts.
-    state = complete_commands(&repo, state, Vec::new(), enabled).await;
-    state = start_task(&repo, state, enabled).await;
-    state = commit_command(&repo, LoadedRun::Existing(state), signal("X", now), enabled).await;
-    let buffered = if enabled {
+    state = complete_commands(&repo, state, Vec::new(), buffered_on).await;
+    state = start_task(&repo, state, buffered_on).await;
+    state = commit_command(
+        &repo,
+        LoadedRun::Existing(state),
+        signal("X", now),
+        buffered_on,
+    )
+    .await;
+    let buffered = if buffered_on {
         vec![("X".to_owned(), 0, true)]
     } else {
         Vec::new()
@@ -276,7 +289,7 @@ async fn reset_resolves_buffered_backlinks(enabled: bool) {
         .event_id;
 
     let new_run_id = RunId::new();
-    crate::signal_backlinks::force(Some(enabled));
+    crate::signal_backlinks::force(Some(reset_on));
     runtime
         .reset_workflow(
             ExecutionRef {
@@ -308,23 +321,80 @@ async fn reset_resolves_buffered_backlinks(enabled: bool) {
         let events = signaled_events(&repo, key).await;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].0, "X");
-        assert_eq!(
-            signaled_infos(&run),
-            if enabled { events } else { Vec::new() }
-        );
+        // The closed run's flush resolves its backlink only while the override
+        // is on; the reset run records its own events only while it is on.
+        let expected = match (key == state.run_key, buffered_on, reset_on) {
+            (true, true, true) | (false, _, true) => events,
+            (true, true, false) => buffered.clone(),
+            _ => Vec::new(),
+        };
+        assert_eq!(signaled_infos(&run), expected);
     }
 }
 
 // Feature: v132-lifecycle-fidelity, Property 9: a reset resolves the closed run's buffered signals
+// only while the override is on
 // (service/history/workflow/mutable_state_impl.go:1136-1141, 8604-8644 @ v1.32.0).
 #[tokio::test]
 async fn reset_resolves_the_current_runs_buffered_backlinks() {
-    reset_resolves_buffered_backlinks(true).await;
+    reset_resolves_buffered_backlinks(true, true).await;
 }
 
 #[tokio::test]
 async fn reset_leaves_no_backlinks_with_backlinks_off() {
-    reset_resolves_buffered_backlinks(false).await;
+    reset_resolves_buffered_backlinks(false, false).await;
+}
+
+#[tokio::test]
+async fn reset_with_backlinks_off_leaves_a_buffered_backlink_buffered() {
+    reset_resolves_buffered_backlinks(true, false).await;
+}
+
+#[tokio::test]
+async fn reset_with_backlinks_on_records_no_old_buffer() {
+    reset_resolves_buffered_backlinks(false, true).await;
+}
+
+// Feature: v132-lifecycle-fidelity, Property 9: a flush resolves backlinks only while the override is on
+// A backlink buffered with the override on keeps its buffered marker through a
+// flush with it off, and a signal buffered with it off is never recorded
+// (service/history/workflow/mutable_state_impl.go:1136-1141, 8621-8643 @ v1.32.0).
+#[tokio::test]
+async fn a_flush_resolves_buffered_backlinks_only_while_the_override_is_on() {
+    for (buffered_on, flushed_on) in [(true, true), (true, false), (false, true), (false, false)] {
+        let repo = InMemoryStore::default();
+        let start = deletion_start_request();
+        let now = start.now;
+        let mut state =
+            commit_command(&repo, LoadedRun::Absent, Command::Start(start), buffered_on).await;
+        state = start_task(&repo, state, buffered_on).await;
+        state = commit_command(
+            &repo,
+            LoadedRun::Existing(state),
+            signal("X", now),
+            buffered_on,
+        )
+        .await;
+        let buffered = if buffered_on {
+            vec![("X".to_owned(), 0, true)]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(signaled_infos(&state), buffered);
+        state = complete_commands(&repo, state, Vec::new(), flushed_on).await;
+        let flushed = signaled_events(&repo, state.run_key).await;
+        assert_eq!(flushed.len(), 1);
+        let expected = match (buffered_on, flushed_on) {
+            (true, true) => flushed,
+            (true, false) => buffered,
+            (false, _) => Vec::new(),
+        };
+        assert_eq!(
+            signaled_infos(&state),
+            expected,
+            "{buffered_on} {flushed_on}"
+        );
+    }
 }
 
 // Feature: v132-lifecycle-fidelity, Property 9: a reset run records the signals in its own events

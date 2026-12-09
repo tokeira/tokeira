@@ -152,7 +152,10 @@ thread through the existing DTOs onto the produced event's `links` (start, signa
 cancel-requested, terminated). Signal request-id infos: the runtime records
 `(request_id → SIGNALED, event_id | buffered)` when the Backlinks_Override is on,
 using the existing request-id-info model that start and attach use; reset rebuilds it
-from the reapplied signals.
+from the reapplied signals. A flush resolves a buffered entry only while the override
+is on. With it off, `signal_backlinks` records and resolves nothing, at a workflow
+task's flush or a reset's close, so an entry recorded while it was on stays buffered
+(`mutable_state_impl.go:8621-8643 @ v1.32.0`).
 
 **A5. Nil maps (Req 6).** `crates/tokeira-proto/src/conversions/common.rs`
 `is_temporal_nil_payload` matches `isNilPayload` (`payload.go:88-93`): nil data, or
@@ -392,8 +395,10 @@ request produces carries exactly those links.
 
 *For any* signal admitted while the Backlinks_Override is on, `request_id_infos`
 holds `SIGNALED` with `buffered = true` while a workflow task is in flight and the
-real event id afterwards, and reset rebuilds it; while the override is off, the entry
-is absent.
+real event id after a flush that runs while the override is on, and reset rebuilds
+it. While the override is off nothing is recorded or resolved: a signal admitted then
+has no entry, even once the override is on, and a flush, a reset's included, leaves a
+buffered entry buffered.
 
 **Validates: Requirements 5.5, 5.6, 5.7**
 

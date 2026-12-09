@@ -52,7 +52,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - Start, signal, cancel-requested, terminated events carry the request's `links`.
     - _Requirements: 5.4_
   - [x] 1.11 Signal request-id infos behind the backlinks override
-    - Runtime records signal request ids (buffered → event id) when
+    - Runtime records signal request ids (buffered → event id at a flush) only while
       `history.enableCHASMSignalBacklinks` is on; reset rebuilds them; the bridge
       wires the key; ledger amended (task 5.2).
     - _Requirements: 5.5, 5.6, 5.7_
@@ -335,3 +335,14 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   Handling row follow. Property 11 runs at the kernel against the limits, at the
   runtime against the refusals and limits, and at the edge on the translation and
   both status shapes.
+- Backlink flush gating (review correction to tasks 1.11 and 1.12). `1.32.0` resolves
+  a buffered signal backlink at a flush only while the override is on:
+  `updatePendingEventIDs` reaches the backlinks only behind
+  `ChasmSignalBacklinksEnabled`, and describe reports them as they stand
+  (`service/history/workflow/mutable_state_impl.go:8621-8643`,
+  `service/history/api/describeworkflow/api.go:295-307 @ v1.32.0`). A reset's close
+  resolved them with the override off; with it off, `signal_backlinks` now records
+  and resolves nothing at any flush. Requirements 5.5 and 5.7, the design's
+  request-id paragraph and Property 9 state it. Property 9's tests cover a workflow
+  task's flush and a reset, with the override on or off when the signal is buffered
+  and when it is flushed.

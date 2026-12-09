@@ -606,7 +606,7 @@ arguments and identity as sent and no header.
 | Second closing abort | `MultiOperationAborted` | `ABORTED` |
 | Callbacks without request id | `UpdateCallbacksWithoutRequestId` (kernel `Reject::UpdateCallbacksWithoutRequestId`) | `INVALID_ARGUMENT` `"invalid *update.Request: request_id is required when completion_callbacks are set"`; on update-with-start, the update leg |
 | Update-with-start's update request at or over the in-flight payload limit, where the call goes to the start | `MultiOperationError::UpdateFailed` carrying `Reject::UpdateLimitExceeded` | update leg `RESOURCE_EXHAUSTED` `"limit on total payload size of in-flight updates has been reached (<limit> bytes)"`; start leg `"Operation was aborted."` |
-| Update-with-start whose closed latest run records the start's request id | `MultiOperationError::StartDeduped` | start leg `UNAVAILABLE` `"Workflow was not started: StartDeduped"`; update leg `"Operation was aborted."`; top level `UNAVAILABLE` `"Update-with-Start could not be executed."` |
+| Update-with-start whose closed latest run was started by the start's request id | `MultiOperationError::StartDeduped` | start leg `UNAVAILABLE` `"Workflow was not started: StartDeduped"`; update leg `"Operation was aborted."`; top level `UNAVAILABLE` `"Update-with-Start could not be executed."` |
 | Pause with gate off | `EdgeError::Unimplemented` | `UNIMPLEMENTED` `"workflow pause is not enabled for namespace: <ns>"` |
 | Pause/unpause field too long | `EdgeError::BadRequest` | `INVALID_ARGUMENT` `"reason is too long."` / `"request id is too long."` / `"identity is too long."` |
 | Pause/unpause without a workflow id | `EdgeError::BadRequest` | `INVALID_ARGUMENT` `"Can't load workflow execution.  WorkflowId not set."` |

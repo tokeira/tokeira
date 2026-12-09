@@ -187,13 +187,14 @@ pub fn search_attributes_to_domain(
 /// encoding.
 ///
 /// Workflow-task upserts retain the distinction as a per-key clear operation.
-/// This is v1.32.0's `isNilPayload`, which compares the data alone
-/// (`common/payload/payload.go:84-94 @ v1.32.0`). v1.31.0 left fewer values
-/// out of a start: only a payload whose data is empty, as `binary/null`'s is,
-/// or is exactly `[]`; a `json/plain` `null` was kept on the started event
-/// (`FilterNilSearchAttributes`, `MergeMapOfPayload` and `isEqual`, which
-/// compares the data alone, `common/payload/payload.go:65-80, 86-108
-/// @ v1.31.0`).
+/// This is v1.32.0's `isNilPayload`, which compares the data alone, as its
+/// `FilterNilSearchAttributes` applies it to a start
+/// (`common/payload/payload.go:84-95, 101-111 @ v1.32.0`). v1.31.0 left fewer
+/// values out of a start: only a payload whose data is empty, as
+/// `binary/null`'s is, or is exactly `[]`; a `json/plain` `null` was kept on
+/// the started event (`FilterNilSearchAttributes`, `MergeMapOfPayload` and
+/// `isEqual`, which compares the data alone, `common/payload/payload.go:65-92,
+/// 98-108 @ v1.31.0`).
 pub fn is_temporal_nil_payload(value: &common::Payload) -> bool {
     matches!(value.data.as_slice(), b"" | b"null" | b"[]")
 }

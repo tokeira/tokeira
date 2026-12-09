@@ -165,8 +165,24 @@ pub(crate) async fn admit(
 /// that decoding yields is what is stored
 /// (`encode_value.go:105-129 @ v1.31.0`): a list of one value for a scalar
 /// type as the value, a null element as the type's zero value, and a
-/// KeywordList given as a list holding one list as the inner list. A nil value
-/// is left out, as before.
+/// KeywordList given as a list holding one list as the inner list.
+///
+/// A nil value is left out before any decoding, by the same test the run's
+/// events and Describe apply
+/// ([`tokeira_proto::conversions::common::is_temporal_nil_payload`]): data
+/// that is empty, `null` or `[]`, whatever its encoding. That is v1.32.0's
+/// test for a start's search attributes, which keeps such a value out of the
+/// started event and so out of Describe and visibility (`isNilPayload` and
+/// `FilterNilSearchAttributes`, `common/payload/payload.go:84-95, 101-111
+/// @ v1.32.0`). v1.31.0 kept an exact `null` in the started event
+/// (`common/payload/payload.go:65-92, 98-108 @ v1.31.0`).
+///
+/// A value of a known type that only decodes as nil, such as ` null` or
+/// `[ ]`, is left out too. v1.32.0 keeps it in the started event and Describe
+/// (`service/history/api/describeworkflow/api.go:254-259 @ v1.32.0`) and
+/// leaves it out of visibility only
+/// (`common/searchattribute/sadefs/encode_value.go:110-123 @ v1.32.0`), but a
+/// run stores one typed map for all three, and that map has no nil value.
 pub(crate) fn to_stored(
     attributes: &proto_common::SearchAttributes,
     lookup: &SearchAttributeLookup,
@@ -174,6 +190,9 @@ pub(crate) fn to_stored(
     let registered = registered_types(attributes, lookup);
     let mut stored = std::collections::BTreeMap::new();
     for (name, value) in &attributes.indexed_fields {
+        if tokeira_proto::conversions::common::is_temporal_nil_payload(value) {
+            continue;
+        }
         let attr_type = standard_attribute(name)
             .map(|attribute| attribute.attr_type)
             .or_else(|| registered.get(name).copied());

@@ -1,3 +1,5 @@
 kind: fixed
 body: HTTP API calls now take their deadline from the Grpc-Timeout header, read as v1.31.0 reads it, and a malformed value is refused with INVALID_ARGUMENT.
 time: 2026-12-09T00:02:59+00:00
+custom:
+    Slice: 11b2a5ed-7bcf-4e56-a22c-43182819c9be

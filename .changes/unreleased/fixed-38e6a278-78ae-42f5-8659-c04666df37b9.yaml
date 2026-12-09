@@ -1,3 +1,5 @@
 kind: fixed
 body: Task polls without a task queue, or with an empty name, are refused with v1.31.0's messages, and a deadline that is too short is reported first, as in v1.31.0.
 time: 2026-12-09T00:10:10+00:00
+custom:
+    Slice: 38e6a278-78ae-42f5-8659-c04666df37b9

@@ -1,3 +1,5 @@
 kind: fixed
 body: HTTP API bytes path and query values now accept URL-safe base64, line breaks and non-zero trailing bits, as v1.31.0 accepts them.
 time: 2026-12-09T00:13:17+00:00
+custom:
+    Slice: c1f51469-3f8d-401f-ad02-3f8af62fc82e

@@ -540,8 +540,9 @@ where
             let update_already_completed = snapshot.stage == UpdateLifecycleStage::Completed;
             // Only a completed outcome bypasses ApplyRequest. An in-flight
             // update on an open run must pass the same refusals as a new one
-            // (service/history/api/multioperation/api.go:196-224, 306-327
-            // @ v1.31.0), before waiting can attach a caller.
+            // (`multioperation/api.go:193-223, 303-318`,
+            // `updateworkflow/api.go:118-155 @ v1.32.0`), before waiting can
+            // attach a caller.
             if !update_already_completed {
                 self.refuse_update(run_key, &state).map_err(|source| {
                     MultiOperationError::UpdateFailed {
@@ -549,11 +550,19 @@ where
                         source,
                     }
                 })?;
-                // Attaching to a known update on a running workflow refuses
-                // callbacks without a request id (`update/update.go:384-395 @
-                // v1.32.0`); on a closed one the update goes to a new run, and
-                // applying it there refuses them as well
-                // (`multioperation/api.go:207-232, 235-283 @ v1.32.0`).
+                // On a running workflow, attaching to the known update refuses
+                // callbacks without a request id (`AttachCallbacks`,
+                // `update/update.go:384-395 @ v1.32.0`). A closed run is refused
+                // nothing above, so the wait below attaches to the update in
+                // that closed run. This is a known divergence: v1.31.0 and
+                // v1.32.0 both start a new run and apply the update to it
+                // (`multioperation/api.go:193-205, 225-232 @ v1.32.0`).
+                // Tokeira's v1.31.0 baseline on main has the same divergence and
+                // owns it; the v1.32.0 delta does not. The callback refusal
+                // matches on both paths, since applying the update to a new run
+                // validates the request the same way
+                // (`multioperation/api.go:275-281`, `update/update.go:332-334`,
+                // `update/validation.go:56-69 @ v1.32.0`).
                 if callbacks_without_request_id {
                     return Err(refuse_callbacks().into());
                 }

@@ -177,6 +177,11 @@ the protobuf annotations, so that I can address the same resources as a gRPC cli
    inner Tonic service.
 8. THE query flags `pretty` and `noPayloadShorthand` SHALL control response representation and SHALL
    NOT be assigned to protobuf request fields.
+9. WHEN a capture or query value fills a `bytes` field, THE HTTP_API_Gateway SHALL decode it as
+   v1.31.0's gRPC-Gateway does: padded base64 in the standard alphabet or, failing that, in the
+   URL-safe alphabet, skipping line breaks and accepting non-zero trailing bits (`runtime.Bytes`,
+   `runtime/convert.go` @ grpc-gateway v2.27.1). For example, `nextPageToken=-_8%3D` and
+   `nextPageToken=%2B%2F8%3D` give the same token, and an unpadded value is refused.
 
 ### Requirement 4: HTTP body transcoding
 

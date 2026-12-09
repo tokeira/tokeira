@@ -178,6 +178,14 @@ dispatch, with no copied Temporal service architecture.
       `reading_the_body_spends_the_calls_deadline` pin the dispatched request.
     - _Requirements: 7.10, 7.11, 7.12_
 
+- [x] 12. Decode bytes path and query values as gRPC-Gateway does
+  - [x] 12.1 Accept Go's padded standard or URL-safe base64, skipping line breaks and accepting
+    non-zero trailing bits
+    - DONE. `bytes_values_decode_as_grpc_gateway_decodes_them` pins the alphabets, padding, line
+      breaks and trailing bits; `query_bytes_accept_the_url_safe_alphabet` pins a URL-safe page
+      token reaching the request.
+    - _Requirements: 3.9_
+
 ## Task Dependency Graph
 
 ```json
@@ -190,7 +198,7 @@ dispatch, with no copied Temporal service architecture.
     { "id": 4, "tasks": ["6.3", "6.4", "9.1"] },
     { "id": 5, "tasks": ["10.1", "10.2"] },
     { "id": 6, "tasks": ["10.3", "9.2", "10.4"] },
-    { "id": 7, "tasks": ["11.1"] }
+    { "id": 7, "tasks": ["11.1", "12.1"] }
   ]
 }
 ```

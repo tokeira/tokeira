@@ -250,6 +250,9 @@ as needed. Repeated fields consume every supplied value; a singular field with m
 invalid. `field[key]=value` fills map entries. Unknown query keys are ignored, as in
 gRPC-Gateway's `DefaultQueryParser`. Scalar conversion covers strings, booleans, signed/unsigned
 numbers, floating point, base64 bytes, symbolic/numeric enums, and well-known message forms.
+A bytes value is decoded as gRPC-Gateway's `runtime.Bytes` decodes it (`runtime/convert.go` @
+v2.27.1): Go's padded standard alphabet first, then its padded URL-safe alphabet. Go's decoder
+skips line breaks and accepts non-zero trailing bits, so the transcoder does both.
 `pretty` and `noPayloadShorthand` are representation controls and are removed before population.
 
 The completed `DynamicMessage` is encoded as protobuf bytes. The app transport wraps those bytes in

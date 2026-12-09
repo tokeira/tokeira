@@ -94,20 +94,20 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       completion, and uses any other known update only on a running run, so a
       closed run's call goes to the start. Every call that goes to the start checks
       the start, its pinned version, the in-flight payload limit and the callbacks
-      refusal before the ID policies; a closed run that records the start's request
+      refusal before the ID policies; a closed run started by the start's request
       id answers `MultiOperationError::StartDeduped`, which the edge returns as the
       start leg's `UNAVAILABLE`.
     - _Requirements: 3.7, 3.8, 3.9, 3.10, 7.4_
-  - [x] 1.21 Header and identity on the worker's update request
+  - [x] 1.21 Identity, and no header, on the worker's update request
     - The edge keeps the update's header and `Meta.identity` on both update paths,
       the registry keeps them with the update, and `update_message` builds every
-      worker message from the registry's transport.
-    - _Requirements: 19.1, 19.2_
+      worker message from the registry's transport, with the identity and no header.
+    - _Requirements: 19.1, 19.2, 19.3, 19.4_
   - [x] 1.22 Property tests: Property 21, Property 22, Property 23
     - Tags: `… Property 21: a closed run answers only an update it completed`,
       `… Property 22: refusal order where a call goes to the start`,
-      `… Property 23: the worker's update request carries the header and identity as sent`
-    - _Requirements: 3.7–3.10, 7.4, 19.1, 19.2_
+      `… Property 23: the worker's update request carries the identity and no header`
+    - _Requirements: 3.7–3.10, 7.4, 19.1–19.3_
 
 - [x] 2. Phase B — workflow pause gate and validation order
   - [x] 2.1 Gate and validation order
@@ -430,30 +430,39 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   Tokeira's own refusal after the ID policies, where a run is about to start.
   Requirement 3.9 states the order, and Requirement 7.4 and A6 place the callbacks
   refusal in it.
-- A closed run that records the start's request id deduplicates the start, and
+- A closed run started by the start's request id deduplicates the start, and
   `startAndUpdateWorkflow` answers any outcome but `StartNew` with the start leg's
   `UNAVAILABLE` `"Workflow was not started: StartDeduped"`, the update aborted; the
   frontend sets the top-level message (`multioperation/api.go:27, 354-367`;
   `startworkflow/api.go:338-359, 887-900`;
   `service/frontend/workflow_handler.go:788-796 @ v1.32.0`). The runtime answers
   `MultiOperationError::StartDeduped` there in place of applying the update to the
-  closed run, and the edge maps it to that status (Requirement 3.10).
-- The worker's update request carries the update's header and the caller's identity
-  (task 1.21, Requirement 19). `Update.Admit` keeps the admitted request whole and
-  `Update.Send` sends it as the message body, and the frontend passes both values
-  through untouched (`service/history/workflow/update/update.go:320-352, 563-591`;
-  `service/frontend/workflow_handler.go:5428-5479 @ v1.32.0`). The edge keeps them on
-  the update request of both update paths, the registry keeps them with the update,
-  and `update_message` builds every worker message. The request's `request_id`,
-  callbacks and links reach the worker empty, and the update's history events are as
-  Requirement 7.5 states.
+  closed run, and the edge maps it to that status (Requirement 3.10). `1.32.0` also
+  deduplicates against request ids that later starts attached to the run, which
+  `resolve_conflict` does not compare; Requirement 3.10 states the difference, and
+  that `1.32.0`'s single frontend retry of the call gets the same answer.
+- The worker's update request carries the caller's identity and no header (task
+  1.21, Requirement 19). `Update.Admit` keeps the admitted request whole and
+  `Update.Send` sends it as the message body, and the frontend passes the header and
+  the identity through untouched (`service/history/workflow/update/update.go:320-352,
+  563-591`; `service/frontend/workflow_handler.go:5428-5479 @ v1.32.0`). The edge
+  keeps both on the update request of both update paths, the registry keeps them
+  with the update, and `update_message` builds every worker message, with the
+  identity and without the header: an SDK replaying the workflow rebuilds the
+  request from the accepted event, which records neither value (Requirements 7.5
+  and 19.3). The request's `request_id`, callbacks and links reach the worker empty.
 - Property 21 and Property 22 run 100 cases each in
-  `crates/tokeira-runtime/tests/runtime_update_refusals.rs`, and Property 23 runs 100
-  cases over three update paths in `crates/tokeira-runtime/tests/runtime_update.rs`
-  and 128 cases in `crates/tokeira-edge/src/grpc/fidelity_properties.rs`. Example
-  tests pair each refusal with the next over the start paths, answer a closed run
-  that accepted and never completed the update, check the `StartDeduped` status over
-  gRPC, and decode the worker's request after both edge update paths.
+  `crates/tokeira-runtime/tests/runtime_update_refusals.rs`: Property 21 over closed
+  runs that never saw the update, admitted it, accepted it or completed it, and
+  Property 22 with a pinned version absent from the task queue among its faults.
+  Property 23 runs 100 cases over three update paths in
+  `crates/tokeira-runtime/tests/runtime_update.rs` and 128 cases in
+  `crates/tokeira-edge/src/grpc/fidelity_properties.rs`. Example tests pair each
+  refusal with the next over the start paths, the pinned version's refusal included,
+  answer a closed run that accepted and never completed the update, check over gRPC
+  the `StartDeduped` status and the start's checks answered ahead of it, and decode
+  the worker's request, and the header the update keeps, after both edge update
+  paths.
 - Requirement 6.5 and A5 cite `isNilPayload` at its `v1.32.0` lines
   (`common/payload/payload.go:90-95`). The `api-conformance-multi-operation`
   Requirement 1.6 states the same update-with-start contract.

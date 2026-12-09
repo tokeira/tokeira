@@ -20,9 +20,9 @@ use proptest::prelude::*;
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
     Command, HistoryEventKind, LoadedRun, PauseWorkflowRequest, SignalRequest, StartRequest,
-    UpdateProtocolBody, WorkflowCommand, WorkflowIdConflictPolicy, WorkflowIdReusePolicy,
-    WorkflowTaskCompletedRequest, WorkflowTaskFailedCause, WorkflowTaskTimedOutRequest,
-    WorkflowTaskTimeoutType,
+    TerminateRequest, UpdateProtocolBody, VersioningOverride, WorkerDeploymentVersionRef,
+    WorkflowCommand, WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowTaskCompletedRequest,
+    WorkflowTaskFailedCause, WorkflowTaskTimedOutRequest, WorkflowTaskTimeoutType,
     limits::{MAX_IN_FLIGHT_UPDATE_PAYLOADS, UpdateLimit},
 };
 use tokeira_runtime::{
@@ -844,6 +844,9 @@ async fn update_with_start_returns_an_already_completed_update_unchanged() -> Re
 enum StartAnswer {
     /// The start's refusal, with its text.
     Refused(String),
+    /// The start's refusal of a pinned version its task queue does not have,
+    /// with its text.
+    VersionRefused(String),
     /// The ID policies' rejection.
     Rejected,
     /// The start deduplicated against a closed run that records its request
@@ -863,6 +866,9 @@ fn start_answer(result: Result<tokeira_runtime::MultiOperationResult>) -> StartA
         .downcast::<MultiOperationError>()
     {
         Ok(MultiOperationError::StartRefused { message }) => StartAnswer::Refused(message),
+        Ok(MultiOperationError::StartVersionRefused(
+            tokeira_runtime::RegistryError::FailedPrecondition(message),
+        )) => StartAnswer::VersionRefused(message),
         Ok(MultiOperationError::StartRejected { .. }) => StartAnswer::Rejected,
         Ok(MultiOperationError::StartDeduped) => StartAnswer::Deduped,
         Ok(MultiOperationError::UpdateFailed {
@@ -1094,6 +1100,20 @@ async fn assert_start_refusals_apply_only_to_a_new_run(
 const HISTORY_REFUSAL: &str = "Blob data size exceeds limit.";
 const OWN_REFUSAL: &str = "a refusal of Tokeira's own";
 
+/// History's refusal of a start pinned to a version its task queue does not
+/// have (`common/worker_versioning/worker_versioning.go:83-84 @ v1.32.0`).
+const VERSION_ABSENT: &str = "Pinned version 'absent-deployment:build' is not present in task queue 'refusals-queue' of type 'Workflow'";
+
+/// Pin the start to a version no deployment has put in its task queue.
+fn pin_to_an_absent_version(request: &mut StartRequest) {
+    request.versioning_override = Some(VersioningOverride::Pinned {
+        version: WorkerDeploymentVersionRef {
+            deployment_name: "absent-deployment".to_string(),
+            build_id: "build".to_string(),
+        },
+    });
+}
+
 #[tokio::test]
 async fn update_with_start_checks_the_start_only_when_it_starts_a_run() -> Result<()> {
     assert_start_refusals_apply_only_to_a_new_run(tokeira_runtime::NewRunRefusals {
@@ -1126,8 +1146,9 @@ async fn update_with_start_answers_historys_refusal_ahead_of_its_own() -> Result
 
 /// Drive every path of an Update-with-Start that goes to the start, where the
 /// update's request measures `update_request_bytes`, `callbacks` says it
-/// carries callbacks and no request id, and the start carries `refusals`.
-/// Each path answers `expected` and writes nothing.
+/// carries callbacks and no request id, and the start carries `refusals`,
+/// pinned to a version absent from its task queue when they check the pinned
+/// version. Each path answers `expected` and writes nothing.
 ///
 /// v1.32.0's starter checks the start (`Starter.prepare`), then builds the
 /// new run and applies the update to it, which admits the update against the
@@ -1139,10 +1160,11 @@ async fn update_with_start_answers_historys_refusal_ahead_of_its_own() -> Result
 /// `service/history/api/updateworkflow/api.go:161-171`;
 /// `service/history/workflow/update/registry.go:415-436`;
 /// `service/history/workflow/update/update.go:320-334, 384-395 @ v1.32.0`).
-/// So history's refusal of the start comes first, the payload limit second,
-/// the callback refusal third, and the deduplication or the policies'
-/// rejection after them all. Tokeira's own refusal, made only where a run is
-/// about to start, comes after the update's refusals.
+/// So history's refusal of the start comes first, its pinned version's
+/// absence the last of those, the payload limit next, the callback refusal
+/// after it, and the deduplication or the policies' rejection after them all.
+/// Tokeira's own refusal, made only where a run is about to start, comes after
+/// the update's refusals.
 async fn assert_update_refused_after_the_starts_checks(
     refusals: tokeira_runtime::NewRunRefusals,
     update_request_bytes: u64,
@@ -1150,7 +1172,7 @@ async fn assert_update_refused_after_the_starts_checks(
     expected: StartAnswer,
 ) -> Result<()> {
     let store = Arc::new(InMemoryStore::default());
-    let runtime = runtime(store.clone());
+    let runtime = runtime(store.clone()).with_worker_deployment_repository(store.clone());
     let call = |namespace_id: NamespaceId,
                 start_request_id: &str,
                 conflict: WorkflowIdConflictPolicy,
@@ -1161,6 +1183,9 @@ async fn assert_update_refused_after_the_starts_checks(
         request.request = context(start_request_id);
         request.conflict_policy = conflict;
         request.reuse_policy = reuse;
+        if refusals.pinned_version_membership {
+            pin_to_an_absent_version(&mut request);
+        }
         async move {
             runtime
                 .execute_multi_operation_refusing_new_run(
@@ -1287,6 +1312,42 @@ async fn update_with_start_answers_historys_refusal_ahead_of_callbacks() -> Resu
         0,
         true,
         StartAnswer::Refused(HISTORY_REFUSAL.to_string()),
+    )
+    .await
+}
+
+/// History's other checks of the start outrank its pinned version, the last
+/// of them, on every path that checks the start.
+#[tokio::test]
+async fn update_with_start_answers_historys_refusal_ahead_of_the_pinned_version() -> Result<()> {
+    assert_update_refused_after_the_starts_checks(
+        tokeira_runtime::NewRunRefusals {
+            history: Some(HISTORY_REFUSAL.to_string()),
+            pinned_version_membership: true,
+            own: None,
+        },
+        0,
+        false,
+        StartAnswer::Refused(HISTORY_REFUSAL.to_string()),
+    )
+    .await
+}
+
+/// A pinned version absent from the start's task queue outranks the update's
+/// in-flight payload limit, the callback refusal and Tokeira's own refusal,
+/// and so the ID policies' rejection and a closed run's deduplication of the
+/// start.
+#[tokio::test]
+async fn update_with_start_answers_the_pinned_version_before_the_update() -> Result<()> {
+    assert_update_refused_after_the_starts_checks(
+        tokeira_runtime::NewRunRefusals {
+            history: None,
+            pinned_version_membership: true,
+            own: Some(OWN_REFUSAL.to_string()),
+        },
+        u64::try_from(MAX_IN_FLIGHT_UPDATE_PAYLOADS).unwrap(),
+        true,
+        StartAnswer::VersionRefused(VERSION_ABSENT.to_string()),
     )
     .await
 }
@@ -1419,6 +1480,30 @@ async fn update_with_start_deduplicates_a_start_its_closed_run_records() -> Resu
     );
     let error = MultiOperationError::StartDeduped;
     assert_eq!(error.to_string(), "Workflow was not started: StartDeduped");
+    Ok(())
+}
+
+/// Admit the update and terminate the run before a worker takes it, so the
+/// closed run admitted the update and never accepted it.
+async fn close_with_an_admitted_update(
+    runtime: &TokeiraRuntime<InMemoryStore>,
+    namespace_id: NamespaceId,
+) -> Result<()> {
+    let admitted = request_update(runtime, namespace_id, "update").await?;
+    assert_eq!(admitted.stage, UpdateLifecycleStage::Admitted);
+    runtime
+        .terminate_workflow(
+            execution(namespace_id),
+            TerminateRequest {
+                reason: "closed before the update was accepted".to_string(),
+                details: None,
+                identity: "tester".to_string(),
+                links: Vec::new(),
+                request: context("terminate"),
+                now: OffsetDateTime::now_utc(),
+            },
+        )
+        .await?;
     Ok(())
 }
 
@@ -1911,13 +1996,13 @@ proptest! {
     // Feature: v132-lifecycle-fidelity, Property 21: a closed run answers only an update it completed
     // An Update-with-Start whose latest run is closed is answered from that
     // run only when the run records the update's completion; any other call
-    // goes to the start, where a start the run records is deduplicated and the
-    // reuse policy decides otherwise
+    // goes to the start, where a start whose request id started the run is
+    // deduplicated and the reuse policy decides otherwise
     // (mutable_state_impl.go:1535-1560; multioperation/api.go:183-233, 354-367;
     // startworkflow/api.go:324-382 @ v1.32.0).
     #[test]
     fn a_closed_run_answers_only_an_update_it_completed(
-        update in 0u8..3,
+        update in 0u8..4,
         same_request in any::<bool>(),
         reject in any::<bool>(),
     ) {
@@ -1927,8 +2012,9 @@ proptest! {
             let runtime = runtime(store.clone());
             let namespace_id = NamespaceId::new();
             let run_key = start(&runtime, namespace_id).await.unwrap();
-            // The closed run knows no update, accepted the update and closed
-            // before completing it, or completed it.
+            // The closed run knows no update, admitted the update and closed
+            // before accepting it, accepted it and closed before completing
+            // it, or completed it.
             match update {
                 0 => {
                     let task = poll(&runtime, namespace_id).await.unwrap();
@@ -1937,7 +2023,8 @@ proptest! {
                         .await
                         .unwrap();
                 }
-                1 => close_with_an_accepted_update(&runtime, namespace_id).await.unwrap(),
+                1 => close_with_an_admitted_update(&runtime, namespace_id).await.unwrap(),
+                2 => close_with_an_accepted_update(&runtime, namespace_id).await.unwrap(),
                 _ => {
                     let task = completed_update(&runtime, namespace_id).await.unwrap();
                     runtime
@@ -1969,7 +2056,7 @@ proptest! {
                     false,
                 )
                 .await;
-            if update == 2 {
+            if update == 3 {
                 let result = result.unwrap();
                 prop_assert!(result.update_already_completed);
                 prop_assert!(!result.started);
@@ -1994,10 +2081,11 @@ proptest! {
 
     // Feature: v132-lifecycle-fidelity, Property 22: refusal order where a call goes to the start
     // On every path that goes to the start, history's checks of the start
-    // answer first, then the update's in-flight payload limit, then its
-    // callbacks without a request id, then a closed run's deduplication of the
-    // start or the ID policies, and Tokeira's own refusal only where a run is
-    // about to start; a refused call writes nothing
+    // answer first, the pinned version last among them, then the update's
+    // in-flight payload limit, then its callbacks without a request id, then a
+    // closed run's deduplication of the start or the ID policies, and
+    // Tokeira's own refusal only where a run is about to start; a refused call
+    // writes nothing
     // (startworkflow/api.go:119-160, 182-221, 254-271, 324-382;
     // multioperation/api.go:235-283; update/registry.go:415-436;
     // update/update.go:320-334, 384-395 @ v1.32.0).
@@ -2005,6 +2093,7 @@ proptest! {
     fn a_call_that_goes_to_the_start_is_refused_in_order(
         path in 0u8..6,
         history in any::<bool>(),
+        pinned in any::<bool>(),
         own in any::<bool>(),
         oversized in any::<bool>(),
         callbacks in any::<bool>(),
@@ -2012,7 +2101,7 @@ proptest! {
         let tokio = tokio::runtime::Runtime::new().unwrap();
         tokio.block_on(async {
             let store = Arc::new(InMemoryStore::default());
-            let runtime = runtime(store.clone());
+            let runtime = runtime(store.clone()).with_worker_deployment_repository(store.clone());
             let namespace_id = NamespaceId::new();
             // 0: no workflow; 1: running, FAIL; 2: running, TERMINATE_EXISTING;
             // 3: closed, REJECT_DUPLICATE; 4: closed, ALLOW_DUPLICATE; 5: closed,
@@ -2044,8 +2133,13 @@ proptest! {
             if path == 3 {
                 request.reuse_policy = WorkflowIdReusePolicy::RejectDuplicate;
             }
+            if pinned {
+                pin_to_an_absent_version(&mut request);
+            }
             let expected = if history {
                 Some(StartAnswer::Refused(HISTORY_REFUSAL.to_string()))
+            } else if pinned {
+                Some(StartAnswer::VersionRefused(VERSION_ABSENT.to_string()))
             } else if oversized {
                 Some(StartAnswer::PayloadLimit)
             } else if callbacks {
@@ -2072,7 +2166,7 @@ proptest! {
                     callbacks,
                     tokeira_runtime::NewRunRefusals {
                         history: history.then(|| HISTORY_REFUSAL.to_string()),
-                        pinned_version_membership: false,
+                        pinned_version_membership: pinned,
                         own: own.then(|| OWN_REFUSAL.to_string()),
                     },
                 )

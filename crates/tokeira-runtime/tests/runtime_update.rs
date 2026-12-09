@@ -913,14 +913,15 @@ async fn multiple_updates_resolved_in_single_wft() -> Result<()> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
 
-    // Feature: v132-lifecycle-fidelity, Property 23: the worker's update request carries the header and identity as sent
-    // The update the worker is given carries the input's header and the
-    // caller's identity exactly as sent, whether the update reached a running
-    // workflow on its own or through an Update-with-Start, or the run an
-    // Update-with-Start started (update/update.go:320-352, 563-591;
-    // multioperation/api.go:207-223, 235-283 @ v1.32.0).
+    // Feature: v132-lifecycle-fidelity, Property 23: the worker's update request carries the identity and no header
+    // The update keeps the input's header and the caller's identity exactly
+    // as sent, from which the edge builds the worker's request, whether the
+    // update reached a running workflow on its own or through an
+    // Update-with-Start, or the run an Update-with-Start started
+    // (update/update.go:320-352; multioperation/api.go:207-223, 235-283
+    // @ v1.32.0).
     #[test]
-    fn the_workers_update_request_carries_the_header_and_identity_as_sent(
+    fn the_update_keeps_the_header_and_identity_as_sent(
         fields in proptest::option::of(proptest::collection::btree_map(
             "[a-z]{1,8}",
             proptest::collection::vec(any::<u8>(), 0..8),

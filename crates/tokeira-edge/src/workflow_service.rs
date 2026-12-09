@@ -1129,9 +1129,11 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
     ) -> Result<QueryResult>;
 
     /// `header` and `request.caller_identity` are the update's input header and
-    /// `Meta.identity` as the caller sent them, which the worker receives in
-    /// the update's request. `request_bytes` is the update's request, measured
-    /// as the edge received it (`signal-update-limits` criterion 2.11).
+    /// `Meta.identity` as the caller sent them. The update keeps both, and the
+    /// worker receives the identity, and no header, in the update's request
+    /// (`crate::grpc::workflow_dispatch::update_message`). `request_bytes` is
+    /// the update's request, measured as the edge received it
+    /// (`signal-update-limits` criterion 2.11).
     /// `callbacks_without_request_id` says the request carries completion
     /// callbacks and no request id, which the runtime refuses after the
     /// update's other checks.
@@ -7380,10 +7382,9 @@ impl WorkflowService {
                 };
                 // The same per-update RequestContext as standalone update: its
                 // `caller_identity` is the update's `Meta.identity`, not the
-                // start's identity, and the worker receives it with the header
-                // in the update's request
-                // (service/history/workflow/update/update.go:320-352, 563-591
-                // @ v1.32.0).
+                // start's identity, and the worker receives it in the update's
+                // request (service/history/workflow/update/update.go:320-352,
+                // 563-591 @ v1.32.0).
                 let update_request = RequestContext {
                     request_id: tokeira_types::RequestId(self.identities().next_uuid().to_string()),
                     caller_identity: req.update.identity,
@@ -9054,7 +9055,7 @@ impl WorkflowService {
                 };
 
                 // `caller_identity` is the update's `Meta.identity`, which the
-                // worker receives with the header in the update's request
+                // worker receives in the update's request
                 // (service/history/workflow/update/update.go:320-352, 563-591
                 // @ v1.32.0).
                 let request = RequestContext {
@@ -14242,13 +14243,15 @@ mod tests {
         Ok(())
     }
 
-    // The worker's update request carries the update's input header and the
-    // caller's identity as sent, through UpdateWorkflowExecution and through
-    // Update-with-Start (`Update.Admit` and `Update.Send`,
-    // service/history/workflow/update/update.go:320-352, 563-591 @ v1.32.0).
+    // The worker's update request carries the caller's identity as sent and
+    // no header, through UpdateWorkflowExecution and through
+    // Update-with-Start, and the update keeps the header with its request
+    // (`Update.Admit` and `Update.Send`,
+    // service/history/workflow/update/update.go:320-352, 563-591 @ v1.32.0;
+    // v132-lifecycle-fidelity Requirement 19).
     #[tokio::test]
-    async fn the_workers_update_request_carries_the_header_and_identity_as_sent() -> Result<()> {
-        let (service, _runtime, _namespace_id, workflow_id, run_id) = update_test_service().await?;
+    async fn the_workers_update_request_carries_the_identity_and_no_header() -> Result<()> {
+        let (service, runtime, namespace_id, workflow_id, run_id) = update_test_service().await?;
         let header = tokeira_types::Headers(BTreeMap::from([(
             "trace".to_string(),
             Payload {
@@ -14349,9 +14352,7 @@ mod tests {
                     identity: identity.to_string(),
                 }),
                 input: Some(tokeira_proto::public::temporal::api::update::v1::Input {
-                    header: Some(tokeira_proto::conversions::common::headers_from_domain(
-                        &header,
-                    )),
+                    header: None,
                     name: "update-handler".to_string(),
                     args: Some(tokeira_proto::conversions::common::payloads_from_domain(
                         &Payloads(vec![Payload {
@@ -14376,6 +14377,24 @@ mod tests {
                 ),
             ])
         );
+        for (workflow_id, update_id) in [
+            (workflow_id, "plain-update"),
+            (started_workflow, "update-with-start"),
+        ] {
+            let run_key = runtime
+                .repo()
+                .resolve_execution(&ExecutionRef {
+                    namespace_id,
+                    workflow_id,
+                    run_id: None,
+                })
+                .await?
+                .expect("the run");
+            let kept = runtime.update_registry().snapshot_pending_updates(run_key);
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].update_id, update_id);
+            assert_eq!(kept[0].header, Some(header.clone()));
+        }
         Ok(())
     }
 

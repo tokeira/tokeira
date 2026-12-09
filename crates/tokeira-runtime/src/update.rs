@@ -122,10 +122,12 @@ pub enum UpdateWaitPolicy {
 ///
 /// The edge drains these from the [`UpdateRegistry`] when a worker needs the set
 /// of updates still awaiting processing for a run (for example after a worker
-/// reconnects). Each carries the request's parts as the caller sent them: v1.32.0
-/// keeps the admitted request whole and sends that request to the worker
-/// (`Update.Admit` and `Update.Send`,
-/// `service/history/workflow/update/update.go:320-352, 563-591 @ v1.32.0`).
+/// reconnects). Each carries the request's parts as the caller sent them, as
+/// v1.32.0 keeps the admitted request whole (`Update.Admit`,
+/// `service/history/workflow/update/update.go:320-352 @ v1.32.0`). The edge
+/// builds the worker's message from it and leaves the header out, since the
+/// update's accepted event, from which a replay rebuilds the request, records
+/// none.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingUpdateTransport {
     /// Caller-assigned update identifier, unique within the run.
@@ -210,8 +212,8 @@ pub(crate) struct UpdateWaiter {
 pub(crate) struct UpdateRegistryEntry {
     pub update_name: String,
     pub input: Payloads,
-    /// The input's header as the caller sent it, which the worker receives
-    /// with the request ([`PendingUpdateTransport::header`]).
+    /// The input's header as the caller sent it, kept with the admitted
+    /// request ([`PendingUpdateTransport::header`]).
     pub header: Option<Headers>,
     pub identity: String,
     pub waiters: Vec<UpdateWaiter>,
@@ -247,7 +249,8 @@ pub(crate) struct UpdateRegistryEntry {
 }
 
 impl UpdateRegistryEntry {
-    /// The update's request as a worker receives it.
+    /// The update's request as admitted, from which the worker's message is
+    /// built.
     fn transport(&self, update_id: &str) -> PendingUpdateTransport {
         PendingUpdateTransport {
             update_id: update_id.to_owned(),

@@ -9,7 +9,7 @@ one stored value to three response paths, a continue-as-new command envelope and
 update command field, an admission counter, a once-only re-execution, link
 population, an absence rule for empty maps, a feature gate with its validation
 order, a handful of schedule rules, reset linkage, the update-with-start ladder and
-its refusal order, and the header and identity on the worker's update request.
+its refusal order, and the identity on the worker's update request.
 Behaviour is derived from the server source at tag `v1.32.0`; wire shape from the vendored
 `v1.63.5` protos, which already carry every field used here. Each phase below is one
 Codex slice.
@@ -54,7 +54,7 @@ flowchart LR
     subgraph EDGE["tokeira-edge (translate + workflow_service)"]
         E1["R1 chain head on Start/SwS/AlreadyStarted"]
         E3["R3 multi-op: limit error shape, retry-once, running-leg link, StartDeduped status"]
-        E19["R19 worker update request: header, identity"]
+        E19["R19 worker update request: identity, no header"]
         E45["R4/R5 update + signal links; links on events"]
         E6["R6 nil-map omission (serializer + describe)"]
         E9["R9 status truncation interceptor"]
@@ -157,11 +157,13 @@ Every call that goes to the start makes the same checks, in Requirement 3.9's or
 before conflict resolution acts: `NewRunRefusals.history`, then
 `refuse_absent_pinned_version`, then the in-flight payload limit through
 `check_update_admission` with nothing else in flight, then the callbacks refusal.
-After them, `resolve_conflict`'s answer applies. A closed run that records the start's
+After them, `resolve_conflict`'s answer applies. A closed run started by the start's
 request id answers `MultiOperationError::StartDeduped`, which the edge returns as the
 start leg's `UNAVAILABLE` `"Workflow was not started: StartDeduped"` with the update
-aborted (Req 3.10). `NewRunRefusals.own` applies last, only where a run is about to
-start (`startworkflow/api.go:119-160, 182-221, 254-271, 338-359`,
+aborted (Req 3.10); `resolve_conflict` compares only the request id that started the
+run, where `1.32.0` also compares the ones later starts attached.
+`NewRunRefusals.own` applies last, only where a run is about to start
+(`startworkflow/api.go:119-160, 182-221, 254-271, 338-359`,
 `multioperation/api.go:235-283, 354-367 @ v1.32.0`).
 
 **A4. Links (Req 4, 5).** `grpc/translate.rs` gains two constructors mirroring
@@ -250,14 +252,17 @@ both `UpdateWorkflowExecution` and the update operation of `ExecuteMultiOperatio
 use. The edge passes the header to the runtime's `update_workflow` and
 `execute_multi_operation`, and the identity as `RequestContext.caller_identity`.
 `UpdateRegistry::register` (`crates/tokeira-runtime/src/update.rs`) keeps both on
-the update's entry beside its name and input, and `PendingUpdateTransport` carries
+the update's entry beside its name and input, as `1.32.0` keeps the request it
+admitted whole (`update.go:320-352 @ v1.32.0`), and `PendingUpdateTransport` carries
 them out. Every path that sends an update to a worker builds the message with
-`update_message` (`crates/tokeira-edge/src/grpc/workflow_dispatch.rs`), as `1.32.0`
-sends the request it admitted (`update.go:320-352, 563-591 @ v1.32.0`). The
+`update_message` (`crates/tokeira-edge/src/grpc/workflow_dispatch.rs`), which sends
+the identity, name and arguments and no header. The update's history events carry
+neither value (`translate/history_serializer.rs`, the accepted and admitted arms),
+and an SDK replaying the workflow rebuilds the request from the accepted event, so a
+header sent to the worker would reach the first execution only (Req 19.3). The
 update's `request_id`, completion callbacks and links are kept nowhere, so the
-message carries them empty. The kernel and the stored history are unchanged: the
-update's history events carry neither value (`translate/history_serializer.rs`, the
-accepted and admitted arms).
+message carries them empty (Req 19.4). The kernel and the stored history are
+unchanged.
 
 ### Phase B — workflow pause
 
@@ -557,14 +562,14 @@ id, in which case none are.
 
 ### Property 21: A closed run answers only an update it completed
 
-*For any* closed latest run that never saw an update, accepted it and closed before
-completing it, or completed it, and any start request id and reuse policy, an
-update-with-start for that update returns the stored outcome and changes nothing
-exactly when the run completed the update. Otherwise the call goes to the start: a
-start whose request id the closed run records as its start is answered
-`StartDeduped`, `REJECT_DUPLICATE` is answered `ALREADY_EXISTS`, both changing
-nothing, and `ALLOW_DUPLICATE` starts a run that takes the update and becomes the
-latest.
+*For any* closed latest run that never saw an update, admitted it and closed before
+accepting it, accepted it and closed before completing it, or completed it, and any
+start request id and reuse policy, an update-with-start for that update returns the
+stored outcome and changes nothing exactly when the run completed the update.
+Otherwise the call goes to the start: a start whose request id started the closed run
+is answered `StartDeduped`, `REJECT_DUPLICATE` is answered `ALREADY_EXISTS`, both
+changing nothing, and `ALLOW_DUPLICATE` starts a run that takes the update and
+becomes the latest.
 
 **Validates: Requirements 3.7, 3.8, 3.10**
 
@@ -572,23 +577,25 @@ latest.
 
 *For any* call that goes to the start (no workflow; a running workflow under `FAIL`
 or `TERMINATE_EXISTING`; a closed run under `REJECT_DUPLICATE` or `ALLOW_DUPLICATE`,
-or that records the start's request id) and any combination of a fault among history's
-checks of the start, an update request at the in-flight payload limit, callbacks
-without a request id, and Tokeira's own refusal, the answer is the first that applies
+or one started by the start's request id) and any combination of a fault among
+history's checks of the start, a pinned version absent from the task queue, an update
+request at the in-flight payload limit, callbacks without a request id, and Tokeira's
+own refusal, the answer is the first that applies
 in Requirement 3.9's order, on the leg that owns it with the other aborted, and a
 refused call changes nothing. Tokeira's own refusal applies only where a run is about
 to start; with nothing refused, a run starts.
 
 **Validates: Requirements 3.9, 3.10, 7.4**
 
-### Property 23: The worker's update request carries the header and identity as sent
+### Property 23: The worker's update request carries the identity and no header
 
 *For any* header and identity on an `UpdateWorkflowExecution` request or on the update
 operation of an update-with-start that starts a run or applies the update to the
-running workflow, the update request the worker receives carries that header and
-identity, with the update id, name and arguments as sent.
+running workflow, the update keeps that header and identity with its name and
+arguments, and the update request the worker receives carries the update id, name,
+arguments and identity as sent and no header.
 
-**Validates: Requirements 19.1, 19.2**
+**Validates: Requirements 19.1, 19.2, 19.3**
 
 ## Error Handling
 
@@ -627,9 +634,10 @@ identity, with the update id, name and arguments as sent.
   order; the catchup resolution table; the update-with-start refusal order pair by
   pair over its start paths and the `StartDeduped` answer
   (`crates/tokeira-runtime/tests/runtime_update_refusals.rs`); the `StartDeduped`
-  status over gRPC (`crates/tokeira-edge/tests/grpc_new_endpoints/request_validation.rs`);
-  the worker's update request through both update paths of the edge service
-  (`crates/tokeira-edge/src/workflow_service.rs` tests).
+  status over gRPC, and the start's checks answered ahead of it
+  (`crates/tokeira-edge/tests/grpc_new_endpoints/request_validation.rs`); the worker's
+  update request, and the header the update keeps, through both update paths of the
+  edge service (`crates/tokeira-edge/src/workflow_service.rs` tests).
 - **Corpus:** each phase ends with the owning tiers re-run three times on the
   `v1.32.0` fork; the Ledger rows are updated per the campaign's Requirement 10.
 - **Placement:** existing modules named in § Components; no new crates.

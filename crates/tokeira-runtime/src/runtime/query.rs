@@ -330,9 +330,10 @@ where
     ///
     /// `header` is the input's header and `request.caller_identity` the
     /// request's `Meta.identity`, both as the caller sent them. A new update
-    /// keeps them with its name and input, and the worker receives all four in
-    /// the update's request (`Update.Admit` and `Update.Send`,
-    /// `service/history/workflow/update/update.go:320-352, 563-591 @ v1.32.0`).
+    /// keeps them with its name and input, as v1.32.0 keeps the request it
+    /// admitted whole (`Update.Admit`,
+    /// `service/history/workflow/update/update.go:320-352 @ v1.32.0`); the
+    /// worker's request carries all but the header.
     ///
     /// `request_bytes` is the request's protobuf-encoded size, which the edge
     /// measured; the in-flight payload limit sums it over a run's held updates

@@ -8086,11 +8086,10 @@ pub fn update_request_to_edge(
             .map(payloads_to_domain)
             .unwrap_or_default(),
         // The frontend passes the header and the identity through untouched,
-        // and history sends them to the worker in the request it admitted
+        // and history keeps both in the request it admitted
         // (`prepareUpdateWorkflowRequest`,
         // service/frontend/workflow_handler.go:5428-5479;
-        // service/history/workflow/update/update.go:320-352, 563-591
-        // @ v1.32.0).
+        // service/history/workflow/update/update.go:320-352 @ v1.32.0).
         header: input_msg
             .and_then(|i| i.header.as_ref())
             .map(headers_to_domain),

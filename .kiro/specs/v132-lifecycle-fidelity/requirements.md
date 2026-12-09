@@ -10,8 +10,8 @@ lifecycle and response-fidelity differences between Temporal server `1.31.0` and
 update-with-start admission and retry, response links, nil memo and search-attribute
 omission, the workflow-pause gate and its validation order, schedule
 list/describe/backfill semantics, reset linkage, and service-error truncation. It
-also states the update-with-start legs and the update request a worker receives as
-`1.32.0` has them, which `1.31.0` shares (Requirements 3.8–3.10 and 19).
+also states the update-with-start legs as `1.32.0` has them, which `1.31.0` shares,
+and the update request a worker receives (Requirements 3.8–3.10 and 19).
 
 The compatibility authority is Temporal server at tag `v1.32.0` in the reference fork
 (`AGENTS.md` §8). Every behavioural claim below cites `path:line @ v1.32.0`. Corpus
@@ -45,7 +45,7 @@ not the kernel), the design says so explicitly.
   `api-conformance-update-lifecycle/` implement updates, and
   `api-conformance-multi-operation/` implements update-with-start; D6 adds the
   total-updates limit, the update-with-start retry and the order of its refusals, the
-  header and identity on the worker's update request, and response links.
+  identity on the worker's update request, and response links.
 - `.kiro/specs/edge-schedule-transport/` and `api-conformance-schedule-fields/`
   implement schedules; D6 adds the `1.32.0` semantics listed in Requirements 12–15.
 - `.kiro/specs/workflow-reset/`, `kernel-reset/`, `runtime-reset-replay-support/`
@@ -111,9 +111,9 @@ not the kernel), the design says so explicitly.
   Started_Event_Ref_Link; `UpdateWorkflowExecutionResponse.link` is populated.
 - Update-with-start returns an update's outcome only where the run recorded the
   update's completion, refuses in `1.32.0`'s order wherever the call goes to the
-  start, and answers a closed run that records the start's request id with
-  `UNAVAILABLE`. The update request a worker receives carries the caller's header and
-  identity.
+  start, and answers a closed run started by the start's request id with
+  `UNAVAILABLE`. The update request a worker receives carries the caller's identity
+  and no header, since the update's accepted event records none.
 - All-nil memo and search-attribute maps are omitted from the start, continue-as-new
   and child-start history events. `DescribeWorkflowExecution` always carries both
   messages, possibly empty, with nil entries dropped.
@@ -227,7 +227,7 @@ Sanctioned exceptions, each returning exactly what `1.32.0` returns:
 | `SignalWorkflowExecutionResponse.link` (1) | Request_Id_Ref_Link(`request_id`, `WORKFLOW_EXECUTION_SIGNALED`), unconditional (`signalworkflow/api.go:115-122`) | populate |
 | `SignalWithStartWorkflowExecutionResponse.signal_link` | same rule (`workflow_handler.go:2386`) | populate |
 | `UpdateWorkflowExecutionResponse.link` (4) | rejected → `Link.Workflow{reason "Update rejected"}`; accepted or completed → Request_Id_Ref_Link(`request_id`, `WORKFLOW_EXECUTION_UPDATE_ACCEPTED`) (`updateworkflow/api.go:277-303`) | populate |
-| The update request a workflow task carries to the worker (`protocol.v1.Message.body`, an `update.v1.Request`) | the request as admitted, sent whole: `meta.update_id`, `meta.identity`, `input.name`, `input.header`, `input.args`, `request_id`, `completion_callbacks` and `links` as the caller sent them (`update/update.go:320-352, 563-591`) | populate; `request_id`, `completion_callbacks` and `links` are sent empty (Requirement 19) |
+| The update request a workflow task carries to the worker (`protocol.v1.Message.body`, an `update.v1.Request`) | the request as admitted, sent whole: `meta.update_id`, `meta.identity`, `input.name`, `input.header`, `input.args`, `request_id`, `completion_callbacks` and `links` as the caller sent them (`update/update.go:320-352, 563-591`) | populate; `input.header`, `request_id`, `completion_callbacks` and `links` are sent empty (Requirement 19) |
 | `QueryWorkflowResponse.link` (3) | not populated at `1.32.0` (`queryworkflow/api.go:95-110, 223-226, 371-374, 418-419`) | keep `None` |
 | `WorkflowExtendedInfo.request_id_infos[signal request id]` | present only with the Backlinks_Override on | populate iff the override is on |
 | `WorkflowExtendedInfo.reset_run_id` | set on the base run by a reset | populate |
@@ -340,7 +340,10 @@ the multi-operation contract matches `1.32.0`.
    second entry carries the limit message (`tests/update_workflow_test.go:5809-5812`).
 3. WHEN an update-with-start with `USE_EXISTING` is aborted by a Closing_Abort and no
    workflow was started by the request, THE service SHALL re-execute the whole
-   multi-operation exactly once, so a fresh run starts and the update proceeds there
+   multi-operation exactly once. The re-execution goes to the start (criterion 9):
+   where the closed run's start request id is not the start's and the ID policies
+   allow a new run, a fresh run starts and the update proceeds there; where it is
+   the start's, the call answers as criterion 10 states
    (`multioperation/api.go:126-147`; `tests/update_workflow_test.go:5645-5692`).
 4. IF the re-execution is aborted again, THEN THE service SHALL return `ABORTED`
    (`multioperation/api.go:151-163`).
@@ -364,7 +367,7 @@ the multi-operation contract matches `1.32.0`.
    for an update the run never saw, including when the run admitted or accepted the
    update and closed before completing it. `1.32.0` returns a stored outcome only
    from the update's completion, and applies an update to an existing run only while
-   that run is running (`multioperation/api.go:189-235`;
+   that run is running (`multioperation/api.go:183-233`;
    `service/history/workflow/mutable_state_impl.go:1535-1560 @ v1.32.0`). For
    example, when the run accepted the update and then completed, a start with
    `ALLOW_DUPLICATE` and a new request id starts a run that takes the update, a start
@@ -396,14 +399,23 @@ the multi-operation contract matches `1.32.0`.
    `service/history/workflow/update/registry.go:226-236, 415-436`;
    `service/history/workflow/update/update.go:320-334 @ v1.32.0`).
 10. WHEN an update-with-start goes to the start and the workflow's latest run is
-    closed and records the start's request id as its start, THE start leg SHALL fail
+    closed and was started by the start's request id, THE start leg SHALL fail
     `UNAVAILABLE` with `"Workflow was not started: StartDeduped"`, THE update leg
     SHALL be aborted, THE top-level status SHALL be `UNAVAILABLE` with
     `"Update-with-Start could not be executed."`, and THE call SHALL change nothing.
     The start is deduplicated against that run and starts nothing, so no run takes
     the update; Tokeira's own refusals do not apply
     (`multioperation/api.go:27, 354-367`; `startworkflow/api.go:338-359, 887-900`;
-    `service/frontend/workflow_handler.go:788-796 @ v1.32.0`).
+    `service/frontend/workflow_handler.go:788-796 @ v1.32.0`). Tokeira compares the
+    start's request id with the request id that started the run and with no other.
+    This is a difference from `1.32.0`, which also deduplicates the start against a
+    request id that a later start attached to the run, running or closed
+    (`startworkflow/api.go:338-359`); Tokeira sends such a start on to the ID
+    policies. `1.32.0`'s frontend retries a call that fails `UNAVAILABLE` once, after a
+    backoff of up to 200 ms, and the retry meets the same closed run and gets the same
+    answer, so Tokeira's single attempt answers as `1.32.0` does
+    (`service/frontend/fx.go:386-391`; `common/util.go:51-53, 218-222, 356-374`;
+    `common/backoff/retrypolicy.go:141-185 @ v1.32.0`).
 
 ### Requirement 4: Update response link
 
@@ -797,16 +809,16 @@ decision recorded where the campaign records them.
 ### Requirement 19: The update request a worker receives
 
 **User Story:** As a workflow author, I want the update request my worker receives to
-carry the header and identity the caller sent, so that update interceptors and
-handlers see what `1.32.0` delivers.
+carry the identity the caller sent and to be the request a replay rebuilds, so that an
+update handler sees the same request on every execution.
 
 #### Acceptance Criteria
 
 1. WHEN `UpdateWorkflowExecution` admits an update, THE update request that a workflow
    task carries to the worker SHALL carry the update id, the caller's
-   `meta.identity`, and the input's name, `header` and arguments as the caller sent
-   them. The frontend passes the header and the identity through untouched, and
-   history keeps the request it admitted whole and sends it as the message body
+   `meta.identity`, and the input's name and arguments as the caller sent them. The
+   frontend passes the header and the identity through untouched, and history keeps
+   the request it admitted whole and sends it as the message body
    (`service/frontend/workflow_handler.go:5428-5479`;
    `service/history/api/updateworkflow/api.go:161-171`;
    `service/history/workflow/update/update.go:320-352, 563-591 @ v1.32.0`).
@@ -814,11 +826,23 @@ handlers see what `1.32.0` delivers.
    workflow, THE worker's update request SHALL carry the same values, taken from the
    update operation rather than the start
    (`service/history/api/multioperation/api.go:207-223, 235-283 @ v1.32.0`).
-
-The worker receives the request's `request_id`, `completion_callbacks` and `links`
-empty, where `1.32.0` sends them as the caller sent them: Tokeira keeps none of the
-three with an update. The update's history events carry neither the header nor the
-identity; Requirement 7.5 states what the accepted event carries.
+3. WHEN an update is admitted with an input `header`, THE update SHALL keep the header
+   with the request it admitted, as `1.32.0` does, and THE worker's update request
+   SHALL carry no `header`, where `1.32.0` sends it as the caller sent it and records
+   it in the accepted event
+   (`service/history/workflow/update/update.go:320-352, 563-591, 635-647 @ v1.32.0`).
+   An SDK replaying the workflow rebuilds the update's request from the
+   `WorkflowExecutionUpdateAccepted` event's `accepted_request` (Go SDK `v1.44.0`
+   `inferMessageFromAcceptedEvent`, `internal/internal_task_handlers.go:553-562`), and
+   Tokeira's accepted event records neither the header nor the identity
+   (Requirement 7.5), so a header sent only to the first execution would give a
+   replayed handler a different request. The identity is sent all the same: the Go
+   SDK hands a handler the update's id, name, arguments and header and never reads
+   the request's identity (`internal/internal_update.go:135-147`).
+4. WHEN a workflow task carries an update request to the worker, THE request SHALL
+   carry `request_id`, `completion_callbacks` and `links` empty, where `1.32.0` sends
+   them as the caller sent them, since Tokeira keeps none of the three with an update
+   (`service/history/workflow/update/update.go:320-352, 563-591 @ v1.32.0`).
 
 ## Iteration and Feedback Notes
 

@@ -1130,11 +1130,14 @@ pub struct UpdateWorkflowExecutionRequest {
     pub update_name: String,
     pub input: Payloads,
     /// `Request.input.header` as sent; `None` when the caller sent none. The
-    /// worker receives it in the update's request
-    /// (`service/history/workflow/update/update.go:320-352, 563-591 @ v1.32.0`).
+    /// update keeps it with the request it admitted
+    /// (`service/history/workflow/update/update.go:320-352 @ v1.32.0`); the
+    /// worker's update request carries no header
+    /// (`crate::grpc::workflow_dispatch::update_message`).
     pub header: Option<Headers>,
     /// `Request.meta.identity` as sent; `None` when empty. The worker receives
-    /// it in the update's request, as for `header`.
+    /// it in the update's request
+    /// (`service/history/workflow/update/update.go:320-352, 563-591 @ v1.32.0`).
     pub identity: Option<String>,
     pub wait_policy: UpdateWaitPolicyDto,
     pub timeout: Duration,

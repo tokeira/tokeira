@@ -508,8 +508,8 @@ where
     /// separate them.
     ///
     /// `update_header` and `update_request.caller_identity` are the update's
-    /// input header and `Meta.identity` as the caller sent them; the worker
-    /// receives both in the update's request.
+    /// input header and `Meta.identity` as the caller sent them; the update
+    /// keeps both, and the worker receives the identity in its request.
     ///
     /// `callbacks_without_request_id` says the update carries completion
     /// callbacks and no request id. Every leg but the return of a completed
@@ -814,7 +814,10 @@ where
                 // the start is deduplicated against it and starts nothing, so
                 // the update has no run. Tokeira's own refusal does not apply,
                 // since no run is started (`multioperation/api.go:354-367`;
-                // `startworkflow/api.go:338-359 @ v1.32.0`).
+                // `startworkflow/api.go:338-359 @ v1.32.0`). v1.32.0 also
+                // deduplicates against a request ID that a later start attached
+                // to the run; `resolve_conflict` compares only the one that
+                // started it (v132-lifecycle-fidelity Requirement 3.10).
                 ConflictResolution::DedupRetried {
                     execution_status, ..
                 } if !execution_status.is_open() => {
@@ -923,8 +926,8 @@ where
     }
 
     /// Fresh-start leg: register the update transport BEFORE the commit (the
-    /// registry carries the name, input, header and identity the first
-    /// workflow task delivers; the kernel folds only the id), submit the atomic
+    /// registry keeps the name, input, header and identity the worker's
+    /// message is built from; the kernel folds only the id), submit the atomic
     /// `StartAndUpdate`, then drive the update wait. Returns `None` on a lost
     /// start race so the caller re-resolves. The caller has already refused an
     /// update the new run's limits would refuse.

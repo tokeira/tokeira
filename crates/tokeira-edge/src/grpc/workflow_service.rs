@@ -7348,6 +7348,7 @@ mod tests {
         let req = crate::translate::PollActivityTaskQueueRequest {
             namespace: "default".to_string(),
             task_queue: "queue".to_string(),
+            task_queue_present: true,
             normal_task_queue: None,
             is_sticky: false,
             worker_identity: "w2".to_string(),
@@ -7515,6 +7516,110 @@ mod tests {
                 .expect("describe should succeed")
                 .into_inner();
             assert!(describe.pollers.is_empty(), "{task_queue_type:?}");
+        }
+    }
+
+    fn named_task_queue(
+        name: Option<&str>,
+    ) -> Option<tokeira_proto::public::temporal::api::taskqueue::v1::TaskQueue> {
+        name.map(
+            |name| tokeira_proto::public::temporal::api::taskqueue::v1::TaskQueue {
+                name: name.to_owned(),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// The three task polls' errors for one task queue and `grpc-timeout`, labelled.
+    async fn task_poll_errors(
+        task_queue: Option<&str>,
+        timeout: &str,
+    ) -> Vec<(&'static str, tonic::Status)> {
+        let cache = Arc::new(InMemoryNamespaceCache::new());
+        cache.insert(ResolvedNamespace::default()).await.unwrap();
+        let grpc = blocking_poll_grpc(cache);
+        let (nexus, _broker) = nexus_test_service(Arc::new(PollNoneRuntime));
+        vec![
+            (
+                "workflow",
+                grpc.poll_workflow_task_queue(with_grpc_timeout(
+                    workflowservice::PollWorkflowTaskQueueRequest {
+                        namespace: "default".to_owned(),
+                        task_queue: named_task_queue(task_queue),
+                        identity: "worker-1".to_owned(),
+                        ..Default::default()
+                    },
+                    timeout,
+                ))
+                .await
+                .expect_err("the workflow poll is refused"),
+            ),
+            (
+                "activity",
+                grpc.poll_activity_task_queue(with_grpc_timeout(
+                    workflowservice::PollActivityTaskQueueRequest {
+                        namespace: "default".to_owned(),
+                        task_queue: named_task_queue(task_queue),
+                        identity: "worker-1".to_owned(),
+                        ..Default::default()
+                    },
+                    timeout,
+                ))
+                .await
+                .expect_err("the activity poll is refused"),
+            ),
+            (
+                "nexus",
+                nexus
+                    .poll_nexus_task_queue(with_grpc_timeout(
+                        workflowservice::PollNexusTaskQueueRequest {
+                            namespace: "default".to_owned(),
+                            task_queue: named_task_queue(task_queue),
+                            identity: "worker-1".to_owned(),
+                            ..Default::default()
+                        },
+                        timeout,
+                    ))
+                    .await
+                    .expect_err("the Nexus poll is refused"),
+            ),
+        ]
+    }
+
+    // Each task poll checks its deadline before its task queue, as v1.31.0's handlers do
+    // (`service/frontend/workflow_handler.go:1017,1287,5943 @ v1.31.0`), so a poll with
+    // neither hears about its deadline.
+    #[tokio::test(start_paused = true)]
+    async fn task_polls_check_their_deadline_before_their_task_queue() {
+        for task_queue in [None, Some("")] {
+            for (poll, error) in task_poll_errors(task_queue, "1S").await {
+                assert_eq!(
+                    error.code(),
+                    tonic::Code::FailedPrecondition,
+                    "{poll} {task_queue:?}"
+                );
+                assert_eq!(
+                    error.message(),
+                    "Context timeout is too short.",
+                    "{poll} {task_queue:?}"
+                );
+            }
+        }
+    }
+
+    // A task poll without a task queue, or with an empty name, is refused with v1.31.0's
+    // messages (`tqid.NormalizeAndValidate`, `common/tqid/task_queue_validator.go
+    // @ v1.31.0`).
+    #[tokio::test(start_paused = true)]
+    async fn task_polls_without_a_task_queue_name_are_refused() {
+        for (task_queue, message) in [
+            (None, "taskQueue is not set"),
+            (Some(""), "missing task queue name"),
+        ] {
+            for (poll, error) in task_poll_errors(task_queue, "5S").await {
+                assert_eq!(error.code(), tonic::Code::InvalidArgument, "{poll}");
+                assert_eq!(error.message(), message, "{poll}");
+            }
         }
     }
 
@@ -8509,25 +8614,24 @@ mod tests {
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
     }
 
-    #[tokio::test]
-    async fn poll_nexus_task_queue_rejects_empty_task_queue() {
+    // v1.31.0 refuses only an empty name, so a Nexus poll on a queue named with spaces
+    // is admitted and waits (`common/tqid/task_queue_validator.go @ v1.31.0`).
+    #[tokio::test(start_paused = true)]
+    async fn poll_nexus_task_queue_admits_a_name_of_spaces() {
         let (grpc, _broker) = nexus_test_service(Arc::new(PollNoneRuntime));
+        let mut request = nexus_poll_request("5S");
+        request.get_mut().task_queue = named_task_queue(Some("  "));
 
-        let error = grpc
-            .poll_nexus_task_queue(Request::new(workflowservice::PollNexusTaskQueueRequest {
-                namespace: "default".to_string(),
-                task_queue: Some(
-                    tokeira_proto::public::temporal::api::taskqueue::v1::TaskQueue {
-                        name: String::new(),
-                        ..Default::default()
-                    },
-                ),
-                identity: "worker".to_string(),
-                ..Default::default()
-            }))
+        let response = grpc
+            .poll_nexus_task_queue(request)
             .await
-            .expect_err("empty task queue should fail");
-        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            .expect("a name of spaces is admitted")
+            .into_inner();
+
+        assert_eq!(
+            response,
+            workflowservice::PollNexusTaskQueueResponse::default()
+        );
     }
 
     #[tokio::test(start_paused = true)]

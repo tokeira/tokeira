@@ -354,6 +354,12 @@ Wire the existing `tokeira-edge` service layer and `tokeira-proto` generated bin
     - DONE. `poll_nexus_task_queue_answers_empty_a_second_before_the_callers_deadline` pins the wait; `poll_nexus_task_queue_near_its_deadline_after_admission_answers_empty_at_once` pins the empty answer, and that queued work stays for the next poll.
     - _Requirements: 7.4, 7.5_
 
+- [x] 30. Check a poll's task queue after its deadline
+  - [x] 30.1 Refuse a workflow, activity or Nexus poll without a task queue, or with an empty name, where v1.31.0's handler does
+    - Carry `task_queue_present` on the three poll DTOs instead of refusing in translation, and check it with `validate_poll_task_queue` after the deadline check: straight after it in the activity and Nexus polls, after the versioning checks in the workflow poll.
+    - DONE. `task_polls_check_their_deadline_before_their_task_queue` pins the order; `task_polls_without_a_task_queue_name_are_refused` pins both messages; `scoped_poll_without_a_task_queue_is_denied_before_validation` pins that authorization comes first; `poll_nexus_task_queue_admits_a_name_of_spaces` pins the admitted name.
+    - _Requirements: 7.9_
+
 ## Notes
 
 - Tasks marked with `*` are optional and can be skipped for faster MVP

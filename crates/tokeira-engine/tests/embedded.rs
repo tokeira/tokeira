@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail};
-use http::HeaderMap;
+use http::{HeaderMap, HeaderValue};
 use prost::Message as _;
 use temporalio_client::{Connection, ConnectionOptions};
 use tokeira_engine::{
@@ -69,11 +69,32 @@ where
         .call(InProcessGrpcRequest {
             service: WORKFLOW_SERVICE.to_owned(),
             rpc: rpc.to_owned(),
-            headers: HeaderMap::new(),
+            headers: request_metadata(rpc),
             proto: request.encode_to_vec().into(),
         })
         .await?;
     Ok(Resp::decode(response.proto.as_slice())?)
+}
+
+/// Request metadata for `rpc`. A task poll carries the 70-second deadline Temporal's Go SDK
+/// gives one: the edge refuses a task poll without a deadline.
+fn request_metadata(rpc: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if matches!(
+        rpc,
+        "PollWorkflowTaskQueue" | "PollActivityTaskQueue" | "PollNexusTaskQueue"
+    ) {
+        headers.insert("grpc-timeout", HeaderValue::from_static("70S"));
+    }
+    headers
+}
+
+/// A worker's poll, with the 70-second deadline Temporal's Go SDK gives one: the edge
+/// refuses a task poll without a deadline.
+fn worker_poll<T>(message: T) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request.set_timeout(Duration::from_secs(70));
+    request
 }
 
 async fn start_workflow(engine: &Engine, workflow_id: &str, task_queue: &str) -> Result<()> {
@@ -400,7 +421,7 @@ async fn served_in_memory_snapshot_round_trips_across_listener_restarts() -> Res
     assert!(described.workflow_execution_info.is_some());
     let task = tokio::time::timeout(
         Duration::from_secs(5),
-        client.poll_workflow_task_queue(PollWorkflowTaskQueueRequest {
+        client.poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
             namespace: "default".to_owned(),
             task_queue: Some(TaskQueue {
                 name: "served-snapshot-queue".to_owned(),
@@ -408,7 +429,7 @@ async fn served_in_memory_snapshot_round_trips_across_listener_restarts() -> Res
             }),
             identity: "served-snapshot-worker".to_owned(),
             ..Default::default()
-        }),
+        })),
     )
     .await
     .context("recovery must republish the workflow task on the listener boot")??

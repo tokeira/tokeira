@@ -9,6 +9,7 @@ mod json;
 mod policy;
 mod response;
 mod route;
+mod timeout;
 mod transcode;
 
 use base64::{
@@ -20,6 +21,7 @@ pub use json::{JsonRepresentation, decode_json_message, encode_json_message};
 pub use policy::{HttpApiMetadata, HttpApiPolicy};
 pub use response::{HttpApiRenderedResponse, render_error, render_success};
 pub use route::{HttpApiBinding, HttpApiCatalog, HttpApiMatch, HttpVerb, PathCapture};
+pub use timeout::{call_timeout, encode_grpc_timeout};
 pub use transcode::{HttpApiDispatch, HttpApiTranscoder};
 
 /// Decode one gRPC binary (`-bin`) metadata value: padded when its length is a multiple of
@@ -56,6 +58,10 @@ pub enum HttpApiError {
     /// A caller supplied an invalid path, query, header, or JSON value.
     #[error("invalid HTTP API request: {0}")]
     InvalidRequest(String),
+    /// A caller's `Grpc-Timeout` header is not a count and unit; carries the raw value.
+    /// The message is gRPC-Gateway's (`annotateContext`, `runtime/context.go` @ v2.27.1).
+    #[error("invalid grpc-timeout: {0}")]
+    InvalidGrpcTimeout(String),
     /// The existing Tonic service returned an invalid unary gRPC envelope.
     #[error("invalid inner gRPC response: {0}")]
     InvalidGrpcResponse(String),

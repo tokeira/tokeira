@@ -1587,12 +1587,8 @@ pub fn signal_request_to_edge(
 pub fn poll_request_to_edge(
     req: workflowservice::PollWorkflowTaskQueueRequest,
 ) -> Result<PollWorkflowTaskQueueRequest, ProtoConversionError> {
-    let task_queue = req
-        .task_queue
-        .as_ref()
-        .ok_or(ProtoConversionError::MissingField(
-            "PollWorkflowTaskQueueRequest.task_queue",
-        ))?;
+    let task_queue_present = req.task_queue.is_some();
+    let task_queue = req.task_queue.clone().unwrap_or_default();
     let versioning_metadata_present = req.deployment_options.is_some()
         || req
             .worker_version_capabilities
@@ -1639,6 +1635,7 @@ pub fn poll_request_to_edge(
     Ok(PollWorkflowTaskQueueRequest {
         namespace: req.namespace,
         task_queue: task_queue.name.clone(),
+        task_queue_present,
         normal_task_queue: is_sticky
             .then(|| task_queue.normal_name.clone())
             .filter(|name| !name.is_empty()),
@@ -6584,12 +6581,8 @@ fn deserialize_activity_token_with_namespace(
 pub fn poll_activity_request_to_edge(
     req: workflowservice::PollActivityTaskQueueRequest,
 ) -> Result<crate::translate::PollActivityTaskQueueRequest, ProtoConversionError> {
-    let task_queue = req
-        .task_queue
-        .as_ref()
-        .ok_or(ProtoConversionError::MissingField(
-            "PollActivityTaskQueueRequest.task_queue",
-        ))?;
+    let task_queue_present = req.task_queue.is_some();
+    let task_queue = req.task_queue.clone().unwrap_or_default();
     let versioning_metadata_present = req.deployment_options.is_some()
         || req
             .worker_version_capabilities
@@ -6632,6 +6625,7 @@ pub fn poll_activity_request_to_edge(
     Ok(crate::translate::PollActivityTaskQueueRequest {
         namespace: req.namespace,
         task_queue: task_queue.name.clone(),
+        task_queue_present,
         normal_task_queue: is_sticky
             .then(|| task_queue.normal_name.clone())
             .filter(|name| !name.is_empty()),

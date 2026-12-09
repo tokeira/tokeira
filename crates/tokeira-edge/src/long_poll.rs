@@ -10,8 +10,8 @@
 //! [`EdgeError::LongPollAdmissionTimeout`]
 //! rather than queueing unboundedly. The complementary "return empty just before
 //! the caller's deadline" budget is computed here (`long_poll_budget`,
-//! `task_poll_deadline`) and applied at each poll call site, as is the shortest caller
-//! deadline a task poll admits (`validate_task_poll_timeout`).
+//! `task_poll_deadline`) and applied at each poll call site, as is the check that a task
+//! poll's caller set a deadline long enough to poll with (`validate_task_poll_timeout`).
 
 use std::{sync::Arc, time::Duration};
 
@@ -40,8 +40,10 @@ pub(crate) const TASK_POLL_TAIL_ROOM: Duration = Duration::from_secs(1);
 /// v1.31.0's `MinLongPollTimeout` (`common/constants.go:36 @ v1.31.0`).
 pub(crate) const MIN_TASK_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Refuse a task poll whose caller deadline leaves less than [`MIN_TASK_POLL_TIMEOUT`]
-/// with v1.31.0's `FailedPrecondition` "Context timeout is too short."
+/// Refuse a task poll whose caller set no deadline with v1.31.0's `InvalidArgument`
+/// "Context timeout is not set." (`ValidateLongPollContextTimeoutIsSet`,
+/// `common/util.go:637-651 @ v1.31.0`), and one whose deadline leaves less than
+/// [`MIN_TASK_POLL_TIMEOUT`] with its `FailedPrecondition` "Context timeout is too short."
 /// (`ValidateLongPollContextTimeout`, `common/util.go:612-633 @ v1.31.0`).
 ///
 /// v1.31.0's workflow, activity and Nexus poll handlers make this check first
@@ -49,22 +51,26 @@ pub(crate) const MIN_TASK_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 /// such as namespace validation and authorization have run. Callers therefore make it
 /// straight after authorization, before the poll records its worker, heartbeats or
 /// poller. The refusal is an error rather than [`task_poll_deadline`]'s empty answer,
-/// so a worker whose timeout is set too short hears about it.
+/// so a worker whose timeout is missing or set too short hears about it.
 ///
-/// A poll without a deadline is admitted and waits [`TASK_POLL_TIMEOUT`], as
-/// grpc-edge-transport Requirement 7.6 specifies. v1.31.0 instead refuses such a poll
-/// with `InvalidArgument` "Context timeout is not set."
-/// (`ValidateLongPollContextTimeoutIsSet`, `common/util.go:637-651 @ v1.31.0`).
+/// A gRPC caller sets the deadline with its call timeout, which arrives as the
+/// `grpc-timeout` header, and an in-process caller sends that header itself. Temporal's
+/// SDKs set one on every poll. The HTTP API serves no task poll.
 pub(crate) fn validate_task_poll_timeout(
     caller_deadline: Option<Instant>,
     now: Instant,
 ) -> EdgeResult<()> {
-    match caller_deadline {
-        Some(deadline) if deadline.saturating_duration_since(now) < MIN_TASK_POLL_TIMEOUT => Err(
-            EdgeError::FailedPrecondition("Context timeout is too short.".to_owned()),
-        ),
-        _ => Ok(()),
+    let Some(deadline) = caller_deadline else {
+        return Err(EdgeError::BadRequest(
+            "Context timeout is not set.".to_owned(),
+        ));
+    };
+    if deadline.saturating_duration_since(now) < MIN_TASK_POLL_TIMEOUT {
+        return Err(EdgeError::FailedPrecondition(
+            "Context timeout is too short.".to_owned(),
+        ));
     }
+    Ok(())
 }
 
 /// A long poll's wait: `Min(caller_remaining - buffer, timeout)`, floored at zero, or the
@@ -225,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn caller_deadline_of_two_seconds_or_more_or_none_is_admitted() {
+    fn caller_deadline_of_two_seconds_or_more_is_admitted() {
         let now = Instant::now();
         for millis in [2_000, 2_001, 60_000, 600_000] {
             assert!(
@@ -233,7 +239,19 @@ mod tests {
                 "{millis} ms left"
             );
         }
-        assert!(validate_task_poll_timeout(None, now).is_ok());
+    }
+
+    #[test]
+    fn a_poll_without_a_caller_deadline_is_refused() {
+        let error =
+            validate_task_poll_timeout(None, Instant::now()).expect_err("a poll needs a deadline");
+        assert!(
+            matches!(
+                &error,
+                EdgeError::BadRequest(message) if message == "Context timeout is not set."
+            ),
+            "{error:?}"
+        );
     }
 
     #[test]

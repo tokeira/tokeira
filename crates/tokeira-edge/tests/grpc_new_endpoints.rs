@@ -38,6 +38,16 @@ mod activity_cancel_retry;
 #[path = "grpc_new_endpoints/activity_policy.rs"]
 mod activity_policy;
 
+/// A worker's poll, with the 70-second deadline Temporal's Go SDK gives one: a task poll
+/// without a deadline is refused.
+fn worker_poll<T>(message: T) -> Request<T> {
+    let mut request = Request::new(message);
+    request
+        .metadata_mut()
+        .insert("grpc-timeout", "70S".parse().expect("ASCII timeout"));
+    request
+}
+
 struct StoreExecutionResolver {
     repo: Arc<InMemoryStore>,
     namespace_id: NamespaceId,
@@ -328,7 +338,7 @@ async fn respond_workflow_task_completed_returns_inline_sticky_wft_without_stick
     .expect("start workflow");
 
     let poll = grpc
-        .poll_workflow_task_queue(Request::new(PollWorkflowTaskQueueRequest {
+        .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
             namespace: "default".to_string(),
             task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
                 name: "queue-return-new".to_string(),
@@ -444,7 +454,7 @@ async fn priority_orders_workflow_polls_and_projects_real_band_stats_via_grpc() 
 
     for (expected_workflow_id, expected_priority_key) in [("high", 1), ("low", 5)] {
         let task = grpc
-            .poll_workflow_task_queue(Request::new(PollWorkflowTaskQueueRequest {
+            .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
                 namespace: "default".to_string(),
                 task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
                     name: queue.to_string(),
@@ -513,7 +523,7 @@ async fn workflow_task_token_rejects_a_different_request_namespace() {
     .expect("start workflow");
 
     let task_token = grpc
-        .poll_workflow_task_queue(Request::new(PollWorkflowTaskQueueRequest {
+        .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
             namespace: "default".to_string(),
             task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
                 name: "namespace-token-queue".to_string(),
@@ -919,7 +929,7 @@ async fn worker_deployment_routing_cycle_projects_describe_versioning_info() {
     let run_id = start.run_id;
 
     let poll = grpc
-        .poll_workflow_task_queue(Request::new(PollWorkflowTaskQueueRequest {
+        .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
             namespace: "default".to_string(),
             task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
                 name: "queue-routing".to_string(),

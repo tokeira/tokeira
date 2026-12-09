@@ -459,6 +459,9 @@ async fn poll(address: std::net::SocketAddr, queue: &QueueKey) -> PollActivityTa
         "authorization",
         "Bearer integration-worker".parse().unwrap(),
     );
+    // Temporal's Go SDK gives a poll 70 seconds; the edge refuses a poll without a
+    // deadline.
+    request.set_timeout(Duration::from_secs(70));
     tokio::time::timeout(BOUND, client.poll_activity_task_queue(request))
         .await
         .expect("activity poll exceeded transport bound")

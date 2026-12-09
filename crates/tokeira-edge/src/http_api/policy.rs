@@ -135,6 +135,13 @@ impl HttpApiPolicy {
             let Some(target) = target else {
                 continue;
             };
+            // Only the `Grpc-Timeout` header sets the call's deadline (`call_timeout`). In
+            // v1.31.0, forwarded metadata of this name reaches the handler as an entry
+            // nothing reads. Here the in-process service would read it as the deadline,
+            // so it is not forwarded.
+            if target == "grpc-timeout" {
+                continue;
+            }
             if target.ends_with("-bin") {
                 // Validated only: the value is forwarded as the client wrote it, and
                 // Tonic decodes both paddings when the handler reads it.
@@ -338,6 +345,28 @@ mod tests {
         assert_eq!(
             find("client-name"),
             Some(b"temporal-server-http".as_slice())
+        );
+    }
+
+    // Neither a `Grpc-Metadata-` header nor an operator rule forwards metadata named
+    // `grpc-timeout`: only the `Grpc-Timeout` header sets a call's deadline.
+    #[test]
+    fn forwarding_never_carries_a_grpc_timeout() {
+        let policy =
+            HttpApiPolicy::new(vec!["*".to_owned()], vec!["grpc-*".to_owned()]).expect("policy");
+        let incoming = vec![
+            ("grpc-metadata-grpc-timeout".to_owned(), b"7S".to_vec()),
+            ("grpc-timeout".to_owned(), b"5S".to_vec()),
+            ("grpc-trace".to_owned(), b"kept".to_vec()),
+        ];
+        let outgoing = policy
+            .forward_headers(&incoming, "host", None)
+            .expect("headers");
+        assert!(!outgoing.iter().any(|entry| entry.name == "grpc-timeout"));
+        assert!(
+            outgoing
+                .iter()
+                .any(|entry| entry.name == "grpc-trace" && entry.value == b"kept")
         );
     }
 

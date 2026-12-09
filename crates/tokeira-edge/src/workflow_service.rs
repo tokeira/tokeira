@@ -2686,6 +2686,9 @@ impl WorkflowService {
                     req.caller_deadline,
                     tokio::time::Instant::now(),
                 )?;
+                // The Nexus poll checks its task queue straight after its deadline
+                // (`service/frontend/workflow_handler.go:5949 @ v1.31.0`).
+                validate_poll_task_queue(req.task_queue_present, &req.task_queue)?;
                 validate_versioned_sticky_normal_name_after_auth(
                     req.is_sticky,
                     req.normal_task_queue.as_deref(),
@@ -2797,6 +2800,20 @@ impl WorkflowService {
                         .await?,
                 )?;
 
+                // Answer empty at once when the caller's deadline leaves no more than the
+                // tail room, before the poll registers anywhere; otherwise wait until a
+                // second before that deadline, capped at the minute. v1.31.0's frontend
+                // checks here (`contextNearDeadline`, `service/frontend/workflow_handler.go:
+                // 5989 @ v1.31.0`) and matching buffers the Nexus wait like every task
+                // poll's (`pollTask`, `service/matching/matching_engine.go:2833 @ v1.31.0`).
+                let Some(poll_deadline) = crate::long_poll::task_poll_deadline(
+                    req.caller_deadline,
+                    tokio::time::Instant::now(),
+                    crate::long_poll::TASK_POLL_TIMEOUT,
+                ) else {
+                    return Ok(None);
+                };
+
                 // Nexus polls participate in the same Deployment-Version membership
                 // contract as workflow/activity polls. Registration precedes the long
                 // wait, so even an empty timeout records Nexus queue membership
@@ -2826,7 +2843,7 @@ impl WorkflowService {
                     .poll_versioned_for_worker(
                         queue_key.clone(),
                         &WorkerIdentity(req.worker_identity.clone()),
-                        std::time::Duration::from_secs(60),
+                        poll_deadline.saturating_duration_since(tokio::time::Instant::now()),
                     )
                     .await;
 
@@ -4994,6 +5011,9 @@ impl WorkflowService {
                     req.deployment.as_ref().map(|value| value.0.as_str()),
                     req.build_id.as_ref().map(|value| value.0.as_str()),
                 )?;
+                // The workflow poll checks its task queue after its versioning options
+                // (`service/frontend/workflow_handler.go:1041 @ v1.31.0`).
+                validate_poll_task_queue(req.task_queue_present, &req.task_queue)?;
                 self.record_scoped_worker_poll_session(
                     &ctx,
                     Action::PollWorkflowTaskQueue,
@@ -7133,6 +7153,9 @@ impl WorkflowService {
             req.caller_deadline,
             tokio::time::Instant::now(),
         )?;
+        // The activity poll checks its task queue straight after its deadline
+        // (`service/frontend/workflow_handler.go:1296 @ v1.31.0`).
+        validate_poll_task_queue(req.task_queue_present, &req.task_queue)?;
         validate_versioned_sticky_normal_name_after_auth(
             req.is_sticky,
             req.normal_task_queue.as_deref(),
@@ -9521,6 +9544,24 @@ fn worker_task_provenance_error_kind(error: &WorkerTaskProvenanceError) -> &'sta
         WorkerTaskProvenanceError::DigestConflict => "digest_conflict",
         WorkerTaskProvenanceError::Corrupt { .. } => "corrupt",
     }
+}
+
+/// Refuse a task poll without a task queue or with an empty name, with v1.31.0's
+/// `INVALID_ARGUMENT` messages (`tqid.NormalizeAndValidate`,
+/// `common/tqid/task_queue_validator.go @ v1.31.0`).
+///
+/// Each poll handler makes this check where v1.31.0's does: after the deadline check, so
+/// a poll whose deadline is missing or too short hears about that first. A name of
+/// spaces passes, as it does in v1.31.0. v1.31.0 goes on to refuse a name longer than
+/// `limit.maxIDLength` or one starting with `/_sys/`; Tokeira makes neither check yet.
+fn validate_poll_task_queue(task_queue_present: bool, task_queue: &str) -> EdgeResult<()> {
+    if !task_queue_present {
+        return Err(EdgeError::BadRequest("taskQueue is not set".to_owned()));
+    }
+    if task_queue.is_empty() {
+        return Err(EdgeError::BadRequest("missing task queue name".to_owned()));
+    }
+    Ok(())
 }
 
 fn validate_complete_modern_poll_version(
@@ -12852,6 +12893,47 @@ mod tests {
         Ok(())
     }
 
+    // Authorization comes before the task-queue check, as v1.31.0's interceptors come
+    // before its handler: a scoped worker polling without a task queue is denied, not told
+    // the queue is missing.
+    #[tokio::test]
+    async fn scoped_poll_without_a_task_queue_is_denied_before_validation() -> Result<()> {
+        let (mut service, _runtime, _namespace_id, _workflow_id, _run_id) =
+            update_test_service().await?;
+        configure_scoped_test_auth(&mut service);
+        let denied = service
+            .poll_workflow_task_queue(
+                &HeaderMap::new(),
+                PollWorkflowTaskQueueRequest {
+                    namespace: "payments".to_owned(),
+                    task_queue: String::new(),
+                    task_queue_present: false,
+                    normal_task_queue: None,
+                    is_sticky: false,
+                    worker_identity: "worker-a".to_owned(),
+                    worker_instance_key: "worker-instance-a".to_owned(),
+                    worker_control_task_queue: "worker-control-a".to_owned(),
+                    scoped_versioned: false,
+                    versioning_metadata_present: false,
+                    deployment: None,
+                    build_id: None,
+                    sticky_run: None,
+                    timeout: std::time::Duration::from_secs(1),
+                    caller_deadline: Some(
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                    ),
+                    sticky_ttl: std::time::Duration::from_secs(10),
+                },
+            )
+            .await
+            .expect_err("a scoped worker may not poll an unnamed queue");
+        assert!(
+            matches!(denied, EdgeError::PermissionDenied { .. }),
+            "{denied:?}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn scoped_completion_rejects_cross_namespace_atomically_and_preserves_optional_work()
     -> Result<()> {
@@ -12870,6 +12952,7 @@ mod tests {
                 PollWorkflowTaskQueueRequest {
                     namespace: "payments".to_owned(),
                     task_queue: workflow_queue.task_queue.0.clone(),
+                    task_queue_present: true,
                     normal_task_queue: None,
                     is_sticky: false,
                     worker_identity: "worker-a".to_owned(),
@@ -12881,7 +12964,9 @@ mod tests {
                     build_id: workflow_queue.build_id.clone(),
                     sticky_run: None,
                     timeout: std::time::Duration::from_secs(1),
-                    caller_deadline: None,
+                    caller_deadline: Some(
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(70),
+                    ),
                     sticky_ttl: std::time::Duration::from_secs(10),
                 },
             )

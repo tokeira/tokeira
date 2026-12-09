@@ -336,7 +336,7 @@ Wire the existing `tokeira-edge` service layer and `tokeira-proto` generated bin
     - Read `grpc-timeout` in the gRPC adapter, carry it on both edge poll DTOs, and decide the wait after admission with `crate::long_poll::task_poll_deadline`.
     - Bound the standalone-activity wait by the same deadline.
     - DONE. `long_poll::tests` pins the arithmetic; `workflow_poll_near_its_deadline_after_admission_answers_empty_at_once` pins the empty answer's shape.
-    - _Requirements: 7.4, 7.5, 7.6_
+    - _Requirements: 7.4, 7.5_
   - [x] 27.2 Give a matched task's start its own 10-second budget within the caller's deadline
     - Apply the budget to workflow and activity starts in the runtime.
     - DONE. `runtime::poll_start_budget_tests` pins both starts. The tests fail when the start is bounded by the poll's wait.
@@ -347,6 +347,24 @@ Wire the existing `tokeira-edge` service layer and `tokeira-proto` generated bin
     - Carry the caller's deadline on the Nexus poll DTO, and check it with `crate::long_poll::validate_task_poll_timeout` straight after authorization in all three polls.
     - DONE. `long_poll::tests` pins the two-second boundary; `task_polls_with_under_two_seconds_left_are_refused` and `poll_nexus_task_queue_with_under_two_seconds_left_is_refused` pin the status, the message, and that no poller or heartbeat is recorded; `workflow_poll_with_time_to_spare_waits_for_work` pins that two seconds is admitted.
     - _Requirements: 7.8_
+
+- [x] 29. Nexus polls honour the caller's deadline
+  - [x] 29.1 Wait until one second before the caller's deadline, at most 60 seconds, and answer empty at once when one second or less remains
+    - Decide the Nexus wait after routing with `crate::long_poll::task_poll_deadline`, before the poll registers its deployment or reaches the broker.
+    - DONE. `poll_nexus_task_queue_answers_empty_a_second_before_the_callers_deadline` pins the wait; `poll_nexus_task_queue_near_its_deadline_after_admission_answers_empty_at_once` pins the empty answer, and that queued work stays for the next poll.
+    - _Requirements: 7.4, 7.5_
+
+- [x] 30. Check a poll's task queue after its deadline
+  - [x] 30.1 Refuse a workflow, activity or Nexus poll without a task queue, or with an empty name, where v1.31.0's handler does
+    - Carry `task_queue_present` on the three poll DTOs instead of refusing in translation, and check it with `validate_poll_task_queue` after the deadline check: straight after it in the activity and Nexus polls, after the versioning checks in the workflow poll.
+    - DONE. `task_polls_check_their_deadline_before_their_task_queue` pins the order; `task_polls_without_a_task_queue_name_are_refused` pins both messages; `scoped_poll_without_a_task_queue_is_denied_before_validation` pins that authorization comes first; `poll_nexus_task_queue_admits_a_name_of_spaces` pins the admitted name.
+    - _Requirements: 7.9_
+
+- [x] 31. Refuse task polls without a deadline
+  - [x] 31.1 Refuse a workflow, activity or Nexus poll that carries no gRPC deadline, where the too-short deadline is refused
+    - Refuse a `None` caller deadline in `crate::long_poll::validate_task_poll_timeout`, and give every poll the repository's own tests and tools make a call timeout or a `grpc-timeout` header.
+    - DONE. `long_poll::tests::a_poll_without_a_caller_deadline_is_refused` pins the status and message; `task_polls_without_a_deadline_are_refused` pins all three polls, that the refusal comes before the task-queue check, and that no poller or heartbeat is recorded.
+    - _Requirements: 7.6_
 
 ## Notes
 

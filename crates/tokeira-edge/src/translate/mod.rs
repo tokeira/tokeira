@@ -264,6 +264,10 @@ pub struct SignalWorkflowExecutionResponse {
 pub struct PollWorkflowTaskQueueRequest {
     pub namespace: String,
     pub task_queue: String,
+    /// Whether the request carried a task queue at all. The edge refuses a poll without
+    /// one after its deadline check, where v1.31.0's handler refuses it, so translation
+    /// carries the absence rather than refusing the request itself.
+    pub task_queue_present: bool,
     /// Declared normal queue for a sticky poll; absent for normal queues.
     pub normal_task_queue: Option<String>,
     /// Whether `task_queue` is an SDK-generated sticky queue.
@@ -754,6 +758,10 @@ pub struct ListNamespacesResponse {
 pub struct PollActivityTaskQueueRequest {
     pub namespace: String,
     pub task_queue: String,
+    /// Whether the request carried a task queue at all. The edge refuses a poll without
+    /// one after its deadline check, where v1.31.0's handler refuses it, so translation
+    /// carries the absence rather than refusing the request itself.
+    pub task_queue_present: bool,
     /// Declared normal queue for a sticky poll; absent for normal queues.
     pub normal_task_queue: Option<String>,
     /// Whether `task_queue` is an SDK-generated sticky queue.

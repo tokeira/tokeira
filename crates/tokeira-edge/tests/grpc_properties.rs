@@ -798,6 +798,7 @@ fn arb_poll_request() -> impl Strategy<Value = PollWorkflowTaskQueueRequest> {
         |(namespace, task_queue, worker_identity)| PollWorkflowTaskQueueRequest {
             namespace,
             task_queue,
+            task_queue_present: true,
             is_sticky: false,
             worker_identity,
             worker_instance_key: String::new(),
@@ -1508,6 +1509,7 @@ fn arb_poll_activity_request() -> impl Strategy<Value = PollActivityTaskQueueReq
         |(namespace, task_queue, worker_identity)| PollActivityTaskQueueRequest {
             namespace,
             task_queue,
+            task_queue_present: true,
             normal_task_queue: None,
             is_sticky: false,
             worker_identity,

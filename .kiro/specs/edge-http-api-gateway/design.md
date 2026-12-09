@@ -168,6 +168,23 @@ For a binding it:
 4. passes method, URI, headers, remote information, captures, and bounded bytes to the edge
    transcoder.
 
+After Host admission, and before any other header, the layer reads the call's deadline from
+`Grpc-Timeout` by gRPC-Gateway's rules (`http_api::call_timeout`; `annotateContext` and
+`timeoutDecode`, `runtime/context.go` @ v2.27.1). The value is a signed decimal count of any length
+followed by `H`, `M`, `S`, `m`, `u` or `n`. A zero count sets no deadline, and a negative count
+has already expired. Any other value refuses the request with `INVALID_ARGUMENT`
+"invalid grpc-timeout: <value>". v1.31.0 sets no default timeout, so a call without the header has
+no deadline. The deadline runs from this point, so reading the body spends it. The synthetic
+request carries what remains when it is dispatched as gRPC's `grpc-timeout`
+(`http_api::encode_grpc_timeout`: at most eight digits, rounded up). The services read that header
+exactly as they read a gRPC caller's deadline.
+
+Tonic's server reads the `grpc-timeout` header of every request it serves, HTTP requests included,
+before this layer runs, and by gRPC's stricter rules. A zero count there cancels the call at once.
+When that timer fires before the handler answers, the caller receives a gRPC-framed `CANCELLED`
+where v1.31.0 answers with JSON, `DEADLINE_EXCEEDED` when the deadline ended the call. Tokeira
+differs from v1.31.0 in these two cases until HTTP admission runs ahead of Tonic's timeout layer.
+
 OpenAPI requests do not enter protobuf or gRPC admission. A body on a binding with no body selector
 is dropped without decoding or reading it solely to trigger the limit, matching generated v1.31.0
 handlers. Dropping the inbound future drops collection or the inner-service future; no detached
@@ -207,7 +224,9 @@ v1.31.0:
 - invalid metadata names, invalid non-ASCII text values, and malformed `-bin` base64 values follow
   the v1.31.0 skip/error behavior. A `-bin` value is padded base64 when its length is a multiple
   of four and unpadded otherwise, as gRPC reads it (`decodeBinHeader`, `runtime/context.go` @
-  v2.27.1), so a value with partial padding is malformed.
+  v2.27.1), so a value with partial padding is malformed;
+- metadata named `grpc-timeout` is never forwarded. In v1.31.0 it reaches the handler as an entry
+  nothing reads, while the in-process services here would read it as the call's deadline.
 
 Missing `client-name` and `client-version` values are filled with `temporal-server-http` and
 `TEMPORAL_SERVER_COMPAT`. The result is installed as ordinary gRPC headers; there is no parallel
@@ -231,6 +250,9 @@ as needed. Repeated fields consume every supplied value; a singular field with m
 invalid. `field[key]=value` fills map entries. Unknown query keys are ignored, as in
 gRPC-Gateway's `DefaultQueryParser`. Scalar conversion covers strings, booleans, signed/unsigned
 numbers, floating point, base64 bytes, symbolic/numeric enums, and well-known message forms.
+A bytes value is decoded as gRPC-Gateway's `runtime.Bytes` decodes it (`runtime/convert.go` @
+v2.27.1): Go's padded standard alphabet first, then its padded URL-safe alphabet. Go's decoder
+skips line breaks and accepts non-zero trailing bits, so the transcoder does both.
 `pretty` and `noPayloadShorthand` are representation controls and are removed before population.
 
 The completed `DynamicMessage` is encoded as protobuf bytes. The app transport wraps those bytes in
@@ -390,6 +412,8 @@ the inner Tonic service, and `tokeirad` never implements protobuf field semantic
 
 - startup descriptor/annotation/config errors prevent server startup;
 - route/capture/query/body errors become `INVALID_ARGUMENT` JSON without inner invocation;
+- a malformed `Grpc-Timeout` becomes `INVALID_ARGUMENT` "invalid grpc-timeout: <value>" JSON
+  without inner invocation, before any header is forwarded;
 - oversized bodies become the same bounded-request error exposed by v1.31.0;
 - Host denial uses the required literal 403 body and bypasses normal status rendering;
 - malformed inner gRPC framing becomes `INTERNAL` and is logged with operation context;
@@ -500,6 +524,9 @@ all pre-admission outcomes emit none.
 
 - A mock inner Tower service proves framing, metadata, moved extensions, response/trailer parsing,
   one-call behavior, and drop cancellation.
+- `Grpc-Timeout` cases prove the dispatched deadline for zero, negative and long counts, the
+  malformed refusal ahead of a malformed binary header, forwarded metadata that sets nothing, and
+  body-read time spent from the deadline.
 - Same-listener tests prove native gRPC and gRPC-Web delegation is unchanged.
 - Nexus route tests prove concrete Nexus ownership and ordinary `/namespaces/...` HTTP delegation.
 - OpenAPI responses prove media type, parseability, and no inner invocation.

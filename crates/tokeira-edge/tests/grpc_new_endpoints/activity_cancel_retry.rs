@@ -20,7 +20,7 @@ fn queue() -> Option<tokeira_proto::taskqueue::TaskQueue> {
 
 async fn poll(grpc: &WorkflowServiceGrpc) -> PollWorkflowTaskQueueResponse {
     let task = grpc
-        .poll_workflow_task_queue(Request::new(PollWorkflowTaskQueueRequest {
+        .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
             namespace: "default".into(),
             task_queue: queue(),
             identity: "worker".into(),
@@ -103,14 +103,12 @@ async fn cancellation_waits_for_failed_activity(by_id: bool) {
     )
     .await;
     let activity = grpc
-        .poll_activity_task_queue(Request::new(
-            workflowservice::PollActivityTaskQueueRequest {
-                namespace: "default".into(),
-                task_queue: queue(),
-                identity: "worker".into(),
-                ..Default::default()
-            },
-        ))
+        .poll_activity_task_queue(worker_poll(workflowservice::PollActivityTaskQueueRequest {
+            namespace: "default".into(),
+            task_queue: queue(),
+            identity: "worker".into(),
+            ..Default::default()
+        }))
         .await
         .unwrap()
         .into_inner();
@@ -340,14 +338,12 @@ async fn started_activity() -> (
     )
     .await;
     let activity = grpc
-        .poll_activity_task_queue(Request::new(
-            workflowservice::PollActivityTaskQueueRequest {
-                namespace: "default".into(),
-                task_queue: queue(),
-                identity: "worker".into(),
-                ..Default::default()
-            },
-        ))
+        .poll_activity_task_queue(worker_poll(workflowservice::PollActivityTaskQueueRequest {
+            namespace: "default".into(),
+            task_queue: queue(),
+            identity: "worker".into(),
+            ..Default::default()
+        }))
         .await
         .unwrap()
         .into_inner();

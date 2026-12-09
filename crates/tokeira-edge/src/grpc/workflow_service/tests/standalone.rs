@@ -201,7 +201,7 @@ impl Harness {
     async fn poll(&self, trace: &mut Trace, label: &str) -> Vec<u8> {
         let response = self
             .grpc
-            .poll_activity_task_queue(Request::new(
+            .poll_activity_task_queue(with_grpc_timeout(
                 workflowservice::PollActivityTaskQueueRequest {
                     namespace: "default".into(),
                     task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
@@ -211,6 +211,7 @@ impl Harness {
                     identity: "golden-worker".into(),
                     ..Default::default()
                 },
+                "70S",
             ))
             .await
             .unwrap()
@@ -880,7 +881,7 @@ async fn unscoped_poll_fields_do_not_admit_targeted_work_and_internal_callbacks_
     assert!(wire_description(&h, &run).await.callbacks.is_empty());
     let poll = h
         .grpc
-        .poll_activity_task_queue(Request::new(
+        .poll_activity_task_queue(with_grpc_timeout(
             workflowservice::PollActivityTaskQueueRequest {
                 namespace: "default".into(),
                 task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
@@ -896,6 +897,7 @@ async fn unscoped_poll_fields_do_not_admit_targeted_work_and_internal_callbacks_
                 worker_instance_key: "instance".into(),
                 ..Default::default()
             },
+            "70S",
         ))
         .await
         .unwrap()
@@ -1046,7 +1048,7 @@ async fn scoped_pickup_provenance_uses_serving_time_with_a_simulated_chasm_clock
         }
         let before = OffsetDateTime::now_utc();
         let result = own
-            .poll_activity_task_queue(Request::new(
+            .poll_activity_task_queue(with_grpc_timeout(
                 workflowservice::PollActivityTaskQueueRequest {
                     namespace: "default".into(),
                     task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
@@ -1062,6 +1064,7 @@ async fn scoped_pickup_provenance_uses_serving_time_with_a_simulated_chasm_clock
                     }),
                     ..Default::default()
                 },
+                "70S",
             ))
             .await;
         let after = OffsetDateTime::now_utc();
@@ -1120,12 +1123,12 @@ proptest! {
             let run = "00000000-0000-4000-8000-000000000012";
             let mut start = h.start_request("scoped", run); start.version_target = Some(target.clone());
             h.bridge.start(start).await.unwrap();
-            let poll = own.poll_activity_task_queue(Request::new(workflowservice::PollActivityTaskQueueRequest {
+            let poll = own.poll_activity_task_queue(with_grpc_timeout(workflowservice::PollActivityTaskQueueRequest {
                 namespace: "default".into(), task_queue: Some(tokeira_proto::taskqueue::TaskQueue { name: QUEUE.into(), ..Default::default() }),
                 identity: "worker".into(), worker_instance_key: "instance".into(),
                 deployment_options: Some(WorkerDeploymentOptions { worker_versioning_mode: WorkerVersioningMode::Versioned as i32, deployment_name: target.deployment_name, build_id: target.build_id, ..Default::default() }),
                 ..Default::default()
-            })).await.unwrap().into_inner();
+            }, "70S")).await.unwrap().into_inner();
             prop_assert!(!poll.task_token.is_empty());
             let digest = tokeira_storage::worker_task_token_digest(&poll.task_token);
             prop_assert!(provenance.get(digest).await.unwrap().is_some());

@@ -304,7 +304,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   (`common/rpc/interceptor/service_error_interceptor.go:54-63 @ v1.32.0`), so the
   `google.rpc.Status` in `grpc-status-details-bin` carries the truncated message
   too. `StatusMessageLimit` rewrites that embedded message and leaves the code and
-  every detail as they were; details that do not decode as a status pass through.
+  every detail as they were; details that are not exactly a status pass through.
   Requirement 9.2, A8 and Property 12 state it, and Property 12 checks the
   embedded status.
 - Update callbacks refused last (review correction to tasks 1.15 and 1.18). `1.32.0`
@@ -335,7 +335,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
 - Pause scope (amendment to Phase B, Requirement 11 and Property 14). This campaign's
   claim for workflow pause is the stock refusal and the validation order, tasks
   2.1–2.2. Production keeps `frontend.WorkflowPauseEnabled` off, as `1.31.0` and
-  `1.32.0` do by default (`common/dynamicconfig/constants.go:3634-3637 @ v1.32.0`);
+  `1.32.0` do by default (`common/dynamicconfig/constants.go:3634-3638 @ v1.32.0`);
   only the conformance harness can turn it on, and pause is refused while it is off.
   `1.32.0`'s further pause behaviour stays outside the claim: the 17 tests that
   `tests/pause_workflow_execution_test.go` has at `1.32.0` beyond the 7 it has at
@@ -346,3 +346,47 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   exercise is fixed outside this campaign. Tasks 2.3–2.6 are withdrawn, the two
   schedule suites leave task 3.9, Requirement 11 states the boundary, Property 14 is
   unused, and B2 says what Phase B leaves out.
+
+### Phase B review follow-up — 2026-12-09
+
+- Callbacks attached to a known update stay with D5 (Requirement 7.5, A6). In stock
+  configuration `1.32.0` attaches callbacks that carry a request id to an update it
+  has sent or accepted, and records each request in a `WorkflowExecutionOptionsUpdated`
+  event; only registration is gated
+  (`service/history/workflow/update/update.go:384-499`,
+  `service/history/workflow/mutable_state_impl.go:3355-3372 @ v1.32.0`). Tokeira
+  writes no such event, and the `accepted_request` of its accepted event keeps no
+  `request_id`, `completion_callbacks` or `links`. D6 builds neither.
+- Pause and unpause with no workflow id get the refusal of `1.32.0`'s workflow
+  lease, `INVALID_ARGUMENT` `"Can't load workflow execution.  WorkflowId not set."`,
+  after the gate and the lengths (`service/history/workflow/cache/cache.go:188-190,
+  442-449 @ v1.32.0`). Requirement 10.5, B1 and an Error Handling row state it. The
+  gRPC test checks the message and that an over-long field is refused first; a second
+  gRPC test checks that an unknown namespace is refused before the gate.
+- `StatusMessageLimit` rewrites the details only when they are exactly a status, as A8
+  states: bytes that decode as one but re-encode differently hold fields the mirror
+  does not declare, and pass through unchanged, since `1.32.0` keeps every field but
+  the message (`service_error_interceptor.go:54-63 @ v1.32.0`). A unit test sends such
+  bytes; another checks that Tokeira's own statuses still carry the truncated message.
+- Property 11 at the kernel ranges over the total update limit too, so the kernel
+  checks that every update limit, in flight, total and payload, comes before the
+  callback refusal (`service/history/workflow/update/registry.go:226-236, 391-453
+  @ v1.32.0`).
+- The update-with-start comment in `execute_multi_operation_once` describes what the
+  runtime does for a known update that has not completed on a closed run: it waits on
+  that run, where `1.31.0` and `1.32.0` start a new run and apply the update to it
+  (`service/history/api/multioperation/api.go:193-205, 225-232 @ v1.32.0`). The
+  divergence is the same on the `1.31.0` baseline, which owns it. The callback refusal
+  matches on both paths.
+- Citations. Requirements 1.1 and 1.8, the contract table and A3 cite the new-start
+  response at `startworkflow/api.go:226-232` beside the terminate-then-start response
+  at `:543-549`. Requirements 10.1 and 10.2 cite
+  `tests/pause_workflow_execution_test.go:1129-1145, 1152-1205` and the unpause checks
+  at `workflow_handler.go:7581-7590, 7592-7595`. The `frontend.WorkflowPauseEnabled`
+  declarations are `constants.go:3634-3638 @ v1.32.0` and `:3229-3233 @ v1.31.0`.
+  Requirement 15.5 cites the scheduler's chain following and the schedule tests that
+  stay in the claim. The phase list names both phases that change the kernel, and the
+  `TemporalPauseInfo` row takes no D6 change, per Requirement 11.
+- In the umbrella spec, workflow-task-failed cause 39 is a `No-op` row, never emitted
+  while pause is off, and the pin, trailer-check and checkpoint lines name the pins at
+  `pinned.rs:18, 20, 26` and the `bumpTrailer` check of the Dagger `ci` module.

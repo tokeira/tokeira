@@ -75,7 +75,7 @@ flowchart TB
     PROTO["TEMPORAL_PROTO_VERSION = v1.63.5<br/>(moves in F1)"] --> GEN["generated bindings, OpenAPI docs,<br/>matrix RPC completeness"]
     TARGET["TEMPORAL_SERVER_TARGET = 1.32.0<br/>(added in F3)"] --> GATE["conformance pin gate<br/>fork tag == v{TARGET}"]
     TARGET --> DOCS["docs/conformance/v1.32.0<br/>temporal-configuration.md label"]
-    COMPAT["TEMPORAL_SERVER_COMPAT = 1.31.0 → 1.32.0<br/>(moves in Phase 4 only)"] --> SYSINFO["GetSystemInfo.server_version,<br/>HTTP policy endpoint, BumpTrailer probe"]
+    COMPAT["TEMPORAL_SERVER_COMPAT = 1.31.0 → 1.32.0<br/>(moves in Phase 4 only)"] --> SYSINFO["GetSystemInfo.server_version,<br/>HTTP policy endpoint, ci module bumpTrailer check"]
 ```
 
 ## Components and Interfaces
@@ -388,7 +388,7 @@ Target_Release and by Tokeira.
 |---|---|---|---|---|---|
 | Enum | `ActivityExecutionStatus.ACTIVITY_EXECUTION_STATUS_PAUSED` (7) | v1.63.4 | Deferred | Never emitted until D1 | `v132-standalone-activities` |
 | Enum | `WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE` (38) | v1.63.2 | Deferred | Never emitted | `v132-gated-surfaces` |
-| Enum | `WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_PAUSE_REQUESTED_BEFORE_TASK_STARTED` (39) | v1.63.3 | Deferred | Pause-before-start cause | `v132-lifecycle-fidelity` |
+| Enum | `WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_PAUSE_REQUESTED_BEFORE_TASK_STARTED` (39) | v1.63.3 | No-op | Never emitted while pause is off. Target_Release emits it only when a pause lands on a workflow task that is scheduled and not started (`mutable_state_impl.go:3272-3289`), and only the pause API writes that event (`pauseworkflow/api.go:73`), behind `frontend.WorkflowPauseEnabled`, off by default (`workflow_handler.go:7554-7556`, `constants.go:3634-3638 @ v1.32.0`). Tokeira's production gate is always off (`v132-lifecycle-fidelity` Requirement 11), and the paused path is fixed outside this campaign | — |
 | Enum | `WorkflowTaskFailedCause.WORKFLOW_TASK_FAILED_CAUSE_REQUEST_TOO_LARGE` (40) | v1.63.5 | Deferred | Completion pagination | `v132-gated-surfaces` |
 | Enum | `StartChildWorkflowExecutionFailedCause.START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_INVALID_VERSIONING_OVERRIDE` (3) | v1.63.4 | Deferred | Child versioning override | `v132-worker-deployments` |
 | Enum | `ExecutionType` (`enums/v1/common.proto`) | v1.63.4 | Deferred | Batch target addressing | `v132-batch-operations-and-workers` |
@@ -527,7 +527,7 @@ it owns; this spec only records the citations (Target State).
 | `buf` missing during resync | `proto-sync` `anyhow` context "failed to invoke buf" | tool exit non-zero |
 | Extractor finds a duplicate or non-literal setting key | `temporal-config-audit` error, no partial output | tool exit non-zero |
 | Ledger key set differs from snapshot | `configuration::LedgerError::KeySetMismatch` | workspace test failure |
-| Claim commit lacks the trailer | `BumpTrailer` probe failure | `tkr ci check` fails |
+| Claim commit lacks the trailer | the `bumpTrailer` check of the `ci` Dagger module raises, naming the commit and the trailer it needs (`.dagger/modules/ci/history.dang:174-182`) | `dagger check` fails |
 
 ## Testing Strategy
 

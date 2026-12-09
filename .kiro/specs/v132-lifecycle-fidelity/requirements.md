@@ -211,7 +211,7 @@ Sanctioned exceptions, each returning exactly what `1.32.0` returns:
 
 | Field | `1.32.0` behaviour | Policy |
 |---|---|---|
-| `StartWorkflowExecutionResponse.first_execution_run_id` (6) | Chain_Head of the resolved run on every outcome: new start (`startworkflow/api.go:545`), dedup (`:353, 579, 600`), use-existing (`:755`), eager (`:817, 846`) | populate |
+| `StartWorkflowExecutionResponse.first_execution_run_id` (6) | Chain_Head of the resolved run on every outcome: new start (`startworkflow/api.go:226-232`, or `:543-549` when it terminates the current run), dedup (`:353, 579, 600`), use-existing (`:755`), eager (`:817, 846`) | populate |
 | `SignalWithStartWorkflowExecutionResponse.first_execution_run_id` (4) | `signalwithstartworkflow/api.go:96-99` from the resolved run | populate |
 | `WorkflowExecutionAlreadyStartedFailure.first_execution_run_id` (3), `.start_request_id` (1) | `workflow_id_dedup.go:236-256` | populate both |
 | `StartWorkflowExecutionResponse.link` (4) on the multi-operation running-workflow leg | Started_Event_Ref_Link, `started = false`, `status = RUNNING` (`multioperation/api.go:334-339`) | populate |
@@ -227,7 +227,7 @@ Sanctioned exceptions, each returning exactly what `1.32.0` returns:
 | `ScheduleListEntry.info.recent_actions`, `.future_action_times` | last 5 / first 5 (`scheduler/workflow.go:207-209, 1218`) | cap |
 | `DescribeScheduleResponse.schedule.policies.catchup_window` | resolved Catchup_Window (`scheduler.go:718-720`) | resolve |
 | `DescribeScheduleResponse.info.state_size_bytes` | positive approximate size (`scheduler.go:745`) | populate |
-| `DescribeWorkflowExecutionResponse.workflow_execution_info.search_attributes["TemporalPauseInfo"]` | `Workflow:<id>`, `Reason:<reason>`, `property:activityType=<type>` entries (`mutable_state_impl.go:6960-6962`) | populate |
+| `DescribeWorkflowExecutionResponse.workflow_execution_info.search_attributes["TemporalPauseInfo"]` | `Workflow:<id>` and `Reason:<reason>` while the workflow is paused, `property:activityType=<type>` per paused activity (`mutable_state_impl.go:6955-6979`; built the same way at `:6431-6455 @ v1.31.0`) | no D6 change (Requirement 11): the workflow entries need a paused workflow, which production never has, and the paused path is fixed outside this campaign |
 
 ### Dynamic-config keys owned or consulted by D6
 
@@ -257,7 +257,7 @@ workflow's lineage the way `1.32.0` lets them.
 
 1. WHEN a Start_Path creates a new run, THE response SHALL carry
    `first_execution_run_id` equal to the new run id
-   (`startworkflow/api.go:545 @ v1.32.0`; `tests/workflow_test.go:1950`).
+   (`startworkflow/api.go:226-232, 543-549 @ v1.32.0`; `tests/workflow_test.go:1950`).
 2. WHEN `StartWorkflowExecution` resolves to an existing run by request-id dedup or
    by `USE_EXISTING`, THE response SHALL carry that run's Chain_Head
    (`:353, 579, 600, 755`; `tests/workflow_test.go:1974, 2020`).
@@ -280,7 +280,8 @@ workflow's lineage the way `1.32.0` lets them.
    SHALL carry an empty `first_execution_run_id`. `1.32.0` builds that leg without one
    both when the update is applied to the running run and when the update had already
    completed (`service/history/api/multioperation/api.go:193-205, 333-339 @ v1.32.0`);
-   on this leg only a new run names a chain head (`startworkflow/api.go:543-549`).
+   on this leg only a new run names a chain head
+   (`startworkflow/api.go:226-232, 543-549`).
 
 ### Requirement 2: Continue-as-new backoff pass-through
 
@@ -458,6 +459,19 @@ behaviour appears.
    update to the new run before it resolves a conflict
    (`multioperation/api.go:189-232, 235-283, 344-353`,
    `startworkflow/api.go:186-221, 254-271 @ v1.32.0`).
+5. WHEN a request carrying `completion_callbacks` and a `request_id` names an update the
+   run has sent to a worker or accepted, THE attached callbacks SHALL stay outside D6;
+   they belong to D5 with the rest of update callbacks. `1.32.0` attaches them in stock
+   configuration, because only their registration is gated
+   (`mutable_state_impl.go:3355-3372`): callbacks for a sent update wait for its
+   acceptance, and each request then gets a `WorkflowExecutionOptionsUpdated` event
+   carrying `workflow_update_options` (`update.go:384-499`,
+   `updateworkflow/api.go:168-177 @ v1.32.0`). Tokeira writes no such event. Its
+   `WorkflowExecutionUpdateAccepted` event does not keep the callbacks either: the
+   `accepted_request` carries the update id, name and input, with no `request_id`,
+   `completion_callbacks` or `links`
+   (`crates/tokeira-edge/src/translate/history_serializer.rs`, the accepted arm), where
+   `1.32.0` records the request as it was admitted (`update.go:635-647`).
 
 ### Requirement 8: Eager activity execution, stock posture
 
@@ -504,20 +518,27 @@ the same order, so that pause is stock-compatible.
    return `UNIMPLEMENTED` `"workflow pause is not enabled for namespace: <ns>"` before
    validating any request field or resolving the workflow
    (`workflow_handler.go:7547-7556 @ v1.32.0`;
-   `tests/pause_workflow_execution_test.go:1129-1143`). Only the checks every call
+   `tests/pause_workflow_execution_test.go:1129-1145`). Only the checks every call
    passes first, authorization and namespace validation, come before the gate, as
    `1.32.0`'s interceptor chain runs before its handler
    (`common/rpc/interceptor/namespace_validator.go:202-219 @ v1.32.0`).
 2. WHEN `UnpauseWorkflowExecution` is called, THE edge SHALL reject `reason`,
    `request_id`, and `identity` longer than 1000 bytes with `INVALID_ARGUMENT`
    `"reason is too long."`, `"request id is too long."`, `"identity is too long."`, in
-   that order, before resolving the workflow (`:7583-7595`;
-   `tests/pause_workflow_execution_test.go:1150-1175`). Unpause has no gate.
+   that order, before resolving the workflow: the lengths at `:7581-7590`, then the
+   namespace id at `:7592-7595` (`tests/pause_workflow_execution_test.go:1152-1205`).
+   Unpause has no gate.
 3. WHEN `PauseWorkflowExecution` is called with the gate on, THE same length
    validation, in the same order, SHALL apply after the gate and before the workflow
    resolves (`service/history/api/pauseworkflow/api.go:34-36, 99-111 @ v1.32.0`).
 4. THE key `frontend.WorkflowPauseEnabled` SHALL be `Wired` in the Override_Bridge and
    consulted by an edge gate whose production default is `false`.
+5. WHEN either call names no workflow id and passes the gate and the lengths, THE edge
+   SHALL return `INVALID_ARGUMENT` `"Can't load workflow execution.  WorkflowId not set."`,
+   two spaces included. Neither call checks the workflow id itself in `1.32.0`; the
+   workflow lease refuses the empty id (`pauseworkflow/api.go:34-45`,
+   `unpauseworkflow/api.go:34-45`,
+   `service/history/workflow/cache/cache.go:188-190, 442-449 @ v1.32.0`).
 
 ### Requirement 11: Pause behaviour outside this campaign
 
@@ -530,8 +551,8 @@ order.
 1. THE campaign's claim for workflow pause SHALL be the stock refusal and the
    validation order of Requirement 10 (tasks 2.1–2.2), and nothing more. Production
    keeps `frontend.WorkflowPauseEnabled` off, as `1.31.0` and `1.32.0` do by default
-   (`common/dynamicconfig/constants.go:3634-3637 @ v1.32.0`;
-   `constants.go:3229-3232 @ v1.31.0`); only the conformance harness can turn it on,
+   (`common/dynamicconfig/constants.go:3634-3638 @ v1.32.0`;
+   `constants.go:3229-3233 @ v1.31.0`); only the conformance harness can turn it on,
    and pause is refused while it is off.
 2. THE `1.32.0` pause behaviour beyond `1.31.0`'s SHALL stay outside the claim:
    - the 17 tests that `tests/pause_workflow_execution_test.go` has at `1.32.0`
@@ -648,7 +669,14 @@ state size described as `1.32.0` describes them.
    deterministic approximation of the stored state (`scheduler.go:745`;
    `tests/schedule_test.go:2861-2903`).
 5. WHEN a scheduled run continues-as-new or is reset, THE schedule SHALL track the
-   successor run for overlap and completion (`tests/schedule_workflow_pause_interaction_test.go:432-578`).
+   successor run for overlap and completion. The V1 scheduler watches a started
+   workflow by its id and first execution run id, so it follows the latest run of the
+   chain, and a continue-as-new hands it the new run
+   (`service/worker/scheduler/workflow.go:1609, 1636`,
+   `activities.go:143-147, 354-358 @ v1.32.0`). The CHASM leaves check that a buffered
+   schedule drains as continued-as-new runs complete, and that completing a reset run
+   completes the original action (`tests/schedule_test.go:443, 1549-1672, 2536, 2566,
+   2605-2612, 2733, 2778-2785`).
 
 ### Requirement 16: Reset linkage and chain reapply
 

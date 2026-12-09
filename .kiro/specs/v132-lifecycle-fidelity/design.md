@@ -135,8 +135,8 @@ the start leg did not start a run; a second abort maps to `ABORTED`
 `ExecuteMultiOperationResponse` say which way the start leg resolved, through
 `started` and `update_already_completed`, and `multi_operation_response_to_proto`
 builds the leg `1.32.0` builds for each. A started run names itself as the chain head
-and links its start (`startworkflow/api.go:543-549`). An update applied to the running
-run, by start dedup, an update id already on the run, or `USE_EXISTING`, returns
+and links its start (`startworkflow/api.go:226-232, 543-549`). An update applied to the
+running run, by start dedup, an update id already on the run, or `USE_EXISTING`, returns
 `started = false`, `status = RUNNING`, `Link = StartedEventRef(run)`, and an empty
 `first_execution_run_id` (`multioperation/api.go:207-223, 333-339`). An update that
 had already completed returns `started = false`, the run's status, the stored outcome,
@@ -186,6 +186,13 @@ unconditionally (`describeworkflow/api.go:254-259`).
   every other leg refuses before conflict resolution acts, because `1.32.0` applies the
   update to the new run in `prepareNewWorkflow`, before the start meets an existing run
   (`startworkflow/api.go:254-271`, `multioperation/api.go:235-283 @ v1.32.0`).
+- Callbacks attached to an update the run has sent or accepted are outside D6 and
+  belong to D5 (Req 7.5). `1.32.0` attaches them in stock configuration and writes a
+  `WorkflowExecutionOptionsUpdated` event for each request (`update.go:384-499`,
+  `updateworkflow/api.go:168-177 @ v1.32.0`). Tokeira writes none, and its accepted
+  event's `accepted_request` keeps no `request_id`, `completion_callbacks` or `links`
+  (`history_serializer.rs`, the accepted arm), where `1.32.0` records the request as it
+  was admitted (`update.go:635-647`).
 
 **A7. Eager guards (Req 8).** The kernel's workflow-task completion decides which
 activities start inline. It takes a `ScheduleActivity` that requests eager execution
@@ -205,9 +212,12 @@ becomes `truncate_utf8(msg, 4000 − suffix.len()) + "... <truncated>"`, both in
 `grpc-message` and in the `google.rpc.Status` that `grpc-status-details-bin` carries;
 the code, each detail, and other metadata stay as they were. `1.32.0` truncates the
 message of the one status proto that also carries the details, so a client that reads
-the details sees the truncated message too. Details that do not decode as a status
-pass through untouched. The result has at most 4000 bytes and never splits a code
-point (`common/util/strings.go:9-20`,
+the details sees the truncated message too. Details pass through untouched unless they
+are exactly a status, that is, unless decoding and re-encoding them gives back the same
+bytes: decoding skips every field the status does not declare, so rewriting other
+bytes would drop what they carry, where `1.32.0` keeps every field but the message.
+The result has at most 4000 bytes and never splits a code point
+(`common/util/strings.go:9-20`,
 `common/rpc/interceptor/service_error_interceptor.go:54-63 @ v1.32.0`).
 
 ### Phase B — workflow pause
@@ -225,9 +235,12 @@ id and identity, in that order, before loading the workflow
 gate and checks the same three lengths in the frontend
 (`workflow_handler.go:7574-7595`). Tokeira's `EdgeInterceptors::begin` plays the
 interceptor chain's part, so the edge handlers run: interceptors → gate (pause only)
-→ reason → request id → identity → workflow id → workflow. The proto translation
-does no validation of its own, so nothing about the workflow is examined for a call
-the gate refuses.
+→ reason → request id → identity → workflow id → workflow. An empty workflow id gets
+the refusal of `1.32.0`'s workflow lease, `INVALID_ARGUMENT`
+`"Can't load workflow execution.  WorkflowId not set."`
+(`service/history/workflow/cache/cache.go:188-190, 442-449 @ v1.32.0`; Req 10.5).
+The proto translation does no validation of its own, so nothing about the workflow is
+examined for a call the gate refuses.
 
 **B2. Outside this campaign (Req 11).** Phase B ends at B1. It adds no describe
 projection and no paused-workflow behaviour, and drives neither schedule
@@ -510,6 +523,7 @@ id, in which case none are.
 | Callbacks without request id | `UpdateCallbacksWithoutRequestId` (kernel `Reject::UpdateCallbacksWithoutRequestId`) | `INVALID_ARGUMENT` `"invalid *update.Request: request_id is required when completion_callbacks are set"`; on update-with-start, the update leg |
 | Pause with gate off | `EdgeError::Unimplemented` | `UNIMPLEMENTED` `"workflow pause is not enabled for namespace: <ns>"` |
 | Pause/unpause field too long | `EdgeError::BadRequest` | `INVALID_ARGUMENT` `"reason is too long."` / `"request id is too long."` / `"identity is too long."` |
+| Pause/unpause without a workflow id | `EdgeError::BadRequest` | `INVALID_ARGUMENT` `"Can't load workflow execution.  WorkflowId not set."` |
 | Schedule request id too long | same | `INVALID_ARGUMENT` `"RequestId length exceeds limit."` |
 | Schedule payload over blob limit | same | `INVALID_ARGUMENT` per `CheckEventBlobSizeLimit` |
 | Invalid schedule duration | same | `INVALID_ARGUMENT` `"Invalid schedule spec: interval is not a valid duration: …"` / `"… phase …"` |
@@ -544,4 +558,6 @@ Each phase is one Codex slice on `compat/temporal-1.32`, in this order:
    visibility schedule suites.
 4. **Phase D + E** (reset; registry, ledger, kept-clean re-runs).
 
-Phase A carries the one kernel change; the others are runtime and edge only.
+The kernel changes in Phase A, which adds the continue-as-new backoff envelope, and in
+Phase B, which adds the pure lifetime function beside it and the update callback check
+after the update limits (A6). Everything else is runtime and edge only.

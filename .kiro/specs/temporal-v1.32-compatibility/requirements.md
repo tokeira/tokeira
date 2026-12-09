@@ -160,8 +160,10 @@ Sanctioned exceptions (Target_Release itself returns these, so Tokeira does too)
   `temporal/api/` plus the top-level `nexusannotations/v1/options.proto`.
 - **Behaviour (authoritative):** Reference_Fork at tag `v1.32.0`; release notes at
   `github.com/temporalio/temporal/releases/tag/v1.32.0` for maturity labels only.
-- **Pins:** `crates/tokeira-build-info/src/pinned.rs:17-18`; the tracked-ahead note at
-  `:11-15`; consumers in `crates/tokeira-build-info/build.rs:278-311`,
+- **Pins:** `crates/tokeira-build-info/src/pinned.rs:18, 20, 26`
+  (`TEMPORAL_PROTO_VERSION`, `TEMPORAL_SERVER_COMPAT`, `TEMPORAL_SERVER_TARGET`); the
+  note at `:11-15` that the vendored surface is no longer tracked ahead; consumers in
+  `crates/tokeira-build-info/build.rs:56-61, 278-311`,
   `crates/tokeira-engine/src/lib.rs` (version-string test),
   `crates/tokeira-edge/src/http_api/policy.rs`, `crates/tokeira-edge/src/lib.rs`.
 - **Pin governance:** the Dagger CI module: `.dagger/modules/ci/ci.dang` declares the

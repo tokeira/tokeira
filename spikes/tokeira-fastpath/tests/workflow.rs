@@ -89,8 +89,9 @@ struct Stack {
 
 impl Stack {
     async fn open(log: &Arc<MemoryLog>, now: i64) -> Self {
+        // One log: these tests count its segments.
         let (store, _) = DurableNodeStore::open(
-            log.clone(),
+            vec![log.clone() as Arc<dyn tokeira_fastpath::Log>],
             Arc::new(FaultPlan::none()),
             StoreConfig::default(),
         )

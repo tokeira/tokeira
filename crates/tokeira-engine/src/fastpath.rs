@@ -2,7 +2,7 @@
 //!
 //! With the `fastpath` feature built in and `TOKEIRA_FASTPATH_NAMESPACES` set, the
 //! named namespaces' workflows run on `tokeira-fastpath` — CHASM components held in
-//! memory, made durable by one shared log — and every other namespace runs on the
+//! memory, made durable by shared logs — and every other namespace runs on the
 //! existing runtime exactly as before. The edge does not change: it is handed a
 //! routing [`WorkflowRuntimeApi`] and a routing [`RunRepository`] in place of the
 //! ones it would otherwise get, and both send a call to the fast path only when the
@@ -18,7 +18,8 @@
 //! | `TOKEIRA_FASTPATH_LOG` | `memory` (default) or `dsql`. |
 //! | `TOKEIRA_FASTPATH_DSQL_ENDPOINT` | The log's cluster; defaults to the engine's own DSQL endpoint. |
 //! | `TOKEIRA_FASTPATH_DSQL_REGION` | The cluster's region; defaults to `AWS_REGION`. |
-//! | `TOKEIRA_FASTPATH_LOG_ID` | The log's name within the table; defaults to `tokeirad`. |
+//! | `TOKEIRA_FASTPATH_LOGS` | How many logs the store holds; defaults to 4. Fixed when the store's logs are first written: a store opened with another count refuses to start (`tokeira_fastpath::layout`). |
+//! | `TOKEIRA_FASTPATH_LOG_ID` | The store's name within the table; defaults to `tokeirad`. Its logs are `<name>.0` to `<name>.<n-1>`. |
 //! | `TOKEIRA_FASTPATH_FAULT` | A fault point, `<point>:<n>` (see `tokeira_fastpath::fault`). |
 //! | `TOKEIRA_FASTPATH_VISIBILITY` | `on` (default), `single` or `off`. On, a pass's small images share DSQL transactions; `single` applies each in its own, as the projector does. Off, fast-path runs never reach list, count or scan. `single` and `off` exist only so a measurement can compare the same engine's writes. |
 
@@ -44,6 +45,10 @@ const LOG: &str = "TOKEIRA_FASTPATH_LOG";
 const DSQL_ENDPOINT: &str = "TOKEIRA_FASTPATH_DSQL_ENDPOINT";
 const DSQL_REGION: &str = "TOKEIRA_FASTPATH_DSQL_REGION";
 const LOG_ID: &str = "TOKEIRA_FASTPATH_LOG_ID";
+const LOGS: &str = "TOKEIRA_FASTPATH_LOGS";
+/// Four logs: each has one append in flight, and the spike's README (*Several
+/// logs*) gives the reasons for four.
+const DEFAULT_LOGS: usize = 4;
 const VISIBILITY: &str = "TOKEIRA_FASTPATH_VISIBILITY";
 /// `TOKEIRA_FASTPATH_NAMESPACES`'s value for every namespace but the system one.
 const EVERY_NAMESPACE: &str = "*";
@@ -139,7 +144,7 @@ pub(crate) async fn open(
         }
         NamespaceSelection::Only(selected)
     };
-    let log = open_log(engine_dsql_endpoint).await?;
+    let logs = open_logs(engine_dsql_endpoint).await?;
     let faults = Arc::new(FaultPlan::from_env().context("parse TOKEIRA_FASTPATH_FAULT")?);
     let mut config = FastPathConfig::new(Vec::new());
     config.namespaces = selection;
@@ -147,10 +152,12 @@ pub(crate) async fn open(
     config.namespace_names = Some(namespace_names);
     config.nexus = nexus;
     config.visibility = visibility_mode(visibility)?;
-    let (fast, report) = FastPath::open(log, faults, config, waits).await?;
+    let (fast, report) = FastPath::open(logs, faults, config, waits).await?;
     tracing::info!(
         namespaces = ?names,
+        logs = report.logs,
         replayed_segments = report.segments,
+        replayed_claims = report.claims,
         replayed_records = report.records,
         replay_millis = report.millis,
         "fast path open"
@@ -231,9 +238,20 @@ fn visibility_mode(mut visibility: VisibilityConfig) -> Result<Option<Visibility
     }
 }
 
-async fn open_log(engine_dsql_endpoint: Option<&str>) -> Result<Arc<dyn Log>> {
+/// The store's logs, in their fixed order: `TOKEIRA_FASTPATH_LOGS` of them, in
+/// memory or on DSQL.
+async fn open_logs(engine_dsql_endpoint: Option<&str>) -> Result<Vec<Arc<dyn Log>>> {
+    let count = match std::env::var(LOGS).as_deref() {
+        Err(_) | Ok("") => DEFAULT_LOGS,
+        Ok(value) => match value.parse::<usize>() {
+            Ok(count) if count > 0 => count,
+            _ => bail!("{LOGS}={value}: expected a whole number of logs, 1 or more"),
+        },
+    };
     match std::env::var(LOG).as_deref() {
-        Err(_) | Ok("") | Ok("memory") => Ok(Arc::new(MemoryLog::new())),
+        Err(_) | Ok("") | Ok("memory") => Ok((0..count)
+            .map(|_| Arc::new(MemoryLog::new()) as Arc<dyn Log>)
+            .collect()),
         Ok("dsql") => {
             let endpoint = match std::env::var(DSQL_ENDPOINT) {
                 Ok(endpoint) => endpoint,
@@ -244,10 +262,23 @@ async fn open_log(engine_dsql_endpoint: Option<&str>) -> Result<Arc<dyn Log>> {
             let region = std::env::var(DSQL_REGION)
                 .or_else(|_| std::env::var("AWS_REGION"))
                 .with_context(|| format!("{LOG}=dsql needs {DSQL_REGION} or AWS_REGION"))?;
-            let log_id = std::env::var(LOG_ID).unwrap_or_else(|_| "tokeirad".to_owned());
-            let log = tokeira_fastpath::dsql::DsqlLog::new(&endpoint, &region, &log_id)?;
-            log.create_table().await?;
-            Ok(Arc::new(log))
+            let name = std::env::var(LOG_ID).unwrap_or_else(|_| "tokeirad".to_owned());
+            // Every count names its logs the same way, so a store opened with a
+            // different count finds its old logs and refuses them, rather than
+            // starting empty beside them.
+            let mut logs: Vec<Arc<dyn Log>> = Vec::with_capacity(count);
+            for index in 0..count {
+                let log = tokeira_fastpath::dsql::DsqlLog::new(
+                    &endpoint,
+                    &region,
+                    &format!("{name}.{index}"),
+                )?;
+                if index == 0 {
+                    log.create_table().await?;
+                }
+                logs.push(Arc::new(log));
+            }
+            Ok(logs)
         }
         Ok(other) => bail!("{LOG}={other}: expected `memory` or `dsql`"),
     }

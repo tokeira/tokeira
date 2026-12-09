@@ -3,7 +3,7 @@ name = "tokeira-fastpath"
 # Spike: a CHASM node store whose state lives in memory and whose
 # every transition is made durable by one shared insert into an Aurora DSQL log
 # table. Reads never touch the store; replay at start rebuilds the memory.
-description = "Spike: a durable in-memory CHASM node store over one Aurora DSQL log"
+description = "Spike: a durable in-memory CHASM node store over Aurora DSQL logs"
 version.workspace = true
 rust-version.workspace = true
 edition.workspace = true

@@ -91,6 +91,9 @@ pub struct Stats {
     pub segments: AtomicU64,
     /// Segment bytes written.
     pub bytes: AtomicU64,
+    /// Claim segments written at open, one per log of a store of several. Their
+    /// appends count in `appends`; they are not batches.
+    pub claims: AtomicU64,
     /// Records per durable batch.
     pub batch_records: Histogram,
     /// Microseconds from a batch's first append to its known commit.
@@ -118,6 +121,8 @@ pub struct StatsSnapshot {
     pub segments: u64,
     /// Segment bytes written.
     pub bytes: u64,
+    /// Claim segments written at open.
+    pub claims: u64,
     /// Records per batch: p50 and p99 bucket bounds.
     pub batch_records_p50: Option<u64>,
     /// Records per batch, p99.
@@ -167,6 +172,7 @@ impl Stats {
             records: load(&self.records),
             segments: load(&self.segments),
             bytes: load(&self.bytes),
+            claims: load(&self.claims),
             batch_records_p50: self.batch_records.quantile_upper_bound(0.5),
             batch_records_p99: self.batch_records.quantile_upper_bound(0.99),
             append_micros_p50: self.append_micros.quantile_upper_bound(0.5),

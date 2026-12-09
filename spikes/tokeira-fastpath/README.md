@@ -12,7 +12,10 @@ every stage 1 operation on it over gRPC. Against Aurora DSQL on AWS, both
 backends were measured at stepped rates, the fast path was crashed at every
 fault point through the server, and it sat idle for an hour with a worker
 connected (*Measurements against DSQL*, then *Findings*). Not done: the
-conformance subset, and stages 2 and 3.
+conformance subset, and stages 2 and 3. Since those measurements, the store
+spreads its runs over several logs and applies each batch while the next one
+appends (*Several logs*). That is tested over in-memory logs but not yet
+measured against DSQL.
 
 ## Shape
 
@@ -31,7 +34,7 @@ workflow component (the pure kernel inside)                workflow.rs
         ▼
 CHASM engine ──► DurableNodeStore
                        ├─ InMemoryChasmNodeStore   every read
-                       └─ log writer ──► DSQL log table   one insert per batch
+                       └─ a writer per log ──► DSQL log table   one insert per batch
 ```
 
 The CHASM engine is unchanged; the store is a `ChasmNodeRepository` it is handed
@@ -1014,12 +1017,13 @@ latency ran away. Which gives way first, the writer's lengthening cycle or the
 engine's reading of its busiest connections, was not separated; at 6,400 on 32
 cores the writer wrote 43,500 records a second, 3% short of the rate offered.
 
-Going further needs both: more than one append stream (several appends in
-flight, or several logs, each with its own writer, over a share of the runs),
-so a durable step stops lengthening with load, and the edge's h2 fix, so a
-busy engine slows its clients instead of dropping them (h2 0.4.21, under
-*More cores*; these runs used 0.4.16). Fewer bytes a record
-would shorten appends in proportion. None was tried.
+Going further needs both: more than one append stream, so a durable step stops
+lengthening with load, and the edge's h2 fix, so a busy engine slows its
+clients instead of dropping them (h2 0.4.21, under *More cores*; these runs used
+0.4.16). Fewer bytes a record would shorten appends in proportion. Since these
+runs, the store spreads its runs over several logs, each with its own writer,
+and applies each batch while the next one appends (*Several logs*). That is
+built and tested over in-memory logs, but these figures are all from one log.
 
 **DSQL per workflow.** Over the whole eight-core ladder, the cluster counted
 6.4 KB and 0.312 write DPU a workflow, as on Graviton3. Bytes, not
@@ -1033,13 +1037,13 @@ over the ladder and 0.009 at 5,600, against 0.09 on four Graviton3 cores. At
 
 | Claim | Result | Evidence |
 |---|---|---|
-| 1. Durable | Held | Over the in-memory log, a kill at every fault point for generated workloads, then replay, reaches the uninterrupted state (`tests/durable.rs`). Through the server on DSQL, a kill at each of the four fault points under 2,000 stage 1 workflows, then replay by a second process: every workflow finished correctly. |
+| 1. Durable | Held | Over in-memory logs, one or four, a kill at every fault point for generated workloads, then replay, reaches the uninterrupted state (`tests/durable.rs`). Through the server on DSQL, a kill at each of the four fault points under 2,000 stage 1 workflows, then replay by a second process: every workflow finished correctly. |
 | 2. Conformant | Not held | The functional corpus's in-scope suites ran on both paths. Each fast-path failure that is not a refusal of an out-of-scope feature is one of the open deviations. Beside the corpus: the SDK worker completes every stage 1 operation; the one-activity and stage 1 histories match v1.31.0's event for event; the Temporal CLI reads them back; the SDK's queries-and-updates check passes on both paths with matching histories; out-of-scope calls are refused (`Unimplemented`, `Unsupported`), and a refused transition commits nothing. Four deviations remain open, listed under *Conformance with v1.31.0*. |
 | 3. One write per batch | Held | At every rate, appends, statements and round trips were the same number: one `INSERT` per batch. No read on the hot path: no resolution read in any run, the only read being replay's at start. The cluster's transactions tracked the appends. Idle: an hour with a worker connected made no store operation. Visibility is written outside the log (*Visibility*), in transactions that many runs share: a short workflow's images cost about 0.12 DPU (*Visibility on DSQL*). |
 | 4. Faster per step | Held | The fast path's durable step averaged 10.8 to 12.5 ms at every rate up to 500, waiting for the append in flight included. The existing backend's successful commit averaged 21.3 to 31.4 ms. A workflow's durable writes: 7 records in 7 or fewer appends, against 12 commits and 2 conflicts. Same machine, same cluster. |
 | 5. A known ceiling | Held | The fast path: about 600 workflows a second on a c7g.medium (1 Graviton vCPU, 2 GiB), limited by CPU; the log was not the limit. Past it, nothing refuses work, and latency grows without bound. With the existing storage on DSQL as well, that engine's own background work lowers it to about 500, and the visibility writer's few points of the core to between 400 and 500. With `tokeirad`'s default connection pool, the writer kept lists current at every rate the engine held (*Visibility on DSQL*). More cores raise it, still limited by CPU: on Graviton3 cores, about 565 a second on one, 1,000 to 1,100 on two and 1,800 to 1,900 on four, with CPU per workflow rising from 1.75 to 2.10 ms; on four cores the shared writer kept lists current at 1,600 (*More cores*). On Graviton5 cores, CPU per workflow halves, and 8, 16 and 32 cores all stop at about 6,000 a second with no more than 7.4 cores busy: there the log's one writer carries 42,000 records (38 MB) a second in ever larger batches, each durable step waits 38 ms on an append, and past it the engine closed starter connections under h2 0.4.16 (*Graviton5 at 8, 16 and 32 cores*); under 0.4.21 it slows them instead (*More cores*). The existing backend: about 75 a second, limited by its DSQL connection pool. |
 | 6. Bounded memory | Held, as measured | 7.3 KiB per open run, from 5,000 held open (the existing backend: 9.9 KiB). Not bounded over time: closed runs stay in memory at about 6.3 KiB each, because eviction is outside the spike. |
-| 7. Fenced | Held | Over the in-memory log, a second process stops the first and no segment is written twice (`tests/durable.rs`). On DSQL, two engines on one log, both ways round: a newcomer that wrote behind a busy engine stopped, and an engine that woke on a log taken over stopped. The survivor ran on without error. |
+| 7. Fenced | Held | Over the in-memory log, a second process stops the first and no segment is written twice; over four, a newcomer's claims stop the older process at its next append to any log (`tests/durable.rs`). On DSQL, two engines on one log, both ways round: a newcomer that wrote behind a busy engine stopped, and an engine that woke on a log taken over stopped. The survivor ran on without error. |
 
 ### The ten findings
 
@@ -1195,13 +1199,13 @@ The stage 1 figures it uses:
 
 Two properties shape the estimate:
 
-- **The other workflow is in the same log.** v1.31.0 refuses commands aimed at
-  another namespace by default (`system.enableCrossNamespaceCommands` is false,
-  `common/dynamicconfig/constants.go` @ v1.31.0). The fast path takes whole
-  namespaces, so a child, or a workflow being signalled or cancelled, lives in
-  the same process and the same log. A side-effect task can then write both
-  runs' records in one batch: one `INSERT`, and both changes commit together.
-  This holds while a namespace lives on one log.
+- **The other workflow is in the same process.** v1.31.0 refuses commands
+  aimed at another namespace by default (`system.enableCrossNamespaceCommands`
+  is false, `common/dynamicconfig/constants.go` @ v1.31.0). The fast path takes
+  whole namespaces, so a child, or a workflow being signalled or cancelled,
+  lives in the same process, though often on another log (*Several logs*). The
+  work is two transitions, one on each run, as in v1.31.0 (*Work on other
+  runs*), so it costs no network hop, only a durable step on each side.
 - **A run takes about one change per durable step.** A change holds its run's
   lock until its record is durable and applied (*The write path*), so one run
   absorbs about 80 changes a second at 12 ms a step. Many workflows signalling
@@ -1210,7 +1214,7 @@ Two properties shape the estimate:
 | Feature | Extra records | Extra wait | Where the cost goes |
 |---|---|---|---|
 | Speculative workflow tasks | a rejected update: none; an accepted one: one, where a workflow task usually takes two | none: the task leaves before anything is written | less than today; needs an exception to R1 |
-| Signal or cancel another workflow | two, one on each run, in one batch, then each side's workflow task | one step | signal payloads, rewritten by every later record of the target |
+| Signal or cancel another workflow | two, one on each run, then each side's workflow task | one step | signal payloads, rewritten by every later record of the target |
 | Child workflows | the child's own (about seven for a one-activity child), and about four on the parent: two more than an activity | one step to start, one to report completion | the parent's history, which grows with its children |
 | Completion callbacks | one per delivery attempt, on the closed run | the HTTP call, on the waiting caller's path | closed runs stay in memory until delivered |
 | Nexus operations | one or two on the caller (started, completed), and one per failed attempt | an outbound call per operation, then a callback | network calls, retries and HTTP work in a process already bound by CPU |
@@ -1257,8 +1261,8 @@ the fast path's model. The cost is elsewhere:
   (R6);
 - a closed run cannot leave memory until its callbacks are delivered;
 - Nexus mostly crosses namespaces, so the handler is often on the existing
-  backend or another log, and the result comes back by HTTP callback. Only
-  when both namespaces share the log could the round trip stay in the process.
+  backend or another process, and the result comes back by HTTP callback.
+  Only when both namespaces share the process could the round trip stay in it.
 
 In order of cost: speculative workflow tasks are a gain, signal and cancel are
 cheap, child workflows are moderate and need records of new events only before
@@ -1603,26 +1607,97 @@ nodes; it needs no clock, randomness or registry, only the state the earlier
 records built, so replay is deterministic by construction.
 
 Each mutating call takes the lock of its execution (and of the pointer, for a
-start or delete), checks its fences against memory, submits its record, waits
-until the record is durable and applied, and returns. Holding the lock until
-apply means every record in the log applies cleanly, in order, on replay too.
+start or delete), checks its fences against memory, submits its record to its
+workflow's log, waits until the record is durable and applied, and returns.
+Holding the lock until apply means every record in a log applies cleanly, in
+order, on replay too.
 
-The writer keeps one append in flight. When none is, it takes every record
-waiting, up to 8 MiB, and appends it as one batch: records framed (length,
-postcard), cut into segments of at most 960 KiB, inserted in one statement.
-Then, in order: durable, apply to memory, reply. An append error is resolved by
-reading the segments back: all present and equal means committed; none present
-means not, and it appends again; anything else means another process holds the
-log, and the store stops.
+Each log's writer keeps one append in flight. When none is, it takes every
+record waiting, up to 8 MiB, and appends it as one batch: records framed
+(length, postcard), cut into segments of at most 960 KiB, inserted in one
+statement. Once the batch is durable, an applier applies it to memory and
+replies while the writer appends the next batch (*Several logs*). An append
+error is resolved by reading the segments back: all present and equal means
+committed; none present means not, and it appends again; anything else means
+another process holds the logs, and the store stops, on every log.
 
 | Rule | Where it holds |
 |---|---|
-| R1 nothing leaves before it is durable | the writer replies only after commit; the engine dispatches and arms timers only after the repository call returns |
-| R2 only durable records apply, in log order | `writer.rs` |
-| R3 one apply path | `record::apply`, used by the writer and by replay |
+| R1 nothing leaves before it is durable | the applier replies only after commit; the engine dispatches and arms timers only after the repository call returns |
+| R2 only durable records apply, in log order | `writer.rs`: one applier at a time per log, each after the last |
+| R3 one apply path | `record::apply`, used by the appliers and by replay |
 | R4 records carry every varying input | records are the engine's computed nodes |
-| R5 unknown outcomes are read | `Writer::committed` |
-| R6 no hot-path reads | reads go to memory; the log is read only by replay and R5 |
+| R5 unknown outcomes are read | `writer::committed`, for batches and claims |
+| R6 no hot-path reads | reads go to memory; the logs are read only by replay, a claim's retry, and R5 |
+
+## Several logs
+
+One log has one append in flight, so a store of one log has one append stream.
+On the Graviton5 ladder that stream was never idle: it carried the rising rate
+in ever larger batches, and each durable step waited longer, 38 ms at 6,000
+workflows a second (*Graviton5 at 8, 16 and 32 cores*). More cores did not
+shorten it. So the store now spreads its runs over several logs, and each log's
+writer overlaps its own work with its next append. `src/layout.rs` and
+`src/writer.rs` carry the reasoning in full.
+
+**Routing.** A record goes to log Fingerprint32(namespace id + `_` + workflow
+id) mod *n*. That is the key and the hash v1.31.0 uses to place a workflow on a
+history shard (`WorkflowIDToHistoryShard`, `common/util.go` @ v1.31.0). Every
+run of a workflow id, and its current-run pointer, share one log, so every fence
+and every shared write is checked against state in its own log. The backfill
+marker names no workflow and goes to log 0. Work on another run, such as a
+child's start or a signal, is already two transitions on two runs, each
+idempotent, as in v1.31.0, so runs on different logs need nothing new. The
+backend tests run on four logs with the parent, its child and the run it
+signals on different logs.
+
+**Each log keeps the one-log protocol.** Its own writer and connection, dense
+segment numbers from 1, the primary-key fence, R5's read-back and replay in
+order, all unchanged. Replay reads the logs side by side into one memory: they
+touch disjoint executions, so any interleaving builds the same state. After a
+crash each log ends where its own last commit did, and that is still a state
+the store passed through. Memory holds only durable records, and nothing leaves
+before its record is durable, so a record in one log that depends on one in
+another was submitted only after the other was durable.
+
+**The claim.** A process that opens a store of several logs appends a claim
+segment to each log before writing anything else. The claim does two jobs:
+
+- It names the log's place, log *i* of *n*. A store opened with a different
+  number of logs, or with its logs in another order, refuses to start instead
+  of sending workflows to the wrong log.
+- It takes each log's next number. The process before is refused at its next
+  append to any of the logs, and a process refused on one log stops all of
+  them. If that process appends first, the newcomer reads what it appended and
+  claims after it.
+
+A one-log store writes no claim and is exactly the store it was.
+
+**Applying alongside the next append.** A log's writer used to append a batch,
+apply it to memory, answer its callers, and only then start the next append.
+Now an applier task applies and answers each durable batch while the writer
+appends the next one. The writer hands a batch over only once the previous
+batch's applier has finished, so batches still apply in log order and memory
+is at most one batch behind the log. A write to an execution whose record is
+still applying waits on the execution's lock, so it joins a later batch than
+the record it follows.
+
+**Why four.** `tokeirad` opens four logs unless `TOKEIRA_FASTPATH_LOGS` says
+otherwise. The count is fixed once the logs are written.
+
+- **The model.** A model of the writer, fitted to the eight-core Graviton5
+  ladder, has an append costing about 7.6 ms plus 13 µs a record. It puts one
+  log's limit near 8,400 workflows a second, or about 10,900 with the applier.
+  With four logs and the applier, the durable step is about 14 ms at 6,000 a
+  second and under 20 ms at 16,000, about where 16 Graviton5 cores run out of
+  CPU. Eight logs buy little more and cost four more connections.
+- **Key ranges.** Four logs spread appends over four key ranges. One log's
+  ascending segment numbers put every append on one partition, the pattern
+  DSQL's guide advises against for write-heavy tables
+  ([primary keys](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-primary-keys.html)).
+- **The open assumption.** The model assumes that four logs appending at once
+  each take as long as one alone. DSQL publishes no figure for that, so it is
+  the first thing the next live run measures.
 
 ## The log table
 
@@ -1641,8 +1716,10 @@ is at most 960 KiB (Tokeira's part size) and a batch at most 8 MiB, so a batch i
 at most nine rows.
 
 The primary key is the fence: two processes on one log race for the same next
-segment, and the one refused stops. The table lives outside Tokeira's migrations;
-the store creates it if absent.
+segment, and the one refused stops all of its logs. A store's logs are rows of
+the same table under their own `log_id`: `tokeirad.0` to `tokeirad.3` by
+default (`TOKEIRA_FASTPATH_LOG_ID`, `TOKEIRA_FASTPATH_LOGS`). The table lives
+outside Tokeira's migrations; the store creates it if absent.
 
 ## Fault points
 
@@ -1650,6 +1727,8 @@ the store creates it if absent.
 writer reaches `<point>`: `before-append`, `after-append` (the append returned,
 the batch not yet taken as durable), `after-durable` (nothing applied) or
 `after-apply` (no waiter answered). Tests halt the store instead and replay.
+Arrivals count across all of a store's logs. With the applier, a batch's
+`after-durable` can come before the previous batch's `after-apply`.
 
 ## Tests
 
@@ -1657,15 +1736,22 @@ the batch not yet taken as durable), `after-durable` (nothing applied) or
 cargo nextest run -p tokeira-fastpath
 ```
 
-`tests/durable.rs` holds the store to its claims over the in-memory log: a kill
-at every fault point, for generated workloads, then replay and completion reach
-the uninterrupted state; replay is deterministic; a second process on the log
-stops the first and no segment is written twice; lost responses and failed
-appends resolve by reading; the hot path reads nothing and an idle store calls
-nothing. A unit test in `writer.rs` holds a stopped writer to answering every
-waiter, including one whose submission lands just after the stop. Before that
-fix, such a submission sat in the closed channel with its caller waiting and its
-execution locks held, and the kill-anywhere test hung about one run in fifty.
+`tests/durable.rs` holds the store to its claims over in-memory logs: a kill
+at every fault point, for generated workloads over one log or four, then replay
+and completion reach the uninterrupted state, with memory never more than one
+batch behind any log; replay is deterministic, and the logs replay the same in
+any interleaving; each record lands in its workflow's log; a second process on
+the log stops the first and no segment is written twice; over four logs, a
+newcomer's claims stop the older process at its next append to any log, and a
+claim the older process overtook reads on and claims after it; a store opened
+with fewer logs, more, or in another order refuses to start; lost responses,
+a claim's included, and failed appends resolve by reading; the hot path reads
+nothing and an idle store calls nothing. A unit test in `writer.rs` holds a
+stopped writer to answering every waiter, including one whose submission lands
+just after the stop; without that, such a submission sat in the closed channel
+with its caller waiting and its execution locks held, and the kill-anywhere
+test hung about one run in fifty. Another holds a writer to stopping when
+another log's writer stopped the store.
 Unit tests in `record.rs` hold a shared write to rebuilding its node exactly,
 for generated data, and to refusing a base memory does not hold.
 

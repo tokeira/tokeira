@@ -1096,15 +1096,16 @@ impl Drop for FastPath {
 }
 
 impl FastPath {
-    /// Replay `log`, rebuild the run index, timers and dispatch from what it
-    /// held, and start the sweeper. `waits` is the edge's history wait registry.
+    /// Replay `logs`, the store's logs in their fixed order, rebuild the run
+    /// index, timers and dispatch from what they held, and start the sweeper.
+    /// `waits` is the edge's history wait registry.
     pub async fn open(
-        log: Arc<dyn Log>,
+        logs: Vec<Arc<dyn Log>>,
         faults: Arc<FaultPlan>,
         config: FastPathConfig,
         waits: HistoryWaitRegistry,
     ) -> Result<(Arc<Self>, ReplayReport)> {
-        let (store, report) = DurableNodeStore::open(log, faults, config.store.clone()).await?;
+        let (store, report) = DurableNodeStore::open(logs, faults, config.store.clone()).await?;
         let store = Arc::new(store);
         let mut registry = Registry::builder();
         registry

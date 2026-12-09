@@ -163,7 +163,7 @@ async fn a_versioned_poll_is_refused_before_its_version_registers() {
     let (fast, _) = tokio::time::timeout(
         Duration::from_secs(5),
         FastPath::open(
-            Arc::new(MemoryLog::new()),
+            vec![Arc::new(MemoryLog::new())],
             Arc::new(FaultPlan::none()),
             FastPathConfig::new(vec![fast_namespace]),
             HistoryWaitRegistry::default(),

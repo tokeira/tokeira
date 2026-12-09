@@ -16,8 +16,9 @@ use time::{Duration, OffsetDateTime};
 use tokeira_chasm::ChasmNode;
 use tokeira_edge::{EdgeError, HistoryWaitRegistry, workflow_service::WorkflowRuntimeApi};
 use tokeira_fastpath::{
-    FaultPlan, MemoryLog,
+    FaultPlan, Log, MemoryLog,
     backend::{FastPath, FastPathConfig, NexusDeps},
+    layout::{Claim, log_for},
     record::{FrameDecoder, Record, RecordData, apply, encode_frame},
     route::{FastPathRuntime, RoutedRunRepository},
     visibility::{VisibilityConfig, VisibilityPass},
@@ -67,6 +68,30 @@ fn ids() -> (NamespaceId, WorkflowId, RunId, RunKey) {
     let run_id = RunId(tokeira_types::Uuid::from_u128(2));
     let run_key = RunKey::derive(namespace_id, &workflow_id, run_id);
     (namespace_id, workflow_id, run_id, run_key)
+}
+
+/// The logs each test's fast path writes: four, as a serving engine has by
+/// default, so the runs these tests start sit on different logs
+/// (`the_test_runs_sit_on_different_logs`).
+const LOGS: usize = 4;
+
+fn memory_logs() -> Vec<Arc<MemoryLog>> {
+    (0..LOGS).map(|_| Arc::new(MemoryLog::new())).collect()
+}
+
+fn dyn_logs(logs: &[Arc<MemoryLog>]) -> Vec<Arc<dyn Log>> {
+    logs.iter().map(|log| log.clone() as Arc<dyn Log>).collect()
+}
+
+// The parent, its child and the run it signals or cancels sit on different
+// logs, so a child's start and result, a signal or cancel to another run, and a
+// restart's replay all cross logs in the tests that use them.
+#[test]
+fn the_test_runs_sit_on_different_logs() {
+    let namespace = ids().0.0.to_string();
+    let log = |workflow_id: &str| log_for(&namespace, workflow_id, LOGS);
+    assert_ne!(log("fastpath-workflow"), log("fastpath-child"));
+    assert_ne!(log("fastpath-workflow"), log("fastpath-target"));
 }
 
 fn payloads(data: &str) -> Payloads {
@@ -143,7 +168,7 @@ async fn a_started_run_is_resolved_read_and_polled() {
     let (fast, _) = tokio::time::timeout(
         StdDuration::from_secs(5),
         FastPath::open(
-            Arc::new(MemoryLog::new()),
+            dyn_logs(&memory_logs()),
             Arc::new(FaultPlan::none()),
             FastPathConfig::new(vec![namespace_id]),
             HistoryWaitRegistry::default(),
@@ -526,17 +551,17 @@ async fn a_speculative_task_whose_completion_fails_clears_stickiness() {
 }
 
 async fn open_with(queries: BufferedQueryRegistry) -> Arc<FastPath> {
-    open_on(Arc::new(MemoryLog::new()), queries).await
+    open_on(memory_logs(), queries).await
 }
 
-async fn open_on(log: Arc<MemoryLog>, queries: BufferedQueryRegistry) -> Arc<FastPath> {
+async fn open_on(log: Vec<Arc<MemoryLog>>, queries: BufferedQueryRegistry) -> Arc<FastPath> {
     let (namespace_id, ..) = ids();
     let mut config = FastPathConfig::new(vec![namespace_id]);
     config.buffered_queries = queries;
     let (fast, _) = tokio::time::timeout(
         StdDuration::from_secs(5),
         FastPath::open(
-            log,
+            dyn_logs(&log),
             Arc::new(FaultPlan::none()),
             config,
             HistoryWaitRegistry::default(),
@@ -1289,7 +1314,7 @@ async fn speculative_tasks_count_their_metrics() {
     config.namespace_names = Some(Arc::new(TestNamespace));
     config.sweep_interval = StdDuration::from_millis(50);
     let (fast, _) = FastPath::open(
-        Arc::new(MemoryLog::new()),
+        dyn_logs(&memory_logs()),
         Arc::new(FaultPlan::none()),
         config,
         HistoryWaitRegistry::default(),
@@ -1437,7 +1462,7 @@ async fn update_with_start_admits_the_update_in_the_start() {
 
 #[tokio::test]
 async fn an_update_a_restart_lost_is_forgotten_at_open() {
-    let log = Arc::new(MemoryLog::new());
+    let log = memory_logs();
     let fast = open_on(log.clone(), BufferedQueryRegistry::default()).await;
     fast.start(start_request(OffsetDateTime::now_utc()))
         .await
@@ -2196,7 +2221,7 @@ async fn a_run_timeout_wakes_long_polls_and_ends_held_updates() {
     let (fast, _) = tokio::time::timeout(
         StdDuration::from_secs(5),
         FastPath::open(
-            Arc::new(MemoryLog::new()),
+            dyn_logs(&memory_logs()),
             Arc::new(FaultPlan::none()),
             FastPathConfig::new(vec![namespace_id]),
             waits.clone(),
@@ -2428,7 +2453,7 @@ async fn a_terminate_closes_the_run_and_ends_what_it_held() {
     let (fast, _) = tokio::time::timeout(
         StdDuration::from_secs(5),
         FastPath::open(
-            Arc::new(MemoryLog::new()),
+            dyn_logs(&memory_logs()),
             Arc::new(FaultPlan::none()),
             FastPathConfig::new(vec![namespace_id]),
             waits.clone(),
@@ -2784,7 +2809,7 @@ async fn open_watched() -> (Arc<FastPath>, HistoryWaitRegistry) {
     let (fast, _) = tokio::time::timeout(
         StdDuration::from_secs(5),
         FastPath::open(
-            Arc::new(MemoryLog::new()),
+            dyn_logs(&memory_logs()),
             Arc::new(FaultPlan::none()),
             FastPathConfig::new(vec![ids().0]),
             waits.clone(),
@@ -2970,7 +2995,7 @@ async fn a_child_that_would_terminate_a_running_workflow_is_refused() {
 // history grows.
 #[tokio::test]
 async fn a_restart_redoes_no_post_close_work_that_was_done() {
-    let log = Arc::new(MemoryLog::new());
+    let log = memory_logs();
     let fast = open_on(log.clone(), BufferedQueryRegistry::default()).await;
     let child = parent_and_child(&fast, ParentClosePolicy::Terminate).await;
     complete(&fast, vec![complete_workflow()]).await;
@@ -3065,14 +3090,14 @@ fn worker_endpoint_deps() -> NexusDeps {
     }
 }
 
-async fn open_nexus(log: Arc<MemoryLog>, nexus: NexusDeps) -> Arc<FastPath> {
+async fn open_nexus(log: Vec<Arc<MemoryLog>>, nexus: NexusDeps) -> Arc<FastPath> {
     let (namespace_id, ..) = ids();
     let mut config = FastPathConfig::new(vec![namespace_id]);
     config.nexus = nexus;
     let (fast, _) = tokio::time::timeout(
         StdDuration::from_secs(5),
         FastPath::open(
-            log,
+            dyn_logs(&log),
             Arc::new(FaultPlan::none()),
             config,
             HistoryWaitRegistry::default(),
@@ -3149,7 +3174,7 @@ async fn nexus_task(tasks: &NexusTaskBroker) -> NexusTaskRequest {
 async fn started_worker_operation() -> (Arc<FastPath>, NexusTaskBroker, PendingNexusOperation) {
     let deps = worker_endpoint_deps();
     let tasks = deps.tasks.clone();
-    let fast = open_nexus(Arc::new(MemoryLog::new()), deps).await;
+    let fast = open_nexus(memory_logs(), deps).await;
     fast.start(start_request(OffsetDateTime::now_utc()))
         .await
         .unwrap();
@@ -3189,7 +3214,7 @@ async fn started_worker_operation() -> (Arc<FastPath>, NexusTaskBroker, PendingN
 // as the existing runtime records it.
 #[tokio::test]
 async fn an_operation_on_an_unknown_endpoint_fails() {
-    let fast = open_nexus(Arc::new(MemoryLog::new()), NexusDeps::default()).await;
+    let fast = open_nexus(memory_logs(), NexusDeps::default()).await;
     fast.start(start_request(OffsetDateTime::now_utc()))
         .await
         .unwrap();
@@ -3301,7 +3326,7 @@ async fn a_cancel_reaches_the_worker_and_its_answer_is_recorded() {
 async fn an_unanswered_operation_times_out() {
     let deps = worker_endpoint_deps();
     let tasks = deps.tasks.clone();
-    let fast = open_nexus(Arc::new(MemoryLog::new()), deps).await;
+    let fast = open_nexus(memory_logs(), deps).await;
     fast.start(start_request(OffsetDateTime::now_utc()))
         .await
         .unwrap();
@@ -3368,7 +3393,7 @@ async fn callbacks(fast: &Arc<FastPath>) -> Vec<CompletionCallback> {
 async fn a_closed_runs_callback_is_delivered() {
     let completions = Completions::answering(Vec::new());
     let fast = open_nexus(
-        Arc::new(MemoryLog::new()),
+        memory_logs(),
         NexusDeps {
             completions: completions.clone(),
             ..NexusDeps::default()
@@ -3397,7 +3422,7 @@ async fn a_callback_that_fails_retryably_is_tried_again() {
         detail: "busy".into(),
     }]);
     let fast = open_nexus(
-        Arc::new(MemoryLog::new()),
+        memory_logs(),
         NexusDeps {
             completions: completions.clone(),
             completion_config: NexusCompletionRuntimeConfig {
@@ -3421,7 +3446,7 @@ async fn a_callback_that_fails_retryably_is_tried_again() {
 // open, from the log alone.
 #[tokio::test]
 async fn a_restart_delivers_a_callback_left_owed() {
-    let log = Arc::new(MemoryLog::new());
+    let log = memory_logs();
     let hung = Arc::new(Completions {
         hang: true,
         ..Completions::default()
@@ -3553,7 +3578,7 @@ fn two_attempts() -> RetryPolicy {
 
 async fn open_delivering(completions: Arc<Completions>) -> Arc<FastPath> {
     open_nexus(
-        Arc::new(MemoryLog::new()),
+        memory_logs(),
         NexusDeps {
             completions,
             ..NexusDeps::default()
@@ -3963,7 +3988,7 @@ async fn a_cron_child_waits_for_its_schedule() {
 /// A fast path whose runs' visibility goes to `store` through the sink the
 /// engine uses for the in-memory store. The writer's own loop waits an hour, so
 /// only a test's `write_visibility` calls write.
-async fn open_visible(log: Arc<MemoryLog>, store: &InMemoryVisibilityStore) -> Arc<FastPath> {
+async fn open_visible(log: Vec<Arc<MemoryLog>>, store: &InMemoryVisibilityStore) -> Arc<FastPath> {
     let (namespace_id, ..) = ids();
     // As the engine seeds every namespace: a workflow task's image carries the
     // predefined `BuildIds`, and the sink refuses an attribute it does not know.
@@ -3977,7 +4002,7 @@ async fn open_visible(log: Arc<MemoryLog>, store: &InMemoryVisibilityStore) -> A
     let (fast, _) = tokio::time::timeout(
         StdDuration::from_secs(5),
         FastPath::open(
-            log,
+            dyn_logs(&log),
             Arc::new(FaultPlan::none()),
             config,
             HistoryWaitRegistry::default(),
@@ -4033,7 +4058,7 @@ fn start_request_for(workflow: &str, run: u128, now: OffsetDateTime) -> StartReq
 #[tokio::test]
 async fn a_run_is_listed_open_and_then_closed() {
     let store = InMemoryVisibilityStore::default();
-    let fast = open_visible(Arc::new(MemoryLog::new()), &store).await;
+    let fast = open_visible(memory_logs(), &store).await;
     assert!(list(&store, None).await.is_empty());
     fast.start(start_request(OffsetDateTime::now_utc()))
         .await
@@ -4080,7 +4105,7 @@ async fn an_upserted_search_attribute_and_memo_are_found_by_a_query() {
         .register_attr(ids().0, "CustomKeyword".into(), SearchAttrType::Keyword)
         .await
         .unwrap();
-    let fast = open_visible(Arc::new(MemoryLog::new()), &store).await;
+    let fast = open_visible(memory_logs(), &store).await;
     fast.start(start_request(OffsetDateTime::now_utc()))
         .await
         .unwrap();
@@ -4116,7 +4141,7 @@ async fn an_upserted_search_attribute_and_memo_are_found_by_a_query() {
 #[tokio::test]
 async fn a_transition_that_changes_nothing_visible_is_not_written() {
     let store = InMemoryVisibilityStore::default();
-    let fast = open_visible(Arc::new(MemoryLog::new()), &store).await;
+    let fast = open_visible(memory_logs(), &store).await;
     fast.start(start_request(OffsetDateTime::now_utc()))
         .await
         .unwrap();
@@ -4132,7 +4157,7 @@ async fn a_transition_that_changes_nothing_visible_is_not_written() {
 // visibility change.
 #[tokio::test]
 async fn a_restart_writes_every_run_again() {
-    let log = Arc::new(MemoryLog::new());
+    let log = memory_logs();
     let lost = InMemoryVisibilityStore::default();
     let fast = open_visible(log.clone(), &lost).await;
     fast.start(start_request(OffsetDateTime::now_utc()))
@@ -4151,7 +4176,7 @@ async fn a_restart_writes_every_run_again() {
 #[tokio::test]
 async fn a_failed_apply_is_retried_without_holding_up_other_runs() {
     let store = InMemoryVisibilityStore::default();
-    let fast = open_visible(Arc::new(MemoryLog::new()), &store).await;
+    let fast = open_visible(memory_logs(), &store).await;
     let now = OffsetDateTime::now_utc();
     fast.start(start_request(now)).await.unwrap();
     assert!(matches!(
@@ -4312,13 +4337,20 @@ async fn run_sequential_activities(fast: &Arc<FastPath>, activities: usize) {
     assert_eq!(status(fast).await, ExecutionStatus::Completed);
 }
 
-fn log_records(log: &MemoryLog) -> Vec<Record> {
-    let mut decoder = FrameDecoder::default();
+/// Every log's records, one log after another, claims skipped. The logs hold
+/// disjoint runs, so this order applies like any other.
+fn log_records(logs: &[Arc<MemoryLog>]) -> Vec<Record> {
     let mut records = Vec::new();
-    for (_, segment) in log.snapshot() {
-        records.extend(decoder.push(&segment).unwrap());
+    for log in logs {
+        let mut decoder = FrameDecoder::default();
+        for (_, segment) in log.snapshot() {
+            if decoder.pending() == 0 && Claim::parse(&segment).is_some() {
+                continue;
+            }
+            records.extend(decoder.push(&segment).unwrap());
+        }
+        assert_eq!(decoder.pending(), 0);
     }
-    assert_eq!(decoder.pending(), 0);
     records
 }
 
@@ -4338,7 +4370,7 @@ async fn every_node(store: &dyn ChasmNodeRepository) -> Vec<(String, Vec<(Vec<u8
 // applying the log from the start rebuilds exactly the memory the run left.
 #[tokio::test]
 async fn records_carry_new_history_and_replay_rebuilds_memory() {
-    let log = Arc::new(MemoryLog::new());
+    let log = memory_logs();
     let fast = open_on(log.clone(), BufferedQueryRegistry::default()).await;
     run_sequential_activities(&fast, 5).await;
 
@@ -4389,7 +4421,7 @@ async fn records_carry_new_history_and_replay_rebuilds_memory() {
 async fn record_bytes_by_run_length() {
     let dump = std::env::var_os("FASTPATH_RECORD_DUMP").map(std::path::PathBuf::from);
     for activities in [1_usize, 5, 20] {
-        let log = Arc::new(MemoryLog::new());
+        let log = memory_logs();
         let fast = open_on(log.clone(), BufferedQueryRegistry::default()).await;
         run_sequential_activities(&fast, activities).await;
         let events = fast.history(ids().3, 0, usize::MAX).await.unwrap().len();

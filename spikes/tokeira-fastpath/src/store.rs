@@ -29,11 +29,18 @@
 //! it never saw.
 //!
 //! The locks are a fixed array of stripes, taken in ascending index order and
-//! never twice, so two writes can never wait on each other in a cycle.
+//! never twice, so two writes can never wait on each other in a cycle. The
+//! stripes are shared by all of the store's logs; two executions on different
+//! logs that share a stripe only wait for each other.
 //!
-//! [`DurableNodeStore::open`] replays the whole log into a fresh memory through
-//! the same [`apply`] the writer uses (rule R3), then starts the writer at the
-//! next segment number. There are no checkpoints.
+//! A store holds one log or several, and each record goes to the log its
+//! workflow id picks ([`crate::layout`]). [`DurableNodeStore::open`] replays
+//! every log into one fresh memory through the same [`apply`] the writers use
+//! (rule R3), the logs side by side, since they touch disjoint executions. For a
+//! store of several logs it then claims each log, and only then starts one
+//! writer per log at that log's next segment number. Nothing reads memory before
+//! `open` returns, so no read, the backfill marker's included, sees a store
+//! that some log has not replayed into yet. There are no checkpoints.
 
 use std::{
     collections::{HashMap, hash_map::DefaultHasher},
@@ -51,14 +58,18 @@ use tokeira_storage::{
     ChasmNodeRepository, CurrentExecution, CurrentExecutionCursor, CurrentRun, ExpectedVersion,
     InMemoryChasmNodeStore, NodePersistOutcome, NodeWrite,
 };
-use tokio::sync::{Mutex, OwnedMutexGuard, mpsc, oneshot};
+use tokio::{
+    sync::{Mutex, OwnedMutexGuard, mpsc, oneshot},
+    task::JoinSet,
+};
 
 use crate::{
     fault::FaultPlan,
+    layout::{Claim, MAX_BATCH_BYTES, claim_owner, log_of},
     log::Log,
     record::{FrameDecoder, Record, RecordWrite, apply, encode_frame},
     stats::{Stats, StatsSnapshot},
-    writer::{StopReason, StopState, Submission, Writer, WriterConfig},
+    writer::{StopReason, StopState, Submission, Writer, WriterConfig, append_resolved},
 };
 
 /// Lock stripes. Enough that unrelated executions rarely share one.
@@ -70,6 +81,11 @@ const QUEUE: usize = 65_536;
 /// Segments per replay read.
 const REPLAY_PAGE: usize = 256;
 
+/// Tries at claiming one log before `open` gives up. Each refused try means
+/// another process appended to the log since this one read it; this one reads
+/// on and tries again after it (see [`claim`]).
+const CLAIM_ATTEMPTS: usize = 16;
+
 /// How the store is built.
 #[derive(Debug, Clone, Default)]
 pub struct StoreConfig {
@@ -77,26 +93,57 @@ pub struct StoreConfig {
     pub writer: WriterConfig,
 }
 
-/// What replay found at start.
+/// What replay found at start, over all of the store's logs.
 #[derive(Debug, Clone, Serialize)]
 pub struct ReplayReport {
-    /// Segments read.
+    /// The store's logs.
+    pub logs: usize,
+    /// Segments read, claims included.
     pub segments: u64,
     /// Records applied.
     pub records: u64,
+    /// Claim segments read: earlier opens' claims, and any that another process
+    /// appended while this one claimed.
+    pub claims: u64,
     /// Segment bytes read.
     pub bytes: u64,
-    /// The number the writer's first segment takes.
-    pub next_segment: u64,
-    /// Milliseconds replay took.
+    /// For each log, the number its writer's first segment takes, after this
+    /// open's claim.
+    pub next_segments: Vec<u64>,
+    /// Milliseconds replay and the claims took.
     pub millis: u64,
+}
+
+/// One log's replay, as far as it has read.
+#[derive(Debug, Clone, Copy)]
+struct LogReplay {
+    /// The next segment number to read, or to write once the end is reached.
+    next: u64,
+    segments: u64,
+    records: u64,
+    claims: u64,
+    bytes: u64,
+}
+
+impl Default for LogReplay {
+    fn default() -> Self {
+        // Segments are numbered densely from 1.
+        Self {
+            next: 1,
+            segments: 0,
+            records: 0,
+            claims: 0,
+            bytes: 0,
+        }
+    }
 }
 
 /// A CHASM node store held in memory and made durable by a log. See the module
 /// documentation for the write path and its locking.
 pub struct DurableNodeStore {
     memory: Arc<InMemoryChasmNodeStore>,
-    tx: mpsc::Sender<Submission>,
+    /// One writer's queue per log, indexed as the logs were passed to `open`.
+    txs: Vec<mpsc::Sender<Submission>>,
     locks: Arc<[Arc<Mutex<()>>]>,
     stop: Arc<StopState>,
     stats: Arc<Stats>,
@@ -112,76 +159,118 @@ impl fmt::Debug for DurableNodeStore {
 }
 
 impl DurableNodeStore {
-    /// Replay `log` into a fresh memory and start the writer after its last
-    /// segment. Must run inside a Tokio runtime: the writer is a spawned task.
+    /// Replay `logs` into a fresh memory, claim them if there are several, and
+    /// start one writer per log after its last segment. Must run inside a Tokio
+    /// runtime: the writers are spawned tasks.
+    ///
+    /// `logs` are the store's logs in their fixed order. A store keeps the
+    /// number of logs it was created with: a log whose claim names another
+    /// place or count, or that a one-log store wrote, is refused, since opening
+    /// it would misroute its workflows (see [`crate::layout`]).
     pub async fn open(
-        log: Arc<dyn Log>,
+        logs: Vec<Arc<dyn Log>>,
         faults: Arc<FaultPlan>,
         config: StoreConfig,
     ) -> Result<(Self, ReplayReport)> {
         let started = Instant::now();
-        let memory = Arc::new(InMemoryChasmNodeStore::new());
-        let stats = Arc::new(Stats::default());
-        let mut decoder = FrameDecoder::default();
-        let (mut segments, mut records, mut bytes) = (0_u64, 0_u64, 0_u64);
-        // Segments are numbered densely from 1; a gap is a log this store did not
-        // write and cannot trust.
-        let mut next = 1_u64;
-        loop {
-            stats.replay_reads.fetch_add(1, inc());
-            let page = log.read(next, REPLAY_PAGE).await.context("replay read")?;
-            let done = page.len() < REPLAY_PAGE;
-            for (number, segment) in page {
-                if number != next {
-                    bail!("the log skips from segment {} to {number}", next - 1);
-                }
-                next += 1;
-                segments += 1;
-                bytes += segment.len() as u64;
-                for record in decoder.push(&segment).context("replay decode")? {
-                    match apply(&memory, record).await? {
-                        NodePersistOutcome::Applied => records += 1,
-                        NodePersistOutcome::Conflict { reason } => {
-                            bail!("replay refused record {}: {reason}", records + 1)
-                        }
-                    }
-                }
-            }
-            if done {
-                break;
-            }
+        let count = logs.len();
+        if count == 0 {
+            bail!("a fast-path store needs at least one log");
         }
-        if decoder.pending() != 0 {
+        let count32 =
+            u32::try_from(count).context("a fast-path store holds at most u32::MAX logs")?;
+        if config.writer.batch_bytes > MAX_BATCH_BYTES {
             bail!(
-                "the log ends inside a record ({} bytes of it)",
-                decoder.pending()
+                "a batch of {} bytes exceeds the fast-path store's limit of {MAX_BATCH_BYTES}",
+                config.writer.batch_bytes
             );
         }
+        let memory = Arc::new(InMemoryChasmNodeStore::new());
+        let stats = Arc::new(Stats::default());
+
+        // The logs touch disjoint executions, so they replay side by side into
+        // one memory, in whatever interleaving the tasks run.
+        let mut replays = JoinSet::new();
+        for (index, log) in logs.iter().enumerate() {
+            let (log, memory, stats) = (log.clone(), memory.clone(), stats.clone());
+            replays.spawn(async move {
+                let mut replay = LogReplay::default();
+                read_on(index, count, log.as_ref(), &memory, &stats, &mut replay)
+                    .await
+                    .map(|()| (index, replay))
+            });
+        }
+        let mut replayed = vec![LogReplay::default(); count];
+        while let Some(joined) = replays.join_next().await {
+            let (index, replay) = joined.context("a replay task failed")??;
+            replayed[index] = replay;
+        }
+
+        if count > 1 {
+            let owner = claim_owner();
+            let mut claims = JoinSet::new();
+            for (index, (log, mut replay)) in logs.iter().zip(replayed).enumerate() {
+                let (log, memory, stats) = (log.clone(), memory.clone(), stats.clone());
+                let backoff = config.writer.retry_backoff;
+                let ours = Claim {
+                    log: u32::try_from(index).expect("a log's place fits u32: the count does"),
+                    logs: count32,
+                    owner,
+                };
+                claims.spawn(async move {
+                    claim(
+                        index,
+                        count,
+                        ours,
+                        log.as_ref(),
+                        &memory,
+                        &stats,
+                        backoff,
+                        &mut replay,
+                    )
+                    .await
+                    .map(|()| (index, replay))
+                });
+            }
+            replayed = vec![LogReplay::default(); count];
+            while let Some(joined) = claims.join_next().await {
+                let (index, replay) = joined.context("a claim task failed")??;
+                replayed[index] = replay;
+            }
+        }
+
         let report = ReplayReport {
-            segments,
-            records,
-            bytes,
-            next_segment: next,
+            logs: count,
+            segments: replayed.iter().map(|r| r.segments).sum(),
+            records: replayed.iter().map(|r| r.records).sum(),
+            claims: replayed.iter().map(|r| r.claims).sum(),
+            bytes: replayed.iter().map(|r| r.bytes).sum(),
+            next_segments: replayed.iter().map(|r| r.next).collect(),
             millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         };
         let stop = Arc::new(StopState::default());
-        let (tx, rx) = mpsc::channel(QUEUE);
         let batch_bytes = config.writer.batch_bytes;
-        let writer = Writer {
-            log,
-            memory: memory.clone(),
-            faults,
-            stats: stats.clone(),
-            stop: stop.clone(),
-            config: config.writer,
-            next,
-        };
-        tokio::spawn(writer.run(rx));
+        let mut txs = Vec::with_capacity(count);
+        for (index, (log, replay)) in logs.into_iter().zip(&replayed).enumerate() {
+            let (tx, rx) = mpsc::channel(QUEUE);
+            let writer = Writer {
+                index,
+                log,
+                memory: memory.clone(),
+                faults: faults.clone(),
+                stats: stats.clone(),
+                stop: stop.clone(),
+                config: config.writer.clone(),
+                next: replay.next,
+            };
+            tokio::spawn(writer.run(rx));
+            txs.push(tx);
+        }
         let locks: Arc<[Arc<Mutex<()>>]> = (0..STRIPES).map(|_| Arc::new(Mutex::new(()))).collect();
         Ok((
             Self {
                 memory,
-                tx,
+                txs,
                 locks,
                 stop,
                 stats,
@@ -189,6 +278,11 @@ impl DurableNodeStore {
             },
             report,
         ))
+    }
+
+    /// How many logs the store holds.
+    pub fn logs(&self) -> usize {
+        self.txs.len()
     }
 
     /// The store's counters.
@@ -245,7 +339,13 @@ impl DurableNodeStore {
                 self.stop.reason().unwrap_or(StopReason::Dropped)
             )
         };
-        self.tx.send(submission).await.map_err(|_| stopped())?;
+        // Every record of an execution, and of its business id's pointer, goes to
+        // the same log (see `crate::layout`).
+        let log = log_of(&submission.record, self.txs.len());
+        self.txs[log]
+            .send(submission)
+            .await
+            .map_err(|_| stopped())?;
         done.await.map_err(|_| stopped())
     }
 
@@ -253,6 +353,149 @@ impl DurableNodeStore {
     async fn stored_nodes(&self, key: &ExecutionKey) -> Result<HashMap<Vec<u8>, ChasmNode>> {
         Ok(self.memory.load_execution(key).await?.into_iter().collect())
     }
+}
+
+/// Read `log`, the store's log `index` of `count`, from `replay.next` to its
+/// end, applying its records to `memory`. Refuses a gap in the numbering, a
+/// claim for another place or count, a log of several that starts with records
+/// (a one-log store wrote it), and a record that another log should hold.
+async fn read_on(
+    index: usize,
+    count: usize,
+    log: &dyn Log,
+    memory: &InMemoryChasmNodeStore,
+    stats: &Stats,
+    replay: &mut LogReplay,
+) -> Result<()> {
+    // A log ends on a batch boundary, which is a frame boundary, so reading on
+    // from where an earlier read ended starts with a fresh decoder.
+    let mut decoder = FrameDecoder::default();
+    loop {
+        stats.replay_reads.fetch_add(1, inc());
+        let page = log
+            .read(replay.next, REPLAY_PAGE)
+            .await
+            .with_context(|| format!("replay read of log {index}"))?;
+        let done = page.len() < REPLAY_PAGE;
+        for (number, segment) in page {
+            // A gap is a log this store did not write and cannot trust.
+            if number != replay.next {
+                bail!(
+                    "log {index} skips from segment {} to {number}",
+                    replay.next - 1
+                );
+            }
+            replay.next += 1;
+            replay.segments += 1;
+            replay.bytes += segment.len() as u64;
+            // Only a segment that starts at a frame boundary can be a claim; a
+            // later segment of a batch starts inside a record (`crate::layout`).
+            if decoder.pending() == 0 {
+                if let Some(found) = Claim::parse(&segment) {
+                    check_claim(index, count, number, found)?;
+                    replay.claims += 1;
+                    continue;
+                }
+                if number == 1 && count > 1 {
+                    bail!(
+                        "log {index} starts with records, not a claim: a store of one log wrote \
+                         it, but this store was opened with {count} logs"
+                    );
+                }
+            }
+            let records = decoder
+                .push(&segment)
+                .with_context(|| format!("replay decode of log {index}"))?;
+            for record in records {
+                let home = log_of(&record, count);
+                if home != index {
+                    bail!(
+                        "log {index} holds a record, in segment {number}, that log {home} of \
+                         {count} should hold"
+                    );
+                }
+                match apply(memory, record).await? {
+                    NodePersistOutcome::Applied => replay.records += 1,
+                    NodePersistOutcome::Conflict { reason } => {
+                        bail!(
+                            "replay of log {index} refused record {}: {reason}",
+                            replay.records + 1
+                        )
+                    }
+                }
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    if decoder.pending() != 0 {
+        bail!(
+            "log {index} ends inside a record ({} bytes of it)",
+            decoder.pending()
+        );
+    }
+    Ok(())
+}
+
+/// Refuse a claim that does not name log `index` of `count`.
+fn check_claim(index: usize, count: usize, number: u64, found: Claim) -> Result<()> {
+    let (place, logs) = (found.log as usize, found.logs as usize);
+    if logs != count {
+        bail!(
+            "log {index} was created as one of {logs} logs (its claim at segment {number}), but \
+             this store was opened with {count}: a different count would move workflows between \
+             logs"
+        );
+    }
+    if place != index {
+        bail!(
+            "the store's log {index} holds the claim of log {place} at segment {number}: the \
+             logs were passed in a different order than they were created in"
+        );
+    }
+    Ok(())
+}
+
+/// Append `claim` to `log`, the store's log `index` of `count`, at
+/// `replay.next`.
+///
+/// A refusal means another process appended first: the process that held the
+/// logs, still writing, or another process opening the store. Either way its
+/// segments are durable and this process is about to take the log over, so it
+/// reads them as replay would and tries again after them. Its claims on the
+/// other logs have fenced, or soon fence, the process that held them, so the
+/// tries end. Giving up at the first refusal would leave this process's other
+/// claims fencing the older process, and stop both.
+#[allow(clippy::too_many_arguments)] // one log's whole replay state, passed through
+async fn claim(
+    index: usize,
+    count: usize,
+    claim: Claim,
+    log: &dyn Log,
+    memory: &InMemoryChasmNodeStore,
+    stats: &Stats,
+    backoff: std::time::Duration,
+    replay: &mut LogReplay,
+) -> Result<()> {
+    let segment = [claim.encode()];
+    for _ in 0..CLAIM_ATTEMPTS {
+        match append_resolved(log, index, stats, backoff, replay.next, &segment).await {
+            Ok(()) => {
+                replay.next += 1;
+                stats.claims.fetch_add(1, inc());
+                return Ok(());
+            }
+            Err(StopReason::Fenced { .. }) => {
+                read_on(index, count, log, memory, stats, replay).await?;
+            }
+            Err(other) => bail!("claiming log {index}: {other}"),
+        }
+    }
+    bail!(
+        "could not claim log {index} in {CLAIM_ATTEMPTS} tries: another process kept appending \
+         to it"
+    )
 }
 
 fn hash_of(value: &impl Hash) -> u64 {

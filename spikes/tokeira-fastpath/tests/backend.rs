@@ -28,8 +28,8 @@ use tokeira_kernel::{
     ContinueAsNewAdvicePolicy, ContinueAsNewInitiator, HistoryEventKind, Link, LoadedRun,
     NexusCancellationAttemptOutcome, NexusCompletionOutcome, NexusResolution, OnConflictOptions,
     ParentClosePolicy, PendingNexusOperation, Reject, RetryState, SignalRequest, StartRequest,
-    StickySpec, TerminateRequest, UpdateProtocolBody, WorkflowCommand, WorkflowIdConflictPolicy,
-    WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest,
+    StickySpec, TerminateRequest, UpdateProtocolBody, VersioningOverride, WorkflowCommand,
+    WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest,
     WorkflowTaskCompletionLimits, WorkflowTaskFailedCause, WorkflowTaskType, WorkflowTimeoutType,
 };
 use tokeira_projection::{
@@ -53,10 +53,10 @@ use tokeira_storage::{
     ChasmNodeRepository, InMemoryChasmNodeStore, InMemoryStore, NodePersistOutcome, RunRepository,
 };
 use tokeira_types::{
-    ActivityTaskToken, ExecutionRef, ExecutionStatus, Memo, NamespaceId, Payload, Payloads,
-    QueueKey, RequestContext, RequestId, RetryPolicy, RunId, RunKey, SearchAttrValue,
-    SearchAttributes, ShardEpoch, TaskKind, TaskQueueName, WorkerIdentity, WorkflowId,
-    WorkflowTaskToken, WorkflowType,
+    ActivityTaskToken, BuildId, DeploymentId, ExecutionRef, ExecutionStatus, Memo, NamespaceId,
+    Payload, Payloads, QueueKey, RequestContext, RequestId, RetryPolicy, RunId, RunKey,
+    SearchAttrValue, SearchAttributes, ShardEpoch, TaskKind, TaskQueueName, WorkerIdentity,
+    WorkflowId, WorkflowTaskToken, WorkflowType,
 };
 
 const QUEUE: &str = "fastpath-queue";
@@ -1703,6 +1703,73 @@ async fn a_task_failed_as_too_large_terminates_the_run() {
         kinds(&fast).await.last().unwrap(),
         "WorkflowExecutionTerminated"
     );
+}
+
+// The fast path does not split its queues by version: a versioned poll and a
+// start that names a version are refused, and a refused start commits nothing.
+#[tokio::test]
+async fn worker_versioning_is_refused_before_anything_commits() {
+    let fast = open_with(BufferedQueryRegistry::default()).await;
+    let versioned = QueueKey {
+        deployment: Some(DeploymentId("deployment".into())),
+        build_id: Some(BuildId("v1".into())),
+        ..workflow_queue()
+    };
+    let error = fast
+        .poll_workflow_activation(
+            &versioned,
+            false,
+            WorkerIdentity("worker".into()),
+            StdDuration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+    assert!(is_unimplemented(&error), "{error:?}");
+    let error = fast
+        .poll_activity_task(
+            &QueueKey {
+                task_kind: TaskKind::Activity,
+                ..versioned
+            },
+            WorkerIdentity("worker".into()),
+            StdDuration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+    assert!(is_unimplemented(&error), "{error:?}");
+
+    let now = OffsetDateTime::now_utc();
+    let overridden = StartRequest {
+        versioning_override: Some(VersioningOverride::AutoUpgrade),
+        ..start_request(now)
+    };
+    let routed = StartRequest {
+        deployment: Some(DeploymentId("deployment".into())),
+        build_id: Some(BuildId("v1".into())),
+        ..start_request(now)
+    };
+    for start in [overridden.clone(), routed] {
+        let error = fast.start(start).await.unwrap_err();
+        assert!(is_unimplemented(&error), "{error:?}");
+    }
+    let error = fast
+        .start_and_update(
+            overridden,
+            "update".into(),
+            "update".into(),
+            payloads("input"),
+            request("update-with-start", now),
+            StdDuration::from_secs(2),
+            UpdateWaitPolicy::Admitted,
+            0,
+        )
+        .await
+        .unwrap_err();
+    assert!(is_unimplemented(&error), "{error:?}");
+    assert!(!fast.owns_run(ids().3));
+
+    fast.start(start_request(now)).await.unwrap();
+    assert!(fast.owns_run(ids().3));
 }
 
 fn is_unimplemented(error: &anyhow::Error) -> bool {

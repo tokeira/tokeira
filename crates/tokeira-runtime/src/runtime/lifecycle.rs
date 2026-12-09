@@ -730,6 +730,13 @@ where
             // update is applied to (`Starter.prepare` and `Starter.Invoke`,
             // `startworkflow/api.go:119-160, 186-193, 268 @ v1.32.0`). A start
             // refused there fails its own leg, ahead of the callback refusal.
+            // The exception is a closed run that records the start's request
+            // ID. v1.32.0 checks the start there as well
+            // (`multioperation/api.go:207-232`; `startworkflow/api.go:186-188
+            // @ v1.32.0`), but this method makes none of those checks there:
+            // the difference recorded on
+            // `execute_multi_operation_refusing_new_run`. That path still
+            // meets the callback refusal below, as in v1.32.0.
             if matches!(
                 resolution,
                 ConflictResolution::Absent

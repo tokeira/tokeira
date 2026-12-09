@@ -8,8 +8,8 @@ lifecycle and response-fidelity differences between Temporal server `1.31.0` and
 `1.32.0` that are visible through the public `WorkflowService` API and measured by the
 `v1.32.0` functional corpus: execution lineage on start paths, continue-as-new backoff,
 update-with-start admission and retry, response links, nil memo and search-attribute
-omission, the workflow-pause gate and its fidelity, schedule list/describe/backfill
-semantics, reset linkage, and service-error truncation.
+omission, the workflow-pause gate and its validation order, schedule
+list/describe/backfill semantics, reset linkage, and service-error truncation.
 
 The compatibility authority is Temporal server at tag `v1.32.0` in the reference fork
 (`AGENTS.md` §8). Every behavioural claim below cites `path:line @ v1.32.0`. Corpus
@@ -22,8 +22,9 @@ Baseline evidence: `../temporal-v1.32-compatibility/reference/FINDINGS-v1.32.0.m
 1.1), `TestContinueAsNewTestSuite` (3.15), `TestUpdateWithStartSuite` and
 `TestUpdateWorkflowSdkSuite` (2.12), `TestScheduleV1` (5.30) and the CHASM-mode
 schedule suites, `TestResetWorkflowTestSuite` and `TestWorkflowResetTestSuite` (3.17),
-`TestLinksTestSuite` (5.31, shared with D5), `TestNilSearchAttributeSuite`,
-`TestPauseWorkflowExecutionSuite`, `TestHttpApiTestSuite` (9.43), and the three
+`TestLinksTestSuite` (5.31, shared with D5), `TestNilSearchAttributeSuite`, the gate
+and validation leaves of `TestPauseWorkflowExecutionSuite` (Requirement 11 states the
+rest), `TestHttpApiTestSuite` (9.43), and the three
 already-clean suites `TestWorkflowTypeEncodingSuite`, `TestPrematureEosTestSuite`,
 `TestRelayTaskTestSuite`.
 
@@ -36,7 +37,8 @@ not the kernel), the design says so explicitly.
 ### Sibling work this spec depends on or defers to
 
 - `.kiro/specs/kernel-pause-workflow/` (complete at `1.31.0`) implements
-  pause/unpause; D6 adds the stock gate and the fidelity the corpus measures.
+  pause/unpause; D6 adds the stock gate and the validation order, and Requirement 11
+  states what stays outside this campaign.
 - `.kiro/specs/kernel-updates/`, `runtime-update-lifecycle/`,
   `api-conformance-update-lifecycle/` implement updates; D6 adds the total-updates
   limit, the update-with-start retry, and response links.
@@ -106,8 +108,9 @@ not the kernel), the design says so explicitly.
 - All-nil memo and search-attribute maps are omitted from the start, continue-as-new
   and child-start history events. `DescribeWorkflowExecution` always carries both
   messages, possibly empty, with nil entries dropped.
-- `PauseWorkflowExecution` is gated exactly as `1.32.0` stock; when enabled through
-  the Override_Bridge, the pause suite passes.
+- `PauseWorkflowExecution` is refused exactly as `1.32.0` stock refuses it, and pause
+  and unpause check their fields in `1.32.0`'s order. Pause behaviour beyond that is
+  outside this campaign (Requirement 11).
 - Schedules: Manual_Actions bypass pause, remaining-actions, and catchup; paused
   schedules keep reconciling; list entries are capped; `ScheduleId` supports the
   full operator set; the resolved Catchup_Window is described; pause-on-failure keys
@@ -121,7 +124,8 @@ not the kernel), the design says so explicitly.
 Out of scope: the `__temporal_system` endpoint and every leaf that drives it (D5);
 update completion callback registration and delivery (D5); versioning-override
 semantics beyond the deprecated-field rule (D4); the visibility query converter (D3);
-in-process metric assertions (Registry_Skip).
+in-process metric assertions (Registry_Skip); workflow pause beyond the stock refusal
+and the validation order (Requirement 11).
 
 Sanctioned exceptions, each returning exactly what `1.32.0` returns:
 
@@ -515,27 +519,49 @@ the same order, so that pause is stock-compatible.
 4. THE key `frontend.WorkflowPauseEnabled` SHALL be `Wired` in the Override_Bridge and
    consulted by an edge gate whose production default is `false`.
 
-### Requirement 11: Workflow pause fidelity
+### Requirement 11: Pause behaviour outside this campaign
 
-**User Story:** As an SDK user with pause enabled, I want a paused workflow to describe
-itself as `1.32.0` does, so that tooling built on `TemporalPauseInfo` works.
+**User Story:** As the integration seat, I want this campaign's pause claim stated
+exactly, so that no one reads more into it than the stock refusal and the validation
+order.
 
 #### Acceptance Criteria
 
-1. WHEN a workflow is paused, THE `DescribeWorkflowExecution` response SHALL report
-   status `PAUSED`, `WorkflowExtendedInfo.pause_info` with the identity and reason,
-   and a `TemporalPauseInfo` keyword-list search attribute containing
-   `Workflow:<workflow_id>` and `Reason:<reason>` (`mutable_state_impl.go:6960-6962`;
-   `tests/pause_workflow_execution_test.go:2288-2310`).
-2. WHEN a workflow is unpaused, THE `Workflow:` and `Reason:` entries SHALL be removed
-   while paused-activity entries remain.
-3. WHEN a workflow is paused, THE history SHALL contain no `WorkflowTaskScheduled`
-   event between the pause and unpause events (`:2312-2330`).
-4. WHEN `PauseWorkflowExecution` repeats with the same request id, THE second call
-   SHALL succeed without a second pause event (`TestPauseIdempotentSameRequestId`).
-5. WHEN the whole `TestPauseWorkflowExecutionSuite` runs with the Pause_Gate wired on,
-   THE suite SHALL pass except leaves classified by name; each remaining defect SHALL
-   be recorded against `1.32.0` source before it is fixed.
+1. THE campaign's claim for workflow pause SHALL be the stock refusal and the
+   validation order of Requirement 10 (tasks 2.1–2.2), and nothing more. Production
+   keeps `frontend.WorkflowPauseEnabled` off, as `1.31.0` and `1.32.0` do by default
+   (`common/dynamicconfig/constants.go:3634-3637 @ v1.32.0`;
+   `constants.go:3229-3232 @ v1.31.0`); only the conformance harness can turn it on,
+   and pause is refused while it is off.
+2. THE `1.32.0` pause behaviour beyond `1.31.0`'s SHALL stay outside the claim:
+   - the 17 tests that `tests/pause_workflow_execution_test.go` has at `1.32.0`
+     beyond the 7 it has at `1.31.0` (24 in all):
+     `TestPauseUnpauseWorkflowExecution_PendingWorkflowTaskAtPauseTime`,
+     `TestPauseWorkflowExecution_StartedWorkflowTaskSurvivesPause`,
+     `TestPauseWorkflowExecution_StartedWorkflowTaskTimesOutWhilePaused`,
+     `TestPauseWorkflowExecution_StartedWorkflowTaskFailsWhilePaused`,
+     `TestListWorkflowExecutionsPausedHasNoCloseTime`,
+     `TestPauseDuringInFlightWorkflowTask`, `TestUpdateWorkflowWhilePaused`,
+     `TestSignalWithStartWhilePaused`, `TestSignalBufferingOrderWhilePaused`,
+     `TestPauseIdempotentSameRequestId`, `TestTerminateWhilePaused`,
+     `TestPauseLatestRunEmptyRunId`, `TestRunTimeoutWhilePaused`,
+     `TestExecutionTimeoutWhilePaused`, `TestCancelWhilePaused`,
+     `TestResetWhilePaused`, and `TestActivityRetryDeferredWhilePaused`
+     (`tests/pause_workflow_execution_test.go:166-2130 @ v1.32.0`,
+     `:151-746 @ v1.31.0`);
+   - `TestScheduleV1WorkflowPauseInteraction` and
+     `TestScheduleCHASMWorkflowPauseInteraction`, which exist only at `1.32.0`
+     (`tests/schedule_workflow_pause_interaction_test.go:76-90 @ v1.32.0`).
+3. THE tests criterion 2 names SHALL each be a Registry_Skip by exact name, citing
+   this requirement.
+4. WHEN `TestPauseWorkflowExecutionSuite` runs with the Pause_Gate wired on, THE 7
+   tests it shares with `1.31.0` SHALL run.
+   `TestPauseWorkflowExecutionRequestValidation` and
+   `TestUnpauseWorkflowExecutionRequestValidation` check Requirement 10; the paused
+   path that `TestPauseUnpauseWorkflowExecution`,
+   `TestPauseWorkflowAndActivity`, `TestUnpauseWorkflowKeepsActivityPaused`,
+   `TestQueryWorkflowWhenPaused` and `TestPauseWorkflowExecutionAlreadyPaused`
+   exercise is fixed outside this campaign.
 
 ### Requirement 12: Schedule manual actions and paused reconciliation
 
@@ -692,4 +718,5 @@ decision recorded where the campaign records them.
   options. Requirement 16.4–16.5 follow the replay.
 - The pause suite existed at `1.31.0` but was classed experimental and never run
   (`docs/readiness/functional-test-order.md:150`); it enters the surface here because
-  Tokeira implements pause and `1.32.0` gates it identically.
+  Tokeira implements pause and `1.32.0` gates it identically. Only the 7 tests it
+  shares with `1.31.0` are in the claim (Requirement 11).

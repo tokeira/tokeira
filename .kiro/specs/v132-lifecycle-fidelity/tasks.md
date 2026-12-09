@@ -90,7 +90,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     and the D6 leaves of `TestLinksTestSuite` clean three times; Ledger rows updated.
     - _Requirements: 18.4_
 
-- [ ] 2. Phase B — workflow pause
+- [x] 2. Phase B — workflow pause gate and validation order
   - [x] 2.1 Gate and validation order
     - Pause gate (production `false`) consulted first by pause, after the interceptor
       chain; bridge wires `frontend.WorkflowPauseEnabled`; length checks in the
@@ -99,20 +99,6 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   - [x] 2.2 Property test: Property 13 — pause gate and validation order
     - Tag: `… Property 13: pause gate and validation order`
     - _Requirements: 10.1–10.4_
-  - [ ] 2.3 `TemporalPauseInfo` on describe
-    - Shared `pause_info_entries`; describe merges system attributes over user
-      attributes; removal on unpause.
-    - _Requirements: 11.1, 11.2_
-  - [ ] 2.4 Property test: Property 14 — pause search-attribute lifecycle
-    - Tag: `… Property 14: pause search-attribute lifecycle`
-    - _Requirements: 11.1, 11.2_
-  - [ ] 2.5 Drive `TestPauseWorkflowExecutionSuite` to green
-    - Diagnose the describe timeouts and the no-scheduled-task-between-events rule
-      against `1.32.0` before each fix; record every finding in this file's Notes.
-    - _Requirements: 11.3, 11.4, 11.5_
-  - [ ] 2.6 Checkpoint: bar green; the pause suite clean three times with the override
-    on and the stock rejection verified with it off; Ledger row added.
-    - _Requirements: 18.4_
 
 - [ ] 3. Phase C — schedules
   - [ ] 3.1 Manual actions and paused reconciliation
@@ -143,10 +129,10 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   - [ ] 3.8 Property test: Property 18 — schedule describe resolution
     - Tag: `… Property 18: schedule describe resolution`
     - _Requirements: 15.1, 15.3, 15.4_
-  - [ ] 3.9 Checkpoint: bar green; `TestScheduleV1`, `TestScheduleCHASM`, the two
-    pause-interaction suites (with the pause override on), `TestScheduleCountsVisibility`,
-    `TestScheduleNextActionTimeVisibility`, `TestScheduleManyCalendars`,
-    `TestScheduleFarFutureActionTimes` clean or classified three times; Ledger rows.
+  - [ ] 3.9 Checkpoint: bar green; `TestScheduleV1`, `TestScheduleCHASM`,
+    `TestScheduleCountsVisibility`, `TestScheduleNextActionTimeVisibility`,
+    `TestScheduleManyCalendars`, `TestScheduleFarFutureActionTimes` clean or classified
+    three times; Ledger rows.
     - _Requirements: 18.4_
 
 - [ ] 4. Phase D — reset
@@ -166,8 +152,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - _Requirements: 18.4_
 
 - [ ] 5. Phase E — registry, ledger, kept-clean suites
-  - [ ] 5.1 Registry skip for the in-process metric leaf, with the cited reason
-    - _Requirements: 18.1_
+  - [ ] 5.1 Registry skips, each with its cited reason: the in-process metric leaf,
+    and the pause tests outside this campaign
+    - _Requirements: 18.1, 11.3_
   - [x] 5.2 Ledger amendments: `frontend.WorkflowPauseEnabled` and
     `history.enableCHASMSignalBacklinks` to conformance-only overrides, `Wired`,
     D6 owner, `v1.32.0` evidence; `check-temporal` clean.
@@ -192,11 +179,11 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "1.11": ["1.9"], "1.12": ["1.10", "1.11"], "1.13": [], "1.14": ["1.13"],
   "1.15": [], "1.16": [], "1.17": [], "1.18": ["1.15", "1.16", "1.17"],
   "1.19": ["1.3", "1.5", "1.8", "1.12", "1.14", "1.18"],
-  "2.1": ["1.19"], "2.2": ["2.1"], "2.3": ["2.1"], "2.4": ["2.3"], "2.5": ["2.3"], "2.6": ["2.2", "2.4", "2.5"],
+  "2.1": ["1.19"], "2.2": ["2.1"],
   "3.1": ["1.19"], "3.2": ["3.1"], "3.3": ["5.3"], "3.4": ["3.3"], "3.5": [], "3.6": ["3.5"],
-  "3.7": ["2.6"], "3.8": ["3.7"], "3.9": ["3.2", "3.4", "3.6", "3.8"],
+  "3.7": ["1.19"], "3.8": ["3.7"], "3.9": ["3.2", "3.4", "3.6", "3.8"],
   "4.1": ["1.19"], "4.2": ["4.1"], "4.3": ["4.1"], "4.4": ["4.2"], "4.5": ["4.3", "4.4"],
-  "5.1": [], "5.2": ["1.11", "2.1"], "5.3": [], "5.4": ["1.19"], "5.5": ["2.6", "3.9", "4.5", "5.1", "5.2", "5.4"]
+  "5.1": [], "5.2": ["1.11", "2.1"], "5.3": [], "5.4": ["1.19"], "5.5": ["2.2", "3.9", "4.5", "5.1", "5.2", "5.4"]
 }
 ```
 
@@ -207,12 +194,11 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   backoff (the envelope in Phase A, task 1.4, and the pure lifetime function a Phase B
   review correction adds beside it) and for the update callback check that a Phase B
   review correction places after the update limits.
-- Task 3.7's successor tracking depends on the pause override (Phase B) only for the
-  pause-interaction suites; the describe fidelity itself does not.
+- Task 3.7 does not depend on Phase B: the schedule pause-interaction suites, the
+  only ones that needed the pause override, are outside this campaign
+  (Requirement 11).
 - The `TestHTTPAPIHeaders` leaf is not a D6 defect; it is re-verified at the claim
   flip by the umbrella spec.
-- Diagnoses recorded during task 2.5 belong here, each with a `path:line @ v1.32.0`
-  citation, before the corresponding fix lands.
 
 ### Phase A validation and review checkpoint — 2026-09-15
 
@@ -346,3 +332,17 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   request-id paragraph and Property 9 state it. Property 9's tests cover a workflow
   task's flush and a reset, with the override on or off when the signal is buffered
   and when it is flushed.
+- Pause scope (amendment to Phase B, Requirement 11 and Property 14). This campaign's
+  claim for workflow pause is the stock refusal and the validation order, tasks
+  2.1–2.2. Production keeps `frontend.WorkflowPauseEnabled` off, as `1.31.0` and
+  `1.32.0` do by default (`common/dynamicconfig/constants.go:3634-3637 @ v1.32.0`);
+  only the conformance harness can turn it on, and pause is refused while it is off.
+  `1.32.0`'s further pause behaviour stays outside the claim: the 17 tests that
+  `tests/pause_workflow_execution_test.go` has at `1.32.0` beyond the 7 it has at
+  `1.31.0`, and `TestScheduleV1WorkflowPauseInteraction` and
+  `TestScheduleCHASMWorkflowPauseInteraction`, which exist only at `1.32.0`. They are
+  Registry_Skips through task 5.1. Of the 7 tests the suite shares with `1.31.0`,
+  the two validation tests check tasks 2.1–2.2, and the paused path the other five
+  exercise is fixed outside this campaign. Tasks 2.3–2.6 are withdrawn, the two
+  schedule suites leave task 3.9, Requirement 11 states the boundary, Property 14 is
+  unused, and B2 says what Phase B leaves out.

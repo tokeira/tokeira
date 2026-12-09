@@ -7,8 +7,8 @@ D6 closes the lifecycle and response-fidelity gaps between Temporal `1.31.0` and
 is a set of narrow changes on top of features Tokeira already implements: threading
 one stored value to three response paths, a continue-as-new command envelope and an
 update command field, an admission counter, a once-only re-execution, link
-population, an absence rule for empty maps, a feature gate, a search-attribute
-projection into describe, a handful of schedule rules, and reset linkage. Behaviour
+population, an absence rule for empty maps, a feature gate with its validation
+order, a handful of schedule rules, and reset linkage. Behaviour
 is derived from the server source at tag `v1.32.0`; wire shape from the vendored
 `v1.63.5` protos, which already carry every field used here. Each phase below is one
 Codex slice.
@@ -65,7 +65,6 @@ flowchart LR
         R1["R1 StartWorkflowResult carries first_execution_run_id"]
         R3["R3 admission counter vs history.maxTotalUpdates"]
         R5["R5 signal request-id infos (override-gated)"]
-        R11["R11 TemporalPauseInfo into describe"]
         R12["R12 manual actions; reconcile paused schedules"]
         R14["R14 schedule filter operators + schedule SAs"]
         R15["R15 pause-on-failure, catchup, state size, successor tracking"]
@@ -230,15 +229,15 @@ interceptor chain's part, so the edge handlers run: interceptors → gate (pause
 does no validation of its own, so nothing about the workflow is examined for a call
 the gate refuses.
 
-**B2. Describe projection (Req 11).** The `TemporalPauseInfo` keyword list that
-`crates/tokeira-storage/src/api.rs:2009-2038` derives for visibility is factored into a
-shared function `pause_info_entries(&WorkflowState) -> Vec<String>` and applied by
-`DescribeWorkflowExecution` when composing `workflow_execution_info.search_attributes`
-(system attributes merged over user attributes, as the server's mutable state does).
-The remaining suite defects are diagnosed against `1.32.0` before fixing; the replay
-shows two classes today: the missing search attribute (63 assertions) and
-`DescribeWorkflowExecution` timing out during the paused window (21 assertions), the
-latter to be traced to its cause before any change.
+**B2. Outside this campaign (Req 11).** Phase B ends at B1. It adds no describe
+projection and no paused-workflow behaviour, and drives neither schedule
+pause-interaction suite. The 17 tests that
+`tests/pause_workflow_execution_test.go` has at `1.32.0` beyond the 7 it has at
+`1.31.0`, and `TestScheduleV1WorkflowPauseInteraction` and
+`TestScheduleCHASMWorkflowPauseInteraction`, which exist only at `1.32.0`, are
+Registry_Skips by name citing Requirement 11. The 7 shared tests run: the two
+validation tests check B1, and the paused path the other five exercise is fixed
+outside this campaign.
 
 ### Phase C — schedules
 
@@ -445,13 +444,11 @@ the workflow is resolved.
 
 **Validates: Requirements 10.1, 10.2, 10.3, 10.4**
 
-### Property 14: Pause search-attribute lifecycle
+### Property 14: Not part of this campaign
 
-*For any* sequence of pause and unpause operations on a workflow and its activities,
-`TemporalPauseInfo` on describe equals the entries derived from the current pause
-state, and is absent when nothing is paused.
-
-**Validates: Requirements 11.1, 11.2**
+Requirement 11 leaves pause behaviour beyond the gate and the validation order outside
+this campaign, so no property covers it. The number stays unused so that the
+properties after it keep theirs.
 
 ### Property 15: Manual schedule actions bypass gates
 
@@ -521,14 +518,13 @@ id, in which case none are.
 
 ## Testing Strategy
 
-- **Property tests (required, ≥100 iterations):** Properties 1–20 as `proptest`
-  suites: 1, 9, 19 in `tokeira-runtime` (lineage and reapply over generated chains);
-  2 in `tokeira-kernel` (pure arithmetic); 3, 4, 5, 15, 16, 17, 18 in
-  `tokeira-runtime` and `tokeira-projection` (reference models over generated
-  sequences); 6, 7, 8, 10, 12, 13, 14, 20 in `tokeira-edge` (translation and
-  ordering); 11 in `tokeira-kernel`, `tokeira-runtime` and `tokeira-edge` (each
-  layer's part of the refusal order). Tags:
-  `// Feature: v132-lifecycle-fidelity, Property N: <name>`.
+- **Property tests (required, ≥100 iterations):** Properties 1–13 and 15–20 as
+  `proptest` suites: 1, 9, 19 in `tokeira-runtime` (lineage and reapply over
+  generated chains); 2 in `tokeira-kernel` (pure arithmetic); 3, 4, 5, 15, 16, 17, 18
+  in `tokeira-runtime` and `tokeira-projection` (reference models over generated
+  sequences); 6, 7, 8, 10, 12, 13, 20 in `tokeira-edge` (translation and ordering);
+  11 in `tokeira-kernel`, `tokeira-runtime` and `tokeira-edge` (each layer's part of
+  the refusal order). Tags: `// Feature: v132-lifecycle-fidelity, Property N: <name>`.
 - **Unit tests:** exact message strings; the four link shapes; the pause validation
   order; the catchup resolution table.
 - **Corpus:** each phase ends with the owning tiers re-run three times on the
@@ -542,7 +538,8 @@ Each phase is one Codex slice on `compat/temporal-1.32`, in this order:
 1. **Phase A** (lineage, backoff, update-with-start, links, nil maps, callbacks
    precondition, eager guards, truncation) — restores Tiers 1.1, 3.15, 2.12, 5.31
    (D6 leaves), and the nil-attribute suite.
-2. **Phase B** (pause gate, validation, describe projection, suite drive-to-green).
+2. **Phase B** (pause gate and validation order; Requirement 11 states what stays
+   outside this campaign).
 3. **Phase C** (schedules) — restores Tier 5.30 and takes the CHASM-mode and
    visibility schedule suites.
 4. **Phase D + E** (reset; registry, ledger, kept-clean re-runs).

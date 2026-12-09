@@ -560,8 +560,9 @@ fn validate_delete_request(req: &operatorservice::DeleteNexusEndpointRequest) ->
 /// Mirror of `common/tqid.Validate(taskQueue, maxLength) @ v1.31.0`: non-empty,
 /// length-bounded, and not starting with the reserved `/_sys/` prefix. Returns the
 /// inner message Go produces (the endpoint client wraps it as
-/// `invalid target task queue: %q`).
-fn validate_task_queue(task_queue: &str, max_length: usize) -> Result<(), String> {
+/// `invalid target task queue: %q`). Client starts share it for the name's
+/// length and prefix checks.
+pub(crate) fn validate_task_queue(task_queue: &str, max_length: usize) -> Result<(), String> {
     if task_queue.is_empty() {
         return Err("taskQueue is not set".to_owned());
     }

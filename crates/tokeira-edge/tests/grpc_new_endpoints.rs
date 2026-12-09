@@ -37,6 +37,18 @@ use tokeira_edge::grpc::runtime_adapter::RuntimeAdapter;
 mod activity_cancel_retry;
 #[path = "grpc_new_endpoints/activity_policy.rs"]
 mod activity_policy;
+#[path = "grpc_new_endpoints/request_validation.rs"]
+mod request_validation;
+
+/// A worker's poll, with the 70-second deadline Temporal's Go SDK gives one: a task poll
+/// without a deadline is refused.
+fn worker_poll<T>(message: T) -> Request<T> {
+    let mut request = Request::new(message);
+    request
+        .metadata_mut()
+        .insert("grpc-timeout", "70S".parse().expect("ASCII timeout"));
+    request
+}
 
 struct StoreExecutionResolver {
     repo: Arc<InMemoryStore>,
@@ -258,9 +270,14 @@ async fn build_grpc(store: Arc<InMemoryStore>) -> WorkflowServiceGrpc {
 /// fixtures that exercise pause itself turn it on, as the corpus does.
 async fn build_grpc_with_workflow_pause(store: Arc<InMemoryStore>) -> WorkflowServiceGrpc {
     WorkflowServiceGrpc::new(
-        build_service_with_namespaces(store, vec![ResolvedNamespace::default()])
-            .await
-            .with_workflow_pause_gate(true),
+        build_service_with_deployments(
+            store,
+            vec![ResolvedNamespace::default()],
+            Arc::new(EmptyVisibilityApi),
+            |runtime| runtime,
+        )
+        .await
+        .with_workflow_pause_gate(true),
     )
 }
 
@@ -268,12 +285,39 @@ async fn build_grpc_with_namespaces(
     store: Arc<InMemoryStore>,
     namespaces_to_seed: Vec<ResolvedNamespace>,
 ) -> WorkflowServiceGrpc {
-    WorkflowServiceGrpc::new(build_service_with_namespaces(store, namespaces_to_seed).await)
+    build_grpc_with_visibility(store, namespaces_to_seed, Arc::new(EmptyVisibilityApi)).await
 }
 
-async fn build_service_with_namespaces(
+async fn build_grpc_with_visibility(
     store: Arc<InMemoryStore>,
     namespaces_to_seed: Vec<ResolvedNamespace>,
+    visibility: Arc<dyn tokeira_edge::workflow_service::VisibilityApi>,
+) -> WorkflowServiceGrpc {
+    build_grpc_with_deployments(store, namespaces_to_seed, visibility, |runtime| runtime).await
+}
+
+/// As [`build_grpc_with_visibility`], with the Worker Deployment API the
+/// service uses made from the runtime's by `deployments`.
+async fn build_grpc_with_deployments(
+    store: Arc<InMemoryStore>,
+    namespaces_to_seed: Vec<ResolvedNamespace>,
+    visibility: Arc<dyn tokeira_edge::workflow_service::VisibilityApi>,
+    deployments: impl FnOnce(
+        Arc<dyn tokeira_edge::workflow_service::WorkerDeploymentRuntimeApi>,
+    ) -> Arc<dyn tokeira_edge::workflow_service::WorkerDeploymentRuntimeApi>,
+) -> WorkflowServiceGrpc {
+    WorkflowServiceGrpc::new(
+        build_service_with_deployments(store, namespaces_to_seed, visibility, deployments).await,
+    )
+}
+
+async fn build_service_with_deployments(
+    store: Arc<InMemoryStore>,
+    namespaces_to_seed: Vec<ResolvedNamespace>,
+    visibility: Arc<dyn tokeira_edge::workflow_service::VisibilityApi>,
+    deployments: impl FnOnce(
+        Arc<dyn tokeira_edge::workflow_service::WorkerDeploymentRuntimeApi>,
+    ) -> Arc<dyn tokeira_edge::workflow_service::WorkerDeploymentRuntimeApi>,
 ) -> WorkflowService {
     let ns_id = tokeira_types::DEFAULT_NAMESPACE_ID;
     let worker_deployments: Arc<dyn WorkerDeploymentRepository> = store.clone();
@@ -299,7 +343,6 @@ async fn build_service_with_namespaces(
     let workflow_broker = runtime.broker();
     let runtime_adapter = Arc::new(RuntimeAdapter::new(runtime));
     let resolver = Arc::new(StoreExecutionResolver::new(store.clone(), ns_id));
-    let visibility = Arc::new(EmptyVisibilityApi);
     let long_polls = LongPollGate::new(LongPollConfig::default());
 
     WorkflowService::new(
@@ -316,7 +359,7 @@ async fn build_service_with_namespaces(
         long_polls,
         router,
     )
-    .with_worker_deployment_runtime(runtime_adapter)
+    .with_worker_deployment_runtime(deployments(runtime_adapter))
 }
 
 #[tokio::test]
@@ -343,7 +386,7 @@ async fn respond_workflow_task_completed_returns_inline_sticky_wft_without_stick
     .expect("start workflow");
 
     let poll = grpc
-        .poll_workflow_task_queue(Request::new(PollWorkflowTaskQueueRequest {
+        .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
             namespace: "default".to_string(),
             task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
                 name: "queue-return-new".to_string(),
@@ -459,7 +502,7 @@ async fn priority_orders_workflow_polls_and_projects_real_band_stats_via_grpc() 
 
     for (expected_workflow_id, expected_priority_key) in [("high", 1), ("low", 5)] {
         let task = grpc
-            .poll_workflow_task_queue(Request::new(PollWorkflowTaskQueueRequest {
+            .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
                 namespace: "default".to_string(),
                 task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
                     name: queue.to_string(),
@@ -504,6 +547,10 @@ async fn workflow_task_token_rejects_a_different_request_namespace() {
 
     grpc.register_namespace(Request::new(workflowservice::RegisterNamespaceRequest {
         namespace: "another-namespace".to_string(),
+        workflow_execution_retention_period: Some(prost_types::Duration {
+            seconds: 86_400,
+            nanos: 0,
+        }),
         ..Default::default()
     }))
     .await
@@ -528,7 +575,7 @@ async fn workflow_task_token_rejects_a_different_request_namespace() {
     .expect("start workflow");
 
     let task_token = grpc
-        .poll_workflow_task_queue(Request::new(PollWorkflowTaskQueueRequest {
+        .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
             namespace: "default".to_string(),
             task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
                 name: "namespace-token-queue".to_string(),
@@ -934,7 +981,7 @@ async fn worker_deployment_routing_cycle_projects_describe_versioning_info() {
     let run_id = start.run_id;
 
     let poll = grpc
-        .poll_workflow_task_queue(Request::new(PollWorkflowTaskQueueRequest {
+        .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
             namespace: "default".to_string(),
             task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
                 name: "queue-routing".to_string(),
@@ -1334,6 +1381,10 @@ async fn register_namespace_roundtrip_and_duplicate_rejection() {
 
     grpc.register_namespace(Request::new(workflowservice::RegisterNamespaceRequest {
         namespace: "payments".to_string(),
+        workflow_execution_retention_period: Some(prost_types::Duration {
+            seconds: 86_400,
+            nanos: 0,
+        }),
         ..Default::default()
     }))
     .await
@@ -1360,6 +1411,10 @@ async fn register_namespace_roundtrip_and_duplicate_rejection() {
     let err = grpc
         .register_namespace(Request::new(workflowservice::RegisterNamespaceRequest {
             namespace: "payments".to_string(),
+            workflow_execution_retention_period: Some(prost_types::Duration {
+                seconds: 86_400,
+                nanos: 0,
+            }),
             ..Default::default()
         }))
         .await
@@ -1409,19 +1464,31 @@ async fn register_namespace_name_rule_matches_v1_31_0() {
     // registry tests use names with spaces, and the conformance corpus
     // registers parenthesised subtest-derived names
     // (namespace_handler.go @ v1.31.0). Only empty and over-length reject.
-    for namespace in ["", "x".repeat(1001).as_str()] {
+    // Both refusals come before the request's own checks, so a global flag
+    // and a missing retention do not outrank them
+    // (common/rpc/interceptor/namespace_validator.go:34, 124-129, 273-279 @ v1.31.0).
+    for (namespace, text) in [
+        ("", "Namespace not set on request."),
+        ("x".repeat(1001).as_str(), "Namespace length exceeds limit."),
+    ] {
         let err = grpc
             .register_namespace(Request::new(workflowservice::RegisterNamespaceRequest {
                 namespace: namespace.to_string(),
+                is_global_namespace: true,
                 ..Default::default()
             }))
             .await
             .expect_err("invalid namespace should fail");
         assert_eq!(err.code(), Code::InvalidArgument);
+        assert_eq!(err.message(), text);
     }
     for namespace in ["ok namespace", "Suite-Leaf-(with_policy_Fail)-and_accept"] {
         grpc.register_namespace(Request::new(workflowservice::RegisterNamespaceRequest {
             namespace: namespace.to_string(),
+            workflow_execution_retention_period: Some(prost_types::Duration {
+                seconds: 86_400,
+                nanos: 0,
+            }),
             ..Default::default()
         }))
         .await

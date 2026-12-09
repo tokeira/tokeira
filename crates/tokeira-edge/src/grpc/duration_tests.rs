@@ -485,6 +485,13 @@ fn retry_durations_validate_and_cap_each_interval() {
                 policy.maximum_interval = Some(value);
                 "MaximumInterval"
             };
+            if initial && error.is_none() {
+                // Defaulting the largest initial interval alone would derive
+                // a maximum that wraps negative, which is refused. Supply a
+                // maximum to isolate the duration cap
+                // (common/retrypolicy/retry_policy.go:49-50,70-80 @ v1.31.0).
+                policy.maximum_interval = Some(value);
+            }
             let mut request = start();
             request.retry_policy = Some(policy.clone());
             if let Some(error) = error {
@@ -646,14 +653,14 @@ fn namespace_retention_validates_and_caps() {
                 workflow_execution_retention_period: Some(value),
                 ..Default::default()
             });
-        if invalid {
-            assert_eq!(
-                result.unwrap_err().to_string(),
-                "A valid retention period is not set on request."
-            );
+        // Translation reads the period; the edge refuses a bad one after
+        // authorization and the global flag.
+        let expected = if invalid {
+            RequestedRetention::Malformed
         } else {
-            assert_eq!(result.unwrap().retention, CAP);
-        }
+            RequestedRetention::Period(CAP)
+        };
+        assert_eq!(result.unwrap().retention, expected);
     }
 }
 

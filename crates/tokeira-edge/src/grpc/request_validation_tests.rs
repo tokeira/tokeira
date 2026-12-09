@@ -1,0 +1,2855 @@
+//! The request checks of calls that start a workflow or name a run: v1.31.0's
+//! texts, its limits, and the order in which it makes them
+//! (`service/frontend/workflow_handler.go`, `service/frontend/validators.go`,
+//! `service/frontend/errors.go @ v1.31.0`).
+
+use super::*;
+
+type Start = workflowservice::StartWorkflowExecutionRequest;
+type SignalWithStart = workflowservice::SignalWithStartWorkflowExecutionRequest;
+
+const OVER_LIMIT: usize = MAX_ID_LENGTH_LIMIT + 1;
+
+fn start() -> Start {
+    Start {
+        namespace: "default".into(),
+        workflow_id: "workflow".into(),
+        workflow_type: Some(proto_common::WorkflowType {
+            name: "type".into(),
+        }),
+        task_queue: Some(normal_queue("queue")),
+        ..Default::default()
+    }
+}
+
+fn signal_with_start() -> SignalWithStart {
+    SignalWithStart {
+        namespace: "default".into(),
+        workflow_id: "workflow".into(),
+        signal_name: "signal".into(),
+        workflow_type: Some(proto_common::WorkflowType {
+            name: "type".into(),
+        }),
+        task_queue: Some(normal_queue("queue")),
+        ..Default::default()
+    }
+}
+
+fn normal_queue(name: &str) -> taskqueue_proto::TaskQueue {
+    taskqueue_proto::TaskQueue {
+        name: name.into(),
+        ..Default::default()
+    }
+}
+
+fn execution(workflow_id: &str, run_id: &str) -> proto_common::WorkflowExecution {
+    proto_common::WorkflowExecution {
+        workflow_id: workflow_id.into(),
+        run_id: run_id.into(),
+    }
+}
+
+fn seconds(seconds: i64) -> prost_types::Duration {
+    prost_types::Duration { seconds, nanos: 0 }
+}
+
+fn oversized_input() -> proto_common::Payloads {
+    proto_common::Payloads {
+        payloads: vec![proto_common::Payload {
+            data: vec![b'x'; 2 * 1024 * 1024 + 1],
+            ..Default::default()
+        }],
+    }
+}
+
+/// Translate a signal-with-start and answer the fault of its signal's size,
+/// which travels with the request, as the service does when no pinned
+/// version stands before it.
+fn signal_with_start_checked(
+    request: SignalWithStart,
+) -> Result<EdgeSignalWithStartWorkflowExecutionRequest, ProtoConversionError> {
+    let translated = signal_with_start_request_to_edge(request)?;
+    match translated.signal_refusal.clone() {
+        Some(text) => Err(ProtoConversionError::InvalidArgument(text)),
+        None => Ok(translated),
+    }
+}
+
+fn refusal<T: std::fmt::Debug>(result: Result<T, ProtoConversionError>) -> String {
+    match result {
+        Err(ProtoConversionError::InvalidArgument(text)) => text,
+        other => panic!("expected an InvalidArgument refusal, got {other:?}"),
+    }
+}
+
+/// One faulty field of a request, and the refusal it earns on its own.
+struct Fault<R> {
+    name: &'static str,
+    apply: fn(&mut R),
+    text: &'static str,
+}
+
+const REJECT_DUPLICATE_WITH_TERMINATE_EXISTING: &str = "Invalid WorkflowIDReusePolicy: \
+     WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE cannot be used together with \
+     WorkflowIdConflictPolicy WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING";
+
+fn bad_retry_policy() -> proto_common::RetryPolicy {
+    proto_common::RetryPolicy {
+        backoff_coefficient: 0.5,
+        ..Default::default()
+    }
+}
+
+fn bad_link() -> proto_common::Link {
+    proto_common::Link {
+        variant: Some(proto_common::link::Variant::WorkflowEvent(
+            proto_common::link::WorkflowEvent::default(),
+        )),
+    }
+}
+
+/// StartWorkflowExecution's checks in v1.31.0's order, the search attributes
+/// left out: they are checked between the ID policies and the priority, by the
+/// service (`prepareStartWorkflowRequest`,
+/// service/frontend/workflow_handler.go:593-687 @ v1.31.0).
+fn start_faults() -> Vec<Fault<Start>> {
+    vec![
+        Fault {
+            name: "workflow ID",
+            apply: |request| request.workflow_id.clear(),
+            text: "WorkflowId is not set on request.",
+        },
+        Fault {
+            name: "retry policy",
+            apply: |request| request.retry_policy = Some(bad_retry_policy()),
+            text: "BackoffCoefficient cannot be less than 1 on retry policy.",
+        },
+        Fault {
+            name: "start delay",
+            apply: |request| {
+                if request.cron_schedule.is_empty() {
+                    request.cron_schedule = "* * * * *".into();
+                }
+                // A zero delay counts: v1.31.0 tests the field's presence.
+                request.workflow_start_delay = Some(seconds(0));
+            },
+            text: "CronSchedule and WorkflowStartDelay may not be used together.",
+        },
+        Fault {
+            name: "cron schedule",
+            apply: |request| request.cron_schedule = "not a schedule".into(),
+            text: "invalid CronSchedule.",
+        },
+        Fault {
+            name: "workflow type",
+            apply: |request| request.workflow_type = None,
+            text: "WorkflowType is not set on request.",
+        },
+        Fault {
+            name: "task queue",
+            apply: |request| request.task_queue = None,
+            text: "taskQueue is not set",
+        },
+        Fault {
+            name: "timeouts",
+            apply: |request| request.workflow_run_timeout = Some(seconds(-1)),
+            text: "An invalid WorkflowRunTimeoutSeconds is set on request. cause: negative duration",
+        },
+        Fault {
+            name: "request ID",
+            apply: |request| request.request_id = "r".repeat(OVER_LIMIT),
+            text: "RequestId length exceeds limit.",
+        },
+        Fault {
+            name: "ID policies",
+            apply: |request| {
+                request.workflow_id_reuse_policy =
+                    enums::WorkflowIdReusePolicy::RejectDuplicate as i32;
+                request.workflow_id_conflict_policy =
+                    enums::WorkflowIdConflictPolicy::TerminateExisting as i32;
+            },
+            text: REJECT_DUPLICATE_WITH_TERMINATE_EXISTING,
+        },
+        Fault {
+            name: "priority",
+            apply: |request| {
+                request.priority = Some(proto_common::Priority {
+                    priority_key: -1,
+                    ..Default::default()
+                });
+            },
+            text: "priority key can't be negative",
+        },
+        Fault {
+            name: "callbacks",
+            apply: |request| {
+                request.completion_callbacks =
+                    vec![proto_common::Callback::default(); MAX_CALLBACKS_PER_WORKFLOW + 1];
+            },
+            text: "cannot attach more than 32 callbacks to a workflow",
+        },
+        Fault {
+            name: "links",
+            apply: |request| request.links = vec![bad_link()],
+            text: "workflow event link must not have an empty namespace field",
+        },
+        Fault {
+            name: "input",
+            apply: |request| request.input = Some(oversized_input()),
+            text: "Blob data size exceeds limit.",
+        },
+    ]
+}
+
+/// SignalWithStartWorkflowExecution's checks in v1.31.0's order, the search
+/// attributes left out as for a start
+/// (service/frontend/workflow_handler.go:2269-2360 @ v1.31.0).
+fn signal_with_start_faults() -> Vec<Fault<SignalWithStart>> {
+    vec![
+        Fault {
+            name: "workflow ID",
+            apply: |request| request.workflow_id.clear(),
+            text: "WorkflowId is not set on request.",
+        },
+        Fault {
+            name: "signal name",
+            apply: |request| request.signal_name.clear(),
+            text: "SignalName is not set on request.",
+        },
+        Fault {
+            name: "workflow type",
+            apply: |request| request.workflow_type = None,
+            text: "WorkflowType is not set on request.",
+        },
+        Fault {
+            name: "task queue",
+            apply: |request| request.task_queue = None,
+            text: "taskQueue is not set",
+        },
+        Fault {
+            name: "request ID",
+            apply: |request| request.request_id = "r".repeat(OVER_LIMIT),
+            text: "RequestId length exceeds limit.",
+        },
+        Fault {
+            name: "timeouts",
+            apply: |request| request.workflow_run_timeout = Some(seconds(-1)),
+            text: "An invalid WorkflowRunTimeoutSeconds is set on request. cause: negative duration",
+        },
+        Fault {
+            name: "retry policy",
+            apply: |request| request.retry_policy = Some(bad_retry_policy()),
+            text: "BackoffCoefficient cannot be less than 1 on retry policy.",
+        },
+        Fault {
+            name: "start delay",
+            apply: |request| {
+                if request.cron_schedule.is_empty() {
+                    request.cron_schedule = "* * * * *".into();
+                }
+                request.workflow_start_delay = Some(seconds(0));
+            },
+            text: "CronSchedule and WorkflowStartDelay may not be used together.",
+        },
+        Fault {
+            name: "ID policies",
+            apply: |request| {
+                request.workflow_id_reuse_policy =
+                    enums::WorkflowIdReusePolicy::RejectDuplicate as i32;
+                request.workflow_id_conflict_policy =
+                    enums::WorkflowIdConflictPolicy::TerminateExisting as i32;
+            },
+            text: REJECT_DUPLICATE_WITH_TERMINATE_EXISTING,
+        },
+        Fault {
+            name: "cron schedule",
+            apply: |request| request.cron_schedule = "not a schedule".into(),
+            text: "invalid CronSchedule.",
+        },
+        Fault {
+            name: "priority",
+            apply: |request| {
+                request.priority = Some(proto_common::Priority {
+                    priority_key: -1,
+                    ..Default::default()
+                });
+            },
+            text: "priority key can't be negative",
+        },
+        Fault {
+            name: "links",
+            apply: |request| request.links = vec![bad_link()],
+            text: "workflow event link must not have an empty namespace field",
+        },
+        Fault {
+            name: "input",
+            apply: |request| request.input = Some(oversized_input()),
+            text: "Blob data size exceeds limit.",
+        },
+        Fault {
+            name: "signal input",
+            apply: |request| request.signal_input = Some(oversized_input()),
+            text: "Blob data size exceeds limit.",
+        },
+    ]
+}
+
+/// Each fault alone earns its own text, and of two neighbouring faults the
+/// earlier check answers.
+fn assert_first_error_table<R, T: std::fmt::Debug>(
+    valid: fn() -> R,
+    faults: &[Fault<R>],
+    translate: fn(R) -> Result<T, ProtoConversionError>,
+) {
+    assert!(translate(valid()).is_ok(), "the base request is valid");
+    for fault in faults {
+        let mut request = valid();
+        (fault.apply)(&mut request);
+        assert_eq!(refusal(translate(request)), fault.text, "{}", fault.name);
+    }
+    for pair in faults.windows(2) {
+        let (first, second) = (&pair[0], &pair[1]);
+        let mut request = valid();
+        // The later fault is set first, so that a fault which needs a field
+        // the other also sets (the cron schedule) keeps the other's value.
+        (second.apply)(&mut request);
+        (first.apply)(&mut request);
+        assert_eq!(
+            refusal(translate(request)),
+            first.text,
+            "{} before {}",
+            first.name,
+            second.name
+        );
+    }
+}
+
+#[test]
+fn start_reports_the_first_fault_in_v1_31_0_order() {
+    assert_first_error_table(start, &start_faults(), start_request_to_edge);
+}
+
+#[test]
+fn signal_with_start_reports_the_first_fault_in_v1_31_0_order() {
+    assert_first_error_table(
+        signal_with_start,
+        &signal_with_start_faults(),
+        signal_with_start_checked,
+    );
+}
+
+/// Signal-with-start has no FAIL conflict policy: the refusal names it and
+/// comes after the ID policies' own check and before the cron schedule
+/// (service/frontend/workflow_handler.go:2332-2336; errors.go:113 @ v1.31.0).
+#[test]
+fn signal_with_start_refuses_the_fail_conflict_policy() {
+    const TEXT: &str = "Invalid WorkflowIDConflictPolicy: WORKFLOW_ID_CONFLICT_POLICY_FAIL is not \
+                        supported for this operation.";
+    let mut request = signal_with_start();
+    request.workflow_id_conflict_policy = enums::WorkflowIdConflictPolicy::Fail as i32;
+    assert_eq!(
+        refusal(signal_with_start_request_to_edge(request.clone())),
+        TEXT
+    );
+    request.cron_schedule = "not a schedule".into();
+    assert_eq!(
+        refusal(signal_with_start_request_to_edge(request.clone())),
+        TEXT
+    );
+    request.cron_schedule = "* * * * *".into();
+    request.workflow_start_delay = Some(seconds(1));
+    assert_eq!(
+        refusal(signal_with_start_request_to_edge(request)),
+        "CronSchedule and WorkflowStartDelay may not be used together."
+    );
+}
+
+/// The limit counts bytes, and only a longer value is refused: 1,000 bytes
+/// pass, 1,001 are refused, and 334 three-byte characters are 1,002 bytes.
+#[test]
+fn id_lengths_are_measured_in_bytes_and_refused_only_over_the_limit() {
+    let at = "a".repeat(MAX_ID_LENGTH_LIMIT);
+    let over = "a".repeat(OVER_LIMIT);
+    let multi_byte = "\u{20ac}".repeat(334);
+    assert_eq!(multi_byte.len(), 1002);
+    assert_eq!(multi_byte.chars().count(), 334);
+
+    type Set<R> = fn(&mut R, &str);
+    let start_fields: [(Set<Start>, &str); 4] = [
+        (
+            |request, value| request.workflow_id = value.into(),
+            "WorkflowId length exceeds limit.",
+        ),
+        (
+            |request, value| {
+                request.workflow_type = Some(proto_common::WorkflowType { name: value.into() });
+            },
+            "WorkflowType length exceeds limit.",
+        ),
+        (
+            |request, value| request.task_queue = Some(normal_queue(value)),
+            "taskQueue length exceeds limit",
+        ),
+        (
+            |request, value| request.request_id = value.into(),
+            "RequestId length exceeds limit.",
+        ),
+    ];
+    for (set, text) in start_fields {
+        let mut request = start();
+        set(&mut request, &at);
+        assert!(start_request_to_edge(request).is_ok(), "{text}");
+        for value in [&over, &multi_byte] {
+            let mut request = start();
+            set(&mut request, value);
+            assert_eq!(refusal(start_request_to_edge(request)), text);
+        }
+    }
+
+    let signal_with_start_fields: [(Set<SignalWithStart>, &str); 5] = [
+        (
+            |request, value| request.workflow_id = value.into(),
+            "WorkflowId length exceeds limit.",
+        ),
+        (
+            |request, value| request.signal_name = value.into(),
+            "SignalName length exceeds limit.",
+        ),
+        (
+            |request, value| {
+                request.workflow_type = Some(proto_common::WorkflowType { name: value.into() });
+            },
+            "WorkflowType length exceeds limit.",
+        ),
+        (
+            |request, value| request.task_queue = Some(normal_queue(value)),
+            "taskQueue length exceeds limit",
+        ),
+        (
+            |request, value| request.request_id = value.into(),
+            "RequestId length exceeds limit.",
+        ),
+    ];
+    for (set, text) in signal_with_start_fields {
+        let mut request = signal_with_start();
+        set(&mut request, &at);
+        assert!(signal_with_start_request_to_edge(request).is_ok(), "{text}");
+        for value in [&over, &multi_byte] {
+            let mut request = signal_with_start();
+            set(&mut request, value);
+            assert_eq!(refusal(signal_with_start_request_to_edge(request)), text);
+        }
+    }
+}
+
+/// `tqid.NormalizeAndValidateUserDefined`'s rules, in its order
+/// (common/tqid/task_queue_validator.go:76-145;
+/// common/primitives/task_queues.go:30-45 @ v1.31.0).
+#[test]
+fn a_starts_task_queue_is_checked_rule_by_rule() {
+    let sticky = |name: &str, normal_name: &str| taskqueue_proto::TaskQueue {
+        name: name.into(),
+        kind: enums::TaskQueueKind::Sticky as i32,
+        normal_name: normal_name.into(),
+    };
+    let long = "q".repeat(OVER_LIMIT);
+    let long_reserved = format!("/_sys/{long}");
+    let cases: Vec<(Option<taskqueue_proto::TaskQueue>, Result<(), &str>)> = vec![
+        (None, Err("taskQueue is not set")),
+        (Some(normal_queue("")), Err("missing task queue name")),
+        // An empty name outranks a sticky queue's over-long normal name.
+        (Some(sticky("", &long)), Err("missing task queue name")),
+        (
+            Some(normal_queue(&long)),
+            Err("taskQueue length exceeds limit"),
+        ),
+        // The length outranks the reserved prefix.
+        (
+            Some(normal_queue(&long_reserved)),
+            Err("taskQueue length exceeds limit"),
+        ),
+        (
+            Some(normal_queue("/_sys/queue")),
+            Err("task queue name cannot start with reserved prefix /_sys/"),
+        ),
+        // The name's prefix outranks the sticky queue's normal name.
+        (
+            Some(sticky("/_sys/queue", &long)),
+            Err("task queue name cannot start with reserved prefix /_sys/"),
+        ),
+        (
+            Some(sticky("sticky", &long)),
+            Err("taskQueue length exceeds limit"),
+        ),
+        // A sticky queue's normal name gets the length check and no other.
+        (Some(sticky("sticky", "/_sys/queue")), Ok(())),
+        (Some(sticky("sticky", "")), Ok(())),
+        // A normal queue's normal name is not looked at.
+        (
+            Some(taskqueue_proto::TaskQueue {
+                normal_name: long.clone(),
+                ..normal_queue("queue")
+            }),
+            Ok(()),
+        ),
+        // The internal per-namespace queue comes last.
+        (
+            Some(sticky(PER_NS_WORKER_TASK_QUEUE, &long)),
+            Err("taskQueue length exceeds limit"),
+        ),
+        (
+            Some(normal_queue(PER_NS_WORKER_TASK_QUEUE)),
+            Err("cannot use internal per-namespace task queue:temporal-sys-per-ns-tq"),
+        ),
+        (Some(normal_queue(&"q".repeat(MAX_ID_LENGTH_LIMIT))), Ok(())),
+    ];
+    for (task_queue, expected) in cases {
+        let mut request = start();
+        request.task_queue = task_queue.clone();
+        let mut signal = signal_with_start();
+        signal.task_queue = task_queue.clone();
+        match expected {
+            Ok(()) => {
+                assert!(start_request_to_edge(request).is_ok(), "{task_queue:?}");
+                assert!(
+                    signal_with_start_request_to_edge(signal).is_ok(),
+                    "{task_queue:?}"
+                );
+            }
+            Err(text) => {
+                assert_eq!(refusal(start_request_to_edge(request)), text);
+                assert_eq!(refusal(signal_with_start_request_to_edge(signal)), text);
+            }
+        }
+    }
+}
+
+fn multi_operation(
+    start: Start,
+    update: workflowservice::UpdateWorkflowExecutionRequest,
+) -> workflowservice::ExecuteMultiOperationRequest {
+    use workflowservice::execute_multi_operation_request::{Operation, operation};
+    workflowservice::ExecuteMultiOperationRequest {
+        namespace: "default".into(),
+        operations: vec![
+            Operation {
+                operation: Some(operation::Operation::StartWorkflow(start)),
+            },
+            Operation {
+                operation: Some(operation::Operation::UpdateWorkflow(update)),
+            },
+        ],
+        ..Default::default()
+    }
+}
+
+fn update(workflow_id: &str) -> workflowservice::UpdateWorkflowExecutionRequest {
+    use tokeira_proto::public::temporal::api::update::v1 as update;
+    workflowservice::UpdateWorkflowExecutionRequest {
+        namespace: "default".into(),
+        workflow_execution: Some(execution(workflow_id, "")),
+        request: Some(update::Request {
+            meta: Some(update::Meta {
+                update_id: "update".into(),
+                identity: "client".into(),
+            }),
+            input: Some(update::Input {
+                header: None,
+                name: "update".into(),
+                args: None,
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// The start operation of ExecuteMultiOperation makes a start's frontend
+/// checks: the same fault is that operation's error, and the update is aborted
+/// (service/frontend/workflow_handler.go:758-831 @ v1.31.0). The input limit
+/// is history's check, made only when the call starts a new run
+/// (service/history/api/multioperation/api.go:186-236 @ v1.31.0), so its fault
+/// travels with the converted request.
+#[test]
+fn the_multi_operation_start_makes_a_starts_checks() {
+    for fault in start_faults() {
+        let mut request = start();
+        (fault.apply)(&mut request);
+        let translated =
+            multi_operation_request_to_edge(multi_operation(request, update("workflow")));
+        if fault.name == "input" {
+            assert_eq!(
+                translated
+                    .expect(fault.name)
+                    .start_new_run_refusal
+                    .as_deref(),
+                Some(fault.text)
+            );
+            continue;
+        }
+        let error = translated.expect_err(fault.name);
+        let MultiOperationRequestError::PerOperation { start, .. } = &error else {
+            panic!("expected an operation's error, got {error:?}");
+        };
+        assert_eq!(start.as_deref(), Some(fault.text), "{}", fault.name);
+        let status = multi_operation_request_error_to_status(error);
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.message(), "Update-with-Start could not be executed.");
+        let details = RpcStatus::decode(status.details()).unwrap();
+        let failure = errordetails_proto::MultiOperationExecutionFailure::decode(
+            details.details[0].value.as_slice(),
+        )
+        .unwrap();
+        assert_eq!(
+            failure.statuses[0].code,
+            tonic::Code::InvalidArgument as i32
+        );
+        assert_eq!(failure.statuses[0].message, fault.text, "{}", fault.name);
+        // The update is aborted beside every start fault. The two workflow
+        // IDs are compared only when both operations converted, so a start
+        // without one leaves the update aborted too
+        // (workflow_handler.go:766-778 @ v1.31.0).
+        assert_eq!(failure.statuses[1].code, tonic::Code::Aborted as i32);
+        assert_eq!(failure.statuses[1].message, "Operation was aborted.");
+    }
+}
+
+/// v1.31.0 converts each operation on its own and reports every fault side by
+/// side (`convertToHistoryMultiOperationRequest`,
+/// service/frontend/workflow_handler.go:754-791 @ v1.31.0). A start that sent
+/// search attributes is settled by the service's check of them.
+#[test]
+fn a_multi_operation_reports_each_operations_fault() {
+    let attributes = || {
+        Some(proto_common::SearchAttributes {
+            indexed_fields: [("CustomKey".to_owned(), proto_common::Payload::default())].into(),
+        })
+    };
+    let mut no_meta = update("workflow");
+    no_meta.request.as_mut().unwrap().meta = None;
+
+    // Both operations at fault, each with its own error.
+    let mut request = start();
+    request.workflow_type = None;
+    assert_eq!(
+        multi_operation_request_to_edge(multi_operation(request, no_meta.clone())).unwrap_err(),
+        MultiOperationRequestError::PerOperation {
+            start: Some("WorkflowType is not set on request.".to_owned()),
+            update: Some(UPDATE_META_NOT_SET.to_owned()),
+        }
+    );
+
+    // A start fault with a different workflow ID on the update: aborted, not
+    // the ID comparison.
+    let mut request = start();
+    request.workflow_type = None;
+    assert_eq!(
+        multi_operation_request_to_edge(multi_operation(request, update("another"))).unwrap_err(),
+        MultiOperationRequestError::PerOperation {
+            start: Some("WorkflowType is not set on request.".to_owned()),
+            update: None,
+        }
+    );
+    assert_eq!(
+        multi_operation_request_to_edge(multi_operation(start(), update("another"))).unwrap_err(),
+        MultiOperationRequestError::PerOperation {
+            start: None,
+            update: Some(MULTI_OP_WORKFLOW_ID_INCONSISTENT.to_owned()),
+        }
+    );
+
+    // With search attributes on the start, the update's fault waits for the
+    // service's check of them.
+    let mut request = start();
+    request.search_attributes = attributes();
+    let unsettled =
+        || multi_operation_request_to_edge(multi_operation(request.clone(), no_meta.clone()));
+    match unsettled().unwrap_err() {
+        MultiOperationRequestError::StartUnsettled {
+            namespace,
+            admission,
+            update,
+        } => {
+            assert_eq!(namespace, "default");
+            assert_eq!(admission.sent, attributes().unwrap());
+            assert_eq!(admission.later_refusal, None);
+            assert_eq!(
+                update,
+                MultiOperationUpdateRefusal::Request(UPDATE_META_NOT_SET.to_owned())
+            );
+        }
+        other => panic!("expected an unsettled start, got {other:?}"),
+    }
+    assert_eq!(
+        unsettled().unwrap_err().settle_start(None),
+        MultiOperationRequestError::PerOperation {
+            start: None,
+            update: Some(UPDATE_META_NOT_SET.to_owned()),
+        }
+    );
+    assert_eq!(
+        unsettled()
+            .unwrap_err()
+            .settle_start(Some("start fault".to_owned())),
+        MultiOperationRequestError::PerOperation {
+            start: Some("start fault".to_owned()),
+            update: Some(UPDATE_META_NOT_SET.to_owned()),
+        }
+    );
+
+    // The ID comparison stands only beside a clean start.
+    let inconsistent =
+        || multi_operation_request_to_edge(multi_operation(request.clone(), update("another")));
+    assert!(matches!(
+        inconsistent().unwrap_err(),
+        MultiOperationRequestError::StartUnsettled {
+            update: MultiOperationUpdateRefusal::WorkflowIdInconsistent,
+            ..
+        }
+    ));
+    assert_eq!(
+        inconsistent().unwrap_err().settle_start(None),
+        MultiOperationRequestError::PerOperation {
+            start: None,
+            update: Some(MULTI_OP_WORKFLOW_ID_INCONSISTENT.to_owned()),
+        }
+    );
+    assert_eq!(
+        inconsistent()
+            .unwrap_err()
+            .settle_start(Some("start fault".to_owned())),
+        MultiOperationRequestError::PerOperation {
+            start: Some("start fault".to_owned()),
+            update: None,
+        }
+    );
+}
+
+/// The versioning override is history's check, after the frontend's and after
+/// the input and memo limits, so it waits behind the search attributes; on a
+/// signal-with-start it precedes the signal input's limit
+/// (service/history/api/startworkflow/api.go:133-142;
+/// service/history/api/signalwithstartworkflow/api.go:68-77 @ v1.31.0).
+/// v1.31.0 makes no check of a start's eager worker deployment options, so
+/// Tokeira's own refusal of a malformed one comes last.
+#[test]
+fn the_versioning_override_and_eager_options_follow_the_search_attributes() {
+    const OVERRIDE_FAULT: &str = "must provide version if override is pinned.";
+    let bad_override = || {
+        Some(workflow::VersioningOverride {
+            r#override: Some(workflow::versioning_override::Override::Pinned(
+                workflow::versioning_override::PinnedOverride {
+                    behavior: workflow::versioning_override::PinnedOverrideBehavior::Pinned as i32,
+                    version: None,
+                },
+            )),
+            ..Default::default()
+        })
+    };
+    let bad_eager_options = || {
+        Some(deployment_proto::WorkerDeploymentOptions {
+            worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
+            ..Default::default()
+        })
+    };
+    let attributes = || {
+        Some(proto_common::SearchAttributes {
+            indexed_fields: [("CustomKey".to_owned(), proto_common::Payload::default())].into(),
+        })
+    };
+
+    // Without search attributes the faults are refused at once, in order.
+    let mut request = start();
+    request.versioning_override = bad_override();
+    request.eager_worker_deployment_options = bad_eager_options();
+    assert_eq!(
+        refusal(start_request_to_edge(request.clone())),
+        OVERRIDE_FAULT
+    );
+    request.input = Some(oversized_input());
+    assert_eq!(
+        refusal(start_request_to_edge(request.clone())),
+        "Blob data size exceeds limit."
+    );
+    request.input = None;
+    request.versioning_override = None;
+    // The eager options' fault is Tokeira's own: it travels with the request,
+    // for the runtime to answer only where a run is about to be started.
+    const EAGER_FAULT: &str =
+        "missing required field: StartWorkflowExecutionRequest.eager_worker_deployment_options";
+    assert_eq!(
+        start_request_to_edge(request.clone())
+            .expect("the eager options' fault travels")
+            .own_refusal
+            .as_deref(),
+        Some(EAGER_FAULT)
+    );
+
+    // With search attributes the override's fault waits behind them, and the
+    // eager options' still travels.
+    request.search_attributes = attributes();
+    let translated =
+        start_request_to_edge(request.clone()).expect("the eager options' fault travels");
+    assert_eq!(translated.own_refusal.as_deref(), Some(EAGER_FAULT));
+    assert_eq!(
+        translated.search_attribute_admission.unwrap().later_refusal,
+        None
+    );
+    request.versioning_override = bad_override();
+    let admission = start_request_to_edge(request)
+        .expect("the override's fault waits")
+        .search_attribute_admission
+        .unwrap();
+    assert_eq!(admission.later_refusal.as_deref(), Some(OVERRIDE_FAULT));
+
+    let mut request = signal_with_start();
+    request.versioning_override = bad_override();
+    request.signal_input = Some(oversized_input());
+    assert_eq!(
+        refusal(signal_with_start_request_to_edge(request.clone())),
+        OVERRIDE_FAULT
+    );
+    request.input = Some(oversized_input());
+    assert_eq!(
+        refusal(signal_with_start_request_to_edge(request.clone())),
+        "Blob data size exceeds limit."
+    );
+    request.input = None;
+    request.signal_input = None;
+    request.search_attributes = attributes();
+    let admission = signal_with_start_request_to_edge(request)
+        .expect("the override's fault waits")
+        .search_attribute_admission
+        .unwrap();
+    assert_eq!(admission.later_refusal.as_deref(), Some(OVERRIDE_FAULT));
+}
+
+/// The on-conflict options' one refusal, between the ID policies and the
+/// search attributes (`validateOnConflictOptions`,
+/// service/frontend/workflow_handler.go:652-654, 6200-6208 @ v1.31.0).
+#[test]
+fn on_conflict_options_require_the_request_id_for_callbacks() {
+    const TEXT: &str = "attaching request ID is required for attaching completion callbacks";
+    let options = |attach_request_id| {
+        Some(workflow::OnConflictOptions {
+            attach_request_id,
+            attach_completion_callbacks: true,
+            attach_links: false,
+        })
+    };
+    let mut request = start();
+    request.on_conflict_options = options(false);
+    // Ahead of the search attributes and of everything after them.
+    request.search_attributes = Some(proto_common::SearchAttributes {
+        indexed_fields: [("CustomKey".to_owned(), proto_common::Payload::default())].into(),
+    });
+    request.input = Some(oversized_input());
+    assert_eq!(refusal(start_request_to_edge(request.clone())), TEXT);
+    // Behind the ID policies.
+    request.workflow_id_reuse_policy = enums::WorkflowIdReusePolicy::RejectDuplicate as i32;
+    request.workflow_id_conflict_policy = enums::WorkflowIdConflictPolicy::TerminateExisting as i32;
+    assert_eq!(
+        refusal(start_request_to_edge(request)),
+        REJECT_DUPLICATE_WITH_TERMINATE_EXISTING
+    );
+
+    let mut request = start();
+    request.on_conflict_options = options(true);
+    assert!(start_request_to_edge(request).is_ok());
+}
+
+/// With search attributes on the request, a fault among the checks v1.31.0
+/// makes after them is carried for the service to report after them; one
+/// among the earlier checks is still refused at once.
+#[test]
+fn faults_after_the_search_attributes_wait_behind_them() {
+    let attributes = || {
+        Some(proto_common::SearchAttributes {
+            indexed_fields: [("CustomKey".to_owned(), proto_common::Payload::default())].into(),
+        })
+    };
+    let later = ["priority", "callbacks", "links", "input", "signal input"];
+
+    for fault in start_faults() {
+        let mut request = start();
+        request.search_attributes = attributes();
+        (fault.apply)(&mut request);
+        let translated = start_request_to_edge(request);
+        if later.contains(&fault.name) {
+            let admission = translated
+                .expect(fault.name)
+                .search_attribute_admission
+                .expect("search attributes carried as sent");
+            assert_eq!(admission.sent, attributes().unwrap());
+            assert_eq!(admission.later_refusal.as_deref(), Some(fault.text));
+        } else {
+            assert_eq!(refusal(translated), fault.text, "{}", fault.name);
+        }
+    }
+    for fault in signal_with_start_faults() {
+        let mut request = signal_with_start();
+        request.search_attributes = attributes();
+        (fault.apply)(&mut request);
+        let translated = signal_with_start_request_to_edge(request);
+        if fault.name == "signal input" {
+            // The signal's fault travels on its own: the service answers it
+            // after the override's pinned version.
+            let translated = translated.expect(fault.name);
+            assert_eq!(translated.signal_refusal.as_deref(), Some(fault.text));
+            assert_eq!(
+                translated
+                    .search_attribute_admission
+                    .expect("search attributes carried as sent")
+                    .later_refusal,
+                None
+            );
+        } else if later.contains(&fault.name) {
+            let admission = translated
+                .expect(fault.name)
+                .search_attribute_admission
+                .expect("search attributes carried as sent");
+            assert_eq!(admission.later_refusal.as_deref(), Some(fault.text));
+        } else {
+            assert_eq!(refusal(translated), fault.text, "{}", fault.name);
+        }
+    }
+
+    // An empty map has nothing to check, so nothing waits.
+    let mut request = start();
+    request.search_attributes = Some(proto_common::SearchAttributes::default());
+    request.input = Some(oversized_input());
+    assert_eq!(
+        refusal(start_request_to_edge(request)),
+        "Blob data size exceeds limit."
+    );
+
+    // A valid request carries its search attributes and no refusal.
+    let mut request = start();
+    request.search_attributes = attributes();
+    let admission = start_request_to_edge(request)
+        .unwrap()
+        .search_attribute_admission
+        .unwrap();
+    assert_eq!(admission.later_refusal, None);
+
+    // The multi-operation start's own prohibitions follow all of a start's
+    // checks, so they wait too.
+    let mut request = start();
+    request.search_attributes = attributes();
+    request.request_eager_execution = true;
+    let translated =
+        multi_operation_request_to_edge(multi_operation(request, update("workflow"))).unwrap();
+    assert_eq!(
+        translated
+            .start
+            .search_attribute_admission
+            .unwrap()
+            .later_refusal
+            .as_deref(),
+        Some(MULTI_OP_START_EAGER)
+    );
+    let mut request = start();
+    request.request_eager_execution = true;
+    assert_eq!(
+        multi_operation_request_to_edge(multi_operation(request, update("workflow"))).unwrap_err(),
+        MultiOperationRequestError::PerOperation {
+            start: Some(MULTI_OP_START_EAGER.to_owned()),
+            update: None,
+        }
+    );
+}
+
+/// ExecuteMultiOperation's frontend checks come before history's. The three
+/// prohibitions close the frontend's conversion of the start
+/// (service/frontend/workflow_handler.go:803-819 @ v1.31.0); the input and
+/// memo limits and the versioning override are history's
+/// (service/history/api/create_workflow_util.go:212-316,
+/// service/history/api/startworkflow/api.go:133-142 @ v1.31.0), which checks
+/// the start only when the call starts a new run
+/// (service/history/api/multioperation/api.go:186-236, 360-368 @ v1.31.0).
+#[test]
+fn a_multi_operation_makes_the_frontend_checks_before_historys() {
+    let attributes = || {
+        Some(proto_common::SearchAttributes {
+            indexed_fields: [("CustomKey".to_owned(), proto_common::Payload::default())].into(),
+        })
+    };
+    let prohibitions: [(fn(&mut Start), &str); 3] = [
+        (
+            |request| request.cron_schedule = "* * * * *".into(),
+            MULTI_OP_START_CRON,
+        ),
+        (
+            |request| request.request_eager_execution = true,
+            MULTI_OP_START_EAGER,
+        ),
+        (
+            |request| request.workflow_start_delay = Some(seconds(1)),
+            MULTI_OP_START_DELAY,
+        ),
+    ];
+    let history_faults: [fn(&mut Start); 2] = [
+        |request| request.input = Some(oversized_input()),
+        |request| {
+            request.versioning_override = Some(workflow::VersioningOverride {
+                r#override: Some(workflow::versioning_override::Override::Pinned(
+                    workflow::versioning_override::PinnedOverride {
+                        behavior: workflow::versioning_override::PinnedOverrideBehavior::Pinned
+                            as i32,
+                        version: None,
+                    },
+                )),
+                ..Default::default()
+            });
+        },
+    ];
+
+    // A prohibition is reported ahead of a fault of history's.
+    for (prohibit, text) in prohibitions {
+        for history_fault in history_faults {
+            let mut request = start();
+            history_fault(&mut request);
+            prohibit(&mut request);
+            assert_eq!(
+                multi_operation_request_to_edge(multi_operation(
+                    request.clone(),
+                    update("workflow")
+                ))
+                .unwrap_err(),
+                MultiOperationRequestError::PerOperation {
+                    start: Some(text.to_owned()),
+                    update: None,
+                },
+                "{text}"
+            );
+            // Behind search attributes the prohibition is the fault that
+            // waits, and history's still travels with the request.
+            request.search_attributes = attributes();
+            let translated =
+                multi_operation_request_to_edge(multi_operation(request, update("workflow")))
+                    .unwrap();
+            assert_eq!(
+                translated
+                    .start
+                    .search_attribute_admission
+                    .unwrap()
+                    .later_refusal
+                    .as_deref(),
+                Some(text)
+            );
+            assert!(translated.start_new_run_refusal.is_some());
+        }
+    }
+
+    // A start whose only fault is history's converts: the fault is the
+    // refusal of a new run, and nothing waits behind the search attributes.
+    let mut no_meta = update("workflow");
+    no_meta.request.as_mut().unwrap().meta = None;
+    for history_fault in history_faults {
+        let mut request = start();
+        history_fault(&mut request);
+        let translated =
+            multi_operation_request_to_edge(multi_operation(request.clone(), update("workflow")))
+                .unwrap();
+        assert!(translated.start_new_run_refusal.is_some());
+
+        // Beside a frontend fault of the update's, that start is aborted:
+        // history never sees the call.
+        assert_eq!(
+            multi_operation_request_to_edge(multi_operation(request.clone(), no_meta.clone()))
+                .unwrap_err(),
+            MultiOperationRequestError::PerOperation {
+                start: None,
+                update: Some(UPDATE_META_NOT_SET.to_owned()),
+            }
+        );
+        let status = multi_operation_request_error_to_status(
+            multi_operation_request_to_edge(multi_operation(request.clone(), no_meta.clone()))
+                .unwrap_err(),
+        );
+        let details = RpcStatus::decode(status.details()).unwrap();
+        let failure = errordetails_proto::MultiOperationExecutionFailure::decode(
+            details.details[0].value.as_slice(),
+        )
+        .unwrap();
+        assert_eq!(failure.statuses[0].code, tonic::Code::Aborted as i32);
+        assert_eq!(failure.statuses[0].message, "Operation was aborted.");
+        assert_eq!(failure.statuses[1].message, UPDATE_META_NOT_SET);
+
+        // The same with search attributes, once the service has passed them.
+        request.search_attributes = attributes();
+        let translated =
+            multi_operation_request_to_edge(multi_operation(request.clone(), update("workflow")))
+                .unwrap();
+        assert_eq!(
+            translated
+                .start
+                .search_attribute_admission
+                .unwrap()
+                .later_refusal,
+            None
+        );
+        assert!(translated.start_new_run_refusal.is_some());
+        assert_eq!(
+            multi_operation_request_to_edge(multi_operation(request, no_meta.clone()))
+                .unwrap_err()
+                .settle_start(None),
+            MultiOperationRequestError::PerOperation {
+                start: None,
+                update: Some(UPDATE_META_NOT_SET.to_owned()),
+            }
+        );
+    }
+
+    // The input limit is reported ahead of the override, as history checks
+    // them.
+    let mut request = start();
+    for history_fault in history_faults {
+        history_fault(&mut request);
+    }
+    assert_eq!(
+        multi_operation_request_to_edge(multi_operation(request, update("workflow")))
+            .unwrap()
+            .start_new_run_refusal
+            .as_deref(),
+        Some("Blob data size exceeds limit.")
+    );
+}
+
+/// Tokeira's own refusals of a multi-operation start travel with the
+/// converted request, beside history's fault: they apply only where the call
+/// is about to start a run, which the runtime decides. Translation reports
+/// only the frontend's fault.
+#[test]
+fn a_multi_operation_carries_tokeiras_own_start_refusals() {
+    let own_faults: [fn(&mut Start); 3] = [
+        |request| request.continued_failure = Some(Default::default()),
+        |request| request.last_completion_result = Some(Default::default()),
+        |request| {
+            request.eager_worker_deployment_options =
+                Some(deployment_proto::WorkerDeploymentOptions {
+                    worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
+                    ..Default::default()
+                });
+        },
+    ];
+    for own_fault in own_faults {
+        let mut request = start();
+        own_fault(&mut request);
+        // The text is the one a start on its own carries.
+        let text = start_request_to_edge(request.clone())
+            .expect("a start on its own carries the refusal")
+            .own_refusal
+            .expect("the refusal");
+
+        let translated =
+            multi_operation_request_to_edge(multi_operation(request.clone(), update("workflow")))
+                .unwrap();
+        assert_eq!(translated.start_own_refusal.as_deref(), Some(text.as_str()));
+        assert_eq!(translated.start_new_run_refusal, None);
+
+        // Beside history's fault, each is carried.
+        let mut both = request.clone();
+        both.input = Some(oversized_input());
+        let translated =
+            multi_operation_request_to_edge(multi_operation(both, update("workflow"))).unwrap();
+        assert_eq!(translated.start_own_refusal.as_deref(), Some(text.as_str()));
+        assert_eq!(
+            translated.start_new_run_refusal.as_deref(),
+            Some("Blob data size exceeds limit.")
+        );
+
+        // Nothing of it waits behind the search attributes.
+        let mut with_attributes = request.clone();
+        with_attributes.search_attributes = Some(proto_common::SearchAttributes {
+            indexed_fields: [("CustomKey".to_owned(), proto_common::Payload::default())].into(),
+        });
+        let translated =
+            multi_operation_request_to_edge(multi_operation(with_attributes, update("workflow")))
+                .unwrap();
+        assert_eq!(
+            translated
+                .start
+                .search_attribute_admission
+                .unwrap()
+                .later_refusal,
+            None
+        );
+        assert_eq!(translated.start_own_refusal.as_deref(), Some(text.as_str()));
+
+        // A frontend fault is the operation's error at once.
+        let mut frontend = request.clone();
+        frontend.priority = Some(proto_common::Priority {
+            priority_key: -1,
+            ..Default::default()
+        });
+        assert_eq!(
+            multi_operation_request_to_edge(multi_operation(frontend, update("workflow")))
+                .unwrap_err(),
+            MultiOperationRequestError::PerOperation {
+                start: Some("priority key can't be negative".to_owned()),
+                update: None,
+            }
+        );
+
+        // Beside a frontend fault of the update's the start is aborted.
+        let mut no_meta = update("workflow");
+        no_meta.request.as_mut().unwrap().meta = None;
+        assert_eq!(
+            multi_operation_request_to_edge(multi_operation(request, no_meta)).unwrap_err(),
+            MultiOperationRequestError::PerOperation {
+                start: None,
+                update: Some(UPDATE_META_NOT_SET.to_owned()),
+            }
+        );
+    }
+}
+
+// ── Calls that name a run ──
+
+const EXECUTION_NOT_SET: &str = "Execution is not set on request.";
+const WORKFLOW_ID_NOT_SET: &str = "WorkflowId is not set on request.";
+const INVALID_RUN_ID: &str = "Invalid RunId.";
+const RUN_ID: &str = "0198c1a4-7c3e-7d2a-9c1b-5e6f7a8b9c0d";
+
+/// `validateExecution`'s three refusals, in its order, and what it accepts
+/// (service/frontend/validators.go:15-28 @ v1.31.0).
+fn assert_execution_table<T: std::fmt::Debug>(
+    call: &str,
+    translate: impl Fn(Option<proto_common::WorkflowExecution>) -> Result<T, ProtoConversionError>,
+) {
+    assert_eq!(refusal(translate(None)), EXECUTION_NOT_SET, "{call}");
+    assert_eq!(
+        refusal(translate(Some(execution("", "")))),
+        WORKFLOW_ID_NOT_SET,
+        "{call}"
+    );
+    // The workflow ID is checked before the run ID.
+    assert_eq!(
+        refusal(translate(Some(execution("", "not-a-run-id")))),
+        WORKFLOW_ID_NOT_SET,
+        "{call}"
+    );
+    assert_eq!(
+        refusal(translate(Some(execution("workflow", "not-a-run-id")))),
+        INVALID_RUN_ID,
+        "{call}"
+    );
+    assert!(translate(Some(execution("workflow", ""))).is_ok(), "{call}");
+    assert!(
+        translate(Some(execution("workflow", RUN_ID))).is_ok(),
+        "{call}"
+    );
+    // No length is checked here.
+    assert!(
+        translate(Some(execution(&"w".repeat(OVER_LIMIT), ""))).is_ok(),
+        "{call}"
+    );
+}
+
+#[test]
+fn calls_that_name_a_run_check_the_execution_first() {
+    assert_execution_table("RequestCancelWorkflowExecution", |workflow_execution| {
+        cancel_request_to_edge(workflowservice::RequestCancelWorkflowExecutionRequest {
+            namespace: "default".into(),
+            workflow_execution,
+            ..Default::default()
+        })
+    });
+    assert_execution_table("TerminateWorkflowExecution", |workflow_execution| {
+        terminate_request_to_edge(workflowservice::TerminateWorkflowExecutionRequest {
+            namespace: "default".into(),
+            workflow_execution,
+            ..Default::default()
+        })
+    });
+    assert_execution_table("DeleteWorkflowExecution", |workflow_execution| {
+        delete_request_to_edge(workflowservice::DeleteWorkflowExecutionRequest {
+            namespace: "default".into(),
+            workflow_execution,
+        })
+    });
+    assert_execution_table("GetWorkflowExecutionHistory", |execution| {
+        get_history_request_to_edge(workflowservice::GetWorkflowExecutionHistoryRequest {
+            namespace: "default".into(),
+            execution,
+            ..Default::default()
+        })
+    });
+    assert_execution_table("GetWorkflowExecutionHistoryReverse", |execution| {
+        get_history_reverse_request_to_edge(
+            workflowservice::GetWorkflowExecutionHistoryReverseRequest {
+                namespace: "default".into(),
+                execution,
+                ..Default::default()
+            },
+        )
+    });
+    assert_execution_table("DescribeWorkflowExecution", |execution| {
+        describe_request_to_edge(workflowservice::DescribeWorkflowExecutionRequest {
+            namespace: "default".into(),
+            execution,
+        })
+    });
+    assert_execution_table("ResetStickyTaskQueue", |execution| {
+        execution_to_edge(execution.as_ref())
+    });
+}
+
+/// SignalWorkflowExecution: the execution, the signal name, the request ID,
+/// then the links (service/frontend/workflow_handler.go:2205-2264 @ v1.31.0).
+#[test]
+fn signal_checks_the_execution_then_the_name_the_request_id_and_the_links() {
+    let signal = |workflow_execution| workflowservice::SignalWorkflowExecutionRequest {
+        namespace: "default".into(),
+        workflow_execution,
+        signal_name: "signal".into(),
+        ..Default::default()
+    };
+    assert_execution_table("SignalWorkflowExecution", |workflow_execution| {
+        signal_request_to_edge(signal(workflow_execution))
+    });
+
+    let valid = || signal(Some(execution("workflow", "")));
+    let mut request = signal(Some(execution("workflow", "not-a-run-id")));
+    request.signal_name.clear();
+    assert_eq!(refusal(signal_request_to_edge(request)), INVALID_RUN_ID);
+
+    let mut request = valid();
+    request.signal_name.clear();
+    request.request_id = "r".repeat(OVER_LIMIT);
+    assert_eq!(
+        refusal(signal_request_to_edge(request)),
+        "SignalName is not set on request."
+    );
+    let mut request = valid();
+    request.signal_name = "s".repeat(OVER_LIMIT);
+    request.request_id = "r".repeat(OVER_LIMIT);
+    assert_eq!(
+        refusal(signal_request_to_edge(request)),
+        "SignalName length exceeds limit."
+    );
+    let mut request = valid();
+    request.request_id = "r".repeat(OVER_LIMIT);
+    request.links = vec![bad_link()];
+    assert_eq!(
+        refusal(signal_request_to_edge(request)),
+        "RequestId length exceeds limit."
+    );
+    let mut request = valid();
+    request.links = vec![bad_link()];
+    assert_eq!(
+        refusal(signal_request_to_edge(request)),
+        "workflow event link must not have an empty namespace field"
+    );
+    let mut request = valid();
+    request.signal_name = "s".repeat(MAX_ID_LENGTH_LIMIT);
+    request.request_id = "r".repeat(MAX_ID_LENGTH_LIMIT);
+    assert!(signal_request_to_edge(request).is_ok());
+    let mut request = valid();
+    request.signal_name = "\u{20ac}".repeat(334);
+    assert_eq!(
+        refusal(signal_request_to_edge(request)),
+        "SignalName length exceeds limit."
+    );
+}
+
+/// QueryWorkflow: the execution, then the query
+/// (service/frontend/workflow_handler.go:3123-3140 @ v1.31.0).
+#[test]
+fn query_checks_the_execution_then_the_query() {
+    let query = |execution, with_query: bool| workflowservice::QueryWorkflowRequest {
+        namespace: "default".into(),
+        execution,
+        query: with_query.then(
+            || tokeira_proto::public::temporal::api::query::v1::WorkflowQuery {
+                query_type: "query".into(),
+                ..Default::default()
+            },
+        ),
+        ..Default::default()
+    };
+    assert_execution_table("QueryWorkflow", |execution| {
+        query_request_to_edge(query(execution, true))
+    });
+    assert_eq!(
+        refusal(query_request_to_edge(query(None, false))),
+        EXECUTION_NOT_SET
+    );
+    assert_eq!(
+        refusal(query_request_to_edge(query(
+            Some(execution("workflow", "not-a-run-id")),
+            false
+        ))),
+        INVALID_RUN_ID
+    );
+    assert_eq!(
+        refusal(query_request_to_edge(query(
+            Some(execution("workflow", "")),
+            false
+        ))),
+        "WorkflowQuery is not set on request."
+    );
+}
+
+/// UpdateWorkflowExecution: the execution, then the update ID's length
+/// (`prepareUpdateWorkflowRequest`,
+/// service/frontend/workflow_handler.go:5236-5287 @ v1.31.0).
+#[test]
+fn update_checks_the_execution_then_the_update_id() {
+    let request = |workflow_execution, update_id: &str| {
+        let mut request = update("workflow");
+        request.workflow_execution = workflow_execution;
+        request
+            .request
+            .as_mut()
+            .unwrap()
+            .meta
+            .as_mut()
+            .unwrap()
+            .update_id = update_id.into();
+        request
+    };
+    assert_execution_table("UpdateWorkflowExecution", |workflow_execution| {
+        update_request_to_edge(request(workflow_execution, "update"))
+    });
+    let long = "u".repeat(OVER_LIMIT);
+    assert_eq!(
+        refusal(update_request_to_edge(request(
+            Some(execution("workflow", "not-a-run-id")),
+            &long
+        ))),
+        INVALID_RUN_ID
+    );
+    assert_eq!(
+        refusal(update_request_to_edge(request(
+            Some(execution("workflow", "")),
+            &long
+        ))),
+        "UpdateId length exceeds limit."
+    );
+    assert!(
+        update_request_to_edge(request(
+            Some(execution("workflow", "")),
+            &"u".repeat(MAX_ID_LENGTH_LIMIT)
+        ))
+        .is_ok()
+    );
+}
+
+/// UpdateWorkflowExecution after the execution: the meta, the update ID's
+/// length, the input, then the update's name; an empty update ID is accepted
+/// (`prepareUpdateWorkflowRequest`,
+/// service/frontend/workflow_handler.go:5247-5265; errors.go:85-88 @ v1.31.0).
+#[test]
+fn update_checks_the_meta_the_input_and_the_name_in_order() {
+    let long = "u".repeat(OVER_LIMIT);
+
+    let mut request = update("workflow");
+    request.request = None;
+    assert_eq!(
+        refusal(update_request_to_edge(request)),
+        UPDATE_META_NOT_SET
+    );
+
+    // The execution outranks the meta.
+    let mut request = update("");
+    request.request.as_mut().unwrap().meta = None;
+    assert_eq!(
+        refusal(update_request_to_edge(request)),
+        WORKFLOW_ID_NOT_SET
+    );
+
+    let mut request = update("workflow");
+    request.request.as_mut().unwrap().meta = None;
+    request.request.as_mut().unwrap().input = None;
+    assert_eq!(
+        refusal(update_request_to_edge(request)),
+        UPDATE_META_NOT_SET
+    );
+
+    let mut request = update("workflow");
+    request
+        .request
+        .as_mut()
+        .unwrap()
+        .meta
+        .as_mut()
+        .unwrap()
+        .update_id = long;
+    request.request.as_mut().unwrap().input = None;
+    assert_eq!(
+        refusal(update_request_to_edge(request)),
+        "UpdateId length exceeds limit."
+    );
+
+    let mut request = update("workflow");
+    request.request.as_mut().unwrap().input = None;
+    assert_eq!(
+        refusal(update_request_to_edge(request)),
+        UPDATE_INPUT_NOT_SET
+    );
+
+    let mut request = update("workflow");
+    request
+        .request
+        .as_mut()
+        .unwrap()
+        .input
+        .as_mut()
+        .unwrap()
+        .name
+        .clear();
+    assert_eq!(
+        refusal(update_request_to_edge(request)),
+        UPDATE_NAME_NOT_SET
+    );
+
+    let mut request = update("workflow");
+    request
+        .request
+        .as_mut()
+        .unwrap()
+        .meta
+        .as_mut()
+        .unwrap()
+        .update_id
+        .clear();
+    let translated = update_request_to_edge(request).expect("an empty update ID is accepted");
+    assert_eq!(translated.update_id, "");
+    assert_eq!(translated.update_name, "update");
+}
+
+/// The update operation of ExecuteMultiOperation: the execution, the meta,
+/// the update ID's length, the input and its name, then the operation's own
+/// run ID prohibition (service/frontend/workflow_handler.go:832-856,
+/// 5236-5287 @ v1.31.0).
+#[test]
+fn the_multi_operation_update_checks_the_execution_first() {
+    let update_error = |request: workflowservice::UpdateWorkflowExecutionRequest| {
+        match multi_operation_request_to_edge(multi_operation(start(), request)).unwrap_err() {
+            MultiOperationRequestError::PerOperation {
+                start: None,
+                update: Some(text),
+            } => text,
+            other => panic!("expected the update operation's error, got {other:?}"),
+        }
+    };
+    let mut request = update("workflow");
+    request.workflow_execution = None;
+    request.request.as_mut().unwrap().meta = None;
+    assert_eq!(update_error(request), EXECUTION_NOT_SET);
+
+    let mut request = update("");
+    request.request.as_mut().unwrap().meta = None;
+    assert_eq!(update_error(request), WORKFLOW_ID_NOT_SET);
+
+    // A malformed run ID is the execution's fault, ahead of the meta; a
+    // well-formed one is the operation's own prohibition, after the input.
+    let mut request = update("workflow");
+    request.workflow_execution = Some(execution("workflow", "not-a-run-id"));
+    request.request.as_mut().unwrap().meta = None;
+    assert_eq!(update_error(request), INVALID_RUN_ID);
+
+    let mut request = update("workflow");
+    request.request.as_mut().unwrap().meta = None;
+    request.request.as_mut().unwrap().input = None;
+    assert_eq!(update_error(request), UPDATE_META_NOT_SET);
+
+    let mut request = update("workflow");
+    request
+        .request
+        .as_mut()
+        .unwrap()
+        .meta
+        .as_mut()
+        .unwrap()
+        .update_id = "u".repeat(OVER_LIMIT);
+    request.request.as_mut().unwrap().input = None;
+    assert_eq!(update_error(request), "UpdateId length exceeds limit.");
+
+    let mut request = update("workflow");
+    request.workflow_execution = Some(execution("workflow", RUN_ID));
+    request.request.as_mut().unwrap().input = None;
+    assert_eq!(update_error(request), UPDATE_INPUT_NOT_SET);
+
+    let mut request = update("workflow");
+    request.workflow_execution = Some(execution("workflow", RUN_ID));
+    assert_eq!(update_error(request), MULTI_OP_UPDATE_RUN_ID);
+}
+
+/// ResetWorkflowExecution: the request ID, set and within the limit, then the
+/// execution (service/frontend/workflow_handler.go:2382-2400 @ v1.31.0).
+#[test]
+fn reset_checks_the_request_id_then_the_execution() {
+    let reset =
+        |request_id: &str, workflow_execution| workflowservice::ResetWorkflowExecutionRequest {
+            namespace: "default".into(),
+            workflow_execution,
+            request_id: request_id.into(),
+            workflow_task_finish_event_id: 4,
+            ..Default::default()
+        };
+    assert_eq!(
+        refusal(reset_request_to_edge(reset("", None))),
+        "RequestId is not set on request."
+    );
+    assert_eq!(
+        refusal(reset_request_to_edge(reset(&"r".repeat(OVER_LIMIT), None))),
+        "RequestId length exceeds limit."
+    );
+    assert_execution_table("ResetWorkflowExecution", |workflow_execution| {
+        reset_request_to_edge(reset(&"r".repeat(MAX_ID_LENGTH_LIMIT), workflow_execution))
+    });
+}
+
+/// UpdateWorkflowExecutionOptions: the workflow ID, an absent execution
+/// included, then the mask, then the options. The run ID's form is left to
+/// history, and a mask that is present and empty is accepted
+/// (service/frontend/workflow_handler.go:6805-6817 @ v1.31.0).
+#[test]
+fn update_workflow_execution_options_checks_the_workflow_id_the_mask_then_the_options() {
+    let request = |workflow_execution, mask: bool, options: bool| {
+        workflowservice::UpdateWorkflowExecutionOptionsRequest {
+            namespace: "default".into(),
+            workflow_execution,
+            update_mask: mask.then(prost_types::FieldMask::default),
+            workflow_execution_options: options.then(workflow::WorkflowExecutionOptions::default),
+            ..Default::default()
+        }
+    };
+    for missing in [None, Some(execution("", "")), Some(execution("", RUN_ID))] {
+        assert_eq!(
+            refusal(update_workflow_execution_options_request_to_edge(request(
+                missing, false, false
+            ))),
+            WORKFLOW_ID_NOT_SET
+        );
+    }
+    let target = || Some(execution("workflow", ""));
+    for (mask, options, text) in [
+        (false, false, "UpdateMask is required"),
+        (false, true, "UpdateMask is required"),
+        (true, false, "WorkflowExecutionOptions is required"),
+    ] {
+        assert_eq!(
+            refusal(update_workflow_execution_options_request_to_edge(request(
+                target(),
+                mask,
+                options
+            ))),
+            text
+        );
+    }
+    // An absent field outranks a fault in the other: bad mask paths and a bad
+    // priority are checked after both.
+    let mut bad_paths = request(target(), true, false);
+    bad_paths.update_mask = Some(prost_types::FieldMask {
+        paths: vec!["no_such_field".into()],
+    });
+    assert_eq!(
+        refusal(update_workflow_execution_options_request_to_edge(bad_paths)),
+        "WorkflowExecutionOptions is required"
+    );
+    let mut bad_priority = request(target(), false, true);
+    bad_priority.workflow_execution_options = Some(workflow::WorkflowExecutionOptions {
+        priority: Some(proto_common::Priority {
+            priority_key: -1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    assert_eq!(
+        refusal(update_workflow_execution_options_request_to_edge(
+            bad_priority
+        )),
+        "UpdateMask is required"
+    );
+
+    let blank = update_workflow_execution_options_request_to_edge(request(
+        Some(execution("  ", "")),
+        true,
+        true,
+    ))
+    .expect("an ID of spaces is an ID");
+    assert_eq!(blank.workflow_id, "  ");
+    assert!(
+        update_workflow_execution_options_request_to_edge(request(
+            Some(execution("workflow", "not-a-run-id")),
+            true,
+            true
+        ))
+        .is_ok()
+    );
+}
+
+fn options_request(
+    options: workflow::WorkflowExecutionOptions,
+    paths: &[&str],
+) -> workflowservice::UpdateWorkflowExecutionOptionsRequest {
+    workflowservice::UpdateWorkflowExecutionOptionsRequest {
+        namespace: "default".into(),
+        workflow_execution: Some(execution("workflow", "")),
+        update_mask: Some(prost_types::FieldMask {
+            paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+        }),
+        workflow_execution_options: Some(options),
+        ..Default::default()
+    }
+}
+
+fn invalid_mask_path(prefix: &str, quoted: &str) -> String {
+    format!(
+        "{prefix}: proto: invalid path {quoted} for message \
+         \"temporal.api.workflow.v1.WorkflowExecutionOptions\""
+    )
+}
+
+/// UpdateWorkflowExecutionOptions refuses the first path of the mask that is
+/// not a path of the options message, with protobuf-go's text: each segment
+/// must be the proto name of a field of the message before it
+/// (service/frontend/workflow_handler.go:6818-6821 @ v1.31.0;
+/// google.golang.org/protobuf v1.36.10 types/known/fieldmaskpb `Append`,
+/// `numValidPaths`, `rangeFields`).
+#[test]
+fn update_workflow_execution_options_refuses_a_path_that_is_not_the_messages() {
+    let invalid: [(&str, &str); 14] = [
+        ("no_such_field", r#""no_such_field""#),
+        // A lowerCamel name is not a proto name.
+        ("versioningOverride", r#""versioningOverride""#),
+        ("priority.priorityKey", r#""priority.priorityKey""#),
+        ("priority.fairnessKey", r#""priority.fairnessKey""#),
+        ("priority.fairnessWeight", r#""priority.fairnessWeight""#),
+        // A segment after a scalar field.
+        (
+            "priority.priority_key.value",
+            r#""priority.priority_key.value""#,
+        ),
+        (
+            "versioning_override.pinned_version.x",
+            r#""versioning_override.pinned_version.x""#,
+        ),
+        // An empty segment.
+        ("", r#""""#),
+        ("priority.", r#""priority.""#),
+        (".priority", r#"".priority""#),
+        ("priority..priority_key", r#""priority..priority_key""#),
+        // Surrounding space is part of the name.
+        (" priority", r#"" priority""#),
+        // The path is quoted as Go's %q quotes it.
+        ("a\"b\\c", r#""a\"b\\c""#),
+        ("a\tb\u{1}", r#""a\tb\x01""#),
+    ];
+    for (path, quoted) in invalid {
+        assert_eq!(
+            refusal(update_workflow_execution_options_request_to_edge(
+                options_request(Default::default(), &["priority", path, "also_invalid"])
+            )),
+            invalid_mask_path("error parsing UpdateMask", quoted),
+            "{path:?}"
+        );
+    }
+
+    // Every path of v1.63.5's message passes the mask check
+    // (service/frontend/workflow_handler.go:7089 @ v1.32.0), and the merge
+    // accepts each one it does not use and changes nothing for it. This is a
+    // known deviation: v1.32.0's merge refuses every path beneath
+    // `versioning_override` other than the deprecated `behavior` and
+    // `deployment` pair, and every path beneath `time_skipping_config`
+    // (service/history/api/updateworkflowoptions/api.go:226-235, 282-287
+    // @ v1.32.0).
+    let unused = [
+        "versioning_override.pinned",
+        "versioning_override.pinned.behavior",
+        "versioning_override.pinned.version",
+        "versioning_override.pinned.version.build_id",
+        "versioning_override.pinned.version.deployment_name",
+        "versioning_override.auto_upgrade",
+        "versioning_override.pinned_version",
+        "versioning_override.deployment.series_name",
+        "versioning_override.deployment.build_id",
+        "time_skipping_config",
+        "time_skipping_config.enabled",
+        "time_skipping_config.disable_propagation",
+        "time_skipping_config.fast_forward_config",
+        "time_skipping_config.fast_forward_config.id",
+        "time_skipping_config.fast_forward_config.duration.seconds",
+        "time_skipping_config.max_session_skip_count",
+    ];
+    let options = || workflow::WorkflowExecutionOptions {
+        versioning_override: Some(workflow::VersioningOverride {
+            r#override: Some(workflow::versioning_override::Override::AutoUpgrade(true)),
+            ..Default::default()
+        }),
+        priority: Some(proto_common::Priority {
+            priority_key: 3,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for path in unused {
+        let translated =
+            update_workflow_execution_options_request_to_edge(options_request(options(), &[path]))
+                .unwrap_or_else(|error| panic!("{path}: {error}"));
+        assert_eq!(
+            translated.versioning_override,
+            VersioningOverrideChange::Unchanged,
+            "{path}"
+        );
+        assert_eq!(translated.priority, PriorityChange::Unchanged, "{path}");
+        assert_eq!(translated.merge_fault, None, "{path}");
+    }
+    let translated =
+        update_workflow_execution_options_request_to_edge(options_request(options(), &unused))
+            .unwrap();
+    assert_eq!(translated.priority, PriorityChange::Unchanged);
+
+    // The paths the merge uses.
+    let translated = update_workflow_execution_options_request_to_edge(options_request(
+        options(),
+        &["versioning_override", "priority.priority_key"],
+    ))
+    .unwrap();
+    assert_eq!(
+        translated.versioning_override,
+        VersioningOverrideChange::Set(VersioningOverride::AutoUpgrade)
+    );
+    assert_eq!(
+        translated.priority,
+        PriorityChange::Patch {
+            priority_key: Some(3),
+            fairness_key: None,
+            fairness_weight: None,
+        }
+    );
+}
+
+/// The table of mask paths is the options message's descriptor: every field
+/// by its proto name, with the fields of each singular message beneath it.
+#[test]
+fn the_mask_path_table_is_the_options_messages_descriptor() {
+    use prost_reflect::{DescriptorPool, Kind, MessageDescriptor};
+
+    fn paths_of(message: &MessageDescriptor, prefix: &str, paths: &mut Vec<String>) {
+        for field in message.fields() {
+            let path = format!("{prefix}{}", field.name());
+            assert!(
+                !field.is_list() && !field.is_map(),
+                "{path}: a list or map ends a path, which the table does not model"
+            );
+            if let Kind::Message(inner) = field.kind() {
+                paths_of(&inner, &format!("{path}."), paths);
+            }
+            paths.push(path);
+        }
+    }
+    fn table_paths(fields: &[MaskField], prefix: &str, paths: &mut Vec<String>) {
+        for field in fields {
+            let path = format!("{prefix}{}", field.name);
+            table_paths(field.fields, &format!("{path}."), paths);
+            paths.push(path);
+        }
+    }
+
+    let pool = DescriptorPool::decode(tokeira_proto::public::FILE_DESCRIPTOR_SET).unwrap();
+    let message = pool
+        .get_message_by_name("temporal.api.workflow.v1.WorkflowExecutionOptions")
+        .unwrap();
+    let (mut described, mut table) = (Vec::new(), Vec::new());
+    paths_of(&message, "", &mut described);
+    table_paths(WORKFLOW_EXECUTION_OPTIONS_FIELDS, "", &mut table);
+    described.sort();
+    table.sort();
+    assert_eq!(table, described);
+    for path in &described {
+        assert!(is_workflow_execution_options_path(path), "{path}");
+    }
+}
+
+/// The frontend checks the priority on every call, after the mask, whatever
+/// the mask names; history's checks of the override and the merge's own fault
+/// travel with the request, because they follow the workflow's lookup
+/// (service/frontend/workflow_handler.go:6818-6824;
+/// service/history/api/updateworkflowoptions/api.go:35-90, 189-203
+/// @ v1.31.0).
+#[test]
+fn update_workflow_execution_options_checks_the_priority_whatever_the_mask_names() {
+    let bad_priority = || workflow::WorkflowExecutionOptions {
+        priority: Some(proto_common::Priority {
+            priority_key: -1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for paths in [&[][..], &["versioning_override"], &["time_skipping_config"]] {
+        assert_eq!(
+            refusal(update_workflow_execution_options_request_to_edge(
+                options_request(bad_priority(), paths)
+            )),
+            "priority key can't be negative",
+            "{paths:?}"
+        );
+    }
+    // The mask is checked first.
+    assert_eq!(
+        refusal(update_workflow_execution_options_request_to_edge(
+            options_request(bad_priority(), &["nope"])
+        )),
+        invalid_mask_path("error parsing UpdateMask", r#""nope""#)
+    );
+
+    // A faulty override is history's to report, whatever the mask names.
+    let bad_override = || workflow::WorkflowExecutionOptions {
+        versioning_override: Some(workflow::VersioningOverride {
+            r#override: Some(workflow::versioning_override::Override::Pinned(
+                workflow::versioning_override::PinnedOverride {
+                    behavior: workflow::versioning_override::PinnedOverrideBehavior::Unspecified
+                        as i32,
+                    version: None,
+                },
+            )),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for paths in [&[][..], &["priority"], &["versioning_override"]] {
+        let translated = update_workflow_execution_options_request_to_edge(options_request(
+            bad_override(),
+            paths,
+        ))
+        .unwrap();
+        assert_eq!(
+            translated.override_fault.as_deref(),
+            Some("must provide version if override is pinned."),
+            "{paths:?}"
+        );
+        assert_eq!(
+            translated.versioning_override,
+            VersioningOverrideChange::Unchanged
+        );
+    }
+    // A sound override is carried for its task queue check, named or not.
+    let pinned = || workflow::WorkflowExecutionOptions {
+        versioning_override: Some(workflow::VersioningOverride {
+            r#override: Some(workflow::versioning_override::Override::Pinned(
+                workflow::versioning_override::PinnedOverride {
+                    behavior: workflow::versioning_override::PinnedOverrideBehavior::Pinned as i32,
+                    version: Some(deployment_proto::WorkerDeploymentVersion {
+                        deployment_name: "deployment".into(),
+                        build_id: "build".into(),
+                    }),
+                },
+            )),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let translated =
+        update_workflow_execution_options_request_to_edge(options_request(pinned(), &[])).unwrap();
+    assert!(translated.checked_override.is_some());
+    assert_eq!(
+        translated.versioning_override,
+        VersioningOverrideChange::Unchanged
+    );
+
+    // The two deprecated override fields named apart: the merge's fault,
+    // whichever is named and whatever else is.
+    for paths in [
+        &["versioning_override.behavior"][..],
+        &["versioning_override.deployment"],
+        &["versioning_override", "versioning_override.deployment"],
+    ] {
+        let translated =
+            update_workflow_execution_options_request_to_edge(options_request(pinned(), paths))
+                .unwrap();
+        assert_eq!(
+            translated.merge_fault.as_deref(),
+            Some(
+                "error applying update_options: versioning_override fields must be updated together"
+            ),
+            "{paths:?}"
+        );
+        assert_eq!(
+            translated.versioning_override,
+            VersioningOverrideChange::Unchanged
+        );
+    }
+    let translated = update_workflow_execution_options_request_to_edge(options_request(
+        pinned(),
+        &[
+            "versioning_override.behavior",
+            "versioning_override.deployment",
+        ],
+    ))
+    .unwrap();
+    assert_eq!(translated.merge_fault, None);
+    assert!(matches!(
+        translated.versioning_override,
+        VersioningOverrideChange::Set(_)
+    ));
+}
+
+/// A reset's post-reset options operation: v1.31.0 validates the requested
+/// override before the reset, whatever the mask names and without filling in
+/// a version, meets the mask's faults when the merge runs, with the merge's
+/// prefix, and makes no check of the priority or of the operation's presence
+/// (service/history/api/resetworkflow/api.go:222-240;
+/// service/history/ndc/workflow_resetter.go:1180-1193;
+/// service/history/api/updateworkflowoptions/api.go:128-142, 183-203
+/// @ v1.31.0).
+#[test]
+fn a_resets_options_operation_is_checked_as_history_checks_it() {
+    let reset = |options: Option<workflow::WorkflowExecutionOptions>, paths: Option<&[&str]>| {
+        reset_request_to_edge(workflowservice::ResetWorkflowExecutionRequest {
+            namespace: "default".into(),
+            workflow_execution: Some(execution("workflow", "")),
+            request_id: "request".into(),
+            workflow_task_finish_event_id: 4,
+            post_reset_operations: vec![workflow::PostResetOperation {
+                variant: Some(
+                    workflow::post_reset_operation::Variant::UpdateWorkflowOptions(
+                        workflow::post_reset_operation::UpdateWorkflowOptions {
+                            workflow_execution_options: options,
+                            update_mask: paths.map(|paths| prost_types::FieldMask {
+                                paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+                            }),
+                        },
+                    ),
+                ),
+            }],
+            ..Default::default()
+        })
+    };
+    let pinned_without_version = || workflow::WorkflowExecutionOptions {
+        versioning_override: Some(workflow::VersioningOverride {
+            r#override: Some(workflow::versioning_override::Override::Pinned(
+                workflow::versioning_override::PinnedOverride {
+                    behavior: workflow::versioning_override::PinnedOverrideBehavior::Pinned as i32,
+                    version: None,
+                },
+            )),
+            ..Default::default()
+        }),
+        priority: Some(proto_common::Priority {
+            priority_key: -1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    // Neither the options nor the mask is required.
+    assert!(reset(None, None).is_ok());
+    assert!(reset(Some(Default::default()), Some(&[])).is_ok());
+    // The priority is not checked.
+    let mut bad_priority = pinned_without_version();
+    bad_priority.versioning_override = None;
+    assert!(reset(Some(bad_priority), Some(&["time_skipping_config"])).is_ok());
+
+    // The override first, whatever the mask names, with no version filled in.
+    assert_eq!(
+        refusal(reset(Some(pinned_without_version()), Some(&["nope"]))),
+        "must provide version if override is pinned."
+    );
+    assert_eq!(
+        refusal(reset(Some(pinned_without_version()), None)),
+        "must provide version if override is pinned."
+    );
+    // Then the mask's paths, with the merge's prefix.
+    assert_eq!(
+        refusal(reset(
+            Some(Default::default()),
+            Some(&["versioning_override.behavior", "priority.priorityKey"])
+        )),
+        invalid_mask_path("error applying update_options", r#""priority.priorityKey""#)
+    );
+    // Then the merge's own fault.
+    assert_eq!(
+        refusal(reset(
+            Some(Default::default()),
+            Some(&["versioning_override.behavior"])
+        )),
+        "error applying update_options: versioning_override fields must be updated together"
+    );
+    // A path the merge does not use is accepted.
+    assert!(
+        reset(
+            Some(Default::default()),
+            Some(&["versioning_override.pinned"])
+        )
+        .is_ok()
+    );
+}
+
+/// A batch's options operation requires the options and the mask
+/// (service/worker/batcher/workflow.go:188-195 @ v1.31.0) and reads the mask
+/// as the call does.
+#[test]
+fn a_batchs_options_operation_reads_the_mask_as_the_call_does() {
+    use crate::translate::batch::{BatchTranslateError, start_batch_request_to_edge};
+    use tokeira_proto::public::temporal::api::batch::v1 as batch;
+
+    let start = |options: Option<workflow::WorkflowExecutionOptions>, paths: Option<&[&str]>| {
+        start_batch_request_to_edge(workflowservice::StartBatchOperationRequest {
+            namespace: "default".into(),
+            job_id: "job".into(),
+            reason: "reason".into(),
+            visibility_query: "WorkflowType = 'type'".into(),
+            operation: Some(
+                workflowservice::start_batch_operation_request::Operation::UpdateWorkflowOptionsOperation(
+                    batch::BatchOperationUpdateWorkflowExecutionOptions {
+                        identity: "client".into(),
+                        workflow_execution_options: options,
+                        update_mask: paths.map(|paths| prost_types::FieldMask {
+                            paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+                        }),
+                    },
+                ),
+            ),
+            ..Default::default()
+        })
+    };
+    // What a client receives: the call's status code and its whole message.
+    // v1.31.0 answers the two presence faults with plain errors, which are
+    // not `INVALID_ARGUMENT`; Tokeira answers every fault here as one, with
+    // its own prefix.
+    let refused = |result: Result<_, BatchTranslateError>| match result {
+        Err(error @ BatchTranslateError::InvalidArgument(_)) => {
+            let status = crate::grpc::workflow_service::batch_translate_error_status(error);
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert!(status.details().is_empty(), "a plain InvalidArgument");
+            status.message().to_owned()
+        }
+        other => panic!(
+            "expected a refusal, got {:?}",
+            other.map(|_: crate::translate::batch::StartBatchOperationRequest| ())
+        ),
+    };
+    let received = |text: &str| format!("invalid batch operation request: {text}");
+
+    assert_eq!(
+        refused(start(None, Some(&[]))),
+        received("must provide UpdateOptions")
+    );
+    assert_eq!(
+        refused(start(Some(Default::default()), None)),
+        received("must provide UpdateMask")
+    );
+    assert_eq!(
+        refused(start(
+            Some(Default::default()),
+            Some(&["priority.priorityKey"])
+        )),
+        received(&invalid_mask_path(
+            "error parsing UpdateMask",
+            r#""priority.priorityKey""#
+        ))
+    );
+    assert_eq!(
+        refused(start(
+            Some(Default::default()),
+            Some(&["versioning_override.deployment"])
+        )),
+        received(
+            "error applying update_options: versioning_override fields must be updated together"
+        )
+    );
+    assert_eq!(
+        refused(start(
+            Some(workflow::WorkflowExecutionOptions {
+                priority: Some(proto_common::Priority {
+                    priority_key: -1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            Some(&[])
+        )),
+        received("priority key can't be negative")
+    );
+    assert_eq!(
+        refused(start(
+            Some(workflow::WorkflowExecutionOptions {
+                versioning_override: Some(workflow::VersioningOverride::default()),
+                ..Default::default()
+            }),
+            Some(&[])
+        )),
+        received("override behavior is required")
+    );
+    assert!(start(Some(Default::default()), Some(&[])).is_ok());
+    assert!(
+        start(
+            Some(Default::default()),
+            Some(&["versioning_override.pinned", "priority.priority_key"])
+        )
+        .is_ok()
+    );
+}
+
+/// A versioning override is read as `ValidateVersioningOverride` reads it,
+/// the deprecated fields included
+/// (common/worker_versioning/worker_versioning.go:514-530, 587-596, 672-725,
+/// 1103-1128 @ v1.31.0), except for two forms: `auto_upgrade = false` is
+/// refused, as v1.32.0 refuses it
+/// (common/worker_versioning/worker_versioning.go:757-761 @ v1.32.0), and a
+/// one-time override is accepted with the deprecated fields beside it read
+/// leniently, until its own meaning is built.
+#[test]
+#[allow(deprecated)]
+fn a_versioning_override_is_read_as_v1_31_0_validates_it() {
+    use workflow::versioning_override::{
+        OneTimeOverride, Override, PinnedOverride, PinnedOverrideBehavior,
+    };
+
+    const PINNED: i32 = enums::VersioningBehavior::Pinned as i32;
+    const AUTO_UPGRADE: i32 = enums::VersioningBehavior::AutoUpgrade as i32;
+    let modern = |behavior: i32, version: Option<(&str, &str)>| workflow::VersioningOverride {
+        r#override: Some(Override::Pinned(PinnedOverride {
+            behavior,
+            version: version.map(|(deployment_name, build_id)| {
+                deployment_proto::WorkerDeploymentVersion {
+                    deployment_name: deployment_name.into(),
+                    build_id: build_id.into(),
+                }
+            }),
+        })),
+        ..Default::default()
+    };
+    let deprecated = |behavior: i32, deployment: Option<(&str, &str)>, pinned_version: &str| {
+        workflow::VersioningOverride {
+            behavior,
+            deployment: deployment.map(|(series_name, build_id)| deployment_proto::Deployment {
+                series_name: series_name.into(),
+                build_id: build_id.into(),
+            }),
+            pinned_version: pinned_version.into(),
+            r#override: None,
+        }
+    };
+    let one_time = || {
+        Override::OneTime(OneTimeOverride {
+            target_deployment_version: Some(deployment_proto::WorkerDeploymentVersion {
+                deployment_name: "d".into(),
+                build_id: "target".into(),
+            }),
+        })
+    };
+    let pin = |deployment_series: &str, build_id: &str| {
+        Ok(Some(VersioningOverride::Pinned {
+            deployment_series: deployment_series.into(),
+            build_id: build_id.into(),
+        }))
+    };
+    let unchecked_pin = |deployment_series: &str, build_id: &str| {
+        Ok(Some(VersioningOverride::PinnedDeployment {
+            deployment_series: deployment_series.into(),
+            build_id: build_id.into(),
+        }))
+    };
+    let fault = |text: &str| Err(text.to_owned());
+    let invalid_version = |quoted: &str| {
+        Err(format!(
+            "invalid version string {quoted}, expected format is \"<deployment_name>.<build_id>\""
+        ))
+    };
+    let pinned_behavior = PinnedOverrideBehavior::Pinned as i32;
+
+    let cases: Vec<(
+        &str,
+        workflow::VersioningOverride,
+        Result<Option<VersioningOverride>, String>,
+    )> = vec![
+        // The modern forms.
+        (
+            "auto_upgrade",
+            workflow::VersioningOverride {
+                r#override: Some(Override::AutoUpgrade(true)),
+                ..Default::default()
+            },
+            Ok(Some(VersioningOverride::AutoUpgrade)),
+        ),
+        (
+            "auto_upgrade wins over the deprecated fields",
+            workflow::VersioningOverride {
+                r#override: Some(Override::AutoUpgrade(true)),
+                ..deprecated(PINNED, None, "")
+            },
+            Ok(Some(VersioningOverride::AutoUpgrade)),
+        ),
+        (
+            "pinned",
+            modern(pinned_behavior, Some(("d", "b"))),
+            pin("d", "b"),
+        ),
+        (
+            "pinned: the version before the behavior",
+            modern(0, None),
+            fault("must provide version if override is pinned."),
+        ),
+        (
+            "pinned without a version",
+            modern(pinned_behavior, None),
+            fault("must provide version if override is pinned."),
+        ),
+        (
+            "pinned with an unspecified behavior",
+            modern(0, Some(("d", "b"))),
+            fault("must specify pinned override behavior if override is pinned."),
+        ),
+        // Only UNSPECIFIED is refused.
+        (
+            "pinned with an unknown behavior",
+            modern(7, Some(("d", "b"))),
+            pin("d", "b"),
+        ),
+        // The version's names are left to the task queue check.
+        (
+            "pinned with empty names",
+            modern(pinned_behavior, Some(("", ""))),
+            pin("", ""),
+        ),
+        (
+            "pinned wins over the deprecated fields",
+            workflow::VersioningOverride {
+                behavior: AUTO_UPGRADE,
+                pinned_version: "x.y".into(),
+                ..modern(pinned_behavior, Some(("d", "b")))
+            },
+            pin("d", "b"),
+        ),
+        // `auto_upgrade = false` is refused, whatever else is set.
+        (
+            "auto_upgrade false alone",
+            workflow::VersioningOverride {
+                r#override: Some(Override::AutoUpgrade(false)),
+                ..Default::default()
+            },
+            fault("auto-upgrade override must be true"),
+        ),
+        (
+            "auto_upgrade false with the deprecated fields",
+            workflow::VersioningOverride {
+                r#override: Some(Override::AutoUpgrade(false)),
+                ..deprecated(PINNED, None, "d.b")
+            },
+            fault("auto-upgrade override must be true"),
+        ),
+        // A one-time override is accepted and its target not used; the
+        // deprecated fields beside it decide, leniently.
+        (
+            "one_time alone",
+            workflow::VersioningOverride {
+                r#override: Some(one_time()),
+                ..Default::default()
+            },
+            Ok(None),
+        ),
+        (
+            "one_time beside AUTO_UPGRADE and a pinned version",
+            workflow::VersioningOverride {
+                r#override: Some(one_time()),
+                ..deprecated(AUTO_UPGRADE, None, "d.b")
+            },
+            Ok(Some(VersioningOverride::AutoUpgrade)),
+        ),
+        (
+            "one_time with a deprecated deployment",
+            workflow::VersioningOverride {
+                r#override: Some(one_time()),
+                ..deprecated(PINNED, Some(("d", "b")), "")
+            },
+            unchecked_pin("d", "b"),
+        ),
+        // The deprecated fields.
+        (
+            "nothing set",
+            workflow::VersioningOverride::default(),
+            fault("override behavior is required"),
+        ),
+        (
+            "an unknown behavior",
+            deprecated(7, None, ""),
+            fault("override behavior 7 not recognized"),
+        ),
+        (
+            "PINNED alone",
+            deprecated(PINNED, None, ""),
+            fault("must provide deployment (deprecated) or pinned version if behavior is 'PINNED'"),
+        ),
+        (
+            "PINNED with a deployment",
+            deprecated(PINNED, Some(("d", "b")), ""),
+            unchecked_pin("d", "b"),
+        ),
+        (
+            "the deployment before the pinned version",
+            deprecated(PINNED, Some(("d", "b")), "not a version"),
+            unchecked_pin("d", "b"),
+        ),
+        (
+            "an empty deployment name",
+            deprecated(PINNED, Some(("", "b")), ""),
+            fault("deployment name cannot be empty"),
+        ),
+        (
+            "an empty deployment",
+            deprecated(PINNED, Some(("", "")), "d.b"),
+            fault("deployment name cannot be empty"),
+        ),
+        (
+            "a deployment name with a period",
+            deprecated(PINNED, Some(("d.e", "b")), ""),
+            fault("deployment name cannot contain '.' or ':'"),
+        ),
+        (
+            "a deployment name with a colon",
+            deprecated(PINNED, Some(("d:e", "")), ""),
+            fault("deployment name cannot contain '.' or ':'"),
+        ),
+        (
+            "an empty build ID",
+            deprecated(PINNED, Some(("d", "")), ""),
+            fault("deployment build ID cannot be empty"),
+        ),
+        (
+            "a pinned version",
+            deprecated(PINNED, None, "d.b"),
+            pin("d", "b"),
+        ),
+        (
+            "a pinned version is split at its first period",
+            deprecated(PINNED, None, "d.b.c"),
+            pin("d", "b.c"),
+        ),
+        (
+            "a colon after the period belongs to the build ID",
+            deprecated(PINNED, None, "d.b:c"),
+            pin("d", "b:c"),
+        ),
+        (
+            "a colon before the period splits",
+            deprecated(PINNED, None, "d:b.c"),
+            pin("d", "b.c"),
+        ),
+        (
+            "a colon and no period",
+            deprecated(PINNED, None, "d:b"),
+            invalid_version(r#""d:b""#),
+        ),
+        (
+            "no delimiter",
+            deprecated(PINNED, None, "version"),
+            invalid_version(r#""version""#),
+        ),
+        (
+            "an empty deployment name in the string",
+            deprecated(PINNED, None, ".b"),
+            invalid_version(r#"".b""#),
+        ),
+        (
+            "an empty build ID in the string",
+            deprecated(PINNED, None, "d."),
+            invalid_version(r#""d.""#),
+        ),
+        (
+            "the string is quoted as Go quotes it",
+            deprecated(PINNED, None, "a\"b\n"),
+            invalid_version(r#""a\"b\n""#),
+        ),
+        // Tokeira's own: the name v1.31.0 reads as no version.
+        (
+            "unversioned",
+            deprecated(PINNED, None, "__unversioned__"),
+            invalid_version(r#""__unversioned__""#),
+        ),
+        (
+            "AUTO_UPGRADE",
+            deprecated(AUTO_UPGRADE, None, ""),
+            Ok(Some(VersioningOverride::AutoUpgrade)),
+        ),
+        (
+            "AUTO_UPGRADE with a deployment",
+            deprecated(AUTO_UPGRADE, Some(("", "")), "d.b"),
+            fault("only provide deployment if behavior is 'PINNED'"),
+        ),
+        (
+            "AUTO_UPGRADE with a pinned version",
+            deprecated(AUTO_UPGRADE, None, "d.b"),
+            fault("only provide pinned version if behavior is 'PINNED'"),
+        ),
+        (
+            "an unspecified behavior with a deployment",
+            deprecated(0, Some(("d", "b")), "d.b"),
+            fault("override behavior is required"),
+        ),
+    ];
+    for (name, sent, expected) in cases {
+        let read = versioning_override_to_edge(Some(sent.clone())).map_err(|error| match error {
+            ProtoConversionError::InvalidArgument(text) => text,
+            other => panic!("{name}: an InvalidArgument, got {other:?}"),
+        });
+        assert_eq!(read, expected, "{name}");
+
+        // Every start reads it the same way, and so does an options change.
+        let mut request = start();
+        request.versioning_override = Some(sent.clone());
+        let started = start_request_to_edge(request)
+            .map(|request| request.versioning_override)
+            .map_err(|error| error.to_string());
+        assert_eq!(started, expected, "{name}: StartWorkflowExecution");
+        let mut request = signal_with_start();
+        request.versioning_override = Some(sent.clone());
+        let started = signal_with_start_request_to_edge(request)
+            .map(|request| request.versioning_override)
+            .map_err(|error| error.to_string());
+        assert_eq!(
+            started, expected,
+            "{name}: SignalWithStartWorkflowExecution"
+        );
+        let change = workflow_execution_options_change(
+            Some(workflow::WorkflowExecutionOptions {
+                versioning_override: Some(sent),
+                ..Default::default()
+            }),
+            Some(prost_types::FieldMask { paths: Vec::new() }),
+        );
+        // An options change fills in a pinned override's missing version
+        // from the workflow, so that form is not a fault there.
+        if !change.implied_pinned {
+            assert_eq!(
+                change
+                    .override_fault
+                    .map_or(Ok(change.checked_override), Err),
+                expected,
+                "{name}: UpdateWorkflowExecutionOptions"
+            );
+        }
+    }
+    assert!(matches!(versioning_override_to_edge(None), Ok(None)));
+
+    // Only a pin made with a version is checked against the task queue.
+    assert!(
+        VersioningOverride::Pinned {
+            deployment_series: "d".into(),
+            build_id: "b".into()
+        }
+        .checks_membership()
+    );
+    assert!(
+        !VersioningOverride::PinnedDeployment {
+            deployment_series: "d".into(),
+            build_id: "b".into()
+        }
+        .checks_membership()
+    );
+    assert!(!VersioningOverride::AutoUpgrade.checks_membership());
+}
+
+/// Tokeira's own refusals of a start, and the fault of a signal-with-start's
+/// signal, travel with the request: v1.31.0 has no check where the first are
+/// made, and checks the second after the override's pinned version
+/// (service/history/api/signalwithstartworkflow/api.go:74;
+/// service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:85
+/// @ v1.31.0).
+#[test]
+fn refusals_made_after_historys_checks_travel_with_the_request() {
+    let skipping = || {
+        Some(proto_common::TimeSkippingConfig {
+            enabled: true,
+            ..Default::default()
+        })
+    };
+    type Apply = fn(&mut Start);
+    let own_faults: [(&str, Apply); 4] = [
+        ("eager_worker_deployment_options", |request| {
+            request.eager_worker_deployment_options =
+                Some(deployment_proto::WorkerDeploymentOptions {
+                    worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
+                    ..Default::default()
+                });
+        }),
+        ("time_skipping_config", |request| {
+            request.time_skipping_config = Some(proto_common::TimeSkippingConfig {
+                enabled: true,
+                ..Default::default()
+            });
+        }),
+        ("continued_failure", |request| {
+            request.continued_failure = Some(Default::default());
+        }),
+        ("last_completion_result", |request| {
+            request.last_completion_result = Some(Default::default());
+        }),
+    ];
+    for (field, apply) in own_faults {
+        let mut request = start();
+        apply(&mut request);
+        let translated = start_request_to_edge(request.clone()).expect(field);
+        assert_eq!(
+            translated.own_refusal,
+            Some(format!(
+                "missing required field: StartWorkflowExecutionRequest.{field}"
+            ))
+        );
+        // A fault v1.31.0 finds is still refused at once.
+        request.input = Some(oversized_input());
+        assert_eq!(
+            refusal(start_request_to_edge(request)),
+            "Blob data size exceeds limit.",
+            "{field}"
+        );
+    }
+    assert_eq!(start_request_to_edge(start()).unwrap().own_refusal, None);
+
+    let mut request = signal_with_start();
+    request.time_skipping_config = skipping();
+    request.signal_input = Some(oversized_input());
+    let translated = signal_with_start_request_to_edge(request.clone()).unwrap();
+    assert_eq!(
+        translated.signal_refusal.as_deref(),
+        Some("Blob data size exceeds limit.")
+    );
+    assert_eq!(
+        translated.own_refusal.as_deref(),
+        Some(
+            "missing required field: \
+             SignalWithStartWorkflowExecutionRequest.time_skipping_config"
+        )
+    );
+    // The start's own limits are still history's first check.
+    request.signal_input = None;
+    request.input = Some(oversized_input());
+    assert_eq!(
+        refusal(signal_with_start_request_to_edge(request)),
+        "Blob data size exceeds limit."
+    );
+    let translated = signal_with_start_request_to_edge(signal_with_start()).unwrap();
+    assert_eq!(translated.signal_refusal, None);
+    assert_eq!(translated.own_refusal, None);
+}
+
+/// The activity management calls: an empty workflow ID, an absent execution
+/// included, then an absent activity selector
+/// (service/frontend/workflow_handler.go:6844-6858, 6882-6895, 6947-6960
+/// @ v1.31.0).
+#[test]
+fn activity_management_calls_check_the_workflow_id_then_the_selector() {
+    const SELECTOR_NOT_SET: &str = "Either Activity.Id or Activity.Type should be set on request.";
+
+    fn check<T: std::fmt::Debug>(
+        call: &str,
+        translate: impl Fn(
+            Option<proto_common::WorkflowExecution>,
+            bool,
+        ) -> Result<T, ProtoConversionError>,
+    ) {
+        for with_selector in [true, false] {
+            assert_eq!(
+                refusal(translate(None, with_selector)),
+                WORKFLOW_ID_NOT_SET,
+                "{call}"
+            );
+            assert_eq!(
+                refusal(translate(Some(execution("", "")), with_selector)),
+                WORKFLOW_ID_NOT_SET,
+                "{call}"
+            );
+        }
+        assert_eq!(
+            refusal(translate(Some(execution("workflow", "")), false)),
+            SELECTOR_NOT_SET,
+            "{call}"
+        );
+        assert!(
+            translate(Some(execution("workflow", "")), true).is_ok(),
+            "{call}"
+        );
+    }
+
+    check("UpdateActivityOptions", |execution, with_selector| {
+        use workflowservice::update_activity_options_request::Activity;
+        update_activity_options_to_edge(workflowservice::UpdateActivityOptionsRequest {
+            namespace: "default".into(),
+            execution,
+            activity: with_selector.then(|| Activity::Id("activity".into())),
+            activity_options: Some(Default::default()),
+            update_mask: Some(prost_types::FieldMask {
+                paths: vec!["task_queue.name".into()],
+            }),
+            ..Default::default()
+        })
+    });
+    check("PauseActivity", |execution, with_selector| {
+        use workflowservice::pause_activity_request::Activity;
+        pause_activity_to_edge(workflowservice::PauseActivityRequest {
+            namespace: "default".into(),
+            execution,
+            activity: with_selector.then(|| Activity::Id("activity".into())),
+            ..Default::default()
+        })
+    });
+    check("UnpauseActivity", |execution, with_selector| {
+        use workflowservice::unpause_activity_request::Activity;
+        unpause_activity_to_edge(workflowservice::UnpauseActivityRequest {
+            namespace: "default".into(),
+            execution,
+            activity: with_selector.then(|| Activity::Id("activity".into())),
+            ..Default::default()
+        })
+    });
+    check("ResetActivity", |execution, with_selector| {
+        use workflowservice::reset_activity_request::Activity;
+        reset_activity_to_edge(workflowservice::ResetActivityRequest {
+            namespace: "default".into(),
+            execution,
+            activity: with_selector.then(|| Activity::Id("activity".into())),
+            ..Default::default()
+        })
+    });
+}
+
+// ── Workflow retry policies ──
+
+/// A client start's retry policy is defaulted and then validated like an
+/// activity's (`validateRetryPolicy`,
+/// service/frontend/workflow_handler.go:6594-6603;
+/// common/retrypolicy/retry_policy.go:32-97 @ v1.31.0).
+#[test]
+fn a_starts_retry_policy_is_defaulted_and_validated() {
+    type Policy = proto_common::RetryPolicy;
+    let translate = |policy: Option<Policy>| {
+        let mut request = start();
+        request.retry_policy = policy.clone();
+        let mut signal = signal_with_start();
+        signal.retry_policy = policy.clone();
+        let mut multi = start();
+        multi.retry_policy = policy;
+        let plain = start_request_to_edge(request).map(|request| request.retry_policy);
+        let signalled =
+            signal_with_start_request_to_edge(signal).map(|request| request.retry_policy);
+        let composed = multi_operation_request_to_edge(multi_operation(multi, update("workflow")))
+            .map(|request| request.start.retry_policy)
+            .map_err(|error| match error {
+                MultiOperationRequestError::PerOperation {
+                    start: Some(text),
+                    update: None,
+                } => text,
+                other => panic!("expected the start operation's error, got {other:?}"),
+            });
+        // All three starts answer alike.
+        match (&plain, &signalled, &composed) {
+            (Ok(plain), Ok(signalled), Ok(composed)) => {
+                // Compared as text: a NaN coefficient is not equal to itself.
+                assert_eq!(format!("{plain:?}"), format!("{signalled:?}"));
+                assert_eq!(format!("{plain:?}"), format!("{composed:?}"));
+            }
+            (Err(plain), Err(signalled), Err(composed)) => {
+                assert_eq!(&plain.to_string(), composed);
+                assert_eq!(plain.to_string(), signalled.to_string());
+            }
+            other => panic!("the three starts disagree: {other:?}"),
+        }
+        plain
+    };
+
+    // An absent policy stays absent.
+    assert_eq!(translate(None).unwrap(), None);
+
+    // An empty policy is defaulted: 1 s, coefficient 2, a maximum of 100 times
+    // the initial interval, unlimited attempts.
+    let defaulted = translate(Some(Policy::default())).unwrap().unwrap();
+    assert_eq!(defaulted.initial_interval, time::Duration::seconds(1));
+    assert_eq!(defaulted.backoff_coefficient, 2.0);
+    assert_eq!(
+        defaulted.maximum_interval,
+        Some(time::Duration::seconds(100))
+    );
+    assert_eq!(defaulted.maximum_attempts, 0);
+
+    let refused: [(Policy, &str); 6] = [
+        (
+            Policy {
+                backoff_coefficient: 0.5,
+                ..Default::default()
+            },
+            "BackoffCoefficient cannot be less than 1 on retry policy.",
+        ),
+        (
+            Policy {
+                backoff_coefficient: -1.0,
+                ..Default::default()
+            },
+            "BackoffCoefficient cannot be less than 1 on retry policy.",
+        ),
+        (
+            Policy {
+                maximum_attempts: -1,
+                ..Default::default()
+            },
+            "MaximumAttempts cannot be negative on retry policy.",
+        ),
+        (
+            Policy {
+                initial_interval: Some(seconds(2)),
+                maximum_interval: Some(seconds(1)),
+                ..Default::default()
+            },
+            "MaximumInterval cannot be less than InitialInterval on retry policy.",
+        ),
+        (
+            Policy {
+                non_retryable_error_types: vec!["TemporalTimeout:Bogus".into()],
+                ..Default::default()
+            },
+            "Invalid timeout type value: Bogus.",
+        ),
+        // The derived maximum, 100 times an initial interval above about 2.92
+        // years, wraps negative and is refused.
+        (
+            Policy {
+                initial_interval: Some(seconds(i64::MAX / 1_000_000_000 / 100 + 1)),
+                ..Default::default()
+            },
+            "invalid MaximumInterval set on retry policy: negative duration",
+        ),
+    ];
+    for (policy, text) in refused {
+        assert_eq!(
+            translate(Some(policy.clone())).unwrap_err().to_string(),
+            text,
+            "{policy:?}"
+        );
+    }
+
+    // The largest initial interval whose derived maximum still fits.
+    let largest = i64::MAX / 1_000_000_000 / 100;
+    assert!(
+        translate(Some(Policy {
+            initial_interval: Some(seconds(largest)),
+            ..Default::default()
+        }))
+        .is_ok()
+    );
+
+    // A NaN coefficient is not less than 1, so it passes.
+    let nan = translate(Some(Policy {
+        backoff_coefficient: f64::NAN,
+        ..Default::default()
+    }))
+    .unwrap()
+    .unwrap();
+    assert!(nan.backoff_coefficient.is_nan());
+
+    // One attempt means no retries, and nothing else is validated.
+    let one_attempt = translate(Some(Policy {
+        maximum_attempts: 1,
+        backoff_coefficient: 0.5,
+        initial_interval: Some(seconds(-1)),
+        maximum_interval: Some(prost_types::Duration {
+            seconds: -1,
+            nanos: 1,
+        }),
+        non_retryable_error_types: vec!["TemporalTimeout:Bogus".into()],
+    }));
+    assert_eq!(one_attempt.unwrap().unwrap().maximum_attempts, 1);
+}

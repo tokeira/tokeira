@@ -91,10 +91,18 @@ async fn history(stack: &ManualStack, id: &str) -> Vec<tokeira_proto::history::H
         .events
 }
 
+/// A worker's poll, with the 70-second deadline Temporal's Go SDK gives one: the edge
+/// refuses a task poll without a deadline.
+fn worker_poll<T>(message: T) -> Request<T> {
+    let mut request = Request::new(message);
+    request.set_timeout(Duration::from_secs(70));
+    request
+}
+
 async fn poll(stack: &ManualStack, id: &str) -> api::PollWorkflowTaskQueueResponse {
     stack
         .workflow
-        .poll_workflow_task_queue(Request::new(api::PollWorkflowTaskQueueRequest {
+        .poll_workflow_task_queue(worker_poll(api::PollWorkflowTaskQueueRequest {
             namespace: "default".into(),
             identity: "worker".into(),
             task_queue: Some(taskqueue::TaskQueue {

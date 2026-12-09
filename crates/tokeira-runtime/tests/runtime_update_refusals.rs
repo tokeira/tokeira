@@ -20,8 +20,9 @@ use proptest::prelude::*;
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
     Command, HistoryEventKind, LoadedRun, PauseWorkflowRequest, SignalRequest, StartRequest,
-    UpdateProtocolBody, WorkflowCommand, WorkflowTaskCompletedRequest, WorkflowTaskFailedCause,
-    WorkflowTaskTimedOutRequest, WorkflowTaskTimeoutType,
+    UpdateProtocolBody, WorkflowCommand, WorkflowIdConflictPolicy, WorkflowIdReusePolicy,
+    WorkflowTaskCompletedRequest, WorkflowTaskFailedCause, WorkflowTaskTimedOutRequest,
+    WorkflowTaskTimeoutType,
     limits::{MAX_IN_FLIGHT_UPDATE_PAYLOADS, UpdateLimit},
 };
 use tokeira_runtime::{
@@ -830,6 +831,428 @@ async fn update_with_start_returns_an_already_completed_update_unchanged() -> Re
         assert_eq!(store.read_history_to_end(run_key, 0).await?, history_before);
     }
     Ok(())
+}
+
+/// What a refused Update-with-Start answered.
+#[derive(Debug, PartialEq)]
+enum StartAnswer {
+    /// The start's refusal, with its text.
+    Refused(String),
+    /// The ID policies' rejection.
+    Rejected,
+    /// The update leg's refusal of callbacks without a request id, with no
+    /// run started.
+    Callbacks,
+}
+
+fn start_answer(result: Result<tokeira_runtime::MultiOperationResult>) -> StartAnswer {
+    match result
+        .expect_err("the start must not be accepted")
+        .downcast::<MultiOperationError>()
+    {
+        Ok(MultiOperationError::StartRefused { message }) => StartAnswer::Refused(message),
+        Ok(MultiOperationError::StartRejected { .. }) => StartAnswer::Rejected,
+        Ok(MultiOperationError::UpdateFailed {
+            started: false,
+            source,
+        }) if source
+            .downcast_ref::<UpdateCallbacksWithoutRequestId>()
+            .is_some() =>
+        {
+            StartAnswer::Callbacks
+        }
+        other => panic!("expected the start's error, got {other:?}"),
+    }
+}
+
+/// Drive every path of an Update-with-Start whose start carries `refusals`.
+///
+/// A fault among history's checks of a start refuses only a call that would
+/// start a new run: a completed update's replay, a known update, a
+/// deduplicated start and USE_EXISTING on a running workflow apply the update
+/// without those checks, and every other path answers the fault as the
+/// start's error, ahead of the ID policies
+/// (`service/history/api/multioperation/api.go:186-236, 360-368`;
+/// `service/history/api/startworkflow/api.go:119-142, 182-189, 329-347, 412-462
+/// @ v1.31.0`). Tokeira's own refusal applies only where a run is about to be
+/// started: after history's, after the ID policies' answer, and before
+/// anything is written.
+async fn assert_start_refusals_apply_only_to_a_new_run(
+    refusals: tokeira_runtime::NewRunRefusals,
+) -> Result<()> {
+    // Where a run would be started: history's refusal, else Tokeira's own.
+    let starting = StartAnswer::Refused(
+        refusals
+            .history
+            .clone()
+            .or(refusals.own.clone())
+            .expect("a refusal"),
+    );
+    // Where the ID policies reject: history's refusal comes first, Tokeira's
+    // own does not apply.
+    let rejecting = match &refusals.history {
+        Some(message) => StartAnswer::Refused(message.clone()),
+        None => StartAnswer::Rejected,
+    };
+
+    let store = Arc::new(InMemoryStore::default());
+    let runtime = runtime(store.clone());
+    let call = |request: StartRequest, update_id: &str| {
+        let runtime = &runtime;
+        let update_id = update_id.to_string();
+        let refusals = refusals.clone();
+        async move {
+            runtime
+                .execute_multi_operation_refusing_new_run(
+                    request,
+                    update_id.clone(),
+                    UPDATE_NAME.to_string(),
+                    payloads("input"),
+                    context(&format!("request-{update_id}")),
+                    Duration::milliseconds(50),
+                    UpdateWaitPolicy::Admitted,
+                    0,
+                    false,
+                    refusals,
+                )
+                .await
+        }
+    };
+    let another = |namespace_id: NamespaceId, policy: WorkflowIdConflictPolicy| {
+        let mut request = start_request(namespace_id);
+        request.request = context("another-start");
+        request.conflict_policy = policy;
+        request
+    };
+
+    // No workflow: the call would start one, so it is refused and nothing is
+    // stored.
+    let namespace_id = NamespaceId::new();
+    assert_eq!(
+        start_answer(call(start_request(namespace_id), UPDATE_ID).await),
+        starting
+    );
+    assert!(
+        store
+            .find_latest_run(namespace_id, &WorkflowId(WORKFLOW_ID.to_string()))
+            .await?
+            .is_none()
+    );
+
+    let run_key = start(&runtime, namespace_id).await?;
+    let LoadedRun::Existing(before) = store.load_run(run_key).await? else {
+        panic!("the run is stored");
+    };
+    let history_before = store.read_history_to_end(run_key, 0).await?;
+
+    // Running, another request, FAIL: the policy rejects.
+    assert_eq!(
+        start_answer(
+            call(
+                another(namespace_id, WorkflowIdConflictPolicy::Fail),
+                UPDATE_ID
+            )
+            .await
+        ),
+        rejecting
+    );
+    // TERMINATE_EXISTING would start a run: refused, and the running workflow
+    // is left running.
+    assert_eq!(
+        start_answer(
+            call(
+                another(namespace_id, WorkflowIdConflictPolicy::TerminateExisting),
+                UPDATE_ID,
+            )
+            .await
+        ),
+        starting
+    );
+    let LoadedRun::Existing(after) = store.load_run(run_key).await? else {
+        panic!("the run is stored");
+    };
+    assert_eq!(after, before);
+    assert_eq!(after.status, tokeira_types::ExecutionStatus::Running);
+    assert_eq!(store.read_history_to_end(run_key, 0).await?, history_before);
+    assert_eq!(
+        store
+            .find_latest_run(namespace_id, &WorkflowId(WORKFLOW_ID.to_string()))
+            .await?,
+        Some(run_key)
+    );
+
+    // The start deduplicated by its request ID: the update is applied.
+    let applied = call(start_request(namespace_id), "deduplicated").await?;
+    assert!(!applied.started);
+    assert_eq!(applied.run_key, run_key);
+
+    // USE_EXISTING: the update is applied.
+    let applied = call(
+        another(namespace_id, WorkflowIdConflictPolicy::UseExisting),
+        "use-existing",
+    )
+    .await?;
+    assert!(!applied.started);
+    assert_eq!(applied.run_key, run_key);
+
+    // A known update: the caller attaches to it, whatever the policy.
+    let attached = call(
+        another(namespace_id, WorkflowIdConflictPolicy::Fail),
+        "use-existing",
+    )
+    .await?;
+    assert!(!attached.started);
+    assert_eq!(attached.run_key, run_key);
+
+    let LoadedRun::Existing(state) = store.load_run(run_key).await? else {
+        panic!("the run is stored");
+    };
+    assert!(state.admitted_updates.contains("deduplicated"));
+    assert!(state.admitted_updates.contains("use-existing"));
+
+    // A completed update: its outcome is replayed, whatever the policy.
+    let namespace_id = NamespaceId::new();
+    let run_key = start(&runtime, namespace_id).await?;
+    let task = completed_update(&runtime, namespace_id).await?;
+    let replayed = call(
+        another(namespace_id, WorkflowIdConflictPolicy::Fail),
+        UPDATE_ID,
+    )
+    .await?;
+    assert!(!replayed.started);
+    assert_eq!(replayed.run_key, run_key);
+    assert_eq!(
+        replayed.update.stage,
+        tokeira_runtime::UpdateLifecycleStage::Completed
+    );
+
+    // A closed run. A reuse policy that refuses it rejects; one that allows
+    // it would start a run, so the start is refused and no run is created.
+    runtime
+        .complete_workflow_task(completion(
+            task,
+            vec![WorkflowCommand::CompleteWorkflow {
+                result: Payloads::default(),
+            }],
+        ))
+        .await?;
+    let mut request = another(namespace_id, WorkflowIdConflictPolicy::Fail);
+    request.reuse_policy = WorkflowIdReusePolicy::RejectDuplicate;
+    assert_eq!(start_answer(call(request, "after-close").await), rejecting);
+    assert_eq!(
+        start_answer(
+            call(
+                another(namespace_id, WorkflowIdConflictPolicy::Fail),
+                "after-close"
+            )
+            .await
+        ),
+        starting
+    );
+    assert_eq!(
+        store
+            .find_latest_run(namespace_id, &WorkflowId(WORKFLOW_ID.to_string()))
+            .await?,
+        Some(run_key)
+    );
+    Ok(())
+}
+
+const HISTORY_REFUSAL: &str = "Blob data size exceeds limit.";
+const OWN_REFUSAL: &str = "a refusal of Tokeira's own";
+
+#[tokio::test]
+async fn update_with_start_checks_the_start_only_when_it_starts_a_run() -> Result<()> {
+    assert_start_refusals_apply_only_to_a_new_run(tokeira_runtime::NewRunRefusals {
+        history: Some(HISTORY_REFUSAL.to_string()),
+        pinned_version_membership: false,
+        own: None,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn update_with_start_makes_its_own_refusal_only_where_a_run_starts() -> Result<()> {
+    assert_start_refusals_apply_only_to_a_new_run(tokeira_runtime::NewRunRefusals {
+        history: None,
+        pinned_version_membership: false,
+        own: Some(OWN_REFUSAL.to_string()),
+    })
+    .await
+}
+
+#[tokio::test]
+async fn update_with_start_answers_historys_refusal_ahead_of_its_own() -> Result<()> {
+    assert_start_refusals_apply_only_to_a_new_run(tokeira_runtime::NewRunRefusals {
+        history: Some(HISTORY_REFUSAL.to_string()),
+        pinned_version_membership: false,
+        own: Some(OWN_REFUSAL.to_string()),
+    })
+    .await
+}
+
+/// Drive every path of an Update-with-Start that starts a run or applies the
+/// ID policies, with update callbacks and no request id, and a start that
+/// carries `refusals`. Each path answers `expected` and writes nothing.
+///
+/// v1.32.0's starter checks the start (`Starter.prepare`), then builds the
+/// new run and applies the update to it, which refuses the callbacks, and
+/// only then meets an existing run, where the ID policies answer
+/// (`service/history/api/startworkflow/api.go:119-160, 186-193, 206-221, 268`;
+/// `service/history/api/multioperation/api.go:275-281 @ v1.32.0`). So
+/// history's refusal of the start comes first, the callback refusal second,
+/// and the policies' rejection after both. Tokeira's own refusal, made only
+/// where a run is about to start, comes after the callback refusal.
+async fn assert_callbacks_refused_after_the_starts_checks(
+    refusals: tokeira_runtime::NewRunRefusals,
+    expected: StartAnswer,
+) -> Result<()> {
+    let store = Arc::new(InMemoryStore::default());
+    let runtime = runtime(store.clone());
+    let call = |namespace_id: NamespaceId,
+                conflict: WorkflowIdConflictPolicy,
+                reuse: WorkflowIdReusePolicy| {
+        let runtime = &runtime;
+        let refusals = refusals.clone();
+        let mut request = start_request(namespace_id);
+        request.request = context("another-start");
+        request.conflict_policy = conflict;
+        request.reuse_policy = reuse;
+        async move {
+            runtime
+                .execute_multi_operation_refusing_new_run(
+                    request,
+                    "new-update".to_string(),
+                    UPDATE_NAME.to_string(),
+                    payloads("input"),
+                    context("update-with-start"),
+                    Duration::milliseconds(50),
+                    UpdateWaitPolicy::Admitted,
+                    0,
+                    true,
+                    refusals,
+                )
+                .await
+        }
+    };
+    let latest_run = |namespace_id: NamespaceId| {
+        let store = &store;
+        async move {
+            store
+                .find_latest_run(namespace_id, &WorkflowId(WORKFLOW_ID.to_string()))
+                .await
+        }
+    };
+
+    // No workflow: no run is started.
+    let namespace_id = NamespaceId::new();
+    assert_eq!(
+        start_answer(
+            call(
+                namespace_id,
+                WorkflowIdConflictPolicy::Fail,
+                WorkflowIdReusePolicy::AllowDuplicate,
+            )
+            .await
+        ),
+        expected,
+        "no workflow"
+    );
+    assert_eq!(latest_run(namespace_id).await?, None);
+
+    // A running workflow: FAIL rejects, TERMINATE_EXISTING would start a run.
+    // Either way the workflow is left as it was.
+    let run_key = start(&runtime, namespace_id).await?;
+    let before = store.load_run(run_key).await?;
+    let history_before = store.read_history_to_end(run_key, 0).await?;
+    for conflict in [
+        WorkflowIdConflictPolicy::Fail,
+        WorkflowIdConflictPolicy::TerminateExisting,
+    ] {
+        assert_eq!(
+            start_answer(
+                call(
+                    namespace_id,
+                    conflict,
+                    WorkflowIdReusePolicy::AllowDuplicate,
+                )
+                .await
+            ),
+            expected,
+            "running, {conflict:?}"
+        );
+        assert_eq!(store.load_run(run_key).await?, before, "{conflict:?}");
+        assert_eq!(
+            store.read_history_to_end(run_key, 0).await?,
+            history_before,
+            "{conflict:?}"
+        );
+    }
+
+    // A closed workflow: REJECT_DUPLICATE rejects, ALLOW_DUPLICATE would
+    // start a run. No run is started.
+    let task = poll(&runtime, namespace_id).await?;
+    runtime
+        .complete_workflow_task(completion(
+            task,
+            vec![WorkflowCommand::CompleteWorkflow {
+                result: Payloads::default(),
+            }],
+        ))
+        .await?;
+    for reuse in [
+        WorkflowIdReusePolicy::RejectDuplicate,
+        WorkflowIdReusePolicy::AllowDuplicate,
+    ] {
+        assert_eq!(
+            start_answer(call(namespace_id, WorkflowIdConflictPolicy::Fail, reuse).await),
+            expected,
+            "closed, {reuse:?}"
+        );
+        assert_eq!(latest_run(namespace_id).await?, Some(run_key), "{reuse:?}");
+    }
+    Ok(())
+}
+
+/// History's refusal of the start outranks the callback refusal on every
+/// path that checks the start.
+#[tokio::test]
+async fn update_with_start_answers_historys_refusal_ahead_of_callbacks() -> Result<()> {
+    assert_callbacks_refused_after_the_starts_checks(
+        tokeira_runtime::NewRunRefusals {
+            history: Some(HISTORY_REFUSAL.to_string()),
+            pinned_version_membership: false,
+            own: None,
+        },
+        StartAnswer::Refused(HISTORY_REFUSAL.to_string()),
+    )
+    .await
+}
+
+/// The callback refusal outranks Tokeira's own refusal, and the ID policies'
+/// rejection, where the own refusal does not apply.
+#[tokio::test]
+async fn update_with_start_refuses_callbacks_ahead_of_its_own_refusal() -> Result<()> {
+    assert_callbacks_refused_after_the_starts_checks(
+        tokeira_runtime::NewRunRefusals {
+            history: None,
+            pinned_version_membership: false,
+            own: Some(OWN_REFUSAL.to_string()),
+        },
+        StartAnswer::Callbacks,
+    )
+    .await
+}
+
+/// With no refusal of the start, the callback refusal outranks the ID
+/// policies' rejection.
+#[tokio::test]
+async fn update_with_start_refuses_callbacks_ahead_of_the_id_policies() -> Result<()> {
+    assert_callbacks_refused_after_the_starts_checks(
+        tokeira_runtime::NewRunRefusals::default(),
+        StartAnswer::Callbacks,
+    )
+    .await
 }
 
 async fn closing_retry(

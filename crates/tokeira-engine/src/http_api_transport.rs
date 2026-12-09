@@ -12,7 +12,6 @@ use std::{
     task::{Context, Poll},
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Response, Version, header};
 use http_body_util::{BodyExt as _, Full};
@@ -20,8 +19,8 @@ use percent_encoding::percent_decode_str;
 use tokeira_edge::{
     http_api::{
         HttpApiCatalog, HttpApiDispatch, HttpApiError, HttpApiPolicy, HttpApiRenderedResponse,
-        HttpApiTranscoder, JsonRepresentation, MAX_HTTP_API_REQUEST_BYTES, render_error,
-        render_success,
+        HttpApiTranscoder, JsonRepresentation, MAX_HTTP_API_REQUEST_BYTES, call_timeout,
+        decode_binary_metadata, encode_grpc_timeout, render_error, render_success,
     },
     metrics::record_http_service_request,
 };
@@ -177,6 +176,38 @@ where
             });
         }
 
+        // v1.31.0's gRPC-Gateway reads `Grpc-Timeout` before any other header, so a
+        // malformed value is refused ahead of a malformed binary header, and the call's
+        // deadline runs from here, before the body is read (`annotateContext`,
+        // `runtime/context.go` @ grpc-gateway v2.27.1).
+        let timeout = match call_timeout(
+            request
+                .headers()
+                .get("grpc-timeout")
+                .map(header::HeaderValue::as_bytes),
+        ) {
+            Ok(timeout) => timeout,
+            Err(error) => {
+                let representation = JsonRepresentation::outbound(
+                    request
+                        .headers()
+                        .get("accept")
+                        .and_then(|value| value.to_str().ok()),
+                    request.uri().query(),
+                );
+                return Box::pin(async move {
+                    Ok(error_response(render_error(
+                        &matched.binding.output,
+                        representation,
+                        3,
+                        &error.to_string(),
+                        None,
+                    )))
+                });
+            }
+        };
+        let admitted_at = tokio::time::Instant::now();
+
         let peer_ip = request
             .extensions()
             .get::<TcpConnectInfo>()
@@ -269,7 +300,8 @@ where
                 &dispatch.grpc_path,
                 dispatch.namespace.as_deref().unwrap_or("unknown"),
             );
-            let grpc_request = synthetic_grpc_request(&mut parts, metadata, &dispatch);
+            let remaining = timeout.map(|timeout| timeout.saturating_sub(admitted_at.elapsed()));
+            let grpc_request = synthetic_grpc_request(&mut parts, metadata, &dispatch, remaining);
             let grpc_response = inner.call(grpc_request).await?;
             Ok(render_grpc_response(grpc_response, &dispatch).await)
         })
@@ -309,10 +341,14 @@ where
     }
 }
 
+/// The in-process gRPC request for one transcoded HTTP call. `timeout` is what remains of
+/// the call's `Grpc-Timeout` deadline, if it set one; the request carries it as gRPC's
+/// `grpc-timeout`, which the services read as the caller's deadline.
 fn synthetic_grpc_request(
     original: &mut http::request::Parts,
     metadata: Vec<tokeira_edge::http_api::HttpApiMetadata>,
     dispatch: &HttpApiDispatch,
+    timeout: Option<std::time::Duration>,
 ) -> Request<Body> {
     let mut frame = Vec::with_capacity(dispatch.protobuf.len() + 5);
     frame.push(0);
@@ -334,6 +370,11 @@ fn synthetic_grpc_request(
             continue;
         };
         request.headers_mut().append(name, value);
+    }
+    if let Some(timeout) = timeout {
+        let value = header::HeaderValue::try_from(encode_grpc_timeout(timeout))
+            .expect("a gRPC timeout encoding is ASCII digits and a unit");
+        request.headers_mut().insert("grpc-timeout", value);
     }
     *request.extensions_mut() = std::mem::take(&mut original.extensions);
     request
@@ -360,8 +401,9 @@ async fn render_grpc_response(
         let message = percent_decode_str(encoded_message)
             .decode_utf8_lossy()
             .into_owned();
+        // Tonic writes this trailer unpadded, which `decode_binary_metadata` accepts.
         let details = header(&trailers, &parts.headers, "grpc-status-details-bin")
-            .and_then(|value| STANDARD.decode(value).ok());
+            .and_then(|value| decode_binary_metadata(value.as_bytes()).ok());
         return match render_error(
             &dispatch.output,
             dispatch.representation,
@@ -468,7 +510,18 @@ fn render_edge_error(
 }
 
 fn internal_response(dispatch: &HttpApiDispatch, message: &str) -> Response<Body> {
-    match render_error(&dispatch.output, dispatch.representation, 13, message, None) {
+    error_response(render_error(
+        &dispatch.output,
+        dispatch.representation,
+        13,
+        message,
+        None,
+    ))
+}
+
+/// A rendered gRPC status, or a fixed internal error when the status could not be rendered.
+fn error_response(rendered: Result<HttpApiRenderedResponse, HttpApiError>) -> Response<Body> {
+    match rendered {
         Ok(rendered) => rendered_response(rendered),
         Err(_) => response(
             500,
@@ -507,15 +560,22 @@ mod tests {
     use std::{
         convert::Infallible,
         future::{Ready, ready},
+        net::SocketAddr,
         sync::{
             Mutex,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         },
     };
 
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use http_body::Frame;
     use http_body_util::StreamBody;
+    use hyper::client::conn::http1;
+    use hyper_util::rt::TokioIo;
     use proptest::prelude::*;
+    use prost::Message as _;
+    use tokeira_edge::grpc::status_limit::StatusMessageLimit;
+    use tokeira_proto::public::temporal::api::errordetails::v1::WorkflowExecutionAlreadyStartedFailure;
     use tokio_stream::StreamExt as _;
 
     use super::*;
@@ -532,6 +592,7 @@ mod tests {
     struct ObservedCall {
         path: String,
         authorization: Vec<Vec<u8>>,
+        grpc_timeout: Vec<String>,
         marker: bool,
     }
 
@@ -560,12 +621,19 @@ mod tests {
                 .iter()
                 .map(|value| value.as_bytes().to_vec())
                 .collect();
+            let grpc_timeout = request
+                .headers()
+                .get_all("grpc-timeout")
+                .iter()
+                .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+                .collect();
             self.observed
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(ObservedCall {
                     path: request.uri().path().to_owned(),
                     authorization,
+                    grpc_timeout,
                     marker: request.extensions().get::<Marker>().is_some(),
                 });
             ready(Ok(Response::builder()
@@ -771,6 +839,116 @@ mod tests {
         );
     }
 
+    // A call's `Grpc-Timeout` reaches the service as gRPC's `grpc-timeout`, read as
+    // gRPC-Gateway reads it: zero sets no deadline, a negative count has already expired,
+    // and a count longer than gRPC's eight digits is still a deadline (`annotateContext`,
+    // `runtime/context.go` @ grpc-gateway v2.27.1).
+    #[tokio::test(start_paused = true)]
+    async fn grpc_timeout_header_sets_the_calls_deadline() {
+        let inner = MockInner::default();
+        let mut service = test_service(inner.clone());
+        for (value, dispatched) in [
+            (None, None),
+            (Some("5S"), Some("5000000u")),
+            (Some("+90M"), Some("5400000m")),
+            (Some("100000000S"), Some("1666667M")),
+            (Some("0S"), None),
+            (Some("-1S"), Some("0n")),
+        ] {
+            let mut call = request("GET", "/system-info", Vec::new());
+            if let Some(value) = value {
+                call.headers_mut()
+                    .insert("grpc-timeout", value.parse().expect("header"));
+            }
+            let response = service.call(call).await.expect("response");
+            assert_eq!(response.status(), 200, "{value:?}");
+            let observed = inner.observations().pop().expect("dispatched");
+            assert_eq!(
+                observed.grpc_timeout,
+                dispatched
+                    .map(ToOwned::to_owned)
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                "{value:?}"
+            );
+        }
+    }
+
+    // Forwarded metadata named `grpc-timeout` sets no deadline: only the header does.
+    #[tokio::test(start_paused = true)]
+    async fn forwarded_grpc_timeout_metadata_sets_no_deadline() {
+        let inner = MockInner::default();
+        let mut service = test_service(inner.clone());
+        let mut forwarded = request("GET", "/system-info", Vec::new());
+        forwarded
+            .headers_mut()
+            .insert("grpc-metadata-grpc-timeout", "7S".parse().expect("header"));
+        service.call(forwarded).await.expect("response");
+        let mut both = request("GET", "/system-info", Vec::new());
+        both.headers_mut()
+            .insert("grpc-metadata-grpc-timeout", "7S".parse().expect("header"));
+        both.headers_mut()
+            .insert("grpc-timeout", "5S".parse().expect("header"));
+        service.call(both).await.expect("response");
+        let observations = inner.observations();
+        assert!(observations[0].grpc_timeout.is_empty());
+        assert_eq!(observations[1].grpc_timeout, vec!["5000000u".to_owned()]);
+    }
+
+    // A malformed `Grpc-Timeout` is refused with gRPC-Gateway's INVALID_ARGUMENT before the
+    // service is called, and ahead of a malformed binary header in the same request.
+    #[tokio::test]
+    async fn malformed_grpc_timeout_is_refused_first() {
+        let inner = MockInner::default();
+        let mut service = test_service(inner.clone());
+        for value in ["5x", "S", "1.5S", "99999999999999999999S"] {
+            let mut call = request("GET", "/system-info", Vec::new());
+            call.headers_mut()
+                .insert("grpc-timeout", value.parse().expect("header"));
+            call.headers_mut()
+                .insert("grpc-metadata-trace-bin", "Y".parse().expect("header"));
+            let response = service.call(call).await.expect("response");
+            assert_eq!(response.status(), 400, "{value}");
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
+            assert_eq!(
+                json,
+                serde_json::json!({"code": 3, "message": format!("invalid grpc-timeout: {value}")})
+            );
+        }
+        assert!(inner.observations().is_empty());
+    }
+
+    // The deadline runs from admission, so time spent reading the body is spent from it.
+    #[tokio::test(start_paused = true)]
+    async fn reading_the_body_spends_the_calls_deadline() {
+        let inner = MockInner::default();
+        let mut service = test_service(inner.clone());
+        let chunks = tokio_stream::iter([Bytes::from_static(b"{}")]).then(|chunk| async move {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            Ok::<_, Infallible>(Frame::data(chunk))
+        });
+        let call = Request::builder()
+            .method("POST")
+            .uri("/namespaces/ns/workflows/wf")
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .header("grpc-timeout", "5S")
+            .body(Body::new(StreamBody::new(chunks)))
+            .expect("request");
+        let response = service.call(call).await.expect("response");
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            inner.observations()[0].grpc_timeout,
+            vec!["3000000u".to_owned()]
+        );
+    }
+
     #[tokio::test]
     async fn dropping_http_call_drops_the_inline_inner_rpc() {
         let inner = PendingInner::default();
@@ -789,6 +967,279 @@ mod tests {
         assert!(!inner.dropped.load(Ordering::SeqCst));
         drop(future);
         assert!(inner.dropped.load(Ordering::SeqCst));
+    }
+
+    /// Answers every call with Tonic's own trailers-only error response.
+    #[derive(Clone, Debug)]
+    struct StatusInner {
+        code: tonic::Code,
+        message: String,
+        details: Bytes,
+    }
+
+    impl Service<Request<Body>> for StatusInner {
+        type Response = Response<Body>;
+        type Error = Infallible;
+        type Future = Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _request: Request<Body>) -> Self::Future {
+            ready(Ok(tonic::Status::with_details(
+                self.code,
+                self.message.clone(),
+                self.details.clone(),
+            )
+            .into_http()))
+        }
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct RpcStatus {
+        #[prost(int32, tag = "1")]
+        code: i32,
+        #[prost(string, tag = "2")]
+        message: String,
+        #[prost(message, repeated, tag = "3")]
+        details: Vec<prost_types::Any>,
+    }
+
+    const ALREADY_STARTED_TYPE: &str =
+        "type.googleapis.com/temporal.api.errordetails.v1.WorkflowExecutionAlreadyStartedFailure";
+
+    // The error body keeps the status's typed details whatever the details' length, so
+    // whether or not Tonic's unpadded trailer would need padding
+    // (`service/frontend/http_api_server.go:287-318 @ v1.31.0`). Every field of a
+    // detail is rendered, including the AlreadyStarted detail's first run of the
+    // chain, which v1.32.0 adds (`service/history/api/workflow_id_dedup.go:252-257`;
+    // `service/frontend/http_api_server.go:303-307 @ v1.32.0`).
+    #[tokio::test]
+    async fn error_body_keeps_details_from_tonic_unpadded_trailer() {
+        let mut residues = std::collections::BTreeSet::new();
+        for run_id in ["run-1", "run-12", "run-123"] {
+            let details = RpcStatus {
+                code: tonic::Code::AlreadyExists as i32,
+                message: "Workflow execution is already running.".to_owned(),
+                details: vec![prost_types::Any {
+                    type_url: ALREADY_STARTED_TYPE.to_owned(),
+                    value: WorkflowExecutionAlreadyStartedFailure {
+                        start_request_id: String::new(),
+                        run_id: run_id.to_owned(),
+                        first_execution_run_id: "first-run".to_owned(),
+                    }
+                    .encode_to_vec(),
+                }],
+            }
+            .encode_to_vec();
+            residues.insert(details.len() % 3);
+            let mut service = HttpApiLayer::new(
+                HttpApiCatalog::pinned().expect("catalog"),
+                HttpApiPolicy::permissive(),
+            )
+            .layer(StatusInner {
+                code: tonic::Code::AlreadyExists,
+                message: "Workflow execution is already running.".to_owned(),
+                details: details.into(),
+            });
+            let response = service
+                .call(request("GET", "/system-info", Vec::new()))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), 409);
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
+            assert_eq!(json["code"], 6, "{json}");
+            assert_eq!(json["details"][0]["runId"], run_id, "{json}");
+            assert_eq!(
+                json["details"][0]["firstExecutionRunId"], "first-run",
+                "{json}"
+            );
+        }
+        // Every padding case of the unpadded trailer was exercised.
+        assert_eq!(residues.len(), 3);
+    }
+
+    /// The body and HTTP status for one call through this layer over `inner`
+    /// wrapped in the status-message bound, as the server composes them.
+    async fn limited_error(inner: StatusInner) -> (u16, serde_json::Value) {
+        let mut service = HttpApiLayer::new(
+            HttpApiCatalog::pinned().expect("catalog"),
+            HttpApiPolicy::permissive(),
+        )
+        .layer(StatusMessageLimit::new(inner));
+        let response = service
+            .call(request("GET", "/system-info", Vec::new()))
+            .await
+            .expect("response");
+        let status = response.status().as_u16();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        (status, serde_json::from_slice(&body).expect("JSON body"))
+    }
+
+    // A status message over 4000 bytes reaches the body as the trailer carries
+    // it, cut at a whole character with "... <truncated>" appended, whether the
+    // body's message comes from the status details or, with none, from
+    // `grpc-message`. v1.32.0's HTTP API sends each call through the frontend's
+    // interceptor chain, whose service-error interceptor truncates the one status
+    // the error handler renders, details and all
+    // (`service/frontend/http_api_server.go:303-307, 405-447`;
+    // `service/frontend/fx.go:285-291, 1071`;
+    // `common/rpc/interceptor/service_error_interceptor.go:54-63 @ v1.32.0`).
+    #[tokio::test]
+    async fn error_body_carries_a_long_message_truncated() {
+        let message = "🦀".repeat(1_100);
+        // 996 four-byte characters are the most that fit in 4000 bytes less the
+        // 15-byte suffix.
+        let truncated = format!("{}... <truncated>", "🦀".repeat(996));
+
+        let details = RpcStatus {
+            code: tonic::Code::AlreadyExists as i32,
+            message: message.clone(),
+            details: vec![prost_types::Any {
+                type_url: ALREADY_STARTED_TYPE.to_owned(),
+                value: WorkflowExecutionAlreadyStartedFailure {
+                    start_request_id: "request-1".to_owned(),
+                    run_id: "run-1".to_owned(),
+                    first_execution_run_id: "run-1".to_owned(),
+                }
+                .encode_to_vec(),
+            }],
+        }
+        .encode_to_vec();
+        let (status, json) = limited_error(StatusInner {
+            code: tonic::Code::AlreadyExists,
+            message: message.clone(),
+            details: details.into(),
+        })
+        .await;
+        assert_eq!(status, 409, "{json}");
+        assert_eq!(json["message"], truncated.as_str());
+        assert_eq!(json["details"][0]["runId"], "run-1", "{json}");
+
+        let (status, json) = limited_error(StatusInner {
+            code: tonic::Code::InvalidArgument,
+            message,
+            details: Bytes::new(),
+        })
+        .await;
+        assert_eq!(status, 400, "{json}");
+        assert_eq!(json["message"], truncated.as_str());
+        assert!(json.get("details").is_none(), "{json}");
+    }
+
+    /// One HTTP/1.1 POST of `body` to a running server, read to its end.
+    async fn post_json(
+        address: SocketAddr,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        let stream = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("handshake");
+        let connection = tokio::spawn(connection);
+        let request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("host", address.to_string())
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(body.to_string())))
+            .expect("request");
+        let response = sender.send_request(request).await.expect("response");
+        let status = response.status().as_u16();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        connection.abort();
+        (status, serde_json::from_slice(&body).expect("JSON body"))
+    }
+
+    fn http_start(request_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "workflowType": {"name": "http-api-type"},
+            "taskQueue": {"name": "http-api-queue"},
+            "requestId": request_id,
+        })
+    }
+
+    // A duplicate start over the server's HTTP API is refused with the
+    // AlreadyStarted detail naming the first run of the chain, as v1.32.0's is
+    // (`service/history/api/workflow_id_dedup.go:252-257 @ v1.32.0`).
+    #[tokio::test]
+    async fn duplicate_http_start_names_the_first_run() {
+        let server =
+            crate::TokeiradHandle::start_in_memory("127.0.0.1:0".parse().expect("address"))
+                .await
+                .expect("server");
+        let path = "/api/v1/namespaces/default/workflows/http-api-duplicate";
+        let (status, started) =
+            post_json(server.bound_addr(), path, &http_start("first-request")).await;
+        assert_eq!(status, 200, "{started}");
+        let run_id = started["runId"].as_str().expect("run ID").to_owned();
+
+        let (status, refused) =
+            post_json(server.bound_addr(), path, &http_start("second-request")).await;
+        assert_eq!(status, 409, "{refused}");
+        let detail = &refused["details"][0];
+        assert_eq!(detail["@type"], ALREADY_STARTED_TYPE, "{refused}");
+        assert_eq!(detail["runId"], run_id.as_str(), "{refused}");
+        assert_eq!(detail["firstExecutionRunId"], run_id.as_str(), "{refused}");
+        server.shutdown().await.expect("shutdown");
+    }
+
+    // An error from the server's own workflow service whose message is over 4000
+    // bytes reaches the HTTP body truncated: the bound wraps each service the
+    // HTTP API calls, as v1.32.0's interceptor chain does
+    // (`service/frontend/http_api_server.go:405-447`;
+    // `common/rpc/interceptor/service_error_interceptor.go:54-63 @ v1.32.0`). A
+    // search attribute's type error repeats its value, which makes it long.
+    #[tokio::test]
+    async fn long_http_error_message_is_truncated() {
+        let server =
+            crate::TokeiradHandle::start_in_memory("127.0.0.1:0".parse().expect("address"))
+                .await
+                .expect("server");
+        let mut start = http_start("long-error");
+        start["searchAttributes"] = serde_json::json!({
+            "indexedFields": {"TemporalSchedulePaused": {
+                "metadata": {"encoding": STANDARD.encode("json/plain")},
+                "data": STANDARD.encode(format!("\"{}\"", "x".repeat(5_000))),
+            }},
+        });
+        let (status, refused) = post_json(
+            server.bound_addr(),
+            "/api/v1/namespaces/default/workflows/http-api-long-error",
+            &start,
+        )
+        .await;
+        assert_eq!(status, 400, "{refused}");
+        let message = refused["message"].as_str().expect("message");
+        assert!(
+            message.starts_with(
+                "invalid value for search attribute TemporalSchedulePaused of type Bool: xxx"
+            ),
+            "{message}"
+        );
+        assert!(message.ends_with("x... <truncated>"), "{message}");
+        assert_eq!(message.len(), 4_000);
+        server.shutdown().await.expect("shutdown");
     }
 
     proptest! {

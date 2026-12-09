@@ -28,9 +28,9 @@ use tokeira_kernel::{
 };
 use tokeira_proto::{
     conversions::common::{
-        headers_from_domain, payload_from_domain, payload_to_failure, payloads_from_domain,
-        search_attr_value_to_payload, task_queue_from_domain, to_opt_proto_duration,
-        to_proto_duration, to_proto_timestamp,
+        headers_from_domain, payload_from_domain, payload_to_failure, payload_to_optional_failure,
+        payloads_from_domain, search_attr_value_to_payload, task_queue_from_domain,
+        to_opt_proto_duration, to_proto_duration, to_proto_timestamp,
     },
     enums, history,
     public::temporal::api::{
@@ -1026,7 +1026,11 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             retry_state,
             failure,
         } => {
-            let failure = Some(payload_to_failure(failure));
+            // A worker may fail an activity without a failure, and the event
+            // then has none
+            // (service/history/api/respondactivitytaskfailed/api.go:99-116
+            // @ v1.31.0).
+            let failure = payload_to_optional_failure(failure);
             Attributes::ActivityTaskFailedEventAttributes(
                 history::ActivityTaskFailedEventAttributes {
                     failure,

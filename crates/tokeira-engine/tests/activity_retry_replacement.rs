@@ -15,7 +15,7 @@
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use http::HeaderMap;
+use http::{HeaderMap, HeaderValue};
 use tokeira_engine::{Engine, InProcessGrpcRequest, TemporalEndpoint, TokeiradHandle};
 use tokeira_proto::{
     common::{ActivityType, RetryPolicy, WorkflowExecution, WorkflowType},
@@ -59,12 +59,33 @@ where
         .call(InProcessGrpcRequest {
             service: WORKFLOW_SERVICE.to_owned(),
             rpc: rpc.to_owned(),
-            headers: HeaderMap::new(),
+            headers: request_metadata(rpc),
             proto: request.encode_to_vec().into(),
         })
         .await
         .with_context(|| format!("{rpc} failed"))?;
     Ok(Resp::decode(response.proto.as_slice())?)
+}
+
+/// Request metadata for `rpc`. A task poll carries the 70-second deadline Temporal's Go SDK
+/// gives one: the edge refuses a task poll without a deadline.
+fn request_metadata(rpc: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if matches!(
+        rpc,
+        "PollWorkflowTaskQueue" | "PollActivityTaskQueue" | "PollNexusTaskQueue"
+    ) {
+        headers.insert("grpc-timeout", HeaderValue::from_static("70S"));
+    }
+    headers
+}
+
+/// A worker's poll, with the 70-second deadline Temporal's Go SDK gives one: the edge
+/// refuses a task poll without a deadline.
+fn worker_poll<T>(message: T) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request.set_timeout(Duration::from_secs(70));
+    request
 }
 
 fn task_queue(name: &str) -> Option<TaskQueue> {
@@ -463,7 +484,7 @@ async fn network_listener_delivers_retry_after_consumer_runtime_death() -> Resul
         .start_workflow_execution(start_request(workflow_id, queue))
         .await?;
     let workflow_task = client
-        .poll_workflow_task_queue(workflow_poll_request(queue))
+        .poll_workflow_task_queue(worker_poll(workflow_poll_request(queue)))
         .await?
         .into_inner();
     anyhow::ensure!(!workflow_task.task_token.is_empty());
@@ -474,7 +495,7 @@ async fn network_listener_delivers_retry_after_consumer_runtime_death() -> Resul
         ))
         .await?;
     let attempt_one = client
-        .poll_activity_task_queue(activity_poll_request(queue))
+        .poll_activity_task_queue(worker_poll(activity_poll_request(queue)))
         .await?
         .into_inner();
     anyhow::ensure!(!attempt_one.task_token.is_empty() && attempt_one.attempt == 1);
@@ -510,7 +531,7 @@ async fn network_listener_delivers_retry_after_consumer_runtime_death() -> Resul
     while tokio::time::Instant::now() < deadline {
         let response = tokio::time::timeout(
             Duration::from_secs(5),
-            client.poll_activity_task_queue(activity_poll_request(queue)),
+            client.poll_activity_task_queue(worker_poll(activity_poll_request(queue))),
         )
         .await
         .context("network activity poll hung")??

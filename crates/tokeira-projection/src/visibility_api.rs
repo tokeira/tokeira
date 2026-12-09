@@ -13,6 +13,8 @@ use tokeira_types::{
     ArchetypeId, ExecutionStatus, Memo, NamespaceId, RunId, SearchAttributes, WorkflowId,
 };
 
+use crate::types::SearchAttrType;
+
 /// Summary of a single workflow execution for list/count responses.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkflowExecutionSummary {
@@ -159,24 +161,41 @@ pub trait VisibilityApi: Send + Sync + 'static {
     /// Apply the durable deletion tombstone produced by authoritative storage.
     async fn apply_deletion(&self, tombstone: ProjectionRecord) -> Result<()>;
 
-    /// Probe the namespace's registered search attributes (system predefined +
-    /// custom-registered) for any key in `keys` that is NOT registered, returning
-    /// the first such key (or `None` when all are known). The edge turns a returned
-    /// key into the v1.31.0 admission error `InvalidArgument "search attribute <key>
-    /// is not defined"` (`common/searchattribute/validator.go:101 @ v1.31.0`).
+    /// Look up the type each of `keys` is registered with in the namespace, so
+    /// the edge can check the search attributes a request sets as v1.31.0 does:
+    /// an unregistered key is refused, and a value is decoded as its key's
+    /// registered type (`common/searchattribute/mapper.go:173-207`,
+    /// `common/searchattribute/validator.go:60-143 @ v1.31.0`).
     ///
-    /// The default is permissive — a deployment without a search-attribute registry
-    /// validates nothing — so only the store-backed query service enforces it. Note
-    /// this admits *registered* keys regardless of category; rejecting a user-set
-    /// *system* SA ("`<name>` attribute can't be set in SearchAttributes") is a
-    /// separate v1.31.0 rule not yet modelled here.
-    async fn unknown_search_attribute(
+    /// Only names the namespace registers belong in `keys`: predefined
+    /// attributes seeded at registration and custom attributes. System
+    /// attributes are column-backed and never registered, so the caller
+    /// resolves them from [`STANDARD_SEARCH_ATTRIBUTES`](crate::STANDARD_SEARCH_ATTRIBUTES).
+    ///
+    /// The default is permissive: a deployment without a search-attribute
+    /// registry answers [`SearchAttributeLookup::Unavailable`] and refuses
+    /// nothing. Only the store-backed query service reads a registry.
+    async fn search_attribute_types(
         &self,
         _namespace_id: NamespaceId,
         _keys: &[String],
-    ) -> Result<Option<String>> {
-        Ok(None)
+    ) -> Result<SearchAttributeLookup> {
+        Ok(SearchAttributeLookup::Unavailable)
     }
+}
+
+/// What a namespace's search-attribute registry knows of the keys a request
+/// sets ([`VisibilityApi::search_attribute_types`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchAttributeLookup {
+    /// The deployment has no registry to consult, so no key is refused and no
+    /// value is checked against a registered type.
+    Unavailable,
+    /// The first key, in the order asked, that the namespace has not
+    /// registered. Later keys were not read.
+    Unknown(String),
+    /// Every key's registered type, in the order asked.
+    Registered(Vec<SearchAttrType>),
 }
 
 /// No-op visibility implementation for tests and minimal bootstraps.

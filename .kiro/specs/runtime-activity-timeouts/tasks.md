@@ -32,7 +32,7 @@ All code lives in `tokeira-runtime`, in a new `activity_timeout.rs` module (foll
   - [x] 1.4 Implement `TimeoutViolation` enum and `evaluate_activity_timeout` pure function
     - Define `TimeoutViolation` enum: `ScheduleToClose`, `ScheduleToStart`, `StartToClose`, `Heartbeat`
     - Implement `evaluate_activity_timeout(entry: &ActivityTrackingEntry, activity: &ActivityState, now: OffsetDateTime) -> Option<TimeoutViolation>`
-    - Select the earliest exact deadline, breaking ties by timeout enum order: start-to-close, schedule-to-start, schedule-to-close, heartbeat (`service/history/workflow/timer_sequence.go:394-425 @ v1.31.0`); due comparisons use `floor_ms(deadline) <= floor_ms(now)`, flooring before the Unix epoch too (`service/history/queues/queue_scheduled.go:286-300`; `common/constants.go:46 @ v1.31.0`)
+    - Select the earliest exact deadline, breaking ties by timeout enum order: start-to-close, schedule-to-start, schedule-to-close, heartbeat (`service/history/workflow/timer_sequence.go:394-425 @ v1.31.0`), with a deadline anchored on an eager start, which shares its schedule's instant, after any deadline at that instant anchored elsewhere (`service/history/workflow/mutable_state_impl.go:4147 @ v1.31.0`); due comparisons use `floor_ms(deadline) <= floor_ms(now)`, flooring before the Unix epoch too (`service/history/queues/queue_scheduled.go:286-300`; `common/constants.go:46 @ v1.31.0`)
     - _Requirements: 3.1, 3.2, 3.3, 4.1, 4.2, 5.1, 5.2, 6.1, 6.2_
 
   - [x] 1.5 Write property tests for `evaluate_activity_timeout`
@@ -55,6 +55,7 @@ All code lives in `tokeira-runtime`, in a new `activity_timeout.rs` module (foll
     - **Property 11: Timeout selection follows deadline and enum order**
     - **Validates: Requirements 6.2**
     - Generate entries where schedule-to-close fires AND at least one other timeout fires; verify the earliest exact deadline wins, with timeout enum ordering on ties (Property 11)
+    - DONE. `property_coinciding_close_deadlines_follow_the_start_anchor` and `eager_start_deadlines_follow_an_equal_schedule_to_close` pin the eager start's ties; `runtime::completion_eager_tests::eager_start_with_equal_close_timeouts_times_out_schedule_to_close` pins the history event.
 
     - **Property 12: No timeout fires when no timeout is configured**
     - **Validates: Requirements 3.1, 4.1, 5.1, 6.1 (inverse)**

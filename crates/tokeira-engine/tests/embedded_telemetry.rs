@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
-use http::HeaderMap;
+use http::{HeaderMap, HeaderValue};
 use metrics_util::debugging::DebuggingRecorder;
 use opentelemetry::trace::{SpanId, TraceId, TracerProvider as _};
 use opentelemetry_sdk::{
@@ -54,6 +54,14 @@ impl SpanExporter for TestSpanExporter {
         self.0.lock().expect("span capture lock").extend(batch);
         Ok(())
     }
+}
+
+/// A task poll's metadata: the 70-second deadline Temporal's Go SDK gives a poll, since
+/// the edge refuses a task poll without a deadline.
+fn poll_metadata() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("grpc-timeout", HeaderValue::from_static("70S"));
+    headers
 }
 
 async fn call<Req, Resp>(
@@ -143,7 +151,7 @@ async fn host_owned_telemetry_covers_rpc_workflow_activity_and_shutdown() -> Res
         call(
             &engine.endpoint(),
             "PollWorkflowTaskQueue",
-            HeaderMap::new(),
+            poll_metadata(),
             PollWorkflowTaskQueueRequest {
                 namespace: "default".to_owned(),
                 task_queue: task_queue(),
@@ -193,7 +201,7 @@ async fn host_owned_telemetry_covers_rpc_workflow_activity_and_shutdown() -> Res
         call(
             &engine.endpoint(),
             "PollActivityTaskQueue",
-            HeaderMap::new(),
+            poll_metadata(),
             PollActivityTaskQueueRequest {
                 namespace: "default".to_owned(),
                 task_queue: task_queue(),

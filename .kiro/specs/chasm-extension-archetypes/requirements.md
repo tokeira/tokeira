@@ -207,8 +207,13 @@ to v1.32.0; it is not adopted while the claim is v1.31.0.
 - `src/grpc/workflow_service.rs:976-988` scoped workers are denied the standalone bridge
   ("standalone tasks are unversioned and therefore fail the fixed exact Deployment-Version
   admission model"); `src/workflow_service.rs:6690-6742` `admit_activity_task_queue_poll`.
-- `src/grpc/workflow_service.rs:3147-3151` standalone start rejects unregistered
-  search-attribute keys via `validate_search_attribute_keys` (`src/workflow_service.rs:2299`).
+- `src/grpc/workflow_service.rs` standalone start checks its search attributes via
+  `validate_request_search_attributes` (`src/workflow_service.rs`), the sequence the
+  workflow starts share (`src/search_attribute_admission.rs`): an unregistered key is
+  refused with "Namespace NS has no mapping defined for search attribute NAME"
+  (`chasm/lib/activity/validator.go:248-271`; `common/searchattribute/mapper.go:173-207 @ v1.31.0`).
+  A staged start from a parent names the namespace too, reading the name by the
+  namespace's ID only when it has that refusal to make.
 - `src/grpc/translate.rs:315-348` `callback_to_edge` (Nexus only; `Internal` rejected citing
   the proto comment) and `validate_completion_callbacks` (cites
   `service/frontend/workflow_handler.go:6299 @ v1.31.0`).

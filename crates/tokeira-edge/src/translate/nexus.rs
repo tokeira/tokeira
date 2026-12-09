@@ -33,6 +33,10 @@ pub struct PollNexusTaskQueueRequest {
     pub namespace: String,
     pub worker_identity: String,
     pub task_queue: String,
+    /// Whether the request carried a task queue at all. The edge refuses a poll without
+    /// one after its deadline check, where v1.31.0's handler refuses it, so translation
+    /// carries the absence rather than refusing the request itself.
+    pub task_queue_present: bool,
     /// Declared normal queue for a sticky poll; absent for normal queues.
     pub normal_task_queue: Option<String>,
     /// Whether `task_queue` is an SDK-generated sticky queue.
@@ -50,6 +54,9 @@ pub struct PollNexusTaskQueueRequest {
     /// They remain public protos until namespace admission because the edge
     /// must retain their complete wire image for worker-inventory responses.
     pub worker_heartbeats: Vec<tokeira_proto::public::temporal::api::worker::v1::WorkerHeartbeat>,
+    /// The caller's gRPC deadline, when it sent one. Admission refuses a poll it leaves
+    /// less than two seconds; the wait itself does not read it.
+    pub caller_deadline: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -97,14 +104,8 @@ pub fn poll_request_to_edge(
     if req.namespace.trim().is_empty() {
         return Err(NexusTranslateError::MissingField("namespace"));
     }
-    let task_queue = req
-        .task_queue
-        .ok_or(NexusTranslateError::MissingField("task_queue"))?;
-    if task_queue.name.trim().is_empty() {
-        return Err(NexusTranslateError::InvalidArgument(
-            "task_queue.name must not be empty".to_string(),
-        ));
-    }
+    let task_queue_present = req.task_queue.is_some();
+    let task_queue = req.task_queue.unwrap_or_default();
     // Retain partial modern options until after authentication. Ordinary
     // callers still receive v1.31.0's InvalidArgument, while a scoped caller
     // must receive the generic authorization denial before any poll effect.
@@ -140,6 +141,7 @@ pub fn poll_request_to_edge(
         namespace: req.namespace,
         worker_identity: req.identity,
         task_queue: task_queue.name,
+        task_queue_present,
         normal_task_queue: is_sticky
             .then_some(task_queue.normal_name)
             .filter(|name| !name.is_empty()),
@@ -149,6 +151,7 @@ pub fn poll_request_to_edge(
         versioning_metadata_present,
         deployment,
         worker_heartbeats: req.worker_heartbeat,
+        caller_deadline: None,
     })
 }
 

@@ -1,0 +1,5 @@
+kind: fixed
+body: Workflow, activity and Nexus task polls whose deadline leaves less than two seconds are now refused with FAILED_PRECONDITION "Context timeout is too short.", as in v1.31.0.
+time: 2026-12-08T23:00:00+00:00
+custom:
+    Slice: b9e2e84c-ab3a-4214-a5cd-6e6d7f304c98

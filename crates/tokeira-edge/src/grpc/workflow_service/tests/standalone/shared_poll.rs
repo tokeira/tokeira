@@ -110,8 +110,10 @@ fn fixture(runtime: Arc<SharedPollRuntime>) -> Harness {
     )
 }
 
+// A worker's poll, with the 70-second deadline Temporal's Go SDK gives one, so the
+// server's 60-second wait bounds it.
 fn request() -> Request<workflowservice::PollActivityTaskQueueRequest> {
-    Request::new(workflowservice::PollActivityTaskQueueRequest {
+    let mut request = Request::new(workflowservice::PollActivityTaskQueueRequest {
         namespace: "default".into(),
         task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
             name: QUEUE.into(),
@@ -119,7 +121,11 @@ fn request() -> Request<workflowservice::PollActivityTaskQueueRequest> {
         }),
         identity: "worker".into(),
         ..Default::default()
-    })
+    });
+    request
+        .metadata_mut()
+        .insert("grpc-timeout", "70S".parse().expect("ASCII timeout"));
+    request
 }
 
 async fn pending<F: Future>(mut future: Pin<&mut F>) -> bool {

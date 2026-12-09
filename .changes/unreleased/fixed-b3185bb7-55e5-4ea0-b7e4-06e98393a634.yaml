@@ -1,0 +1,5 @@
+kind: fixed
+body: A versioning override with auto_upgrade set to false is refused with INVALID_ARGUMENT, as in v1.32.0.
+time: 2026-12-09T00:00:00+00:00
+custom:
+    Slice: b3185bb7-55e5-4ea0-b7e4-06e98393a634

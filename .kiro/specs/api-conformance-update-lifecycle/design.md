@@ -76,8 +76,8 @@ body and may generate the `update_id`; poll requires an existing `update_ref`).
   - **Wait-stage handling differs by RPC (verified against v1.31.0):**
     - *Update path* (`update_workflow_execution`): default `UNSPECIFIED → COMPLETED`
       (`SetDefaultUpdateWorkflowExecutionLifecycleStage`, `common/enums/defaults.go:71-75`) and
-      **reject `ADMITTED`** with `INVALID_ARGUMENT` (`workflow_handler.go:5277`), before calling the
-      runtime.
+      **reject `ADMITTED`** with `PERMISSION_DENIED` (`workflow_handler.go:5277`; `errors.go:128`),
+      before the workflow is looked up.
     - *Poll path* (`poll_workflow_execution_update`): **do NOT default and do NOT reject ADMITTED.**
       Require `update_ref` (else `INVALID_ARGUMENT`). An omitted/`UNSPECIFIED`/`ADMITTED` wait stage
       is a non-blocking request returning the current most-advanced stage; only `ACCEPTED`/
@@ -138,7 +138,7 @@ the client omitted one.
 ### Property 2: Wait Stage Defaulting and ADMITTED Rejection
 
 *For any* request, an absent or `UNSPECIFIED` wait stage is treated as `COMPLETED`, and a wait
-stage of `ADMITTED` is rejected with `INVALID_ARGUMENT`; no other stage value is altered.
+stage of `ADMITTED` is rejected with `PERMISSION_DENIED`; no other stage value is altered.
 
 **Validates: Requirements 2.1, 2.2, 3.5**
 
@@ -179,7 +179,7 @@ and *for any* poll (known, unknown, or pending), no workflow mutation command is
 
 | Condition | Error | gRPC status |
 |---|---|---|
-| Wait stage `ADMITTED` requested **on the update path** | invalid-argument (analog of `errUpdateWorkflowExecutionAsyncAdmittedNotAllowed`) | `INVALID_ARGUMENT` |
+| Wait stage `ADMITTED` requested **on the update path** | permission denied (`errUpdateWorkflowExecutionAsyncAdmittedNotAllowed`) | `PERMISSION_DENIED` |
 | Wait stage `ADMITTED`/`UNSPECIFIED` **on the poll path** | none — non-blocking, returns current stage | OK |
 | `update_ref` absent on poll | analog of `errUpdateRefNotSet` | `INVALID_ARGUMENT` |
 | Malformed non-empty `run_id` (update or poll) | `BadRequest` | `INVALID_ARGUMENT` |

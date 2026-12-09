@@ -21,12 +21,25 @@ use tokio::sync::RwLock;
 mod repository;
 pub use repository::*;
 
-/// Default per-namespace workflow-execution retention, in seconds (24h). Tokeira's
-/// scoped namespace model applies this when a `RegisterNamespace` request omits a
-/// positive retention, and to pre-seeded namespaces, so the value is always present
-/// on the wire (Temporal clients/UI treat `NamespaceConfig.workflow_execution_retention_ttl`
-/// as always set).
+/// Workflow-execution retention of the namespaces Tokeira creates itself, in
+/// seconds (24h): the bootstrap `default` namespace and other pre-seeded records.
+/// A `RegisterNamespace` request has no default and must name its retention
+/// (`service/frontend/namespace_handler.go:110-115 @ v1.31.0`).
 pub const DEFAULT_NAMESPACE_RETENTION_SECONDS: i64 = 24 * 60 * 60;
+
+/// Longest namespace name, in bytes, a request may carry: the ID length limit
+/// (`common/rpc/interceptor/namespace_validator.go:124-129 @ v1.31.0`).
+pub const MAX_NAMESPACE_NAME_LENGTH: usize = 1000;
+
+/// Shortest retention a request may set on a local namespace:
+/// `system.namespaceMinRetentionLocal`
+/// (`common/dynamicconfig/constants.go:198-202 @ v1.31.0`).
+pub const MIN_NAMESPACE_RETENTION_LOCAL: time::Duration = time::Duration::hours(1);
+
+/// Shortest retention a request may set on a global namespace:
+/// `system.namespaceMinRetentionGlobal`
+/// (`common/dynamicconfig/constants.go:203-207 @ v1.31.0`).
+pub const MIN_NAMESPACE_RETENTION_GLOBAL: time::Duration = time::Duration::hours(24);
 
 /// Namespace metadata resolved at the edge.
 ///
@@ -67,8 +80,9 @@ pub struct ResolvedNamespace {
     pub deletion: Option<NamespaceDeletion>,
 
     /// Workflow-execution retention period for this namespace, echoed on
-    /// `DescribeNamespace`/`ListNamespaces`. Set from the `RegisterNamespace`
-    /// request (or [`DEFAULT_NAMESPACE_RETENTION_SECONDS`] when omitted).
+    /// `DescribeNamespace`/`ListNamespaces`. Set by a `RegisterNamespace` or
+    /// `UpdateNamespace` request; records Tokeira creates itself carry
+    /// [`DEFAULT_NAMESPACE_RETENTION_SECONDS`].
     pub retention: time::Duration,
 }
 

@@ -353,6 +353,10 @@ fn catalogue_calls(
             "RegisterNamespace",
             raw(RegisterNamespaceRequest {
                 namespace: NAMESPACE.to_owned(),
+                workflow_execution_retention_period: Some(prost_types::Duration {
+                    seconds: 86_400,
+                    nanos: 0,
+                }),
                 ..Default::default()
             }
             .encode_to_vec()),

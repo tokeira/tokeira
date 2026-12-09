@@ -8294,12 +8294,15 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
-      "owner": ".kiro/specs/configuration-policy",
+      "tokeira_treatment": "No production raw-key control. v1.32.0, as v1.31.0, reads this setting only for a visibility store that is not SQL; with a SQL store, which is Tokeira's case, it fixes the answer at false, so a search attribute of a scalar type takes an empty list or a list of one value and a longer list is refused. Tokeira pins that behavior.",
+      "owner": ".kiro/specs/payload-admission-limits",
       "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:85 @ v1.32.0",
-        ".kiro/specs/configuration-policy/requirements.md"
+        "common/persistence/visibility/defs.go:19-35 @ v1.32.0",
+        "common/resource/fx.go:215-218 @ v1.32.0",
+        "common/searchattribute/sadefs/encode_value.go:106-134 @ v1.32.0",
+        ".kiro/specs/payload-admission-limits/bugfix.md"
       ]
     },
     {

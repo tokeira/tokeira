@@ -209,20 +209,16 @@ pub(crate) fn check_search_attribute_sizes(
     Ok(())
 }
 
-/// A start's search attributes, input and memo, in v1.31.0's order: the
-/// frontend's search attribute validation, then history's input and memo
-/// checks (`service/frontend/workflow_handler.go:6148-6153`;
-/// `service/history/api/create_workflow_util.go:230-256 @ v1.31.0`).
-pub(crate) fn check_start_payloads(
-    search_attributes: Option<&proto_common::SearchAttributes>,
+/// A start's input and memo against history's limits, which v1.31.0 checks
+/// after the frontend's request checks
+/// (`service/history/api/create_workflow_util.go:230-256 @ v1.31.0`). The
+/// search attributes' count and sizes are judged with their keys and types,
+/// against the namespace's registry (`crate::search_attribute_admission`).
+pub(crate) fn check_start_input_and_memo(
     input: Option<&proto_common::Payloads>,
     memo: Option<&proto_common::Memo>,
     operation: &str,
 ) -> Result<(), ProtoConversionError> {
-    check_search_attribute_count(search_attributes)
-        .map_err(ProtoConversionError::InvalidArgument)?;
-    check_search_attribute_sizes(search_attributes)
-        .map_err(ProtoConversionError::InvalidArgument)?;
     check_blob(encoded_size(input), operation)?;
     if memo_exceeds_limit(encoded_size(memo), operation) {
         return Err(ProtoConversionError::InvalidArgument(
@@ -810,28 +806,42 @@ mod tests {
                 ..Default::default()
             }
         };
+        // History checks the start's input only when the call starts a new
+        // run, so the fault travels with the converted request
+        // (service/history/api/multioperation/api.go:186-236 @ v1.31.0).
         assert_eq!(
             translate::multi_operation_request_to_edge(multi_operation(start(over.clone())))
-                .unwrap_err(),
-            translate::MultiOperationRequestError::PerOperation {
-                start: Some(BLOB_SIZE_EXCEEDS_LIMIT.to_owned()),
-                update: None,
-            }
+                .unwrap()
+                .start_new_run_refusal
+                .as_deref(),
+            Some(BLOB_SIZE_EXCEEDS_LIMIT)
         );
         assert!(
             translate::multi_operation_request_to_edge(multi_operation(start(at.clone()))).is_ok()
         );
 
-        // The search attribute limits come before the input.
+        // The search attribute limits come before the input. The service
+        // checks the search attributes, once the namespace is admitted, so
+        // translation hands it the input's fault to report after them.
         let mut both = start(over.clone());
         both.search_attributes = Some(search_attributes(
             &(0..101).map(|i| (format!("Key{i}"), 1)).collect::<Vec<_>>(),
         ));
+        let admission = translate::start_request_to_edge(both)
+            .expect("the input's fault waits behind the search attributes")
+            .search_attribute_admission
+            .expect("search attributes carried as sent");
         assert_eq!(
-            translate::start_request_to_edge(both)
-                .unwrap_err()
-                .to_string(),
-            "number of search attributes 101 exceeds limit 100"
+            admission.later_refusal.as_deref(),
+            Some(BLOB_SIZE_EXCEEDS_LIMIT)
+        );
+        assert_eq!(
+            crate::search_attribute_admission::validate(
+                "default",
+                &admission.sent,
+                &tokeira_projection::SearchAttributeLookup::Unavailable,
+            ),
+            Err("number of search attributes 101 exceeds limit 100".to_owned())
         );
 
         let signal =
@@ -876,7 +886,9 @@ mod tests {
         );
         assert!(translate::query_request_to_edge(query(at.clone())).is_ok());
 
-        // Signal-with-start: the start's limits, then the signal input.
+        // Signal-with-start: the start's limits, then the signal input, whose
+        // fault travels with the request for the service to answer after
+        // the override's pinned version.
         let sws = |signal_input: proto_common::Payloads| {
             workflowservice::SignalWithStartWorkflowExecutionRequest {
                 namespace: "default".to_owned(),
@@ -897,11 +909,17 @@ mod tests {
         };
         assert_eq!(
             translate::signal_with_start_request_to_edge(sws(over.clone()))
-                .unwrap_err()
-                .to_string(),
-            BLOB_SIZE_EXCEEDS_LIMIT
+                .unwrap()
+                .signal_refusal
+                .as_deref(),
+            Some(BLOB_SIZE_EXCEEDS_LIMIT)
         );
-        assert!(translate::signal_with_start_request_to_edge(sws(at)).is_ok());
+        assert_eq!(
+            translate::signal_with_start_request_to_edge(sws(at))
+                .unwrap()
+                .signal_refusal,
+            None
+        );
         let mut memo_first = sws(over);
         memo_first.memo = Some(memo_of_size(2 * 1024 * 1024 + 1));
         assert_eq!(

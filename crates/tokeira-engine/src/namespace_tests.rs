@@ -46,6 +46,14 @@ async fn node(
     .await
 }
 
+/// A worker's poll, with the 70-second deadline Temporal's Go SDK gives one: the edge
+/// refuses a task poll without a deadline.
+fn worker_poll<T>(message: T) -> Request<T> {
+    let mut request = Request::new(message);
+    request.set_timeout(std::time::Duration::from_secs(70));
+    request
+}
+
 fn describe(name: &str) -> Request<api::DescribeNamespaceRequest> {
     Request::new(api::DescribeNamespaceRequest {
         namespace: name.into(),
@@ -79,6 +87,10 @@ async fn namespace_two_nodes_and_restart_share_persisted_metadata_and_execution_
             description: "description".into(),
             owner_email: "owner@example.test".into(),
             data: BTreeMap::from([("original".into(), "kept".into())]),
+            workflow_execution_retention_period: Some(prost_types::Duration {
+                seconds: 86_400,
+                nanos: 0,
+            }),
             ..Default::default()
         }))
         .await?;
@@ -273,6 +285,10 @@ async fn register(stack: &ManualStack, store: &InMemoryStore, name: &str) -> Res
         .workflow
         .register_namespace(Request::new(api::RegisterNamespaceRequest {
             namespace: name.into(),
+            workflow_execution_retention_period: Some(prost_types::Duration {
+                seconds: 86_400,
+                nanos: 0,
+            }),
             ..Default::default()
         }))
         .await?;
@@ -581,7 +597,7 @@ async fn namespace_task_tokens_cross_nodes_and_reject_a_different_registered_nam
     start(&second, "tokens", "workflow").await?;
     let task = second
         .workflow
-        .poll_workflow_task_queue(Request::new(api::PollWorkflowTaskQueueRequest {
+        .poll_workflow_task_queue(worker_poll(api::PollWorkflowTaskQueueRequest {
             namespace: "tokens".into(),
             task_queue: Some(taskqueue::TaskQueue {
                 name: "queue".into(),
@@ -853,7 +869,7 @@ async fn command_target_binding(command: TargetCommand) -> Result<()> {
         start(&stack, "source", "parent").await?;
         let task = stack
             .workflow
-            .poll_workflow_task_queue(Request::new(api::PollWorkflowTaskQueueRequest {
+            .poll_workflow_task_queue(worker_poll(api::PollWorkflowTaskQueueRequest {
                 namespace: "source".into(),
                 task_queue: Some(taskqueue::TaskQueue {
                     name: "queue".into(),

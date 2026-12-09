@@ -60,11 +60,22 @@ proptest! {
         mut edge in arb_start_request()
     ) {
         let proto = start_request_to_proto(&edge);
-        let roundtrip = start_request_to_edge(proto).unwrap();
+        let mut roundtrip = start_request_to_edge(proto).unwrap();
         edge.completion_callback_limit = roundtrip.completion_callback_limit;
         // Start admission drops nil memo payloads regardless of encoding
         // (common/payload/payload.go:84-126 @ v1.32.0).
         edge.memo.0.retain(|_, payload| !matches!(payload.data.as_slice(), b"" | b"null" | b"[]"));
+        // Translation carries the search attributes as sent: the edge checks
+        // them against the namespace's registry and only then converts them.
+        let admission = roundtrip
+            .search_attribute_admission
+            .take()
+            .expect("search attributes carried as sent");
+        prop_assert_eq!(admission.later_refusal, None);
+        prop_assert!(roundtrip.search_attributes.0.is_empty());
+        roundtrip.search_attributes =
+            tokeira_proto::conversions::common::search_attributes_to_domain(&admission.sent)
+                .unwrap();
         prop_assert_eq!(roundtrip, edge);
     }
 
@@ -741,6 +752,7 @@ fn arb_start_request() -> impl Strategy<Value = StartWorkflowExecutionRequest> {
                 request_id,
                 memo,
                 search_attributes,
+                search_attribute_admission: None,
                 identity: None,
                 request_eager_execution,
                 workflow_start_delay: None,
@@ -760,6 +772,7 @@ fn arb_start_request() -> impl Strategy<Value = StartWorkflowExecutionRequest> {
                 on_conflict_options: None,
                 priority: None,
                 cron_schedule: None,
+                own_refusal: None,
                 run_key: None,
                 run_id: None,
                 now: None,
@@ -814,6 +827,7 @@ fn arb_poll_request() -> impl Strategy<Value = PollWorkflowTaskQueueRequest> {
         |(namespace, task_queue, worker_identity)| PollWorkflowTaskQueueRequest {
             namespace,
             task_queue,
+            task_queue_present: true,
             is_sticky: false,
             worker_identity,
             worker_instance_key: String::new(),
@@ -1525,6 +1539,7 @@ fn arb_poll_activity_request() -> impl Strategy<Value = PollActivityTaskQueueReq
         |(namespace, task_queue, worker_identity)| PollActivityTaskQueueRequest {
             namespace,
             task_queue,
+            task_queue_present: true,
             normal_task_queue: None,
             is_sticky: false,
             worker_identity,

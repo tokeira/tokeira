@@ -91,7 +91,7 @@ The gRPC transport must preserve these invariants for poll traffic:
 1. **No durable state allocation**: A waiting poll should not allocate durable state. The `LongPollGate` semaphore and the in-memory `InMemoryBroker` waiter are the only resources consumed.
 2. **No DSQL session pinning**: A waiting poll should not pin a DSQL session. Poll waiters live entirely in the edge/broker memory layer.
 3. **Client-disconnect cancellability**: A waiting poll should be cancellable by client disconnect. When tonic detects a dropped connection, the poll future is dropped, releasing the `LongPollPermit`.
-4. **Visible backpressure**: Poll overload should be visible and backpressured at Edge. The `LongPollGate` exposes `available_permits()` for metrics, and exhaustion produces `EdgeError::TooManyLongPolls` → `RESOURCE_EXHAUSTED`.
+4. **No refusal for load**: A parked poll holds a stream and a waiter, so the number open says little about load, and a refused poll leaves tasks unclaimed. The `LongPollGate` refuses only over the operator's emergency poll cap, at once, with `EdgeError::TooManyLongPolls` → `RESOURCE_EXHAUSTED` (`CONCURRENT_LIMIT`, `NAMESPACE`). Load is handled by refusing new starts ([load-driven-admission](../load-driven-admission/requirements.md)).
 5. **Blast-radius isolation**: A runtime/broker stall should not collapse the entire public API fleet. Because `api` and `poll` traffic have separate pressure profiles, the role separation (even within a single process) ensures that poll backpressure does not starve `api` request handling.
 
 These invariants inform how `WorkflowServiceGrpc` handles `poll_workflow_task_queue` differently from other RPCs — it acquires a `LongPollPermit` before entering the broker wait, and the permit is released on drop (timeout, task delivery, or client disconnect).
@@ -204,8 +204,13 @@ impl From<EdgeError> for tonic::Status {
             EdgeError::NamespaceNotFound(_) => Status::not_found(err.to_string()),
             EdgeError::NamespaceDeleted(_) => Status::failed_precondition(err.to_string()),
             EdgeError::WorkflowNotFound { .. } => Status::not_found(err.to_string()),
-            EdgeError::TooManyLongPolls => Status::resource_exhausted(err.to_string()),
-            EdgeError::LongPollAdmissionTimeout => Status::deadline_exceeded(err.to_string()),
+            // RESOURCE_EXHAUSTED, CONCURRENT_LIMIT, NAMESPACE, as v1.31.0's
+            // ErrNamespaceCountLimitServerBusy.
+            EdgeError::TooManyLongPolls => resource_exhausted_status(
+                ResourceExhaustedCause::ConcurrentLimit,
+                ResourceExhaustedScope::Namespace,
+                err.to_string(),
+            ),
             EdgeError::RemoteRouteUnsupported { .. } => Status::unavailable(err.to_string()),
             EdgeError::Internal(msg) => Status::internal(msg),
         }
@@ -525,7 +530,7 @@ The server registers `tokeira_proto::public::FILE_DESCRIPTOR_SET` with `tonic-re
 
 ### Property 3: EdgeError to gRPC status code mapping
 
-*For any* `EdgeError` variant, converting to `tonic::Status` should produce the correct gRPC status code: BadRequest → INVALID_ARGUMENT, Unauthorized → UNAUTHENTICATED, Forbidden → PERMISSION_DENIED, NamespaceNotFound → NOT_FOUND, WorkflowNotFound → NOT_FOUND, NamespaceDeleted → FAILED_PRECONDITION, TooManyLongPolls → RESOURCE_EXHAUSTED, LongPollAdmissionTimeout → DEADLINE_EXCEEDED, Internal → INTERNAL. Additionally, the error message from the EdgeError should be preserved in the Status message.
+*For any* `EdgeError` variant, converting to `tonic::Status` should produce the correct gRPC status code: BadRequest → INVALID_ARGUMENT, Unauthorized → UNAUTHENTICATED, Forbidden → PERMISSION_DENIED, NamespaceNotFound → NOT_FOUND, WorkflowNotFound → NOT_FOUND, NamespaceDeleted → FAILED_PRECONDITION, TooManyLongPolls → RESOURCE_EXHAUSTED with cause CONCURRENT_LIMIT and scope NAMESPACE, Internal → INTERNAL. Additionally, the error message from the EdgeError should be preserved in the Status message.
 
 **Validates: Requirements 3.1, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8**
 

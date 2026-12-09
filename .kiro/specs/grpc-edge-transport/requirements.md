@@ -57,9 +57,9 @@ Requirements 1–8 cover the initial gRPC transport milestone: workflow task pol
 2. WHEN an `EdgeError::Unauthorized` occurs, THE Error_Mapper SHALL return gRPC status `UNAUTHENTICATED` with the error message.
 3. WHEN an `EdgeError::Forbidden` occurs, THE Error_Mapper SHALL return gRPC status `PERMISSION_DENIED` with the error message.
 4. WHEN an `EdgeError::NamespaceNotFound` or `EdgeError::WorkflowNotFound` occurs, THE Error_Mapper SHALL return gRPC status `NOT_FOUND` with the error message.
-5. WHEN an `EdgeError::TooManyLongPolls` occurs, THE Error_Mapper SHALL return gRPC status `RESOURCE_EXHAUSTED` with the error message.
+5. WHEN an `EdgeError::TooManyLongPolls` occurs, THE Error_Mapper SHALL return gRPC status `RESOURCE_EXHAUSTED` with a `ResourceExhaustedFailure` detail, cause `CONCURRENT_LIMIT` and scope `NAMESPACE` (`ErrNamespaceCountLimitServerBusy`, `common/rpc/interceptor/concurrent_request_limit.go @ v1.31.0`).
 6. WHEN an `EdgeError::Internal` occurs, THE Error_Mapper SHALL return gRPC status `INTERNAL` with the error message.
-7. WHEN an `EdgeError::LongPollAdmissionTimeout` occurs, THE Error_Mapper SHALL return gRPC status `DEADLINE_EXCEEDED` with the error message.
+7. THE WorkflowService_Adapter SHALL NOT make a task poll wait for admission, so no task poll is refused with `DEADLINE_EXCEEDED` for admission ([load-driven-admission](../load-driven-admission/requirements.md), Requirement 6).
 8. WHEN an `EdgeError::NamespaceDeleted` occurs, THE Error_Mapper SHALL return gRPC status `FAILED_PRECONDITION` with the error message.
 
 ### Requirement 4: gRPC Metadata Extraction
@@ -107,7 +107,7 @@ Requirements 1–8 cover the initial gRPC transport milestone: workflow task pol
 
 1. WHEN a `PollWorkflowTaskQueue` request is received and no task is immediately available, THE WorkflowService_Adapter SHALL hold the gRPC stream open until a task becomes available or the poll timeout expires.
 2. WHEN the poll timeout expires without a task becoming available, THE WorkflowService_Adapter SHALL return an empty response (default `PollWorkflowTaskQueueResponse`) rather than an error.
-3. WHILE the long-poll gate has reached its concurrency limit, THE WorkflowService_Adapter SHALL reject new poll requests with gRPC status `RESOURCE_EXHAUSTED`.
+3. WHERE the emergency poll cap is set, IF a task poll would take the open task polls past it, THEN THE WorkflowService_Adapter SHALL refuse the poll at once with `EdgeError::TooManyLongPolls`. Without the cap, no task poll is refused for the number already open ([load-driven-admission](../load-driven-admission/requirements.md), Requirement 6).
 4. WHEN a `PollWorkflowTaskQueue`, `PollActivityTaskQueue` or `PollNexusTaskQueue` request carries a gRPC deadline, THE WorkflowService_Adapter SHALL wait for a task until one second before that deadline, and never longer than 60 seconds. For example, a poll with a 10-second deadline waits 9 seconds, and a poll with a 5-minute deadline waits 60 seconds.
 5. WHEN an admitted task poll's gRPC deadline leaves one second or less by the time the poll would wait, THE WorkflowService_Adapter SHALL return the empty response at once, without waiting, as v1.31.0's frontend does (`service/frontend/workflow_handler.go @ v1.31.0`).
 6. WHEN a `PollWorkflowTaskQueue`, `PollActivityTaskQueue` or `PollNexusTaskQueue` request carries no gRPC deadline, THE WorkflowService_Adapter SHALL refuse it with gRPC status `INVALID_ARGUMENT` and the message "Context timeout is not set.", at the point where it checks for a deadline that is too short (criterion 8), as v1.31.0 does (`ValidateLongPollContextTimeoutIsSet`, `common/util.go`; `service/frontend/workflow_handler.go @ v1.31.0`). For example, a worker that polls without a call timeout is refused at once instead of waiting 60 seconds.

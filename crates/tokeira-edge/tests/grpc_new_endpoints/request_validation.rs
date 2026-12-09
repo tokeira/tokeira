@@ -1939,21 +1939,40 @@ const RUNNING: i32 = enums::WorkflowExecutionStatus::Running as i32;
 #[tokio::test]
 async fn a_start_makes_tokeiras_own_refusals_only_where_a_run_starts() {
     use tokeira_proto::public::temporal::api::{
-        common::v1::TimeSkippingConfig, deployment::v1 as deployment,
+        common::v1::{FastForwardConfig, TimeSkippingConfig},
+        deployment::v1 as deployment,
     };
 
     type Start = workflowservice::StartWorkflowExecutionRequest;
     type Apply = fn(&mut Start);
-    let fields: [(&str, Apply); 4] = [
+    // A time-skipping case is named by the config's field it sets. Each of
+    // the three asks for behaviour, so each refusal names the request's
+    // `time_skipping_config`.
+    let fields: [(&str, Apply); 6] = [
         ("eager_worker_deployment_options", |start| {
             start.eager_worker_deployment_options = Some(deployment::WorkerDeploymentOptions {
                 worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
                 ..Default::default()
             });
         }),
-        ("time_skipping_config", |start| {
+        ("time_skipping_config.enabled", |start| {
             start.time_skipping_config = Some(TimeSkippingConfig {
                 enabled: true,
+                ..Default::default()
+            });
+        }),
+        ("time_skipping_config.fast_forward_config", |start| {
+            start.time_skipping_config = Some(TimeSkippingConfig {
+                fast_forward_config: Some(FastForwardConfig {
+                    id: "fast-forward".into(),
+                    duration: period(60, 0),
+                }),
+                ..Default::default()
+            });
+        }),
+        ("time_skipping_config.max_session_skip_count", |start| {
+            start.time_skipping_config = Some(TimeSkippingConfig {
+                max_session_skip_count: 10,
                 ..Default::default()
             });
         }),
@@ -1967,7 +1986,10 @@ async fn a_start_makes_tokeiras_own_refusals_only_where_a_run_starts() {
 
     for (field, apply) in fields {
         let grpc = grpc_with_registered_attributes().await;
-        let own = format!("missing required field: StartWorkflowExecutionRequest.{field}");
+        let request_field = field
+            .split_once('.')
+            .map_or(field, |(request_field, _)| request_field);
+        let own = format!("missing required field: StartWorkflowExecutionRequest.{request_field}");
         let request = |workflow_id: &str,
                        conflict: enums::WorkflowIdConflictPolicy,
                        reuse: enums::WorkflowIdReusePolicy,

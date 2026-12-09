@@ -4,10 +4,12 @@
 //! produced by tonic before a handler is entered. A message over the bound is
 //! truncated in `grpc-message` and in the `google.rpc.Status` that
 //! `grpc-status-details-bin` carries. `1.32.0` truncates the message of that one
-//! status proto, the proto that also carries the details
-//! (`common/rpc/interceptor/service_error_interceptor.go:54-63 @ v1.32.0`), so a
-//! client reading the details sees the truncated message too. Response data,
-//! status codes, the details themselves, and other metadata pass through unchanged.
+//! status proto, the proto that also carries the details, and keeps its other
+//! fields (`common/rpc/interceptor/service_error_interceptor.go:54-63 @ v1.32.0`),
+//! so a client reading the details sees the truncated message too. Details bytes
+//! that are not exactly such a status pass through as they are, since rewriting
+//! them could drop what they carry. Response data, status codes, the details
+//! themselves, and other metadata pass through unchanged.
 
 use std::{
     future::Future,
@@ -41,13 +43,28 @@ struct EncodedStatus {
 }
 
 /// `details` with the message of the status they encode replaced by `message`.
-/// `None` when there are no details or they do not decode as a status; such
-/// details pass through untouched.
+/// `None` when there are no details, or when they are not exactly a status that
+/// [`EncodedStatus`] represents; such details pass through untouched.
+///
+/// Decoding skips every field the mirror does not declare, so bytes of another
+/// message can decode as a status and would lose those fields if re-encoded.
+/// The details are rewritten only when re-encoding the decoded status gives
+/// back the same bytes, which proves they hold nothing else. `1.32.0` changes
+/// only the message and keeps every other field
+/// (`service_error_interceptor.go:56-61 @ v1.32.0`); passing other bytes through
+/// keeps that guarantee for them, at the cost of an untruncated message inside
+/// them. Tokeira's own statuses encode `google.rpc.Status` through prost, so
+/// they always round-trip. A status forwarded from an execution owner keeps
+/// whatever details it arrived with, which is why this is checked rather than
+/// assumed.
 fn details_with_message(details: &[u8], message: &str) -> Option<Bytes> {
     if details.is_empty() {
         return None;
     }
     let mut status = EncodedStatus::decode(details).ok()?;
+    if status.encode_to_vec() != details {
+        return None;
+    }
     status.message = message.to_owned();
     Some(status.encode_to_vec().into())
 }
@@ -233,6 +250,54 @@ mod tests {
                 .ends_with(TRUNCATED_SUFFIX)
         );
         assert_eq!(headers.get(DETAILS_HEADER), before.as_ref());
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    struct NotAStatus {
+        #[prost(int32, tag = "1")]
+        attempt: i32,
+        #[prost(string, tag = "7")]
+        note: String,
+    }
+
+    #[test]
+    fn parseable_details_that_are_not_a_status_pass_through_untouched() {
+        let bytes = NotAStatus {
+            attempt: 3,
+            note: "kept".to_owned(),
+        }
+        .encode_to_vec();
+        // The bytes decode as a status, so only the round trip tells them apart.
+        assert!(EncodedStatus::decode(bytes.as_slice()).is_ok());
+        let original = Status::with_details(Code::Internal, "x".repeat(5000), bytes.into());
+        let mut headers = HeaderMap::new();
+        original.add_header(&mut headers).unwrap();
+        let before = headers.get(DETAILS_HEADER).cloned();
+        limit_headers(&mut headers);
+        let limited = Status::from_header_map(&headers).unwrap();
+        assert!(limited.message().ends_with(TRUNCATED_SUFFIX));
+        assert_eq!(headers.get(DETAILS_HEADER), before.as_ref());
+        assert_eq!(
+            NotAStatus::decode(limited.details()).unwrap(),
+            NotAStatus {
+                attempt: 3,
+                note: "kept".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn tokeira_statuses_carry_their_truncated_message_in_the_details() {
+        let status = crate::grpc::errors::namespace_not_found_status("n".repeat(5000));
+        let mut headers = HeaderMap::new();
+        status.add_header(&mut headers).unwrap();
+        limit_headers(&mut headers);
+        let limited = Status::from_header_map(&headers).unwrap();
+        assert!(limited.message().ends_with(TRUNCATED_SUFFIX));
+        let embedded = embedded(&headers);
+        assert_eq!(embedded.message, limited.message());
+        assert_eq!(embedded.code, Code::NotFound as i32);
+        assert_eq!(embedded.details.len(), 1);
     }
 
     proptest! {

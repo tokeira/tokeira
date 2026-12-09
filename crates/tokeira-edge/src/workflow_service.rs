@@ -2519,8 +2519,8 @@ impl WorkflowService {
     }
 
     /// Check the search attributes a start sets against the namespace's
-    /// registered attributes, in v1.31.0's order
-    /// ([`crate::search_attribute_admission`]). An absent map passes.
+    /// registered attributes, in v1.31.0's order, as the crate's
+    /// `search_attribute_admission` module checks them. An absent map passes.
     pub async fn validate_request_search_attributes(
         &self,
         namespace_id: tokeira_types::NamespaceId,

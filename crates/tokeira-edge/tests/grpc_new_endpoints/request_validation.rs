@@ -62,7 +62,7 @@ impl ActivityTask {
             .unwrap()
             .into_inner();
         let task = grpc
-            .poll_workflow_task_queue(Request::new(PollWorkflowTaskQueueRequest {
+            .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
                 namespace: "default".into(),
                 task_queue: queue(),
                 identity: "worker".into(),
@@ -102,14 +102,12 @@ impl ActivityTask {
         .await
         .unwrap();
         let activity = grpc
-            .poll_activity_task_queue(Request::new(
-                workflowservice::PollActivityTaskQueueRequest {
-                    namespace: "default".into(),
-                    task_queue: queue(),
-                    identity: "worker".into(),
-                    ..Default::default()
-                },
-            ))
+            .poll_activity_task_queue(worker_poll(workflowservice::PollActivityTaskQueueRequest {
+                namespace: "default".into(),
+                task_queue: queue(),
+                identity: "worker".into(),
+                ..Default::default()
+            }))
             .await
             .unwrap()
             .into_inner();
@@ -520,7 +518,7 @@ async fn task_responses_by_token_refuse_an_over_long_identity() {
         .await
         .unwrap();
     let workflow_task = grpc
-        .poll_workflow_task_queue(Request::new(PollWorkflowTaskQueueRequest {
+        .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
             namespace: "default".into(),
             task_queue: queue(),
             identity: "worker".into(),

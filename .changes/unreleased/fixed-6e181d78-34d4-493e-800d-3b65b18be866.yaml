@@ -1,0 +1,5 @@
+kind: fixed
+body: Due standalone activity and CHASM timers now fire up to 32 at once, so a burst of timeouts no longer fires late, one commit after another.
+time: 2026-12-09T00:00:00+00:00
+custom:
+    Slice: 6e181d78-34d4-493e-800d-3b65b18be866

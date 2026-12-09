@@ -47,11 +47,15 @@ HandleFailed`): retryable iff `ApplicationFailureInfo` present, `!NonRetryable`,
    fenced commit.
 2. IF a due timer's validator no longer holds (status/attempt moved) THEN the runtime SHALL drop it
    without effect.
-3. WHEN an armed deadline elapses, THE runtime SHALL evaluate it at that deadline, in
-   deadline order with a stable execution tie-break, not at a later periodic sweep.
+3. WHEN an armed deadline elapses, THE runtime SHALL evaluate it at that deadline, not
+   at a later periodic sweep. It SHALL start due evaluations in deadline order with a
+   stable execution tie-break and run up to 32 at once, so a slow evaluation never
+   holds back the others. It SHALL never evaluate one execution twice at once.
    An earlier arm SHALL wake the sweeper; failed evaluations SHALL wait for the
-   interval backstop. Authority: `chasm/lib/activity/activity_tasks.go:100-152`
-   and `service/history/queues/queue_scheduled.go:159-275 @ v1.31.0`.
+   interval backstop. Authority: `chasm/lib/activity/activity_tasks.go:100-152`,
+   `service/history/queues/queue_scheduled.go:159-275` and
+   `service/history/timer_queue_factory.go` (due timer tasks run on a pool of
+   `history.timerProcessorSchedulerWorkerCount` = 512 workers) @ v1.31.0.
 
 ### Requirement 2: Schedule-to-start / schedule-to-close timeout
 

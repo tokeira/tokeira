@@ -380,7 +380,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   matches on both paths.
 - Citations. Requirements 1.1 and 1.8, the contract table and A3 cite the new-start
   response at `startworkflow/api.go:226-232` beside the terminate-then-start response
-  at `:543-549`. Requirements 10.1 and 10.2 cite
+  at `:543-549`, and the contract table names `:817` as `generateResponse`'s non-eager
+  return beside its eager one at `:846`. Requirements 10.1 and 10.2 cite
   `tests/pause_workflow_execution_test.go:1129-1145, 1152-1205` and the unpause checks
   at `workflow_handler.go:7581-7590, 7592-7595`. The `frontend.WorkflowPauseEnabled`
   declarations are `constants.go:3634-3638 @ v1.32.0` and `:3229-3233 @ v1.31.0`.

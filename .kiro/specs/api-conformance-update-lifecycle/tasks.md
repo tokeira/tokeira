@@ -27,7 +27,7 @@ worker protocol body is unchanged. Polling is read-only.
 
 - [x] 2. Edge: validation, defaulting, and handlers
   - [x] 2.1 Wait-stage and run-targeting helpers in `crates/tokeira-edge/src/workflow_service.rs`
-    - **Update-path** wait stage: default absent/`UNSPECIFIED` → `COMPLETED`; reject `ADMITTED` with `INVALID_ARGUMENT` (analog of `errUpdateWorkflowExecutionAsyncAdmittedNotAllowed`, `workflow_handler.go:5277 @ v1.31.0`). **Poll-path:** do NOT default and do NOT reject ADMITTED — UNSPECIFIED/ADMITTED are non-blocking current-stage requests (`update.go:148-238 @ v1.31.0`). Generate a `update_id` (UUID) when the client omits it (update only).
+    - **Update-path** wait stage: default absent/`UNSPECIFIED` → `COMPLETED`; reject `ADMITTED` with `PERMISSION_DENIED` (`errUpdateWorkflowExecutionAsyncAdmittedNotAllowed`, `workflow_handler.go:5277`; `errors.go:128 @ v1.31.0`). **Poll-path:** do NOT default and do NOT reject ADMITTED — UNSPECIFIED/ADMITTED are non-blocking current-stage requests (`update.go:148-238 @ v1.31.0`). Generate a `update_id` (UUID) when the client omits it (update only).
     - **Exact-run targeting:** thread a non-empty well-formed `run_id` from the request execution (update) / `update_ref` (poll) into the `ExecutionRef` instead of hardcoding `run_id: None` (current `workflow_service.rs` drops it); empty `run_id` keeps current-run fallback; malformed `run_id` → `INVALID_ARGUMENT`.
     - _Requirements: 2.1, 2.2, 1.2, 3.3, 6.1, 6.2, 6.3, 6.4_
   - [x] 2.2 Update `WorkflowService::update_workflow_execution`

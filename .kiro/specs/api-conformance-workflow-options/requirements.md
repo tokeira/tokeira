@@ -77,8 +77,62 @@ events with the authored changed fields.
 
 #### Acceptance Criteria
 
-1. Malformed non-empty `run_id` SHALL return `INVALID_ARGUMENT`.
-2. Missing target execution SHALL return `NOT_FOUND`.
+1. Malformed non-empty `run_id` SHALL return `INVALID_ARGUMENT` with the text `RunId is not
+   valid UUID.`, once the request's own checks and the namespace's admission have passed
+   (`service/history/workflow/cache/cache.go:427-429 @ v1.31.0`).
+2. Missing target execution SHALL return `NOT_FOUND`. An empty workflow ID, an absent
+   execution included, SHALL return `INVALID_ARGUMENT` with the text `WorkflowId is not set on
+   request.`; the workflow ID SHALL be taken as sent, without trimming. Then an absent update
+   mask SHALL return `INVALID_ARGUMENT` with the text `UpdateMask is required`, and absent
+   options `WorkflowExecutionOptions is required`, before the mask's paths and the priority
+   are checked. A mask that is present and empty is not absent: criterion 1.5 applies
+   (`service/frontend/workflow_handler.go:6799-6830 @ v1.31.0`).
+   Then every path of the mask SHALL be a path of
+   `temporal.api.workflow.v1.WorkflowExecutionOptions`: each dot-separated segment the proto
+   name of a field of the message the segment before it named. An empty segment, a lowerCamel
+   name and a segment after a scalar field are not. The first such path SHALL return
+   `INVALID_ARGUMENT` with the text `error parsing UpdateMask: proto: invalid path "<path>" for
+   message "temporal.api.workflow.v1.WorkflowExecutionOptions"`, the path quoted as Go's `%q`
+   quotes it (exactly for control characters, quotes and backslashes; other code points Go
+   escapes are written as they are). protobuf-go writes U+0020 or U+00A0 after `proto:`, chosen
+   by a hash of the server's binary; Tokeira always writes U+0020. Then the options' priority
+   SHALL be checked, whatever the mask names. A path of the message that the merge does not use
+   (for example `versioning_override.pinned`, `versioning_override.auto_upgrade`,
+   `versioning_override.pinned_version` and `time_skipping_config`) SHALL be accepted and SHALL
+   change nothing; the merge uses `versioning_override`, `versioning_override.behavior` with
+   `versioning_override.deployment`, `priority`, `priority.priority_key`,
+   `priority.fairness_key` and `priority.fairness_weight`
+   (`service/frontend/workflow_handler.go:6818-6824`;
+   `service/history/api/updateworkflowoptions/api.go:179-234`; `common/util/proto.go:38-48
+   @ v1.31.0`; `google.golang.org/protobuf v1.36.10 types/known/fieldmaskpb`). The HTTP API
+   reads a JSON mask's lowerCamel paths into proto names and refuses a JSON path holding `_`,
+   as protojson does.
+   Once the request's own checks and the namespace's admission have passed, the checks SHALL
+   run in this order: a workflow that is not found (criterion 1's run ID check included); a
+   workflow that is not running, `NOT_FOUND` `workflow execution already completed`, also for a
+   mask that names nothing; the requested versioning override's validation, whatever the mask
+   names, with a pinned version checked against the task queue; and last the two deprecated
+   override paths named apart, `INVALID_ARGUMENT` `error applying update_options:
+   versioning_override fields must be updated together`
+   (`service/history/api/updateworkflowoptions/api.go:35-90, 189-203 @ v1.31.0`). The
+   requested override SHALL be validated as `api-conformance-start-fields` criterion 6.9 states.
+   v1.31.0 first fills in a pinned override that names a behavior and no version from the
+   workflow's own pinned version, or refuses it as criterion 1.6 states, whatever the mask names
+   (`service/history/api/updateworkflowoptions/api.go:60-79 @ v1.31.0`). Tokeira does that only
+   when the mask names the override; when it does not, Tokeira makes no check of such an
+   override and changes nothing.
+   A reset's post-reset options operation SHALL be checked as v1.31.0's history service checks
+   it: the requested override first, whatever the mask names and with no version filled in;
+   then the mask's paths, with the text `error applying update_options: proto: invalid path
+   ...`; then the two deprecated paths named apart. Its options are not required and its
+   priority is not checked (`service/history/api/resetworkflow/api.go:222-240`;
+   `service/history/ndc/workflow_resetter.go:1181-1193 @ v1.31.0`). In v1.31.0 an operation
+   without a mask reaches `util.ParseFieldMask` with no mask, which that function does not
+   handle, and the reset fails (`service/history/api/updateworkflowoptions/api.go:183-187`;
+   `common/util/proto.go:38-48 @ v1.31.0`). Tokeira checks such an operation's override,
+   accepts the operation and changes nothing. A batch's options
+   operation SHALL require its options and its mask (`service/worker/batcher/workflow.go:188-195
+   @ v1.31.0`) and SHALL make the call's checks of them once, when the batch is started.
 3. Stale or duplicate request ids SHALL follow existing request-dedupe behavior if the RPC carries a request id.
 4. The handler SHALL not use `EdgeError::Internal` for expected validation failures.
 5. A kernel rejection for an unresolved implied pin SHALL map to gRPC

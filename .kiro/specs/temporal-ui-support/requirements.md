@@ -172,5 +172,5 @@ These semantics are verified against `service/frontend/workflow_handler.go`,
 
 1. WHEN a RegisterNamespace request is received with a valid namespace name, THE WorkflowServiceGrpc SHALL insert the namespace into the Namespace_Cache and return a successful response.
 2. WHEN a RegisterNamespace request is received with a namespace name that already exists in the Namespace_Cache, THE WorkflowServiceGrpc SHALL return a gRPC ALREADY_EXISTS status.
-3. THE WorkflowServiceGrpc SHALL validate that the namespace name is non-empty and contains only alphanumeric characters, hyphens, and underscores.
+3. THE WorkflowServiceGrpc SHALL validate that the namespace name is non-empty and at most 1,000 bytes long, an empty name answering `Namespace not set on request.` and an over-long name `Namespace length exceeds limit.`; it SHALL restrict no characters. The request's `is_global_namespace` and `workflow_execution_retention_period` are checked as `api-conformance-namespace-full` Requirement 1.14 states: a registration SHALL name a retention of at least 1 hour (`service/frontend/namespace_handler.go:92-130`; `common/rpc/interceptor/namespace_validator.go:124-129 @ v1.31.0`).
 4. THE WorkflowServiceGrpc SHALL pass the request through Edge_Interceptors for authorization before returning the response.

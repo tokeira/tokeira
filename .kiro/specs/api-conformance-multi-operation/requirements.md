@@ -115,6 +115,50 @@ update.
    standalone `StartWorkflowExecution` and `UpdateWorkflowExecution` (field presence, retry policy,
    payload limits, etc.) before admitting the composition.
    _(workflow_handler.go:807, 831 @ v1.31.0 — `prepareStartWorkflowRequest`/`prepareUpdateWorkflowRequest`.)_
+   The start operation's frontend checks, their order and their texts are those of
+   `api-conformance-start-fields` Requirement 6 up to the links, its search attributes included; the
+   prohibitions of criterion 2 follow them. The update operation checks its execution first
+   ("Execution is not set on request.", "WorkflowId is not set on request.", "Invalid RunId."), then
+   the meta, the update ID's length ("UpdateId length exceeds limit."), the input and its name, and
+   then the prohibitions of criterion 3. Each operation is checked on its own and every fault is
+   reported, side by side; an operation without a fault beside one with a fault is aborted, so the
+   update is aborted beside any start fault. The two workflow IDs (criterion 5) are compared only
+   when both operations passed their own checks.
+   _(workflow_handler.go:754-856, 5236-5287; validators.go:15-28 @ v1.31.0.)_
+   The start's input and memo size limits and its versioning override
+   (`api-conformance-start-fields` criterion 6.9), its pinned version's presence in the task queue
+   last, are the history service's checks, made after every frontend check of both operations and
+   only when the call goes on to start a new run. A completed update's outcome is returned without
+   them, and so is an update applied to a running workflow because the start's request ID is one the
+   running workflow already records as its start, because the update is already known, or because
+   the conflict policy is `WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING`. On every other path their
+   first fault is the start operation's error, ahead of the ID policies' answer, and the update is
+   aborted; an absent pinned version is the start operation's `FAILED_PRECONDITION`. Beside a
+   frontend fault of the update's, a start whose only fault is one of these is aborted.
+   _(service/history/api/multioperation/api.go:186-236, 360-368;
+   service/history/api/startworkflow/api.go:119-142, 182-189 @ v1.31.0.)_
+   Tokeira also skips these checks when the latest run is closed and records the start's request ID
+   as its start: it applies the update to that closed run, and the update operation fails as an
+   update of a closed workflow does. v1.31.0 makes the checks there and then answers the start
+   operation with `UNAVAILABLE` `Workflow was not started: StartDeduped`
+   (`service/history/api/multioperation/api.go:370-383`;
+   `service/history/api/startworkflow/api.go:329-347, 852-865 @ v1.31.0`).
+   A run the call starts with a pinned override reactivates its pinned version as soon as the run
+   is made, so also when the update operation then fails; a call that uses an existing workflow
+   reactivates nothing (`service/history/api/startworkflow/api.go:212-217, 224 @ v1.31.0`).
+   An update operation that asks to wait for `UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED` is
+   refused as `api-conformance-update-lifecycle` criterion 2.2 states: its own `PERMISSION_DENIED`,
+   beside the start's fault or its abort.
+   Tokeira's own refusals of the start (`api-conformance-start-fields` criterion 6.8) apply only
+   when the call starts a run, after every v1.31.0 check and after the ID policies: with no workflow,
+   with a closed run that may be reused, or before `WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING`
+   terminates and starts. The refusal is then the start operation's `INVALID_ARGUMENT` with the text a
+   start on its own is refused with, the update is aborted, and nothing is written, so the running
+   workflow is not terminated. On the paths that use an existing workflow (the four above) the
+   refusal does not apply; where the ID policies reject the start, their answer is returned; and one
+   of history's faults is reported ahead of it.
+   The update operation's request checks run before the namespace is admitted, as the start's do
+   (`api-conformance-start-fields` criterion 6.7).
 7. THE Edge SHALL NOT implement a per-namespace enablement gate: v1.31.0 has none. The
    `EnableExecuteMultiOperation` dynamic config and the handler's gate were removed upstream
    (#8818, "GA for a while now"); `errMultiOperationAPINotAllowed` (errors.go:129 @ v1.31.0) is

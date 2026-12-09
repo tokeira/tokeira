@@ -61,6 +61,27 @@ pub fn failure_to_payload(value: &failure_proto::Failure) -> DomainPayload {
     }
 }
 
+/// The stored form of a failure the worker did not send.
+///
+/// RespondActivityTaskFailed may carry no failure, and v1.31.0 then records an
+/// ActivityTaskFailed event whose failure is nil
+/// (`service/history/api/respondactivitytaskfailed/api.go:99-116 @ v1.31.0`).
+/// A recorded failure always names its encoding, even when the failure itself
+/// is empty and encodes to no bytes, so a payload with neither bytes nor
+/// metadata is free to mean "none" without a new stored shape.
+pub fn absent_failure_payload() -> DomainPayload {
+    DomainPayload {
+        data: Vec::new(),
+        metadata: std::collections::BTreeMap::new(),
+        external_payloads: Vec::new(),
+    }
+}
+
+/// Decode a stored failure, or `None` for [`absent_failure_payload`].
+pub fn payload_to_optional_failure(value: &DomainPayload) -> Option<failure_proto::Failure> {
+    (!(value.data.is_empty() && value.metadata.is_empty())).then(|| payload_to_failure(value))
+}
+
 pub fn payload_to_failure(value: &DomainPayload) -> failure_proto::Failure {
     failure_proto::Failure::decode(value.data.as_slice()).unwrap_or_else(|_| {
         failure_proto::Failure {
@@ -161,16 +182,18 @@ pub fn search_attributes_to_domain(
     ))
 }
 
-/// Return whether a payload carries Temporal's memo/search-attribute deletion
-/// sentinel (`json/plain` null or empty-list).
+/// Return whether a payload is a nil memo or search attribute value, which a
+/// start leaves out: `binary/null`, or `json/plain` holding `null` or `[]`.
 ///
-/// Starts filter these values; workflow-task upserts retain the distinction as
-/// a per-key clear operation (`common/payload/payload.go @ v1.31.0`).
+/// Workflow-task upserts retain the distinction as a per-key clear operation.
+/// v1.31.0 leaves fewer values out of a start: only a payload whose data is
+/// empty, as `binary/null`'s is, or is exactly `[]`; a `json/plain` `null` is
+/// kept on the started event (`FilterNilSearchAttributes`, `MergeMapOfPayload`
+/// and `isEqual`, which compares the data alone,
+/// `common/payload/payload.go:65-80, 86-108 @ v1.31.0`). Tokeira leaves the
+/// `null` out as well.
 pub fn is_temporal_nil_payload(value: &common::Payload) -> bool {
     let encoding = value.metadata.get("encoding").map(Vec::as_slice);
-    // Temporal filters JSON null and empty-list payloads from memo/search
-    // attributes before writing start history, so client-side nil values do not
-    // become validation errors (`common/payload/payload.go:94 @ v1.31.0`).
     matches!(encoding, Some(b"binary/null"))
         || (matches!(encoding, Some(b"json/plain"))
             && matches!(value.data.as_slice(), b"null" | b"[]"))
@@ -189,10 +212,7 @@ pub fn search_attr_value_to_payload(value: &SearchAttrValue) -> common::Payload 
         SearchAttrValue::Bool(v) => ("Bool", serde_json::json!(v)),
         SearchAttrValue::Datetime(v) => (
             "Datetime",
-            serde_json::json!(
-                v.format(&time::format_description::well_known::Rfc3339)
-                    .unwrap_or_default()
-            ),
+            serde_json::json!(tokeira_types::datetime_rfc3339(v)),
         ),
         SearchAttrValue::Text(v) => ("Text", serde_json::json!(v)),
     };

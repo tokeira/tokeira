@@ -153,23 +153,36 @@ pub fn start_batch_request_to_edge(
         workflowservice::start_batch_operation_request::Operation::UpdateWorkflowOptionsOperation(
             op,
         ) => {
-            // Reuse the single-workflow reducer so batch and direct requests
-            // accept exactly the same masks and override forms. The synthetic
-            // execution is translation-only; each real target is resolved by
-            // the batch engine before mutation.
-            let update = crate::grpc::translate::update_workflow_execution_options_request_to_edge(
-                workflowservice::UpdateWorkflowExecutionOptionsRequest {
-                    namespace: req.namespace.clone(),
-                    workflow_execution: Some(proto_common::WorkflowExecution {
-                        workflow_id: "batch-target".to_string(),
-                        ..Default::default()
-                    }),
-                    workflow_execution_options: op.workflow_execution_options,
-                    update_mask: op.update_mask,
-                    identity: op.identity.clone(),
-                },
-            )
-            .map_err(|error| BatchTranslateError::InvalidArgument(error.to_string()))?;
+            // v1.31.0 requires the options and the mask when the batch is
+            // started (service/worker/batcher/workflow.go:188-195 @ v1.31.0)
+            // and makes every other check per target, through the call
+            // itself (service/worker/batcher/activities.go:549-561
+            // @ v1.31.0). Tokeira makes those checks here, once, with the
+            // call's reducer, so a batch and a call accept the same masks
+            // and override forms.
+            if op.workflow_execution_options.is_none() {
+                return Err(BatchTranslateError::InvalidArgument(
+                    "must provide UpdateOptions".to_string(),
+                ));
+            }
+            if op.update_mask.is_none() {
+                return Err(BatchTranslateError::InvalidArgument(
+                    "must provide UpdateMask".to_string(),
+                ));
+            }
+            let update = crate::grpc::translate::workflow_execution_options_change(
+                op.workflow_execution_options,
+                op.update_mask,
+            );
+            if let Some(fault) = update
+                .mask_fault
+                .map(|fault| format!("error parsing UpdateMask: {fault}"))
+                .or(update.priority_fault.map(|fault| fault.to_string()))
+                .or(update.override_fault)
+                .or(update.merge_fault)
+            {
+                return Err(BatchTranslateError::InvalidArgument(fault));
+            }
             let versioning_override = match update.versioning_override {
                 crate::translate::VersioningOverrideChange::Unchanged => {
                     tokeira_kernel::VersioningOverrideChange::Unchanged

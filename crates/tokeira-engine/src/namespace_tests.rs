@@ -87,6 +87,10 @@ async fn namespace_two_nodes_and_restart_share_persisted_metadata_and_execution_
             description: "description".into(),
             owner_email: "owner@example.test".into(),
             data: BTreeMap::from([("original".into(), "kept".into())]),
+            workflow_execution_retention_period: Some(prost_types::Duration {
+                seconds: 86_400,
+                nanos: 0,
+            }),
             ..Default::default()
         }))
         .await?;
@@ -281,6 +285,10 @@ async fn register(stack: &ManualStack, store: &InMemoryStore, name: &str) -> Res
         .workflow
         .register_namespace(Request::new(api::RegisterNamespaceRequest {
             namespace: name.into(),
+            workflow_execution_retention_period: Some(prost_types::Duration {
+                seconds: 86_400,
+                nanos: 0,
+            }),
             ..Default::default()
         }))
         .await?;

@@ -23,6 +23,7 @@ use tokeira_chasm_activity::{
     non_retryable_delivery_failure, retryable_delivery_failure,
     statemachine::terminal_outcome,
 };
+use tokeira_projection::SearchAttributeLookup;
 use tokeira_proto::{
     common::SearchAttributes,
     conversions::common::{failure_to_payload, payload_to_domain},
@@ -43,8 +44,8 @@ use crate::{
         retry_policy_fields, start_activity,
     },
     errors::EdgeError,
-    grpc::payload_limits,
     namespace_cache::NamespaceCache,
+    search_attribute_admission,
     workflow_service::VisibilityApi,
 };
 
@@ -404,6 +405,7 @@ pub struct StartActivityExecutor {
     config: ActivityConfig,
     max_id_length: usize,
     visibility: Option<Arc<dyn VisibilityApi>>,
+    namespaces: Option<Arc<dyn NamespaceCache>>,
 }
 
 impl std::fmt::Debug for StartActivityExecutor {
@@ -425,7 +427,17 @@ impl StartActivityExecutor {
             config,
             max_id_length,
             visibility: None,
+            namespaces: None,
         }
+    }
+
+    /// Resolve the namespace's name for the unregistered-key refusal, which
+    /// names the namespace as the public start does
+    /// (`common/searchattribute/mapper.go:173-207 @ v1.31.0`). Without a
+    /// handle the refusal carries the namespace's ID.
+    pub fn with_namespaces(mut self, namespaces: Arc<dyn NamespaceCache>) -> Self {
+        self.namespaces = Some(namespaces);
+        self
     }
 
     /// Use the public start's namespace registry for search-attribute admission.
@@ -465,39 +477,53 @@ impl StartActivityExecutor {
             })?;
         }
         // Staged starts bypass the public standalone-activity gate, so admission
-        // always runs. Preserve count → registry → sizes from
-        // common/searchattribute/validator.go:60-175 @ v1.31.0. User metadata has
-        // no semantic checks (chasm/lib/activity/validator.go:344-364 @ v1.31.0).
-        payload_limits::check_search_attribute_count(attributes.as_ref())
-            .map_err(EdgeError::BadRequest)?;
-        if let (Some(visibility), Some(attributes)) = (&self.visibility, &attributes)
-            && !attributes.indexed_fields.is_empty()
-        {
-            // A key's namespace id never changes, so one the registry cannot read
-            // is a permanent rejection rather than a task left pending forever.
-            let namespace_id = key
-                .namespace_id
-                .parse()
-                .map(tokeira_types::NamespaceId)
-                .map_err(|error| {
-                    EdgeError::BadRequest(format!(
-                        "namespace id {} is not a UUID: {error}",
-                        key.namespace_id
-                    ))
-                })?;
-            let keys: Vec<String> = attributes.indexed_fields.keys().cloned().collect();
-            if let Some(unknown) = visibility
-                .unknown_search_attribute(namespace_id, &keys)
+        // always runs, in the public start's order
+        // (`crate::search_attribute_admission`). User metadata has no semantic
+        // checks (chasm/lib/activity/validator.go:344-364 @ v1.31.0).
+        let Some(attributes) = attributes else {
+            return Ok(());
+        };
+        let keys = search_attribute_admission::registry_keys(&attributes);
+        let lookup = match &self.visibility {
+            Some(visibility) if !keys.is_empty() => {
+                // A key's namespace id never changes, so one the registry cannot
+                // read is a permanent rejection rather than a task left pending
+                // forever.
+                let namespace_id = key
+                    .namespace_id
+                    .parse()
+                    .map(tokeira_types::NamespaceId)
+                    .map_err(|error| {
+                        EdgeError::BadRequest(format!(
+                            "namespace id {} is not a UUID: {error}",
+                            key.namespace_id
+                        ))
+                    })?;
+                visibility
+                    .search_attribute_types(namespace_id, &keys)
+                    .await
+                    .map_err(|error| EdgeError::Internal(error.to_string()))?
+            }
+            Some(_) => SearchAttributeLookup::Registered(Vec::new()),
+            None => SearchAttributeLookup::Unavailable,
+        };
+        // A staged start carries its namespace's ID and not its name. Only the
+        // unregistered-key refusal names the namespace, so the name is read
+        // for that refusal alone; a read failure leaves the task pending.
+        let namespace = match (&lookup, &self.namespaces) {
+            (SearchAttributeLookup::Unknown(_), Some(namespaces)) => namespaces
+                .get_by_id(&key.namespace_id)
                 .await
                 .map_err(|error| EdgeError::Internal(error.to_string()))?
-            {
-                return Err(EdgeError::BadRequest(format!(
-                    "search attribute {unknown} is not defined"
-                )));
-            }
-        }
-        payload_limits::check_search_attribute_sizes(attributes.as_ref())
-            .map_err(EdgeError::BadRequest)
+                .map(|namespace| namespace.name),
+            _ => None,
+        };
+        search_attribute_admission::validate(
+            namespace.as_deref().unwrap_or(&key.namespace_id),
+            &attributes,
+            &lookup,
+        )
+        .map_err(EdgeError::BadRequest)
     }
 }
 

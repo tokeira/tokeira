@@ -85,7 +85,7 @@ durable source of truth, reconciling with history-as-authority (AGENTS.md §3):
 | Lifecycle stage | Source of truth | Supported as a wait target |
 |---|---|---|
 | `UNSPECIFIED` | n/a (defaulting input only) | n/a — defaults to COMPLETED |
-| `ADMITTED` | transient update registry | **No** — rejected as `INVALID_ARGUMENT` (matches v1.31.0 `errUpdateWorkflowExecutionAsyncAdmittedNotAllowed`) |
+| `ADMITTED` | transient update registry | **No** — rejected as `PERMISSION_DENIED` (v1.31.0 `errUpdateWorkflowExecutionAsyncAdmittedNotAllowed`) |
 | `ACCEPTED` | committed `WorkflowExecutionUpdateAccepted` history event | Yes |
 | `COMPLETED` | committed `WorkflowExecutionUpdateCompleted` / `WorkflowExecutionUpdateRejected` history event (carries the outcome) | Yes (default) |
 
@@ -128,9 +128,15 @@ Temporal.
 1. WHEN `wait_policy` is absent or its `lifecycle_stage` is `UNSPECIFIED`, THE Edge SHALL default
    the wait stage to `COMPLETED` (matching `SetDefaultUpdateWorkflowExecutionLifecycleStage`,
    `common/enums/defaults.go:71-75 @ v1.31.0`).
-2. WHEN the requested `lifecycle_stage` is `ADMITTED`, THE Edge SHALL return `INVALID_ARGUMENT`
-   (the Tokeira analog of `errUpdateWorkflowExecutionAsyncAdmittedNotAllowed`,
-   `workflow_handler.go:5277 @ v1.31.0`); ADMITTED is not a supported async wait target.
+2. WHEN the requested `lifecycle_stage` is `ADMITTED`, THE Edge SHALL return `PERMISSION_DENIED`
+   with the text `UpdateWorkflowExecution issued asynchronously and waiting on update admitted is
+   not supported.` and a `PermissionDeniedFailure` detail with an empty reason
+   (`errUpdateWorkflowExecutionAsyncAdmittedNotAllowed`, `service/frontend/errors.go:128`;
+   `service/frontend/workflow_handler.go:5277-5279 @ v1.31.0`). It is the last of the update's
+   request checks (`api-conformance-signal-headers` criterion 8) and SHALL be made before the
+   workflow is looked up. On the update operation of `ExecuteMultiOperation` it is that
+   operation's own error, after its name check and before the composition's prohibitions
+   (`workflow_handler.go:837-845 @ v1.31.0`).
 3. WHILE the update has not yet reached the requested (or defaulted) stage, THE call SHALL block up
    to the server maximum wait time.
 4. WHEN the update reaches the requested stage before the server maximum wait time, THE call SHALL

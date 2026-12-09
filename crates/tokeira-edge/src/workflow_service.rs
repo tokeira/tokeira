@@ -81,7 +81,10 @@ use crate::{
     interceptors::{Action, EdgeContext, EdgeInterceptors, cross_namespace_commands_enabled},
     long_poll::LongPollGate,
     metrics as edge_metrics,
-    namespace_cache::{NamespaceCache, NamespaceState, ResolvedNamespace},
+    namespace_cache::{
+        MIN_NAMESPACE_RETENTION_GLOBAL, MIN_NAMESPACE_RETENTION_LOCAL, NamespaceCache,
+        NamespaceState, ResolvedNamespace,
+    },
     nexus_http::{NexusHttpWaiterRegistry, NexusHttpWorkerOutcome},
     operator_service::{ClusterInfo, OperatorApi, SearchAttributeDefinition},
     pending_queries::{LEGACY_QUERY_ID, PendingQueryStore},
@@ -107,22 +110,22 @@ use crate::{
         RecordActivityTaskHeartbeatByIdResponse, RecordActivityTaskHeartbeatRequest,
         RecordActivityTaskHeartbeatResponse, RegisterNamespaceRequest,
         RequestCancelWorkflowExecutionRequest, RequestCancelWorkflowExecutionResponse,
-        ResetActivityRequest, ResetActivityResponse, ResetWorkflowExecutionRequest,
-        ResetWorkflowExecutionResponse, RespondActivityTaskCanceledByIdRequest,
-        RespondActivityTaskCanceledByIdResponse, RespondActivityTaskCanceledRequest,
-        RespondActivityTaskCanceledResponse, RespondActivityTaskCompletedByIdRequest,
-        RespondActivityTaskCompletedByIdResponse, RespondActivityTaskCompletedRequest,
-        RespondActivityTaskCompletedResponse, RespondActivityTaskFailedByIdRequest,
-        RespondActivityTaskFailedByIdResponse, RespondActivityTaskFailedRequest,
-        RespondActivityTaskFailedResponse, RespondWorkflowTaskCompletedRequest,
-        RespondWorkflowTaskCompletedResponse, SignalWithStartWorkflowExecutionRequest,
-        SignalWithStartWorkflowExecutionResponse, SignalWorkflowExecutionRequest,
-        SignalWorkflowExecutionResponse, StartWorkflowExecutionRequest,
-        StartWorkflowExecutionResponse, SystemCapabilities, SystemInfo, TaskQueueConfig,
-        TaskQueuePartition, TerminateWorkflowExecutionRequest, TerminateWorkflowExecutionResponse,
-        UnpauseActivityRequest, UnpauseActivityResponse, UnpauseWorkflowExecutionRequest,
-        UnpauseWorkflowExecutionResponse, UpdateActivityOptionsRequest,
-        UpdateActivityOptionsResponse, UpdateNamespaceRequest,
+        RequestedRetention, ResetActivityRequest, ResetActivityResponse,
+        ResetWorkflowExecutionRequest, ResetWorkflowExecutionResponse,
+        RespondActivityTaskCanceledByIdRequest, RespondActivityTaskCanceledByIdResponse,
+        RespondActivityTaskCanceledRequest, RespondActivityTaskCanceledResponse,
+        RespondActivityTaskCompletedByIdRequest, RespondActivityTaskCompletedByIdResponse,
+        RespondActivityTaskCompletedRequest, RespondActivityTaskCompletedResponse,
+        RespondActivityTaskFailedByIdRequest, RespondActivityTaskFailedByIdResponse,
+        RespondActivityTaskFailedRequest, RespondActivityTaskFailedResponse,
+        RespondWorkflowTaskCompletedRequest, RespondWorkflowTaskCompletedResponse,
+        SignalWithStartWorkflowExecutionRequest, SignalWithStartWorkflowExecutionResponse,
+        SignalWorkflowExecutionRequest, SignalWorkflowExecutionResponse,
+        StartWorkflowExecutionRequest, StartWorkflowExecutionResponse, SystemCapabilities,
+        SystemInfo, TaskQueueConfig, TaskQueuePartition, TerminateWorkflowExecutionRequest,
+        TerminateWorkflowExecutionResponse, UnpauseActivityRequest, UnpauseActivityResponse,
+        UnpauseWorkflowExecutionRequest, UnpauseWorkflowExecutionResponse,
+        UpdateActivityOptionsRequest, UpdateActivityOptionsResponse, UpdateNamespaceRequest,
         UpdateWorkflowExecutionOptionsRequest, UpdateWorkflowExecutionOptionsResponse,
         UpdateWorkflowExecutionRequest, UpdateWorkflowExecutionResponse, VersioningOverride,
         VersioningOverrideChange, WorkflowExecutionDescription, WorkflowQueryDto, from_internal,
@@ -248,6 +251,13 @@ fn activity_control_target(
                 .to_string(),
         )),
     }
+}
+
+/// A worker's identity on a task response, checked where v1.31.0 checks it:
+/// once the task token is admitted (errors.go:40 @ v1.31.0).
+fn check_worker_identity(identity: &str) -> EdgeResult<()> {
+    crate::grpc::translate::validate_identity_length(identity)
+        .map_err(|error| EdgeError::BadRequest(error.to_string()))
 }
 
 fn activity_control_request_context(
@@ -618,12 +628,43 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         completion_callback_limit: usize,
     ) -> Result<StartWorkflowResult>;
 
+    /// Start with a refusal of the edge's own that applies only where the
+    /// call is about to start a run: it is answered there, after the ID
+    /// policies and before any write, as [`tokeira_runtime::NewRunRefused`].
+    /// A runtime that cannot tell the paths apart makes it on every path.
+    async fn start_workflow_refusing_new_run(
+        &self,
+        req: StartRequest,
+        completion_callback_limit: usize,
+        own_refusal: Option<String>,
+    ) -> Result<StartWorkflowResult> {
+        if let Some(message) = own_refusal {
+            return Err(tokeira_runtime::NewRunRefused { message }.into());
+        }
+        self.start_workflow_with_policy_and_callback_limit(req, completion_callback_limit)
+            .await
+    }
+
     /// Start a new execution or signal an existing one according to the
     /// workflow-id conflict policy carried in the request.
     async fn signal_with_start_workflow(
         &self,
         req: SignalWithStartRequest,
     ) -> Result<SignalWithStartResult>;
+
+    /// Signal-with-start with a refusal of the edge's own that applies only
+    /// where the call is about to start a run, as
+    /// [`Self::start_workflow_refusing_new_run`] has it.
+    async fn signal_with_start_workflow_refusing_new_run(
+        &self,
+        req: SignalWithStartRequest,
+        own_refusal: Option<String>,
+    ) -> Result<SignalWithStartResult> {
+        if let Some(message) = own_refusal {
+            return Err(tokeira_runtime::NewRunRefused { message }.into());
+        }
+        self.signal_with_start_workflow(req).await
+    }
 
     async fn signal_workflow(
         &self,
@@ -1115,6 +1156,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         timeout: std::time::Duration,
         wait_policy: UpdateWaitPolicy,
         update_request_bytes: u64,
+        refusals: tokeira_runtime::NewRunRefusals,
     ) -> Result<MultiOperationResult> {
         let _ = (
             start,
@@ -1125,6 +1167,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
             timeout,
             wait_policy,
             update_request_bytes,
+            refusals,
         );
         Err(anyhow!("execute_multi_operation is not implemented"))
     }
@@ -2017,16 +2060,22 @@ impl WorkflowService {
         })
     }
 
+    /// Check that a pinned override's version is present in the task queue,
+    /// and return the version to reactivate once the operation has pinned a
+    /// workflow to it. `membership` is false for the deprecated deployment
+    /// form of a pin, which v1.31.0 does not check
+    /// (`common/worker_versioning/worker_versioning.go:685-706 @ v1.31.0`).
     async fn validate_pinned_override(
         &self,
         namespace_id: tokeira_types::NamespaceId,
         task_queue: &str,
         override_: Option<&tokeira_kernel::VersioningOverride>,
+        membership: bool,
     ) -> EdgeResult<Option<(String, String)>> {
         let Some(tokeira_kernel::VersioningOverride::Pinned { version }) = override_ else {
             return Ok(None);
         };
-        if let Some(worker_deployments) = self.worker_deployments.as_ref() {
+        if membership && let Some(worker_deployments) = self.worker_deployments.as_ref() {
             worker_deployments
                 .validate_pinned_workflow_version(
                     namespace_id,
@@ -2469,32 +2518,59 @@ impl WorkflowService {
         }
     }
 
-    /// Reject a Start request whose search attributes include any key not
-    /// registered for the namespace (system predefined or custom). Returns the
-    /// verbatim v1.31.0 admission error for the first unknown key
-    /// (`InvalidArgument "search attribute <key> is not defined"`,
-    /// `common/searchattribute/validator.go:101 @ v1.31.0`;
-    /// `standalone_activity_test.go:521`). A no-op when there are no keys or the
-    /// deployment has no search-attribute registry (permissive default).
-    pub async fn validate_search_attribute_keys(
+    /// Check the search attributes a start sets against the namespace's
+    /// registered attributes, in v1.31.0's order
+    /// ([`crate::search_attribute_admission`]). An absent map passes.
+    pub async fn validate_request_search_attributes(
         &self,
         namespace_id: tokeira_types::NamespaceId,
-        keys: &[String],
+        namespace: &str,
+        attributes: Option<&tokeira_proto::public::temporal::api::common::v1::SearchAttributes>,
     ) -> EdgeResult<()> {
-        if keys.is_empty() {
-            return Ok(());
+        crate::search_attribute_admission::admit(
+            self.visibility.as_ref(),
+            namespace_id,
+            namespace,
+            attributes,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Check a workflow start's search attributes as the client sent them, and
+    /// convert them for the runtime. The gRPC translation leaves both to this
+    /// point because the check reads the namespace's registry, which is known
+    /// only once the namespace is admitted. `None` means the caller supplied
+    /// converted attributes itself, and nothing is checked.
+    ///
+    /// A fault translation found among the checks v1.31.0 makes after the
+    /// search attributes is refused here, after them.
+    async fn admit_start_search_attributes(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        namespace: &str,
+        admission: Option<crate::translate::SearchAttributeAdmission>,
+    ) -> EdgeResult<Option<tokeira_types::SearchAttributes>> {
+        let Some(crate::translate::SearchAttributeAdmission {
+            sent,
+            later_refusal,
+        }) = admission
+        else {
+            return Ok(None);
+        };
+        let lookup = crate::search_attribute_admission::admit(
+            self.visibility.as_ref(),
+            namespace_id,
+            namespace,
+            Some(&sent),
+        )
+        .await?;
+        if let Some(text) = later_refusal {
+            return Err(EdgeError::BadRequest(text));
         }
-        if let Some(unknown) = self
-            .visibility
-            .unknown_search_attribute(namespace_id, keys)
-            .await
-            .map_err(EdgeError::from)?
-        {
-            return Err(EdgeError::BadRequest(format!(
-                "search attribute {unknown} is not defined"
-            )));
-        }
-        Ok(())
+        crate::search_attribute_admission::to_stored(&sent, &lookup)
+            .map(Some)
+            .map_err(EdgeError::BadRequest)
     }
 
     async fn admit_json_task_token<T: DeserializeOwned>(
@@ -3957,6 +4033,7 @@ impl WorkflowService {
                     | tokeira_kernel::VersioningOverrideChange::Unchanged
                     | tokeira_kernel::VersioningOverrideChange::SetImpliedPinned => None,
                 },
+                true,
             )
             .await?;
         let outcome = self
@@ -4698,6 +4775,22 @@ impl WorkflowService {
                         .await?,
                 )?;
 
+                let mut req = req;
+                if let Some(attributes) = self
+                    .admit_start_search_attributes(
+                        ctx.namespace_id()?,
+                        &namespace,
+                        req.search_attribute_admission.take(),
+                    )
+                    .await?
+                {
+                    req.search_attributes = attributes;
+                }
+                let own_refusal = req.own_refusal.take();
+                let membership = req
+                    .versioning_override
+                    .as_ref()
+                    .is_some_and(VersioningOverride::checks_membership);
                 let internal = to_internal::start_request_with_identities(
                     req,
                     &ctx,
@@ -4709,17 +4802,26 @@ impl WorkflowService {
                         internal.namespace_id,
                         &internal.task_queue.0,
                         internal.versioning_override.as_ref(),
+                        membership,
                     )
                     .await?;
+                // Tokeira's own refusal applies only where the call is about
+                // to start a run, which the runtime decides.
                 let outcome = self
                     .runtime
-                    .start_workflow_with_policy_and_callback_limit(
+                    .start_workflow_refusing_new_run(
                         internal.clone(),
                         completion_callback_limit,
+                        own_refusal,
                     )
                     .await
                     .map_err(EdgeError::from)?;
-                if !matches!(&outcome, StartWorkflowResult::Rejected { .. }) {
+                // Only a run this call started reactivates its pinned
+                // version: not a running workflow the call used, nor a
+                // repeated request
+                // (service/history/api/startworkflow/api.go:212-217, 224
+                // @ v1.31.0).
+                if matches!(&outcome, StartWorkflowResult::Started { .. }) {
                     self.reactivate_pinned_override(internal.namespace_id, pinned)
                         .await;
                 }
@@ -5464,9 +5566,9 @@ impl WorkflowService {
                             };
                         break;
                     }
-                    if let Some(unknown) = self
+                    if let tokeira_projection::SearchAttributeLookup::Unknown(unknown) = self
                         .visibility
-                        .unknown_search_attribute(namespace_id, &keys)
+                        .search_attribute_types(namespace_id, &keys)
                         .await
                         .map_err(EdgeError::from)?
                     {
@@ -6138,12 +6240,19 @@ impl WorkflowService {
                     )
                     .await?;
 
-                if !is_valid_namespace_name(&req.namespace) {
-                    return Err(EdgeError::BadRequest(format!(
-                        "invalid namespace name `{}`",
-                        req.namespace
-                    )));
+                // v1.31.0 restricts no characters in a namespace name: only an
+                // empty name and one over the length limit are refused, and
+                // admission has refused both
+                // (`common/rpc/interceptor/namespace_validator.go:124-129, 273-279 @ v1.31.0`).
+
+                // The global flag, then the retention, both before the name is
+                // looked up (`service/frontend/namespace_handler.go:97-115 @ v1.31.0`).
+                if req.is_global_namespace {
+                    return Err(EdgeError::BadRequest(
+                        "Cannot register global namespace when not enabled".to_owned(),
+                    ));
                 }
+                let retention = validate_namespace_retention(req.retention, false)?;
 
                 if self
                     .namespaces
@@ -6169,7 +6278,7 @@ impl WorkflowService {
                         description: req.description,
                         owner_email: req.owner_email,
                         data: req.data,
-                        retention: req.retention,
+                        retention,
                         ..ResolvedNamespace::active(req.namespace)
                     })
                     .await
@@ -6185,9 +6294,13 @@ impl WorkflowService {
     /// fails with Unavailable (`service/frontend/namespace_handler.go:347-355,579;
     /// common/persistence/sql/common.go:64-75 @ v1.31.0`).
     ///
-    /// Tokeira runs a single non-global cluster, so the replication, config,
-    /// and security-token request fields are accepted at the wire layer but
-    /// ignored here. Non-empty descriptions and owner emails replace their stored
+    /// Tokeira runs a single non-global cluster, so the replication and
+    /// security-token request fields, and every config field but the retention,
+    /// are accepted at the wire layer but ignored here. A retention the request
+    /// carries is checked after the state and stored; a promotion to a global
+    /// namespace is refused after it
+    /// (`service/frontend/namespace_handler.go:368, 439-451, 520-533 @ v1.31.0`).
+    /// Non-empty descriptions and owner emails replace their stored
     /// values; empty strings leave them unchanged. Data merges by key, overwriting
     /// sent values without removing omitted keys; an empty map changes nothing
     /// (`service/frontend/namespace_handler.go:418-430, 930-942 @ v1.31.0`).
@@ -6244,6 +6357,22 @@ impl WorkflowService {
                     namespace.owner_email = owner_email;
                 }
                 namespace.data.extend(req.data);
+
+                // A promotion would make the namespace global, so its retention
+                // answers to the global minimum, and the promotion itself is
+                // refused only after the retention
+                // (`service/frontend/namespace_handler.go:368, 439-451, 520-533 @ v1.31.0`).
+                let becomes_global = namespace.is_global || req.promote_namespace;
+                if let Some(retention) = req.retention {
+                    namespace.retention = validate_namespace_retention(retention, becomes_global)?;
+                }
+                if req.promote_namespace {
+                    return Err(EdgeError::BadRequest(format!(
+                        "global namespace is not enabled on this cluster, cannot update global \
+                         namespace or promote local namespace: {}",
+                        req.namespace
+                    )));
+                }
 
                 let expected_revision = namespace.revision;
                 let namespace = self
@@ -6560,6 +6689,17 @@ impl WorkflowService {
                     )
                     .await?;
 
+                // The frontend leaves the run ID's form to history, which
+                // refuses a malformed one as it loads the run
+                // (service/history/workflow/cache/cache.go:427-429 @ v1.31.0).
+                if req
+                    .run_id
+                    .as_deref()
+                    .is_some_and(|run_id| Uuid::parse_str(run_id).is_err())
+                {
+                    return Err(EdgeError::BadRequest("RunId is not valid UUID.".to_owned()));
+                }
+
                 let run_key = self
                     .resolve_execution_run_key(
                         &req.namespace,
@@ -6578,23 +6718,48 @@ impl WorkflowService {
                     }
                 };
 
-                let versioning_override =
-                    resolve_versioning_override_change(&req.versioning_override);
-                let priority = resolve_priority_change(state.priority.as_ref(), &req.priority);
-                let pinned = self
+                // History's order once the workflow is found: a closed
+                // workflow; the requested override's validation, whatever
+                // the mask names, its pinned version checked against the
+                // task queue; then the merge's own fault
+                // (service/history/api/updateworkflowoptions/api.go:35-90,
+                // 189-203 @ v1.31.0).
+                if !state.is_open() {
+                    return Err(EdgeError::NotFound(
+                        "workflow execution already completed".to_string(),
+                    ));
+                }
+                if let Some(fault) = req.override_fault.clone() {
+                    return Err(EdgeError::BadRequest(fault));
+                }
+                let checked_override = req
+                    .checked_override
+                    .as_ref()
+                    .map(to_internal::versioning_override_to_kernel);
+                let checked_pinned = self
                     .validate_pinned_override(
                         state.namespace_id,
                         &state.task_queue.0,
-                        match &versioning_override {
-                            tokeira_kernel::VersioningOverrideChange::Set(override_) => {
-                                Some(override_)
-                            }
-                            tokeira_kernel::VersioningOverrideChange::Clear
-                            | tokeira_kernel::VersioningOverrideChange::Unchanged
-                            | tokeira_kernel::VersioningOverrideChange::SetImpliedPinned => None,
-                        },
+                        checked_override.as_ref(),
+                        req.checked_override
+                            .as_ref()
+                            .is_some_and(VersioningOverride::checks_membership),
                     )
                     .await?;
+                if let Some(fault) = req.merge_fault.clone() {
+                    return Err(EdgeError::BadRequest(fault));
+                }
+
+                let versioning_override =
+                    resolve_versioning_override_change(&req.versioning_override);
+                let priority = resolve_priority_change(state.priority.as_ref(), &req.priority);
+                // The version to reactivate is the one this call sets.
+                let pinned = match &versioning_override {
+                    tokeira_kernel::VersioningOverrideChange::Set(_) => checked_pinned,
+                    tokeira_kernel::VersioningOverrideChange::Clear
+                    | tokeira_kernel::VersioningOverrideChange::Unchanged
+                    | tokeira_kernel::VersioningOverrideChange::SetImpliedPinned => None,
+                };
                 if matches!(
                     versioning_override,
                     tokeira_kernel::VersioningOverrideChange::Unchanged
@@ -6831,6 +6996,11 @@ impl WorkflowService {
                                     None
                                 }
                             },
+                            matches!(
+                                change,
+                                VersioningOverrideChange::Set(override_)
+                                    if override_.checks_membership()
+                            ),
                         )
                         .await?;
                     if let Some(pinned) = pinned {
@@ -6902,25 +7072,52 @@ impl WorkflowService {
                         .route_workflow(ctx.namespace_id()?, &req.workflow_id)
                         .await?,
                 )?;
+                let mut req = req;
+                if let Some(attributes) = self
+                    .admit_start_search_attributes(
+                        ctx.namespace_id()?,
+                        &req.namespace,
+                        req.search_attribute_admission.take(),
+                    )
+                    .await?
+                {
+                    req.search_attributes = attributes;
+                }
                 let internal = to_internal::signal_with_start_request_with_identities(
                     req.clone(),
                     &ctx,
                     self.clock().now(),
                     self.identities().as_ref(),
                 )?;
+                // History's order: the override's pinned version against the
+                // task queue, then the signal's size
+                // (service/history/api/signalwithstartworkflow/api.go:74;
+                // signal_with_start_workflow.go:36-43, 85-94 @ v1.31.0).
                 let pinned = self
                     .validate_pinned_override(
                         internal.namespace_id,
                         &internal.task_queue.0,
                         internal.versioning_override.as_ref(),
+                        req.versioning_override
+                            .as_ref()
+                            .is_some_and(VersioningOverride::checks_membership),
                     )
                     .await?;
+                if let Some(fault) = req.signal_refusal.clone() {
+                    return Err(EdgeError::BadRequest(fault));
+                }
+                // Tokeira's own refusal applies only where the call is about
+                // to start a run, which the runtime decides.
                 let outcome = self
                     .runtime
-                    .signal_with_start_workflow(internal)
+                    .signal_with_start_workflow_refusing_new_run(internal, req.own_refusal.clone())
                     .await
                     .map_err(EdgeError::from)?;
-                if !matches!(&outcome, SignalWithStartResult::Rejected { .. }) {
+                // Only a run this call started reactivates its pinned
+                // version, not a running workflow it signalled
+                // (service/history/api/signalwithstartworkflow/api.go:92-94
+                // @ v1.31.0).
+                if matches!(&outcome, SignalWithStartResult::Started { .. }) {
                     self.reactivate_pinned_override(ctx.namespace_id()?, pinned)
                         .await;
                 }
@@ -6966,6 +7163,46 @@ impl WorkflowService {
     /// [`ExecuteMultiOperationOutcome::Failed`] rather than an `EdgeError`
     /// because the wire shape needs the failing leg's own status *plus* the
     /// aborted sibling (`MultiOperationExecutionFailure`, Req 4).
+    /// The start operation's own fault in a composition whose update operation
+    /// is already refused: its search attribute fault, or else the fault
+    /// translation found among the checks that follow them. The request is
+    /// admitted as [`Self::execute_multi_operation`] admits it, and nothing is
+    /// written (`convertToHistoryMultiOperationRequest`,
+    /// service/frontend/workflow_handler.go:704-791 @ v1.31.0).
+    pub async fn multi_operation_start_refusal(
+        &self,
+        headers: &HeaderMap,
+        namespace: &str,
+        admission: crate::translate::SearchAttributeAdmission,
+    ) -> EdgeResult<Option<String>> {
+        self.observe_edge_call(
+            headers,
+            "execute_multi_operation",
+            Some(namespace),
+            None,
+            async move {
+                let ctx = self
+                    .interceptors
+                    .begin_accepting_states(
+                        headers,
+                        Some(namespace),
+                        Action::StartWorkflowExecution,
+                        NAMESPACE_STATES_DEFAULT,
+                    )
+                    .await?;
+                match self
+                    .admit_start_search_attributes(ctx.namespace_id()?, namespace, Some(admission))
+                    .await
+                {
+                    Ok(_) => Ok(None),
+                    Err(EdgeError::BadRequest(text)) => Ok(Some(text)),
+                    Err(error) => Err(error),
+                }
+            },
+        )
+        .await
+    }
+
     pub async fn execute_multi_operation(
         &self,
         headers: &HeaderMap,
@@ -7001,17 +7238,46 @@ impl WorkflowService {
                 )?;
 
                 let workflow_id = req.start.workflow_id.clone();
+                // A search attribute fault is the start operation's own error,
+                // and the update is aborted, as for its other request checks
+                // (`convertToHistoryMultiOperationRequest`,
+                // service/frontend/workflow_handler.go:758-791 @ v1.31.0).
+                let mut start = req.start;
+                match self
+                    .admit_start_search_attributes(
+                        ctx.namespace_id()?,
+                        &req.namespace,
+                        start.search_attribute_admission.take(),
+                    )
+                    .await
+                {
+                    Ok(Some(attributes)) => start.search_attributes = attributes,
+                    Ok(None) => {}
+                    Err(error @ EdgeError::BadRequest(_)) => {
+                        return Ok(ExecuteMultiOperationOutcome::Failed(
+                            MultiOperationFailure::Start(error),
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                }
+                let pinned_version_membership = start
+                    .versioning_override
+                    .as_ref()
+                    .is_some_and(VersioningOverride::checks_membership);
                 let internal = to_internal::start_request_with_identities(
-                    req.start,
+                    start,
                     &ctx,
                     self.clock().now(),
                     self.identities().as_ref(),
                 )?;
+                let namespace_id = internal.namespace_id;
+                let pinned = pinned_override_ref(internal.versioning_override.as_ref());
 
-                // Wait-policy defaulting mirrors standalone update
+                // Wait-policy defaulting matches standalone update
                 // (`update_workflow_execution` above): Unspecified waits for
-                // Completed; ADMITTED was already rejected at translation, so
-                // hitting it here is a defensive rejection, not a new path.
+                // Completed. The gRPC translation refuses ADMITTED as the
+                // update operation's own fault; a request built another way
+                // is refused here.
                 let wait_policy = match req.update.wait_policy {
                     crate::translate::UpdateWaitPolicyDto::Unspecified
                     | crate::translate::UpdateWaitPolicyDto::Completed => {
@@ -7019,9 +7285,11 @@ impl WorkflowService {
                     }
                     crate::translate::UpdateWaitPolicyDto::Accepted => UpdateWaitPolicy::Accepted,
                     crate::translate::UpdateWaitPolicyDto::Admitted => {
-                        return Err(EdgeError::BadRequest(
-                            "UpdateWorkflowExecution does not support waiting for ADMITTED"
-                                .to_string(),
+                        return Ok(ExecuteMultiOperationOutcome::Failed(
+                            MultiOperationFailure::Update {
+                                started: false,
+                                error: update_admitted_wait_not_supported(),
+                            },
                         ));
                     }
                 };
@@ -7047,10 +7315,22 @@ impl WorkflowService {
                         req.update.timeout,
                         wait_policy,
                         req.update.request_bytes,
+                        tokeira_runtime::NewRunRefusals {
+                            history: req.start_new_run_refusal,
+                            pinned_version_membership,
+                            own: req.start_own_refusal,
+                        },
                     )
                     .await
                 {
                     Ok(result) => {
+                        if result.started {
+                            // As after a start on its own: only a run this
+                            // call started reactivates its pinned version
+                            // (service/history/api/startworkflow/api.go:212-217,
+                            // 224 @ v1.31.0).
+                            self.reactivate_pinned_override(namespace_id, pinned).await;
+                        }
                         let last_event_id =
                             read_last_event_id(self.repo.as_ref(), result.run_key).await?;
                         self.notify_history_run_key(result.run_key, last_event_id)
@@ -7077,21 +7357,50 @@ impl WorkflowService {
                                 }),
                             ))
                         }
+                        // The call would start a run, and history's checks of
+                        // the start, or a refusal of Tokeira's own, refuse it:
+                        // the start's own error, with the update aborted
+                        // (service/history/api/multioperation/api.go:360-368
+                        // @ v1.31.0).
+                        Ok(MultiOperationError::StartRefused { message }) => {
+                            Ok(ExecuteMultiOperationOutcome::Failed(
+                                MultiOperationFailure::Start(EdgeError::BadRequest(message)),
+                            ))
+                        }
+                        // The same, for a pinned version that is not present
+                        // in the task queue: a FailedPrecondition
+                        // (common/worker_versioning/worker_versioning.go:645-667
+                        // @ v1.31.0).
+                        Ok(MultiOperationError::StartVersionRefused(error)) => Ok(
+                            ExecuteMultiOperationOutcome::Failed(MultiOperationFailure::Start(
+                                crate::grpc::runtime_adapter::registry_error_to_edge(error),
+                            )),
+                        ),
                         // Update leg failed: run its source through the same
                         // anyhow→EdgeError pipeline standalone update uses so
                         // typed aborts (NotFound closing-abort,
                         // ResourceExhausted WorkflowClosing) keep their codes
                         // and details (Req 4.6).
-                        Ok(MultiOperationError::UpdateFailed { started, source }) => Ok(
-                            ExecuteMultiOperationOutcome::Failed(MultiOperationFailure::Update {
-                                started,
-                                error: public_start_error(map_update_lifecycle_error(
-                                    source,
-                                    &req.namespace,
-                                    &workflow_id,
-                                )),
-                            }),
-                        ),
+                        Ok(MultiOperationError::UpdateFailed { started, source }) => {
+                            if started {
+                                // The start reactivates its pinned version as
+                                // soon as the run is made, whatever becomes of
+                                // the update
+                                // (service/history/api/startworkflow/api.go:212-217,
+                                // 224 @ v1.31.0).
+                                self.reactivate_pinned_override(namespace_id, pinned).await;
+                            }
+                            Ok(ExecuteMultiOperationOutcome::Failed(
+                                MultiOperationFailure::Update {
+                                    started,
+                                    error: public_start_error(map_update_lifecycle_error(
+                                        source,
+                                        &req.namespace,
+                                        &workflow_id,
+                                    )),
+                                },
+                            ))
+                        }
                         // Anything else is a plain edge failure with no
                         // structured multi-operation detail, matching the
                         // frontend, which only wraps per-operation errors.
@@ -7501,6 +7810,8 @@ impl WorkflowService {
                     token.run_key,
                 )
                 .await?;
+                // service/frontend/workflow_handler.go:1599-1601 @ v1.31.0.
+                check_worker_identity(&req.identity)?;
                 let request =
                     activity_control_request_context(&ctx, &req.identity, ctx.received_at);
                 let _outcome = self
@@ -7555,6 +7866,16 @@ impl WorkflowService {
                     token.run_key,
                 )
                 .await?;
+                // A failure that is present must be an application failure,
+                // then the identity's length
+                // (service/frontend/workflow_handler.go:1791-1797 @ v1.31.0).
+                if req.non_application_failure {
+                    return Err(EdgeError::BadRequest(
+                        crate::grpc::translate::FAILURE_MUST_HAVE_APPLICATION_FAILURE_INFO
+                            .to_owned(),
+                    ));
+                }
+                check_worker_identity(&req.identity)?;
                 let request =
                     activity_control_request_context(&ctx, &req.identity, ctx.received_at);
                 self.runtime
@@ -7615,6 +7936,8 @@ impl WorkflowService {
                     token.run_key,
                 )
                 .await?;
+                // service/frontend/workflow_handler.go:1227-1229 @ v1.31.0.
+                check_worker_identity(&identity)?;
 
                 let run_key = token.run_key;
                 self.runtime
@@ -7720,6 +8043,8 @@ impl WorkflowService {
                     token.run_key,
                 )
                 .await?;
+                // service/frontend/workflow_handler.go:2008-2010 @ v1.31.0.
+                check_worker_identity(&req.identity)?;
                 let request =
                     activity_control_request_context(&ctx, &req.identity, ctx.received_at);
                 let outcome = self
@@ -8518,6 +8843,13 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
+                // The last of the frontend's checks of an update, made before
+                // anything is looked up
+                // (service/frontend/workflow_handler.go:5207, 5277-5279;
+                // errors.go:128 @ v1.31.0).
+                if req.wait_policy == crate::translate::UpdateWaitPolicyDto::Admitted {
+                    return Err(update_admitted_wait_not_supported());
+                }
                 let ctx = self
                     .interceptors
                     .begin(
@@ -8586,10 +8918,7 @@ impl WorkflowService {
                         UpdateWaitPolicy::Completed
                     }
                     crate::translate::UpdateWaitPolicyDto::Admitted => {
-                        return Err(EdgeError::BadRequest(
-                            "UpdateWorkflowExecution does not support waiting for ADMITTED"
-                                .to_string(),
-                        ));
+                        return Err(update_admitted_wait_not_supported());
                     }
                     crate::translate::UpdateWaitPolicyDto::Accepted => UpdateWaitPolicy::Accepted,
                     crate::translate::UpdateWaitPolicyDto::Completed => UpdateWaitPolicy::Completed,
@@ -10066,6 +10395,15 @@ fn kernel_versioning_override_to_edge(
     }
 }
 
+/// v1.31.0's refusal of an update that asks to wait for ADMITTED
+/// (service/frontend/errors.go:128 @ v1.31.0).
+fn update_admitted_wait_not_supported() -> EdgeError {
+    EdgeError::PermissionDenied {
+        message: crate::grpc::translate::UPDATE_ADMITTED_WAIT_NOT_SUPPORTED.to_owned(),
+        reason: None,
+    }
+}
+
 fn pinned_override_ref(
     override_: Option<&tokeira_kernel::VersioningOverride>,
 ) -> Option<(String, String)> {
@@ -10235,6 +10573,29 @@ fn validate_namespace_state_update(
         _ => Err(EdgeError::BadRequest(
             "Invalid namespace state update.".to_owned(),
         )),
+    }
+}
+
+/// Check a retention period a request set, returning the period to store.
+///
+/// A malformed period, or one below the minimum for the kind of namespace, is
+/// refused; a missing one arrives as zero and is refused with them. There is no
+/// maximum: translation has already capped the period at 100 years
+/// (`service/frontend/namespace_handler.go:59, 1065-1081 @ v1.31.0`).
+fn validate_namespace_retention(
+    requested: RequestedRetention,
+    is_global_namespace: bool,
+) -> EdgeResult<time::Duration> {
+    let minimum = if is_global_namespace {
+        MIN_NAMESPACE_RETENTION_GLOBAL
+    } else {
+        MIN_NAMESPACE_RETENTION_LOCAL
+    };
+    match requested {
+        RequestedRetention::Period(period) if period >= minimum => Ok(period),
+        RequestedRetention::Period(_) | RequestedRetention::Malformed => Err(
+            EdgeError::BadRequest("A valid retention period is not set on request.".to_owned()),
+        ),
     }
 }
 
@@ -10444,18 +10805,6 @@ fn task_queue_versioning_view_to_edge(
         ramping_version_percentage: view.ramping_percentage,
         update_time: view.update_time,
     }
-}
-
-/// v1.31.0 applies NO character-set restriction to namespace names — its own
-/// registry tests register names with spaces, and the conformance corpus
-/// derives per-leaf namespaces from Go subtest names containing parentheses.
-/// `RegisterNamespace` validates only retention + already-exists
-/// (namespace_handler.go @ v1.31.0); the frontend caps the name length at
-/// `MaxIDLengthLimit` (default 1000). The previous alnum+`_-` rule here was
-/// stricter than ground truth and failed every parenthesised subtest
-/// namespace.
-fn is_valid_namespace_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 1000
 }
 
 impl From<serde_json::Error> for EdgeError {
@@ -13312,6 +13661,7 @@ mod tests {
             request_id: Some(request_id.to_string()),
             memo: Memo::default(),
             search_attributes: SearchAttributes::default(),
+            search_attribute_admission: None,
             identity: Some("tester".to_string()),
             request_eager_execution: false,
             workflow_start_delay: None,
@@ -13331,6 +13681,7 @@ mod tests {
             on_conflict_options: None,
             priority: None,
             cron_schedule: None,
+            own_refusal: None,
             run_key: None,
             run_id: None,
             now: None,
@@ -13629,8 +13980,16 @@ mod tests {
             .await
             .expect_err("update path must reject ADMITTED wait policy");
 
-        assert!(matches!(error, EdgeError::BadRequest(_)));
-        assert_eq!(error.status_code(), http::StatusCode::BAD_REQUEST);
+        assert!(
+            matches!(
+                &error,
+                EdgeError::PermissionDenied { message, reason: None }
+                    if message == "UpdateWorkflowExecution issued asynchronously and waiting on \
+                                   update admitted is not supported."
+            ),
+            "{error:?}"
+        );
+        assert_eq!(error.status_code(), http::StatusCode::FORBIDDEN);
         Ok(())
     }
 

@@ -4793,6 +4793,7 @@ where
                     DEFAULT_MAX_ID_LENGTH,
                 )
                 .with_visibility(visibility.clone())
+                .with_namespaces(namespaces.clone())
                 .with_identity_source(identities.clone()),
             ))
             .map_err(registry_start_error)?;

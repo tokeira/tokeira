@@ -951,13 +951,13 @@ impl VisibilityApi for RegistryFixture {
     async fn apply_deletion(&self, _: tokeira_storage::ProjectionRecord) -> anyhow::Result<()> {
         unreachable!()
     }
-    async fn unknown_search_attribute(
+    async fn search_attribute_types(
         &self,
         namespace: tokeira_types::NamespaceId,
         keys: &[String],
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<tokeira_projection::SearchAttributeLookup> {
         anyhow::ensure!(!self.fail.load(Ordering::SeqCst), "registry read failed");
-        self.inner.unknown_search_attribute(namespace, keys).await
+        self.inner.search_attribute_types(namespace, keys).await
     }
 }
 
@@ -966,16 +966,26 @@ async fn assert_metadata_rejection(request: StartActivityTask, cause: &str) {
 }
 
 async fn assert_metadata_rejection_in(namespace: &str, request: StartActivityTask, cause: &str) {
+    assert_metadata_rejection_with(namespace, request, cause, None).await;
+}
+
+async fn assert_metadata_rejection_with(
+    namespace: &str,
+    request: StartActivityTask,
+    cause: &str,
+    namespaces: Option<Arc<dyn crate::namespace_cache::NamespaceCache>>,
+) {
     let fixture = Fixture::new(None, false, Default::default());
     let (parent, task) = fixture.parent_in(namespace, request, false).await;
     let registry = RegistryFixture::new().await;
     let config = ActivityConfig::default();
     assert!(!config.enable_standalone);
-    StartActivityExecutor::new(Arc::downgrade(&fixture.engine), config, 1000)
-        .with_visibility(registry)
-        .execute(&parent, &task)
-        .await
-        .unwrap();
+    let mut executor = StartActivityExecutor::new(Arc::downgrade(&fixture.engine), config, 1000)
+        .with_visibility(registry);
+    if let Some(namespaces) = namespaces {
+        executor = executor.with_namespaces(namespaces);
+    }
+    executor.execute(&parent, &task).await.unwrap();
     let root = fixture.engine.root_node(&parent).await.unwrap().unwrap();
     assert!(root.metadata.outbox.side_effect_tasks.is_empty());
     let data = ParentData::decode(root.data.unwrap().as_slice()).unwrap();
@@ -1021,13 +1031,45 @@ async fn staged_start_rejects_a_namespace_id_the_registry_cannot_read() {
 async fn staged_start_rejects_unregistered_key_before_sizes() {
     let mut request = staged_request();
     request.search_attributes = attributes(&[("Unknown", vec![b'x'; 3000])]).encode_to_vec();
-    assert_metadata_rejection(request, "search attribute Unknown is not defined").await;
+    assert_metadata_rejection(
+        request,
+        &format!("Namespace {NAMESPACE} has no mapping defined for search attribute Unknown"),
+    )
+    .await;
 }
 
+/// With a namespace handle the refusal names the namespace, as the public
+/// start's does (`common/searchattribute/mapper.go:173-207 @ v1.31.0`).
 #[tokio::test]
-async fn staged_start_rejects_key_count_before_registry() {
+async fn staged_start_names_the_namespace_in_the_unregistered_key_refusal() {
+    use crate::namespace_cache::{InMemoryNamespaceCache, NamespaceCache, ResolvedNamespace};
+
+    let namespaces = Arc::new(InMemoryNamespaceCache::new());
+    namespaces
+        .create(ResolvedNamespace {
+            namespace_id: tokeira_types::NamespaceId(NAMESPACE.parse().unwrap()),
+            ..ResolvedNamespace::active("staged-namespace".to_owned())
+        })
+        .await
+        .unwrap();
     let mut request = staged_request();
-    let names: Vec<String> = (0..101).map(|i| format!("Unknown{i}")).collect();
+    request.search_attributes = attributes(&[("Unknown", vec![b'x'])]).encode_to_vec();
+    assert_metadata_rejection_with(
+        NAMESPACE,
+        request,
+        "Namespace staged-namespace has no mapping defined for search attribute Unknown",
+        Some(namespaces),
+    )
+    .await;
+}
+
+/// An unregistered key outranks the key count
+/// (`chasm/lib/activity/validator.go:248-271`;
+/// `common/searchattribute/mapper.go:173-207 @ v1.31.0`).
+#[tokio::test]
+async fn staged_start_rejects_unregistered_key_before_key_count() {
+    let mut request = staged_request();
+    let names: Vec<String> = (0..101).map(|i| format!("Unknown{i:03}")).collect();
     request.search_attributes = attributes(
         &names
             .iter()
@@ -1035,13 +1077,36 @@ async fn staged_start_rejects_key_count_before_registry() {
             .collect::<Vec<_>>(),
     )
     .encode_to_vec();
-    assert_metadata_rejection(request, "number of search attributes 101 exceeds limit 100").await;
+    assert_metadata_rejection(
+        request,
+        &format!("Namespace {NAMESPACE} has no mapping defined for search attribute Unknown000"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn staged_start_rejects_wrong_value_type_before_sizes() {
+    let mut request = staged_request();
+    request.search_attributes = attributes(&[("ComponentId", vec![b'7'; 2049])]).encode_to_vec();
+    assert_metadata_rejection(
+        request,
+        "invalid value for search attribute ComponentId of type Keyword: ",
+    )
+    .await;
+}
+
+/// A JSON string of `len` bytes, quotes included.
+fn json_string(len: usize) -> Vec<u8> {
+    let mut data = vec![b'x'; len];
+    data[0] = b'"';
+    data[len - 1] = b'"';
+    data
 }
 
 #[tokio::test]
 async fn staged_start_rejects_oversized_attribute_value() {
     let mut request = staged_request();
-    request.search_attributes = attributes(&[("ComponentId", vec![b'x'; 2049])]).encode_to_vec();
+    request.search_attributes = attributes(&[("ComponentId", json_string(2049))]).encode_to_vec();
     assert_metadata_rejection(
         request,
         "search attribute ComponentId value size 2049 exceeds size limit 2048",
@@ -1052,7 +1117,7 @@ async fn staged_start_rejects_oversized_attribute_value() {
 #[tokio::test]
 async fn staged_start_rejects_oversized_attribute_total() {
     let mut request = staged_request();
-    let mut attributes = attributes(&[("ComponentId", vec![b'x'])]);
+    let mut attributes = attributes(&[("ComponentId", json_string(3))]);
     attributes
         .indexed_fields
         .get_mut("ComponentId")

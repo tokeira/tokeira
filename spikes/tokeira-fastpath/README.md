@@ -14,8 +14,9 @@ fault point through the server, and it sat idle for an hour with a worker
 connected (*Measurements against DSQL*, then *Findings*). Not done: the
 conformance subset, and stages 2 and 3. Since those measurements, the store
 spreads its runs over several logs and applies each batch while the next one
-appends (*Several logs*). That is tested over in-memory logs but not yet
-measured against DSQL.
+appends (*Several logs*). On DSQL, four logs halve the durable step at 6,000
+workflows a second, but a delay outside the store still stops workflows there
+(*Four logs on 16 Graviton5 cores*).
 
 ## Shape
 
@@ -1022,14 +1023,93 @@ lengthening with load, and the edge's h2 fix, so a busy engine slows its
 clients instead of dropping them (h2 0.4.21, under *More cores*; these runs used
 0.4.16). Fewer bytes a record would shorten appends in proportion. Since these
 runs, the store spreads its runs over several logs, each with its own writer,
-and applies each batch while the next one appends (*Several logs*). That is
-built and tested over in-memory logs, but these figures are all from one log.
+and applies each batch while the next one appends (*Several logs*). *Four logs
+on 16 Graviton5 cores* measures it.
 
 **DSQL per workflow.** Over the whole eight-core ladder, the cluster counted
 6.4 KB and 0.312 write DPU a workflow, as on Graviton3. Bytes, not
 transactions, set the cost: read-write transactions fell to 0.019 a workflow
 over the ladder and 0.009 at 5,600, against 0.09 on four Graviton3 cores. At
 5,600 one append carried 868 records, as many as 124 workflows write.
+
+#### Four logs on 16 Graviton5 cores
+
+These runs measured the store of four logs (*Several logs*) on the machines
+and workload above, with the engine pinned to 16 CPUs and the edge on h2 0.4.21
+unless stated. One fresh cluster held the existing storage and the logs, and
+every step ran a fresh engine on fresh log ids.
+
+**The open assumption holds.** The model assumed that four logs appending at
+once each take as long as one log alone. Compared at the same batch size, they
+take 0.2 to 0.4 ms longer, 2 to 4%:
+
+| Logs | Rate | Records an append | Append (ms) | The model (ms) |
+|---:|---:|---:|---:|---:|
+| 1 | 1,500 | 99 | 9.3 | 8.9 |
+| 4 | 6,000, four steps | 100 to 104 | 9.5 to 9.7 | 8.9 to 9.0 |
+
+**Four logs halve the durable step at 6,000.** On four logs the durable step
+stayed at 16 to 17 ms from 2,400 to 8,000 a second. On one log it doubled at
+6,000, as its batches grew:
+
+| Rate | Logs | Appends a second | Records an append | Append (ms) | Durable step (ms) | Cores used | CPU per workflow |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2,400 | 4 | 457 to 465 | 36 to 37 | 8.6 to 8.7 | 15.8 to 16.2 | 2.57 | 1.06 ms |
+| 6,000 | 1 | 55 | 733 | 17.7 | 34.9 | 5.86 | 0.97 ms |
+| 6,000 | 4 | 406 to 419 | 100 to 104 | 9.5 to 9.7 | 16.5 to 17.1 | 6.24 to 6.38 | 1.03 to 1.06 ms |
+| 8,000 | 4 | 397 to 406 | 112 to 115 | 9.7 to 9.9 | 16.7 to 17.1 | 6.74 to 6.88 | 3.4 to 3.5 ms |
+
+The model put the step at about 14 ms at 6,000; it measured about 17. Even at
+2,400, with 36 records an append, a step took 16 ms: about one append, plus
+part of the append already in flight when its record arrived.
+
+**Workflows still stop at about 6,000 a second.** The store's step held, but
+latency did not:
+
+| Steps | p50 / p99 (ms) |
+|---|---|
+| 2,400, four logs, two ladders | 118 to 120 / 221 to 475 |
+| 6,000, four logs, four steps | 150 / 1,511; 156 / 4,824; 285 / 38,307; 2,371 / 18,276 |
+| 6,000, one log | 3,935 / 28,073 |
+| 6,000, one log, the branch before *Several logs* | 4,949 / 14,403 |
+| 6,000, four in-memory logs | 3.5 / 1,139 |
+| 8,000, four logs, two ladders | fell over: 1,877 and 1,880 a second finished |
+
+At 9,600 and above, almost nothing finished. The 16-core ladder above held
+6,000 at 454 / 1,072 ms, with a durable step of 38 ms. So this delay came in
+between that ladder's build and this branch, with the conformance work since.
+It was not bisected. What the runs rule out:
+
+- **Not the store.** The durable step averaged 16.5 to 17.1 ms and an append's
+  p99 stayed under 12 ms. Each workflow wrote 7.00 to 7.02 records, against
+  7.00 on memory logs, so few if any tasks timed out and ran again.
+- **Not CPU.** No step used more than 6.9 of the 16 cores. CPU per workflow
+  tripled at 8,000, as work piled up.
+- **Not h2's version.** Built against h2 0.4.16, the branch varied the same
+  way: 150 / 1,511 and 285 / 38,307 at 6,000, and it fell over at 8,000.
+
+Where the time went, from the engine's stall report
+(`TOKEIRA_FASTPATH_STALL_REPORT`) in a 6,000 step on four logs:
+
+- Up to 1,700 runs at once had an activity scheduled and not started, the
+  oldest for 85 s. Meanwhile the activity queue held no task, and 460 to 1,025
+  polls waited on it.
+- A few sticky queues held workflow tasks for 45 s or more, with no poll
+  waiting on them.
+- Every such task finished once the load stopped: late, not lost.
+
+On in-memory logs the same report never found a run waiting at any point in
+the step. Yet a hundredth of the workflows still took over a second, so part of
+the tail lies outside the engine's run state, in the result's long poll or the
+client. Neither part was found. Both can be reproduced without a cluster, on
+in-memory logs given about DSQL's append time.
+
+**DSQL per workflow.** Over every step, the bytes the cluster wrote equalled
+the bytes the logs appended, to within 0.1%: 6.3 KB a workflow, on one log or
+four, at every rate. The cluster counted 0.30 write DPU and 0.31 DPU in all per
+workflow, as on the one-log ladders. Four logs made seven times the appends of
+one at 6,000, but bytes, not appends, set the cost, so the cost per workflow did
+not change.
 
 ## Findings
 
@@ -1041,7 +1121,7 @@ over the ladder and 0.009 at 5,600, against 0.09 on four Graviton3 cores. At
 | 2. Conformant | Not held | The functional corpus's in-scope suites ran on both paths. Each fast-path failure that is not a refusal of an out-of-scope feature is one of the open deviations. Beside the corpus: the SDK worker completes every stage 1 operation; the one-activity and stage 1 histories match v1.31.0's event for event; the Temporal CLI reads them back; the SDK's queries-and-updates check passes on both paths with matching histories; out-of-scope calls are refused (`Unimplemented`, `Unsupported`), and a refused transition commits nothing. Four deviations remain open, listed under *Conformance with v1.31.0*. |
 | 3. One write per batch | Held | At every rate, appends, statements and round trips were the same number: one `INSERT` per batch. No read on the hot path: no resolution read in any run, the only read being replay's at start. The cluster's transactions tracked the appends. Idle: an hour with a worker connected made no store operation. Visibility is written outside the log (*Visibility*), in transactions that many runs share: a short workflow's images cost about 0.12 DPU (*Visibility on DSQL*). |
 | 4. Faster per step | Held | The fast path's durable step averaged 10.8 to 12.5 ms at every rate up to 500, waiting for the append in flight included. The existing backend's successful commit averaged 21.3 to 31.4 ms. A workflow's durable writes: 7 records in 7 or fewer appends, against 12 commits and 2 conflicts. Same machine, same cluster. |
-| 5. A known ceiling | Held | The fast path: about 600 workflows a second on a c7g.medium (1 Graviton vCPU, 2 GiB), limited by CPU; the log was not the limit. Past it, nothing refuses work, and latency grows without bound. With the existing storage on DSQL as well, that engine's own background work lowers it to about 500, and the visibility writer's few points of the core to between 400 and 500. With `tokeirad`'s default connection pool, the writer kept lists current at every rate the engine held (*Visibility on DSQL*). More cores raise it, still limited by CPU: on Graviton3 cores, about 565 a second on one, 1,000 to 1,100 on two and 1,800 to 1,900 on four, with CPU per workflow rising from 1.75 to 2.10 ms; on four cores the shared writer kept lists current at 1,600 (*More cores*). On Graviton5 cores, CPU per workflow halves, and 8, 16 and 32 cores all stop at about 6,000 a second with no more than 7.4 cores busy: there the log's one writer carries 42,000 records (38 MB) a second in ever larger batches, each durable step waits 38 ms on an append, and past it the engine closed starter connections under h2 0.4.16 (*Graviton5 at 8, 16 and 32 cores*); under 0.4.21 it slows them instead (*More cores*). The existing backend: about 75 a second, limited by its DSQL connection pool. |
+| 5. A known ceiling | Held | The fast path: about 600 workflows a second on a c7g.medium (1 Graviton vCPU, 2 GiB), limited by CPU; the log was not the limit. Past it, nothing refuses work, and latency grows without bound. With the existing storage on DSQL as well, that engine's own background work lowers it to about 500, and the visibility writer's few points of the core to between 400 and 500. With `tokeirad`'s default connection pool, the writer kept lists current at every rate the engine held (*Visibility on DSQL*). More cores raise it, still limited by CPU: on Graviton3 cores, about 565 a second on one, 1,000 to 1,100 on two and 1,800 to 1,900 on four, with CPU per workflow rising from 1.75 to 2.10 ms; on four cores the shared writer kept lists current at 1,600 (*More cores*). On Graviton5 cores, CPU per workflow halves, and 8, 16 and 32 cores all stop at about 6,000 a second with no more than 7.4 cores busy: there the log's one writer carries 42,000 records (38 MB) a second in ever larger batches, each durable step waits 38 ms on an append, and past it the engine closed starter connections under h2 0.4.16 (*Graviton5 at 8, 16 and 32 cores*); under 0.4.21 it slows them instead (*More cores*). With four logs on 16 Graviton5 cores, the durable step holds at 16 to 17 ms to 8,000 a second, but workflows still stop at about 6,000, delayed outside the store (*Four logs on 16 Graviton5 cores*). The existing backend: about 75 a second, limited by its DSQL connection pool. |
 | 6. Bounded memory | Held, as measured | 7.3 KiB per open run, from 5,000 held open (the existing backend: 9.9 KiB). Not bounded over time: closed runs stay in memory at about 6.3 KiB each, because eviction is outside the spike. |
 | 7. Fenced | Held | Over the in-memory log, a second process stops the first and no segment is written twice; over four, a newcomer's claims stop the older process at its next append to any log (`tests/durable.rs`). On DSQL, two engines on one log, both ways round: a newcomer that wrote behind a busy engine stopped, and an engine that woke on a log taken over stopped. The survivor ran on without error. |
 
@@ -1135,7 +1215,9 @@ over the ladder and 0.009 at 5,600, against 0.09 on four Graviton3 cores. At
    - **Eviction, and admission control** (claims 5 and 6).
    - **More than one append stream.** At 6,000 a second one writer carries
      42,000 records a second and each durable step waits 38 ms on an append,
-     whatever the cores (*Graviton5 at 8, 16 and 32 cores*).
+     whatever the cores (*Graviton5 at 8, 16 and 32 cores*). The store now
+     has four, which hold the step at 16 to 17 ms there (*Four logs on 16
+     Graviton5 cores*).
    - **Three edge fixes.** `TCP_NODELAY` (*The network stall*), the history
      long poll's lost notify, and h2's data-frame budget, which closed a busy
      client's connection rather than slowing it (*More cores*). h2 0.4.21
@@ -1696,8 +1778,9 @@ otherwise. The count is fixed once the logs are written.
   DSQL's guide advises against for write-heavy tables
   ([primary keys](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-primary-keys.html)).
 - **The open assumption.** The model assumes that four logs appending at once
-  each take as long as one alone. DSQL publishes no figure for that, so it is
-  the first thing the next live run measures.
+  each take as long as one alone. DSQL publishes no figure for that. Measured
+  at the same batch size on 16 Graviton5 cores, they take 2 to 4% longer
+  (*Four logs on 16 Graviton5 cores*).
 
 ## The log table
 

@@ -1211,9 +1211,15 @@ fn migrate_reuse_policy(
 ///
 /// `auto_upgrade = true` is accepted at once. A `pinned` message needs its
 /// version, then a behavior other than UNSPECIFIED; its version's names are
-/// not looked at. Anything else, an `auto_upgrade` of `false` included, is
-/// read by the deprecated `behavior`, `deployment` and `pinned_version`
-/// fields.
+/// not looked at. `auto_upgrade = false` is refused whatever else is set, as
+/// v1.32.0 refuses it
+/// (`common/worker_versioning/worker_versioning.go:757-761 @ v1.32.0`); the
+/// starts, an options update, a reset's options and a batch's all read their
+/// override here, so the refusal holds on each. v1.31.0 read it as unset and
+/// let the deprecated fields decide (`worker_versioning.go:683-696
+/// @ v1.31.0`). A `one_time` override is read by
+/// [`one_time_legacy_fallback`]. Anything else is read by the deprecated
+/// `behavior`, `deployment` and `pinned_version` fields.
 #[allow(deprecated)]
 fn versioning_override_to_edge(
     override_: Option<workflow::VersioningOverride>,
@@ -1239,9 +1245,13 @@ fn versioning_override_to_edge(
                 build_id: version.build_id,
             }));
         }
-        // v132-worker-deployments owns OneTime. Before resync, its unknown
-        // oneof tag decoded as absent and legacy behavior remained authoritative.
-        Some(Override::AutoUpgrade(false) | Override::OneTime(_)) | None => {}
+        Some(Override::AutoUpgrade(false)) => {
+            return Err(invalid_argument("auto-upgrade override must be true"));
+        }
+        Some(Override::OneTime(_)) => {
+            return one_time_legacy_fallback(override_.behavior, override_.deployment);
+        }
+        None => {}
     }
     match override_.behavior {
         behavior if behavior == enums::VersioningBehavior::Pinned as i32 => {
@@ -1302,6 +1312,54 @@ fn versioning_override_to_edge(
         behavior => Err(ProtoConversionError::InvalidArgument(format!(
             "override behavior {behavior} not recognized"
         ))),
+    }
+}
+
+/// Read an override that carries a `one_time` form. The form is accepted and
+/// its target is not used; the deprecated `behavior` and `deployment` beside
+/// it decide, leniently. PINNED needs a deployment with both names and pins
+/// the workflow to it, AUTO_UPGRADE stands whatever else is set, and any other
+/// behavior is no override, which on an options update that names the
+/// override clears the workflow's own.
+///
+/// This is a deliberate interim. The one-time form's meaning belongs to
+/// `v132-worker-deployments`; until then a v1.32.0 client's one-time override
+/// is accepted rather than refused for fields it never set. v1.32.0 checks
+/// only that the target version is set and present in the task queue, never
+/// reads the deprecated fields beside it, and routes workflow tasks to the
+/// target until one completes there, when the override clears itself
+/// (`common/worker_versioning/worker_versioning.go:772-777, 827-828
+/// @ v1.32.0`; `proto/upstream/temporal/api/workflow/v1/message.proto:664-686`).
+/// The interim leaves that routing out, and lets the deprecated fields beside
+/// the form refuse or pin. v1.31.0, to which the form is unknown, reads the
+/// deprecated fields alone and so refuses a one-time override sent on its own
+/// (`worker_versioning.go:718-719 @ v1.31.0`).
+///
+/// A pin made here is the deprecated-deployment form, which neither release
+/// checks against the task queue (`worker_versioning.go:697-699 @ v1.31.0`;
+/// `worker_versioning.go:832-834 @ v1.32.0`).
+#[allow(deprecated)]
+fn one_time_legacy_fallback(
+    behavior: i32,
+    deployment: Option<deployment_proto::Deployment>,
+) -> Result<Option<VersioningOverride>, ProtoConversionError> {
+    match enums::VersioningBehavior::try_from(behavior).ok() {
+        Some(enums::VersioningBehavior::Pinned) => {
+            let deployment = deployment.ok_or(ProtoConversionError::MissingField(
+                "VersioningOverride.deployment",
+            ))?;
+            if deployment.series_name.is_empty() || deployment.build_id.is_empty() {
+                return Err(ProtoConversionError::MissingField(
+                    "VersioningOverride.deployment.series_name/build_id",
+                ));
+            }
+            Ok(Some(VersioningOverride::PinnedDeployment {
+                deployment_series: deployment.series_name,
+                build_id: deployment.build_id,
+            }))
+        }
+        Some(enums::VersioningBehavior::AutoUpgrade) => Ok(Some(VersioningOverride::AutoUpgrade)),
+        _ => Ok(None),
     }
 }
 
@@ -10517,14 +10575,34 @@ mod tests {
         );
     }
 
-    // v132-worker-deployments owns OneTime semantics; F1 preserves the legacy fallback.
+    // v132-worker-deployments owns OneTime semantics; until then the form is
+    // accepted and the deprecated fields beside it decide, leniently.
     #[allow(deprecated)]
     #[test]
     fn one_time_override_retains_legacy_field_fallback() {
-        for behavior in [
-            enums::VersioningBehavior::Unspecified,
-            enums::VersioningBehavior::Pinned,
-            enums::VersioningBehavior::AutoUpgrade,
+        let one_time = || {
+            Some(workflow::versioning_override::Override::OneTime(
+                workflow::versioning_override::OneTimeOverride {
+                    target_deployment_version: Some(deployment_proto::WorkerDeploymentVersion {
+                        deployment_name: "deployment".to_string(),
+                        build_id: "new".to_string(),
+                    }),
+                },
+            ))
+        };
+        for (behavior, expected) in [
+            (enums::VersioningBehavior::Unspecified, None),
+            (
+                enums::VersioningBehavior::Pinned,
+                Some(VersioningOverride::PinnedDeployment {
+                    deployment_series: "deployment".to_string(),
+                    build_id: "legacy".to_string(),
+                }),
+            ),
+            (
+                enums::VersioningBehavior::AutoUpgrade,
+                Some(VersioningOverride::AutoUpgrade),
+            ),
         ] {
             let legacy = workflow::VersioningOverride {
                 behavior: behavior as i32,
@@ -10535,24 +10613,37 @@ mod tests {
                 ..Default::default()
             };
             let with_one_time = workflow::VersioningOverride {
-                r#override: Some(workflow::versioning_override::Override::OneTime(
-                    workflow::versioning_override::OneTimeOverride {
-                        target_deployment_version: Some(
-                            deployment_proto::WorkerDeploymentVersion {
-                                deployment_name: "deployment".to_string(),
-                                build_id: "new".to_string(),
-                            },
-                        ),
-                    },
-                )),
-                ..legacy.clone()
+                r#override: one_time(),
+                ..legacy
             };
-            // The legacy fields decide, whether they are accepted or refused.
             assert_eq!(
-                versioning_override_to_edge(Some(with_one_time)).map_err(|error| error.to_string()),
-                versioning_override_to_edge(Some(legacy)).map_err(|error| error.to_string())
+                versioning_override_to_edge(Some(with_one_time)).expect("one-time ignored"),
+                expected,
+                "{behavior:?}"
             );
         }
+
+        // Sent alone, as a v1.32.0 client sends it: no override. An options
+        // update that names the override clears the workflow's own.
+        let alone = workflow::VersioningOverride {
+            r#override: one_time(),
+            ..Default::default()
+        };
+        assert_eq!(
+            versioning_override_to_edge(Some(alone.clone())).expect("one-time ignored"),
+            None
+        );
+        let change = workflow_execution_options_change(
+            Some(workflow::WorkflowExecutionOptions {
+                versioning_override: Some(alone),
+                ..Default::default()
+            }),
+            Some(prost_types::FieldMask {
+                paths: vec!["versioning_override".to_string()],
+            }),
+        );
+        assert_eq!(change.override_fault, None);
+        assert_eq!(change.versioning_override, VersioningOverrideChange::Clear);
     }
 
     #[test]

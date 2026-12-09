@@ -1750,9 +1750,14 @@ fn update_workflow_execution_options_refuses_a_path_that_is_not_the_messages() {
         );
     }
 
-    // Every path of the message is accepted, used by the merge or not; the
-    // ones it does not use change nothing
-    // (service/history/api/updateworkflowoptions/api.go:179-234 @ v1.31.0).
+    // Every path of v1.63.5's message passes the mask check
+    // (service/frontend/workflow_handler.go:7089 @ v1.32.0), and the merge
+    // accepts each one it does not use and changes nothing for it. This is a
+    // known deviation: v1.32.0's merge refuses every path beneath
+    // `versioning_override` other than the deprecated `behavior` and
+    // `deployment` pair, and every path beneath `time_skipping_config`
+    // (service/history/api/updateworkflowoptions/api.go:226-235, 282-287
+    // @ v1.32.0).
     let unused = [
         "versioning_override.pinned",
         "versioning_override.pinned.behavior",
@@ -2184,11 +2189,17 @@ fn a_batchs_options_operation_reads_the_mask_as_the_call_does() {
 /// A versioning override is read as `ValidateVersioningOverride` reads it,
 /// the deprecated fields included
 /// (common/worker_versioning/worker_versioning.go:514-530, 587-596, 672-725,
-/// 1103-1128 @ v1.31.0).
+/// 1103-1128 @ v1.31.0), except for two forms: `auto_upgrade = false` is
+/// refused, as v1.32.0 refuses it
+/// (common/worker_versioning/worker_versioning.go:757-761 @ v1.32.0), and a
+/// one-time override is accepted with the deprecated fields beside it read
+/// leniently, until its own meaning is built.
 #[test]
 #[allow(deprecated)]
 fn a_versioning_override_is_read_as_v1_31_0_validates_it() {
-    use workflow::versioning_override::{Override, PinnedOverride, PinnedOverrideBehavior};
+    use workflow::versioning_override::{
+        OneTimeOverride, Override, PinnedOverride, PinnedOverrideBehavior,
+    };
 
     const PINNED: i32 = enums::VersioningBehavior::Pinned as i32;
     const AUTO_UPGRADE: i32 = enums::VersioningBehavior::AutoUpgrade as i32;
@@ -2214,6 +2225,14 @@ fn a_versioning_override_is_read_as_v1_31_0_validates_it() {
             pinned_version: pinned_version.into(),
             r#override: None,
         }
+    };
+    let one_time = || {
+        Override::OneTime(OneTimeOverride {
+            target_deployment_version: Some(deployment_proto::WorkerDeploymentVersion {
+                deployment_name: "d".into(),
+                build_id: "target".into(),
+            }),
+        })
     };
     let pin = |deployment_series: &str, build_id: &str| {
         Ok(Some(VersioningOverride::Pinned {
@@ -2298,14 +2317,14 @@ fn a_versioning_override_is_read_as_v1_31_0_validates_it() {
             },
             pin("d", "b"),
         ),
-        // `auto_upgrade = false` reads as unset: the deprecated fields decide.
+        // `auto_upgrade = false` is refused, whatever else is set.
         (
             "auto_upgrade false alone",
             workflow::VersioningOverride {
                 r#override: Some(Override::AutoUpgrade(false)),
                 ..Default::default()
             },
-            fault("override behavior is required"),
+            fault("auto-upgrade override must be true"),
         ),
         (
             "auto_upgrade false with the deprecated fields",
@@ -2313,7 +2332,33 @@ fn a_versioning_override_is_read_as_v1_31_0_validates_it() {
                 r#override: Some(Override::AutoUpgrade(false)),
                 ..deprecated(PINNED, None, "d.b")
             },
-            pin("d", "b"),
+            fault("auto-upgrade override must be true"),
+        ),
+        // A one-time override is accepted and its target not used; the
+        // deprecated fields beside it decide, leniently.
+        (
+            "one_time alone",
+            workflow::VersioningOverride {
+                r#override: Some(one_time()),
+                ..Default::default()
+            },
+            Ok(None),
+        ),
+        (
+            "one_time beside AUTO_UPGRADE and a pinned version",
+            workflow::VersioningOverride {
+                r#override: Some(one_time()),
+                ..deprecated(AUTO_UPGRADE, None, "d.b")
+            },
+            Ok(Some(VersioningOverride::AutoUpgrade)),
+        ),
+        (
+            "one_time with a deprecated deployment",
+            workflow::VersioningOverride {
+                r#override: Some(one_time()),
+                ..deprecated(PINNED, Some(("d", "b")), "")
+            },
+            unchecked_pin("d", "b"),
         ),
         // The deprecated fields.
         (

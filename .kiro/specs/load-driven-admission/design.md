@@ -154,13 +154,22 @@ pub struct SignalReading {
 }
 ```
 
-- **Latency signals.** The tick keeps the last three ticks' drained counts. Their sum gives the window, and
-  the window's p99 is the value (Requirement 3.4). A ring of the last 600 window values gives the baseline,
+- **Latency signals.** The tick keeps the last three ticks' drained counts. Their sum gives the window. The
+  value is the larger of the window's p99 and the signal's resolution (Requirements 3.4, 3.10). That equals
+  the p99 of the samples with each one shorter than the resolution counted as the resolution, so the
+  histogram itself stays the same for every signal. A ring of the last 600 window values gives the baseline,
   their minimum (Requirement 3.5). The target is `min(2 × baseline, ceiling)` (Requirement 3.6).
+- **Why a resolution.** An idle runtime wakes a task in a few microseconds. Twice that would be a target that
+  ordinary jitter at moderate load exceeds, and the limit would be cut with nothing overloaded. With a 1 ms
+  resolution, no latency target is below 2 ms.
 - **Error ratio.** The tick keeps the last three ticks' commit and failure counts. The value is failures over
   commits in the window, and the target is 1% (Requirement 3.7).
-- **No measurement.** A signal with no samples in the window has value `None` and counts as within target
-  (Requirement 3.8). *See Decisions for review, 2.*
+- **No measurement.** A signal with fewer than 100 samples in the window has value `None` and counts as
+  within target (Requirement 3.8). For the error ratio, each commit is a sample.
+- **Why 100 samples.** At low traffic a window holds a handful of commits. One slow commit is then the p99,
+  and one failed commit in 20 is a 5% error ratio. Either would cut the limit with nothing overloaded. The
+  probe gives 600 samples a window, so the scheduling delay is always measured. The DSQL signals are measured
+  once traffic is high enough for overload to be possible.
 - A tick is overloaded when any value is above its target (Requirement 3.9).
 
 #### The start limit
@@ -373,7 +382,8 @@ Nothing is stored. All state is in memory and starts afresh with the process.
 | Floor | 1 start/s | 4.9 |
 | Burst | 0.1 s of the limit, at least 1 start | 4.10 |
 | Probe interval | 5 ms | 3.1 |
-| Fewest samples for a measurement | 100 in the window | *Decisions for review, 2* |
+| Fewest samples for a measurement | 100 in the window | 3.8 |
+| Resolution | per latency signal, below | 3.10 |
 
 **Signals.**
 
@@ -385,9 +395,10 @@ Nothing is stored. All state is in memory and starts afresh with the process.
 | `commit_failures` | Failed commits over commits | `DsqlRunRepository` | — | target fixed at 1% |
 
 A ceiling is the value no baseline may excuse. It bounds the target when the engine started under load and
-learned a high baseline, or when a long plateau raised it. The resolution is *Decision for review 1*. Every
-ceiling and resolution is checked by the shadow run (*Testing Strategy*) before the slice that sets mode `on`
-as the default lands.
+learned a high baseline, or when a long plateau raised it. A resolution is the shortest duration the signal
+tells apart, so it is the lowest value the signal can show, and half its lowest target. Every ceiling and
+resolution is checked by the shadow run (*Testing Strategy*) before the slice that sets mode `on` as the
+default lands.
 
 **Rule state** (inside `StartLimit`):
 
@@ -488,17 +499,18 @@ reach the same limits.
 
 ### Property 6: Readings follow the signal rules
 
-*For any* per-tick drained histograms and commit counts, each latency reading's value is the p99 of the
-window's merged counts, or `None` without enough samples. Its target is `min(2 × baseline, ceiling)`, where
+*For any* per-tick drained histograms and commit counts, each latency reading's value is the larger of the
+p99 of the window's merged counts and the signal's resolution, or `None` with fewer than 100 samples. Its target is `min(2 × baseline, ceiling)`, where
 the baseline is the lowest window value of the last 600 ticks. The error-ratio value is failures over commits
-in the window, with target 1%. A tick is overloaded exactly when some value is above its target.
+in the window, with target 1%, or `None` with fewer than 100 commits. A tick is overloaded exactly when some
+value is above its target.
 
-**Validates: Requirements 3.4, 3.5, 3.6, 3.7, 3.8, 3.9**
+**Validates: Requirements 3.4, 3.5, 3.6, 3.7, 3.8, 3.9, 3.10**
 
 ### Property 7: The histogram's p99 is close and never low
 
 *For any* multiset of recorded durations below the last bucket, `LatencyHistogram::p99` is at least the true
-p99 and at most 12.5% above it, or the resolution where that is higher.
+p99 and at most 12.5% above it.
 
 **Validates: Requirements 3.4**
 
@@ -598,24 +610,8 @@ ticks that set, cut or reopen, and it names every signal above its target.
   3. The functional conformance corpus with the default mode `on`. A decision other than `open` during the
      corpus is reported, from the decision counter and the log line.
 
-## Decisions for Review
+## Known Limits
 
-The requirements as approved leave two gaps that this design closes. Each needs a small amendment to
-Requirement 3 before tasks are written.
-
-1. **A resolution for latency signals.** A Rust runtime that is idle wakes a task in a few microseconds. With
-   a baseline of 3 µs, the target would be 6 µs, and ordinary noise at moderate load would read as overload.
-   The design records each latency below its signal's resolution, 1 ms, as the resolution, so no latency
-   target is below 2 ms.
-   *Proposed:* Requirement 3.10: "THE Engine SHALL count a latency signal's measurement below its resolution,
-   fixed in code, as the resolution."
-2. **Enough samples to count as a measurement.** At low traffic a window holds a handful of commits. One slow
-   commit is then the p99, and one failed commit in 20 is a 5% error ratio. Either would cut the limit with
-   nothing overloaded.
-   *Proposed:* Requirement 3.8 reads "IF a load signal has fewer than 100 samples in the window, THEN …". The
-   probe always has 600, so the scheduling delay is always measured. The DSQL signals are measured once
-   traffic is high enough for overload to be possible.
-
-One case is left as designed. If the engine is overloaded while starts are rare, the limit is set near its
-floor. It then rises by one start a second for each binding tick, or reopens after a quiet minute. Starts
-can't relieve that overload anyway, and the reopen bounds the cost.
+If the engine is overloaded while starts are rare, the limit is set near its floor. It then rises by one
+start a second for each binding tick, or reopens after a quiet minute. Starts can't relieve that overload
+anyway, and the reopen bounds the cost.

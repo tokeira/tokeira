@@ -74,6 +74,9 @@ cross-node exchange.
 - **Error-ratio signal**: a load signal measured as the share of an operation that failed over the window.
 - **Baseline**: the lowest value a latency signal showed over the last ten minutes.
 - **Ceiling**: a fixed upper bound on a latency signal's target, constant in code.
+- **Resolution**: the shortest duration a latency signal tells apart, constant in code.
+- **Sample**: one measurement of a load signal: one duration of a latency signal, or one operation counted by
+  an error-ratio signal.
 - **Target**: the value above which a load signal shows overload.
 - **Overloaded tick**: a tick in which at least one load signal's value is above its target.
 - **Healthy tick**: a tick that is not overloaded.
@@ -103,8 +106,8 @@ cross-node exchange.
   backoff: the Go SDK retries RESOURCE_EXHAUSTED, and the Rust SDK's client waits longer for it than for other
   errors (see *Evidence*).
 - Every load signal is measured in process, every target is learned from that signal's own history, and
-  every constant (window, cut, cooldown, probe, reopen, burst, ceilings) is fixed in code. No configuration
-  sets a rate, a limit or a target.
+  every constant (window, cut, cooldown, probe, reopen, burst, ceilings, resolutions, fewest samples) is fixed
+  in code. No configuration sets a rate, a limit or a target.
 - Task polls are never refused because of how many are open, unless the operator sets the emergency poll
   cap. No task poll waits for admission.
 - Every decision is visible: each signal's value and target, the limit, the reason for each tick's decision,
@@ -245,14 +248,15 @@ tune a rate or a limit by hand.
    - how long a DSQL operation waits for a connection permit;
    - the share of durable commits that fail.
 2. THE Engine SHALL read every load signal from measurements inside its own process, once a tick.
-3. THE Engine SHALL take no configuration for any load signal, baseline, target, ceiling or limit.
+3. THE Engine SHALL take no configuration for any load signal, baseline, target, ceiling, resolution or limit.
 4. THE Engine SHALL take a latency signal's value as its p99 over the window.
 5. THE Engine SHALL take a latency signal's baseline as the lowest value it showed over the last ten minutes.
 6. THE Engine SHALL set a latency signal's target to twice its baseline, or to its ceiling if that is lower.
 7. THE Engine SHALL set an error-ratio signal's target to 1%.
-8. IF a load signal has no measurement in the window, THEN THE Engine SHALL treat that signal as within its
-   target.
+8. IF a load signal has fewer than 100 samples in the window, THEN THE Engine SHALL treat that signal as
+   within its target.
 9. WHEN at least one load signal's value is above its target, THE Engine SHALL treat that tick as overloaded.
+10. THE Engine SHALL count a latency signal's sample shorter than its resolution as the resolution.
 
 ### Requirement 4: The start limit
 

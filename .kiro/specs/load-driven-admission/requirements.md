@@ -21,9 +21,9 @@ room for (see *Evidence*).
 This spec makes three changes:
 
 1. **New starts are the only work refused for load.** That means a `StartWorkflowExecution`,
-   `SignalWithStartWorkflowExecution`, `ExecuteMultiOperation` or `StartActivityExecution` that is about to
-   create a new run. Work for runs already admitted is never refused for load: polls, completions, heartbeats,
-   signals, updates and queries.
+   `SignalWithStartWorkflowExecution`, `ExecuteMultiOperation`, `StartActivityExecution` or
+   `StartNexusOperationExecution` that is about to create a new run. Work for runs already admitted is never
+   refused for load: polls, completions, heartbeats, signals, updates and queries.
 2. **The limit on new starts follows load.** While the engine is healthy there is no limit. When a signal shows
    it is overloaded, it admits a little less than it was managing. It raises the limit only while the limit is
    turning starts away. Once a minute passes without a refusal, the limit goes away.
@@ -44,13 +44,14 @@ It builds on these specs and changes them only where it says so:
 - [api-conformance-multi-operation](../api-conformance-multi-operation/requirements.md): unchanged. A refused
   start leg is reported the way that spec reports any failed start leg.
 
-**Behaviour authority:** Temporal server **v1.31.0**, for how a refusal looks on the wire. It is not the
-authority for when to refuse. v1.31.0 bounds load with configured limits: request rates per namespace,
-concurrent long polls per namespace and method (`frontend.namespaceCount`), and persistence rates. Tokeira
-configures none of them and measures its own load instead. Below overload, no reply changes. When Tokeira
-does refuse, the refusal has the shape v1.31.0 gives the matching condition.
+**Behaviour authority:** Temporal server **v1.32.0**, for how a refusal looks on the wire. Every behaviour
+cited here is the same at v1.31.0. It is not the authority for when to refuse. v1.32.0 bounds load with
+configured limits: request rates per namespace, concurrent long polls per namespace and method
+(`frontend.namespaceCount`), and persistence rates. Tokeira configures none of them and measures its own load
+instead. Below overload, no reply changes. When Tokeira does refuse, the refusal has the shape v1.32.0 gives
+the matching condition.
 
-**How this maps onto Tokeira.** v1.31.0 refuses in its frontend interceptors and in history. Tokeira refuses
+**How this maps onto Tokeira.** v1.32.0 refuses in its frontend interceptors and in history. Tokeira refuses
 a start in the runtime, at the point where the call is about to create a run. That point is after the
 workflow-id policies have run and before anything is written, which is where refusals of Tokeira's own are
 already answered (`NewRunRefusals`). One engine process decides from its own signals. There is no
@@ -60,8 +61,9 @@ cross-node exchange.
 
 - **Engine**: one Tokeira server process, its edge and runtime together.
 - **New-run start**: a `StartWorkflowExecution`, `SignalWithStartWorkflowExecution`, the start leg of an
-  `ExecuteMultiOperation`, or a `StartActivityExecution`, at the point where its id and conflict policies have
-  decided it will create a new run or activity execution. A call that returns, attaches to or signals an
+  `ExecuteMultiOperation`, a `StartActivityExecution`, or a `StartNexusOperationExecution` once the Engine
+  serves it, at the point where its id and conflict policies have decided it will create a new run, activity
+  execution or Nexus operation execution. A call that returns, attaches to or signals an
   existing run is not a new-run start.
 - **Tick**: one second. The engine reads its load signals once a tick.
 - **Window**: the latest three ticks.
@@ -134,21 +136,21 @@ Code inspected at `e87dbcbc`. Function names are the stable anchors.
 | DSQL connection-permit waits are recorded as a histogram for the metrics exporter but not kept in process. | `record_dsql_class_permit_wait_duration` in [metrics.rs](../../../crates/tokeira-storage/src/metrics.rs) |
 | Tokio's per-worker busy time is stable API in tokio 1.54 on 64-bit targets. The engine reads none of the runtime's own metrics. | `RuntimeMetrics::worker_total_busy_duration` (tokio 1.54.1, `src/runtime/metrics/runtime.rs`) |
 
-**Behaviour in v1.31.0:**
+**Behaviour in v1.32.0:**
 
 - A start can be refused with RESOURCE_EXHAUSTED, cause SYSTEM_OVERLOADED, scope SYSTEM, when the history
-  host's cache is full of executions in use (`ErrCacheFull`, `common/cache/lru.go @ v1.31.0`). The start path
-  takes a cache entry in `getMutableStateInfo` (`service/history/api/startworkflow/api.go @ v1.31.0`).
+  host's cache is full of executions in use (`ErrCacheFull`, `common/cache/lru.go @ v1.32.0`). The start path
+  takes a cache entry in `getMutableStateInfo` (`service/history/api/startworkflow/api.go @ v1.32.0`).
 - A long poll over its namespace's concurrent limit is refused at once, without waiting, with
   RESOURCE_EXHAUSTED, cause CONCURRENT_LIMIT, scope NAMESPACE (`ErrNamespaceCountLimitServerBusy`,
-  `common/rpc/interceptor/concurrent_request_limit.go @ v1.31.0`). The limit counts each method separately
-  per namespace (`ExecutionAPICountLimitOverride`, `service/frontend/configs/quotas.go @ v1.31.0`).
+  `common/rpc/interceptor/concurrent_request_limit.go @ v1.32.0`). The limit counts each method separately
+  per namespace (`ExecutionAPICountLimitOverride`, `service/frontend/configs/quotas.go @ v1.32.0`).
 - A failed start leg of an Update-with-Start is returned as a multi-operation failure
-  (`service/history/api/multioperation/api.go @ v1.31.0`).
+  (`service/history/api/multioperation/api.go @ v1.32.0`).
 
 **How clients treat RESOURCE_EXHAUSTED:**
 
-- The Go SDK that v1.31.0 builds against (v1.41.1) retries it on every call, unless the message says the
+- The Go SDK that v1.32.0 builds against (v1.44.0) retries it on every call, unless the message says the
   request was too large (`internal/common/retry/interceptor.go`).
 - The Temporal Rust SDK client 1.3.0 retries it with a longer backoff than other retryable codes
   (`src/retry.rs`).
@@ -177,6 +179,7 @@ Code inspected at `e87dbcbc`. Function names are the stable anchors.
 | `SignalWithStartWorkflowExecution` | Only as a new-run start | It adds work. A signal to a running workflow is that run's own traffic. |
 | `ExecuteMultiOperation` | Only its start leg, as a new-run start | It adds work. An update to a running workflow is that run's own traffic. |
 | `StartActivityExecution` | Only as a new-run start | It adds work. |
+| `StartNexusOperationExecution` | Only as a new-run start, once the Engine serves it | It adds work. v1.32.0 serves it behind a per-namespace setting (`chasm/lib/nexusoperation/frontend.go @ v1.32.0`). |
 | `PollWorkflowTaskQueue`, `PollActivityTaskQueue`, `PollNexusTaskQueue` | Never for load; only over the emergency poll cap | A poll takes work out. Refusing it leaves tasks unclaimed. |
 | Task completions, failures and heartbeats, for workflow, activity and Nexus tasks | Never | A refused completion times its task out, and the work runs again. |
 | `SignalWorkflowExecution`, `UpdateWorkflowExecution`, `QueryWorkflow`, `RequestCancelWorkflowExecution`, `TerminateWorkflowExecution` | Never | Traffic of runs already admitted. |
@@ -213,17 +216,17 @@ busy, so that admitted workflows keep moving while new ones wait.
 
 ### Requirement 2: How a refused start looks
 
-**User Story:** As an SDK user, I want a refused start to look as v1.31.0's do when the server cannot take more,
+**User Story:** As an SDK user, I want a refused start to look as v1.32.0's do when the server cannot take more,
 so that my SDK backs off and retries without code of mine.
 
 #### Acceptance Criteria
 
-1. WHEN the Engine refuses a `StartWorkflowExecution`, `SignalWithStartWorkflowExecution` or
-   `StartActivityExecution` for load, THE Edge SHALL return the overloaded refusal
-   (`ErrCacheFull`, `common/cache/lru.go @ v1.31.0`).
+1. WHEN the Engine refuses a `StartWorkflowExecution`, `SignalWithStartWorkflowExecution`,
+   `StartActivityExecution` or `StartNexusOperationExecution` for load, THE Edge SHALL return the overloaded
+   refusal (`ErrCacheFull`, `common/cache/lru.go @ v1.32.0`).
 2. WHEN the Engine refuses the start leg of an `ExecuteMultiOperation` for load, THE Edge SHALL return a
    `MultiOperationExecutionFailure` whose start status is the overloaded refusal and whose update status is
-   aborted (`service/history/api/multioperation/api.go @ v1.31.0`).
+   aborted (`service/history/api/multioperation/api.go @ v1.32.0`).
 3. THE overloaded refusal of a new-run start SHALL carry the message
    `The server is at capacity; retry the start after a backoff.`
 4. THE Engine SHALL refuse a new-run start without waiting.
@@ -302,7 +305,7 @@ claimed and admitted workflows finish.
 2. THE Edge SHALL NOT make a task poll wait for admission.
 3. WHERE the emergency poll cap is set, IF a task poll would take the open task polls past the cap, THEN THE
    Edge SHALL refuse it at once with the concurrent-limit refusal
-   (`ErrNamespaceCountLimitServerBusy`, `common/rpc/interceptor/concurrent_request_limit.go @ v1.31.0`).
+   (`ErrNamespaceCountLimitServerBusy`, `common/rpc/interceptor/concurrent_request_limit.go @ v1.32.0`).
 4. WHERE the emergency poll cap is set, THE Edge SHALL count workflow, activity and Nexus task polls in every
    namespace together.
 5. WHEN an open task poll ends, by a task, an empty response, an error or the caller's disconnect, THE Edge

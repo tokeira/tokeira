@@ -19,10 +19,11 @@ and a poll over the cap is refused at once.
 
 Sources:
 
-- **Wire shape** follows Temporal server v1.31.0: `ErrCacheFull` for a refused start
-  (`common/cache/lru.go @ v1.31.0`), `ErrNamespaceCountLimitServerBusy` for a poll over the cap
-  (`common/rpc/interceptor/concurrent_request_limit.go @ v1.31.0`), and the multi-operation failure for a
-  refused start leg (`service/history/api/multioperation/api.go @ v1.31.0`).
+- **Wire shape** follows Temporal server v1.32.0: `ErrCacheFull` for a refused start
+  (`common/cache/lru.go @ v1.32.0`), `ErrNamespaceCountLimitServerBusy` for a poll over the cap
+  (`common/rpc/interceptor/concurrent_request_limit.go @ v1.32.0`), and the multi-operation failure for a
+  refused start leg (`service/history/api/multioperation/api.go @ v1.32.0`). All three are the same at
+  v1.31.0.
 - **When to refuse** follows Tokeira's own measurements (see [requirements](requirements.md), *Measured*):
   CPU ran out first, and the commit step rose only from 16.0 to 22.5 ms on the way. So the scheduling-delay
   signal is expected to carry the cut on a CPU-bound engine, and the DSQL signals carry it when the store falls
@@ -187,7 +188,7 @@ impl StartLimit {
     pub fn tick_at(&self, now: Duration, readings: &[SignalReading]) -> Decision;
 }
 
-/// RESOURCE_EXHAUSTED, SYSTEM_OVERLOADED, SYSTEM at the edge (`ErrCacheFull`, `common/cache/lru.go @ v1.31.0`).
+/// RESOURCE_EXHAUSTED, SYSTEM_OVERLOADED, SYSTEM at the edge (`ErrCacheFull`, `common/cache/lru.go @ v1.32.0`).
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
 #[error("The server is at capacity; retry the start after a backoff.")]
 pub struct StartRefusedForLoad;
@@ -276,6 +277,11 @@ per call. Without one, the initializer aborts creation and notes the refusal. Th
 `ChasmError` has no overloaded case, and adding one would change `tokeira-chasm`. The initializer gives the
 same point, after the policy and before the write, with no change there.
 
+Tokeira does not yet serve `StartNexusOperationExecution`, v1.32.0's standalone Nexus operation start
+(`chasm/lib/nexusoperation/frontend.go @ v1.32.0`). That start also creates a CHASM execution, so the change
+that serves it asks the start limit from its create initializer in the same way, with the call label
+`start_nexus_operation_execution`.
+
 ### Refusal mapping (`tokeira-edge`)
 
 - `EdgeError` gains `StartRefusedForLoad(String)`. `From<anyhow::Error>` downcasts `StartRefusedForLoad`
@@ -338,7 +344,7 @@ These are registered in the runtime's `METRIC_NAMES`:
 | `tokeira_admission_starts_would_refuse_total` | counter | `call` | 7.6 |
 
 `call` is one of `start_workflow_execution`, `signal_with_start_workflow_execution`,
-`execute_multi_operation` or `start_activity_execution`.
+`execute_multi_operation`, `start_activity_execution` or, once served, `start_nexus_operation_execution`.
 
 A `set` or `cut` logs one `warn` line, and a `reopen` one `info` line. The line names the new limit, and each
 signal above its target with its value and target (Requirement 7.7). For example:
@@ -418,20 +424,20 @@ as the default lands.
 
 ## How This Maps Onto Tokeira
 
-v1.31.0 bounds load with configured limits: request rates in the frontend, concurrent polls per namespace and
+v1.32.0 bounds load with configured limits: request rates in the frontend, concurrent polls per namespace and
 method, persistence rates, and a history cache whose `ErrCacheFull` can refuse a start. Tokeira configures
 none of these. The departures are:
 
 1. **What decides.** Measured signals and a rule, not configured rates. Below overload no reply changes.
-2. **Where a start is refused.** v1.31.0's cache can refuse any start that needs the execution, including one
+2. **Where a start is refused.** v1.32.0's cache can refuse any start that needs the execution, including one
    that would return an existing run. Tokeira refuses only at the new-run point, after the policies, so a
    deduplicated or `USE_EXISTING` start is never refused. The refusal itself has `ErrCacheFull`'s shape.
-3. **How polls are counted.** v1.31.0 counts open polls per namespace and per method. Tokeira's emergency cap
+3. **How polls are counted.** v1.32.0 counts open polls per namespace and per method. Tokeira's emergency cap
    counts every task poll together. The refusal still has `ErrNamespaceCountLimitServerBusy`'s shape, scope
-   `NAMESPACE`, so an SDK treats it as it treats v1.31.0's.
+   `NAMESPACE`, so an SDK treats it as it treats v1.32.0's.
 4. **The standalone activity's check** sits in the CHASM create initializer, because CHASM's error type stays
    unchanged.
-5. **One process decides alone.** v1.31.0's global rate limits can be shared across frontend hosts. Tokeira's
+5. **One process decides alone.** v1.32.0's global rate limits can be shared across frontend hosts. Tokeira's
    engine decides from its own signals.
 
 ## Correctness Properties

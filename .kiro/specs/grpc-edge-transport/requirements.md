@@ -57,7 +57,7 @@ Requirements 1–8 cover the initial gRPC transport milestone: workflow task pol
 2. WHEN an `EdgeError::Unauthorized` occurs, THE Error_Mapper SHALL return gRPC status `UNAUTHENTICATED` with the error message.
 3. WHEN an `EdgeError::Forbidden` occurs, THE Error_Mapper SHALL return gRPC status `PERMISSION_DENIED` with the error message.
 4. WHEN an `EdgeError::NamespaceNotFound` or `EdgeError::WorkflowNotFound` occurs, THE Error_Mapper SHALL return gRPC status `NOT_FOUND` with the error message.
-5. WHEN an `EdgeError::TooManyLongPolls` occurs, THE Error_Mapper SHALL return gRPC status `RESOURCE_EXHAUSTED` with a `ResourceExhaustedFailure` detail, cause `CONCURRENT_LIMIT` and scope `NAMESPACE` (`ErrNamespaceCountLimitServerBusy`, `common/rpc/interceptor/concurrent_request_limit.go @ v1.31.0`).
+5. WHEN an `EdgeError::TooManyLongPolls` occurs, THE Error_Mapper SHALL return gRPC status `RESOURCE_EXHAUSTED` with a `ResourceExhaustedFailure` detail, cause `CONCURRENT_LIMIT` and scope `NAMESPACE` (`ErrNamespaceCountLimitServerBusy`, `common/rpc/interceptor/concurrent_request_limit.go @ v1.32.0`).
 6. WHEN an `EdgeError::Internal` occurs, THE Error_Mapper SHALL return gRPC status `INTERNAL` with the error message.
 7. THE WorkflowService_Adapter SHALL NOT make a task poll wait for admission, so no task poll is refused with `DEADLINE_EXCEEDED` for admission ([load-driven-admission](../load-driven-admission/requirements.md), Requirement 6).
 8. WHEN an `EdgeError::NamespaceDeleted` occurs, THE Error_Mapper SHALL return gRPC status `FAILED_PRECONDITION` with the error message.

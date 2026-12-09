@@ -204,7 +204,7 @@ impl From<EdgeError> for tonic::Status {
             EdgeError::NamespaceNotFound(_) => Status::not_found(err.to_string()),
             EdgeError::NamespaceDeleted(_) => Status::failed_precondition(err.to_string()),
             EdgeError::WorkflowNotFound { .. } => Status::not_found(err.to_string()),
-            // RESOURCE_EXHAUSTED, CONCURRENT_LIMIT, NAMESPACE, as v1.31.0's
+            // RESOURCE_EXHAUSTED, CONCURRENT_LIMIT, NAMESPACE, as v1.32.0's
             // ErrNamespaceCountLimitServerBusy.
             EdgeError::TooManyLongPolls => resource_exhausted_status(
                 ResourceExhaustedCause::ConcurrentLimit,

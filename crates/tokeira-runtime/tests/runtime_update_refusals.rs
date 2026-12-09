@@ -6,7 +6,10 @@
 //! v1.31.0`). A workflow task's completion that carries an acceptance, a
 //! rejection or a response for an update that has completed fails the task
 //! with an invalid state transition (`update/update.go:470, 562, 609, 648-656;
-//! workflow_task_completed_handler.go:383-386 @ v1.31.0`).
+//! workflow_task_completed_handler.go:383-386 @ v1.31.0`). A request carrying
+//! completion callbacks without a request id is refused after all of these and,
+//! for a new update, after the update limits (`update/update.go:320-334,
+//! 384-395 @ v1.32.0`).
 // Integration test: unwrap is idiomatic in test code (root AGENTS.md §1).
 #![allow(clippy::unwrap_used)]
 
@@ -19,11 +22,13 @@ use tokeira_kernel::{
     Command, HistoryEventKind, LoadedRun, PauseWorkflowRequest, SignalRequest, StartRequest,
     UpdateProtocolBody, WorkflowCommand, WorkflowTaskCompletedRequest, WorkflowTaskFailedCause,
     WorkflowTaskTimedOutRequest, WorkflowTaskTimeoutType,
+    limits::{MAX_IN_FLIGHT_UPDATE_PAYLOADS, UpdateLimit},
 };
 use tokeira_runtime::{
     InvalidWorkflowCommand, KernelRejected, LaneConfig, MultiOperationError, StartedWorkflowTask,
-    TimerScannerConfig, TokeiraRuntime, UpdateLifecycleSnapshot, UpdatePaused, UpdateWaitPolicy,
-    WorkflowClosing, WorkflowNotReady, WorkflowTimeoutScannerConfig,
+    TimerScannerConfig, TokeiraRuntime, UpdateCallbacksWithoutRequestId, UpdateLifecycleSnapshot,
+    UpdateLifecycleStage, UpdateOutcome, UpdatePaused, UpdateWaitPolicy, WorkflowClosing,
+    WorkflowNotReady, WorkflowTimeoutScannerConfig,
 };
 use tokeira_storage::{CommitResult, InMemoryStore, RunRepository};
 use tokeira_types::{
@@ -220,6 +225,7 @@ async fn request_update(
             Duration::milliseconds(50),
             UpdateWaitPolicy::Admitted,
             0,
+            false,
         )
         .await
 }
@@ -530,6 +536,8 @@ enum Answer {
     Paused,
     Failing,
     Closing,
+    PayloadLimit,
+    Callbacks,
     Other(String),
 }
 
@@ -546,6 +554,22 @@ fn answer(result: Result<UpdateLifecycleSnapshot>) -> Answer {
             Answer::Failing
         }
         Err(error) if error.downcast_ref::<WorkflowClosing>().is_some() => Answer::Closing,
+        Err(error)
+            if matches!(
+                error.downcast_ref::<KernelRejected>(),
+                Some(KernelRejected(tokeira_kernel::Reject::UpdateLimitExceeded(refusal)))
+                    if refusal.limit == UpdateLimit::InFlightPayloads
+            ) =>
+        {
+            Answer::PayloadLimit
+        }
+        Err(error)
+            if error
+                .downcast_ref::<UpdateCallbacksWithoutRequestId>()
+                .is_some() =>
+        {
+            Answer::Callbacks
+        }
         Err(error) => Answer::Other(format!("{error:#}")),
     }
 }
@@ -592,6 +616,7 @@ async fn assert_multi_operation_refused(
     failures: usize,
     closing: bool,
     paused: bool,
+    callbacks: bool,
     expected: Answer,
 ) -> Result<()> {
     let store = Arc::new(InMemoryStore::default());
@@ -613,6 +638,7 @@ async fn assert_multi_operation_refused(
             Duration::milliseconds(50),
             UpdateWaitPolicy::Admitted,
             0,
+            callbacks,
         )
         .await
         .expect_err("an admitted update must be refused before attaching");
@@ -633,17 +659,177 @@ async fn assert_multi_operation_refused(
 
 #[tokio::test]
 async fn update_with_start_refuses_an_admitted_update_while_paused() -> Result<()> {
-    assert_multi_operation_refused(0, false, true, Answer::Paused).await
+    assert_multi_operation_refused(0, false, true, false, Answer::Paused).await
 }
 
 #[tokio::test]
 async fn update_with_start_refuses_an_admitted_update_at_attempt_three() -> Result<()> {
-    assert_multi_operation_refused(2, false, false, Answer::Failing).await
+    assert_multi_operation_refused(2, false, false, false, Answer::Failing).await
 }
 
 #[tokio::test]
 async fn update_with_start_refuses_an_admitted_update_while_closing() -> Result<()> {
-    assert_multi_operation_refused(0, true, false, Answer::Closing).await
+    assert_multi_operation_refused(0, true, false, false, Answer::Closing).await
+}
+
+/// Attaching to an admitted update refuses callbacks without a request id
+/// (`update/update.go:384-395 @ v1.32.0`), but only after the running
+/// workflow's refusals.
+#[tokio::test]
+async fn update_with_start_refuses_callbacks_when_attaching() -> Result<()> {
+    assert_multi_operation_refused(0, false, false, true, Answer::Callbacks).await?;
+    assert_multi_operation_refused(0, false, true, true, Answer::Paused).await
+}
+
+/// A start that would meet the running workflow's conflict policy first applies
+/// the update to the new run, which refuses callbacks without a request id: the
+/// update leg fails, not the start, and nothing changes
+/// (`startworkflow/api.go:186-221, 254-271`; `multioperation/api.go:344-353
+/// @ v1.32.0`). With no run at all, none is started.
+#[tokio::test]
+async fn update_with_start_refuses_callbacks_before_the_start() -> Result<()> {
+    let store = Arc::new(InMemoryStore::default());
+    let runtime = runtime(store.clone());
+    let namespace_id = NamespaceId::new();
+    for running in [false, true] {
+        let run_key = if running {
+            Some(start(&runtime, namespace_id).await?)
+        } else {
+            None
+        };
+        let before = match run_key {
+            Some(run_key) => Some((
+                store.load_run(run_key).await?,
+                store.read_history_to_end(run_key, 0).await?,
+            )),
+            None => None,
+        };
+        let error = runtime
+            .execute_multi_operation(
+                StartRequest {
+                    request: context("another-start"),
+                    ..start_request(namespace_id)
+                },
+                "new-update".to_string(),
+                UPDATE_NAME.to_string(),
+                payloads("input"),
+                context("update-with-start"),
+                Duration::milliseconds(50),
+                UpdateWaitPolicy::Admitted,
+                0,
+                true,
+            )
+            .await
+            .expect_err("callbacks without a request id are refused");
+        let MultiOperationError::UpdateFailed { started, source } =
+            error.downcast::<MultiOperationError>()?
+        else {
+            panic!("the update leg must fail");
+        };
+        assert!(!started);
+        assert_eq!(answer(Err(source)), Answer::Callbacks);
+        match (run_key, before) {
+            (Some(run_key), Some((state, history))) => {
+                assert_eq!(store.load_run(run_key).await?, state);
+                assert_eq!(store.read_history_to_end(run_key, 0).await?, history);
+            }
+            _ => assert_eq!(
+                store.resolve_execution(&execution(namespace_id)).await?,
+                None
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// A closed run answers an update it completed as it would without callbacks:
+/// only a running workflow attaches them (`updateworkflow/api.go:118-125
+/// @ v1.32.0`). The edge names the closed run by its id, as here.
+#[tokio::test]
+async fn a_closed_run_answers_a_completed_update_despite_callbacks() -> Result<()> {
+    let store = Arc::new(InMemoryStore::default());
+    let runtime = runtime(store.clone());
+    let namespace_id = NamespaceId::new();
+    let run_key = start(&runtime, namespace_id).await?;
+    let task = completed_update(&runtime, namespace_id).await?;
+    runtime
+        .complete_workflow_task(completion(
+            task,
+            vec![WorkflowCommand::CompleteWorkflow {
+                result: Payloads::default(),
+            }],
+        ))
+        .await?;
+    let LoadedRun::Existing(closed) = store.load_run(run_key).await? else {
+        panic!("the run is stored");
+    };
+    assert!(!closed.status.is_open());
+    let snapshot = runtime
+        .update_workflow(
+            ExecutionRef {
+                run_id: Some(closed.run_id),
+                ..execution(namespace_id)
+            },
+            UPDATE_ID.to_string(),
+            UPDATE_NAME.to_string(),
+            payloads("input"),
+            context("after-close"),
+            Duration::milliseconds(50),
+            UpdateWaitPolicy::Completed,
+            0,
+            true,
+        )
+        .await?;
+    assert_eq!(snapshot.stage, UpdateLifecycleStage::Completed);
+    Ok(())
+}
+
+/// An update-with-start whose update already completed returns the stored
+/// outcome and changes nothing
+/// (`service/history/api/multioperation/api.go:193-205 @ v1.32.0`).
+#[tokio::test]
+async fn update_with_start_returns_an_already_completed_update_unchanged() -> Result<()> {
+    let store = Arc::new(InMemoryStore::default());
+    let runtime = runtime(store.clone());
+    let namespace_id = NamespaceId::new();
+    let run_key = start(&runtime, namespace_id).await?;
+    completed_update(&runtime, namespace_id).await?;
+    let LoadedRun::Existing(before) = store.load_run(run_key).await? else {
+        panic!("the run is stored");
+    };
+    let history_before = store.read_history_to_end(run_key, 0).await?;
+    // Callbacks without a request id change nothing here: the completed update
+    // is returned before any check of the request
+    // (`multioperation/api.go:193-205 @ v1.32.0`).
+    for callbacks in [false, true] {
+        let result = runtime
+            .execute_multi_operation(
+                start_request(namespace_id),
+                UPDATE_ID.to_string(),
+                UPDATE_NAME.to_string(),
+                payloads("input"),
+                context("repeat-with-start"),
+                Duration::milliseconds(50),
+                UpdateWaitPolicy::Admitted,
+                0,
+                callbacks,
+            )
+            .await?;
+        assert!(!result.started);
+        assert!(result.update_already_completed);
+        assert_eq!(result.run_id, before.run_id);
+        assert_eq!(result.update.stage, UpdateLifecycleStage::Completed);
+        assert!(matches!(
+            &result.update.outcome,
+            Some(UpdateOutcome::Completed { result, .. }) if *result == payloads("done")
+        ));
+        let LoadedRun::Existing(after) = store.load_run(run_key).await? else {
+            panic!("the run is stored");
+        };
+        assert_eq!(after, before);
+        assert_eq!(store.read_history_to_end(run_key, 0).await?, history_before);
+    }
+    Ok(())
 }
 
 async fn closing_retry(
@@ -830,6 +1016,7 @@ proptest! {
                         Duration::milliseconds(50),
                         UpdateWaitPolicy::Admitted,
                         0,
+                        false,
                     )
                     .await,
             );
@@ -862,6 +1049,79 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    // Feature: v132-lifecycle-fidelity, Property 11: callback precondition
+    // Callbacks without a request id are refused last: after the running
+    // workflow's refusals, after the update limits for a new id, and on
+    // attaching for a known one, leaving no trace
+    // (updateworkflow/api.go:127-171; update/update.go:320-334, 384-395 @ v1.32.0).
+    #[test]
+    fn callbacks_without_a_request_id_are_refused_last(
+        known in any::<bool>(),
+        failures in 0usize..4,
+        closing in any::<bool>(),
+        paused in any::<bool>(),
+        oversized in any::<bool>(),
+    ) {
+        let tokio = tokio::runtime::Runtime::new().unwrap();
+        tokio.block_on(async {
+            let store = Arc::new(InMemoryStore::default());
+            let runtime = runtime(store.clone());
+            let namespace_id = NamespaceId::new();
+            let run_key = prepare(&runtime, namespace_id, known, failures, closing, paused)
+                .await
+                .unwrap();
+            let tokeira_kernel::LoadedRun::Existing(before) = store.load_run(run_key).await.unwrap()
+            else {
+                panic!("the run is stored");
+            };
+            let history_before = store.read_history_to_end(run_key, 0).await.unwrap();
+            let expected = if paused {
+                Answer::Paused
+            } else if before.workflow_task_attempt >= 3 {
+                Answer::Failing
+            } else if closing {
+                Answer::Closing
+            } else if oversized && !known {
+                Answer::PayloadLimit
+            } else {
+                Answer::Callbacks
+            };
+            let update_id = if known { UPDATE_ID } else { "new-update" };
+            let request_bytes = if oversized {
+                u64::try_from(MAX_IN_FLIGHT_UPDATE_PAYLOADS).unwrap()
+            } else {
+                0
+            };
+            let answered = answer(
+                runtime
+                    .update_workflow(
+                        execution(namespace_id),
+                        update_id.to_string(),
+                        UPDATE_NAME.to_string(),
+                        payloads("input"),
+                        context("request"),
+                        Duration::milliseconds(50),
+                        UpdateWaitPolicy::Admitted,
+                        request_bytes,
+                        true,
+                    )
+                    .await,
+            );
+            prop_assert_eq!(&answered, &expected);
+            let tokeira_kernel::LoadedRun::Existing(after) = store.load_run(run_key).await.unwrap()
+            else {
+                panic!("the run is stored");
+            };
+            prop_assert_eq!(&after, &before);
+            prop_assert_eq!(store.read_history_to_end(run_key, 0).await.unwrap(), history_before);
+            Ok(())
+        })?;
+    }
+}
+
 /// The run's task keeps failing once the lane applies the request, though the
 /// request was read before: the kernel refuses the update itself.
 #[tokio::test]
@@ -884,6 +1144,7 @@ async fn the_lane_refuses_an_update_to_a_workflow_whose_task_keeps_failing() -> 
                 request_bytes: 0,
                 in_flight_request_bytes: 0,
                 readmit: false,
+                callbacks_without_request_id: false,
             }),
         )
         .await

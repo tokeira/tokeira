@@ -331,6 +331,12 @@ where
     /// `request_bytes` is the request's protobuf-encoded size, which the edge
     /// measured; the in-flight payload limit sums it over a run's held updates
     /// (`signal-update-limits` criterion 2.11).
+    ///
+    /// `callbacks_without_request_id` says the request carries completion
+    /// callbacks and no request id. A running workflow refuses such a request
+    /// only after every other refusal it would make, with
+    /// [`crate::errors::UpdateCallbacksWithoutRequestId`]; a closed one
+    /// answers as it would without callbacks.
     #[allow(clippy::too_many_arguments)]
     pub async fn update_workflow(
         &self,
@@ -342,6 +348,7 @@ where
         timeout_after: Duration,
         wait_policy: UpdateWaitPolicy,
         request_bytes: u64,
+        callbacks_without_request_id: bool,
     ) -> Result<UpdateLifecycleSnapshot> {
         let run_key = self
             .repo
@@ -355,8 +362,23 @@ where
         let lookup = match self.repo.load_run(run_key).await? {
             LoadedRun::Existing(state) => {
                 self.refuse_update(run_key, &state)?;
-                self.look_up_update_in(run_key, &state, execution.clone(), &update_id)
-                    .await?
+                let lookup = self
+                    .look_up_update_in(run_key, &state, execution.clone(), &update_id)
+                    .await?;
+                // An id the running workflow knows, admitted, accepted or
+                // completed, is attached to rather than admitted, and attaching
+                // refuses callbacks without a request id once the refusals
+                // above have passed (`updateworkflow/api.go:161-171`;
+                // `update/registry.go:455-481`; `update/update.go:384-395
+                // @ v1.32.0`). A closed run answers the known id without this
+                // check (`updateworkflow/api.go:118-125 @ v1.32.0`).
+                if callbacks_without_request_id
+                    && state.status.is_open()
+                    && matches!(lookup, UpdateLookup::Found(_))
+                {
+                    return Err(crate::errors::UpdateCallbacksWithoutRequestId.into());
+                }
+                lookup
             }
             LoadedRun::Absent => UpdateLookup::Unknown,
         };
@@ -396,7 +418,12 @@ where
         );
         if !created {
             // Raced another caller registering the same id: our waiter is
-            // attached to the shared entry; the other caller admits.
+            // attached to the shared entry; the other caller admits. The id is
+            // known, so callbacks without a request id are refused as for any
+            // known id.
+            if callbacks_without_request_id {
+                return Err(crate::errors::UpdateCallbacksWithoutRequestId.into());
+            }
             return self
                 .wait_for_update_stage_with_receiver(
                     run_key,
@@ -421,6 +448,7 @@ where
             request_bytes,
             in_flight_request_bytes: 0,
             readmit,
+            callbacks_without_request_id,
         });
 
         let submit_result = self.submit(run_key, command).await;
@@ -429,7 +457,11 @@ where
             Err(error) if is_duplicate_update_reject(&error) => {
                 // Admission raced an earlier request for the same id that the
                 // snapshot pre-check missed. Our waiter is already attached;
-                // the earlier admission delivers the update.
+                // the earlier admission delivers the update. The id is known,
+                // so callbacks without a request id are refused here.
+                if callbacks_without_request_id {
+                    return Err(crate::errors::UpdateCallbacksWithoutRequestId.into());
+                }
                 return self
                     .wait_for_update_stage_with_receiver(
                         run_key,
@@ -1038,6 +1070,9 @@ fn update_refusal(error: anyhow::Error) -> anyhow::Error {
         }
         Some(crate::KernelRejected(tokeira_kernel::Reject::UpdateWorkflowTaskFailing)) => {
             UpdateRefusal::Failing.into_error()
+        }
+        Some(crate::KernelRejected(tokeira_kernel::Reject::UpdateCallbacksWithoutRequestId)) => {
+            crate::errors::UpdateCallbacksWithoutRequestId.into()
         }
         _ => error,
     }

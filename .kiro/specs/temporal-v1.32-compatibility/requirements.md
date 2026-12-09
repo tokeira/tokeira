@@ -100,8 +100,11 @@ work is deliberately sequenced after it so every checkpoint stays bisectable and
   driven to green as a unit.
 - **Baseline**: the recorded outcome of running the whole corpus on Conformance_Branch
   against an unchanged `tokeirad`, per suite: pass, fail, skip, unfinished.
-- **Bump_Trailer**: the `Server-Compat-Bump: <reason>` commit trailer that
-  `crates/tokeira-build/src/pipelines/ci.rs` requires on any commit changing the Claim.
+- **Bump_Trailer**: the `Server-Compat-Bump: <old> -> <new>, trigger: <1, 2 or 3>`
+  commit trailer that the `bumpTrailer` check of the Dagger CI module
+  (`.dagger/modules/ci/`) requires on every commit since the latest release tag that
+  changes the Claim. The check reads `TEMPORAL_SERVER_COMPAT` alone, so a commit that
+  changes only the Target_Pin needs no trailer.
 - **Campaign_Branch**: the integration branch `compat/temporal-1.32`, created from
   `main` at `271a9121`. Every slice PR of this campaign targets it; `main` keeps the
   `1.31.0` claim, pins, denominator, and docs unchanged until the Campaign_Branch
@@ -157,13 +160,18 @@ Sanctioned exceptions (Target_Release itself returns these, so Tokeira does too)
   `temporal/api/` plus the top-level `nexusannotations/v1/options.proto`.
 - **Behaviour (authoritative):** Reference_Fork at tag `v1.32.0`; release notes at
   `github.com/temporalio/temporal/releases/tag/v1.32.0` for maturity labels only.
-- **Pins:** `crates/tokeira-build-info/src/pinned.rs:17-18`; the tracked-ahead note at
-  `:11-15`; consumers in `crates/tokeira-build-info/build.rs:278-311`,
+- **Pins:** `crates/tokeira-build-info/src/pinned.rs:18, 20, 26`
+  (`TEMPORAL_PROTO_VERSION`, `TEMPORAL_SERVER_COMPAT`, `TEMPORAL_SERVER_TARGET`); the
+  note at `:11-15` that the vendored surface is no longer tracked ahead; consumers in
+  `crates/tokeira-build-info/build.rs:56-61, 278-311`,
   `crates/tokeira-engine/src/lib.rs` (version-string test),
   `crates/tokeira-edge/src/http_api/policy.rs`, `crates/tokeira-edge/src/lib.rs`.
-- **Pin governance:** `crates/tokeira-build/src/pipelines/ci.rs` (`ProtoMonotonicity`,
-  `ServerCompatMonotonicity`, `BumpTrailer` probes; matrix digests stamped into
-  versioned build metadata); `crates/tokeira-build/src/compat_bump/trailer.rs`.
+- **Pin governance:** the Dagger CI module: `.dagger/modules/ci/ci.dang` declares the
+  `protoMonotonicity`, `serverCompatMonotonicity` and `bumpTrailer` checks, and
+  `.dagger/modules/ci/history.dang` runs them against the pins in `pinned.rs`;
+  `crates/tokeira-build/src/compat_bump/trailer.rs` defines the trailer format;
+  `crates/tokeira-build-info/build.rs` stamps the matrix digests into versioned build
+  metadata.
 - **Proto tooling:** `tools/proto-sync/src/{main,generate}.rs`;
   `tools/proto-sync/tests/reproducible.rs`.
 - **Matrix:** `crates/tokeira-compatibility/src/{matrix,feature,sdk,digest}.rs`;
@@ -441,8 +449,9 @@ asserting compatibility it has not earned.
    `"1.31.0"`.
 3. THE build-info crate SHALL expose the Target_Pin alongside the other pins and a test
    SHALL assert that the Target_Pin is semver-greater-than-or-equal to the Claim.
-4. THE `BumpTrailer` probe in `crates/tokeira-build/src/pipelines/ci.rs` SHALL fire only
-   on changes to the Claim and SHALL NOT fire on changes to the Target_Pin.
+4. THE `bumpTrailer` check of the Dagger CI module (`.dagger/modules/ci/`) SHALL key on
+   `TEMPORAL_SERVER_COMPAT` alone: it SHALL fire on changes to the Claim and SHALL NOT
+   fire on changes to the Target_Pin.
 5. WHEN Requirement 11 completes, THE Target_Pin SHALL equal the Claim.
 
 ### Requirement 9: Seven delta specs own all behaviour

@@ -1,0 +1,5 @@
+kind: fixed
+body: A continue-as-new, retry or cron successor of a run that closed during its first-task delay counts that run's time since start toward the minimum between runs, as in v1.32.0.
+time: 2026-12-08T23:55:00+00:00
+custom:
+    Slice: cb46718d-6e17-492d-9ccc-f1fde7fd212d

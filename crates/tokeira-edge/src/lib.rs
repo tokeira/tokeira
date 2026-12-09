@@ -164,6 +164,7 @@ pub mod store_hooks;
 mod task_token;
 pub mod translate;
 mod worker_inventory;
+mod workflow_pause;
 pub mod workflow_rules;
 pub mod workflow_service;
 

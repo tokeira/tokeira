@@ -841,6 +841,7 @@ mod tests {
                 time::Duration::seconds(30),
                 tokeira_runtime::UpdateWaitPolicy::Admitted,
                 64,
+                false,
             )
             .await
             .unwrap();

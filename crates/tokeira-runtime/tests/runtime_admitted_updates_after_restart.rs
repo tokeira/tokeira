@@ -268,6 +268,7 @@ async fn admit(
             Duration::milliseconds(200),
             UpdateWaitPolicy::Admitted,
             100,
+            false,
         )
         .await?;
     Ok(())
@@ -369,6 +370,7 @@ async fn retry_while_working(
                 Duration::seconds(3),
                 UpdateWaitPolicy::Completed,
                 100,
+                false,
             )
             .await;
         done.store(true, Ordering::SeqCst);
@@ -632,6 +634,7 @@ async fn a_resets_reapplied_updates_survive_a_restart() -> Result<()> {
             Duration::milliseconds(200),
             UpdateWaitPolicy::Admitted,
             100,
+            false,
         )
         .await?;
     assert_eq!(joined.stage, UpdateLifecycleStage::Admitted);

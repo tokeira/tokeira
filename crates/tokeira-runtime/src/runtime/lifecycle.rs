@@ -460,6 +460,12 @@ where
     /// starts fold run creation + update admission into ONE
     /// `Command::StartAndUpdate` transition so a crash can never separate
     /// them.
+    ///
+    /// `callbacks_without_request_id` says the update carries completion
+    /// callbacks and no request id. Every leg but the return of an already
+    /// completed update refuses it, failing the update leg: an attach to the
+    /// running workflow after that workflow's other refusals, any other leg
+    /// before the start meets an existing run.
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_multi_operation(
         &self,
@@ -471,6 +477,7 @@ where
         update_timeout: Duration,
         wait_policy: UpdateWaitPolicy,
         update_request_bytes: u64,
+        callbacks_without_request_id: bool,
     ) -> Result<MultiOperationResult> {
         retry_closing_update(|| {
             self.execute_multi_operation_once(
@@ -482,6 +489,7 @@ where
                 update_timeout,
                 wait_policy.clone(),
                 update_request_bytes,
+                callbacks_without_request_id,
             )
         })
         .await
@@ -500,7 +508,12 @@ where
         update_timeout: Duration,
         wait_policy: UpdateWaitPolicy,
         update_request_bytes: u64,
+        callbacks_without_request_id: bool,
     ) -> Result<MultiOperationResult> {
+        let refuse_callbacks = || MultiOperationError::UpdateFailed {
+            started: false,
+            source: crate::errors::UpdateCallbacksWithoutRequestId.into(),
+        };
         let current = ExecutionRef {
             namespace_id: request.namespace_id,
             workflow_id: request.workflow_id.clone(),
@@ -524,17 +537,35 @@ where
             };
             let run_id = state.run_id;
             let execution_status = state.status;
+            let update_already_completed = snapshot.stage == UpdateLifecycleStage::Completed;
             // Only a completed outcome bypasses ApplyRequest. An in-flight
             // update on an open run must pass the same refusals as a new one
-            // (service/history/api/multioperation/api.go:196-224, 306-327
-            // @ v1.31.0), before waiting can attach a caller.
-            if snapshot.stage != UpdateLifecycleStage::Completed {
+            // (`multioperation/api.go:193-223, 303-318`,
+            // `updateworkflow/api.go:118-155 @ v1.32.0`), before waiting can
+            // attach a caller.
+            if !update_already_completed {
                 self.refuse_update(run_key, &state).map_err(|source| {
                     MultiOperationError::UpdateFailed {
                         started: false,
                         source,
                     }
                 })?;
+                // On a running workflow, attaching to the known update refuses
+                // callbacks without a request id (`AttachCallbacks`,
+                // `update/update.go:384-395 @ v1.32.0`). A closed run is refused
+                // nothing above, so the wait below attaches to the update in
+                // that closed run. This is a known divergence: v1.31.0 and
+                // v1.32.0 both start a new run and apply the update to it
+                // (`multioperation/api.go:193-205, 225-232 @ v1.32.0`).
+                // Tokeira's v1.31.0 baseline on main has the same divergence and
+                // owns it; the v1.32.0 delta does not. The callback refusal
+                // matches on both paths, since applying the update to a new run
+                // validates the request the same way
+                // (`multioperation/api.go:275-281`, `update/update.go:332-334`,
+                // `update/validation.go:56-69 @ v1.32.0`).
+                if callbacks_without_request_id {
+                    return Err(refuse_callbacks().into());
+                }
             }
             let update = self
                 .wait_for_update_stage(
@@ -554,6 +585,7 @@ where
                 run_id,
                 first_execution_run_id: state.first_execution_run_id.unwrap_or(run_id),
                 started: false,
+                update_already_completed,
                 execution_status,
                 update,
             });
@@ -573,6 +605,23 @@ where
                     None,
                 )
                 .await?;
+            // Only an attach to the running workflow defers the callback check
+            // to the update's own checks. Every other leg builds the new run
+            // and applies the update to it before the start meets an existing
+            // run, so the update refuses callbacks without a request id before
+            // a conflict, reuse or termination is decided
+            // (`startworkflow/api.go:186-221, 254-271`;
+            // `multioperation/api.go:235-283 @ v1.32.0`).
+            let attaches = match &resolution {
+                ConflictResolution::UseExisting { .. } => true,
+                ConflictResolution::DedupRetried {
+                    execution_status, ..
+                } => execution_status.is_open(),
+                _ => false,
+            };
+            if callbacks_without_request_id && !attaches {
+                return Err(refuse_callbacks().into());
+            }
             match resolution {
                 ConflictResolution::Absent | ConflictResolution::ClosedAllowReuse => {
                     match self
@@ -638,6 +687,7 @@ where
                             update_timeout,
                             wait_policy,
                             update_request_bytes,
+                            callbacks_without_request_id,
                         )
                         .await
                         .map_err(|source| MultiOperationError::UpdateFailed {
@@ -649,6 +699,7 @@ where
                         run_id,
                         first_execution_run_id,
                         started: false,
+                        update_already_completed: false,
                         execution_status: ExecutionStatus::Running,
                         update,
                     });
@@ -777,6 +828,7 @@ where
             run_id: request.run_id,
             first_execution_run_id: request.first_execution_run_id.unwrap_or(request.run_id),
             started: true,
+            update_already_completed: false,
             execution_status: ExecutionStatus::Running,
             update,
         }))

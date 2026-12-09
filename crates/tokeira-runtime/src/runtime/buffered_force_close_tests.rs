@@ -84,6 +84,7 @@ async fn force_close_history(kind: TaskKindUnderTest) {
                     Duration::seconds(1),
                     UpdateWaitPolicy::Admitted,
                     0,
+                    false,
                 )
                 .await
                 .unwrap();

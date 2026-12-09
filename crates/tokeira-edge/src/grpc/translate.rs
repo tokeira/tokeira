@@ -2348,7 +2348,7 @@ fn require_non_empty(value: &str, field: &'static str) -> Result<(), ProtoConver
 /// `common/dynamicconfig/constants.go:423 @ v1.31.0`). Tokeira holds this as a
 /// constant rather than dynamic config: it is a behavioural limit, not a
 /// deployment-environment policy.
-const MAX_ID_LENGTH_LIMIT: usize = 1000;
+pub(crate) const MAX_ID_LENGTH_LIMIT: usize = 1000;
 /// Fixed overhead of a worker-deployment version workflow id
 /// (`WorkerDeploymentVersionWorkflowIDInitialSize = 39`,
 /// `common/worker_versioning/worker_versioning.go:59 @ v1.31.0`). The deployment
@@ -6401,11 +6401,18 @@ fn workflow_execution_info_from_description(
             .first_run_id
             .map(|run_id| run_id.0.to_string())
             .unwrap_or_default(),
-        memo: tokeira_proto::conversions::common::filtered_memo_from_domain(&value.memo),
-        search_attributes:
-            tokeira_proto::conversions::common::filtered_search_attributes_from_domain(
+        // Describe always carries both messages, possibly empty; only history
+        // events omit them (`service/history/api/describeworkflow/api.go:254-259
+        // @ v1.32.0`). Clients read the search-attribute map without a presence
+        // check (`internal/internal_workflow_client.go:2679 @ go.temporal.io/sdk
+        // v1.44.0`; `tests/advanced_visibility_test.go:2715 @ v1.32.0`), so an
+        // absent message is a client panic, not an empty answer.
+        memo: Some(tokeira_proto::conversions::common::memo_without_nil_from_domain(&value.memo)),
+        search_attributes: Some(
+            tokeira_proto::conversions::common::search_attributes_without_nil_from_domain(
                 &value.search_attributes,
             ),
+        ),
         auto_reset_points: reset_points_to_proto(&value.auto_reset_points),
         most_recent_worker_version_stamp: value.most_recent_worker_version_stamp.as_ref().map(
             |stamp| proto_common::WorkerVersionStamp {
@@ -7234,14 +7241,12 @@ pub fn terminate_response_to_proto() -> workflowservice::TerminateWorkflowExecut
     workflowservice::TerminateWorkflowExecutionResponse {}
 }
 
+/// Translate without validating: the pause gate and the field-length checks
+/// must decide before anything about the workflow is examined, so the edge
+/// handler owns every check, the workflow id included (`crate::workflow_pause`).
 pub fn pause_request_to_edge(
     req: workflowservice::PauseWorkflowExecutionRequest,
 ) -> Result<crate::translate::PauseWorkflowExecutionRequest, ProtoConversionError> {
-    if req.workflow_id.is_empty() {
-        return Err(ProtoConversionError::MissingField(
-            "PauseWorkflowExecutionRequest.workflow_id",
-        ));
-    }
     Ok(crate::translate::PauseWorkflowExecutionRequest {
         namespace: req.namespace,
         workflow_id: req.workflow_id,
@@ -7256,14 +7261,11 @@ pub fn pause_response_to_proto() -> workflowservice::PauseWorkflowExecutionRespo
     workflowservice::PauseWorkflowExecutionResponse {}
 }
 
+/// Translate without validating, for the same ordering reason as
+/// [`pause_request_to_edge`]: the length checks precede the workflow id check.
 pub fn unpause_request_to_edge(
     req: workflowservice::UnpauseWorkflowExecutionRequest,
 ) -> Result<crate::translate::UnpauseWorkflowExecutionRequest, ProtoConversionError> {
-    if req.workflow_id.is_empty() {
-        return Err(ProtoConversionError::MissingField(
-            "UnpauseWorkflowExecutionRequest.workflow_id",
-        ));
-    }
     Ok(crate::translate::UnpauseWorkflowExecutionRequest {
         namespace: req.namespace,
         workflow_id: req.workflow_id,
@@ -7367,14 +7369,13 @@ pub fn update_request_to_edge(
         .ok_or(ProtoConversionError::MissingField(
             "UpdateWorkflowExecutionRequest.request",
         ))?;
-    // Callback validation applies even while registration is disabled
-    // (service/history/workflow/update/update.go:390-395 @ v1.32.0).
-    if !request.completion_callbacks.is_empty() && request.request_id.is_empty() {
-        return Err(ProtoConversionError::InvalidArgument(
-            "invalid *update.Request: request_id is required when completion_callbacks are set"
-                .to_owned(),
-        ));
-    }
+    // Callbacks are not registered, but a request carrying them without a
+    // request id is still refused. The refusal is the last of the update's
+    // checks in history, so it travels to the runtime as a fact rather than
+    // failing here (service/history/workflow/update/update.go:320-334,
+    // 384-395 @ v1.32.0).
+    let callbacks_without_request_id =
+        !request.completion_callbacks.is_empty() && request.request_id.is_empty();
     let meta = request.meta.as_ref();
     let input_msg = request.input.as_ref();
     let request_bytes = u64::try_from(prost::Message::encoded_len(request)).unwrap_or(u64::MAX);
@@ -7409,6 +7410,7 @@ pub fn update_request_to_edge(
         wait_policy,
         timeout: DEFAULT_UPDATE_TIMEOUT,
         request_bytes,
+        callbacks_without_request_id,
     })
 }
 
@@ -7766,35 +7768,48 @@ pub fn multi_operation_response_to_proto(
         Response, response::Response as ResponseVariant,
     };
 
+    // v1.32.0's history service builds the start leg three ways, and the
+    // frontend copies each verbatim (service/frontend/workflow_handler.go:578-601,
+    // 917-948 @ v1.32.0). A new run names itself as the chain head and links its
+    // start (service/history/api/startworkflow/api.go:543-549). An update applied
+    // to the running run, by start dedup, an update id already on the run, or
+    // USE_EXISTING, links the run's start but names no chain head
+    // (service/history/api/multioperation/api.go:207-223, 333-339). An update that
+    // had already completed returns its stored outcome with no link on either leg
+    // and no chain head (:193-205; service/history/api/updateworkflow/api.go:344-362
+    // @ v1.32.0).
+    let run_id = resp.run_id.0.to_string();
+    let first_execution_run_id = if resp.started {
+        resp.first_execution_run_id.0.to_string()
+    } else {
+        String::new()
+    };
+    let start_link = (!resp.update_already_completed)
+        .then(|| started_event_ref_link(namespace, &resp.update.update_ref.workflow_id, &run_id));
+    // The update leg otherwise serializes exactly like standalone
+    // UpdateWorkflowExecution (outcome mapping incl. the AcceptedRunClosed
+    // server-authored failure).
+    let mut update = update_response_to_proto(resp.update, namespace, update_request_id);
+    if resp.update_already_completed {
+        update.link = None;
+    }
+
     workflowservice::ExecuteMultiOperationResponse {
         responses: vec![
             Response {
                 response: Some(ResponseVariant::StartWorkflow(
                     workflowservice::StartWorkflowExecutionResponse {
-                        run_id: resp.run_id.0.to_string(),
-                        first_execution_run_id: resp.first_execution_run_id.0.to_string(),
-                        link: Some(started_event_ref_link(
-                            namespace,
-                            &resp.update.update_ref.workflow_id,
-                            &resp.run_id.0.to_string(),
-                        )),
+                        run_id,
+                        first_execution_run_id,
+                        link: start_link,
                         started: resp.started,
-                        // Running-workflow links reference the resolved run's start
-                        // (service/history/api/multioperation/api.go:334-339 @ v1.32.0).
                         status: execution_status_to_proto(resp.status),
                         ..Default::default()
                     },
                 )),
             },
             Response {
-                // The update leg serializes exactly like standalone
-                // UpdateWorkflowExecution (outcome mapping incl. the
-                // AcceptedRunClosed server-authored failure).
-                response: Some(ResponseVariant::UpdateWorkflow(update_response_to_proto(
-                    resp.update,
-                    namespace,
-                    update_request_id,
-                ))),
+                response: Some(ResponseVariant::UpdateWorkflow(update)),
             },
         ],
     }
@@ -10085,10 +10100,10 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
         // Feature: v132-lifecycle-fidelity, Property 10: nil-map omission
-        // Describe applies the same snapshot omission as start/continue/child
-        // history (common/payload/payload.go:84-126 @ v1.32.0).
+        // Describe keeps both messages, even when empty or all-nil, and drops
+        // only nil entries (service/history/api/describeworkflow/api.go:254-259 @ v1.32.0).
         #[test]
-        fn describe_omits_all_nil_maps(values in prop::collection::vec(any::<bool>(), 0..20)) {
+        fn describe_keeps_maps_and_drops_nil_entries(values in prop::collection::vec(any::<bool>(), 0..20)) {
             let mut description = description_with_versioning(&VersioningProjectionCase { versioning_info: None, worker_deployment_name: None });
             let mut expected = Vec::new();
             for (index, live) in values.into_iter().enumerate() {
@@ -10099,14 +10114,12 @@ mod tests {
             }
             expected.sort();
             let info = describe_response_to_proto(description).workflow_execution_info.unwrap();
-            prop_assert_eq!(info.memo.is_none(), expected.is_empty());
-            prop_assert_eq!(info.search_attributes.is_none(), expected.is_empty());
-            if let (Some(memo), Some(search)) = (info.memo, info.search_attributes) {
-                let mut memo_keys = memo.fields.keys().cloned().collect::<Vec<_>>(); memo_keys.sort();
-                let mut search_keys = search.indexed_fields.keys().cloned().collect::<Vec<_>>(); search_keys.sort();
-                prop_assert_eq!(&memo_keys, &expected);
-                prop_assert_eq!(&search_keys, &expected);
-            }
+            let memo = info.memo.expect("describe always carries a memo message");
+            let search = info.search_attributes.expect("describe always carries a search-attribute message");
+            let mut memo_keys = memo.fields.keys().cloned().collect::<Vec<_>>(); memo_keys.sort();
+            let mut search_keys = search.indexed_fields.keys().cloned().collect::<Vec<_>>(); search_keys.sort();
+            prop_assert_eq!(&memo_keys, &expected);
+            prop_assert_eq!(&search_keys, &expected);
         }
     }
 
@@ -11562,6 +11575,7 @@ mod tests {
                 run_id,
                 first_execution_run_id: run_id,
                 started: false,
+                update_already_completed: true,
                 status: ExecutionStatus::Completed,
                 update: crate::translate::UpdateWorkflowExecutionResponse {
                     update_ref: crate::translate::UpdateRefDto {
@@ -11589,6 +11603,8 @@ mod tests {
                     start.status,
                     enums::WorkflowExecutionStatus::Completed as i32
                 );
+                assert!(start.first_execution_run_id.is_empty());
+                assert!(start.link.is_none());
             }
             other => panic!("responses[0] must be the start response, got {other:?}"),
         }
@@ -11603,6 +11619,7 @@ mod tests {
                     enums::UpdateWorkflowExecutionLifecycleStage::Completed as i32
                 );
                 assert_eq!(update.update_ref.as_ref().unwrap().update_id, "upd-1");
+                assert!(update.link.is_none());
             }
             other => panic!("responses[1] must be the update response, got {other:?}"),
         }

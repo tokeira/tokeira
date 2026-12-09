@@ -1,8 +1,11 @@
 //! Signal request-id projections committed with the signal's fenced transition.
 //!
-//! The conformance override controls recording, never response links. Buffered
-//! signals retain the admission decision until their real event ids are assigned.
-//! A reset run records every signal in its own events, copied and reapplied.
+//! The conformance override controls recording, never response links. While it
+//! is on, a buffered signal holds a buffered backlink until a flush gives it the
+//! signal's real event id. While it is off nothing is recorded or resolved: a
+//! backlink buffered while it was on stays buffered through a flush, and turning
+//! it on cannot retroactively record an old buffer. A reset run records every
+//! signal in its own events, copied and reapplied.
 
 use anyhow::Result;
 use tokeira_kernel::{
@@ -11,8 +14,8 @@ use tokeira_kernel::{
 };
 use tokeira_storage::RunRepository;
 
-/// Whether new signal backlinks are recorded: only the Temporal functional
-/// harness's build can turn this on.
+/// Whether signal backlinks are recorded and flushed ones resolved: only the
+/// Temporal functional harness's build can turn this on.
 pub(crate) fn enabled() -> bool {
     #[cfg(test)]
     if let Some(forced) = FORCED.get() {
@@ -69,8 +72,7 @@ fn signal_info(event_id: i64, buffered: bool) -> RequestIdInfo {
 /// Augment the next state before the lane commits; never write a volatile side map.
 ///
 /// `previous` is the image the command applied to, given whenever
-/// [`enabled`] is true. Without it nothing new is recorded, and a flushed
-/// signal still resolves the backlink recorded when it was buffered.
+/// [`enabled`] is true. Without it nothing is recorded or resolved.
 pub(crate) async fn record<R: RunRepository + ?Sized>(
     repo: &R,
     previous: Option<&LoadedRun>,
@@ -79,10 +81,7 @@ pub(crate) async fn record<R: RunRepository + ?Sized>(
 ) -> Result<()> {
     match previous {
         Some(previous) => record_with_mode(repo, previous, command, transition, true).await,
-        None => {
-            record_transition(&LoadedRun::Absent, transition, false);
-            Ok(())
-        }
+        None => Ok(()),
     }
 }
 
@@ -98,9 +97,10 @@ pub(crate) fn record_new_run(transition: &mut Transition) {
 
 /// Record the signals of a transition applied to `previous` outside the lane,
 /// before it joins a fenced commit. A reset closes the current run this way:
-/// the close flushes the run's buffer, and each flushed signal's backlink
-/// takes its real event id, as v1.32.0's flush does when a reset terminates
-/// the current run (service/history/ndc/workflow_resetter.go:698-712;
+/// the close flushes the run's buffer, and while the override is on each
+/// flushed signal's backlink takes its real event id, as v1.32.0's flush does
+/// when a reset terminates the current run
+/// (service/history/ndc/workflow_resetter.go:698-712;
 /// service/history/workflow/mutable_state_impl.go:1136-1141, 8604-8644
 /// @ v1.32.0).
 pub(crate) fn record_applied(previous: &LoadedRun, transition: &mut Transition) {
@@ -153,6 +153,14 @@ pub(crate) async fn record_with_mode<R: RunRepository + ?Sized>(
 }
 
 fn record_transition(previous: &LoadedRun, transition: &mut Transition, enabled: bool) {
+    // With the override off v1.32.0 touches no backlink: applying a signal
+    // records none and a flush resolves none, so a backlink recorded while the
+    // override was on keeps its buffered marker, and describe still reports it
+    // (service/history/workflow/mutable_state_impl.go:6174-6190, 8621-8643;
+    // service/history/api/describeworkflow/api.go:295-307 @ v1.32.0).
+    if !enabled {
+        return;
+    }
     let was_buffered = |id: &str| match previous {
         LoadedRun::Existing(state) => state
             .buffered_events
@@ -163,17 +171,12 @@ fn record_transition(previous: &LoadedRun, transition: &mut Transition, enabled:
     for event in &transition.history_events {
         if let Some(id) = signal_request_id(&event.kind) {
             let tracked = has_backlink(&transition.next_state, id);
-            let record = if was_buffered(id) {
-                // A flush gives an already-recorded backlink its flushed event
-                // id, even if the override is now off; turning it on cannot
-                // retroactively record an old buffer. The flush is the only
-                // step that replaces an entry
-                // (service/history/workflow/mutable_state_impl.go:6174-6186,
-                // 8604-8644 @ v1.32.0).
-                tracked
-            } else {
-                enabled && !tracked
-            };
+            // A flush gives an already-recorded backlink its flushed event id
+            // and is the only step that replaces an entry; a signal buffered
+            // while the override was off has no backlink to resolve
+            // (`UpdateIncomingSignalEvent`, chasm/lib/workflow/workflow.go:290-303
+            // @ v1.32.0).
+            let record = if was_buffered(id) { tracked } else { !tracked };
             if record {
                 transition
                     .next_state
@@ -182,17 +185,15 @@ fn record_transition(previous: &LoadedRun, transition: &mut Transition, enabled:
             }
         }
     }
-    if enabled {
-        for event in &transition.next_state.buffered_events {
-            if let Some(id) = signal_request_id(&event.kind)
-                && !was_buffered(id)
-                && !has_backlink(&transition.next_state, id)
-            {
-                transition
-                    .next_state
-                    .request_id_infos
-                    .insert(id.to_owned(), signal_info(0, true));
-            }
+    for event in &transition.next_state.buffered_events {
+        if let Some(id) = signal_request_id(&event.kind)
+            && !was_buffered(id)
+            && !has_backlink(&transition.next_state, id)
+        {
+            transition
+                .next_state
+                .request_id_infos
+                .insert(id.to_owned(), signal_info(0, true));
         }
     }
 }

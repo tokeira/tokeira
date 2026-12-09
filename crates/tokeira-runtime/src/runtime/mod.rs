@@ -555,6 +555,11 @@ pub struct MultiOperationResult {
     pub first_execution_run_id: RunId,
     /// Whether the start leg created a new run (false on attach/dedup/replay).
     pub started: bool,
+    /// The update had already completed on the run when the request arrived:
+    /// neither leg changed anything, and `update` is the stored outcome. The
+    /// edge answers this case without links
+    /// (`service/history/api/multioperation/api.go:193-205 @ v1.32.0`).
+    pub update_already_completed: bool,
     /// Execution status reported on the start response.
     pub execution_status: ExecutionStatus,
     /// The update leg's lifecycle snapshot (stage + outcome).

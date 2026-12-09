@@ -254,10 +254,27 @@ async fn build_grpc(store: Arc<InMemoryStore>) -> WorkflowServiceGrpc {
     build_grpc_with_namespaces(store, vec![ResolvedNamespace::default()]).await
 }
 
+/// Pause runs behind `frontend.WorkflowPauseEnabled`, off in a stock server;
+/// fixtures that exercise pause itself turn it on, as the corpus does.
+async fn build_grpc_with_workflow_pause(store: Arc<InMemoryStore>) -> WorkflowServiceGrpc {
+    WorkflowServiceGrpc::new(
+        build_service_with_namespaces(store, vec![ResolvedNamespace::default()])
+            .await
+            .with_workflow_pause_gate(true),
+    )
+}
+
 async fn build_grpc_with_namespaces(
     store: Arc<InMemoryStore>,
     namespaces_to_seed: Vec<ResolvedNamespace>,
 ) -> WorkflowServiceGrpc {
+    WorkflowServiceGrpc::new(build_service_with_namespaces(store, namespaces_to_seed).await)
+}
+
+async fn build_service_with_namespaces(
+    store: Arc<InMemoryStore>,
+    namespaces_to_seed: Vec<ResolvedNamespace>,
+) -> WorkflowService {
     let ns_id = tokeira_types::DEFAULT_NAMESPACE_ID;
     let worker_deployments: Arc<dyn WorkerDeploymentRepository> = store.clone();
     let runtime = Arc::new(
@@ -285,7 +302,7 @@ async fn build_grpc_with_namespaces(
     let visibility = Arc::new(EmptyVisibilityApi);
     let long_polls = LongPollGate::new(LongPollConfig::default());
 
-    let service = WorkflowService::new(
+    WorkflowService::new(
         runtime_adapter.clone(),
         resolver,
         visibility,
@@ -299,9 +316,7 @@ async fn build_grpc_with_namespaces(
         long_polls,
         router,
     )
-    .with_worker_deployment_runtime(runtime_adapter);
-
-    WorkflowServiceGrpc::new(service)
+    .with_worker_deployment_runtime(runtime_adapter)
 }
 
 #[tokio::test]
@@ -1420,7 +1435,7 @@ async fn register_namespace_name_rule_matches_v1_31_0() {
 #[tokio::test]
 async fn pause_and_unpause_workflow_via_grpc() {
     let store = Arc::new(InMemoryStore::default());
-    let grpc = build_grpc(store.clone()).await;
+    let grpc = build_grpc_with_workflow_pause(store.clone()).await;
 
     grpc.start_workflow_execution(Request::new(
         workflowservice::StartWorkflowExecutionRequest {
@@ -1534,7 +1549,7 @@ async fn pause_and_unpause_workflow_via_grpc() {
 #[tokio::test]
 async fn pause_idempotency_and_conflict_via_grpc() {
     let store = Arc::new(InMemoryStore::default());
-    let grpc = build_grpc(store.clone()).await;
+    let grpc = build_grpc_with_workflow_pause(store.clone()).await;
 
     grpc.start_workflow_execution(Request::new(
         workflowservice::StartWorkflowExecutionRequest {
@@ -1586,7 +1601,7 @@ async fn pause_idempotency_and_conflict_via_grpc() {
 #[tokio::test]
 async fn unpause_non_paused_returns_failed_precondition() {
     let store = Arc::new(InMemoryStore::default());
-    let grpc = build_grpc(store.clone()).await;
+    let grpc = build_grpc_with_workflow_pause(store.clone()).await;
 
     grpc.start_workflow_execution(Request::new(
         workflowservice::StartWorkflowExecutionRequest {
@@ -1622,42 +1637,165 @@ async fn unpause_non_paused_returns_failed_precondition() {
     assert_eq!(err.code(), Code::FailedPrecondition);
 }
 
-/// Pause/unpause with a missing workflow ID returns
-/// INVALID_ARGUMENT before any routing occurs.
+/// Pause and unpause with no workflow id fail as `1.32.0`'s workflow lease
+/// fails them, after the field lengths
+/// (`service/history/workflow/cache/cache.go:188-190, 442-449 @ v1.32.0`); the
+/// gate comes before both
+/// (`pause_is_refused_before_validation_while_the_gate_is_off`).
 #[tokio::test]
 async fn pause_unpause_missing_workflow_id_returns_invalid_argument() {
-    let store = Arc::new(InMemoryStore::default());
-    let grpc = build_grpc(store).await;
+    let grpc = build_grpc_with_workflow_pause(Arc::new(InMemoryStore::default())).await;
+    let message = "Can't load workflow execution.  WorkflowId not set.";
 
-    let pause_err = grpc
+    let err = grpc
+        .pause_workflow_execution(Request::new(pause_request("", 8, 8, 8)))
+        .await
+        .expect_err("missing workflow id should fail");
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert_eq!(err.message(), message);
+
+    let err = grpc
+        .unpause_workflow_execution(Request::new(unpause_request("", 8, 8, 8)))
+        .await
+        .expect_err("missing workflow id should fail");
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert_eq!(err.message(), message);
+
+    let err = grpc
+        .pause_workflow_execution(Request::new(pause_request("", 8, 1001, 8)))
+        .await
+        .expect_err("an over-long request id is refused first");
+    assert_eq!(err.message(), "request id is too long.");
+
+    let err = grpc
+        .unpause_workflow_execution(Request::new(unpause_request("", 8, 1001, 8)))
+        .await
+        .expect_err("an over-long request id is refused first");
+    assert_eq!(err.message(), "request id is too long.");
+}
+
+fn pause_request(
+    workflow_id: &str,
+    reason: usize,
+    request_id: usize,
+    identity: usize,
+) -> workflowservice::PauseWorkflowExecutionRequest {
+    workflowservice::PauseWorkflowExecutionRequest {
+        namespace: "default".to_string(),
+        workflow_id: workflow_id.to_string(),
+        run_id: String::new(),
+        identity: "i".repeat(identity),
+        reason: "r".repeat(reason),
+        request_id: "q".repeat(request_id),
+    }
+}
+
+fn unpause_request(
+    workflow_id: &str,
+    reason: usize,
+    request_id: usize,
+    identity: usize,
+) -> workflowservice::UnpauseWorkflowExecutionRequest {
+    workflowservice::UnpauseWorkflowExecutionRequest {
+        namespace: "default".to_string(),
+        workflow_id: workflow_id.to_string(),
+        run_id: String::new(),
+        identity: "i".repeat(identity),
+        reason: "r".repeat(reason),
+        request_id: "q".repeat(request_id),
+    }
+}
+
+/// A stock server refuses pause before looking at the request or the
+/// workflow, and leaves unpause ungated
+/// (`service/frontend/workflow_handler.go:7547-7603 @ v1.32.0`).
+#[tokio::test]
+async fn pause_is_refused_before_validation_while_the_gate_is_off() {
+    let grpc = build_grpc(Arc::new(InMemoryStore::default())).await;
+
+    for request in [
+        pause_request("missing-wf", 8, 8, 8),
+        pause_request("", 2000, 2000, 2000),
+    ] {
+        let err = grpc
+            .pause_workflow_execution(Request::new(request))
+            .await
+            .expect_err("the stock gate refuses pause");
+        assert_eq!(err.code(), Code::Unimplemented);
+        assert_eq!(
+            err.message(),
+            "workflow pause is not enabled for namespace: default"
+        );
+    }
+
+    let err = grpc
+        .unpause_workflow_execution(Request::new(unpause_request("missing-wf", 8, 8, 8)))
+        .await
+        .expect_err("unpause reaches the missing workflow");
+    assert_eq!(err.code(), Code::NotFound);
+}
+
+/// An unknown namespace is refused by the interceptor chain, before the pause
+/// gate is consulted
+/// (`common/rpc/interceptor/namespace_validator.go:202-211, 315-320 @ v1.32.0`).
+#[tokio::test]
+async fn pause_refuses_an_unknown_namespace_before_the_gate() {
+    let grpc = build_grpc(Arc::new(InMemoryStore::default())).await;
+    let err = grpc
         .pause_workflow_execution(Request::new(
             workflowservice::PauseWorkflowExecutionRequest {
-                namespace: "default".to_string(),
-                workflow_id: String::new(),
-                run_id: String::new(),
-                identity: "operator".to_string(),
-                reason: String::new(),
-                request_id: "req-x".to_string(),
+                namespace: "missing-ns".to_string(),
+                ..pause_request("missing-wf", 8, 8, 8)
             },
         ))
         .await
-        .expect_err("missing workflow id should fail");
-    assert_eq!(pause_err.code(), Code::InvalidArgument);
+        .expect_err("the unknown namespace is refused");
+    assert_eq!(err.code(), Code::NotFound);
+    assert_eq!(err.message(), "Namespace missing-ns is not found.");
+}
 
-    let unpause_err = grpc
-        .unpause_workflow_execution(Request::new(
-            workflowservice::UnpauseWorkflowExecutionRequest {
-                namespace: "default".to_string(),
-                workflow_id: String::new(),
-                run_id: String::new(),
-                identity: "operator".to_string(),
-                reason: String::new(),
-                request_id: "req-y".to_string(),
-            },
-        ))
+/// Field lengths are checked in the order reason, request id, identity, and
+/// before the workflow resolves: the corpus sends them for a workflow that
+/// does not exist (`tests/pause_workflow_execution_test.go:1075-1205 @ v1.32.0`).
+#[tokio::test]
+async fn pause_and_unpause_check_lengths_in_order_before_resolving_the_workflow() {
+    let grpc = build_grpc_with_workflow_pause(Arc::new(InMemoryStore::default())).await;
+    let cases = [
+        ((2000, 2000, 2000), "reason is too long."),
+        ((1000, 1001, 2000), "request id is too long."),
+        ((0, 1000, 1001), "identity is too long."),
+    ];
+    for ((reason, request_id, identity), message) in cases {
+        let err = grpc
+            .pause_workflow_execution(Request::new(pause_request(
+                "missing-wf",
+                reason,
+                request_id,
+                identity,
+            )))
+            .await
+            .expect_err("an over-long pause field is rejected");
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert_eq!(err.message(), message);
+
+        let err = grpc
+            .unpause_workflow_execution(Request::new(unpause_request(
+                "missing-wf",
+                reason,
+                request_id,
+                identity,
+            )))
+            .await
+            .expect_err("an over-long unpause field is rejected");
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert_eq!(err.message(), message);
+    }
+
+    let err = grpc
+        .pause_workflow_execution(Request::new(pause_request("missing-wf", 1000, 1000, 1000)))
         .await
-        .expect_err("missing workflow id should fail");
-    assert_eq!(unpause_err.code(), Code::InvalidArgument);
+        .expect_err("fields at the limit reach the missing workflow");
+    assert_eq!(err.code(), Code::NotFound);
 }
 
 /// Querying a paused workflow returns a query rejection carrying
@@ -1665,7 +1803,7 @@ async fn pause_unpause_missing_workflow_id_returns_invalid_argument() {
 #[tokio::test]
 async fn query_paused_workflow_returns_rejection_via_grpc() {
     let store = Arc::new(InMemoryStore::default());
-    let grpc = build_grpc(store.clone()).await;
+    let grpc = build_grpc_with_workflow_pause(store.clone()).await;
 
     grpc.start_workflow_execution(Request::new(
         workflowservice::StartWorkflowExecutionRequest {

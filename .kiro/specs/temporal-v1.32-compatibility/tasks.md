@@ -99,7 +99,9 @@ reviews each PR against Target_Release before the integration seat merges. Delta
   - [x] 2.2 Pin gate compares against `v{TEMPORAL_SERVER_TARGET}`; messages name the
     constant.
     - _Requirements: 7.6_
-  - [x] 2.3 Confirm the `BumpTrailer` probe ignores the target constant; add a probe test.
+  - [x] 2.3 Confirm the `bumpTrailer` check of the `ci` Dagger module reads
+    `TEMPORAL_SERVER_COMPAT` alone (`.dagger/modules/ci/history.dang:13-14, 143-160`),
+    so a change to the target constant needs no trailer.
     - _Requirements: 8.4_
   - [x] 2.4 Property test: Property 2 — target pin never trails the claim
     - Tag: `// Feature: temporal-v1.32-compatibility, Property 2: target pin never trails the claim`
@@ -243,8 +245,8 @@ reviews each PR against Target_Release before the integration seat merges. Delta
     - _Requirements: 11.6_
   - [ ] 7.6 Re-target the Ledger and the tracker header (123 RPCs at `v1.63.5`).
     - _Requirements: 11.5_
-  - [ ] 7.7 Checkpoint: monotonicity probes and Property 2 (target equals claim) green;
-    bar green.
+  - [ ] 7.7 Checkpoint: the `ci` Dagger module's monotonicity and `bumpTrailer` checks
+    and Property 2 (target equals claim) green; bar green.
     - _Requirements: 11.7, 8.5_
 
 ## Task Dependency Graph

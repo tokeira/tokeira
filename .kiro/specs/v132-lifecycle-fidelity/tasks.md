@@ -21,10 +21,11 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       reference model = event 1 of the resolved run.
     - Tag: `// Feature: v132-lifecycle-fidelity, Property 1: chain head propagates to every start-path outcome`
     - _Requirements: 1.1–1.6_
-  - [x] 1.4 Continue-as-new backoff field
-    - `WorkflowCommand::ContinueAsNew.backoff_start_interval` (serde default, last);
-      edge fills it; kernel preserves it in the close event; runtime calls the pure
-      `continue_as_new_min_backoff` helper when constructing the successor delay.
+  - [x] 1.4 Continue-as-new backoff envelope
+    - `WorkflowCommand::ContinueAsNewWithBackoff` wraps `ContinueAsNew` when the
+      command carries a backoff; edge sends it; kernel preserves the backoff in the
+      close event; runtime calls the pure `continue_as_new_successor_backoff` when
+      constructing the successor delay.
     - _Requirements: 2.1, 2.2, 2.3, 2.4_
   - [x] 1.5 Property test: Property 2 — continue-as-new backoff arithmetic
     - Tag: `// Feature: v132-lifecycle-fidelity, Property 2: continue-as-new backoff arithmetic`
@@ -33,15 +34,16 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - Distinct-update counter per run against the `history.maxTotalUpdates` consult
       site; exact message; retried requests do not count; multi-operation error shape.
     - _Requirements: 3.1, 3.2, 3.6_
-  - [x] 1.7 Update-with-start retry-once and running-workflow leg
+  - [x] 1.7 Update-with-start retry-once and start legs
     - Re-execute once on a closing abort with no started run; `ABORTED` on the second;
-      running leg `started = false`, `status = RUNNING`, Started_Event_Ref_Link.
-    - _Requirements: 3.3, 3.4, 3.5_
+      running leg `started = false`, `status = RUNNING`, Started_Event_Ref_Link, no
+      chain head; an already-completed update answered unchanged with no links.
+    - _Requirements: 1.8, 3.3, 3.4, 3.5, 3.7_
   - [x] 1.8 Property tests: Property 3, Property 4, Property 5
     - Tags: `// Feature: v132-lifecycle-fidelity, Property 3: total-updates limit at admission`,
       `… Property 4: update-with-start re-executes once on a closing abort`,
       `… Property 5: running-workflow start leg`
-    - _Requirements: 3.1–3.6_
+    - _Requirements: 1.8, 3.1–3.7_
   - [x] 1.9 Link constructors and response links
     - `started_event_ref_link`, `request_id_ref_link`; update response link by
       outcome; signal and signal-with-start links; query link stays unset.
@@ -50,7 +52,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - Start, signal, cancel-requested, terminated events carry the request's `links`.
     - _Requirements: 5.4_
   - [x] 1.11 Signal request-id infos behind the backlinks override
-    - Runtime records signal request ids (buffered → event id) when
+    - Runtime records signal request ids (buffered → event id at a flush) only while
       `history.enableCHASMSignalBacklinks` is on; reset rebuilds them; the bridge
       wires the key; ledger amended (task 5.2).
     - _Requirements: 5.5, 5.6, 5.7_
@@ -60,55 +62,43 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - _Requirements: 4.1, 4.2, 5.1–5.7_
   - [x] 1.13 Nil-map omission and predicate alignment
     - `is_temporal_nil_payload` per `isNilPayload`; `None` for empty filtered maps on
-      start, continue-as-new, child-start events and describe.
-    - _Requirements: 6.1, 6.2, 6.3, 6.4, 6.5_
+      the start, continue-as-new and child-start events; describe always carries
+      both messages with nil entries dropped.
+    - _Requirements: 6.1, 6.2, 6.3, 6.4, 6.5, 6.6_
   - [x] 1.14 Property test: Property 10 — nil-map omission
     - Tag: `… Property 10: nil-map omission`
-    - _Requirements: 6.1–6.5_
+    - _Requirements: 6.1–6.6_
   - [x] 1.15 Update callbacks precondition
-    - Exact `INVALID_ARGUMENT` message; callbacks otherwise ignored; reassign the SDK
-      dedup leaf to D5 in the findings owner table.
-    - _Requirements: 7.1, 7.2, 7.3_
+    - Exact `INVALID_ARGUMENT` message as the update's last check; callbacks otherwise
+      ignored; reassign the SDK dedup leaf to D5 in the findings owner table.
+    - _Requirements: 7.1, 7.2, 7.3, 7.4_
   - [x] 1.16 Eager dispatch guards
     - Remove the per-response cap; paused-workflow and versioned-routing guards;
       retry policy on the inline task.
     - _Requirements: 8.1, 8.2, 8.3_
   - [x] 1.17 Status truncation
-    - UTF-8-safe truncation at 4000 bytes with the `"... <truncated>"` suffix.
+    - UTF-8-safe truncation at 4000 bytes with the `"... <truncated>"` suffix, in
+      `grpc-message` and in the status `grpc-status-details-bin` carries.
     - _Requirements: 9.1, 9.2_
   - [x] 1.18 Property tests: Property 11, Property 12, Property 20
     - Tags: `… Property 11: callback precondition`, `… Property 12: status message truncation`,
       `… Property 20: eager dispatch guards`
-    - _Requirements: 7.1, 7.2, 9.1, 9.2, 8.1–8.3_
+    - _Requirements: 7.1, 7.2, 7.4, 9.1, 9.2, 8.1–8.3_
   - [x] 1.19 Checkpoint: bar green; corpus `TestWorkflowTestSuite`,
     `TestContinueAsNewTestSuite`, `TestUpdateWithStartSuite`,
     `TestUpdateWorkflowSdkSuite` (minus the D5 leaf), `TestNilSearchAttributeSuite`,
     and the D6 leaves of `TestLinksTestSuite` clean three times; Ledger rows updated.
     - _Requirements: 18.4_
 
-- [ ] 2. Phase B — workflow pause
-  - [ ] 2.1 Gate and validation order
-    - `WorkflowPausePolicy` (default `false`) consulted first by pause; bridge wires
-      `frontend.WorkflowPauseEnabled`; length checks in the documented order for pause
-      and unpause before resolution.
+- [x] 2. Phase B — workflow pause gate and validation order
+  - [x] 2.1 Gate and validation order
+    - Pause gate (production `false`) consulted first by pause, after the interceptor
+      chain; bridge wires `frontend.WorkflowPauseEnabled`; length checks in the
+      documented order for pause and unpause before the workflow resolves.
     - _Requirements: 10.1, 10.2, 10.3, 10.4_
-  - [ ] 2.2 Property test: Property 13 — pause gate and validation order
+  - [x] 2.2 Property test: Property 13 — pause gate and validation order
     - Tag: `… Property 13: pause gate and validation order`
     - _Requirements: 10.1–10.4_
-  - [ ] 2.3 `TemporalPauseInfo` on describe
-    - Shared `pause_info_entries`; describe merges system attributes over user
-      attributes; removal on unpause.
-    - _Requirements: 11.1, 11.2_
-  - [ ] 2.4 Property test: Property 14 — pause search-attribute lifecycle
-    - Tag: `… Property 14: pause search-attribute lifecycle`
-    - _Requirements: 11.1, 11.2_
-  - [ ] 2.5 Drive `TestPauseWorkflowExecutionSuite` to green
-    - Diagnose the describe timeouts and the no-scheduled-task-between-events rule
-      against `1.32.0` before each fix; record every finding in this file's Notes.
-    - _Requirements: 11.3, 11.4, 11.5_
-  - [ ] 2.6 Checkpoint: bar green; the pause suite clean three times with the override
-    on and the stock rejection verified with it off; Ledger row added.
-    - _Requirements: 18.4_
 
 - [ ] 3. Phase C — schedules
   - [ ] 3.1 Manual actions and paused reconciliation
@@ -139,10 +129,10 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   - [ ] 3.8 Property test: Property 18 — schedule describe resolution
     - Tag: `… Property 18: schedule describe resolution`
     - _Requirements: 15.1, 15.3, 15.4_
-  - [ ] 3.9 Checkpoint: bar green; `TestScheduleV1`, `TestScheduleCHASM`, the two
-    pause-interaction suites (with the pause override on), `TestScheduleCountsVisibility`,
-    `TestScheduleNextActionTimeVisibility`, `TestScheduleManyCalendars`,
-    `TestScheduleFarFutureActionTimes` clean or classified three times; Ledger rows.
+  - [ ] 3.9 Checkpoint: bar green; `TestScheduleV1`, `TestScheduleCHASM`,
+    `TestScheduleCountsVisibility`, `TestScheduleNextActionTimeVisibility`,
+    `TestScheduleManyCalendars`, `TestScheduleFarFutureActionTimes` clean or classified
+    three times; Ledger rows.
     - _Requirements: 18.4_
 
 - [ ] 4. Phase D — reset
@@ -162,9 +152,10 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - _Requirements: 18.4_
 
 - [ ] 5. Phase E — registry, ledger, kept-clean suites
-  - [ ] 5.1 Registry skip for the in-process metric leaf, with the cited reason
-    - _Requirements: 18.1_
-  - [ ] 5.2 Ledger amendments: `frontend.WorkflowPauseEnabled` and
+  - [ ] 5.1 Registry skips, each with its cited reason: the in-process metric leaf,
+    and the pause tests outside this campaign
+    - _Requirements: 18.1, 11.3_
+  - [x] 5.2 Ledger amendments: `frontend.WorkflowPauseEnabled` and
     `history.enableCHASMSignalBacklinks` to conformance-only overrides, `Wired`,
     D6 owner, `v1.32.0` evidence; `check-temporal` clean.
     - _Requirements: 18.2_
@@ -188,24 +179,26 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "1.11": ["1.9"], "1.12": ["1.10", "1.11"], "1.13": [], "1.14": ["1.13"],
   "1.15": [], "1.16": [], "1.17": [], "1.18": ["1.15", "1.16", "1.17"],
   "1.19": ["1.3", "1.5", "1.8", "1.12", "1.14", "1.18"],
-  "2.1": ["1.19"], "2.2": ["2.1"], "2.3": ["2.1"], "2.4": ["2.3"], "2.5": ["2.3"], "2.6": ["2.2", "2.4", "2.5"],
+  "2.1": ["1.19"], "2.2": ["2.1"],
   "3.1": ["1.19"], "3.2": ["3.1"], "3.3": ["5.3"], "3.4": ["3.3"], "3.5": [], "3.6": ["3.5"],
-  "3.7": ["2.6"], "3.8": ["3.7"], "3.9": ["3.2", "3.4", "3.6", "3.8"],
+  "3.7": ["1.19"], "3.8": ["3.7"], "3.9": ["3.2", "3.4", "3.6", "3.8"],
   "4.1": ["1.19"], "4.2": ["4.1"], "4.3": ["4.1"], "4.4": ["4.2"], "4.5": ["4.3", "4.4"],
-  "5.1": [], "5.2": ["1.11", "2.1"], "5.3": [], "5.4": ["1.19"], "5.5": ["2.6", "3.9", "4.5", "5.1", "5.2", "5.4"]
+  "5.1": [], "5.2": ["1.11", "2.1"], "5.3": [], "5.4": ["1.19"], "5.5": ["2.2", "3.9", "4.5", "5.1", "5.2", "5.4"]
 }
 ```
 
 ## Notes
 
 - Slices: Phase A = tasks 1.x; Phase B = 2.x; Phase C = 3.x plus 5.3; Phase D+E =
-  4.x plus 5.1, 5.2, 5.4, 5.5. Phase A carries the only kernel change (1.4).
-- Task 3.7's successor tracking depends on the pause override (Phase B) only for the
-  pause-interaction suites; the describe fidelity itself does not.
+  4.x plus 5.1, 5.2, 5.4, 5.5. The kernel changes only for the continue-as-new
+  backoff (the envelope in Phase A, task 1.4, and the pure lifetime function a Phase B
+  review correction adds beside it) and for the update callback check that a Phase B
+  review correction places after the update limits.
+- Task 3.7 does not depend on Phase B: the schedule pause-interaction suites, the
+  only ones that needed the pause override, are outside this campaign
+  (Requirement 11).
 - The `TestHTTPAPIHeaders` leaf is not a D6 defect; it is re-verified at the claim
   flip by the umbrella spec.
-- Diagnoses recorded during task 2.5 belong here, each with a `path:line @ v1.32.0`
-  citation, before the corresponding fix lands.
 
 ### Phase A validation and review checkpoint — 2026-09-15
 
@@ -252,3 +245,149 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   snapshot boundary, alongside admitted/pending ids. This preserves correctness
   after legacy completions and cold replay without a second kernel state change;
   the tradeoff is a history scan for each new update id.
+
+### Phase B gate and review corrections — 2026-12-08
+
+- Describe keeps `memo` and `search_attributes`. `1.32.0` sets both messages on
+  every `DescribeWorkflowExecution` response
+  (`service/history/api/describeworkflow/api.go:254-259 @ v1.32.0`); only the
+  start, continue-as-new and child-start events omit an all-nil map. Clients read
+  the describe maps without a presence check: the corpus at
+  `tests/advanced_visibility_test.go:2715` and the Go SDK at
+  `internal/internal_workflow_client.go:2679` (`go.temporal.io/sdk` v1.44.0, reached
+  from `TestWFTFailureReportedProblemsTestSuite`) both panicked on an absent
+  message. Requirement 6.4 now covers history events only, Requirement 6.6 states
+  the describe rule, and Property 10 checks both shapes.
+- Tasks 2.1 and 2.2 are complete. `crates/tokeira-edge/src/workflow_pause.rs` admits
+  pause and unpause, Property 13 runs 256 cases against a reference model of the
+  order, and two gRPC tests cover the stock rejection and the length order against
+  a workflow that does not exist. `1.32.0` validates the namespace in its interceptor
+  chain before the pause handler checks the gate, and checks the pause field lengths
+  in history after that (`common/rpc/interceptor/namespace_validator.go:202-219`,
+  `service/frontend/workflow_handler.go:7547-7556`,
+  `service/history/api/pauseworkflow/api.go:23-36 @ v1.32.0`). B1, Requirements 10.1
+  and 10.3, the Data Models row and the Error Handling rows state that order and
+  the edge consult site; the Non-goals exclude a `tokeira-config` setting.
+- Task 5.2 lands with 2.1. The bridge and the ledger must agree on every `Wired` key
+  (`validate_conformance`, `crates/tokeira-compatibility/src/configuration.rs`), so
+  `frontend.WorkflowPauseEnabled` became a conformance-only override owned by this
+  spec in the same change; the backlinks row was already in place from Phase A.
+  `check-temporal` is clean.
+- Continue-as-new lifetime (review correction). `1.32.0` measures the closing run's
+  lifetime from its execution time once that has passed and from its start while the
+  execution time is still ahead, never negative
+  (`service/history/workflow/mutable_state_impl.go:2872-2879 @ v1.32.0`). The
+  runtime measured only from the execution time, so a run closing before its delayed
+  first task held its successor for the whole minimum interval. The kernel's pure
+  `continue_as_new_lifetime` and `continue_as_new_successor_backoff` now carry the
+  rule for the continue-as-new, retry and cron successors; Property 2 covers the
+  fallback and a runtime unit test covers the retry and cron successors.
+- The continue-as-new text in both documents states the envelope as built
+  (`WorkflowCommand::ContinueAsNewWithBackoff`, task 1.4) in place of the field the
+  first draft planned.
+- A7 names where the eager guards live as built (task 1.16): the kernel's completion
+  transition applies the versioning guard and `start_completion_activity` the pause
+  guard (`workflow_task_completed_handler.go:528-550 @ v1.32.0`).
+- Update-with-start start legs (review correction to tasks 1.7 and 1.8). `1.32.0`'s
+  history service names a chain head only on the start of a new run; a leg that
+  applied the update to the running run carries the start link and an empty
+  `first_execution_run_id`, and a request whose update had already completed gets
+  the stored outcome with no link on either leg
+  (`service/history/api/multioperation/api.go:189-205, 333-339 @ v1.32.0`). The
+  runtime result says which way the leg resolved (`update_already_completed`), and
+  the edge translation builds each leg's shape. Requirement 1.2 now names
+  `StartWorkflowExecution`, Requirement 1.8 and 3.7 are new, 3.5 adds the empty
+  chain head, and Properties 1 and 5 state the split. Property 5 covers all three
+  legs; a runtime test answers an already-completed update without a change.
+- Status truncation reaches the details (review correction to task 1.17). `1.32.0`
+  truncates the message of the status proto that also carries the details
+  (`common/rpc/interceptor/service_error_interceptor.go:54-63 @ v1.32.0`), so the
+  `google.rpc.Status` in `grpc-status-details-bin` carries the truncated message
+  too. `StatusMessageLimit` rewrites that embedded message and leaves the code and
+  every detail as they were; details that are not exactly a status pass through.
+  Requirement 9.2, A8 and Property 12 state it, and Property 12 checks the
+  embedded status.
+- Update callbacks refused last (review correction to tasks 1.15 and 1.18). `1.32.0`
+  refuses callbacks without a request id as the last of a new update's request
+  checks, after the update limits, and when attaching to an update the running
+  workflow already knows (`service/history/workflow/update/update.go:320-334,
+  384-395`, `validation.go:47-69 @ v1.32.0`); the edge refused them before any of
+  that. The edge now carries the fact, the kernel refuses a new id after
+  `check_update_admission`, and the runtime refuses a known id on a running workflow
+  after its refusals. Update-with-start refuses on every leg but an already completed
+  update, and on a leg that does not attach before conflict resolution acts
+  (`service/history/api/startworkflow/api.go:254-271 @ v1.32.0`). Requirement 7.1
+  states the order and 7.4 the update-with-start legs; A6, Property 11 and the Error
+  Handling row follow. Property 11 runs at the kernel against the limits, at the
+  runtime against the refusals and limits, and at the edge on the translation and
+  both status shapes.
+- Backlink flush gating (review correction to tasks 1.11 and 1.12). `1.32.0` resolves
+  a buffered signal backlink at a flush only while the override is on:
+  `updatePendingEventIDs` reaches the backlinks only behind
+  `ChasmSignalBacklinksEnabled`, and describe reports them as they stand
+  (`service/history/workflow/mutable_state_impl.go:8621-8643`,
+  `service/history/api/describeworkflow/api.go:295-307 @ v1.32.0`). A reset's close
+  resolved them with the override off; with it off, `signal_backlinks` now records
+  and resolves nothing at any flush. Requirements 5.5 and 5.7, the design's
+  request-id paragraph and Property 9 state it. Property 9's tests cover a workflow
+  task's flush and a reset, with the override on or off when the signal is buffered
+  and when it is flushed.
+- Pause scope (amendment to Phase B, Requirement 11 and Property 14). This campaign's
+  claim for workflow pause is the stock refusal and the validation order, tasks
+  2.1–2.2. Production keeps `frontend.WorkflowPauseEnabled` off, as `1.31.0` and
+  `1.32.0` do by default (`common/dynamicconfig/constants.go:3634-3638 @ v1.32.0`);
+  only the conformance harness can turn it on, and pause is refused while it is off.
+  `1.32.0`'s further pause behaviour stays outside the claim: the 17 tests that
+  `tests/pause_workflow_execution_test.go` has at `1.32.0` beyond the 7 it has at
+  `1.31.0`, and `TestScheduleV1WorkflowPauseInteraction` and
+  `TestScheduleCHASMWorkflowPauseInteraction`, which exist only at `1.32.0`. They are
+  Registry_Skips through task 5.1. Of the 7 tests the suite shares with `1.31.0`,
+  the two validation tests check tasks 2.1–2.2, and the paused path the other five
+  exercise is fixed outside this campaign. Tasks 2.3–2.6 are withdrawn, the two
+  schedule suites leave task 3.9, Requirement 11 states the boundary, Property 14 is
+  unused, and B2 says what Phase B leaves out.
+
+### Phase B review follow-up — 2026-12-09
+
+- Callbacks attached to a known update stay with D5 (Requirement 7.5, A6). In stock
+  configuration `1.32.0` attaches callbacks that carry a request id to an update it
+  has sent or accepted, and records each request in a `WorkflowExecutionOptionsUpdated`
+  event; only registration is gated
+  (`service/history/workflow/update/update.go:384-499`,
+  `service/history/workflow/mutable_state_impl.go:3355-3372 @ v1.32.0`). Tokeira
+  writes no such event, and the `accepted_request` of its accepted event keeps no
+  `request_id`, `completion_callbacks` or `links`. D6 builds neither.
+- Pause and unpause with no workflow id get the refusal of `1.32.0`'s workflow
+  lease, `INVALID_ARGUMENT` `"Can't load workflow execution.  WorkflowId not set."`,
+  after the gate and the lengths (`service/history/workflow/cache/cache.go:188-190,
+  442-449 @ v1.32.0`). Requirement 10.5, B1 and an Error Handling row state it. The
+  gRPC test checks the message and that an over-long field is refused first; a second
+  gRPC test checks that an unknown namespace is refused before the gate.
+- `StatusMessageLimit` rewrites the details only when they are exactly a status, as A8
+  states: bytes that decode as one but re-encode differently hold fields the mirror
+  does not declare, and pass through unchanged, since `1.32.0` keeps every field but
+  the message (`service_error_interceptor.go:54-63 @ v1.32.0`). A unit test sends such
+  bytes; another checks that Tokeira's own statuses still carry the truncated message.
+- Property 11 at the kernel ranges over the total update limit too, so the kernel
+  checks that every update limit, in flight, total and payload, comes before the
+  callback refusal (`service/history/workflow/update/registry.go:226-236, 391-453
+  @ v1.32.0`).
+- The update-with-start comment in `execute_multi_operation_once` describes what the
+  runtime does for a known update that has not completed on a closed run: it waits on
+  that run, where `1.31.0` and `1.32.0` start a new run and apply the update to it
+  (`service/history/api/multioperation/api.go:193-205, 225-232 @ v1.32.0`). The
+  divergence is the same on the `1.31.0` baseline, which owns it. The callback refusal
+  matches on both paths.
+- Citations. Requirements 1.1 and 1.8, the contract table and A3 cite the new-start
+  response at `startworkflow/api.go:226-232` beside the terminate-then-start response
+  at `:543-549`, and the contract table names `:817` as `generateResponse`'s non-eager
+  return beside its eager one at `:846`. Requirements 10.1 and 10.2 cite
+  `tests/pause_workflow_execution_test.go:1129-1145, 1152-1205` and the unpause checks
+  at `workflow_handler.go:7581-7590, 7592-7595`. The `frontend.WorkflowPauseEnabled`
+  declarations are `constants.go:3634-3638 @ v1.32.0` and `:3229-3233 @ v1.31.0`.
+  Requirement 15.5 cites the scheduler's chain following and the schedule tests that
+  stay in the claim. The phase list names both phases that change the kernel, and the
+  `TemporalPauseInfo` row takes no D6 change, per Requirement 11.
+- In the umbrella spec, workflow-task-failed cause 39 is a `No-op` row, never emitted
+  while pause is off, and the pin, trailer-check and checkpoint lines name the pins at
+  `pinned.rs:18, 20, 26` and the `bumpTrailer` check of the Dagger `ci` module.

@@ -112,21 +112,31 @@ proptest! {
     }
 
     // Feature: v132-lifecycle-fidelity, Property 5: running-workflow start leg
-    // Resolved runtime outcomes retain the running leg and event 1 link
-    // (service/history/api/multioperation/api.go:334-339; service/history/api/link_util.go:12-31 @ v1.32.0).
+    // Only a started run names the chain head; only an already-completed update drops
+    // both links (service/history/api/multioperation/api.go:193-205, 333-339;
+    // service/history/api/startworkflow/api.go:543-549 @ v1.32.0).
     #[test]
-    fn running_start_leg_keeps_lineage_and_event_reference(run in any::<u128>(), chain in any::<u128>(), namespace in "[a-z]{1,20}", workflow_id in "[a-z]{1,20}") {
+    fn start_leg_shape_follows_how_it_resolved(leg in 0u8..3, outcome in 0u8..5, run in any::<u128>(), chain in any::<u128>(), namespace in "[a-z]{1,20}", workflow_id in "[a-z]{1,20}") {
         let run = RunId(Uuid::from_u128(run));
         let chain = RunId(Uuid::from_u128(chain));
+        let (started, update_already_completed) = (leg == 0, leg == 2);
+        let status = if update_already_completed { ExecutionStatus::Completed } else { ExecutionStatus::Running };
         let response = multi_operation_response_to_proto(ExecuteMultiOperationResponse {
-            run_id: run, first_execution_run_id: chain, started: false, status: ExecutionStatus::Running,
-            update: update_response(run, &workflow_id, 0),
+            run_id: run, first_execution_run_id: chain, started, update_already_completed, status,
+            update: update_response(run, &workflow_id, outcome),
         }, &namespace, "request");
         let Some(workflowservice::execute_multi_operation_response::response::Response::StartWorkflow(start)) = response.responses[0].response.as_ref() else { panic!("start leg") };
-        prop_assert!(!start.started);
-        prop_assert_eq!(start.status, enums::WorkflowExecutionStatus::Running as i32);
+        let Some(workflowservice::execute_multi_operation_response::response::Response::UpdateWorkflow(update)) = response.responses[1].response.as_ref() else { panic!("update leg") };
+        prop_assert_eq!(start.started, started);
+        prop_assert_eq!(start.status, execution_status_to_proto(status));
         prop_assert_eq!(&start.run_id, &run.0.to_string());
-        prop_assert_eq!(&start.first_execution_run_id, &chain.0.to_string());
+        prop_assert_eq!(&start.first_execution_run_id, &if started { chain.0.to_string() } else { String::new() });
+        if update_already_completed {
+            prop_assert!(start.link.is_none());
+            prop_assert!(update.link.is_none());
+            return Ok(());
+        }
+        prop_assert_eq!(&update.link, &update_response_to_proto(update_response(run, &workflow_id, outcome), &namespace, "request").link);
         let Some(proto_common::link::Variant::WorkflowEvent(event)) = start.link.as_ref().and_then(|link| link.variant.as_ref()) else { panic!("start link") };
         prop_assert_eq!(&event.namespace, &namespace);
         prop_assert_eq!(&event.workflow_id, &workflow_id);
@@ -173,10 +183,13 @@ proptest! {
     }
 
     // Feature: v132-lifecycle-fidelity, Property 11: callback precondition
-    // Compare the complete error; accepted callback requests leave no callback
-    // registration in the edge command (service/history/workflow/update/update.go:390-395 @ v1.32.0).
+    // Translation carries whether callbacks come without a request id and
+    // otherwise translates as if there were none; the refusal it leads to is the
+    // complete INVALID_ARGUMENT, alone or as the update leg of a multi-operation
+    // (service/history/workflow/update/validation.go:47-54, update.go:384-395;
+    // service/history/api/multioperation/api.go:399-418 @ v1.32.0).
     #[test]
-    fn callbacks_require_request_id(callbacks in 0usize..5, id in "[a-z]{0,24}") {
+    fn callbacks_without_request_id_travel_to_the_runtime(callbacks in 0usize..5, id in "[a-z]{0,24}") {
         let request = workflowservice::UpdateWorkflowExecutionRequest {
             namespace: "default".into(), workflow_execution: Some(proto_common::WorkflowExecution { workflow_id: "workflow".into(), run_id: String::new() }),
             request: Some(update::Request {
@@ -185,19 +198,27 @@ proptest! {
                 input: Some(update::Input { name: "handler".into(), ..Default::default() }), ..Default::default()
             }), ..Default::default()
         };
-        let result = update_request_to_edge(request.clone());
-        if callbacks > 0 && id.is_empty() {
-            let status = crate::grpc::errors::proto_conversion_status(result.unwrap_err());
-            prop_assert_eq!(status.code(), Code::InvalidArgument);
-            prop_assert_eq!(status.message(), "invalid *update.Request: request_id is required when completion_callbacks are set");
-        } else {
-            let mut without_callbacks = request;
-            without_callbacks.request.as_mut().unwrap().completion_callbacks.clear();
-            // The measured size is the request's as received, callbacks included.
-            let accepted = result.unwrap();
-            let mut expected = update_request_to_edge(without_callbacks).unwrap();
-            expected.request_bytes = accepted.request_bytes;
-            prop_assert_eq!(accepted, expected);
-        }
+        let accepted = update_request_to_edge(request.clone()).unwrap();
+        prop_assert_eq!(accepted.callbacks_without_request_id, callbacks > 0 && id.is_empty());
+        let mut without_callbacks = request;
+        without_callbacks.request.as_mut().unwrap().completion_callbacks.clear();
+        // The measured size is the request's as received, callbacks included.
+        let mut expected = update_request_to_edge(without_callbacks).unwrap();
+        expected.request_bytes = accepted.request_bytes;
+        expected.callbacks_without_request_id = accepted.callbacks_without_request_id;
+        prop_assert_eq!(accepted, expected);
+
+        let refusal = || crate::errors::EdgeError::from(anyhow::Error::new(tokeira_runtime::UpdateCallbacksWithoutRequestId));
+        let status = Status::from(refusal());
+        prop_assert_eq!(status.code(), Code::InvalidArgument);
+        prop_assert_eq!(status.message(), tokeira_kernel::UPDATE_CALLBACKS_WITHOUT_REQUEST_ID);
+        let status = multi_operation_failure_to_status(crate::translate::MultiOperationFailure::Update {
+            started: false, error: refusal(),
+        });
+        let details = RpcStatus::decode(status.details()).unwrap();
+        let failure = errordetails_proto::MultiOperationExecutionFailure::decode(details.details[0].value.as_slice()).unwrap();
+        prop_assert_eq!(failure.statuses[0].code, Code::Aborted as i32);
+        prop_assert_eq!(failure.statuses[1].code, Code::InvalidArgument as i32);
+        prop_assert_eq!(&failure.statuses[1].message, tokeira_kernel::UPDATE_CALLBACKS_WITHOUT_REQUEST_ID);
     }
 }

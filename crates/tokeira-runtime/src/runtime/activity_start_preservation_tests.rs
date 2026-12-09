@@ -338,7 +338,7 @@ proptest! {
                 },
                 2 => { prop_assert!(before.sticky.is_some()); fixture.runtime.reset_sticky_task_queue(fixture.execution()).await.unwrap(); },
                 3 => {
-                    fixture.runtime.update_workflow(fixture.execution(), "update".into(), "handler".into(), Payloads::default(), request_context(now), Duration::seconds(1), UpdateWaitPolicy::Admitted, 0).await.unwrap();
+                    fixture.runtime.update_workflow(fixture.execution(), "update".into(), "handler".into(), Payloads::default(), request_context(now), Duration::seconds(1), UpdateWaitPolicy::Admitted, 0, false).await.unwrap();
                     let speculative = fixture.state().await;
                     prop_assert_eq!(speculative.pending_workflow_task.as_ref().unwrap().task_type, tokeira_kernel::WorkflowTaskType::Speculative);
                     let started = fixture.poll().await;

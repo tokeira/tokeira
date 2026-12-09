@@ -171,26 +171,51 @@ pub fn is_temporal_nil_payload(value: &common::Payload) -> bool {
     matches!(value.data.as_slice(), b"" | b"null" | b"[]")
 }
 
-/// Serialize a memo snapshot, omitting the message when all fields are nil.
-/// Patch serialization must retain nil values because they express deletion.
-pub fn filtered_memo_from_domain(value: &Memo) -> Option<common::Memo> {
+/// Serialize a memo snapshot with nil fields dropped. The message itself is
+/// always present, possibly with no fields: `DescribeWorkflowExecution` sets
+/// it unconditionally (`service/history/api/describeworkflow/api.go:254-256
+/// @ v1.32.0`), and SDKs read it without a presence check. Patch serialization
+/// must not use this: there a nil value expresses deletion.
+pub fn memo_without_nil_from_domain(value: &Memo) -> common::Memo {
     let mut memo = memo_from_domain(value);
     memo.fields
         .retain(|_, payload| !is_temporal_nil_payload(payload));
-    // Empty and all-nil maps both become absent (common/payload/payload.go:117-126 @ v1.32.0).
-    (!memo.fields.is_empty()).then_some(memo)
+    memo
 }
 
-/// Serialize search-attribute snapshots with nil entries and empty maps omitted.
-pub fn filtered_search_attributes_from_domain(
+/// Serialize search attributes with nil entries dropped. The message itself is
+/// always present, possibly empty, for the same describe contract as
+/// [`memo_without_nil_from_domain`] (`describeworkflow/api.go:257-259
+/// @ v1.32.0`). Dropping nil entries also covers values reconstructed from
+/// stored state outside frontend admission.
+pub fn search_attributes_without_nil_from_domain(
     value: &DomainSearchAttributes,
-) -> Option<common::SearchAttributes> {
+) -> common::SearchAttributes {
     let mut attributes = search_attributes_from_domain(value);
     attributes
         .indexed_fields
         .retain(|_, payload| !is_temporal_nil_payload(payload));
-    // This also handles nil values reconstructed from stored state, outside
-    // frontend admission (common/payload/payload.go:101-110 @ v1.32.0).
+    attributes
+}
+
+/// Serialize a memo snapshot for a history event, omitting the message when
+/// it has no non-nil field. Only the start, continue-as-new and child-start
+/// events take this shape (`FilterNilMemo`, `common/payload/payload.go:117-126`,
+/// called from `service/history/historybuilder/event_factory.go:73, 498, 872
+/// @ v1.32.0`); describe keeps the message ([`memo_without_nil_from_domain`]).
+pub fn filtered_memo_from_domain(value: &Memo) -> Option<common::Memo> {
+    let memo = memo_without_nil_from_domain(value);
+    (!memo.fields.is_empty()).then_some(memo)
+}
+
+/// Serialize search attributes for a history event, omitting the message when
+/// it has no non-nil entry: `FilterNilSearchAttributes`
+/// (`common/payload/payload.go:101-111`, called from the same three
+/// `event_factory.go` sites as [`filtered_memo_from_domain`] @ v1.32.0).
+pub fn filtered_search_attributes_from_domain(
+    value: &DomainSearchAttributes,
+) -> Option<common::SearchAttributes> {
+    let attributes = search_attributes_without_nil_from_domain(value);
     (!attributes.indexed_fields.is_empty()).then_some(attributes)
 }
 
@@ -461,5 +486,42 @@ mod tests {
         assert!(!converted.0.contains_key("nil"));
         assert!(!converted.0.contains_key("empty"));
         assert!(converted.0.contains_key("kept"));
+    }
+
+    #[test]
+    fn describe_shape_keeps_empty_messages_and_event_shape_omits_them() {
+        let all_nil_memo = Memo(BTreeMap::from([(
+            "nil".to_string(),
+            tokeira_types::Payload::new(b"null".to_vec()),
+        )]));
+        let all_nil_search = DomainSearchAttributes(BTreeMap::from([(
+            "empty".to_string(),
+            SearchAttrValue::KeywordList(Vec::new()),
+        )]));
+
+        assert!(
+            memo_without_nil_from_domain(&all_nil_memo)
+                .fields
+                .is_empty()
+        );
+        assert!(
+            search_attributes_without_nil_from_domain(&all_nil_search)
+                .indexed_fields
+                .is_empty()
+        );
+        assert_eq!(filtered_memo_from_domain(&all_nil_memo), None);
+        assert_eq!(
+            filtered_search_attributes_from_domain(&all_nil_search),
+            None
+        );
+
+        let mut mixed_memo = all_nil_memo.clone();
+        mixed_memo.0.insert(
+            "kept".to_string(),
+            tokeira_types::Payload::new(br#""value""#.to_vec()),
+        );
+        let kept = memo_without_nil_from_domain(&mixed_memo);
+        assert_eq!(kept.fields.keys().collect::<Vec<_>>(), vec!["kept"]);
+        assert_eq!(filtered_memo_from_domain(&mixed_memo), Some(kept));
     }
 }

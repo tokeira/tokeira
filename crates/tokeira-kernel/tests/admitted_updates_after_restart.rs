@@ -306,6 +306,7 @@ fn update_command(update_id: &str, limits: UpdateLimits, readmit: bool) -> Comma
         request_bytes: 0,
         in_flight_request_bytes: 0,
         readmit,
+        callbacks_without_request_id: false,
     })
 }
 

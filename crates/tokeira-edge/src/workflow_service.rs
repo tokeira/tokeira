@@ -1089,7 +1089,9 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
     ) -> Result<QueryResult>;
 
     /// `request_bytes` is the update's request, measured as the edge received
-    /// it (`signal-update-limits` criterion 2.11).
+    /// it (`signal-update-limits` criterion 2.11). `callbacks_without_request_id`
+    /// says the request carries completion callbacks and no request id, which
+    /// the runtime refuses after the update's other checks.
     #[allow(clippy::too_many_arguments)]
     async fn update_workflow(
         &self,
@@ -1101,6 +1103,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         timeout: std::time::Duration,
         wait_policy: UpdateWaitPolicy,
         request_bytes: u64,
+        callbacks_without_request_id: bool,
     ) -> Result<UpdateLifecycleSnapshot>;
 
     /// Execute the composed Update-with-Start (`ExecuteMultiOperation`,
@@ -1118,6 +1121,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         timeout: std::time::Duration,
         wait_policy: UpdateWaitPolicy,
         update_request_bytes: u64,
+        callbacks_without_request_id: bool,
     ) -> Result<MultiOperationResult> {
         let _ = (
             start,
@@ -1128,6 +1132,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
             timeout,
             wait_policy,
             update_request_bytes,
+            callbacks_without_request_id,
         );
         Err(anyhow!("execute_multi_operation is not implemented"))
     }
@@ -1443,6 +1448,11 @@ pub struct WorkflowService {
     batch_store: Arc<BatchOperationStore>,
     workflow_rules: WorkflowRuleStore,
     task_queue_rate_limiter: TaskQueueRateLimiter,
+    /// Fixture-only replacement for the workflow-pause gate. Production and
+    /// conformance builds have no such field: there the gate is
+    /// `crate::workflow_pause::workflow_pause_enabled`.
+    #[cfg(any(test, feature = "test-support"))]
+    workflow_pause_gate: Option<bool>,
 }
 
 const MAX_NEXUS_OPERATION_TOKEN_LENGTH: usize = 4096;
@@ -1986,7 +1996,26 @@ impl WorkflowService {
             batch_store,
             workflow_rules,
             task_queue_rate_limiter: TaskQueueRateLimiter::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            workflow_pause_gate: None,
         }
+    }
+
+    /// Turn the workflow-pause gate on or off for this service, the way the
+    /// conformance override turns it on for the functional corpus. Fixtures
+    /// that exercise pause itself need it on; the stock answer is off.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_workflow_pause_gate(mut self, enabled: bool) -> Self {
+        self.workflow_pause_gate = Some(enabled);
+        self
+    }
+
+    fn workflow_pause_enabled(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(enabled) = self.workflow_pause_gate {
+            return enabled;
+        }
+        crate::workflow_pause::workflow_pause_enabled()
     }
 
     /// Attach the edge-owned waiters used by caller-facing Nexus HTTP dispatch.
@@ -7089,6 +7118,7 @@ impl WorkflowService {
                         req.update.timeout,
                         wait_policy,
                         req.update.request_bytes,
+                        req.update.callbacks_without_request_id,
                     )
                     .await
                 {
@@ -7102,6 +7132,7 @@ impl WorkflowService {
                                 run_id: result.run_id,
                                 first_execution_run_id: result.first_execution_run_id,
                                 started: result.started,
+                                update_already_completed: result.update_already_completed,
                                 status: result.execution_status,
                                 update: from_internal::update_response(result.update),
                             },
@@ -8328,9 +8359,22 @@ impl WorkflowService {
                     )
                     .await?;
 
+                // Gate, then field lengths, then the workflow: nothing about the
+                // workflow is examined for a call the gate refuses
+                // (`crate::workflow_pause`).
+                crate::workflow_pause::admit_pause(
+                    &req.namespace,
+                    self.workflow_pause_enabled(),
+                    &req.reason,
+                    req.request_id.as_deref().unwrap_or_default(),
+                    &req.identity,
+                )?;
+
+                // The workflow lease refuses an empty id after the lengths
+                // (`pauseworkflow/api.go:34-45 @ v1.32.0`).
                 if req.workflow_id.is_empty() {
                     return Err(EdgeError::BadRequest(
-                        "pause_workflow_execution requires workflow_id".to_string(),
+                        crate::workflow_pause::WORKFLOW_ID_NOT_SET.to_string(),
                     ));
                 }
 
@@ -8381,9 +8425,17 @@ impl WorkflowService {
                     )
                     .await?;
 
+                crate::workflow_pause::admit_unpause(
+                    &req.reason,
+                    req.request_id.as_deref().unwrap_or_default(),
+                    &req.identity,
+                )?;
+
+                // The workflow lease refuses an empty id after the lengths
+                // (`unpauseworkflow/api.go:34-45 @ v1.32.0`).
                 if req.workflow_id.is_empty() {
                     return Err(EdgeError::BadRequest(
-                        "unpause_workflow_execution requires workflow_id".to_string(),
+                        crate::workflow_pause::WORKFLOW_ID_NOT_SET.to_string(),
                     ));
                 }
 
@@ -8655,6 +8707,7 @@ impl WorkflowService {
                         req.timeout,
                         wait_policy,
                         req.request_bytes,
+                        req.callbacks_without_request_id,
                     )
                     .await
                     .map_err(|error| {
@@ -11528,6 +11581,7 @@ mod tests {
                 Duration::seconds(1),
                 UpdateWaitPolicy::Admitted,
                 0,
+                false,
             )
             .await?;
         let (tx, mut rx) = tokio::sync::oneshot::channel();
@@ -11975,6 +12029,7 @@ mod tests {
                 Duration::seconds(1),
                 UpdateWaitPolicy::Admitted,
                 0,
+                false,
             )
             .await?;
         assert_eq!(
@@ -12032,6 +12087,7 @@ mod tests {
                 Duration::seconds(1),
                 UpdateWaitPolicy::Admitted,
                 0,
+                false,
             )
             .await?;
         release.notify_one();
@@ -12094,6 +12150,7 @@ mod tests {
                 Duration::seconds(1),
                 UpdateWaitPolicy::Admitted,
                 0,
+                false,
             )
             .await?;
         let mut request = scoped_workflow_completion(
@@ -13260,6 +13317,7 @@ mod tests {
             wait_policy,
             timeout: std::time::Duration::from_millis(20),
             request_bytes: 0,
+            callbacks_without_request_id: false,
         }
     }
 
@@ -13668,6 +13726,7 @@ mod tests {
                 Duration::milliseconds(20),
                 UpdateWaitPolicy::Admitted,
                 0,
+                false,
             )
             .await?;
         assert_eq!(snapshot.stage, UpdateLifecycleStage::Admitted);

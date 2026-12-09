@@ -292,6 +292,7 @@ fn update_command(
         request_bytes,
         in_flight_request_bytes,
         readmit: false,
+        callbacks_without_request_id: false,
     })
 }
 
@@ -769,4 +770,52 @@ fn replay_counts_copied_signals_past_the_limit() {
         history.push(event);
     }
     assert_eq!(replay(&state, &history).signal_count, copied);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    // Feature: v132-lifecycle-fidelity, Property 11: callback precondition
+    // A new update carrying callbacks without a request id meets every update
+    // limit first, in flight, total, then payload, and is then refused with
+    // nothing admitted (service/history/workflow/update/registry.go:226-236,
+    // 391-453, update.go:320-334, validation.go:56-69 @ v1.32.0).
+    #[test]
+    fn callbacks_without_a_request_id_follow_the_update_limits(
+        admitted_updates in 0usize..14,
+        completed in 0u32..30,
+        in_flight_offset in limit_offset(-1..4),
+        total_offset in limit_offset(-1..4),
+        request_bytes in 0u64..(5 << 20),
+        payload_offset in limit_offset(-1..2),
+    ) {
+        let mut state = open_state(0);
+        state.completed_update_count = completed;
+        for index in 0..admitted_updates {
+            state.admitted_updates.insert(format!("admitted-{index}"));
+        }
+        let distinct = admitted_updates as u64 + u64::from(completed);
+        let limits = UpdateLimits {
+            in_flight: limit_near(admitted_updates as u64, in_flight_offset),
+            in_flight_payloads: limit_near(request_bytes, payload_offset),
+            total: limit_near(distinct, total_offset),
+        };
+        let Command::Update(mut request) = update_command("new", limits, 0, request_bytes) else {
+            panic!("an update command");
+        };
+        request.callbacks_without_request_id = true;
+        let result = BasicKernel.apply(LoadedRun::Existing(state), Command::Update(request));
+        let expected = if limits.in_flight > 0 && admitted_updates >= limits.in_flight {
+            Reject::UpdateLimitExceeded(UpdateLimitExceeded::in_flight(limits.in_flight))
+        } else if limits.total > 0 && distinct >= limits.total as u64 {
+            Reject::UpdateLimitExceeded(UpdateLimitExceeded::total(limits.total))
+        } else if limits.in_flight_payloads > 0 && request_bytes >= limits.in_flight_payloads as u64 {
+            Reject::UpdateLimitExceeded(UpdateLimitExceeded::in_flight_payloads(
+                limits.in_flight_payloads,
+            ))
+        } else {
+            Reject::UpdateCallbacksWithoutRequestId
+        };
+        prop_assert_eq!(result.err(), Some(expected));
+    }
 }

@@ -955,6 +955,7 @@ mod tests {
                         Duration::milliseconds(500),
                         UpdateWaitPolicy::Accepted,
                         0,
+                        false,
                     )
                     .await
                     .unwrap();
@@ -1068,6 +1069,7 @@ mod tests {
                         Duration::milliseconds(200),
                         UpdateWaitPolicy::Completed,
                         0,
+                        false,
                     )
                     .await;
                 prop_assert!(err.is_err());
@@ -1115,6 +1117,7 @@ mod tests {
                         Duration::milliseconds(500),
                         UpdateWaitPolicy::Accepted,
                         0,
+                        false,
                     )
                     .await
                     .unwrap();
@@ -1330,6 +1333,7 @@ mod tests {
                         Duration::milliseconds(20),
                         UpdateWaitPolicy::Completed,
                         0,
+                        false,
                     )
                     .await
                     .unwrap();

@@ -1039,6 +1039,11 @@ pub struct UpdateWorkflowExecutionRequest {
     pub request_bytes: u64,
     /// Caller-supplied update request identity for response links.
     pub request_id: String,
+    /// The request carries completion callbacks and an empty `request_id`.
+    /// Callbacks are not registered; the runtime refuses such a request where
+    /// v1.32.0 does, after the update's other checks
+    /// (`service/history/workflow/update/update.go:320-334, 384-395 @ v1.32.0`).
+    pub callbacks_without_request_id: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1233,6 +1238,10 @@ pub struct ExecuteMultiOperationResponse {
     /// Whether the start leg created a new run (false on attach/dedup/replay
     /// paths — `multioperation/api.go @ v1.31.0`).
     pub started: bool,
+    /// The update had already completed when the request arrived, so the
+    /// response reports the stored outcome and carries no link on either leg
+    /// (`service/history/api/multioperation/api.go:193-205 @ v1.32.0`).
+    pub update_already_completed: bool,
     /// Execution status reported on the start response (proto
     /// `StartWorkflowExecutionResponse.status`).
     pub status: ExecutionStatus,

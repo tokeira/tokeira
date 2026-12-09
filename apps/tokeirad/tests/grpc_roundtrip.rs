@@ -104,9 +104,13 @@ async fn grpc_roundtrip_start_describe_and_reflection() -> Result<()> {
     assert!(info.history_length > 0);
     assert!(info.history_size_bytes > 0);
     assert!(info.state_transition_count > 0);
-    // Empty snapshots are omitted (common/payload/payload.go:84-126 @ v1.32.0).
-    assert!(info.memo.is_none());
-    assert!(info.search_attributes.is_none());
+    // Describe carries both messages even when the run has none
+    // (service/history/api/describeworkflow/api.go:254-259 @ v1.32.0).
+    assert!(info.memo.is_some_and(|memo| memo.fields.is_empty()));
+    assert!(
+        info.search_attributes
+            .is_some_and(|attributes| attributes.indexed_fields.is_empty())
+    );
 
     let list = loop {
         let response = workflow

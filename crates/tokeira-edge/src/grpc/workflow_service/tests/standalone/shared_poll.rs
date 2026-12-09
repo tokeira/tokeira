@@ -397,6 +397,7 @@ impl WorkflowRuntimeApi for SharedPollRuntime {
         _timeout: std::time::Duration,
         _wait_policy: tokeira_runtime::UpdateWaitPolicy,
         _request_bytes: u64,
+        _callbacks_without_request_id: bool,
     ) -> Result<tokeira_runtime::UpdateLifecycleSnapshot> {
         unreachable!()
     }

@@ -2794,6 +2794,49 @@ pub(crate) mod tests {
         );
     }
 
+    // A run closing before its delayed first task has lived since its start, not zero
+    // (service/history/workflow/mutable_state_impl.go:2872-2879 @ v1.32.0).
+    #[test]
+    fn successor_minimum_counts_from_start_while_the_first_task_is_delayed() {
+        let mut state = open_state("delayed".into(), None);
+        state.workflow_start_delay = Some(Duration::seconds(5));
+        let policy = RetryPolicy {
+            initial_interval: Duration::milliseconds(100),
+            backoff_coefficient: 1.0,
+            maximum_interval: None,
+            maximum_attempts: 3,
+            non_retryable_error_types: Vec::new(),
+        };
+        let timing = SuccessorTiming {
+            now: state.started_at + Duration::milliseconds(300),
+            backoff: Duration::milliseconds(100),
+        };
+        let started = SuccessorStartedEvent::default();
+        let retry = build_retry_successor_start(
+            &state,
+            &started,
+            &policy,
+            RunId::new(),
+            timing,
+            None,
+            None,
+        );
+        let cron = build_cron_successor_start(
+            &state,
+            "* * * * *",
+            &started,
+            RunId::new(),
+            timing,
+            None,
+            None,
+        );
+        assert_eq!(
+            retry.workflow_start_delay,
+            Some(Duration::milliseconds(700))
+        );
+        assert_eq!(cron.workflow_start_delay, Some(Duration::milliseconds(700)));
+    }
+
     // Feature: continue-as-new-advice, Property 6 (on-feature leg): an override moves
     // only its own operand and a cleared key falls back to the pinned default.
     #[cfg(feature = "conformance")]

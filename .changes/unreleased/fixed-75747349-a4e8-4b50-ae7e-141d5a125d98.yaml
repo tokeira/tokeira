@@ -1,0 +1,5 @@
+kind: fixed
+body: An update that carries completion callbacks but no request id is refused with INVALID_ARGUMENT only after every other update check passes, as in v1.32.0.
+time: 2026-12-09T00:30:00+00:00
+custom:
+    Slice: 75747349-a4e8-4b50-ae7e-141d5a125d98

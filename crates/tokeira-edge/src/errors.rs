@@ -560,6 +560,14 @@ impl From<anyhow::Error> for EdgeError {
         if let Some(not_ready) = value.downcast_ref::<tokeira_runtime::WorkflowNotReady>() {
             return Self::WorkflowNotReady(not_ready.message.to_string());
         }
+        // An update carrying completion callbacks without a request id answers
+        // INVALID_ARGUMENT with v1.32.0's message (`update/validation.go:47-54`,
+        // `update/update.go:390-395 @ v1.32.0`).
+        if let Some(refusal) =
+            value.downcast_ref::<tokeira_runtime::UpdateCallbacksWithoutRequestId>()
+        {
+            return Self::BadRequest(refusal.to_string());
+        }
         // An update to a paused workflow surfaces v1.31.0's plain
         // FailedPrecondition, with no typed failure detail
         // (updateworkflow/api.go:128-130).

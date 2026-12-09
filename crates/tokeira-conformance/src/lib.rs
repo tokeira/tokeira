@@ -516,6 +516,14 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         value_type: ValueType::Bool,
         disposition: Disposition::Wired,
     },
+    // Pause admission reads this namespace gate on every pause call, before any
+    // request validation; the stock default is false and unpause is ungated
+    // (service/frontend/workflow_handler.go:7547-7603 @ v1.32.0).
+    KeySpec {
+        key: "frontend.WorkflowPauseEnabled",
+        value_type: ValueType::Bool,
+        disposition: Disposition::Wired,
+    },
     KeySpec {
         key: "history.maxTotalUpdates.suggestContinueAsNewThreshold",
         value_type: ValueType::Double,

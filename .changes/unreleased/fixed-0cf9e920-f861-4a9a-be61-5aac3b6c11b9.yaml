@@ -1,0 +1,5 @@
+kind: fixed
+body: DescribeWorkflowExecution always returns the memo and search-attribute messages, empty when a run has none, as Temporal does; nil entries are still dropped.
+time: 2026-12-08T23:30:00+00:00
+custom:
+    Slice: 0cf9e920-f861-4a9a-be61-5aac3b6c11b9

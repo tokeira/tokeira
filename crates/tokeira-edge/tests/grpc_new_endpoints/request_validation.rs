@@ -1946,9 +1946,9 @@ async fn a_start_makes_tokeiras_own_refusals_only_where_a_run_starts() {
     type Start = workflowservice::StartWorkflowExecutionRequest;
     type Apply = fn(&mut Start);
     // A time-skipping case is named by the config's field it sets. Each of
-    // the three asks for behaviour, so each refusal names the request's
+    // the four asks for behaviour, so each refusal names the request's
     // `time_skipping_config`.
-    let fields: [(&str, Apply); 6] = [
+    let fields: [(&str, Apply); 7] = [
         ("eager_worker_deployment_options", |start| {
             start.eager_worker_deployment_options = Some(deployment::WorkerDeploymentOptions {
                 worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
@@ -1973,6 +1973,12 @@ async fn a_start_makes_tokeiras_own_refusals_only_where_a_run_starts() {
         ("time_skipping_config.max_session_skip_count", |start| {
             start.time_skipping_config = Some(TimeSkippingConfig {
                 max_session_skip_count: 10,
+                ..Default::default()
+            });
+        }),
+        ("time_skipping_config.disable_propagation", |start| {
+            start.time_skipping_config = Some(TimeSkippingConfig {
+                disable_propagation: true,
                 ..Default::default()
             });
         }),

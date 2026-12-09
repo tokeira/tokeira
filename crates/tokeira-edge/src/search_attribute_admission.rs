@@ -1,15 +1,21 @@
-//! v1.31.0's check of the search attributes a request sets.
+//! v1.31.0's check of the search attributes a request sets, which v1.32.0
+//! keeps.
 //!
 //! StartWorkflowExecution, SignalWithStartWorkflowExecution, the start
 //! operation of ExecuteMultiOperation and StartActivityExecution all check
 //! their search attributes the same way, in two stages
 //! (`service/frontend/workflow_handler.go:656-665, 715-728, 2342`;
-//! `chasm/lib/activity/validator.go:248-271 @ v1.31.0`):
+//! `chasm/lib/activity/validator.go:248-271 @ v1.31.0`;
+//! `service/frontend/workflow_handler.go:667-676, 862, 2355`;
+//! `chasm/lib/workflow/validator.go:126-146, 210-214`;
+//! `chasm/lib/activity/validator.go:297-319 @ v1.32.0`):
 //!
-//! 1. **Un-alias** every key (`common/searchattribute/mapper.go:173-207`).
+//! 1. **Un-alias** every key (`common/searchattribute/mapper.go:173-207
+//!    @ v1.31.0`; `common/searchattribute/mapper.go:185-223 @ v1.32.0`).
 //!    System and predefined names pass through. Any other name the namespace
 //!    has not registered is refused before anything else is looked at.
-//! 2. **Validate** (`common/searchattribute/validator.go:60-177`): the key
+//! 2. **Validate** (`common/searchattribute/validator.go:60-177 @ v1.31.0`;
+//!    `common/searchattribute/validator.go:79-232 @ v1.32.0`): the key
 //!    count; then per key, that it is not a system attribute, that it is not a
 //!    predefined attribute reserved to the server, and that its value decodes
 //!    as the key's registered type; then each value's size and the map's size.
@@ -42,10 +48,13 @@ use crate::{
 /// scalar type. v1.31.0 decides it by the visibility store: a SQL store never
 /// allows it, and only another store consults `system.visibilityAllowList`
 /// (`common/persistence/visibility/defs.go:19-35`;
-/// `service/frontend/workflow_handler.go:366-369 @ v1.31.0`). Tokeira's
-/// visibility is SQL, so it is off: an empty list and a list of one value are
-/// accepted, a longer list is refused
-/// (`common/searchattribute/sadefs/encode_value.go:105-129 @ v1.31.0`).
+/// `service/frontend/workflow_handler.go:366-369 @ v1.31.0`). v1.32.0 decides
+/// it the same way (`common/persistence/visibility/defs.go:19-35`;
+/// `common/resource/fx.go:215-218 @ v1.32.0`). Tokeira's visibility is SQL,
+/// so it is off: an empty list and a list of one value are accepted, a longer
+/// list is refused
+/// (`common/searchattribute/sadefs/encode_value.go:105-129 @ v1.31.0`;
+/// `common/searchattribute/sadefs/encode_value.go:106-134 @ v1.32.0`).
 const SCALAR_TYPES_ALLOW_LISTS: bool = false;
 
 fn standard_attribute(name: &str) -> Option<&'static StandardSearchAttr> {

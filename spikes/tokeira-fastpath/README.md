@@ -1315,7 +1315,8 @@ not move with the rate. Closed runs stay in memory (claim 6): a 12,000 step's
    - **Admission driven by load, not a count.** The edge's long-poll gate
      refuses on a fixed count of task polls. At 14,000 a second it refused
      32,547 polls while the engine used 2.4 to 4.4 of its 16 cores (*The
-     engine's own ceiling*).
+     engine's own ceiling*). The design for admission that follows load is in
+     [admission.md](admission.md).
 9. **What the control plane spike taught.**
    - Applied:
      - **A fence must be a write.** That spike found that a fence which only

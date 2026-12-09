@@ -20,9 +20,16 @@
 //! handler (`common/rpc/interceptor/namespace_validator.go:202-219 @ v1.32.0`);
 //! Tokeira's `EdgeInterceptors::begin` plays that part. So both calls reduce to
 //! one order: interceptors, then the gate (pause only), then the lengths, then
-//! the workflow.
+//! the workflow, whose lease refuses an empty workflow id
+//! ([`WORKFLOW_ID_NOT_SET`]).
 
 use crate::{EdgeError, EdgeResult, grpc::translate::MAX_ID_LENGTH_LIMIT};
+
+/// The refusal of a pause or unpause that names no workflow. `1.32.0` has no
+/// check of its own for it: the workflow lease refuses the empty id, after the
+/// lengths, with the workflow cache's message, two spaces included
+/// (`service/history/workflow/cache/cache.go:188-190, 442-449 @ v1.32.0`).
+pub(crate) const WORKFLOW_ID_NOT_SET: &str = "Can't load workflow execution.  WorkflowId not set.";
 
 #[cfg(feature = "conformance")]
 const WORKFLOW_PAUSE_ENABLED_KEY: &str = "frontend.WorkflowPauseEnabled";

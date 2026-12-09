@@ -8370,9 +8370,11 @@ impl WorkflowService {
                     &req.identity,
                 )?;
 
+                // The workflow lease refuses an empty id after the lengths
+                // (`pauseworkflow/api.go:34-45 @ v1.32.0`).
                 if req.workflow_id.is_empty() {
                     return Err(EdgeError::BadRequest(
-                        "pause_workflow_execution requires workflow_id".to_string(),
+                        crate::workflow_pause::WORKFLOW_ID_NOT_SET.to_string(),
                     ));
                 }
 
@@ -8429,9 +8431,11 @@ impl WorkflowService {
                     &req.identity,
                 )?;
 
+                // The workflow lease refuses an empty id after the lengths
+                // (`unpauseworkflow/api.go:34-45 @ v1.32.0`).
                 if req.workflow_id.is_empty() {
                     return Err(EdgeError::BadRequest(
-                        "unpause_workflow_execution requires workflow_id".to_string(),
+                        crate::workflow_pause::WORKFLOW_ID_NOT_SET.to_string(),
                     ));
                 }
 

@@ -1,0 +1,5 @@
+kind: fixed
+body: PauseWorkflowExecution and UnpauseWorkflowExecution without a workflow id answer INVALID_ARGUMENT with the message v1.32.0 gives when it cannot load the workflow, after the field length checks.
+time: 2026-12-09T01:46:19+00:00
+custom:
+    Slice: e5c14450-bc18-4271-ad7d-efaf2b6dee11

@@ -20,8 +20,9 @@ use proptest::prelude::*;
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
     Command, HistoryEventKind, LoadedRun, PauseWorkflowRequest, SignalRequest, StartRequest,
-    UpdateProtocolBody, WorkflowCommand, WorkflowTaskCompletedRequest, WorkflowTaskFailedCause,
-    WorkflowTaskTimedOutRequest, WorkflowTaskTimeoutType,
+    UpdateProtocolBody, WorkflowCommand, WorkflowIdConflictPolicy, WorkflowIdReusePolicy,
+    WorkflowTaskCompletedRequest, WorkflowTaskFailedCause, WorkflowTaskTimedOutRequest,
+    WorkflowTaskTimeoutType,
     limits::{MAX_IN_FLIGHT_UPDATE_PAYLOADS, UpdateLimit},
 };
 use tokeira_runtime::{
@@ -879,8 +880,6 @@ fn start_answer(result: Result<tokeira_runtime::MultiOperationResult>) -> StartA
 async fn assert_start_refusals_apply_only_to_a_new_run(
     refusals: tokeira_runtime::NewRunRefusals,
 ) -> Result<()> {
-    use tokeira_kernel::{WorkflowIdConflictPolicy, WorkflowIdReusePolicy};
-
     // Where a run would be started: history's refusal, else Tokeira's own.
     let starting = StartAnswer::Refused(
         refusals
@@ -1108,8 +1107,6 @@ async fn assert_callbacks_refused_after_the_starts_checks(
     refusals: tokeira_runtime::NewRunRefusals,
     expected: StartAnswer,
 ) -> Result<()> {
-    use tokeira_kernel::{WorkflowIdConflictPolicy, WorkflowIdReusePolicy};
-
     let store = Arc::new(InMemoryStore::default());
     let runtime = runtime(store.clone());
     let call = |namespace_id: NamespaceId,

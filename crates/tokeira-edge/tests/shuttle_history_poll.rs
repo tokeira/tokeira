@@ -66,7 +66,7 @@ use tokeira_edge::{
     InMemoryExecutionResolver, InMemoryNamespaceCache, InMemoryOperatorApi, LocalOnlyRouter,
     LongPollConfig, LongPollGate, NamespaceCache, PendingQueryStore, PollerRegistry,
     ResolvedNamespace, WorkflowMutationOutcome, WorkflowRuntimeApi, WorkflowService,
-    translate::{GetWorkflowExecutionHistoryRequest, to_internal::namespace_id_for},
+    translate::GetWorkflowExecutionHistoryRequest,
 };
 use tokeira_kernel::{
     BasicKernel, CancelRequest, Command, HistoryEventKind, Kernel, LoadedRun, NexusResolution,
@@ -230,7 +230,9 @@ async fn service(
 ) -> WorkflowService {
     let namespaces = Arc::new(InMemoryNamespaceCache::new());
     namespaces
-        .insert(ResolvedNamespace::active(NAMESPACE))
+        // `default` keeps its fixed ID; `active` would give a random one that the
+        // run started below could not name.
+        .insert(ResolvedNamespace::default())
         .await
         .expect("namespace");
     WorkflowService::new_with_history_wait_registry(
@@ -274,7 +276,7 @@ fn request_context(id: &str, now: OffsetDateTime) -> RequestContext {
 }
 
 fn start_request() -> StartRequest {
-    let namespace_id = namespace_id_for(NAMESPACE);
+    let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
     let workflow_id = WorkflowId(WORKFLOW.to_string());
     let now = OffsetDateTime::now_utc();
     StartRequest {

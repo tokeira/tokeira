@@ -1130,6 +1130,15 @@ impl BasicKernel {
             req.request_bytes,
         )
         .map_err(Reject::UpdateLimitExceeded)?;
+        // A new update's own request checks run once the limits pass, and the
+        // callback check is the last of them (`Admit`,
+        // `update/update.go:327-334`; `validateRequestMsgPrefix`,
+        // `update/validation.go:56-69 @ v1.32.0`). A known id never reaches
+        // this point: the runtime refuses it where v1.32.0 attaches callbacks
+        // (`AttachCallbacks`, `update/update.go:384-395 @ v1.32.0`).
+        if req.callbacks_without_request_id {
+            return Err(Reject::UpdateCallbacksWithoutRequestId);
+        }
 
         let mut builder = TransitionBuilder::new(state, req.now, req.request.principal.clone());
         builder.request_dedupe_ops.push(RequestDedupeOp {
@@ -9423,6 +9432,11 @@ pub enum Reject {
     /// (`signal-update-limits` criteria 2.9-2.13).
     #[error("{0}")]
     UpdateLimitExceeded(crate::limits::UpdateLimitExceeded),
+    /// A new update's request carries completion callbacks and no request id
+    /// ([`crate::UPDATE_CALLBACKS_WITHOUT_REQUEST_ID`]); refused after the
+    /// update limits.
+    #[error("{}", crate::UPDATE_CALLBACKS_WITHOUT_REQUEST_ID)]
+    UpdateCallbacksWithoutRequestId,
     /// A `ScheduleNexusOperation` command used an operation ID
     /// that is already in the pending set.
     #[error("duplicate nexus operation id: {0}")]

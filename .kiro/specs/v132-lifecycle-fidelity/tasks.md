@@ -69,9 +69,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - Tag: `… Property 10: nil-map omission`
     - _Requirements: 6.1–6.6_
   - [x] 1.15 Update callbacks precondition
-    - Exact `INVALID_ARGUMENT` message; callbacks otherwise ignored; reassign the SDK
-      dedup leaf to D5 in the findings owner table.
-    - _Requirements: 7.1, 7.2, 7.3_
+    - Exact `INVALID_ARGUMENT` message as the update's last check; callbacks otherwise
+      ignored; reassign the SDK dedup leaf to D5 in the findings owner table.
+    - _Requirements: 7.1, 7.2, 7.3, 7.4_
   - [x] 1.16 Eager dispatch guards
     - Remove the per-response cap; paused-workflow and versioned-routing guards;
       retry policy on the inline task.
@@ -83,7 +83,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   - [x] 1.18 Property tests: Property 11, Property 12, Property 20
     - Tags: `… Property 11: callback precondition`, `… Property 12: status message truncation`,
       `… Property 20: eager dispatch guards`
-    - _Requirements: 7.1, 7.2, 9.1, 9.2, 8.1–8.3_
+    - _Requirements: 7.1, 7.2, 7.4, 9.1, 9.2, 8.1–8.3_
   - [x] 1.19 Checkpoint: bar green; corpus `TestWorkflowTestSuite`,
     `TestContinueAsNewTestSuite`, `TestUpdateWithStartSuite`,
     `TestUpdateWorkflowSdkSuite` (minus the D5 leaf), `TestNilSearchAttributeSuite`,
@@ -204,8 +204,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
 
 - Slices: Phase A = tasks 1.x; Phase B = 2.x; Phase C = 3.x plus 5.3; Phase D+E =
   4.x plus 5.1, 5.2, 5.4, 5.5. The kernel changes only for the continue-as-new
-  backoff: the envelope in Phase A (1.4) and the pure lifetime function the Phase B
-  review correction adds beside it.
+  backoff (the envelope in Phase A, task 1.4, and the pure lifetime function a Phase B
+  review correction adds beside it) and for the update callback check that a Phase B
+  review correction places after the update limits.
 - Task 3.7's successor tracking depends on the pause override (Phase B) only for the
   pause-interaction suites; the describe fidelity itself does not.
 - The `TestHTTPAPIHeaders` leaf is not a D6 defect; it is re-verified at the claim
@@ -320,3 +321,17 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   every detail as they were; details that do not decode as a status pass through.
   Requirement 9.2, A8 and Property 12 state it, and Property 12 checks the
   embedded status.
+- Update callbacks refused last (review correction to tasks 1.15 and 1.18). `1.32.0`
+  refuses callbacks without a request id as the last of a new update's request
+  checks, after the update limits, and when attaching to an update the running
+  workflow already knows (`service/history/workflow/update/update.go:320-334,
+  384-395`, `validation.go:47-69 @ v1.32.0`); the edge refused them before any of
+  that. The edge now carries the fact, the kernel refuses a new id after
+  `check_update_admission`, and the runtime refuses a known id on a running workflow
+  after its refusals. Update-with-start refuses on every leg but an already completed
+  update, and on a leg that does not attach before conflict resolution acts
+  (`service/history/api/startworkflow/api.go:254-271 @ v1.32.0`). Requirement 7.1
+  states the order and 7.4 the update-with-start legs; A6, Property 11 and the Error
+  Handling row follow. Property 11 runs at the kernel against the limits, at the
+  runtime against the refusals and limits, and at the edge on the translation and
+  both status shapes.

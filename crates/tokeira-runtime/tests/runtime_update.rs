@@ -40,6 +40,7 @@ async fn update_completed_notifies_waiting_caller() -> Result<()> {
                 Duration::milliseconds(200),
                 UpdateWaitPolicy::Completed,
                 0,
+                false,
             )
             .await
     });
@@ -122,6 +123,7 @@ async fn update_rejected_notifies_waiting_caller() -> Result<()> {
                 Duration::milliseconds(200),
                 UpdateWaitPolicy::Completed,
                 0,
+                false,
             )
             .await
     });
@@ -204,6 +206,7 @@ async fn update_accepted_wait_returns_stage_without_outcome() -> Result<()> {
                 Duration::milliseconds(200),
                 UpdateWaitPolicy::Accepted,
                 0,
+                false,
             )
             .await
     });
@@ -278,6 +281,7 @@ async fn poll_update_reports_current_stage_and_unknown_not_found() -> Result<()>
             Duration::milliseconds(200),
             UpdateWaitPolicy::Admitted,
             0,
+            false,
         )
         .await?;
     assert_eq!(admitted.stage, UpdateLifecycleStage::Admitted);
@@ -347,6 +351,7 @@ async fn poll_update_waits_for_history_stage_or_returns_reached_stage() -> Resul
                 Duration::milliseconds(200),
                 UpdateWaitPolicy::Accepted,
                 0,
+                false,
             )
             .await
     });
@@ -432,6 +437,7 @@ async fn terminal_update_outcome_survives_runtime_recreation() -> Result<()> {
             Duration::milliseconds(200),
             UpdateWaitPolicy::Admitted,
             0,
+            false,
         )
         .await?;
     assert_eq!(admitted.stage, UpdateLifecycleStage::Admitted);
@@ -547,6 +553,7 @@ async fn poll_update_is_read_only_for_known_and_unknown_updates() -> Result<()> 
             Duration::milliseconds(200),
             UpdateWaitPolicy::Admitted,
             0,
+            false,
         )
         .await?;
     assert_eq!(admitted.stage, UpdateLifecycleStage::Admitted);
@@ -614,6 +621,7 @@ async fn update_timeout_does_not_block_late_completion_commit() -> Result<()> {
             Duration::milliseconds(20),
             UpdateWaitPolicy::Completed,
             0,
+            false,
         )
         .await
         .expect("server soft timeout should return the reached stage");
@@ -703,6 +711,7 @@ async fn run_close_notifies_waiting_update_callers() -> Result<()> {
                 Duration::milliseconds(200),
                 UpdateWaitPolicy::Completed,
                 0,
+                false,
             )
             .await
     });
@@ -775,6 +784,7 @@ async fn multiple_updates_resolved_in_single_wft() -> Result<()> {
             Duration::milliseconds(500),
             UpdateWaitPolicy::Completed,
             0,
+            false,
         )
         .await
     });
@@ -795,6 +805,7 @@ async fn multiple_updates_resolved_in_single_wft() -> Result<()> {
             Duration::milliseconds(500),
             UpdateWaitPolicy::Completed,
             0,
+            false,
         )
         .await
     });

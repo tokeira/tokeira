@@ -1797,6 +1797,7 @@ proptest! {
             wait_policy,
             timeout: Duration::from_secs(30),
             request_bytes: 0,
+            callbacks_without_request_id: false,
         };
         let proto =
             workflowservice::UpdateWorkflowExecutionRequest {

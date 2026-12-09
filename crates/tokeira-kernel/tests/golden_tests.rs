@@ -2609,6 +2609,7 @@ fn update_rejects_paused_workflow() {
                 request_bytes: 0,
                 in_flight_request_bytes: 0,
                 readmit: false,
+                callbacks_without_request_id: false,
             }),
         )
         .unwrap_err();
@@ -6900,6 +6901,7 @@ fn update_with_no_pending_wft() {
                 request_bytes: 0,
                 in_flight_request_bytes: 0,
                 readmit: false,
+                callbacks_without_request_id: false,
             }),
         )
         .unwrap();
@@ -6945,6 +6947,7 @@ fn update_with_pending_wft() {
                 request_bytes: 0,
                 in_flight_request_bytes: 0,
                 readmit: false,
+                callbacks_without_request_id: false,
             }),
         )
         .unwrap();
@@ -6971,6 +6974,7 @@ fn update_rejected_missing_run() {
                 request_bytes: 0,
                 in_flight_request_bytes: 0,
                 readmit: false,
+                callbacks_without_request_id: false,
             }),
         )
         .unwrap_err();
@@ -6992,6 +6996,7 @@ fn update_rejected_closed_run() {
                 request_bytes: 0,
                 in_flight_request_bytes: 0,
                 readmit: false,
+                callbacks_without_request_id: false,
             }),
         )
         .unwrap_err();
@@ -7014,6 +7019,7 @@ fn update_duplicate_update_id() {
                 request_bytes: 0,
                 in_flight_request_bytes: 0,
                 readmit: false,
+                callbacks_without_request_id: false,
             }),
         )
         .unwrap_err();
@@ -9395,6 +9401,7 @@ fn admit_update(state: WorkflowState, update_id: &str) -> WorkflowState {
                 request_bytes: 0,
                 in_flight_request_bytes: 0,
                 readmit: false,
+                callbacks_without_request_id: false,
             }),
         )
         .unwrap()

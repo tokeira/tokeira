@@ -29,8 +29,9 @@ already-clean suites `TestWorkflowTypeEncodingSuite`, `TestPrematureEosTestSuite
 
 This spec is a fidelity delta on top of implemented features. It adds no crate, no
 dependency, and no kernel transition kind. Where a change needs a new kernel command
-(the continue-as-new backoff envelope) or a new kernel-visible flag (manual schedule
-actions live in the runtime, not the kernel), the design says so explicitly.
+(the continue-as-new backoff envelope) or a new kernel-visible flag (the update
+request's `callbacks_without_request_id`; manual schedule actions live in the runtime,
+not the kernel), the design says so explicitly.
 
 ### Sibling work this spec depends on or defers to
 
@@ -131,7 +132,9 @@ Sanctioned exceptions, each returning exactly what `1.32.0` returns:
   silently not registered (`mutable_state_impl.go:3355-3367 @ v1.32.0`); a request
   with callbacks and no `request_id` fails `INVALID_ARGUMENT`
   `"invalid *update.Request: request_id is required when completion_callbacks are set"`
-  (`service/history/workflow/update/update.go:390-395 @ v1.32.0`).
+  as the last of the update's checks
+  (`service/history/workflow/update/validation.go:47-69`,
+  `update.go:320-334, 384-395 @ v1.32.0`).
 - `TestWorkflowResetTestSuite/TestRepeatedResets_FailedWorkflowDoesNotDoubleCountFailedMetric`
   reads an in-process metric capture (`tests/workflow_reset_test.go:181-199 @ v1.32.0`);
   it is a Registry_Skip.
@@ -425,14 +428,26 @@ behaviour appears.
 
 1. WHEN an `UpdateWorkflowExecutionRequest` carries `completion_callbacks` and an empty
    `request_id`, THE request SHALL fail `INVALID_ARGUMENT` with
-   `"invalid *update.Request: request_id is required when completion_callbacks are set"`
-   (`update.go:390-395 @ v1.32.0`).
+   `"invalid *update.Request: request_id is required when completion_callbacks are set"`,
+   and only as the update's last check. A paused, failing or closing workflow refuses
+   first, and so does every update limit for an id the run does not know; a known id
+   on a running workflow is refused when the update would be attached to, and a closed
+   run answers as it would without callbacks (`updateworkflow/api.go:118-171`,
+   `update.go:320-334, 384-395`, `validation.go:47-69 @ v1.32.0`).
 2. WHEN it carries both, THE update SHALL proceed and THE callbacks SHALL NOT be
    registered (`mutable_state_impl.go:3355-3367`), and `DescribeNamespace` SHALL keep
    advertising `workflow_update_callbacks = false`.
 3. THE leaf `TestUpdateWorkflowSdkSuite/TestUpdateSameRequestIDDeduplicatesCallbacks`
    SHALL be reassigned to D5 with the Nexus update-callback suite; it is a positive
    test of the gated feature.
+4. WHEN an `ExecuteMultiOperationRequest`'s update carries them, THE update leg SHALL
+   fail with the same status and the start leg SHALL be aborted, unless the update
+   already completed on the current run, which is returned unchanged. A leg that
+   attaches to the running workflow refuses after that workflow's refusals; every
+   other leg refuses before the start meets an existing run, since `1.32.0` applies the
+   update to the new run before it resolves a conflict
+   (`multioperation/api.go:189-232, 235-283, 344-353`,
+   `startworkflow/api.go:186-221, 254-271 @ v1.32.0`).
 
 ### Requirement 8: Eager activity execution, stock posture
 

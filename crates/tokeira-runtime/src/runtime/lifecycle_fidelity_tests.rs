@@ -513,7 +513,8 @@ proptest! {
             let signaled = runtime.signal_with_start_workflow(signal_start(&another)).await.unwrap();
             assert!(matches!(signaled, SignalWithStartResult::Signaled { first_execution_run_id, .. } if first_execution_run_id == expected));
             let multi = runtime.execute_multi_operation(another.clone(), "update".into(), "handler".into(), Payloads::default(),
-                RequestContext::unattributed(start.now), Duration::seconds(1), UpdateWaitPolicy::Admitted, 0).await.unwrap();
+                RequestContext::unattributed(start.now), Duration::seconds(1), UpdateWaitPolicy::Admitted, 0,
+                false).await.unwrap();
             assert_eq!(multi.run_id, start.run_id);
             assert_eq!(multi.first_execution_run_id, expected);
             assert!(!multi.started);

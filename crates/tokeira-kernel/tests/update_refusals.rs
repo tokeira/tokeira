@@ -151,6 +151,7 @@ impl Run {
             request_bytes: 0,
             in_flight_request_bytes: 0,
             readmit: false,
+            callbacks_without_request_id: false,
         }))
     }
 

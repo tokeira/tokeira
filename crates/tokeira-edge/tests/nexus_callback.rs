@@ -225,6 +225,7 @@ impl WorkflowRuntimeApi for FakeRuntime {
         _timeout: std::time::Duration,
         _wait_policy: UpdateWaitPolicy,
         _request_bytes: u64,
+        _callbacks_without_request_id: bool,
     ) -> Result<UpdateLifecycleSnapshot> {
         unreachable!()
     }

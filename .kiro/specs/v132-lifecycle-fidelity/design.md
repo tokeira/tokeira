@@ -5,12 +5,13 @@
 D6 closes the lifecycle and response-fidelity gaps between Temporal `1.31.0` and
 `1.32.0` that the `v1.32.0` corpus baseline measured against an unchanged engine. It
 is a set of narrow changes on top of features Tokeira already implements: threading
-one stored value to three response paths, one kernel command field, an admission
-counter, a once-only re-execution, link population, an absence rule for empty maps, a
-feature gate, a search-attribute projection into describe, a handful of schedule rules,
-and reset linkage. Behaviour is derived from the server source at tag `v1.32.0`;
-wire shape from the vendored `v1.63.5` protos, which already carry every field used
-here. Each phase below is one Codex slice.
+one stored value to three response paths, a continue-as-new command envelope and an
+update command field, an admission counter, a once-only re-execution, link
+population, an absence rule for empty maps, a feature gate, a search-attribute
+projection into describe, a handful of schedule rules, and reset linkage. Behaviour
+is derived from the server source at tag `v1.32.0`; wire shape from the vendored
+`v1.63.5` protos, which already carry every field used here. Each phase below is one
+Codex slice.
 
 ## Dependencies and Non-Goals
 
@@ -34,16 +35,17 @@ here. Each phase below is one Codex slice.
   that become `Wired` are conformance-only overrides.
 - Implementing update completion callbacks, signal-with-start from a workflow, or
   worker-command activity cancellation.
-- Changing the kernel beyond the continue-as-new backoff: the
+- Changing the kernel beyond the continue-as-new backoff (the
   `WorkflowCommand::ContinueAsNewWithBackoff` envelope and the pure functions that
-  compute the successor's minimum delay.
+  compute the successor's minimum delay) and the update callback check after the
+  update limits (A6).
 - The `TestHTTPAPIHeaders` assertion (expected until the claim flips).
 
 ## Architecture
 
 Every change sits on an existing request path. The diagram marks where each
 requirement lands; nothing new crosses the kernel boundary except the continue-as-new
-backoff envelope.
+backoff envelope and the update command's `callbacks_without_request_id`.
 
 ```mermaid
 flowchart LR
@@ -162,9 +164,25 @@ nil entries dropped (`memo_without_nil_from_domain`,
 `search_attributes_without_nil_from_domain`), because `1.32.0` sets them
 unconditionally (`describeworkflow/api.go:254-259`).
 
-**A6. Update callbacks precondition (Req 7).** `update_request_to_edge` rejects
-`completion_callbacks` without `request_id` with the exact `update.go:390-395`
-message; callbacks otherwise remain ignored.
+**A6. Update callbacks precondition (Req 7).** Callbacks stay unregistered, and
+`update_request_to_edge` refuses nothing for them: it sets
+`callbacks_without_request_id` on the edge request, and the runtime refuses where
+`1.32.0` does, with `UpdateCallbacksWithoutRequestId`, which the edge answers as
+`INVALID_ARGUMENT` with the exact message.
+
+- A new id reaches the kernel. `apply_update` refuses it with
+  `Reject::UpdateCallbacksWithoutRequestId` after `check_update_admission`, because
+  `Admit` runs the request checks after the limit check (`update.go:320-334`,
+  `validation.go:56-69 @ v1.32.0`).
+- A known id on a running workflow is refused by `update_workflow` after the refusals
+  and the lookup, as `AttachCallbacks` refuses it (`update.go:384-395`,
+  `registry.go:455-481 @ v1.32.0`); a closed run answers without the check
+  (`updateworkflow/api.go:118-125 @ v1.32.0`).
+- Update-with-start refuses on every leg but the return of an already completed
+  update. An attach to the running workflow refuses after that workflow's refusals;
+  every other leg refuses before conflict resolution acts, because `1.32.0` applies the
+  update to the new run in `prepareNewWorkflow`, before the start meets an existing run
+  (`startworkflow/api.go:254-271`, `multioperation/api.go:235-283 @ v1.32.0`).
 
 **A7. Eager guards (Req 8).** The kernel's workflow-task completion decides which
 activities start inline. It takes a `ScheduleActivity` that requests eager execution
@@ -390,11 +408,16 @@ always present, without the nil keys.
 
 ### Property 11: Callback precondition
 
-*For any* update request, callbacks without a request id fail with the exact message;
-callbacks with a request id are accepted and never registered while the feature is
-off.
+*For any* update request carrying callbacks without a request id, the refusal is
+`INVALID_ARGUMENT` with the exact message and comes last: a paused, failing or closing
+workflow refuses first, and for an id the run does not know so does every update
+limit; a refused request leaves the run's state and history unchanged. Callbacks with a
+request id are accepted and never registered while the feature is off. Update-with-start
+fails its update leg the same way unless the update already completed
+(`update.go:320-334, 384-395`, `validation.go:47-69`,
+`multioperation/api.go:189-283 @ v1.32.0`).
 
-**Validates: Requirements 7.1, 7.2**
+**Validates: Requirements 7.1, 7.2, 7.4**
 
 ### Property 12: Status message truncation
 
@@ -481,7 +504,7 @@ id, in which case none are.
 | Update id count at limit | `UpdateAdmission::TotalLimit` | `FAILED_PRECONDITION`, message per `registry.go:445-450` |
 | Multi-op limit failure | `MultiOperationError` | first `"Operation was aborted."`, second the limit message |
 | Second closing abort | `MultiOperationAborted` | `ABORTED` |
-| Callbacks without request id | `ProtoConversionError::InvalidArgument` | `INVALID_ARGUMENT` `"invalid *update.Request: request_id is required when completion_callbacks are set"` |
+| Callbacks without request id | `UpdateCallbacksWithoutRequestId` (kernel `Reject::UpdateCallbacksWithoutRequestId`) | `INVALID_ARGUMENT` `"invalid *update.Request: request_id is required when completion_callbacks are set"`; on update-with-start, the update leg |
 | Pause with gate off | `EdgeError::Unimplemented` | `UNIMPLEMENTED` `"workflow pause is not enabled for namespace: <ns>"` |
 | Pause/unpause field too long | `EdgeError::BadRequest` | `INVALID_ARGUMENT` `"reason is too long."` / `"request id is too long."` / `"identity is too long."` |
 | Schedule request id too long | same | `INVALID_ARGUMENT` `"RequestId length exceeds limit."` |

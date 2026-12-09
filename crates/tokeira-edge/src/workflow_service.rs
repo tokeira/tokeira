@@ -1089,7 +1089,9 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
     ) -> Result<QueryResult>;
 
     /// `request_bytes` is the update's request, measured as the edge received
-    /// it (`signal-update-limits` criterion 2.11).
+    /// it (`signal-update-limits` criterion 2.11). `callbacks_without_request_id`
+    /// says the request carries completion callbacks and no request id, which
+    /// the runtime refuses after the update's other checks.
     #[allow(clippy::too_many_arguments)]
     async fn update_workflow(
         &self,
@@ -1101,6 +1103,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         timeout: std::time::Duration,
         wait_policy: UpdateWaitPolicy,
         request_bytes: u64,
+        callbacks_without_request_id: bool,
     ) -> Result<UpdateLifecycleSnapshot>;
 
     /// Execute the composed Update-with-Start (`ExecuteMultiOperation`,
@@ -1118,6 +1121,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         timeout: std::time::Duration,
         wait_policy: UpdateWaitPolicy,
         update_request_bytes: u64,
+        callbacks_without_request_id: bool,
     ) -> Result<MultiOperationResult> {
         let _ = (
             start,
@@ -1128,6 +1132,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
             timeout,
             wait_policy,
             update_request_bytes,
+            callbacks_without_request_id,
         );
         Err(anyhow!("execute_multi_operation is not implemented"))
     }
@@ -7113,6 +7118,7 @@ impl WorkflowService {
                         req.update.timeout,
                         wait_policy,
                         req.update.request_bytes,
+                        req.update.callbacks_without_request_id,
                     )
                     .await
                 {
@@ -8697,6 +8703,7 @@ impl WorkflowService {
                         req.timeout,
                         wait_policy,
                         req.request_bytes,
+                        req.callbacks_without_request_id,
                     )
                     .await
                     .map_err(|error| {
@@ -11570,6 +11577,7 @@ mod tests {
                 Duration::seconds(1),
                 UpdateWaitPolicy::Admitted,
                 0,
+                false,
             )
             .await?;
         let (tx, mut rx) = tokio::sync::oneshot::channel();
@@ -12017,6 +12025,7 @@ mod tests {
                 Duration::seconds(1),
                 UpdateWaitPolicy::Admitted,
                 0,
+                false,
             )
             .await?;
         assert_eq!(
@@ -12074,6 +12083,7 @@ mod tests {
                 Duration::seconds(1),
                 UpdateWaitPolicy::Admitted,
                 0,
+                false,
             )
             .await?;
         release.notify_one();
@@ -12136,6 +12146,7 @@ mod tests {
                 Duration::seconds(1),
                 UpdateWaitPolicy::Admitted,
                 0,
+                false,
             )
             .await?;
         let mut request = scoped_workflow_completion(
@@ -13302,6 +13313,7 @@ mod tests {
             wait_policy,
             timeout: std::time::Duration::from_millis(20),
             request_bytes: 0,
+            callbacks_without_request_id: false,
         }
     }
 
@@ -13710,6 +13722,7 @@ mod tests {
                 Duration::milliseconds(20),
                 UpdateWaitPolicy::Admitted,
                 0,
+                false,
             )
             .await?;
         assert_eq!(snapshot.stage, UpdateLifecycleStage::Admitted);

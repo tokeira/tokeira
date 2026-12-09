@@ -102,6 +102,7 @@ async fn admit(runtime: &TokeiraRuntime<InMemoryStore>, task: &StartedWorkflowTa
             Duration::seconds(1),
             UpdateWaitPolicy::Admitted,
             0,
+            false,
         )
         .await
         .unwrap();

@@ -743,6 +743,12 @@ pub struct SignalRequest {
     pub now: OffsetDateTime,
 }
 
+/// The refusal of an update request that carries completion callbacks and no
+/// request id, verbatim (`service/history/workflow/update/validation.go:47-54`
+/// and `update.go:390-395 @ v1.32.0`).
+pub const UPDATE_CALLBACKS_WITHOUT_REQUEST_ID: &str =
+    "invalid *update.Request: request_id is required when completion_callbacks are set";
+
 /// Request to deliver a workflow update (synchronous mutation).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UpdateRequest {
@@ -777,6 +783,12 @@ pub struct UpdateRequest {
     /// duplicate.
     #[serde(default)]
     pub readmit: bool,
+    /// The request carries completion callbacks and no request id. Callbacks
+    /// are not registered, but v1.32.0 refuses such a request with the last
+    /// of its request checks, after the update limits
+    /// ([`UPDATE_CALLBACKS_WITHOUT_REQUEST_ID`]).
+    #[serde(default)]
+    pub callbacks_without_request_id: bool,
 }
 
 /// Identity of an external workflow that initiated a

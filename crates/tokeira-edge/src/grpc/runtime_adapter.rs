@@ -723,6 +723,7 @@ where
         timeout: std::time::Duration,
         wait_policy: UpdateWaitPolicy,
         request_bytes: u64,
+        callbacks_without_request_id: bool,
     ) -> Result<UpdateLifecycleSnapshot> {
         let timeout: time::Duration =
             time::Duration::try_from(timeout).map_err(|_| anyhow!("invalid timeout"))?;
@@ -736,6 +737,7 @@ where
                 timeout,
                 wait_policy,
                 request_bytes,
+                callbacks_without_request_id,
             )
             .await
     }
@@ -750,6 +752,7 @@ where
         timeout: std::time::Duration,
         wait_policy: UpdateWaitPolicy,
         update_request_bytes: u64,
+        callbacks_without_request_id: bool,
     ) -> Result<MultiOperationResult> {
         let timeout: time::Duration =
             time::Duration::try_from(timeout).map_err(|_| anyhow!("invalid timeout"))?;
@@ -763,6 +766,7 @@ where
                 timeout,
                 wait_policy,
                 update_request_bytes,
+                callbacks_without_request_id,
             )
             .await
     }

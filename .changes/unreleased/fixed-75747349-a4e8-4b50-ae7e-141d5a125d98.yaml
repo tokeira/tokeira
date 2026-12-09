@@ -1,0 +1,5 @@
+kind: fixed
+body: An update carrying completion callbacks without a request id is refused with INVALID_ARGUMENT only as its last check; a paused, failing or closing workflow and the update limits answer first, a closed run answers as it would without callbacks, and update-with-start returns an already completed update unchanged, as in v1.32.0.
+time: 2026-12-09T00:30:00+00:00
+custom:
+    Slice: 75747349-a4e8-4b50-ae7e-141d5a125d98

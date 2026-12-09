@@ -7369,14 +7369,13 @@ pub fn update_request_to_edge(
         .ok_or(ProtoConversionError::MissingField(
             "UpdateWorkflowExecutionRequest.request",
         ))?;
-    // Callback validation applies even while registration is disabled
-    // (service/history/workflow/update/update.go:390-395 @ v1.32.0).
-    if !request.completion_callbacks.is_empty() && request.request_id.is_empty() {
-        return Err(ProtoConversionError::InvalidArgument(
-            "invalid *update.Request: request_id is required when completion_callbacks are set"
-                .to_owned(),
-        ));
-    }
+    // Callbacks are not registered, but a request carrying them without a
+    // request id is still refused. The refusal is the last of the update's
+    // checks in history, so it travels to the runtime as a fact rather than
+    // failing here (service/history/workflow/update/update.go:320-334,
+    // 384-395 @ v1.32.0).
+    let callbacks_without_request_id =
+        !request.completion_callbacks.is_empty() && request.request_id.is_empty();
     let meta = request.meta.as_ref();
     let input_msg = request.input.as_ref();
     let request_bytes = u64::try_from(prost::Message::encoded_len(request)).unwrap_or(u64::MAX);
@@ -7411,6 +7410,7 @@ pub fn update_request_to_edge(
         wait_policy,
         timeout: DEFAULT_UPDATE_TIMEOUT,
         request_bytes,
+        callbacks_without_request_id,
     })
 }
 

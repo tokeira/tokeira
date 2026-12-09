@@ -183,10 +183,13 @@ proptest! {
     }
 
     // Feature: v132-lifecycle-fidelity, Property 11: callback precondition
-    // Compare the complete error; accepted callback requests leave no callback
-    // registration in the edge command (service/history/workflow/update/update.go:390-395 @ v1.32.0).
+    // Translation carries whether callbacks come without a request id and
+    // otherwise translates as if there were none; the refusal it leads to is the
+    // complete INVALID_ARGUMENT, alone or as the update leg of a multi-operation
+    // (service/history/workflow/update/validation.go:47-54, update.go:384-395;
+    // service/history/api/multioperation/api.go:399-418 @ v1.32.0).
     #[test]
-    fn callbacks_require_request_id(callbacks in 0usize..5, id in "[a-z]{0,24}") {
+    fn callbacks_without_request_id_travel_to_the_runtime(callbacks in 0usize..5, id in "[a-z]{0,24}") {
         let request = workflowservice::UpdateWorkflowExecutionRequest {
             namespace: "default".into(), workflow_execution: Some(proto_common::WorkflowExecution { workflow_id: "workflow".into(), run_id: String::new() }),
             request: Some(update::Request {
@@ -195,19 +198,27 @@ proptest! {
                 input: Some(update::Input { name: "handler".into(), ..Default::default() }), ..Default::default()
             }), ..Default::default()
         };
-        let result = update_request_to_edge(request.clone());
-        if callbacks > 0 && id.is_empty() {
-            let status = crate::grpc::errors::proto_conversion_status(result.unwrap_err());
-            prop_assert_eq!(status.code(), Code::InvalidArgument);
-            prop_assert_eq!(status.message(), "invalid *update.Request: request_id is required when completion_callbacks are set");
-        } else {
-            let mut without_callbacks = request;
-            without_callbacks.request.as_mut().unwrap().completion_callbacks.clear();
-            // The measured size is the request's as received, callbacks included.
-            let accepted = result.unwrap();
-            let mut expected = update_request_to_edge(without_callbacks).unwrap();
-            expected.request_bytes = accepted.request_bytes;
-            prop_assert_eq!(accepted, expected);
-        }
+        let accepted = update_request_to_edge(request.clone()).unwrap();
+        prop_assert_eq!(accepted.callbacks_without_request_id, callbacks > 0 && id.is_empty());
+        let mut without_callbacks = request;
+        without_callbacks.request.as_mut().unwrap().completion_callbacks.clear();
+        // The measured size is the request's as received, callbacks included.
+        let mut expected = update_request_to_edge(without_callbacks).unwrap();
+        expected.request_bytes = accepted.request_bytes;
+        expected.callbacks_without_request_id = accepted.callbacks_without_request_id;
+        prop_assert_eq!(accepted, expected);
+
+        let refusal = || crate::errors::EdgeError::from(anyhow::Error::new(tokeira_runtime::UpdateCallbacksWithoutRequestId));
+        let status = Status::from(refusal());
+        prop_assert_eq!(status.code(), Code::InvalidArgument);
+        prop_assert_eq!(status.message(), tokeira_kernel::UPDATE_CALLBACKS_WITHOUT_REQUEST_ID);
+        let status = multi_operation_failure_to_status(crate::translate::MultiOperationFailure::Update {
+            started: false, error: refusal(),
+        });
+        let details = RpcStatus::decode(status.details()).unwrap();
+        let failure = errordetails_proto::MultiOperationExecutionFailure::decode(details.details[0].value.as_slice()).unwrap();
+        prop_assert_eq!(failure.statuses[0].code, Code::Aborted as i32);
+        prop_assert_eq!(failure.statuses[1].code, Code::InvalidArgument as i32);
+        prop_assert_eq!(&failure.statuses[1].message, tokeira_kernel::UPDATE_CALLBACKS_WITHOUT_REQUEST_ID);
     }
 }

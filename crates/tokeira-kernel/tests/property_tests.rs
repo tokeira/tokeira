@@ -1398,6 +1398,7 @@ fn arb_update_request(now: OffsetDateTime) -> impl Strategy<Value = UpdateReques
                 request_bytes: 0,
                 in_flight_request_bytes: 0,
                 readmit: false,
+                callbacks_without_request_id: false,
             },
         )
 }
@@ -8866,6 +8867,7 @@ proptest! {
                                 request_bytes: 0,
                                 in_flight_request_bytes: 0,
                                 readmit: false,
+                                callbacks_without_request_id: false,
                             }),
                         )
                         .unwrap();
@@ -8993,6 +8995,7 @@ proptest! {
                         request_bytes: 0,
                         in_flight_request_bytes: 0,
                         readmit: false,
+                        callbacks_without_request_id: false,
                     }),
                 )
                 .unwrap();
@@ -9228,6 +9231,7 @@ fn step_input(
             request_bytes: 0,
             in_flight_request_bytes: 0,
             readmit: false,
+            callbacks_without_request_id: false,
         }),
         RunStep::StartTask => {
             let task = pending.filter(|task| task.started_event_id.is_none())?;

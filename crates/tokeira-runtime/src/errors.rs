@@ -235,6 +235,14 @@ pub struct WorkflowNotReady {
 pub const UPDATE_WORKFLOW_TASK_FAILING: &str =
     "Unable to perform workflow execution update due to Workflow Task in failed state.";
 
+/// An update request carries completion callbacks and no request id: v1.32.0's
+/// `InvalidArgument` with this exact message, from the last of a new update's
+/// request checks (`update/validation.go:47-69 @ v1.32.0`) or from attaching to
+/// a known one (`update/update.go:384-395 @ v1.32.0`).
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("{}", tokeira_kernel::UPDATE_CALLBACKS_WITHOUT_REQUEST_ID)]
+pub struct UpdateCallbacksWithoutRequestId;
+
 /// An update request reached a paused workflow — v1.31.0's
 /// `serviceerror.FailedPrecondition` with this exact message
 /// (`updateworkflow/api.go:128-130 @ v1.31.0`).

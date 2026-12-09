@@ -38,6 +38,7 @@ async fn call_replacement(
             Duration::seconds(1),
             UpdateWaitPolicy::Admitted,
             0,
+            false,
         ))
         .await?
         .run_id),
@@ -334,6 +335,7 @@ async fn replacement_update_is_admitted_in_the_pair() -> Result<()> {
             Duration::seconds(1),
             UpdateWaitPolicy::Admitted,
             0,
+            false,
         )
         .await?;
     assert!(result.started);

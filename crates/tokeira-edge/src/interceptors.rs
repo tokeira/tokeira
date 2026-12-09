@@ -1408,6 +1408,27 @@ impl EdgeInterceptors {
         .filter(|_| principal_propagation_enabled(self.principal_attribution));
         record_authorization_duration(action.api_name(), "allowed", started.elapsed());
 
+        // Every call that names a namespace refuses a name over the ID length
+        // limit before the name is looked up
+        // (`common/rpc/interceptor/namespace_validator.go:110-129`;
+        // `service/frontend/workflow_handler.go:451, 6676-6685 @ v1.31.0`).
+        // Tokeira authorizes first, so a denied caller learns nothing here.
+        if namespace_name
+            .is_some_and(|name| name.len() > crate::namespace_cache::MAX_NAMESPACE_NAME_LENGTH)
+        {
+            return Err(EdgeError::BadRequest(
+                "Namespace length exceeds limit.".to_owned(),
+            ));
+        }
+        // A registration must name the namespace it creates; there is no
+        // record to look up, so this stands where the state check would
+        // (`common/rpc/interceptor/namespace_validator.go:34, 273-279 @ v1.31.0`).
+        if action == Action::RegisterNamespace && namespace_name.is_none_or(str::is_empty) {
+            return Err(EdgeError::BadRequest(
+                "Namespace not set on request.".to_owned(),
+            ));
+        }
+
         // Register and Describe authorize the requested name but stay outside
         // the state check: creation has no record yet, and Describe reads
         // persistence itself so that it can observe a deleted namespace.

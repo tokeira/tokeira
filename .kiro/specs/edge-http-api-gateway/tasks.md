@@ -167,6 +167,25 @@ dispatch, with no copied Temporal service architecture.
     not been scaffolded.
     - _Requirements: 13.1-13.7_
 
+- [x] 11. Give HTTP calls their `Grpc-Timeout` deadline
+  - [x] 11.1 Read `Grpc-Timeout` by gRPC-Gateway's rules after Host admission, refuse a malformed
+    value, and dispatch what remains of the deadline as the synthetic request's `grpc-timeout`
+    - Drop forwarded metadata named `grpc-timeout` in the header policy.
+    - DONE. `http_api::timeout::tests` pins the parse, the refusals and the encoding;
+      `forwarding_never_carries_a_grpc_timeout` pins the policy; the transport's
+      `grpc_timeout_header_sets_the_calls_deadline`, `malformed_grpc_timeout_is_refused_first`,
+      `forwarded_grpc_timeout_metadata_sets_no_deadline` and
+      `reading_the_body_spends_the_calls_deadline` pin the dispatched request.
+    - _Requirements: 7.10, 7.11, 7.12_
+
+- [x] 12. Decode bytes path and query values as gRPC-Gateway does
+  - [x] 12.1 Accept Go's padded standard or URL-safe base64, skipping line breaks and accepting
+    non-zero trailing bits
+    - DONE. `bytes_values_decode_as_grpc_gateway_decodes_them` pins the alphabets, padding, line
+      breaks and trailing bits; `query_bytes_accept_the_url_safe_alphabet` pins a URL-safe page
+      token reaching the request.
+    - _Requirements: 3.9_
+
 ## Task Dependency Graph
 
 ```json
@@ -178,7 +197,8 @@ dispatch, with no copied Temporal service architecture.
     { "id": 3, "tasks": ["4.2", "6.1", "6.2", "7.2", "7.3", "8.1", "8.2", "8.3"] },
     { "id": 4, "tasks": ["6.3", "6.4", "9.1"] },
     { "id": 5, "tasks": ["10.1", "10.2"] },
-    { "id": 6, "tasks": ["10.3", "9.2", "10.4"] }
+    { "id": 6, "tasks": ["10.3", "9.2", "10.4"] },
+    { "id": 7, "tasks": ["11.1", "12.1"] }
   ]
 }
 ```

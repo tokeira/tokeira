@@ -133,11 +133,36 @@ where
             .await
     }
 
+    async fn start_workflow_refusing_new_run(
+        &self,
+        req: StartRequest,
+        completion_callback_limit: usize,
+        own_refusal: Option<String>,
+    ) -> Result<StartWorkflowResult> {
+        self.runtime
+            .start_workflow_with_policy_refusing_new_run(
+                req,
+                completion_callback_limit,
+                own_refusal,
+            )
+            .await
+    }
+
     async fn signal_with_start_workflow(
         &self,
         req: tokeira_kernel::SignalWithStartRequest,
     ) -> Result<SignalWithStartResult> {
         self.runtime.signal_with_start_workflow(req).await
+    }
+
+    async fn signal_with_start_workflow_refusing_new_run(
+        &self,
+        req: tokeira_kernel::SignalWithStartRequest,
+        own_refusal: Option<String>,
+    ) -> Result<SignalWithStartResult> {
+        self.runtime
+            .signal_with_start_workflow_refusing_new_run(req, own_refusal)
+            .await
     }
 
     async fn signal_workflow(
@@ -753,11 +778,12 @@ where
         wait_policy: UpdateWaitPolicy,
         update_request_bytes: u64,
         callbacks_without_request_id: bool,
+        refusals: tokeira_runtime::NewRunRefusals,
     ) -> Result<MultiOperationResult> {
         let timeout: time::Duration =
             time::Duration::try_from(timeout).map_err(|_| anyhow!("invalid timeout"))?;
         self.runtime
-            .execute_multi_operation(
+            .execute_multi_operation_refusing_new_run(
                 start,
                 update_id,
                 update_name,
@@ -767,6 +793,7 @@ where
                 wait_policy,
                 update_request_bytes,
                 callbacks_without_request_id,
+                refusals,
             )
             .await
     }
@@ -1148,7 +1175,7 @@ fn deployment_mutation_outcome<T>(
     }
 }
 
-fn registry_error_to_edge(error: RegistryError) -> EdgeError {
+pub(crate) fn registry_error_to_edge(error: RegistryError) -> EdgeError {
     match error {
         RegistryError::AlreadyExists => {
             EdgeError::AlreadyExists("worker deployment already exists".to_string())

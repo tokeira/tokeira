@@ -226,6 +226,11 @@ backoff math matches v1.31.0 (the tests assert the 1s `InitialInterval` default)
    THE system SHALL apply the v1.31.0 workflow retry-policy defaults before storing the new
    run or recording its started event (`service/history/api/command_attr_validator.go:442,516,566-578` and `common/retrypolicy/retry_policy.go:32-56 @ v1.31.0`): `InitialInterval` 1s, `BackoffCoefficient` 2.0,
    `MaximumInterval` 100×`InitialInterval`, `MaximumAttempts` 0 (unlimited) unless set.
+   On `StartWorkflowExecution`, signal-with-start and the multi-operation start, THE system SHALL then
+   validate the defaulted policy as it validates an activity's, and refuse an invalid one with
+   `INVALID_ARGUMENT`; an absent policy SHALL stay absent
+   (`service/frontend/workflow_handler.go:6594-6603` and `common/retrypolicy/retry_policy.go:32-97 @ v1.31.0`;
+   `api-conformance-start-fields` Requirement 6.4).
 2. THE activity-side `EnsureDefaults` already landed SHALL NOT be regressed; this requirement adds the
    workflow-start-side application.
 3. WHEN a workflow command omits its retry policy, THE translation SHALL preserve `None`;

@@ -201,7 +201,7 @@ impl Harness {
     async fn poll(&self, trace: &mut Trace, label: &str) -> Vec<u8> {
         let response = self
             .grpc
-            .poll_activity_task_queue(Request::new(
+            .poll_activity_task_queue(with_grpc_timeout(
                 workflowservice::PollActivityTaskQueueRequest {
                     namespace: "default".into(),
                     task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
@@ -211,6 +211,7 @@ impl Harness {
                     identity: "golden-worker".into(),
                     ..Default::default()
                 },
+                "70S",
             ))
             .await
             .unwrap()
@@ -880,7 +881,7 @@ async fn unscoped_poll_fields_do_not_admit_targeted_work_and_internal_callbacks_
     assert!(wire_description(&h, &run).await.callbacks.is_empty());
     let poll = h
         .grpc
-        .poll_activity_task_queue(Request::new(
+        .poll_activity_task_queue(with_grpc_timeout(
             workflowservice::PollActivityTaskQueueRequest {
                 namespace: "default".into(),
                 task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
@@ -896,6 +897,7 @@ async fn unscoped_poll_fields_do_not_admit_targeted_work_and_internal_callbacks_
                 worker_instance_key: "instance".into(),
                 ..Default::default()
             },
+            "70S",
         ))
         .await
         .unwrap()
@@ -985,8 +987,14 @@ async fn token_action(
                 workflowservice::RespondActivityTaskFailedRequest {
                     namespace: "default".into(),
                     task_token: token,
+                    // By token a failure must be an application failure.
                     failure: Some(tokeira_proto::failure::Failure {
                         message: "failed".into(),
+                        failure_info: Some(
+                            tokeira_proto::failure::failure::FailureInfo::ApplicationFailureInfo(
+                                Default::default(),
+                            ),
+                        ),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -1046,7 +1054,7 @@ async fn scoped_pickup_provenance_uses_serving_time_with_a_simulated_chasm_clock
         }
         let before = OffsetDateTime::now_utc();
         let result = own
-            .poll_activity_task_queue(Request::new(
+            .poll_activity_task_queue(with_grpc_timeout(
                 workflowservice::PollActivityTaskQueueRequest {
                     namespace: "default".into(),
                     task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
@@ -1062,6 +1070,7 @@ async fn scoped_pickup_provenance_uses_serving_time_with_a_simulated_chasm_clock
                     }),
                     ..Default::default()
                 },
+                "70S",
             ))
             .await;
         let after = OffsetDateTime::now_utc();
@@ -1120,12 +1129,12 @@ proptest! {
             let run = "00000000-0000-4000-8000-000000000012";
             let mut start = h.start_request("scoped", run); start.version_target = Some(target.clone());
             h.bridge.start(start).await.unwrap();
-            let poll = own.poll_activity_task_queue(Request::new(workflowservice::PollActivityTaskQueueRequest {
+            let poll = own.poll_activity_task_queue(with_grpc_timeout(workflowservice::PollActivityTaskQueueRequest {
                 namespace: "default".into(), task_queue: Some(tokeira_proto::taskqueue::TaskQueue { name: QUEUE.into(), ..Default::default() }),
                 identity: "worker".into(), worker_instance_key: "instance".into(),
                 deployment_options: Some(WorkerDeploymentOptions { worker_versioning_mode: WorkerVersioningMode::Versioned as i32, deployment_name: target.deployment_name, build_id: target.build_id, ..Default::default() }),
                 ..Default::default()
-            })).await.unwrap().into_inner();
+            }, "70S")).await.unwrap().into_inner();
             prop_assert!(!poll.task_token.is_empty());
             let digest = tokeira_storage::worker_task_token_digest(&poll.task_token);
             prop_assert!(provenance.get(digest).await.unwrap().is_some());
@@ -1199,13 +1208,21 @@ fn keyword_attributes(values: &[(&str, usize)]) -> tokeira_proto::common::Search
                     (*name).to_owned(),
                     tokeira_proto::common::Payload {
                         metadata: [("encoding".to_owned(), b"json/plain".to_vec())].into(),
-                        data: vec![b'x'; *len],
+                        data: json_string(*len),
                         ..Default::default()
                     },
                 )
             })
             .collect(),
     }
+}
+
+/// A JSON string of `len` bytes, quotes included: a Keyword value of that size.
+fn json_string(len: usize) -> Vec<u8> {
+    let mut data = vec![b'x'; len.max(2)];
+    data[0] = b'"';
+    *data.last_mut().unwrap() = b'"';
+    data
 }
 
 /// The failure the activity closed with: a server failure is terminal for a
@@ -1322,19 +1339,41 @@ async fn standalone_inputs_and_reasons_over_the_blob_size_limit_are_refused() {
 }
 
 // `payload-admission-limits` criteria 2.3 and 2.9: on a standalone activity's
-// start, the input, then the key count, the registered-key check, and the
-// sizes (`chasm/lib/activity/validator.go:344-363 @ v1.31.0`).
+// start, the input, then the search attributes: an unregistered key, the key
+// count, each key's own faults, and the sizes
+// (`chasm/lib/activity/validator.go:248-271, 344-363 @ v1.31.0`).
 #[tokio::test]
-async fn standalone_start_checks_search_attributes_around_the_registered_key_check() {
+async fn standalone_start_checks_search_attributes_in_order() {
     let store = tokeira_projection::InMemoryVisibilityStore::default();
-    tokeira_projection::store::VisibilityStore::register_attr(
-        &store,
-        tokeira_types::DEFAULT_NAMESPACE_ID,
-        "CustomKeywordField".to_owned(),
-        tokeira_projection::types::SearchAttrType::Keyword,
-    )
-    .await
-    .unwrap();
+    let registered: Vec<String> = (0..101).map(|i| format!("Registered{i:03}")).collect();
+    for (name, attr_type) in registered
+        .iter()
+        .map(|name| {
+            (
+                name.as_str(),
+                tokeira_projection::types::SearchAttrType::Int,
+            )
+        })
+        .chain([
+            (
+                "CustomKeywordField",
+                tokeira_projection::types::SearchAttrType::Keyword,
+            ),
+            (
+                "CustomKeywordListField",
+                tokeira_projection::types::SearchAttrType::KeywordList,
+            ),
+        ])
+    {
+        tokeira_projection::store::VisibilityStore::register_attr(
+            &store,
+            tokeira_types::DEFAULT_NAMESPACE_ID,
+            name.to_owned(),
+            attr_type,
+        )
+        .await
+        .unwrap();
+    }
     let h = Harness::with_visibility(
         ActivityConfig {
             enable_standalone: true,
@@ -1369,12 +1408,29 @@ async fn standalone_start_checks_search_attributes_around_the_registered_key_che
         .await,
         "input exceeds length limit"
     );
-    // The key count comes before the registered-key check.
+    // An unregistered key comes before the key count.
     assert_eq!(
-        refusal("count-first", payloads(b"input"), keyword_attributes(&many)).await,
+        refusal(
+            "unknown-first",
+            payloads(b"input"),
+            keyword_attributes(&many)
+        )
+        .await,
+        "Namespace default has no mapping defined for search attribute Unregistered000"
+    );
+    // The key count comes before a key's own fault: every value here is a
+    // string where the key holds an Int.
+    let too_many: Vec<(&str, usize)> = registered.iter().map(|name| (name.as_str(), 3)).collect();
+    assert_eq!(
+        refusal(
+            "count-before-types",
+            payloads(b"input"),
+            keyword_attributes(&too_many)
+        )
+        .await,
         "number of search attributes 101 exceeds limit 100"
     );
-    // The registered-key check comes before the sizes.
+    // An unregistered key comes before the sizes.
     assert_eq!(
         refusal(
             "keys-before-sizes",
@@ -1382,7 +1438,42 @@ async fn standalone_start_checks_search_attributes_around_the_registered_key_che
             keyword_attributes(&[("Unregistered", 3000)])
         )
         .await,
-        "search attribute Unregistered is not defined"
+        "Namespace default has no mapping defined for search attribute Unregistered"
+    );
+    // A system key and a predefined key reserved to the server are refused.
+    for name in ["WorkflowId", "TemporalWorkerDeployment"] {
+        assert_eq!(
+            refusal(
+                "reserved",
+                payloads(b"input"),
+                keyword_attributes(&[(name, 3)])
+            )
+            .await,
+            format!("{name} attribute can't be set in SearchAttributes")
+        );
+    }
+    // A value of the wrong type is refused before the sizes.
+    assert_eq!(
+        refusal(
+            "type-before-sizes",
+            payloads(b"input"),
+            keyword_attributes(&[("Registered000", 3000)])
+        )
+        .await,
+        format!(
+            "invalid value for search attribute Registered000 of type Int: {}",
+            "x".repeat(2998)
+        )
+    );
+    // A single string is not a list.
+    assert_eq!(
+        refusal(
+            "string-for-list",
+            payloads(b"input"),
+            keyword_attributes(&[("CustomKeywordListField", 3)])
+        )
+        .await,
+        "invalid value for search attribute CustomKeywordListField of type KeywordList: x"
     );
     // A registered key's oversized value is refused by the sizes.
     assert_eq!(
@@ -1394,6 +1485,34 @@ async fn standalone_start_checks_search_attributes_around_the_registered_key_che
         .await,
         "search attribute CustomKeywordField value size 3000 exceeds size limit 2048"
     );
+    // A nil value, and a list of one value for a scalar type, are accepted.
+    let json = |data: &[u8]| tokeira_proto::common::Payload {
+        metadata: [("encoding".to_owned(), b"json/plain".to_vec())].into(),
+        data: data.to_vec(),
+        ..Default::default()
+    };
+    let accepted = tokeira_proto::common::SearchAttributes {
+        indexed_fields: [
+            ("CustomKeywordField".to_owned(), json(b"[\"a\"]")),
+            ("Registered000".to_owned(), json(b"null")),
+            (
+                "Registered001".to_owned(),
+                tokeira_proto::common::Payload {
+                    metadata: [("encoding".to_owned(), b"binary/null".to_vec())].into(),
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into(),
+    };
+    h.grpc
+        .start_activity_execution(Request::new(start_activity_request(
+            "accepted",
+            payloads(b"input"),
+            Some(accepted),
+        )))
+        .await
+        .expect("nil values and a one-value list are accepted");
 }
 
 // `payload-admission-limits` criteria 2.5, 2.7 and 2.11.
@@ -1444,4 +1563,91 @@ async fn oversized_standalone_completion_and_heartbeat_fail_the_activity() {
         &standalone_failure(&h, "big-heartbeat", heartbeat).await,
         "Heartbeat details exceed size limit."
     ));
+}
+
+// By task token a standalone activity's failure must be an application
+// failure, whatever its size; the refusal fails no activity. By ID any kind is
+// accepted, and a response with no workflow ID goes to the standalone activity
+// (`service/frontend/workflow_handler.go:1767-1848, 1857-1962 @ v1.31.0`).
+#[tokio::test]
+async fn standalone_failed_responses_check_the_failure_kind_only_by_token() {
+    use tokeira_proto::failure::{Failure, failure::FailureInfo};
+
+    let h = Harness::new();
+    let mut trace = Trace::default();
+    let run = "00000000-0000-4000-8000-0000000000b1";
+    h.start("kind-check", run, &mut trace).await;
+    let token = h.poll(&mut trace, "poll/kind-check").await;
+
+    let not_application = [
+        Failure {
+            message: "no kind".into(),
+            ..Default::default()
+        },
+        Failure {
+            message: "x".repeat(3 * 1024 * 1024),
+            failure_info: Some(FailureInfo::ServerFailureInfo(Default::default())),
+            ..Default::default()
+        },
+    ];
+    for failure in &not_application {
+        let status = h
+            .grpc
+            .respond_activity_task_failed(Request::new(
+                workflowservice::RespondActivityTaskFailedRequest {
+                    namespace: "default".into(),
+                    task_token: token.clone(),
+                    failure: Some(failure.clone()),
+                    // The failure's kind is checked before the identity.
+                    identity: "i".repeat(1001),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect_err("a failure that is not an application failure is refused");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            status.message(),
+            "Failure must have ApplicationFailureInfo."
+        );
+    }
+
+    let status = h
+        .grpc
+        .respond_activity_task_failed(Request::new(
+            workflowservice::RespondActivityTaskFailedRequest {
+                namespace: "default".into(),
+                task_token: token.clone(),
+                failure: Some(Failure {
+                    message: "application".into(),
+                    failure_info: Some(FailureInfo::ApplicationFailureInfo(Default::default())),
+                    ..Default::default()
+                }),
+                identity: "i".repeat(1001),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect_err("an over-long identity is refused");
+    assert_eq!(status.message(), "Identity length exceeds limit.");
+
+    // The refusals left the activity running: the call by ID, with no workflow
+    // ID, reaches it and accepts a failure that is not an application failure.
+    h.grpc
+        .respond_activity_task_failed_by_id(Request::new(
+            workflowservice::RespondActivityTaskFailedByIdRequest {
+                namespace: "default".into(),
+                activity_id: "kind-check".into(),
+                run_id: run.into(),
+                failure: Some(not_application[0].clone()),
+                identity: "golden-worker".into(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("the call by ID accepts any kind of failure");
+    assert_eq!(
+        standalone_failure(&h, "kind-check", run).await.message,
+        "no kind"
+    );
 }

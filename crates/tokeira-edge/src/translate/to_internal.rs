@@ -259,6 +259,10 @@ pub(crate) fn versioning_override_to_kernel(
         VersioningOverride::Pinned {
             deployment_series,
             build_id,
+        }
+        | VersioningOverride::PinnedDeployment {
+            deployment_series,
+            build_id,
         } => KernelVersioningOverride::Pinned {
             version: WorkerDeploymentVersionRef {
                 deployment_name: deployment_series.clone(),
@@ -374,10 +378,16 @@ fn start_versioning(
     override_: Option<&VersioningOverride>,
 ) -> (Option<DeploymentId>, Option<BuildId>) {
     match override_ {
-        Some(VersioningOverride::Pinned {
-            deployment_series,
-            build_id,
-        }) => (
+        Some(
+            VersioningOverride::Pinned {
+                deployment_series,
+                build_id,
+            }
+            | VersioningOverride::PinnedDeployment {
+                deployment_series,
+                build_id,
+            },
+        ) => (
             Some(DeploymentId(deployment_series.clone())),
             Some(BuildId(build_id.clone())),
         ),
@@ -726,6 +736,7 @@ mod tests {
             request_id: None,
             memo: Memo::default(),
             search_attributes: SearchAttributes::default(),
+            search_attribute_admission: None,
             identity: None,
             request_eager_execution: false,
             workflow_start_delay: None,
@@ -745,6 +756,7 @@ mod tests {
             on_conflict_options: None,
             priority: None,
             cron_schedule: None,
+            own_refusal: None,
             run_key: None,
             run_id: None,
             now: Some(OffsetDateTime::UNIX_EPOCH),
@@ -761,6 +773,7 @@ mod tests {
             request_id: None,
             memo: Memo::default(),
             search_attributes: SearchAttributes::default(),
+            search_attribute_admission: None,
             identity: None,
             workflow_execution_timeout: None,
             workflow_run_timeout: None,
@@ -777,6 +790,8 @@ mod tests {
             cron_schedule: None,
             signal_name: "signal".to_string(),
             signal_input: Payloads::default(),
+            signal_refusal: None,
+            own_refusal: None,
         }
     }
 

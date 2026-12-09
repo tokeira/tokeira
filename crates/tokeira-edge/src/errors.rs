@@ -393,6 +393,9 @@ impl From<anyhow::Error> for EdgeError {
         if value.is::<tokeira_storage::PersistenceCapacityExhausted>() {
             return Self::PersistenceLimitExceeded;
         }
+        if let Some(refused) = value.downcast_ref::<tokeira_runtime::NewRunRefused>() {
+            return Self::BadRequest(refused.message.clone());
+        }
         if let Some(error) = value.downcast_ref::<tokeira_runtime::ActivityDemandCapacity>() {
             return Self::ResourceExhausted(error.to_string());
         }

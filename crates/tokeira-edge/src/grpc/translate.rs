@@ -45,13 +45,13 @@ use tokeira_proto::{
     conversions::{
         ProtoConversionError,
         common::{
-            failure_to_payload, headers_from_domain, headers_to_domain, is_temporal_nil_payload,
-            memo_from_domain, memo_to_domain, payload_from_domain, payload_to_domain,
-            payload_to_failure, payloads_from_domain, payloads_to_domain,
-            search_attr_payload_to_domain, search_attr_value_to_payload,
-            search_attributes_from_domain, search_attributes_to_domain, task_queue_from_domain,
-            task_queue_to_domain, to_proto_duration, to_proto_timestamp,
-            workflow_execution_from_ids,
+            absent_failure_payload, failure_to_payload, headers_from_domain, headers_to_domain,
+            is_temporal_nil_payload, memo_from_domain, memo_to_domain, payload_from_domain,
+            payload_to_domain, payload_to_failure, payload_to_optional_failure,
+            payloads_from_domain, payloads_to_domain, search_attr_payload_to_domain,
+            search_attr_value_to_payload, search_attributes_from_domain,
+            search_attributes_to_domain, task_queue_from_domain, task_queue_to_domain,
+            to_proto_duration, to_proto_timestamp, workflow_execution_from_ids,
         },
     },
     enums,
@@ -107,10 +107,11 @@ use crate::{
         NamespaceDescription, NamespaceStateUpdate, OnConflictOptions as EdgeOnConflictOptions,
         PollWorkflowTaskQueueRequest, PollWorkflowTaskQueueResponse, Priority as EdgePriority,
         PriorityChange, ProtocolMessageDto, QueryResultDto,
-        RegisterNamespaceRequest as EdgeRegisterNamespaceRequest,
+        RegisterNamespaceRequest as EdgeRegisterNamespaceRequest, RequestedRetention,
         ResetWorkflowExecutionRequest as EdgeResetWorkflowExecutionRequest,
         ResetWorkflowExecutionResponse as EdgeResetWorkflowExecutionResponse,
         RespondWorkflowTaskCompletedRequest, RespondWorkflowTaskCompletedResponse,
+        SearchAttributeAdmission,
         SignalWithStartWorkflowExecutionRequest as EdgeSignalWithStartWorkflowExecutionRequest,
         SignalWithStartWorkflowExecutionResponse as EdgeSignalWithStartWorkflowExecutionResponse,
         SignalWorkflowExecutionRequest, SignalWorkflowExecutionResponse,
@@ -237,6 +238,33 @@ pub(crate) fn validate_start_durations(
         })?;
     }
     Ok(())
+}
+
+/// A client start's three timeouts, in v1.31.0's order
+/// (`validateStartWorkflowTimeouts`, `validateSignalWithStartWorkflowTimeouts`,
+/// service/frontend/workflow_handler.go:6622-6656 @ v1.31.0).
+fn validate_start_timeouts(
+    execution: Option<&prost_types::Duration>,
+    run: Option<&prost_types::Duration>,
+    task: Option<&prost_types::Duration>,
+) -> Result<(), ProtoConversionError> {
+    validate_start_durations(execution, run, task, None)
+}
+
+/// A start's delay: never together with a cron schedule, then a valid duration.
+/// v1.31.0 tests the delay's presence, so a zero delay with a cron schedule is
+/// refused too (`validateWorkflowStartDelay`,
+/// service/frontend/workflow_handler.go:6659-6672; errors.go:63 @ v1.31.0).
+fn validate_start_delay(
+    cron_schedule: &str,
+    delay: Option<&prost_types::Duration>,
+) -> Result<(), ProtoConversionError> {
+    if !cron_schedule.is_empty() && delay.is_some() {
+        return Err(invalid_argument(
+            "CronSchedule and WorkflowStartDelay may not be used together.",
+        ));
+    }
+    validate_start_durations(None, None, None, delay)
 }
 
 /// The one-attempt exception precedes duration validation in
@@ -844,15 +872,17 @@ fn priority_from_kernel(priority: &KernelPriority) -> proto_common::Priority {
     }
 }
 
+/// A start's on-conflict options, with v1.31.0's one refusal, made between
+/// the ID policies and the search attributes
+/// (`validateOnConflictOptions`, service/frontend/workflow_handler.go:652-654,
+/// 6200-6208 @ v1.31.0).
 fn on_conflict_options_to_edge(
     options: Option<&workflow::OnConflictOptions>,
 ) -> Result<Option<EdgeOnConflictOptions>, ProtoConversionError> {
     match options {
-        Some(options) if options.attach_completion_callbacks && !options.attach_request_id => {
-            Err(ProtoConversionError::MissingField(
-                "StartWorkflowExecutionRequest.on_conflict_options.attach_request_id",
-            ))
-        }
+        Some(options) if options.attach_completion_callbacks && !options.attach_request_id => Err(
+            invalid_argument("attaching request ID is required for attaching completion callbacks"),
+        ),
         Some(options) => Ok(Some(EdgeOnConflictOptions {
             attach_request_id: options.attach_request_id,
             attach_completion_callbacks: options.attach_completion_callbacks,
@@ -1174,34 +1204,34 @@ fn migrate_reuse_policy(
     }
 }
 
-// Read the modern oneof first, then the deprecated v0.30/v0.31 fields. Temporal
-// v1.31.0 accepts both shapes and validates the modern pinned version before
-// consulting the deprecated behavior (`ValidateVersioningOverride`,
-// `common/worker_versioning/worker_versioning.go:672-718 @ v1.31.0`).
+/// Read a versioning override as v1.31.0's `ValidateVersioningOverride` reads
+/// it, apart from the check that a pinned version is present in the task
+/// queue, which the service makes
+/// (`common/worker_versioning/worker_versioning.go:672-725 @ v1.31.0`).
+///
+/// `auto_upgrade = true` is accepted at once. A `pinned` message needs its
+/// version, then a behavior other than UNSPECIFIED; its version's names are
+/// not looked at. Anything else, an `auto_upgrade` of `false` included, is
+/// read by the deprecated `behavior`, `deployment` and `pinned_version`
+/// fields.
 #[allow(deprecated)]
 fn versioning_override_to_edge(
     override_: Option<workflow::VersioningOverride>,
 ) -> Result<Option<VersioningOverride>, ProtoConversionError> {
+    use workflow::versioning_override::{Override, PinnedOverrideBehavior};
+
     let Some(override_) = override_ else {
         return Ok(None);
     };
     match override_.r#override {
-        Some(workflow::versioning_override::Override::Pinned(pinned)) => {
-            if pinned.behavior
-                != workflow::versioning_override::PinnedOverrideBehavior::Pinned as i32
-            {
-                return Err(ProtoConversionError::InvalidArgument(
-                    "must specify pinned override behavior if override is pinned.".to_string(),
-                ));
-            }
-            let version = pinned.version.ok_or_else(|| {
-                ProtoConversionError::InvalidArgument(
-                    "must provide version if override is pinned.".to_string(),
-                )
-            })?;
-            if version.deployment_name.is_empty() || version.build_id.is_empty() {
-                return Err(ProtoConversionError::MissingField(
-                    "VersioningOverride.pinned.version.deployment_name/build_id",
+        Some(Override::AutoUpgrade(true)) => return Ok(Some(VersioningOverride::AutoUpgrade)),
+        Some(Override::Pinned(pinned)) => {
+            let version = pinned
+                .version
+                .ok_or_else(|| invalid_argument("must provide version if override is pinned."))?;
+            if pinned.behavior == PinnedOverrideBehavior::Unspecified as i32 {
+                return Err(invalid_argument(
+                    "must specify pinned override behavior if override is pinned.",
                 ));
             }
             return Ok(Some(VersioningOverride::Pinned {
@@ -1209,157 +1239,418 @@ fn versioning_override_to_edge(
                 build_id: version.build_id,
             }));
         }
-        Some(workflow::versioning_override::Override::AutoUpgrade(true)) => {
-            return Ok(Some(VersioningOverride::AutoUpgrade));
-        }
-        Some(workflow::versioning_override::Override::AutoUpgrade(false)) => {
-            return Err(ProtoConversionError::InvalidArgument(
-                "override behavior is required".to_string(),
-            ));
-        }
         // v132-worker-deployments owns OneTime. Before resync, its unknown
         // oneof tag decoded as absent and legacy behavior remained authoritative.
-        None | Some(workflow::versioning_override::Override::OneTime(_)) => {}
+        Some(Override::AutoUpgrade(false) | Override::OneTime(_)) | None => {}
     }
-    match enums::VersioningBehavior::try_from(override_.behavior).ok() {
-        Some(enums::VersioningBehavior::Pinned) => {
-            let deployment = override_
-                .deployment
-                .ok_or(ProtoConversionError::MissingField(
-                    "VersioningOverride.deployment",
-                ))?;
-            if deployment.series_name.is_empty() || deployment.build_id.is_empty() {
-                return Err(ProtoConversionError::MissingField(
-                    "VersioningOverride.deployment.series_name/build_id",
+    match override_.behavior {
+        behavior if behavior == enums::VersioningBehavior::Pinned as i32 => {
+            if let Some(deployment) = override_.deployment {
+                // `ValidateDeployment`, worker_versioning.go:514-530.
+                if deployment.series_name.is_empty() {
+                    return Err(invalid_argument("deployment name cannot be empty"));
+                }
+                if deployment.series_name.contains(['.', ':']) {
+                    return Err(invalid_argument(
+                        "deployment name cannot contain '.' or ':'",
+                    ));
+                }
+                if deployment.build_id.is_empty() {
+                    return Err(invalid_argument("deployment build ID cannot be empty"));
+                }
+                Ok(Some(VersioningOverride::PinnedDeployment {
+                    deployment_series: deployment.series_name,
+                    build_id: deployment.build_id,
+                }))
+            } else if !override_.pinned_version.is_empty() {
+                let (deployment_series, build_id) =
+                    deprecated_version_string(&override_.pinned_version).ok_or_else(|| {
+                        // `ValidateDeploymentVersionStringV31`,
+                        // worker_versioning.go:587-596.
+                        ProtoConversionError::InvalidArgument(format!(
+                            "invalid version string {}, expected format is \
+                             \"<deployment_name>.<build_id>\"",
+                            go_quoted(&override_.pinned_version)
+                        ))
+                    })?;
+                Ok(Some(VersioningOverride::Pinned {
+                    deployment_series,
+                    build_id,
+                }))
+            } else {
+                Err(invalid_argument(
+                    "must provide deployment (deprecated) or pinned version if behavior is 'PINNED'",
+                ))
+            }
+        }
+        behavior if behavior == enums::VersioningBehavior::AutoUpgrade as i32 => {
+            if override_.deployment.is_some() {
+                return Err(invalid_argument(
+                    "only provide deployment if behavior is 'PINNED'",
                 ));
             }
-            Ok(Some(VersioningOverride::Pinned {
-                deployment_series: deployment.series_name,
-                build_id: deployment.build_id,
-            }))
+            if !override_.pinned_version.is_empty() {
+                return Err(invalid_argument(
+                    "only provide pinned version if behavior is 'PINNED'",
+                ));
+            }
+            Ok(Some(VersioningOverride::AutoUpgrade))
         }
-        Some(enums::VersioningBehavior::AutoUpgrade) => Ok(Some(VersioningOverride::AutoUpgrade)),
-        _ => Ok(None),
+        behavior if behavior == enums::VersioningBehavior::Unspecified as i32 => {
+            Err(invalid_argument("override behavior is required"))
+        }
+        behavior => Err(ProtoConversionError::InvalidArgument(format!(
+            "override behavior {behavior} not recognized"
+        ))),
     }
 }
 
-/// Validate and reduce an `UpdateWorkflowExecutionOptions` field mask.
+/// Split a deprecated `<deployment_name>.<build_id>` version string at its
+/// first `.`, or at its first `:` when a `.` is present and the `:` comes
+/// first; both parts must be non-empty
+/// (`WorkerDeploymentVersionFromStringV31`,
+/// common/worker_versioning/worker_versioning.go:1103-1128 @ v1.31.0). A
+/// string with a `:` and no `.` has no build ID by that reading.
 ///
-/// Whole Priority replacement and nested field merging mirror
-/// `mergeWorkflowExecutionOptions` (`service/history/api/updateworkflowoptions/api.go
-/// @ v1.31.0`). Nested merging is represented explicitly here and applied only
-/// after the current authoritative run is loaded.
-pub fn update_workflow_execution_options_request_to_edge(
-    req: workflowservice::UpdateWorkflowExecutionOptionsRequest,
-) -> Result<EdgeUpdateWorkflowExecutionOptionsRequest, ProtoConversionError> {
-    let execution = req
-        .workflow_execution
-        .ok_or(ProtoConversionError::MissingField(
-            "UpdateWorkflowExecutionOptionsRequest.workflow_execution",
-        ))?;
-    if execution.workflow_id.trim().is_empty() {
-        return Err(ProtoConversionError::MissingField(
-            "UpdateWorkflowExecutionOptionsRequest.workflow_execution.workflow_id",
-        ));
+/// `__unversioned__` names no version. v1.31.0 passes it on to the task queue
+/// check as a nil version, which that check cannot read; Tokeira refuses it
+/// here as a string that names no version.
+fn deprecated_version_string(version: &str) -> Option<(String, String)> {
+    if version == "__unversioned__" {
+        return None;
     }
+    let (mut name, mut build_id) = version.split_once('.').unwrap_or((version, ""));
+    if let (true, Some((name32, build_id32))) = (version.contains('.'), version.split_once(':'))
+        && name32.len() < name.len()
+    {
+        (name, build_id) = (name32, build_id32);
+    }
+    (!name.is_empty() && !build_id.is_empty()).then(|| (name.to_owned(), build_id.to_owned()))
+}
 
-    let paths = req.update_mask.map(|mask| mask.paths).unwrap_or_default();
-    if paths.is_empty() {
-        return Ok(EdgeUpdateWorkflowExecutionOptionsRequest {
-            namespace: req.namespace,
-            workflow_id: execution.workflow_id,
-            run_id: (!execution.run_id.is_empty()).then_some(execution.run_id),
-            versioning_override: VersioningOverrideChange::Unchanged,
-            priority: PriorityChange::Unchanged,
-            identity: req.identity,
-        });
-    }
-    let (mut behavior_masked, mut deployment_masked) = (false, false);
-    let mut versioning_masked = false;
-    let mut whole_priority_masked = false;
-    let mut priority_key_masked = false;
-    let mut fairness_key_masked = false;
-    let mut fairness_weight_masked = false;
-    for path in &paths {
-        match path.as_str() {
-            // The whole field, or both deprecated sub-fields together.
-            "versioning_override" => versioning_masked = true,
-            "versioning_override.behavior" => {
-                behavior_masked = true;
-                versioning_masked = true;
+/// A field of `WorkflowExecutionOptions`, or of a message beneath it, as a
+/// field mask path sees it: its proto name, and the fields of its message
+/// when it is a singular message field.
+struct MaskField {
+    name: &'static str,
+    fields: &'static [MaskField],
+}
+
+const fn scalar(name: &'static str) -> MaskField {
+    MaskField { name, fields: &[] }
+}
+
+const DURATION_FIELDS: &[MaskField] = &[scalar("seconds"), scalar("nanos")];
+
+/// `temporal.api.workflow.v1.WorkflowExecutionOptions` at go.temporal.io/api
+/// v1.63.5, the version v1.32.0 builds with and the frontend's mask check
+/// reads (`service/frontend/workflow_handler.go:7089 @ v1.32.0`). v1.31.0
+/// read v1.62.8's message, which had no one-time override and other
+/// time-skipping fields, so the paths it accepted differ. No field beneath it
+/// is a list or a map. A test compares this table with the message's
+/// descriptor.
+const WORKFLOW_EXECUTION_OPTIONS_FIELDS: &[MaskField] = &[
+    MaskField {
+        name: "versioning_override",
+        fields: &[
+            scalar("behavior"),
+            MaskField {
+                name: "deployment",
+                fields: &[scalar("series_name"), scalar("build_id")],
+            },
+            scalar("pinned_version"),
+            MaskField {
+                name: "pinned",
+                fields: &[
+                    scalar("behavior"),
+                    MaskField {
+                        name: "version",
+                        fields: &[scalar("build_id"), scalar("deployment_name")],
+                    },
+                ],
+            },
+            scalar("auto_upgrade"),
+            MaskField {
+                name: "one_time",
+                fields: &[MaskField {
+                    name: "target_deployment_version",
+                    fields: &[scalar("build_id"), scalar("deployment_name")],
+                }],
+            },
+        ],
+    },
+    MaskField {
+        name: "priority",
+        fields: &[
+            scalar("priority_key"),
+            scalar("fairness_key"),
+            scalar("fairness_weight"),
+        ],
+    },
+    MaskField {
+        name: "time_skipping_config",
+        fields: &[
+            scalar("enabled"),
+            MaskField {
+                name: "fast_forward_config",
+                fields: &[
+                    scalar("id"),
+                    MaskField {
+                        name: "duration",
+                        fields: DURATION_FIELDS,
+                    },
+                ],
+            },
+            scalar("disable_propagation"),
+            scalar("max_session_skip_count"),
+        ],
+    },
+];
+
+/// Whether `path` names a field of `WorkflowExecutionOptions` as protobuf-go's
+/// `fieldmaskpb` reads it: every dot-separated segment is the proto name of a
+/// field of the message the segment before it named. An empty segment, a
+/// lowerCamel name and a segment after a scalar field are all invalid
+/// (`numValidPaths`, `rangeFields`,
+/// google.golang.org/protobuf v1.36.10 types/known/fieldmaskpb).
+fn is_workflow_execution_options_path(path: &str) -> bool {
+    let mut fields = WORKFLOW_EXECUTION_OPTIONS_FIELDS;
+    path.split('.').all(
+        |segment| match fields.iter().find(|field| field.name == segment) {
+            Some(field) => {
+                fields = field.fields;
+                true
             }
-            "versioning_override.deployment" => {
-                deployment_masked = true;
-                versioning_masked = true;
+            None => false,
+        },
+    )
+}
+
+/// `text` as Go's `%q` prints it. Control characters and white space other
+/// than U+0020 are escaped; Go also escapes the other code points its
+/// `unicode.IsPrint` rejects, which this does not know and prints as they
+/// are.
+fn go_quoted(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '\u{07}' => quoted.push_str("\\a"),
+            '\u{08}' => quoted.push_str("\\b"),
+            '\u{0c}' => quoted.push_str("\\f"),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            '\u{0b}' => quoted.push_str("\\v"),
+            ch if (ch as u32) < 0x20 || ch as u32 == 0x7f => {
+                quoted.push_str(&format!("\\x{:02x}", ch as u32));
             }
-            "priority" => whole_priority_masked = true,
-            "priority.priority_key" | "priority.priorityKey" => priority_key_masked = true,
-            "priority.fairness_key" | "priority.fairnessKey" => fairness_key_masked = true,
-            "priority.fairness_weight" | "priority.fairnessWeight" => {
-                fairness_weight_masked = true;
+            ch if ch.is_control() || (ch.is_whitespace() && ch != ' ') => {
+                if (ch as u32) < 0x1_0000 {
+                    quoted.push_str(&format!("\\u{:04x}", ch as u32));
+                } else {
+                    quoted.push_str(&format!("\\U{:08x}", ch as u32));
+                }
             }
-            other => {
-                return Err(ProtoConversionError::InvalidArgument(format!(
-                    "unsupported update_mask path: {other}"
-                )));
-            }
+            ch => quoted.push(ch),
         }
     }
-    // Deprecated sub-fields must be masked together (v1.31.0 `mergeWorkflowExecutionOptions`).
-    if behavior_masked != deployment_masked {
-        return Err(ProtoConversionError::InvalidArgument(
-            "versioning_override fields must be updated together".to_string(),
-        ));
-    }
+    quoted.push('"');
+    quoted
+}
 
-    let options = req.workflow_execution_options.unwrap_or_default();
-    let implied_pinned = versioning_masked
-        && options
-            .versioning_override
-            .as_ref()
-            .is_some_and(|override_| {
-                matches!(
-                    override_.r#override.as_ref(),
-                    Some(workflow::versioning_override::Override::Pinned(pinned))
-                        if pinned.behavior
-                            == workflow::versioning_override::PinnedOverrideBehavior::Pinned as i32
-                            && pinned.version.is_none()
-                )
-            });
-    let versioning_override = if !versioning_masked {
+/// protobuf-go's error for the first path of `paths` that is not a path of
+/// `WorkflowExecutionOptions`
+/// (`FieldMask.Append`, google.golang.org/protobuf v1.36.10
+/// types/known/fieldmaskpb). protobuf-go puts U+0020 or U+00A0 after
+/// `proto:`, chosen by a hash of the server's binary so that no caller
+/// compares the text (`internal/errors`, `internal/detrand`); Tokeira always
+/// writes U+0020, one of the two a v1.31.0 build can write.
+fn workflow_execution_options_mask_fault(paths: &[String]) -> Option<String> {
+    let path = paths
+        .iter()
+        .find(|path| !is_workflow_execution_options_path(path))?;
+    Some(format!(
+        "proto: invalid path {} for message \"temporal.api.workflow.v1.WorkflowExecutionOptions\"",
+        go_quoted(path)
+    ))
+}
+
+/// A workflow execution options change, with each of its faults kept apart:
+/// the call, a batch operation and a reset's post-reset operation report them
+/// in different places.
+pub(crate) struct WorkflowExecutionOptionsChange {
+    /// The first path that is not a path of the options message, as
+    /// protobuf-go words it. The frontend prefixes `error parsing UpdateMask:`
+    /// and history's merge `error applying update_options:`
+    /// (service/frontend/workflow_handler.go:6818-6821;
+    /// service/history/api/updateworkflowoptions/api.go:139-142, 183-186
+    /// @ v1.31.0).
+    pub(crate) mask_fault: Option<String>,
+    /// The fault of the options' priority, which the frontend checks whatever
+    /// the mask names (service/frontend/workflow_handler.go:6822-6824
+    /// @ v1.31.0).
+    pub(crate) priority_fault: Option<ProtoConversionError>,
+    /// The requested override is pinned with a behavior and no version, which
+    /// history fills from the run's current pinned version
+    /// (service/history/api/updateworkflowoptions/api.go:60-79 @ v1.31.0).
+    pub(crate) implied_pinned: bool,
+    /// The fault of the requested versioning override, checked whatever the
+    /// mask names (api.go:81-85 @ v1.31.0).
+    pub(crate) override_fault: Option<String>,
+    /// The requested override, when it is sound and complete.
+    pub(crate) checked_override: Option<VersioningOverride>,
+    /// The merge's own fault: the two deprecated override fields named apart
+    /// (api.go:189-203 @ v1.31.0).
+    pub(crate) merge_fault: Option<String>,
+    pub(crate) versioning_override: VersioningOverrideChange,
+    pub(crate) priority: PriorityChange,
+}
+
+/// Reduce an options message and a field mask to the change they ask for, as
+/// `mergeWorkflowExecutionOptions` reads them: a path the merge does not use
+/// changes nothing (service/history/api/updateworkflowoptions/api.go:179-234;
+/// common/util/proto.go:38-48 @ v1.31.0). An absent mask or message reads as
+/// empty.
+pub(crate) fn workflow_execution_options_change(
+    options: Option<workflow::WorkflowExecutionOptions>,
+    mask: Option<prost_types::FieldMask>,
+) -> WorkflowExecutionOptionsChange {
+    let options = options.unwrap_or_default();
+    let paths = mask.map(|mask| mask.paths).unwrap_or_default();
+    let mask_fault = workflow_execution_options_mask_fault(&paths);
+    let named = |path: &str| paths.iter().any(|named| named == path);
+
+    let (priority_value, priority_fault) = match priority_to_edge(options.priority.as_ref()) {
+        Ok(priority) => (priority, None),
+        Err(error) => (None, Some(error)),
+    };
+
+    let implied_pinned = options
+        .versioning_override
+        .as_ref()
+        .is_some_and(|override_| {
+            matches!(
+                override_.r#override.as_ref(),
+                Some(workflow::versioning_override::Override::Pinned(pinned))
+                    if pinned.behavior
+                        != workflow::versioning_override::PinnedOverrideBehavior::Unspecified as i32
+                        && pinned.version.is_none()
+            )
+        });
+    let (checked_override, override_fault) = if implied_pinned {
+        (None, None)
+    } else {
+        match versioning_override_to_edge(options.versioning_override) {
+            Ok(override_) => (override_, None),
+            Err(error) => (None, Some(error.to_string())),
+        }
+    };
+
+    // The whole field, or both deprecated sub-fields together.
+    let (behavior_named, deployment_named) = (
+        named("versioning_override.behavior"),
+        named("versioning_override.deployment"),
+    );
+    let merge_fault = (behavior_named != deployment_named).then(|| {
+        "error applying update_options: versioning_override fields must be updated together"
+            .to_owned()
+    });
+    let versioning_named = named("versioning_override") || behavior_named || deployment_named;
+    let sound = mask_fault.is_none() && override_fault.is_none() && merge_fault.is_none();
+    let versioning_override = if !versioning_named || !sound {
         VersioningOverrideChange::Unchanged
     } else if implied_pinned {
         VersioningOverrideChange::SetImpliedPinned
     } else {
-        match versioning_override_to_edge(options.versioning_override)? {
+        match checked_override.clone() {
             Some(override_) => VersioningOverrideChange::Set(override_),
             None => VersioningOverrideChange::Clear,
         }
     };
-    let priority = if whole_priority_masked {
-        PriorityChange::Replace(priority_to_edge(options.priority.as_ref())?)
-    } else if priority_key_masked || fairness_key_masked || fairness_weight_masked {
-        let value = priority_to_edge(options.priority.as_ref())?.unwrap_or(EdgePriority {
+
+    let (priority_key_named, fairness_key_named, fairness_weight_named) = (
+        named("priority.priority_key"),
+        named("priority.fairness_key"),
+        named("priority.fairness_weight"),
+    );
+    let priority = if mask_fault.is_some() || priority_fault.is_some() {
+        PriorityChange::Unchanged
+    } else if named("priority") {
+        PriorityChange::Replace(priority_value)
+    } else if priority_key_named || fairness_key_named || fairness_weight_named {
+        let value = priority_value.unwrap_or(EdgePriority {
             priority_key: 0,
             fairness_key: String::new(),
             fairness_weight: 0.0,
         });
         PriorityChange::Patch {
-            priority_key: priority_key_masked.then_some(value.priority_key),
-            fairness_key: fairness_key_masked.then_some(value.fairness_key),
-            fairness_weight: fairness_weight_masked.then_some(value.fairness_weight),
+            priority_key: priority_key_named.then_some(value.priority_key),
+            fairness_key: fairness_key_named.then_some(value.fairness_key),
+            fairness_weight: fairness_weight_named.then_some(value.fairness_weight),
         }
     } else {
         PriorityChange::Unchanged
     };
 
+    WorkflowExecutionOptionsChange {
+        mask_fault,
+        priority_fault,
+        implied_pinned,
+        override_fault,
+        checked_override,
+        merge_fault,
+        versioning_override,
+        priority,
+    }
+}
+
+/// Translate an `UpdateWorkflowExecutionOptions` call.
+///
+/// The frontend requires the workflow ID, then the mask, then the options,
+/// then that every path of the mask is a path of the options message, and
+/// then checks the priority whatever the mask names; a mask that is present
+/// and empty changes nothing and is accepted
+/// (service/frontend/workflow_handler.go:6805-6824 @ v1.31.0). History's
+/// checks of the override and the merge's own fault come after the workflow
+/// is found running, so their faults travel with the request
+/// (service/history/api/updateworkflowoptions/api.go:35-90 @ v1.31.0).
+pub fn update_workflow_execution_options_request_to_edge(
+    req: workflowservice::UpdateWorkflowExecutionOptionsRequest,
+) -> Result<EdgeUpdateWorkflowExecutionOptionsRequest, ProtoConversionError> {
+    // An absent execution reads as an empty ID, whitespace is an ID like any
+    // other, and the run ID's form is left to history.
+    let execution = req.workflow_execution.unwrap_or_default();
+    if execution.workflow_id.is_empty() {
+        return Err(invalid_argument("WorkflowId is not set on request."));
+    }
+    if req.update_mask.is_none() {
+        return Err(invalid_argument("UpdateMask is required"));
+    }
+    if req.workflow_execution_options.is_none() {
+        return Err(invalid_argument("WorkflowExecutionOptions is required"));
+    }
+    let change = workflow_execution_options_change(req.workflow_execution_options, req.update_mask);
+    if let Some(fault) = change.mask_fault {
+        return Err(ProtoConversionError::InvalidArgument(format!(
+            "error parsing UpdateMask: {fault}"
+        )));
+    }
+    if let Some(fault) = change.priority_fault {
+        return Err(fault);
+    }
     Ok(EdgeUpdateWorkflowExecutionOptionsRequest {
         namespace: req.namespace,
         workflow_id: execution.workflow_id,
         run_id: (!execution.run_id.is_empty()).then_some(execution.run_id),
-        versioning_override,
-        priority,
+        versioning_override: change.versioning_override,
+        priority: change.priority,
         identity: req.identity,
+        override_fault: change.override_fault,
+        checked_override: change.checked_override,
+        merge_fault: change.merge_fault,
     })
 }
 
@@ -1441,48 +1732,93 @@ fn reject_internal_per_ns_task_queue(task_queue: &str) -> Result<(), ProtoConver
     Ok(())
 }
 
+/// Translate a client start, making v1.31.0's request checks in its order
+/// (`prepareStartWorkflowRequest`, service/frontend/workflow_handler.go:593-687
+/// @ v1.31.0): the workflow ID, the retry policy, the start delay, the cron
+/// schedule, the type, the task queue, the three timeouts, the request ID, the
+/// ID policies and on-conflict options, then priority, callbacks and links.
+///
+/// The search attributes are not judged here. v1.31.0 checks them between the
+/// on-conflict options and priority, against the namespace's registered
+/// attributes, which translation cannot read: the request carries them as sent
+/// in `search_attribute_admission`, and the service checks them once the
+/// namespace is admitted. A fault among the checks that follow them is carried
+/// there too when the request has search attributes, so that the service
+/// reports a search attribute fault first, as v1.31.0 does.
 pub fn start_request_to_edge(
     req: workflowservice::StartWorkflowExecutionRequest,
 ) -> Result<StartWorkflowExecutionRequest, ProtoConversionError> {
-    validate_start_durations(
+    stage_start_request(req, false)?.into_request()
+}
+
+/// A start that has passed the checks v1.31.0 makes before the search
+/// attributes, with the first fault of each stage that follows them.
+struct StagedStart {
+    /// The translated request. The fields a faulty stage would have produced
+    /// are left empty.
+    request: StartWorkflowExecutionRequest,
+    /// The frontend's later checks: priority, callbacks and links, and for
+    /// the start operation of ExecuteMultiOperation its three prohibitions
+    /// (service/frontend/workflow_handler.go:667-687, 803-819 @ v1.31.0).
+    frontend: Option<ProtoConversionError>,
+    /// History's checks of a start it is about to make: the input and memo
+    /// limits, then the versioning override
+    /// (service/history/api/create_workflow_util.go:262-316;
+    /// service/history/api/startworkflow/api.go:133-142 @ v1.31.0).
+    history: Option<ProtoConversionError>,
+    /// Tokeira's own refusals of fields it does not serve. They come after
+    /// every check v1.31.0 makes, its ID policies included, and apply only
+    /// where a run is about to be started: the runtime makes them.
+    own: Option<ProtoConversionError>,
+}
+
+impl StagedStart {
+    /// The request of a start on its own. The first fault among v1.31.0's
+    /// checks, in its order, waits behind the search attributes when the
+    /// request sent any and is returned at once otherwise: history makes its
+    /// checks of a start on every path of the call
+    /// (service/history/api/startworkflow/api.go:119-142, 182-189 @ v1.31.0).
+    /// Tokeira's own refusal travels with the request.
+    fn into_request(self) -> Result<StartWorkflowExecutionRequest, ProtoConversionError> {
+        let mut request = self.request;
+        request.own_refusal = self.own.map(|error| error.to_string());
+        let Some(error) = self.frontend.or(self.history) else {
+            return Ok(request);
+        };
+        match request
+            .search_attribute_admission
+            .as_mut()
+            .filter(|admission| !admission.sent.indexed_fields.is_empty())
+        {
+            Some(admission) => {
+                admission.later_refusal = Some(error.to_string());
+                Ok(request)
+            }
+            None => Err(error),
+        }
+    }
+}
+
+/// Make a start's checks in v1.31.0's order. A fault before the search
+/// attributes is returned; the later stages are each checked and their first
+/// faults kept apart, because ExecuteMultiOperation treats them differently.
+fn stage_start_request(
+    mut req: workflowservice::StartWorkflowExecutionRequest,
+    multi_operation: bool,
+) -> Result<StagedStart, ProtoConversionError> {
+    validate_workflow_id(&req.workflow_id)?;
+    let retry_policy = workflow_retry_policy(req.retry_policy.as_ref())?;
+    validate_start_delay(&req.cron_schedule, req.workflow_start_delay.as_ref())?;
+    let cron_schedule = non_empty(std::mem::take(&mut req.cron_schedule));
+    validate_client_cron_schedule(cron_schedule.as_deref())?;
+    validate_workflow_type(req.workflow_type.as_ref())?;
+    let task_queue = validate_user_task_queue(req.task_queue.as_ref())?;
+    validate_start_timeouts(
         req.workflow_execution_timeout.as_ref(),
         req.workflow_run_timeout.as_ref(),
         req.workflow_task_timeout.as_ref(),
-        req.workflow_start_delay.as_ref(),
     )?;
-    validate_retry_durations(req.retry_policy.as_ref())?;
-    reject_behavioral_time_skipping(
-        req.time_skipping_config.as_ref(),
-        "StartWorkflowExecutionRequest.time_skipping_config",
-    )?;
-    if req.continued_failure.is_some() {
-        return Err(ProtoConversionError::MissingField(
-            "StartWorkflowExecutionRequest.continued_failure",
-        ));
-    }
-    if req.last_completion_result.is_some() {
-        return Err(ProtoConversionError::MissingField(
-            "StartWorkflowExecutionRequest.last_completion_result",
-        ));
-    }
-    if req.workflow_start_delay.is_some() && !req.cron_schedule.is_empty() {
-        return Err(ProtoConversionError::MissingField(
-            "StartWorkflowExecutionRequest.workflow_start_delay/cron_schedule",
-        ));
-    }
-
-    let task_queue = req
-        .task_queue
-        .as_ref()
-        .ok_or(ProtoConversionError::MissingField(
-            "StartWorkflowExecutionRequest.task_queue",
-        ))?;
-    reject_internal_per_ns_task_queue(&task_queue.name)?;
-
-    let cron_schedule = non_empty(req.cron_schedule);
-    validate_client_cron_schedule(cron_schedule.as_deref())?;
-    // Start validates cron and task queue before policy compatibility
-    // (service/frontend/workflow_handler.go:622-650 @ v1.31.0).
+    validate_request_id_length(&req.request_id)?;
     validate_workflow_id_policies(
         req.workflow_id_reuse_policy,
         req.workflow_id_conflict_policy,
@@ -1494,21 +1830,78 @@ pub fn start_request_to_edge(
         &mut conflict_policy,
         req.workflow_id_reuse_policy,
     );
-
-    let completion_callback_limit = validate_completion_callbacks(&req.completion_callbacks)?;
-    validate_links(&collect_admission_links(
-        &req.links,
-        &req.completion_callbacks,
-    ))?;
-    // v1.31.0's payload limits (`payload-admission-limits` criteria 2.2, 2.3).
-    payload_limits::check_start_payloads(
-        req.search_attributes.as_ref(),
-        req.input.as_ref(),
-        req.memo.as_ref(),
-        "StartWorkflowExecution",
+    let on_conflict_options = on_conflict_options_to_edge(req.on_conflict_options.as_ref())?;
+    let workflow_start_delay = valid_non_negative_duration(
+        req.workflow_start_delay.as_ref(),
+        "StartWorkflowExecutionRequest.workflow_start_delay",
     )?;
 
-    Ok(StartWorkflowExecutionRequest {
+    // v1.31.0 checks the search attributes here. What follows them is checked
+    // now, stage by stage.
+    let frontend = (|| {
+        let priority = priority_to_edge(req.priority.as_ref())?;
+        let completion_callback_limit = validate_completion_callbacks(&req.completion_callbacks)?;
+        validate_links(&collect_admission_links(
+            &req.links,
+            &req.completion_callbacks,
+        ))?;
+        if multi_operation {
+            // The composition's own prohibitions close the frontend's checks
+            // of its start (workflow_handler.go:810-819 @ v1.31.0).
+            if cron_schedule.is_some() {
+                return Err(invalid_argument(MULTI_OP_START_CRON));
+            }
+            if req.request_eager_execution {
+                return Err(invalid_argument(MULTI_OP_START_EAGER));
+            }
+            if workflow_start_delay.is_some_and(|delay| delay.is_positive()) {
+                return Err(invalid_argument(MULTI_OP_START_DELAY));
+            }
+        }
+        Ok((
+            priority,
+            completion_callback_limit,
+            callbacks_to_edge(&req.completion_callbacks)?,
+            links_to_edge(&req.links)?,
+        ))
+    })();
+    let history = (|| {
+        // `payload-admission-limits` criteria 2.2, 2.3.
+        payload_limits::check_start_input_and_memo(
+            req.input.as_ref(),
+            req.memo.as_ref(),
+            "StartWorkflowExecution",
+        )?;
+        versioning_override_to_edge(req.versioning_override.take())
+    })();
+    let own = (|| {
+        // v1.31.0 makes no check of a start's eager worker deployment options.
+        let eager_worker_deployment_options = worker_deployment_version_from_options(
+            req.eager_worker_deployment_options.as_ref(),
+            "StartWorkflowExecutionRequest.eager_worker_deployment_options",
+        )?;
+        reject_behavioral_time_skipping(
+            req.time_skipping_config.as_ref(),
+            "StartWorkflowExecutionRequest.time_skipping_config",
+        )?;
+        if req.continued_failure.is_some() {
+            return Err(ProtoConversionError::MissingField(
+                "StartWorkflowExecutionRequest.continued_failure",
+            ));
+        }
+        if req.last_completion_result.is_some() {
+            return Err(ProtoConversionError::MissingField(
+                "StartWorkflowExecutionRequest.last_completion_result",
+            ));
+        }
+        Ok(eager_worker_deployment_options)
+    })();
+    let (frontend_fields, frontend) = split_stage(frontend);
+    let (versioning_override, history) = split_stage(history);
+    let (eager_worker_deployment_options, own) = split_stage(own);
+    let (priority, completion_callback_limit, completion_callbacks, links) = frontend_fields;
+
+    let request = StartWorkflowExecutionRequest {
         namespace: req.namespace,
         workflow_id: req.workflow_id,
         workflow_type: req.workflow_type.map(|wt| wt.name).unwrap_or_default(),
@@ -1520,57 +1913,65 @@ pub fn start_request_to_edge(
             .unwrap_or_default(),
         request_id: non_empty(req.request_id),
         memo: req.memo.as_ref().map(memo_to_domain).unwrap_or_default(),
-        search_attributes: req
-            .search_attributes
-            .as_ref()
-            .map(search_attributes_to_domain)
-            .transpose()?
-            .unwrap_or_default(),
+        search_attributes: Default::default(),
+        search_attribute_admission: req.search_attributes.take().map(|sent| {
+            SearchAttributeAdmission {
+                sent,
+                later_refusal: None,
+            }
+        }),
         identity: non_empty(req.identity),
         request_eager_execution: req.request_eager_execution,
-        workflow_start_delay: valid_non_negative_duration(
-            req.workflow_start_delay.as_ref(),
-            "StartWorkflowExecutionRequest.workflow_start_delay",
-        )?,
-        completion_callbacks: callbacks_to_edge(&req.completion_callbacks)?,
+        workflow_start_delay,
+        completion_callbacks,
         completion_callback_limit,
         user_metadata: user_metadata_to_edge(req.user_metadata.as_ref()),
-        links: links_to_edge(&req.links)?,
-        eager_worker_deployment_options: worker_deployment_version_from_options(
-            req.eager_worker_deployment_options.as_ref(),
-            "StartWorkflowExecutionRequest.eager_worker_deployment_options",
-        )?,
+        links,
+        eager_worker_deployment_options,
         workflow_execution_timeout: workflow_timeout_to_time(
             req.workflow_execution_timeout.as_ref(),
         ),
         workflow_run_timeout: workflow_timeout_to_time(req.workflow_run_timeout.as_ref()),
         workflow_task_timeout: workflow_task_timeout_to_time(req.workflow_task_timeout.as_ref()),
-        retry_policy: req
-            .retry_policy
-            .as_ref()
-            .map(workflow_retry_policy_with_defaults),
+        retry_policy,
         conflict_policy,
         reuse_policy,
         header: req.header.as_ref().map(headers_to_domain),
-        versioning_override: versioning_override_to_edge(req.versioning_override)?,
-        on_conflict_options: on_conflict_options_to_edge(req.on_conflict_options.as_ref())?,
-        priority: priority_to_edge(req.priority.as_ref())?,
+        versioning_override,
+        on_conflict_options,
+        priority,
         cron_schedule,
+        own_refusal: None,
         run_key: None,
         run_id: None,
         now: None,
+    };
+    Ok(StagedStart {
+        request,
+        frontend,
+        history,
+        own,
     })
+}
+
+/// A stage's fields and its fault: the fields are empty beside a fault.
+fn split_stage<T: Default>(
+    stage: Result<T, ProtoConversionError>,
+) -> (T, Option<ProtoConversionError>) {
+    match stage {
+        Ok(fields) => (fields, None),
+        Err(error) => (T::default(), Some(error)),
+    }
 }
 
 pub fn signal_request_to_edge(
     req: workflowservice::SignalWorkflowExecutionRequest,
 ) -> Result<SignalWorkflowExecutionRequest, ProtoConversionError> {
-    let execution = req
-        .workflow_execution
-        .as_ref()
-        .ok_or(ProtoConversionError::MissingField(
-            "SignalWorkflowExecutionRequest.workflow_execution",
-        ))?;
+    // The execution, the signal name, the request ID's length, then the links
+    // (service/frontend/workflow_handler.go:2212-2228 @ v1.31.0).
+    let (execution, run_id) = validate_execution(req.workflow_execution.as_ref())?;
+    validate_signal_name(&req.signal_name)?;
+    validate_request_id_length(&req.request_id)?;
     validate_links(&req.links)?;
     // `payload-admission-limits` criterion 2.1.
     payload_limits::check_blob(
@@ -1580,7 +1981,7 @@ pub fn signal_request_to_edge(
     Ok(SignalWorkflowExecutionRequest {
         namespace: req.namespace,
         workflow_id: execution.workflow_id.clone(),
-        run_id: non_empty(execution.run_id.clone()),
+        run_id,
         signal_name: req.signal_name,
         input: req
             .input
@@ -1602,12 +2003,8 @@ pub fn signal_request_to_edge(
 pub fn poll_request_to_edge(
     req: workflowservice::PollWorkflowTaskQueueRequest,
 ) -> Result<PollWorkflowTaskQueueRequest, ProtoConversionError> {
-    let task_queue = req
-        .task_queue
-        .as_ref()
-        .ok_or(ProtoConversionError::MissingField(
-            "PollWorkflowTaskQueueRequest.task_queue",
-        ))?;
+    let task_queue_present = req.task_queue.is_some();
+    let task_queue = req.task_queue.clone().unwrap_or_default();
     let versioning_metadata_present = req.deployment_options.is_some()
         || req
             .worker_version_capabilities
@@ -1654,6 +2051,7 @@ pub fn poll_request_to_edge(
     Ok(PollWorkflowTaskQueueRequest {
         namespace: req.namespace,
         task_queue: task_queue.name.clone(),
+        task_queue_present,
         normal_task_queue: is_sticky
             .then(|| task_queue.normal_name.clone())
             .filter(|name| !name.is_empty()),
@@ -2349,6 +2747,189 @@ fn require_non_empty(value: &str, field: &'static str) -> Result<(), ProtoConver
 /// constant rather than dynamic config: it is a behavioural limit, not a
 /// deployment-environment policy.
 pub(crate) const MAX_ID_LENGTH_LIMIT: usize = 1000;
+
+fn invalid_argument(text: &str) -> ProtoConversionError {
+    ProtoConversionError::InvalidArgument(text.to_owned())
+}
+
+/// Whether `value` is over `limit.maxIDLength`. v1.31.0 compares Go's
+/// `len(string)`, a byte count, and refuses only a longer value; `str::len` is
+/// the same measure.
+fn exceeds_id_length_limit(value: &str) -> bool {
+    value.len() > MAX_ID_LENGTH_LIMIT
+}
+
+/// A start's workflow ID: set, and within the ID length limit
+/// (`validateWorkflowID`, service/frontend/workflow_handler.go:6687-6697;
+/// errors.go:13,35 @ v1.31.0).
+fn validate_workflow_id(workflow_id: &str) -> Result<(), ProtoConversionError> {
+    if workflow_id.is_empty() {
+        return Err(invalid_argument("WorkflowId is not set on request."));
+    }
+    if exceeds_id_length_limit(workflow_id) {
+        return Err(invalid_argument("WorkflowId length exceeds limit."));
+    }
+    Ok(())
+}
+
+/// The execution a call names: present, with a workflow ID, and with a run ID
+/// that is either empty or a UUID. v1.31.0 checks no length here
+/// (`validateExecution`, service/frontend/validators.go:15-28; errors.go:12,13,17
+/// @ v1.31.0). Returns the run ID when the call names one.
+fn validate_execution(
+    execution: Option<&proto_common::WorkflowExecution>,
+) -> Result<(&proto_common::WorkflowExecution, Option<String>), ProtoConversionError> {
+    let execution =
+        execution.ok_or_else(|| invalid_argument("Execution is not set on request."))?;
+    if execution.workflow_id.is_empty() {
+        return Err(invalid_argument("WorkflowId is not set on request."));
+    }
+    let run_id = if execution.run_id.is_empty() {
+        None
+    } else {
+        parse_run_id(&execution.run_id).map_err(|_| invalid_argument("Invalid RunId."))?;
+        Some(execution.run_id.clone())
+    };
+    Ok((execution, run_id))
+}
+
+/// The workflow ID and run ID of the execution a call names, checked by
+/// [`validate_execution`], for a handler that has no request translation.
+pub(crate) fn execution_to_edge(
+    execution: Option<&proto_common::WorkflowExecution>,
+) -> Result<(String, Option<String>), ProtoConversionError> {
+    let (execution, run_id) = validate_execution(execution)?;
+    Ok((execution.workflow_id.clone(), run_id))
+}
+
+/// A workflow type on a start: set, and within the ID length limit
+/// (service/frontend/workflow_handler.go:625-631, 2291-2297; errors.go:24,34
+/// @ v1.31.0).
+fn validate_workflow_type(
+    workflow_type: Option<&proto_common::WorkflowType>,
+) -> Result<(), ProtoConversionError> {
+    let name = workflow_type.map_or("", |workflow_type| workflow_type.name.as_str());
+    if name.is_empty() {
+        return Err(invalid_argument("WorkflowType is not set on request."));
+    }
+    if exceeds_id_length_limit(name) {
+        return Err(invalid_argument("WorkflowType length exceeds limit."));
+    }
+    Ok(())
+}
+
+/// A signal's name: set, and within the ID length limit
+/// (service/frontend/workflow_handler.go:2216-2222, 2283-2289; errors.go:16,37
+/// @ v1.31.0).
+fn validate_signal_name(signal_name: &str) -> Result<(), ProtoConversionError> {
+    if signal_name.is_empty() {
+        return Err(invalid_argument("SignalName is not set on request."));
+    }
+    if exceeds_id_length_limit(signal_name) {
+        return Err(invalid_argument("SignalName length exceeds limit."));
+    }
+    Ok(())
+}
+
+/// A start's request ID, which only has a length limit: an empty one is
+/// replaced later by a generated ID (`validateRequestId`,
+/// service/frontend/workflow_handler.go:6605-6620; errors.go:39 @ v1.31.0).
+fn validate_request_id_length(request_id: &str) -> Result<(), ProtoConversionError> {
+    if exceeds_id_length_limit(request_id) {
+        return Err(invalid_argument("RequestId length exceeds limit."));
+    }
+    Ok(())
+}
+
+/// A worker's identity on a task response (errors.go:40 @ v1.31.0).
+pub(crate) fn validate_identity_length(identity: &str) -> Result<(), ProtoConversionError> {
+    if exceeds_id_length_limit(identity) {
+        return Err(invalid_argument("Identity length exceeds limit."));
+    }
+    Ok(())
+}
+
+/// The task queue a client start names, as
+/// `tqid.NormalizeAndValidateUserDefined(taskQueue, "", "", limit)` judges it
+/// (common/tqid/task_queue_validator.go:76-145;
+/// common/primitives/task_queues.go:30-45 @ v1.31.0). The order is v1.31.0's:
+/// presence, the name, its length, the reserved prefix, a sticky queue's normal
+/// name, and last the internal per-namespace queue, which a start never has a
+/// parent component to justify. An unspecified kind counts as normal, which
+/// changes no check here. These texts are v1.31.0's own: lower case, with no
+/// full stop.
+fn validate_user_task_queue(
+    task_queue: Option<&taskqueue_proto::TaskQueue>,
+) -> Result<&taskqueue_proto::TaskQueue, ProtoConversionError> {
+    let task_queue = task_queue.ok_or_else(|| invalid_argument("taskQueue is not set"))?;
+    if task_queue.name.is_empty() {
+        return Err(invalid_argument("missing task queue name"));
+    }
+    crate::nexus_endpoint::validate_task_queue(&task_queue.name, MAX_ID_LENGTH_LIMIT)
+        .map_err(ProtoConversionError::InvalidArgument)?;
+    if task_queue.kind == enums::TaskQueueKind::Sticky as i32
+        && !task_queue.normal_name.is_empty()
+        && exceeds_id_length_limit(&task_queue.normal_name)
+    {
+        // A sticky queue's normal name gets the length check only: the
+        // reserved prefix is checked on root partitions alone.
+        return Err(invalid_argument("taskQueue length exceeds limit"));
+    }
+    reject_internal_per_ns_task_queue(&task_queue.name)?;
+    Ok(task_queue)
+}
+
+/// Pair a start's search attributes with the outcome of the checks v1.31.0
+/// makes after them (`service/frontend/workflow_handler.go:656-687, 2342-2360
+/// @ v1.31.0`).
+///
+/// A request without search attributes has nothing left to check at admission,
+/// so a later fault is returned at once. With search attributes, the fault is
+/// carried for the service to report after it has checked them, and the fields
+/// those later checks would have produced are left empty: the request is
+/// refused either way.
+fn defer_past_search_attributes<T: Default>(
+    sent: Option<proto_common::SearchAttributes>,
+    later: Result<T, ProtoConversionError>,
+) -> Result<(T, Option<SearchAttributeAdmission>), ProtoConversionError> {
+    match later {
+        Ok(fields) => Ok((
+            fields,
+            sent.map(|sent| SearchAttributeAdmission {
+                sent,
+                later_refusal: None,
+            }),
+        )),
+        Err(error) => match sent.filter(|sent| !sent.indexed_fields.is_empty()) {
+            Some(sent) => Ok((
+                T::default(),
+                Some(SearchAttributeAdmission {
+                    sent,
+                    later_refusal: Some(error.to_string()),
+                }),
+            )),
+            None => Err(error),
+        },
+    }
+}
+
+/// A client start's retry policy, defaulted and validated as v1.31.0's frontend
+/// does it: an absent policy stays absent, and any other is defaulted in place
+/// and then validated, so history records the defaulted, capped policy
+/// (`validateRetryPolicy`, service/frontend/workflow_handler.go:6594-6603;
+/// common/retrypolicy/retry_policy.go:32-97 @ v1.31.0). Workflows and
+/// activities share `EnsureDefaults` and `Validate`, and the default settings
+/// are the same for both (common/retrypolicy/retry_policy.go:25-30 @ v1.31.0).
+fn workflow_retry_policy(
+    policy: Option<&proto_common::RetryPolicy>,
+) -> Result<Option<RetryPolicy>, ProtoConversionError> {
+    policy
+        .map(|policy| {
+            validate_activity_retry_policy(activity_retry_policy_with_defaults(Some(policy)))
+        })
+        .transpose()
+}
+
 /// Fixed overhead of a worker-deployment version workflow id
 /// (`WorkerDeploymentVersionWorkflowIDInitialSize = 39`,
 /// `common/worker_versioning/worker_versioning.go:59 @ v1.31.0`). The deployment
@@ -3202,18 +3783,8 @@ fn resolve_protocol_message_body(
 pub fn describe_request_to_edge(
     req: workflowservice::DescribeWorkflowExecutionRequest,
 ) -> Result<DescribeWorkflowExecutionRequest, ProtoConversionError> {
-    let execution = req
-        .execution
-        .as_ref()
-        .ok_or(ProtoConversionError::MissingField(
-            "DescribeWorkflowExecutionRequest.execution",
-        ))?;
-    let run_id = if execution.run_id.is_empty() {
-        None
-    } else {
-        parse_run_id(&execution.run_id)?;
-        Some(execution.run_id.clone())
-    };
+    // service/frontend/workflow_handler.go:3199-3201 @ v1.31.0.
+    let (execution, run_id) = validate_execution(req.execution.as_ref())?;
     Ok(DescribeWorkflowExecutionRequest {
         namespace: req.namespace,
         workflow_id: execution.workflow_id.clone(),
@@ -3528,30 +4099,27 @@ pub fn count_activity_request_to_edge(
 pub fn register_namespace_request_to_edge(
     req: workflowservice::RegisterNamespaceRequest,
 ) -> Result<EdgeRegisterNamespaceRequest, ProtoConversionError> {
-    // Sign errors use the namespace-specific message; minimum/default retention
-    // policy is unchanged (service/frontend/namespace_handler.go:1065-1078 @ v1.31.0).
-    let retention = req
-        .workflow_execution_retention_period
-        .as_ref()
-        .map(|value| {
-            validate_and_cap_proto_duration(Some(value)).map_err(|_| {
-                ProtoConversionError::InvalidArgument(
-                    "A valid retention period is not set on request.".to_owned(),
-                )
-            })
-        })
-        .transpose()?
-        .filter(|duration| duration.is_positive())
-        .unwrap_or_else(|| {
-            time::Duration::seconds(crate::namespace_cache::DEFAULT_NAMESPACE_RETENTION_SECONDS)
-        });
+    // The edge refuses a bad retention, after authorization and after the
+    // global flag (`service/frontend/namespace_handler.go:97-115 @ v1.31.0`).
     Ok(EdgeRegisterNamespaceRequest {
         namespace: req.namespace,
         description: req.description,
         owner_email: req.owner_email,
         data: req.data,
-        retention,
+        retention: requested_retention(req.workflow_execution_retention_period.as_ref()),
+        is_global_namespace: req.is_global_namespace,
     })
+}
+
+/// Read a request's retention period for the edge to judge. An absent period
+/// reads as zero and one over 100 years is capped
+/// (`service/frontend/namespace_handler.go:1065-1069`;
+/// `common/primitives/timestamp/duration.go @ v1.31.0`).
+fn requested_retention(value: Option<&prost_types::Duration>) -> RequestedRetention {
+    match validate_and_cap_proto_duration(value) {
+        Ok(period) => RequestedRetention::Period(period),
+        Err(_) => RequestedRetention::Malformed,
+    }
 }
 
 /// Translate `UpdateNamespaceRequest` proto into the edge DTO.
@@ -3589,12 +4157,21 @@ pub fn update_namespace_request_to_edge(
             Default::default(),
         ),
     };
+    // A config without a retention leaves the stored one alone
+    // (`service/frontend/namespace_handler.go:439-451 @ v1.31.0`).
+    let retention = req
+        .config
+        .as_ref()
+        .and_then(|config| config.workflow_execution_retention_ttl.as_ref())
+        .map(|value| requested_retention(Some(value)));
     Ok(EdgeUpdateNamespaceRequest {
         namespace: req.namespace,
         state,
         description,
         owner_email,
         data,
+        retention,
+        promote_namespace: req.promote_namespace,
     })
 }
 
@@ -4072,7 +4649,10 @@ fn pending_activity_to_proto(
         maximum_attempts: act.maximum_attempts as i32,
         scheduled_time: Some(to_proto_timestamp(act.scheduled_at)),
         last_started_time: act.started_at.map(to_proto_timestamp),
-        last_failure: act.last_failure.as_ref().map(payload_to_failure),
+        last_failure: act
+            .last_failure
+            .as_ref()
+            .and_then(payload_to_optional_failure),
         // Present only once a heartbeat has been recorded
         // (`GetPendingActivityInfo`, activity.go:147-150 @ v1.31.0). A state
         // written before the time was stored can hold details without it; the
@@ -4499,14 +5079,16 @@ pub fn namespace_to_proto(
             supports_schedules: false,
         }),
         config: Some(namespace_proto::NamespaceConfig {
-            // Echo the namespace's stored retention. Always present (the register
-            // path defaults it when omitted), so the Temporal UI's unconditional
+            // Echo the namespace's stored retention. Always present (a
+            // registration must name one), so the Temporal UI's unconditional
             // `.toString()` on this field never sees `undefined`.
             workflow_execution_retention_ttl: Some(prost_types::Duration {
                 seconds: namespace.retention.whole_seconds(),
                 nanos: namespace.retention.subsec_nanoseconds(),
             }),
-            bad_binaries: None,
+            // Empty, not absent: Tokeira stores no bad binaries
+            // (`service/frontend/namespace_handler.go:198, 885 @ v1.31.0`).
+            bad_binaries: Some(namespace_proto::BadBinaries::default()),
             history_archival_state: enums::ArchivalState::Disabled as i32,
             history_archival_uri: String::new(),
             visibility_archival_state: enums::ArchivalState::Disabled as i32,
@@ -4548,16 +5130,12 @@ pub fn list_namespaces_to_proto(
 pub fn get_history_request_to_edge(
     req: workflowservice::GetWorkflowExecutionHistoryRequest,
 ) -> Result<crate::translate::GetWorkflowExecutionHistoryRequest, ProtoConversionError> {
-    let execution = req
-        .execution
-        .as_ref()
-        .ok_or(ProtoConversionError::MissingField(
-            "GetWorkflowExecutionHistoryRequest.execution",
-        ))?;
+    // service/frontend/workflow_handler.go:905-907 @ v1.31.0.
+    let (execution, run_id) = validate_execution(req.execution.as_ref())?;
     Ok(crate::translate::GetWorkflowExecutionHistoryRequest {
         namespace: req.namespace,
         workflow_id: execution.workflow_id.clone(),
-        run_id: non_empty(execution.run_id.clone()),
+        run_id,
         maximum_page_size: req.maximum_page_size.max(0) as usize,
         wait_new_event: req.wait_new_event,
         history_event_filter_type: req.history_event_filter_type,
@@ -4569,17 +5147,13 @@ pub fn get_history_request_to_edge(
 pub fn get_history_reverse_request_to_edge(
     req: workflowservice::GetWorkflowExecutionHistoryReverseRequest,
 ) -> Result<crate::translate::GetWorkflowExecutionHistoryReverseRequest, ProtoConversionError> {
-    let execution = req
-        .execution
-        .as_ref()
-        .ok_or(ProtoConversionError::MissingField(
-            "GetWorkflowExecutionHistoryReverseRequest.execution",
-        ))?;
+    // service/frontend/workflow_handler.go:972-974 @ v1.31.0.
+    let (execution, run_id) = validate_execution(req.execution.as_ref())?;
     Ok(
         crate::translate::GetWorkflowExecutionHistoryReverseRequest {
             namespace: req.namespace,
             workflow_id: execution.workflow_id.clone(),
-            run_id: non_empty(execution.run_id.clone()),
+            run_id,
             maximum_page_size: req.maximum_page_size.max(0) as usize,
             next_page_token: req.next_page_token,
         },
@@ -5013,21 +5587,8 @@ fn rate_limit_config_to_proto(
 pub fn delete_request_to_edge(
     req: workflowservice::DeleteWorkflowExecutionRequest,
 ) -> Result<EdgeDeleteWorkflowExecutionRequest, ProtoConversionError> {
-    let execution = req.workflow_execution.as_ref().ok_or_else(|| {
-        ProtoConversionError::InvalidArgument("Execution is not set on request.".to_string())
-    })?;
-    if execution.workflow_id.is_empty() {
-        return Err(ProtoConversionError::InvalidArgument(
-            "WorkflowId is not set on request.".to_string(),
-        ));
-    }
-    let run_id = if execution.run_id.is_empty() {
-        None
-    } else {
-        parse_run_id(&execution.run_id)
-            .map_err(|_| ProtoConversionError::InvalidArgument("Invalid RunId.".to_string()))?;
-        Some(execution.run_id.clone())
-    };
+    // service/frontend/workflow_handler.go:2471-2473 @ v1.31.0.
+    let (execution, run_id) = validate_execution(req.workflow_execution.as_ref())?;
 
     Ok(EdgeDeleteWorkflowExecutionRequest {
         namespace: req.namespace,
@@ -5039,12 +5600,14 @@ pub fn delete_request_to_edge(
 pub fn reset_request_to_edge(
     req: workflowservice::ResetWorkflowExecutionRequest,
 ) -> Result<EdgeResetWorkflowExecutionRequest, ProtoConversionError> {
-    let execution = req
-        .workflow_execution
-        .as_ref()
-        .ok_or(ProtoConversionError::MissingField(
-            "ResetWorkflowExecutionRequest.workflow_execution",
-        ))?;
+    // The request ID, set and within the limit, comes before the execution
+    // (service/frontend/workflow_handler.go:2388-2397; errors.go:23,39
+    // @ v1.31.0).
+    if req.request_id.is_empty() {
+        return Err(invalid_argument("RequestId is not set on request."));
+    }
+    validate_request_id_length(&req.request_id)?;
+    let (execution, run_id) = validate_execution(req.workflow_execution.as_ref())?;
 
     // Map the deprecated ResetReapplyType to the exclude set and union any explicit
     // ResetReapplyExcludeTypes (resetworkflow/api.go:199-219 @ v1.31.0):
@@ -5072,17 +5635,34 @@ pub fn reset_request_to_edge(
         };
         match variant {
             workflow::post_reset_operation::Variant::UpdateWorkflowOptions(update) => {
-                let translated = update_workflow_execution_options_request_to_edge(
-                    workflowservice::UpdateWorkflowExecutionOptionsRequest {
-                        namespace: req.namespace.clone(),
-                        workflow_execution: Some(execution.clone()),
-                        workflow_execution_options: update.workflow_execution_options,
-                        update_mask: update.update_mask,
-                        // v1.31.0's resetter invokes MergeAndApply with an empty
-                        // identity (`workflow_resetter.go:1181-1190 @ v1.31.0`).
-                        identity: String::new(),
-                    },
-                )?;
+                // v1.31.0 validates the requested override before the reset,
+                // whatever the mask names and with no version filled in, and
+                // meets the mask's own faults when the merge runs on the new
+                // run; it makes no check of the priority
+                // (service/history/api/resetworkflow/api.go:222-240;
+                // service/history/ndc/workflow_resetter.go:1180-1193;
+                // service/history/api/updateworkflowoptions/api.go:128-142, 183-203
+                // @ v1.31.0).
+                let translated = workflow_execution_options_change(
+                    update.workflow_execution_options,
+                    update.update_mask,
+                );
+                if translated.implied_pinned {
+                    return Err(invalid_argument(
+                        "must provide version if override is pinned.",
+                    ));
+                }
+                if let Some(fault) = translated.override_fault {
+                    return Err(ProtoConversionError::InvalidArgument(fault));
+                }
+                if let Some(fault) = translated.mask_fault {
+                    return Err(ProtoConversionError::InvalidArgument(format!(
+                        "error applying update_options: {fault}"
+                    )));
+                }
+                if let Some(fault) = translated.merge_fault {
+                    return Err(ProtoConversionError::InvalidArgument(fault));
+                }
                 post_reset_versioning_overrides.push(translated.versioning_override);
             }
             _ => {
@@ -5096,7 +5676,7 @@ pub fn reset_request_to_edge(
     Ok(EdgeResetWorkflowExecutionRequest {
         namespace: req.namespace,
         workflow_id: execution.workflow_id.clone(),
-        run_id: non_empty(execution.run_id.clone()),
+        run_id,
         reason: req.reason,
         workflow_task_finish_event_id: req.workflow_task_finish_event_id,
         request_id: non_empty(req.request_id),
@@ -5114,51 +5694,43 @@ pub fn reset_response_to_proto(
     }
 }
 
+/// Translate a signal-with-start, making v1.31.0's request checks in its order
+/// (service/frontend/workflow_handler.go:2269-2360 @ v1.31.0): the workflow ID,
+/// the signal name, the type, the task queue, the request ID, the three
+/// timeouts, the retry policy, the start delay, the ID policies, the FAIL
+/// conflict policy, the cron schedule, then priority and links. The search
+/// attributes, which v1.31.0 checks after the cron schedule, are carried for
+/// the service to check, as [`start_request_to_edge`] explains.
 pub fn signal_with_start_request_to_edge(
-    req: workflowservice::SignalWithStartWorkflowExecutionRequest,
+    mut req: workflowservice::SignalWithStartWorkflowExecutionRequest,
 ) -> Result<EdgeSignalWithStartWorkflowExecutionRequest, ProtoConversionError> {
-    validate_start_durations(
+    validate_workflow_id(&req.workflow_id)?;
+    validate_signal_name(&req.signal_name)?;
+    validate_workflow_type(req.workflow_type.as_ref())?;
+    let task_queue = validate_user_task_queue(req.task_queue.as_ref())?;
+    validate_request_id_length(&req.request_id)?;
+    validate_start_timeouts(
         req.workflow_execution_timeout.as_ref(),
         req.workflow_run_timeout.as_ref(),
         req.workflow_task_timeout.as_ref(),
-        req.workflow_start_delay.as_ref(),
     )?;
-    validate_retry_durations(req.retry_policy.as_ref())?;
-    reject_behavioral_time_skipping(
-        req.time_skipping_config.as_ref(),
-        "SignalWithStartWorkflowExecutionRequest.time_skipping_config",
-    )?;
-    if req.workflow_start_delay.is_some() && !req.cron_schedule.is_empty() {
-        return Err(ProtoConversionError::MissingField(
-            "SignalWithStartWorkflowExecutionRequest.workflow_start_delay/cron_schedule",
-        ));
-    }
-
-    let task_queue = req
-        .task_queue
-        .as_ref()
-        .ok_or(ProtoConversionError::MissingField(
-            "SignalWithStartWorkflowExecutionRequest.task_queue",
-        ))?;
-    reject_internal_per_ns_task_queue(&task_queue.name)?;
-
-    // Signal-with-start checks compatibility before rejecting FAIL or checking
-    // cron (service/frontend/workflow_handler.go:2324-2338 @ v1.31.0).
+    let retry_policy = workflow_retry_policy(req.retry_policy.as_ref())?;
+    validate_start_delay(&req.cron_schedule, req.workflow_start_delay.as_ref())?;
     validate_workflow_id_policies(
         req.workflow_id_reuse_policy,
         req.workflow_id_conflict_policy,
     )?;
-    validate_links(&req.links)?;
     if matches!(
         enums::WorkflowIdConflictPolicy::try_from(req.workflow_id_conflict_policy).ok(),
         Some(enums::WorkflowIdConflictPolicy::Fail)
     ) {
-        // Signal-with-start defaults to USE_EXISTING and rejects FAIL at the
-        // frontend (`service/frontend/workflow_handler.go:2279,2332 @ v1.31.0`).
-        // Accepting FAIL would turn an SDK-visible invalid request into a
-        // mutation-path decision, which diverges from Temporal's validation order.
-        return Err(ProtoConversionError::MissingField(
-            "SignalWithStartWorkflowExecutionRequest.workflow_id_conflict_policy",
+        // Signal-with-start defaults to USE_EXISTING and refuses FAIL at the
+        // frontend, naming the policy
+        // (service/frontend/workflow_handler.go:2279,2332-2336; errors.go:113
+        // @ v1.31.0).
+        return Err(invalid_argument(
+            "Invalid WorkflowIDConflictPolicy: WORKFLOW_ID_CONFLICT_POLICY_FAIL is not supported \
+             for this operation.",
         ));
     }
 
@@ -5177,21 +5749,48 @@ pub fn signal_with_start_request_to_edge(
         req.workflow_id_reuse_policy,
     );
 
-    let cron_schedule = non_empty(req.cron_schedule);
+    let cron_schedule = non_empty(std::mem::take(&mut req.cron_schedule));
     validate_client_cron_schedule(cron_schedule.as_deref())?;
-    // The start's limits, then the signal input's, as v1.31.0 orders them
-    // (`signalwithstartworkflow/api.go:68`, `signal_with_start_workflow.go:85
-    // @ v1.31.0`; `payload-admission-limits` criteria 2.1-2.3).
-    payload_limits::check_start_payloads(
-        req.search_attributes.as_ref(),
-        req.input.as_ref(),
-        req.memo.as_ref(),
-        "SignalWithStartWorkflowExecution",
-    )?;
-    payload_limits::check_blob(
+    // v1.31.0 checks the search attributes here. What follows them is checked
+    // now, and its first fault waits behind theirs.
+    let after_search_attributes = (|| {
+        let priority = priority_to_edge(req.priority.as_ref())?;
+        validate_links(&req.links)?;
+        // History's limits follow the frontend's checks: the start's input and
+        // memo (`signalwithstartworkflow/api.go:68 @ v1.31.0`;
+        // `payload-admission-limits` criteria 2.2, 2.3).
+        payload_limits::check_start_input_and_memo(
+            req.input.as_ref(),
+            req.memo.as_ref(),
+            "SignalWithStartWorkflowExecution",
+        )?;
+        // The versioning override follows the start's limits
+        // (service/history/api/signalwithstartworkflow/api.go:68-77
+        // @ v1.31.0).
+        let versioning_override = versioning_override_to_edge(req.versioning_override.take())?;
+        Ok((priority, links_to_edge(&req.links)?, versioning_override))
+    })();
+    // History checks the signal's size once the override's pinned version has
+    // been checked against the task queue, which the service does: the
+    // signal's fault travels with the request
+    // (signalwithstartworkflow/api.go:74; signal_with_start_workflow.go:85
+    // @ v1.31.0).
+    let signal_refusal = payload_limits::check_blob(
         payload_limits::encoded_size(req.signal_input.as_ref()),
         "SignalWithStartWorkflowExecution",
-    )?;
+    )
+    .err()
+    .map(|error| error.to_string());
+    // Tokeira's own refusal comes after every check v1.31.0 makes and applies
+    // only where a run is about to be started: the runtime makes it.
+    let own_refusal = reject_behavioral_time_skipping(
+        req.time_skipping_config.as_ref(),
+        "SignalWithStartWorkflowExecutionRequest.time_skipping_config",
+    )
+    .err()
+    .map(|error| error.to_string());
+    let ((priority, links, versioning_override), search_attributes) =
+        defer_past_search_attributes(req.search_attributes.take(), after_search_attributes)?;
 
     Ok(EdgeSignalWithStartWorkflowExecutionRequest {
         namespace: req.namespace,
@@ -5205,22 +5804,15 @@ pub fn signal_with_start_request_to_edge(
             .unwrap_or_default(),
         request_id: non_empty(req.request_id),
         memo: req.memo.as_ref().map(memo_to_domain).unwrap_or_default(),
-        search_attributes: req
-            .search_attributes
-            .as_ref()
-            .map(search_attributes_to_domain)
-            .transpose()?
-            .unwrap_or_default(),
+        search_attributes: Default::default(),
+        search_attribute_admission: search_attributes,
         identity: non_empty(req.identity),
         workflow_execution_timeout: workflow_timeout_to_time(
             req.workflow_execution_timeout.as_ref(),
         ),
         workflow_run_timeout: workflow_timeout_to_time(req.workflow_run_timeout.as_ref()),
         workflow_task_timeout: workflow_task_timeout_to_time(req.workflow_task_timeout.as_ref()),
-        retry_policy: req
-            .retry_policy
-            .as_ref()
-            .map(workflow_retry_policy_with_defaults),
+        retry_policy,
         conflict_policy,
         reuse_policy,
         header: req.header.as_ref().map(headers_to_domain),
@@ -5229,9 +5821,9 @@ pub fn signal_with_start_request_to_edge(
             "SignalWithStartWorkflowExecutionRequest.workflow_start_delay",
         )?,
         user_metadata: user_metadata_to_edge(req.user_metadata.as_ref()),
-        links: links_to_edge(&req.links)?,
-        versioning_override: versioning_override_to_edge(req.versioning_override)?,
-        priority: priority_to_edge(req.priority.as_ref())?,
+        links,
+        versioning_override,
+        priority,
         cron_schedule,
         signal_name: req.signal_name,
         signal_input: req
@@ -5239,6 +5831,8 @@ pub fn signal_with_start_request_to_edge(
             .as_ref()
             .map(payloads_to_domain)
             .unwrap_or_default(),
+        signal_refusal,
+        own_refusal,
     })
 }
 
@@ -6691,12 +7285,8 @@ fn deserialize_activity_token_with_namespace(
 pub fn poll_activity_request_to_edge(
     req: workflowservice::PollActivityTaskQueueRequest,
 ) -> Result<crate::translate::PollActivityTaskQueueRequest, ProtoConversionError> {
-    let task_queue = req
-        .task_queue
-        .as_ref()
-        .ok_or(ProtoConversionError::MissingField(
-            "PollActivityTaskQueueRequest.task_queue",
-        ))?;
+    let task_queue_present = req.task_queue.is_some();
+    let task_queue = req.task_queue.clone().unwrap_or_default();
     let versioning_metadata_present = req.deployment_options.is_some()
         || req
             .worker_version_capabilities
@@ -6739,6 +7329,7 @@ pub fn poll_activity_request_to_edge(
     Ok(crate::translate::PollActivityTaskQueueRequest {
         namespace: req.namespace,
         task_queue: task_queue.name.clone(),
+        task_queue_present,
         normal_task_queue: is_sticky
             .then(|| task_queue.normal_name.clone())
             .filter(|name| !name.is_empty()),
@@ -6854,6 +7445,26 @@ pub fn respond_activity_completed_by_id_to_proto()
     workflowservice::RespondActivityTaskCompletedByIdResponse {}
 }
 
+/// `errFailureMustHaveApplicationFailureInfo` (service/frontend/errors.go:52
+/// @ v1.31.0).
+pub(crate) const FAILURE_MUST_HAVE_APPLICATION_FAILURE_INFO: &str =
+    "Failure must have ApplicationFailureInfo.";
+
+/// Whether RespondActivityTaskFailed refuses `failure`: one that is present
+/// must be an application failure, and an absent one passes
+/// (service/frontend/workflow_handler.go:1791-1793 @ v1.31.0). The call by ID
+/// has no such check.
+pub(crate) fn is_non_application_failure(failure: Option<&failure_proto::Failure>) -> bool {
+    failure.is_some_and(|failure| {
+        !matches!(
+            failure.failure_info,
+            Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(
+                _
+            ))
+        )
+    })
+}
+
 pub fn respond_activity_failed_to_edge(
     req: workflowservice::RespondActivityTaskFailedRequest,
 ) -> Result<crate::translate::RespondActivityTaskFailedRequest, ProtoConversionError> {
@@ -6862,10 +7473,9 @@ pub fn respond_activity_failed_to_edge(
             let classification = activity_retry_classification(&f);
             (failure_to_payload(&f), classification)
         }
-        None => (
-            failure_to_payload(&failure_proto::Failure::default()),
-            ActivityFailure::Other,
-        ),
+        // No failure is recorded as none, not as an empty failure
+        // (service/history/api/respondactivitytaskfailed/api.go:99-116 @ v1.31.0).
+        None => (absent_failure_payload(), ActivityFailure::Other),
     };
     Ok(crate::translate::RespondActivityTaskFailedRequest {
         namespace: req.namespace,
@@ -6874,6 +7484,7 @@ pub fn respond_activity_failed_to_edge(
         failure_classification,
         last_heartbeat_details: req.last_heartbeat_details.as_ref().map(payloads_to_domain),
         identity: req.identity,
+        non_application_failure: false,
     })
 }
 
@@ -6891,10 +7502,8 @@ pub fn respond_activity_failed_by_id_to_edge(
             let classification = activity_retry_classification(&f);
             (failure_to_payload(&f), classification)
         }
-        None => (
-            failure_to_payload(&failure_proto::Failure::default()),
-            ActivityFailure::Other,
-        ),
+        // No failure is recorded as none, as on the call by task token.
+        None => (absent_failure_payload(), ActivityFailure::Other),
     };
     Ok(crate::translate::RespondActivityTaskFailedByIdRequest {
         namespace: req.namespace,
@@ -7082,16 +7691,31 @@ fn activity_options_to_proto(
     }
 }
 
+/// The workflow and activity an activity management call names. Only an empty
+/// workflow ID is refused, an absent execution included, then an absent
+/// activity selector; the run ID's form is left to history
+/// (service/frontend/workflow_handler.go:6844-6858, 6882-6895, 6916-6927,
+/// 6947-6960; errors.go:13,15 @ v1.31.0).
+fn validate_activity_target<A>(
+    execution: Option<proto_common::WorkflowExecution>,
+    activity: Option<A>,
+) -> Result<(proto_common::WorkflowExecution, A), ProtoConversionError> {
+    let execution = execution.unwrap_or_default();
+    if execution.workflow_id.is_empty() {
+        return Err(invalid_argument("WorkflowId is not set on request."));
+    }
+    let activity = activity.ok_or_else(|| {
+        invalid_argument("Either Activity.Id or Activity.Type should be set on request.")
+    })?;
+    Ok((execution, activity))
+}
+
 pub fn update_activity_options_to_edge(
     req: workflowservice::UpdateActivityOptionsRequest,
 ) -> Result<crate::translate::UpdateActivityOptionsRequest, ProtoConversionError> {
     use workflowservice::update_activity_options_request::Activity;
-    let execution = req.execution.ok_or(ProtoConversionError::MissingField(
-        "UpdateActivityOptionsRequest.execution",
-    ))?;
-    let target = match req.activity.ok_or(ProtoConversionError::MissingField(
-        "UpdateActivityOptionsRequest.activity",
-    ))? {
+    let (execution, activity) = validate_activity_target(req.execution, req.activity)?;
+    let target = match activity {
         Activity::Id(activity_id) => crate::translate::ActivityTarget::Id(activity_id),
         Activity::Type(activity_type) => crate::translate::ActivityTarget::Type(activity_type),
         Activity::MatchAll(_) => crate::translate::ActivityTarget::MatchAll,
@@ -7130,12 +7754,8 @@ pub fn pause_activity_to_edge(
     req: workflowservice::PauseActivityRequest,
 ) -> Result<crate::translate::PauseActivityRequest, ProtoConversionError> {
     use workflowservice::pause_activity_request::Activity;
-    let execution = req.execution.ok_or(ProtoConversionError::MissingField(
-        "PauseActivityRequest.execution",
-    ))?;
-    let target = match req.activity.ok_or(ProtoConversionError::MissingField(
-        "PauseActivityRequest.activity",
-    ))? {
+    let (execution, activity) = validate_activity_target(req.execution, req.activity)?;
+    let target = match activity {
         Activity::Id(activity_id) => crate::translate::ActivityTarget::Id(activity_id),
         Activity::Type(activity_type) => crate::translate::ActivityTarget::Type(activity_type),
     };
@@ -7157,12 +7777,8 @@ pub fn unpause_activity_to_edge(
     req: workflowservice::UnpauseActivityRequest,
 ) -> Result<crate::translate::UnpauseActivityRequest, ProtoConversionError> {
     use workflowservice::unpause_activity_request::Activity;
-    let execution = req.execution.ok_or(ProtoConversionError::MissingField(
-        "UnpauseActivityRequest.execution",
-    ))?;
-    let target = match req.activity.ok_or(ProtoConversionError::MissingField(
-        "UnpauseActivityRequest.activity",
-    ))? {
+    let (execution, activity) = validate_activity_target(req.execution, req.activity)?;
+    let target = match activity {
         Activity::Id(activity_id) => crate::translate::ActivityTarget::Id(activity_id),
         Activity::Type(activity_type) => crate::translate::ActivityTarget::Type(activity_type),
         Activity::UnpauseAll(_) => crate::translate::ActivityTarget::MatchAll,
@@ -7187,12 +7803,8 @@ pub fn reset_activity_to_edge(
     req: workflowservice::ResetActivityRequest,
 ) -> Result<crate::translate::ResetActivityRequest, ProtoConversionError> {
     use workflowservice::reset_activity_request::Activity;
-    let execution = req.execution.ok_or(ProtoConversionError::MissingField(
-        "ResetActivityRequest.execution",
-    ))?;
-    let target = match req.activity.ok_or(ProtoConversionError::MissingField(
-        "ResetActivityRequest.activity",
-    ))? {
+    let (execution, activity) = validate_activity_target(req.execution, req.activity)?;
+    let target = match activity {
         Activity::Id(activity_id) => crate::translate::ActivityTarget::Id(activity_id),
         Activity::Type(activity_type) => crate::translate::ActivityTarget::Type(activity_type),
         Activity::MatchAll(_) => crate::translate::ActivityTarget::MatchAll,
@@ -7219,17 +7831,13 @@ pub fn reset_activity_to_proto() -> workflowservice::ResetActivityResponse {
 pub fn terminate_request_to_edge(
     req: workflowservice::TerminateWorkflowExecutionRequest,
 ) -> Result<crate::translate::TerminateWorkflowExecutionRequest, ProtoConversionError> {
-    let execution = req
-        .workflow_execution
-        .as_ref()
-        .ok_or(ProtoConversionError::MissingField(
-            "TerminateWorkflowExecutionRequest.workflow_execution",
-        ))?;
+    // service/frontend/workflow_handler.go:2429-2435 @ v1.31.0.
+    let (execution, run_id) = validate_execution(req.workflow_execution.as_ref())?;
     validate_links(&req.links)?;
     Ok(crate::translate::TerminateWorkflowExecutionRequest {
         namespace: req.namespace,
         workflow_id: execution.workflow_id.clone(),
-        run_id: non_empty(execution.run_id.clone()),
+        run_id,
         reason: req.reason,
         details: req.details.as_ref().map(payloads_to_domain),
         identity: req.identity,
@@ -7283,17 +7891,13 @@ pub fn unpause_response_to_proto() -> workflowservice::UnpauseWorkflowExecutionR
 pub fn cancel_request_to_edge(
     req: workflowservice::RequestCancelWorkflowExecutionRequest,
 ) -> Result<crate::translate::RequestCancelWorkflowExecutionRequest, ProtoConversionError> {
-    let execution = req
-        .workflow_execution
-        .as_ref()
-        .ok_or(ProtoConversionError::MissingField(
-            "RequestCancelWorkflowExecutionRequest.workflow_execution",
-        ))?;
+    // service/frontend/workflow_handler.go:2179-2185 @ v1.31.0.
+    let (execution, run_id) = validate_execution(req.workflow_execution.as_ref())?;
     validate_links(&req.links)?;
     Ok(crate::translate::RequestCancelWorkflowExecutionRequest {
         namespace: req.namespace,
         workflow_id: execution.workflow_id.clone(),
-        run_id: non_empty(execution.run_id.clone()),
+        run_id,
         reason: req.reason,
         identity: req.identity,
         links: links_to_edge(&req.links)?,
@@ -7307,18 +7911,13 @@ pub fn cancel_response_to_proto() -> workflowservice::RequestCancelWorkflowExecu
 pub fn query_request_to_edge(
     req: workflowservice::QueryWorkflowRequest,
 ) -> Result<crate::translate::QueryWorkflowRequest, ProtoConversionError> {
-    let execution = req
-        .execution
-        .as_ref()
-        .ok_or(ProtoConversionError::MissingField(
-            "QueryWorkflowRequest.execution",
-        ))?;
+    // The execution, then the query's presence
+    // (service/frontend/workflow_handler.go:3131-3137; errors.go:20 @ v1.31.0).
+    let (execution, run_id) = validate_execution(req.execution.as_ref())?;
     let query = req
         .query
         .as_ref()
-        .ok_or(ProtoConversionError::MissingField(
-            "QueryWorkflowRequest.query",
-        ))?;
+        .ok_or_else(|| invalid_argument("WorkflowQuery is not set on request."))?;
     // `payload-admission-limits` criterion 2.4.
     payload_limits::check_blob(
         payload_limits::encoded_size(query.query_args.as_ref()),
@@ -7328,7 +7927,7 @@ pub fn query_request_to_edge(
     Ok(crate::translate::QueryWorkflowRequest {
         namespace: req.namespace,
         workflow_id: execution.workflow_id.clone(),
-        run_id: non_empty(execution.run_id.clone()),
+        run_id,
         query_type: query.query_type.clone(),
         query_args: query
             .query_args
@@ -7353,32 +7952,51 @@ pub fn query_response_to_proto(
     }
 }
 
+fn validate_update_id_length(
+    request: Option<&tokeira_proto::public::temporal::api::update::v1::Request>,
+) -> Result<(), ProtoConversionError> {
+    let update_id = request
+        .and_then(|request| request.meta.as_ref())
+        .map_or("", |meta| meta.update_id.as_str());
+    if exceeds_id_length_limit(update_id) {
+        return Err(invalid_argument("UpdateId length exceeds limit."));
+    }
+    Ok(())
+}
+
 pub fn update_request_to_edge(
     req: workflowservice::UpdateWorkflowExecutionRequest,
 ) -> Result<crate::translate::UpdateWorkflowExecutionRequest, ProtoConversionError> {
-    let execution = req
-        .workflow_execution
-        .as_ref()
-        .ok_or(ProtoConversionError::MissingField(
-            "UpdateWorkflowExecutionRequest.workflow_execution",
-        ))?;
-
-    let request = req
-        .request
-        .as_ref()
-        .ok_or(ProtoConversionError::MissingField(
-            "UpdateWorkflowExecutionRequest.request",
-        ))?;
+    // The execution, the meta, the update ID's length, the input, then the
+    // update's name; an absent request reads as one without a meta
+    // (`prepareUpdateWorkflowRequest`,
+    // service/frontend/workflow_handler.go:5243-5265; errors.go @ v1.31.0).
+    let (execution, run_id) = validate_execution(req.workflow_execution.as_ref())?;
+    let request = req.request.as_ref();
+    let meta = request.and_then(|request| request.meta.as_ref());
+    if meta.is_none() {
+        return Err(invalid_argument(UPDATE_META_NOT_SET));
+    }
+    validate_update_id_length(request)?;
+    let input_msg = request.and_then(|request| request.input.as_ref());
+    let Some(input_msg) = input_msg else {
+        return Err(invalid_argument(UPDATE_INPUT_NOT_SET));
+    };
+    if input_msg.name.is_empty() {
+        return Err(invalid_argument(UPDATE_NAME_NOT_SET));
+    }
+    let input_msg = Some(input_msg);
+    let request_bytes = request.map_or(0, |request| {
+        u64::try_from(prost::Message::encoded_len(request)).unwrap_or(u64::MAX)
+    });
     // Callbacks are not registered, but a request carrying them without a
     // request id is still refused. The refusal is the last of the update's
     // checks in history, so it travels to the runtime as a fact rather than
     // failing here (service/history/workflow/update/update.go:320-334,
     // 384-395 @ v1.32.0).
-    let callbacks_without_request_id =
-        !request.completion_callbacks.is_empty() && request.request_id.is_empty();
-    let meta = request.meta.as_ref();
-    let input_msg = request.input.as_ref();
-    let request_bytes = u64::try_from(prost::Message::encoded_len(request)).unwrap_or(u64::MAX);
+    let callbacks_without_request_id = request.is_some_and(|request| {
+        !request.completion_callbacks.is_empty() && request.request_id.is_empty()
+    });
 
     let wait_policy = match req.wait_policy {
         Some(wp) => match wp.lifecycle_stage {
@@ -7397,9 +8015,11 @@ pub fn update_request_to_edge(
 
     Ok(crate::translate::UpdateWorkflowExecutionRequest {
         namespace: req.namespace,
-        request_id: request.request_id.clone(),
+        request_id: request
+            .map(|request| request.request_id.clone())
+            .unwrap_or_default(),
         workflow_id: execution.workflow_id.clone(),
-        run_id: non_empty(execution.run_id.clone()),
+        run_id,
         first_execution_run_id: non_empty(req.first_execution_run_id),
         update_id: meta.map(|m| m.update_id.clone()).unwrap_or_default(),
         update_name: input_msg.map(|i| i.name.clone()).unwrap_or_default(),
@@ -7577,10 +8197,16 @@ const MULTI_OP_WORKFLOW_ID_INCONSISTENT: &str =
 const UPDATE_META_NOT_SET: &str = "Update meta is not set on request.";
 const UPDATE_INPUT_NOT_SET: &str = "Update input is not set on request.";
 const UPDATE_NAME_NOT_SET: &str = "Update name is not set on request.";
+/// v1.31.0's refusal of an update that asks to wait for ADMITTED: a
+/// PermissionDenied, the last of the frontend's checks of an update
+/// (`errUpdateWorkflowExecutionAsyncAdmittedNotAllowed`,
+/// service/frontend/errors.go:128; workflow_handler.go:5277-5279 @ v1.31.0).
+pub(crate) const UPDATE_ADMITTED_WAIT_NOT_SUPPORTED: &str = "UpdateWorkflowExecution issued \
+     asynchronously and waiting on update admitted is not supported.";
 
 /// Pre-mutation validation failure for `ExecuteMultiOperation` (Req 1,
 /// Property 1: no runtime call happens once this is returned).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum MultiOperationRequestError {
     /// The operation list is not exactly `[Start, Update]`. Serialized as a
     /// PLAIN `INVALID_ARGUMENT` with NO multi-operation detail — the frontend
@@ -7595,6 +8221,73 @@ pub enum MultiOperationRequestError {
         start: Option<String>,
         update: Option<String>,
     },
+    /// The update operation is refused while the start's search attributes
+    /// are still to be checked. v1.31.0 converts each operation on its own and
+    /// reports every operation's fault side by side
+    /// (workflow_handler.go:754-791 @ v1.31.0), so the start's entry is known
+    /// only once the service has checked `admission` against the namespace's
+    /// registry; [`Self::settle_start`] then gives the final error.
+    StartUnsettled {
+        namespace: String,
+        admission: Box<SearchAttributeAdmission>,
+        update: MultiOperationUpdateRefusal,
+    },
+    /// The update operation asks to wait for ADMITTED. Its entry is a
+    /// `PERMISSION_DENIED` with `update` as its message, beside the start's
+    /// own `INVALID_ARGUMENT` or, for a clean start, its abort
+    /// (workflow_handler.go:766-785, 837-839, 5277-5279 @ v1.31.0).
+    UpdateDenied {
+        start: Option<String>,
+        update: String,
+    },
+}
+
+/// Why the update operation of a composition is refused.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MultiOperationUpdateRefusal {
+    /// A fault of the update's own request, which stands whatever the start's
+    /// outcome.
+    Request(String),
+    /// The update asks to wait for ADMITTED, which is refused as
+    /// `PERMISSION_DENIED` whatever the start's outcome.
+    Denied(String),
+    /// The two operations name different workflows. v1.31.0 compares the IDs
+    /// only of operations that converted, so beside a start fault the update
+    /// is aborted instead (workflow_handler.go:766-778 @ v1.31.0).
+    WorkflowIdInconsistent,
+}
+
+impl MultiOperationRequestError {
+    /// Complete a [`Self::StartUnsettled`] error with the start's fault, if the
+    /// service found one. Any other error is returned unchanged.
+    pub fn settle_start(self, start_fault: Option<String>) -> Self {
+        match self {
+            Self::StartUnsettled {
+                update: MultiOperationUpdateRefusal::Denied(update),
+                ..
+            } => Self::UpdateDenied {
+                start: start_fault,
+                update,
+            },
+            Self::StartUnsettled { update, .. } => {
+                let update = match update {
+                    MultiOperationUpdateRefusal::Denied(text) => Some(text),
+                    MultiOperationUpdateRefusal::Request(text) => Some(text),
+                    MultiOperationUpdateRefusal::WorkflowIdInconsistent
+                        if start_fault.is_none() =>
+                    {
+                        Some(MULTI_OP_WORKFLOW_ID_INCONSISTENT.to_owned())
+                    }
+                    MultiOperationUpdateRefusal::WorkflowIdInconsistent => None,
+                };
+                Self::PerOperation {
+                    start: start_fault,
+                    update,
+                }
+            }
+            settled => settled,
+        }
+    }
 }
 
 /// Translate + validate the full Update-with-Start composition BEFORE any
@@ -7637,38 +8330,52 @@ pub(crate) fn multi_operation_request_to_edge_with_identities(
     //    three multi-op prohibitions, in the frontend's order
     //    (workflow_handler.go:803-820 @ v1.31.0). ──
     let start_workflow_id = start_op.workflow_id.clone();
-    let cron_schedule_set = !start_op.cron_schedule.is_empty();
-    let eager_execution_requested = start_op.request_eager_execution;
-    // `op.StartWorkflow.WorkflowStartDelay.AsDuration() > 0` — strictly
-    // positive; a zero/absent delay passes (workflow_handler.go:817).
-    let start_delay_positive = start_op
-        .workflow_start_delay
-        .as_ref()
-        .is_some_and(|delay| delay.seconds > 0 || delay.nanos > 0);
 
     let mut start_error = None;
     let mut start = None;
+    let mut start_new_run_refusal = None;
+    let mut start_own_refusal = None;
     if !start_op.namespace.is_empty() && start_op.namespace != namespace {
         start_error = Some(MULTI_OP_NAMESPACE_MISMATCH.to_owned());
     } else {
-        // Standalone `StartWorkflowExecution` translation runs unchanged
-        // (field presence, cron-string validation, callback/link limits,
-        // conflict/reuse-policy defaulting) so parity is automatic (Req 1.6).
-        match start_request_to_edge(start_op) {
+        // The start's own translation runs unchanged up to the search
+        // attributes, so parity with StartWorkflowExecution is automatic
+        // (Req 1.6); the composition's prohibitions close its frontend stage.
+        match stage_start_request(start_op, true) {
             Err(error) => start_error = Some(error.to_string()),
-            Ok(mut dto) => {
-                if cron_schedule_set {
-                    start_error = Some(MULTI_OP_START_CRON.to_owned());
-                } else if eager_execution_requested {
-                    start_error = Some(MULTI_OP_START_EAGER.to_owned());
-                } else if start_delay_positive {
-                    start_error = Some(MULTI_OP_START_DELAY.to_owned());
-                } else {
-                    // The op-level namespace may be empty (only a non-empty
-                    // mismatch rejects); the composition always executes in
-                    // the request namespace.
-                    dto.namespace = namespace.clone();
-                    start = Some(dto);
+            Ok(StagedStart {
+                mut request,
+                frontend,
+                history,
+                own,
+            }) => {
+                // History's checks apply only if the call goes on to start a
+                // run, which the runtime decides: their fault travels with the
+                // request and is no fault of the operation's conversion
+                // (service/history/api/multioperation/api.go:186-236
+                // @ v1.31.0). Tokeira's own refusal travels too: it applies
+                // only where a run is about to be started, after v1.31.0's
+                // checks and ID policies.
+                start_new_run_refusal = history.map(|error| error.to_string());
+                start_own_refusal = own.map(|error| error.to_string());
+                let fault = frontend;
+                let deferred = request
+                    .search_attribute_admission
+                    .as_mut()
+                    .filter(|admission| !admission.sent.indexed_fields.is_empty());
+                match (fault, deferred) {
+                    (Some(error), None) => start_error = Some(error.to_string()),
+                    (fault, deferred) => {
+                        // With search attributes the fault waits behind them.
+                        if let (Some(error), Some(admission)) = (fault, deferred) {
+                            admission.later_refusal = Some(error.to_string());
+                        }
+                        // The op-level namespace may be empty (only a non-empty
+                        // mismatch rejects); the composition always executes in
+                        // the request namespace.
+                        request.namespace = namespace.clone();
+                        start = Some(request);
+                    }
                 }
             }
         }
@@ -7676,8 +8383,8 @@ pub(crate) fn multi_operation_request_to_edge_with_identities(
 
     // ── Update leg: namespace gate → standard update validation (meta/
     //    input/name presence — `errUpdateMetaNotSet`/`errUpdateInputNotSet`/
-    //    `errUpdateNameNotSet`, errors.go @ v1.31.0 — plus the ADMITTED
-    //    wait-stage rejection standalone update issues) → the two multi-op
+    //    `errUpdateNameNotSet`, errors.go @ v1.31.0 — then the ADMITTED
+    //    wait-stage refusal, a PermissionDenied) → the two multi-op
     //    prohibitions (workflow_handler.go:833-842) → workflow-id
     //    consistency, reported on the SECOND op
     //    (workflow_handler.go:766-778). ──
@@ -7706,20 +8413,30 @@ pub(crate) fn multi_operation_request_to_edge_with_identities(
     });
 
     let mut update_error = None;
+    let mut update_denied = false;
     let mut update = None;
+    let mut workflow_id_inconsistent = false;
     if !update_op.namespace.is_empty() && update_op.namespace != namespace {
         update_error = Some(MULTI_OP_NAMESPACE_MISMATCH.to_owned());
+    } else if let Err(error) = validate_execution(update_op.workflow_execution.as_ref()) {
+        // `prepareUpdateWorkflowRequest` opens with the execution, and checks
+        // the update ID's length between the meta and the input
+        // (service/frontend/workflow_handler.go:5243-5261 @ v1.31.0).
+        update_error = Some(error.to_string());
     } else if update_meta.is_none() {
         update_error = Some(UPDATE_META_NOT_SET.to_owned());
+    } else if let Err(error) = validate_update_id_length(update_op.request.as_ref()) {
+        update_error = Some(error.to_string());
     } else if update_input.is_none() {
         update_error = Some(UPDATE_INPUT_NOT_SET.to_owned());
     } else if update_input.is_some_and(|input| input.name.is_empty()) {
         update_error = Some(UPDATE_NAME_NOT_SET.to_owned());
     } else if admitted_wait {
-        // Same rejection standalone update issues for the ADMITTED stage,
-        // surfaced pre-mutation here (validate before mutate, Req 2.5).
-        update_error =
-            Some("UpdateWorkflowExecution does not support waiting for ADMITTED".to_owned());
+        // The last of `prepareUpdateWorkflowRequest`'s checks, ahead of the
+        // composition's own prohibitions
+        // (workflow_handler.go:837-845, 5277-5279 @ v1.31.0).
+        update_denied = true;
+        update_error = Some(UPDATE_ADMITTED_WAIT_NOT_SUPPORTED.to_owned());
     } else if first_execution_run_id_set {
         update_error = Some(MULTI_OP_UPDATE_FIRST_EXECUTION_RUN_ID.to_owned());
     } else if update_run_id_set {
@@ -7728,7 +8445,13 @@ pub(crate) fn multi_operation_request_to_edge_with_identities(
         match update_request_to_edge(update_op) {
             Err(error) => update_error = Some(error.to_string()),
             Ok(mut dto) => {
-                if update_workflow_id.as_deref() != Some(start_workflow_id.as_str()) {
+                // The IDs are compared only when both operations converted:
+                // beside a start fault the update is aborted
+                // (workflow_handler.go:766-778 @ v1.31.0).
+                if start_error.is_none()
+                    && update_workflow_id.as_deref() != Some(start_workflow_id.as_str())
+                {
+                    workflow_id_inconsistent = true;
                     update_error = Some(MULTI_OP_WORKFLOW_ID_INCONSISTENT.to_owned());
                 } else {
                     if dto.update_id.is_empty() {
@@ -7749,11 +8472,42 @@ pub(crate) fn multi_operation_request_to_edge_with_identities(
             start,
             update,
             update_identity,
+            start_new_run_refusal,
+            start_own_refusal,
         }),
-        _ => Err(MultiOperationRequestError::PerOperation {
-            start: start_error,
-            update: update_error,
-        }),
+        (start, _) => {
+            // A start that sent search attributes has passed only the checks
+            // translation can make: its entry beside the update's fault waits
+            // for the service's check of them.
+            let unsettled = start
+                .and_then(|start| start.search_attribute_admission)
+                .filter(|admission| !admission.sent.indexed_fields.is_empty());
+            match (unsettled, update_error) {
+                (Some(admission), Some(update)) => {
+                    Err(MultiOperationRequestError::StartUnsettled {
+                        namespace,
+                        admission: Box::new(admission),
+                        update: if workflow_id_inconsistent {
+                            MultiOperationUpdateRefusal::WorkflowIdInconsistent
+                        } else if update_denied {
+                            MultiOperationUpdateRefusal::Denied(update)
+                        } else {
+                            MultiOperationUpdateRefusal::Request(update)
+                        },
+                    })
+                }
+                (_, Some(update)) if update_denied => {
+                    Err(MultiOperationRequestError::UpdateDenied {
+                        start: start_error,
+                        update,
+                    })
+                }
+                (_, update) => Err(MultiOperationRequestError::PerOperation {
+                    start: start_error,
+                    update,
+                }),
+            }
+        }
     }
 }
 
@@ -7823,12 +8577,28 @@ pub fn multi_operation_request_error_to_status(error: MultiOperationRequestError
         MultiOperationRequestError::Shape => {
             Status::invalid_argument(MULTI_OP_NOT_START_AND_UPDATE)
         }
+        // Without a service to check the start's search attributes, the start
+        // counts as clean.
+        unsettled @ MultiOperationRequestError::StartUnsettled { .. } => {
+            multi_operation_request_error_to_status(unsettled.settle_start(None))
+        }
         MultiOperationRequestError::PerOperation { start, update } => {
-            let leg = |message: Option<String>| match message {
-                Some(message) => MultiOperationLeg::Failed(Status::invalid_argument(message)),
-                None => MultiOperationLeg::Aborted,
-            };
-            multi_operation_execution_failure_status([leg(start), leg(update)])
+            multi_operation_execution_failure_status([
+                invalid_argument_leg(start),
+                invalid_argument_leg(update),
+            ])
+        }
+        MultiOperationRequestError::UpdateDenied { start, update } => {
+            multi_operation_execution_failure_status([
+                invalid_argument_leg(start),
+                MultiOperationLeg::Failed(
+                    crate::errors::EdgeError::PermissionDenied {
+                        message: update,
+                        reason: None,
+                    }
+                    .into(),
+                ),
+            ])
         }
     }
 }
@@ -7855,6 +8625,15 @@ pub fn multi_operation_failure_to_status(failure: MultiOperationFailure) -> Stat
                 MultiOperationLeg::Failed(error.into()),
             ])
         }
+    }
+}
+
+/// An operation refused by a request check as `INVALID_ARGUMENT`, or aborted
+/// beside its sibling's fault.
+fn invalid_argument_leg(message: Option<String>) -> MultiOperationLeg {
+    match message {
+        Some(message) => MultiOperationLeg::Failed(Status::invalid_argument(message)),
+        None => MultiOperationLeg::Aborted,
     }
 }
 
@@ -8443,7 +9222,9 @@ mod tests {
                     workflow_id: workflow_id.to_string(),
                     run_id: String::new(),
                 }),
-                workflow_execution_options: options,
+                // The call requires the options to be present; absent ones
+                // read as empty in the reduction under test.
+                workflow_execution_options: Some(options.unwrap_or_default()),
                 update_mask: Some(prost_types::FieldMask {
                     paths: paths.iter().map(|p| p.to_string()).collect(),
                 }),
@@ -8451,7 +9232,7 @@ mod tests {
             }
         }
 
-        // Missing execution and a half-masked deprecated sub-field reject.
+        // A missing execution rejects.
         assert!(
             update_workflow_execution_options_request_to_edge(req(
                 None,
@@ -8460,18 +9241,29 @@ mod tests {
             ))
             .is_err()
         );
-        let no_op = update_workflow_execution_options_request_to_edge(
-            workflowservice::UpdateWorkflowExecutionOptionsRequest {
-                namespace: "ns".to_string(),
-                workflow_execution: Some(common::WorkflowExecution {
-                    workflow_id: "w".to_string(),
-                    run_id: String::new(),
-                }),
-                workflow_execution_options: None,
-                update_mask: None,
-                identity: String::new(),
-            },
-        )
+        // The call requires the mask and the options to be present
+        // (service/frontend/workflow_handler.go:6811-6817 @ v1.31.0); the
+        // reduction a batch or a reset shares reads an absent one as empty.
+        let bare = || workflowservice::UpdateWorkflowExecutionOptionsRequest {
+            namespace: "ns".to_string(),
+            workflow_execution: Some(common::WorkflowExecution {
+                workflow_id: "w".to_string(),
+                run_id: String::new(),
+            }),
+            workflow_execution_options: None,
+            update_mask: None,
+            identity: String::new(),
+        };
+        assert!(update_workflow_execution_options_request_to_edge(bare()).is_err());
+        assert!(matches!(
+            workflow_execution_options_change(None, None).versioning_override,
+            VersioningOverrideChange::Unchanged
+        ));
+        let no_op = update_workflow_execution_options_request_to_edge(req(
+            Some(workflow::WorkflowExecutionOptions::default()),
+            &[],
+            "w",
+        ))
         .expect("v1.31.0 treats an empty mask as a successful no-op");
         assert!(matches!(
             no_op.versioning_override,
@@ -8523,14 +9315,26 @@ mod tests {
                 fairness_weight: Some(4.0),
             }
         );
-        assert!(
-            update_workflow_execution_options_request_to_edge(req(
-                None,
-                &["versioning_override.behavior"],
-                "w"
-            ))
-            .is_err(),
+        // The merge's fault travels with the request: history reports it
+        // once the workflow is found running
+        // (service/history/api/updateworkflowoptions/api.go:87-90, 189-203
+        // @ v1.31.0).
+        let half = update_workflow_execution_options_request_to_edge(req(
+            None,
+            &["versioning_override.behavior"],
+            "w",
+        ))
+        .expect("the merge's fault is history's to report");
+        assert_eq!(
+            half.merge_fault.as_deref(),
+            Some(
+                "error applying update_options: versioning_override fields must be updated together"
+            ),
             "deprecated versioning_override sub-fields must be masked together"
+        );
+        assert_eq!(
+            half.versioning_override,
+            VersioningOverrideChange::Unchanged
         );
 
         // A masked Pinned override → Set; a masked-but-absent override → Clear.
@@ -8553,7 +9357,7 @@ mod tests {
         .expect("valid Pinned set");
         assert_eq!(
             edge.versioning_override,
-            VersioningOverrideChange::Set(VersioningOverride::Pinned {
+            VersioningOverrideChange::Set(VersioningOverride::PinnedDeployment {
                 deployment_series: "series".to_string(),
                 build_id: "build".to_string(),
             })
@@ -8948,49 +9752,59 @@ mod tests {
 
     #[test]
     fn start_request_rejects_internal_only_and_test_server_fields() {
+        // These are Tokeira's own refusals: each travels with the request
+        // and is answered only where a run is about to be started.
         let mut req = minimal_start_proto();
         req.continued_failure = Some(failure_proto::Failure::default());
-        let status = proto_conversion_status(start_request_to_edge(req).unwrap_err());
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(start_request_to_edge(req).unwrap().own_refusal.is_some());
 
         let mut req = minimal_start_proto();
         req.last_completion_result = Some(proto_common::Payloads::default());
-        let status = proto_conversion_status(start_request_to_edge(req).unwrap_err());
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(start_request_to_edge(req).unwrap().own_refusal.is_some());
 
         let mut req = minimal_start_proto();
         req.time_skipping_config = Some(proto_common::TimeSkippingConfig {
             enabled: true,
             ..Default::default()
         });
-        let status = proto_conversion_status(start_request_to_edge(req).unwrap_err());
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(start_request_to_edge(req).unwrap().own_refusal.is_some());
+
+        assert_eq!(
+            start_request_to_edge(minimal_start_proto())
+                .unwrap()
+                .own_refusal,
+            None
+        );
     }
 
+    // A behavioral config is Tokeira's own refusal: it travels with the
+    // request as the text the start answers where it would start a run.
     fn assert_behavioral_time_skipping_rejected(config: proto_common::TimeSkippingConfig) {
         let mut start = minimal_start_proto();
         start.time_skipping_config = Some(config.clone());
-        let status = proto_conversion_status(start_request_to_edge(start).unwrap_err());
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
         assert_eq!(
-            status.message(),
-            proto_conversion_status(ProtoConversionError::MissingField(
-                "StartWorkflowExecutionRequest.time_skipping_config",
-            ))
-            .message(),
+            start_request_to_edge(start).unwrap().own_refusal.as_deref(),
+            Some(
+                proto_conversion_status(ProtoConversionError::MissingField(
+                    "StartWorkflowExecutionRequest.time_skipping_config",
+                ))
+                .message()
+            ),
         );
 
         let mut signal = minimal_signal_with_start_proto();
         signal.time_skipping_config = Some(config);
-        let status =
-            proto_conversion_status(signal_with_start_request_to_edge(signal).unwrap_err());
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
         assert_eq!(
-            status.message(),
-            proto_conversion_status(ProtoConversionError::MissingField(
-                "SignalWithStartWorkflowExecutionRequest.time_skipping_config",
-            ))
-            .message(),
+            signal_with_start_request_to_edge(signal)
+                .unwrap()
+                .own_refusal
+                .as_deref(),
+            Some(
+                proto_conversion_status(ProtoConversionError::MissingField(
+                    "SignalWithStartWorkflowExecutionRequest.time_skipping_config",
+                ))
+                .message()
+            ),
         );
     }
 
@@ -9016,10 +9830,15 @@ mod tests {
     fn start_and_signal_with_start_keep_accepting_empty_time_skipping_config() {
         let mut start = minimal_start_proto();
         start.time_skipping_config = Some(proto_common::TimeSkippingConfig::default());
-        assert!(start_request_to_edge(start).is_ok());
+        assert_eq!(start_request_to_edge(start).unwrap().own_refusal, None);
         let mut signal = minimal_signal_with_start_proto();
         signal.time_skipping_config = Some(proto_common::TimeSkippingConfig::default());
-        assert!(signal_with_start_request_to_edge(signal).is_ok());
+        assert_eq!(
+            signal_with_start_request_to_edge(signal)
+                .unwrap()
+                .own_refusal,
+            None
+        );
     }
 
     #[test]
@@ -9326,13 +10145,19 @@ mod tests {
         let status = proto_conversion_status(signal_with_start_request_to_edge(req).unwrap_err());
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
 
+        // Time skipping is Tokeira's own refusal: it travels with the
+        // request and is answered only where a run is about to be started.
         let mut req = minimal_signal_with_start_proto();
         req.time_skipping_config = Some(proto_common::TimeSkippingConfig {
             enabled: true,
             ..Default::default()
         });
-        let status = proto_conversion_status(signal_with_start_request_to_edge(req).unwrap_err());
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(
+            signal_with_start_request_to_edge(req)
+                .unwrap()
+                .own_refusal
+                .is_some()
+        );
 
         let mut req = minimal_signal_with_start_proto();
         req.cron_schedule = "invalid-cron-spec".to_string();
@@ -9722,9 +10547,10 @@ mod tests {
                 )),
                 ..legacy.clone()
             };
+            // The legacy fields decide, whether they are accepted or refused.
             assert_eq!(
-                versioning_override_to_edge(Some(with_one_time)).expect("one-time ignored"),
-                versioning_override_to_edge(Some(legacy)).expect("legacy override")
+                versioning_override_to_edge(Some(with_one_time)).map_err(|error| error.to_string()),
+                versioning_override_to_edge(Some(legacy)).map_err(|error| error.to_string())
             );
         }
     }
@@ -10702,10 +11528,7 @@ mod tests {
             ..Default::default()
         })
         .expect_err("missing execution should fail");
-        assert!(matches!(
-            err,
-            ProtoConversionError::MissingField("UpdateActivityOptionsRequest.execution")
-        ));
+        assert_eq!(err.to_string(), "WorkflowId is not set on request.");
 
         let err = update_activity_options_to_edge(workflowservice::UpdateActivityOptionsRequest {
             execution: Some(tokeira_proto::common::WorkflowExecution {
@@ -10715,10 +11538,10 @@ mod tests {
             ..Default::default()
         })
         .expect_err("missing target should fail");
-        assert!(matches!(
-            err,
-            ProtoConversionError::MissingField("UpdateActivityOptionsRequest.activity")
-        ));
+        assert_eq!(
+            err.to_string(),
+            "Either Activity.Id or Activity.Type should be set on request."
+        );
     }
 
     #[test]
@@ -11161,9 +11984,14 @@ mod tests {
     #[test]
     fn signal_with_start_rejects_incompatible_workflow_policies() {
         for (reuse, conflict, message) in incompatible_workflow_policies() {
+            // The ID, signal name and type are checked before the policies.
+            let start = multi_op_start("wf");
             let error = signal_with_start_request_to_edge(
                 workflowservice::SignalWithStartWorkflowExecutionRequest {
-                    task_queue: multi_op_start("wf").task_queue,
+                    workflow_id: start.workflow_id,
+                    signal_name: "signal".to_string(),
+                    workflow_type: start.workflow_type,
+                    task_queue: start.task_queue,
                     workflow_id_reuse_policy: reuse,
                     workflow_id_conflict_policy: conflict,
                     ..Default::default()
@@ -11212,6 +12040,9 @@ mod tests {
         .unwrap();
         let signal = signal_with_start_request_to_edge(
             workflowservice::SignalWithStartWorkflowExecutionRequest {
+                workflow_id: start.workflow_id,
+                signal_name: "signal".to_string(),
+                workflow_type: start.workflow_type,
                 task_queue: start.task_queue,
                 workflow_id_reuse_policy: start.workflow_id_reuse_policy,
                 ..Default::default()
@@ -11357,10 +12188,6 @@ mod tests {
             (no_meta, "Update meta is not set on request."),
             (no_input, "Update input is not set on request."),
             (unnamed, "Update name is not set on request."),
-            (
-                admitted,
-                "UpdateWorkflowExecution does not support waiting for ADMITTED",
-            ),
             (first_run, "FirstExecutionRunId is not allowed."),
             (pinned_run, "RunId is not allowed."),
             (
@@ -11387,6 +12214,33 @@ mod tests {
                     update: Some(expected.to_string()),
                 }
             );
+        }
+
+        // Waiting for ADMITTED is the update's own error too, but a
+        // PermissionDenied one
+        // (service/frontend/workflow_handler.go:5277-5279;
+        // service/frontend/errors.go:128 @ v1.31.0), and it comes before the
+        // run ID prohibitions.
+        let mut admitted_with_run = admitted.clone();
+        admitted_with_run.first_execution_run_id =
+            "b4b3e1f0-0000-0000-0000-000000000000".to_string();
+        for update_op in [admitted, admitted_with_run] {
+            let error = multi_operation_request_to_edge(multi_op_request(
+                Some(multi_op_start("wf")),
+                Some(update_op),
+            ))
+            .unwrap_err();
+            assert_eq!(
+                error,
+                MultiOperationRequestError::UpdateDenied {
+                    start: None,
+                    update: "UpdateWorkflowExecution issued asynchronously and waiting on \
+                             update admitted is not supported."
+                        .to_string(),
+                }
+            );
+            let status = multi_operation_request_error_to_status(error);
+            assert_eq!(status.code(), tonic::Code::PermissionDenied);
         }
     }
 
@@ -11909,3 +12763,7 @@ mod activity_model_tests;
 #[cfg(test)]
 #[path = "fidelity_properties.rs"]
 mod fidelity_tests;
+
+#[cfg(test)]
+#[path = "request_validation_tests.rs"]
+mod request_validation_tests;

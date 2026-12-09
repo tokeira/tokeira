@@ -71,6 +71,7 @@ owns transport translation only.
 | Payload shorthand | `go.temporal.io/api/common/v1/payload_json.go` at the API version used by v1.31.0 | Apply the same eligible-encoding and whole-`Payloads` fallback rules |
 | Host validation | `allowedHostsMiddleware` and `frontend.httpAllowedHosts` in `http_api_server.go` / `common/dynamicconfig/constants.go @ v1.31.0` | Static production policy plus a live conformance-only override; default allow-all |
 | Header forwarding | `incomingHeaderMatcher` and `defaultForwardedHeaders` in `http_api_server.go @ v1.31.0` | Default gRPC-Gateway headers plus exact/prefix operator additions; inject HTTP client identity |
+| Call deadline | `annotateContext` and `timeoutDecode` in `runtime/context.go` @ grpc-gateway v2.27.1; `http_api_server.go @ v1.31.0` sets no default timeout | Read `Grpc-Timeout` by gRPC-Gateway's rules before any other header; hand what remains of it to the in-process service as gRPC's `grpc-timeout`; forwarded `grpc-timeout` metadata sets nothing |
 | Error mapping | `HTTPAPIServer.errorHandler` in `http_api_server.go @ v1.31.0` | Preserve gRPC code/message/details and use gRPC-Gateway's HTTP status mapping |
 | Request bound | `rpc.MaxHTTPAPIRequestBytes` in `common/rpc/grpc.go @ v1.31.0` | Cap body reads at 4 MiB; a generated no-body handler does not read merely to trigger the cap |
 | OpenAPI | `openapi_http_handler.go @ v1.31.0` serves API-module v2 JSON and v3 YAML assets | Serve artifacts aligned with `TEMPORAL_PROTO_VERSION` at the same root paths |
@@ -176,6 +177,11 @@ the protobuf annotations, so that I can address the same resources as a gRPC cli
    inner Tonic service.
 8. THE query flags `pretty` and `noPayloadShorthand` SHALL control response representation and SHALL
    NOT be assigned to protobuf request fields.
+9. WHEN a capture or query value fills a `bytes` field, THE HTTP_API_Gateway SHALL decode it as
+   v1.31.0's gRPC-Gateway does: padded base64 in the standard alphabet or, failing that, in the
+   URL-safe alphabet, skipping line breaks and accepting non-zero trailing bits (`runtime.Bytes`,
+   `runtime/convert.go` @ grpc-gateway v2.27.1). For example, `nextPageToken=-_8%3D` and
+   `nextPageToken=%2B%2F8%3D` give the same token, and an unpadded value is refused.
 
 ### Requirement 4: HTTP body transcoding
 
@@ -277,6 +283,19 @@ interceptors as gRPC metadata, so that transport choice does not bypass identity
 8. THE Synthetic_gRPC_Request SHALL carry forwarded values as ordinary incoming gRPC metadata so the
    existing authentication, authorization, and service interceptors observe the same request.
 9. THE HTTP_API_Gateway SHALL NOT construct a parallel authentication or authorization decision.
+10. WHEN a request carries a `Grpc-Timeout` header, THE HTTP_API_Gateway SHALL give the call a
+    deadline that long after the request is admitted, read as v1.31.0's gRPC-Gateway reads it: a
+    signed count of any length followed by `H`, `M`, `S`, `m`, `u` or `n`, where a zero count sets
+    no deadline and a negative count has already expired (`annotateContext`,
+    `runtime/context.go` @ grpc-gateway v2.27.1). For example, `Grpc-Timeout: 5S` gives the call
+    five seconds, including the time spent reading its body, and `Grpc-Timeout: 0S` gives it no
+    deadline.
+11. IF a request's `Grpc-Timeout` header is not a count followed by one of those units, THEN THE
+    HTTP_API_Gateway SHALL refuse the request with `INVALID_ARGUMENT` and the message
+    "invalid grpc-timeout: <value>", in preference to any malformed binary header, and SHALL NOT
+    invoke the inner Tonic service.
+12. THE HTTP_API_Gateway SHALL NOT forward metadata named `grpc-timeout` from a `Grpc-Metadata-`
+    header or a configured rule, so that only the `Grpc-Timeout` header sets a call's deadline.
 
 ### Requirement 8: Host admission policy
 

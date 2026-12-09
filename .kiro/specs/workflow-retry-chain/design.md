@@ -184,6 +184,12 @@ history carry the normalized policy. Schedule create/update retains zero fields 
 (`service/frontend/workflow_handler.go:3812-3861,4528-4532`;
 `service/worker/scheduler/activities.go:67-74 @ v1.31.0`). Activity defaults are unchanged.
 
+The three client starts (`StartWorkflowExecution`, signal-with-start, the multi-operation start) default
+and then validate the policy with the activity path's two functions, through one thin wrapper that keeps
+an absent policy absent (`service/frontend/workflow_handler.go:6594-6603`;
+`common/retrypolicy/retry_policy.go:32-97 @ v1.31.0`). The start-child and continue-as-new command
+translations keep the defaulting-only helper.
+
 ### Edge: CLOSE_EVENT chain-following (Req 3.2)
 
 `FixFollowEvents` (`get_history_util.go:556-616 @ v1.31.0`) rewrites the close event into a synthetic

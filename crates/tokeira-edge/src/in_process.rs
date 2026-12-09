@@ -34,7 +34,9 @@ pub struct InProcessGrpcRequest {
     pub service: String,
     /// RPC method name.
     pub rpc: String,
-    /// Request metadata, in the same `http` representation the router reads.
+    /// Request metadata, in the same `http` representation the router reads. A call's
+    /// deadline is its `grpc-timeout` entry, as over the network: a task poll without
+    /// one is refused with `INVALID_ARGUMENT` "Context timeout is not set.".
     pub headers: HeaderMap,
     /// Unframed protobuf request bytes.
     pub proto: Bytes,

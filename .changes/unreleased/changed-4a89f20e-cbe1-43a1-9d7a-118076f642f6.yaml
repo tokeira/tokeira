@@ -1,0 +1,5 @@
+kind: changed
+body: Task polls without a deadline are refused with INVALID_ARGUMENT "Context timeout is not set.", as in v1.31.0, so an in-process caller must send a grpc-timeout header.
+time: 2026-12-09T00:26:16+00:00
+custom:
+    Slice: 4a89f20e-cbe1-43a1-9d7a-118076f642f6

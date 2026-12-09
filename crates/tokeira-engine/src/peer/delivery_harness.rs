@@ -696,6 +696,9 @@ impl<R: RunRepository + 'static> Node<R> {
             "authorization",
             "Bearer integration-worker".parse().unwrap(),
         );
+        // Temporal's Go SDK gives a poll 70 seconds; the edge refuses a poll without a
+        // deadline.
+        request.set_timeout(Duration::from_secs(70));
         tokio::time::timeout(
             Duration::from_secs(3),
             client.poll_workflow_task_queue(request),
@@ -797,6 +800,7 @@ fn start_dto() -> tokeira_edge::translate::StartWorkflowExecutionRequest {
         request_id: None,
         memo: tokeira_types::Memo::default(),
         search_attributes: tokeira_types::SearchAttributes::default(),
+        search_attribute_admission: None,
         identity: None,
         request_eager_execution: false,
         workflow_start_delay: None,
@@ -816,6 +820,7 @@ fn start_dto() -> tokeira_edge::translate::StartWorkflowExecutionRequest {
         on_conflict_options: None,
         priority: None,
         cron_schedule: None,
+        own_refusal: None,
         run_key: None,
         run_id: None,
         now: None,

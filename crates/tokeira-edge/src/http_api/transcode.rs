@@ -2,13 +2,25 @@
 
 use std::collections::{HashMap, HashSet};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::{
+    Engine as _, alphabet,
+    engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
+};
 use prost::Message;
 use prost_reflect::{
     DynamicMessage, FieldDescriptor, Kind, MapKey, MessageDescriptor, ReflectMessage, Value,
 };
 
 use super::{HttpApiError, HttpApiMatch, JsonRepresentation, decode_json_message};
+
+/// Go's padded base64, which gRPC-Gateway decodes `bytes` path and query values with:
+/// padding is required, and non-zero trailing bits are accepted, as Go's non-strict decoder
+/// ignores them.
+const GO_PADDED_BASE64: GeneralPurposeConfig = GeneralPurposeConfig::new()
+    .with_decode_padding_mode(DecodePaddingMode::RequireCanonical)
+    .with_decode_allow_trailing_bits(true);
+const GO_STD_BASE64: GeneralPurpose = GeneralPurpose::new(&alphabet::STANDARD, GO_PADDED_BASE64);
+const GO_URL_BASE64: GeneralPurpose = GeneralPurpose::new(&alphabet::URL_SAFE, GO_PADDED_BASE64);
 
 /// Protobuf dispatch produced from one annotated HTTP request.
 #[derive(Clone, Debug)]
@@ -372,8 +384,7 @@ fn parse_scalar(kind: Kind, value: &str) -> Result<Value, HttpApiError> {
             .map(Value::F64)
             .map_err(|error| invalid(&error)),
         Kind::String => Ok(Value::String(value.to_owned())),
-        Kind::Bytes => STANDARD
-            .decode(value)
+        Kind::Bytes => decode_bytes_value(value)
             .map(|bytes| Value::Bytes(bytes.into()))
             .map_err(|error| invalid(&error)),
         Kind::Enum(descriptor) => descriptor
@@ -396,6 +407,17 @@ fn parse_scalar(kind: Kind, value: &str) -> Result<Value, HttpApiError> {
             decode_json_message(descriptor, &bytes, false).map(Value::Message)
         }
     }
+}
+
+/// Decode a `bytes` path or query value as v1.31.0's gRPC-Gateway decodes it
+/// (`runtime.Bytes`, `runtime/convert.go` @ grpc-gateway v2.27.1): Go's padded standard
+/// alphabet first, then its padded URL-safe alphabet. Go's decoder skips line breaks
+/// wherever they fall, so they are removed first.
+fn decode_bytes_value(value: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    let value = value.replace(['\r', '\n'], "");
+    GO_STD_BASE64
+        .decode(&value)
+        .or_else(|_| GO_URL_BASE64.decode(&value))
 }
 
 #[cfg(test)]
@@ -451,6 +473,58 @@ mod tests {
                 .and_then(|v| v.as_str().map(ToOwned::to_owned)),
             Some(String::new()),
             "body `*` consumes all ordinary request fields, so query is filtered"
+        );
+    }
+
+    #[test]
+    fn bytes_values_decode_as_grpc_gateway_decodes_them() {
+        let cases: [(&str, Option<&[u8]>); 10] = [
+            ("+/8=", Some(&[0xfb, 0xff])),
+            ("-_8=", Some(&[0xfb, 0xff])),
+            ("YQ==", Some(b"a")),
+            // Non-zero trailing bits, which Go's non-strict decoder ignores.
+            ("YR==", Some(b"a")),
+            ("YW\r\nI=", Some(b"ab")),
+            ("", Some(b"")),
+            ("YQ", None),
+            ("YQ=", None),
+            ("+_8=", None),
+            ("Y Q==", None),
+        ];
+        for (value, expected) in cases {
+            let decoded = parse_scalar(Kind::Bytes, value).ok();
+            assert_eq!(
+                decoded,
+                expected.map(|bytes| Value::Bytes(bytes.to_vec().into())),
+                "{value:?}"
+            );
+        }
+    }
+
+    // A URL-safe page token in the query reaches the request, as v1.31.0 accepts it.
+    #[test]
+    fn query_bytes_accept_the_url_safe_alphabet() {
+        let catalog = HttpApiCatalog::pinned().expect("catalog");
+        let matched = catalog
+            .recognize("GET", "/namespaces/ns/workflows/wf/history")
+            .expect("path")
+            .expect("binding");
+        let dispatch = HttpApiTranscoder::transcode(
+            &matched,
+            &[],
+            Some("nextPageToken=-_8%3D"),
+            JsonRepresentation::default(),
+            JsonRepresentation::default(),
+        )
+        .expect("dispatch");
+        let request =
+            DynamicMessage::decode(matched.binding.input.clone(), dispatch.protobuf.as_slice())
+                .expect("protobuf");
+        assert_eq!(
+            request
+                .get_field_by_name("next_page_token")
+                .and_then(|value| value.as_bytes().map(|bytes| bytes.to_vec())),
+            Some(vec![0xfb, 0xff])
         );
     }
 

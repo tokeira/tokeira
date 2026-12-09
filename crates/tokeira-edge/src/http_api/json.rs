@@ -436,6 +436,51 @@ mod tests {
         DescriptorPool::decode(tokeira_proto::public::FILE_DESCRIPTOR_SET).expect("descriptor")
     }
 
+    /// A JSON field mask names its paths in lowerCamel, as protojson reads
+    /// it: each is turned into the proto name the gRPC call requires, and a
+    /// JSON path that already holds `_` is refused
+    /// (google.golang.org/protobuf v1.36.10 encoding/protojson
+    /// `unmarshalFieldMask`). So an HTTP caller's
+    /// `priority.priorityKey` reaches UpdateWorkflowExecutionOptions as
+    /// `priority.priority_key`.
+    #[test]
+    fn a_json_field_mask_is_read_as_protojson_reads_it() {
+        let descriptor = || {
+            pool()
+                .get_message_by_name(
+                    "temporal.api.workflowservice.v1.UpdateWorkflowExecutionOptionsRequest",
+                )
+                .expect("UpdateWorkflowExecutionOptionsRequest")
+        };
+        let message = decode_json_message(
+            descriptor(),
+            br#"{"updateMask":"versioningOverride,priority.priorityKey,priority.fairnessWeight"}"#,
+            false,
+        )
+        .expect("decode");
+        let request =
+            tokeira_proto::workflowservice::UpdateWorkflowExecutionOptionsRequest::decode(
+                message.encode_to_vec().as_slice(),
+            )
+            .expect("the request");
+        assert_eq!(
+            request.update_mask.expect("the mask").paths,
+            [
+                "versioning_override",
+                "priority.priority_key",
+                "priority.fairness_weight"
+            ]
+        );
+        assert!(
+            decode_json_message(
+                descriptor(),
+                br#"{"updateMask":"priority.priority_key"}"#,
+                false
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn payloads_shorthand_round_trips_through_canonical_wire_value() {
         let descriptor = pool()

@@ -1,0 +1,3212 @@
+//! Request checks observed through the gRPC service: worker responses,
+//! namespaces, and the search attributes a start sets
+//! (`service/frontend/workflow_handler.go`,
+//! `service/frontend/namespace_handler.go`,
+//! `common/searchattribute/validator.go @ v1.31.0`).
+
+use super::*;
+use tokeira_proto::{
+    common::{ActivityType, Payload, Payloads, RetryPolicy, SearchAttributes, WorkflowExecution},
+    failure::{Failure, failure::FailureInfo},
+    history::{HistoryEvent, history_event::Attributes},
+    public::temporal::api::command::v1::{Command, ScheduleActivityTaskCommandAttributes, command},
+    taskqueue::TaskQueue,
+};
+
+const QUEUE: &str = "validation";
+const WORKFLOW: &str = "validation";
+const ACTIVITY: &str = "activity";
+const NOT_APPLICATION_FAILURE: &str = "Failure must have ApplicationFailureInfo.";
+const IDENTITY_TOO_LONG: &str = "Identity length exceeds limit.";
+
+fn queue() -> Option<TaskQueue> {
+    Some(TaskQueue {
+        name: QUEUE.into(),
+        ..Default::default()
+    })
+}
+
+fn start_request(workflow_id: &str) -> workflowservice::StartWorkflowExecutionRequest {
+    workflowservice::StartWorkflowExecutionRequest {
+        namespace: "default".into(),
+        workflow_id: workflow_id.into(),
+        workflow_type: Some(tokeira_proto::common::WorkflowType {
+            name: "validation".into(),
+        }),
+        task_queue: queue(),
+        ..Default::default()
+    }
+}
+
+fn refused(status: tonic::Status) -> String {
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert!(status.details().is_empty(), "a plain InvalidArgument");
+    status.message().to_owned()
+}
+
+/// A workflow with one activity task handed to a worker.
+struct ActivityTask {
+    grpc: WorkflowServiceGrpc,
+    run_id: String,
+    token: Vec<u8>,
+}
+
+impl ActivityTask {
+    /// Schedule one activity that fails for good on its first failure, and
+    /// poll its task.
+    async fn new() -> Self {
+        let grpc = build_grpc(Arc::new(InMemoryStore::default())).await;
+        let run = grpc
+            .start_workflow_execution(Request::new(start_request(WORKFLOW)))
+            .await
+            .unwrap()
+            .into_inner();
+        let task = grpc
+            .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
+                namespace: "default".into(),
+                task_queue: queue(),
+                identity: "worker".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        grpc.respond_workflow_task_completed(Request::new(RespondWorkflowTaskCompletedRequest {
+            namespace: "default".into(),
+            task_token: task.task_token,
+            identity: "worker".into(),
+            commands: vec![Command {
+                command_type: enums::CommandType::ScheduleActivityTask as i32,
+                attributes: Some(command::Attributes::ScheduleActivityTaskCommandAttributes(
+                    ScheduleActivityTaskCommandAttributes {
+                        activity_id: ACTIVITY.into(),
+                        activity_type: Some(ActivityType {
+                            name: "activity".into(),
+                        }),
+                        task_queue: queue(),
+                        start_to_close_timeout: Some(prost_types::Duration {
+                            seconds: 60,
+                            nanos: 0,
+                        }),
+                        retry_policy: Some(RetryPolicy {
+                            maximum_attempts: 1,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let activity = grpc
+            .poll_activity_task_queue(worker_poll(workflowservice::PollActivityTaskQueueRequest {
+                namespace: "default".into(),
+                task_queue: queue(),
+                identity: "worker".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!activity.task_token.is_empty());
+        Self {
+            grpc,
+            run_id: run.run_id,
+            token: activity.task_token,
+        }
+    }
+
+    async fn fail(
+        &self,
+        failure: Option<Failure>,
+    ) -> Result<workflowservice::RespondActivityTaskFailedResponse, tonic::Status> {
+        self.fail_as(failure, "worker").await
+    }
+
+    async fn fail_as(
+        &self,
+        failure: Option<Failure>,
+        identity: &str,
+    ) -> Result<workflowservice::RespondActivityTaskFailedResponse, tonic::Status> {
+        self.grpc
+            .respond_activity_task_failed(Request::new(
+                workflowservice::RespondActivityTaskFailedRequest {
+                    namespace: "default".into(),
+                    task_token: self.token.clone(),
+                    failure,
+                    identity: identity.into(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .map(tonic::Response::into_inner)
+    }
+
+    async fn fail_by_id(
+        &self,
+        workflow_id: &str,
+        activity_id: &str,
+        identity: &str,
+        failure: Option<Failure>,
+    ) -> Result<(), tonic::Status> {
+        self.grpc
+            .respond_activity_task_failed_by_id(Request::new(
+                workflowservice::RespondActivityTaskFailedByIdRequest {
+                    namespace: "default".into(),
+                    workflow_id: workflow_id.into(),
+                    run_id: self.run_id.clone(),
+                    activity_id: activity_id.into(),
+                    failure,
+                    identity: identity.into(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .map(|_| ())
+    }
+
+    async fn events(&self) -> Vec<HistoryEvent> {
+        self.grpc
+            .get_workflow_execution_history(Request::new(
+                workflowservice::GetWorkflowExecutionHistoryRequest {
+                    namespace: "default".into(),
+                    execution: Some(WorkflowExecution {
+                        workflow_id: WORKFLOW.into(),
+                        run_id: self.run_id.clone(),
+                    }),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .history
+            .unwrap()
+            .events
+    }
+
+    /// The failure of the ActivityTaskFailed event, when the activity failed.
+    async fn recorded_failure(&self) -> Option<Option<Failure>> {
+        self.events()
+            .await
+            .into_iter()
+            .find_map(|event| match event.attributes {
+                Some(Attributes::ActivityTaskFailedEventAttributes(attributes)) => {
+                    Some(attributes.failure)
+                }
+                _ => None,
+            })
+    }
+}
+
+fn failure_with(info: Option<FailureInfo>) -> Failure {
+    Failure {
+        message: "failed".into(),
+        failure_info: info,
+        ..Default::default()
+    }
+}
+
+fn application_failure() -> Failure {
+    failure_with(Some(
+        FailureInfo::ApplicationFailureInfo(Default::default()),
+    ))
+}
+
+fn non_application_failures() -> Vec<(&'static str, Failure)> {
+    vec![
+        (
+            "timeout",
+            failure_with(Some(FailureInfo::TimeoutFailureInfo(Default::default()))),
+        ),
+        (
+            "server",
+            failure_with(Some(FailureInfo::ServerFailureInfo(Default::default()))),
+        ),
+        (
+            "canceled",
+            failure_with(Some(FailureInfo::CanceledFailureInfo(Default::default()))),
+        ),
+        (
+            "terminated",
+            failure_with(Some(FailureInfo::TerminatedFailureInfo(Default::default()))),
+        ),
+        ("no info", failure_with(None)),
+    ]
+}
+
+fn long_identity() -> String {
+    "i".repeat(1001)
+}
+
+fn oversized(mut failure: Failure) -> Failure {
+    failure.message = "x".repeat(2 * 1024 * 1024 + 1);
+    failure
+}
+
+/// By token a failure must be an application failure, or absent
+/// (service/frontend/workflow_handler.go:1767-1848; errors.go:52 @ v1.31.0).
+#[tokio::test]
+async fn respond_activity_task_failed_refuses_a_failure_that_is_not_an_application_failure() {
+    let task = ActivityTask::new().await;
+    for (kind, failure) in non_application_failures() {
+        let status = task.fail(Some(failure)).await.unwrap_err();
+        assert_eq!(refused(status), NOT_APPLICATION_FAILURE, "{kind}");
+    }
+    // An oversized failure of another kind is refused, not replaced.
+    let status = task
+        .fail(Some(oversized(failure_with(None))))
+        .await
+        .unwrap_err();
+    assert_eq!(refused(status), NOT_APPLICATION_FAILURE);
+    // The failure's kind is judged before the identity's length.
+    let status = task
+        .fail_as(Some(failure_with(None)), &long_identity())
+        .await
+        .unwrap_err();
+    assert_eq!(refused(status), NOT_APPLICATION_FAILURE);
+    let status = task
+        .fail_as(Some(application_failure()), &long_identity())
+        .await
+        .unwrap_err();
+    assert_eq!(refused(status), IDENTITY_TOO_LONG);
+    // Nothing above failed the activity.
+    assert_eq!(task.recorded_failure().await, None);
+
+    // An application failure is accepted and recorded.
+    assert!(
+        task.fail(Some(application_failure()))
+            .await
+            .unwrap()
+            .failures
+            .is_empty()
+    );
+    let recorded = task.recorded_failure().await.expect("the activity failed");
+    assert_eq!(recorded.expect("a failure is recorded").message, "failed");
+}
+
+/// The token is admitted before the failure is judged.
+#[tokio::test]
+async fn respond_activity_task_failed_checks_the_token_before_the_failure() {
+    let task = ActivityTask::new().await;
+    let status = task
+        .grpc
+        .respond_activity_task_failed(Request::new(
+            workflowservice::RespondActivityTaskFailedRequest {
+                namespace: "default".into(),
+                task_token: b"not a token".to_vec(),
+                failure: Some(failure_with(None)),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_ne!(status.message(), NOT_APPLICATION_FAILURE);
+    assert_eq!(task.recorded_failure().await, None);
+}
+
+/// An absent failure is accepted, and the event records none
+/// (service/history/api/respondactivitytaskfailed/api.go @ v1.31.0).
+#[tokio::test]
+async fn an_absent_activity_failure_is_recorded_as_absent() {
+    let task = ActivityTask::new().await;
+    task.fail(None).await.unwrap();
+    assert_eq!(
+        task.recorded_failure().await,
+        Some(None),
+        "the ActivityTaskFailed event has no failure"
+    );
+}
+
+/// An oversized application failure is still replaced by a server failure
+/// (service/frontend/workflow_handler.go:1824-1838 @ v1.31.0).
+#[tokio::test]
+async fn an_oversized_application_failure_is_still_replaced() {
+    let task = ActivityTask::new().await;
+    let response = task
+        .fail(Some(oversized(application_failure())))
+        .await
+        .unwrap();
+    assert_eq!(response.failures.len(), 1);
+    assert_eq!(response.failures[0].message, "Failure exceeds size limit.");
+    let recorded = task
+        .recorded_failure()
+        .await
+        .expect("the activity failed")
+        .expect("a failure is recorded");
+    assert_eq!(recorded.message, "Failure exceeds size limit.");
+}
+
+/// By ID there is no check of the failure's kind
+/// (service/frontend/workflow_handler.go:1857-1960 @ v1.31.0).
+#[tokio::test]
+async fn respond_activity_task_failed_by_id_accepts_any_failure_kind() {
+    for (kind, failure) in non_application_failures() {
+        let task = ActivityTask::new().await;
+        task.fail_by_id(WORKFLOW, ACTIVITY, "worker", Some(failure))
+            .await
+            .unwrap_or_else(|status| panic!("{kind}: {status:?}"));
+        assert!(task.recorded_failure().await.is_some(), "{kind}");
+    }
+}
+
+/// The responses by ID check the activity ID, the identity's length, and the
+/// workflow ID, in that order and before the payload limits
+/// (service/frontend/workflow_handler.go:1472-1484, 1662-1678, 1871-1886,
+/// 2071-2086 @ v1.31.0). This service serves no standalone activities, so a
+/// response without a workflow ID has nowhere to go.
+#[tokio::test]
+async fn activity_responses_by_id_check_the_ids_and_the_identity_in_order() {
+    const ACTIVITY_ID_NOT_SET: &str = "ActivityId is not set on request.";
+    const WORKFLOW_ID_NOT_SET: &str = "WorkflowId is not set on request.";
+    let task = ActivityTask::new().await;
+    let big = Payloads {
+        payloads: vec![Payload {
+            data: vec![b'x'; 2 * 1024 * 1024 + 1],
+            ..Default::default()
+        }],
+    };
+
+    // (workflow ID, activity ID, identity) and the first fault's text.
+    let long = long_identity();
+    let cases: [(&str, &str, &str, &str); 5] = [
+        ("", "", &long, ACTIVITY_ID_NOT_SET),
+        (WORKFLOW, "", "worker", ACTIVITY_ID_NOT_SET),
+        ("", ACTIVITY, &long, IDENTITY_TOO_LONG),
+        ("", ACTIVITY, "worker", WORKFLOW_ID_NOT_SET),
+        // Last: here the heartbeat, which checks no identity, is accepted.
+        (WORKFLOW, ACTIVITY, &long, IDENTITY_TOO_LONG),
+    ];
+    for (workflow_id, activity_id, identity, text) in cases {
+        let case = format!("{workflow_id:?} {activity_id:?} {}", identity.len());
+        let status = task
+            .grpc
+            .respond_activity_task_completed_by_id(Request::new(
+                workflowservice::RespondActivityTaskCompletedByIdRequest {
+                    namespace: "default".into(),
+                    workflow_id: workflow_id.into(),
+                    run_id: task.run_id.clone(),
+                    activity_id: activity_id.into(),
+                    result: Some(big.clone()),
+                    identity: identity.into(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(refused(status), text, "completed {case}");
+
+        let status = task
+            .fail_by_id(
+                workflow_id,
+                activity_id,
+                identity,
+                Some(oversized(application_failure())),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused(status), text, "failed {case}");
+
+        let status = task
+            .grpc
+            .respond_activity_task_canceled_by_id(Request::new(
+                workflowservice::RespondActivityTaskCanceledByIdRequest {
+                    namespace: "default".into(),
+                    workflow_id: workflow_id.into(),
+                    run_id: task.run_id.clone(),
+                    activity_id: activity_id.into(),
+                    details: Some(big.clone()),
+                    identity: identity.into(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(refused(status), text, "canceled {case}");
+
+        // The heartbeat checks no identity.
+        let heartbeat = task
+            .grpc
+            .record_activity_task_heartbeat_by_id(Request::new(
+                workflowservice::RecordActivityTaskHeartbeatByIdRequest {
+                    namespace: "default".into(),
+                    workflow_id: workflow_id.into(),
+                    run_id: task.run_id.clone(),
+                    activity_id: activity_id.into(),
+                    details: Some(big.clone()),
+                    identity: identity.into(),
+                    ..Default::default()
+                },
+            ))
+            .await;
+        if text == IDENTITY_TOO_LONG {
+            if workflow_id.is_empty() {
+                assert_eq!(
+                    refused(heartbeat.unwrap_err()),
+                    WORKFLOW_ID_NOT_SET,
+                    "heartbeat {case}"
+                );
+            }
+            // With a workflow ID the heartbeat passes these checks, and its
+            // oversized details go on to fail the activity.
+        } else {
+            assert_eq!(refused(heartbeat.unwrap_err()), text, "heartbeat {case}");
+        }
+        if !(text == IDENTITY_TOO_LONG && !workflow_id.is_empty()) {
+            // Every refusal above failed nothing.
+            assert_eq!(task.recorded_failure().await, None, "{case}");
+        }
+    }
+    let recorded = task
+        .recorded_failure()
+        .await
+        .expect("the accepted heartbeat failed the activity")
+        .expect("a failure is recorded");
+    assert_eq!(recorded.message, "Heartbeat details exceed size limit.");
+}
+
+/// An over-long identity is refused on the task responses by token too
+/// (service/frontend/workflow_handler.go:1164, 1227, 1599, 2008 @ v1.31.0).
+#[tokio::test]
+async fn task_responses_by_token_refuse_an_over_long_identity() {
+    let task = ActivityTask::new().await;
+    let status = task
+        .grpc
+        .respond_activity_task_completed(Request::new(
+            workflowservice::RespondActivityTaskCompletedRequest {
+                namespace: "default".into(),
+                task_token: task.token.clone(),
+                identity: long_identity(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(refused(status), IDENTITY_TOO_LONG);
+    let status = task
+        .grpc
+        .respond_activity_task_canceled(Request::new(
+            workflowservice::RespondActivityTaskCanceledRequest {
+                namespace: "default".into(),
+                task_token: task.token.clone(),
+                identity: long_identity(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(refused(status), IDENTITY_TOO_LONG);
+    // An identity of exactly the limit passes.
+    task.grpc
+        .respond_activity_task_completed(Request::new(
+            workflowservice::RespondActivityTaskCompletedRequest {
+                namespace: "default".into(),
+                task_token: task.token.clone(),
+                identity: "i".repeat(1000),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+
+    // Workflow task responses.
+    let grpc = build_grpc(Arc::new(InMemoryStore::default())).await;
+    grpc.start_workflow_execution(Request::new(start_request(WORKFLOW)))
+        .await
+        .unwrap();
+    let workflow_task = grpc
+        .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
+            namespace: "default".into(),
+            task_queue: queue(),
+            identity: "worker".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let status = grpc
+        .respond_workflow_task_completed(Request::new(RespondWorkflowTaskCompletedRequest {
+            namespace: "default".into(),
+            task_token: workflow_task.task_token.clone(),
+            identity: long_identity(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(refused(status), IDENTITY_TOO_LONG);
+    let status = grpc
+        .respond_workflow_task_failed(Request::new(
+            workflowservice::RespondWorkflowTaskFailedRequest {
+                namespace: "default".into(),
+                task_token: workflow_task.task_token.clone(),
+                identity: long_identity(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(refused(status), IDENTITY_TOO_LONG);
+    // The task is still there to complete.
+    grpc.respond_workflow_task_completed(Request::new(RespondWorkflowTaskCompletedRequest {
+        namespace: "default".into(),
+        task_token: workflow_task.task_token,
+        identity: "worker".into(),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+}
+
+// ── Namespaces ──
+
+const RETENTION_NOT_SET: &str = "A valid retention period is not set on request.";
+
+fn period(seconds: i64, nanos: i32) -> Option<prost_types::Duration> {
+    Some(prost_types::Duration { seconds, nanos })
+}
+
+fn register(
+    namespace: &str,
+    retention: Option<prost_types::Duration>,
+) -> workflowservice::RegisterNamespaceRequest {
+    workflowservice::RegisterNamespaceRequest {
+        namespace: namespace.into(),
+        workflow_execution_retention_period: retention,
+        ..Default::default()
+    }
+}
+
+async fn retention_of(grpc: &WorkflowServiceGrpc, namespace: &str) -> prost_types::Duration {
+    let described = grpc
+        .describe_namespace(Request::new(workflowservice::DescribeNamespaceRequest {
+            namespace: namespace.into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let config = described.config.unwrap();
+    assert_eq!(
+        config.bad_binaries,
+        Some(Default::default()),
+        "an empty BadBinaries, not none"
+    );
+    config.workflow_execution_retention_ttl.unwrap()
+}
+
+/// RegisterNamespace: the global flag, then the retention, then the name's
+/// existence (service/frontend/namespace_handler.go:92-130, 1065-1081
+/// @ v1.31.0).
+#[tokio::test]
+async fn register_namespace_validates_the_retention_it_is_given() {
+    let grpc = build_grpc(Arc::new(InMemoryStore::default())).await;
+
+    let refused_retentions = [
+        ("missing", None),
+        ("zero", period(0, 0)),
+        ("59 min 59 s", period(3599, 0)),
+        ("just under an hour", period(3599, 999_999_999)),
+        ("negative", period(-3600, 0)),
+        ("negative nanoseconds", period(0, -1)),
+        ("mixed signs", period(3600, -1)),
+        ("mixed signs the other way", period(-1, 1)),
+    ];
+    for (case, retention) in refused_retentions {
+        let status = grpc
+            .register_namespace(Request::new(register("fresh", retention)))
+            .await
+            .unwrap_err();
+        assert_eq!(refused(status), RETENTION_NOT_SET, "{case}");
+        // A bad retention on an existing name gives the retention error too.
+        let status = grpc
+            .register_namespace(Request::new(register("default", retention)))
+            .await
+            .unwrap_err();
+        assert_eq!(refused(status), RETENTION_NOT_SET, "{case} on a taken name");
+    }
+    let status = grpc
+        .describe_namespace(Request::new(workflowservice::DescribeNamespaceRequest {
+            namespace: "fresh".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::NotFound, "nothing was registered");
+
+    // Exactly an hour is accepted and echoed.
+    grpc.register_namespace(Request::new(register("hour", period(3600, 0))))
+        .await
+        .unwrap();
+    assert_eq!(retention_of(&grpc, "hour").await, period(3600, 0).unwrap());
+
+    // Over 100 years is capped, and the capped value echoed.
+    grpc.register_namespace(Request::new(register("forever", period(i64::MAX, 0))))
+        .await
+        .unwrap();
+    assert_eq!(
+        retention_of(&grpc, "forever").await,
+        period(100 * 365 * 24 * 60 * 60, 0).unwrap()
+    );
+
+    // A global namespace is refused, before the retention is looked at.
+    for retention in [None, period(86_400, 0)] {
+        let status = grpc
+            .register_namespace(Request::new(workflowservice::RegisterNamespaceRequest {
+                is_global_namespace: true,
+                ..register("global", retention)
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused(status),
+            "Cannot register global namespace when not enabled"
+        );
+    }
+
+    // With a valid retention a taken name is still a duplicate.
+    let status = grpc
+        .register_namespace(Request::new(register("hour", period(3600, 0))))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::AlreadyExists);
+}
+
+/// A namespace name over the ID length limit is refused with the length text,
+/// on RegisterNamespace and on every call that names a namespace
+/// (common/rpc/interceptor/namespace_validator.go:110-129;
+/// service/frontend/workflow_handler.go:451, 6676-6685 @ v1.31.0).
+#[tokio::test]
+async fn a_namespace_name_over_the_limit_is_refused_with_the_length_text() {
+    const TOO_LONG: &str = "Namespace length exceeds limit.";
+    let grpc = build_grpc(Arc::new(InMemoryStore::default())).await;
+    let long = "n".repeat(1001);
+    let multi_byte = "\u{20ac}".repeat(334);
+
+    for name in [&long, &multi_byte] {
+        let status = grpc
+            .register_namespace(Request::new(register(name, period(86_400, 0))))
+            .await
+            .unwrap_err();
+        assert_eq!(refused(status), TOO_LONG);
+
+        let mut start = start_request(WORKFLOW);
+        start.namespace = name.clone();
+        let status = grpc
+            .start_workflow_execution(Request::new(start))
+            .await
+            .unwrap_err();
+        assert_eq!(refused(status), TOO_LONG);
+
+        let status = grpc
+            .update_namespace(Request::new(workflowservice::UpdateNamespaceRequest {
+                namespace: name.clone(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(refused(status), TOO_LONG);
+    }
+
+    // A name of exactly the limit is looked up like any other.
+    let at = "n".repeat(1000);
+    let mut start = start_request(WORKFLOW);
+    start.namespace = at.clone();
+    let status = grpc
+        .start_workflow_execution(Request::new(start))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::NotFound);
+    grpc.register_namespace(Request::new(register(&at, period(86_400, 0))))
+        .await
+        .unwrap();
+}
+
+fn update_retention(
+    namespace: &str,
+    retention: Option<prost_types::Duration>,
+) -> workflowservice::UpdateNamespaceRequest {
+    workflowservice::UpdateNamespaceRequest {
+        namespace: namespace.into(),
+        config: Some(
+            tokeira_proto::public::temporal::api::namespace::v1::NamespaceConfig {
+                workflow_execution_retention_ttl: retention,
+                ..Default::default()
+            },
+        ),
+        ..Default::default()
+    }
+}
+
+/// UpdateNamespace validates a retention the request carries, after the state
+/// and before a promotion, and stores it
+/// (service/frontend/namespace_handler.go:368, 418-451, 520-533 @ v1.31.0).
+#[tokio::test]
+async fn update_namespace_validates_and_stores_a_retention() {
+    const INVALID_STATE: &str = "Invalid namespace state update.";
+    let grpc = build_grpc(Arc::new(InMemoryStore::default())).await;
+    grpc.register_namespace(Request::new(register("tenant", period(86_400, 0))))
+        .await
+        .unwrap();
+
+    // Two hours are stored, and echoed by the response and by Describe.
+    let response = grpc
+        .update_namespace(Request::new(update_retention("tenant", period(7200, 0))))
+        .await
+        .unwrap()
+        .into_inner();
+    let config = response.config.unwrap();
+    assert_eq!(config.workflow_execution_retention_ttl, period(7200, 0));
+    assert_eq!(
+        config.bad_binaries,
+        Some(Default::default()),
+        "an empty BadBinaries, not none"
+    );
+    assert_eq!(
+        retention_of(&grpc, "tenant").await,
+        period(7200, 0).unwrap()
+    );
+
+    // Thirty minutes, a present zero and a malformed period are refused, and
+    // the record keeps its retention.
+    for retention in [
+        period(1800, 0),
+        period(0, 0),
+        period(-1, 0),
+        period(3600, -1),
+    ] {
+        let status = grpc
+            .update_namespace(Request::new(update_retention("tenant", retention)))
+            .await
+            .unwrap_err();
+        assert_eq!(refused(status), RETENTION_NOT_SET, "{retention:?}");
+        assert_eq!(
+            retention_of(&grpc, "tenant").await,
+            period(7200, 0).unwrap()
+        );
+    }
+
+    // No config, and a config without a retention, change nothing.
+    grpc.update_namespace(Request::new(workflowservice::UpdateNamespaceRequest {
+        namespace: "tenant".into(),
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    grpc.update_namespace(Request::new(update_retention("tenant", None)))
+        .await
+        .unwrap();
+    assert_eq!(
+        retention_of(&grpc, "tenant").await,
+        period(7200, 0).unwrap()
+    );
+
+    // The state is judged before the retention.
+    grpc.update_namespace(Request::new(workflowservice::UpdateNamespaceRequest {
+        update_info: Some(
+            tokeira_proto::public::temporal::api::namespace::v1::UpdateNamespaceInfo {
+                state: enums::NamespaceState::Deprecated as i32,
+                ..Default::default()
+            },
+        ),
+        ..update_retention("tenant", period(10_800, 0))
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        retention_of(&grpc, "tenant").await,
+        period(10_800, 0).unwrap()
+    );
+    let status = grpc
+        .update_namespace(Request::new(workflowservice::UpdateNamespaceRequest {
+            update_info: Some(
+                tokeira_proto::public::temporal::api::namespace::v1::UpdateNamespaceInfo {
+                    state: enums::NamespaceState::Registered as i32,
+                    ..Default::default()
+                },
+            ),
+            ..update_retention("tenant", period(1800, 0))
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(refused(status), INVALID_STATE);
+
+    // A promotion is refused after the retention, which answers to the global
+    // minimum of a day when the request promotes.
+    let promote = |retention| workflowservice::UpdateNamespaceRequest {
+        promote_namespace: true,
+        ..update_retention("tenant", retention)
+    };
+    let status = grpc
+        .update_namespace(Request::new(promote(period(7200, 0))))
+        .await
+        .unwrap_err();
+    assert_eq!(refused(status), RETENTION_NOT_SET);
+    for request in [
+        promote(period(86_400, 0)),
+        workflowservice::UpdateNamespaceRequest {
+            namespace: "tenant".into(),
+            promote_namespace: true,
+            ..Default::default()
+        },
+    ] {
+        let status = grpc
+            .update_namespace(Request::new(request))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused(status),
+            "global namespace is not enabled on this cluster, cannot update global namespace or \
+             promote local namespace: tenant"
+        );
+    }
+    // The refused promotions stored nothing.
+    assert_eq!(
+        retention_of(&grpc, "tenant").await,
+        period(10_800, 0).unwrap()
+    );
+}
+
+// ── Search attributes on a start ──
+
+fn json(value: &str) -> Payload {
+    Payload {
+        metadata: [("encoding".to_owned(), b"json/plain".to_vec())].into(),
+        data: value.as_bytes().to_vec(),
+        ..Default::default()
+    }
+}
+
+fn typed(value: &str, type_name: &str) -> Payload {
+    let mut payload = json(value);
+    payload
+        .metadata
+        .insert("type".to_owned(), type_name.as_bytes().to_vec());
+    payload
+}
+
+fn nil() -> Payload {
+    Payload {
+        metadata: [("encoding".to_owned(), b"binary/null".to_vec())].into(),
+        ..Default::default()
+    }
+}
+
+fn attributes(fields: &[(&str, Payload)]) -> Option<SearchAttributes> {
+    Some(SearchAttributes {
+        indexed_fields: fields
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), value.clone()))
+            .collect(),
+    })
+}
+
+/// A service whose `default` namespace has registered three custom attributes.
+async fn grpc_with_registered_attributes() -> WorkflowServiceGrpc {
+    use tokeira_projection::{InMemoryVisibilityStore, SearchAttrType, VisibilityStore};
+    let registry = InMemoryVisibilityStore::default();
+    for (name, attr_type) in [
+        ("CustomKeyword", SearchAttrType::Keyword),
+        ("CustomInt", SearchAttrType::Int),
+        ("CustomList", SearchAttrType::KeywordList),
+    ] {
+        registry
+            .register_attr(
+                tokeira_types::DEFAULT_NAMESPACE_ID,
+                name.to_owned(),
+                attr_type,
+            )
+            .await
+            .unwrap();
+    }
+    build_grpc_with_visibility(
+        Arc::new(InMemoryStore::default()),
+        vec![ResolvedNamespace::default()],
+        Arc::new(tokeira_projection::VisibilityQueryService::new(registry)),
+    )
+    .await
+}
+
+/// The three calls that start a workflow, each given the same request fields.
+#[derive(Clone, Copy, Debug)]
+enum StartPath {
+    Start,
+    SignalWithStart,
+    MultiOperation,
+}
+
+/// ExecuteMultiOperation makes history's checks of the start (the input and
+/// memo limits and the versioning override) only when the call starts a new
+/// run: with USE_EXISTING on a running workflow the update is applied without
+/// them, and a frontend fault of the update's leaves such a start aborted
+/// (service/history/api/multioperation/api.go:186-236, 360-368;
+/// service/frontend/workflow_handler.go:754-791 @ v1.31.0).
+/// The clock starts paused: no worker takes the applied update, so its wait
+/// runs out on the test's clock.
+#[tokio::test(start_paused = true)]
+async fn a_multi_operation_checks_the_starts_input_only_when_it_starts_a_run() {
+    use prost::Message as _;
+    use tokeira_proto::public::temporal::api::update::v1 as update;
+    use workflowservice::execute_multi_operation_request::{Operation, operation};
+
+    const TOO_LARGE: &str = "Blob data size exceeds limit.";
+    let grpc = grpc_with_registered_attributes().await;
+    let oversized = |workflow_id: &str| {
+        let mut start = start_request(workflow_id);
+        start.input = Some(Payloads {
+            payloads: vec![Payload {
+                data: vec![b'x'; 2 * 1024 * 1024 + 1],
+                ..Default::default()
+            }],
+        });
+        start
+    };
+
+    // No workflow: the call would start one.
+    assert_eq!(
+        start_by(&grpc, StartPath::MultiOperation, oversized("new-run")).await,
+        Err(TOO_LARGE.to_owned())
+    );
+    // The same behind sound search attributes.
+    let mut start = oversized("new-run");
+    start.search_attributes = attributes(&[("CustomKeyword", typed("\"a\"", "Keyword"))]);
+    assert_eq!(
+        start_by(&grpc, StartPath::MultiOperation, start).await,
+        Err(TOO_LARGE.to_owned())
+    );
+
+    // A running workflow.
+    assert_eq!(
+        start_by(&grpc, StartPath::Start, start_request("running")).await,
+        Ok(())
+    );
+    // A conflict policy that does not use it: the start is checked first.
+    assert_eq!(
+        start_by(&grpc, StartPath::MultiOperation, oversized("running")).await,
+        Err(TOO_LARGE.to_owned())
+    );
+    // USE_EXISTING: the update is applied, the start unchecked. A frontend
+    // fault of the update's: history never sees the call, so the start is
+    // aborted whether or not it would have started a run.
+    let call = |mut start: workflowservice::StartWorkflowExecutionRequest, meta: bool| {
+        let grpc = &grpc;
+        start.workflow_id_conflict_policy = enums::WorkflowIdConflictPolicy::UseExisting as i32;
+        let workflow_id = start.workflow_id.clone();
+        async move {
+            grpc.execute_multi_operation(Request::new(
+                workflowservice::ExecuteMultiOperationRequest {
+                    namespace: "default".into(),
+                    operations: vec![
+                        Operation {
+                            operation: Some(operation::Operation::StartWorkflow(start)),
+                        },
+                        Operation {
+                            operation: Some(operation::Operation::UpdateWorkflow(
+                                workflowservice::UpdateWorkflowExecutionRequest {
+                                    namespace: "default".into(),
+                                    workflow_execution: Some(WorkflowExecution {
+                                        workflow_id,
+                                        run_id: String::new(),
+                                    }),
+                                    wait_policy: Some(update::WaitPolicy {
+                                        lifecycle_stage:
+                                            enums::UpdateWorkflowExecutionLifecycleStage::Accepted
+                                                as i32,
+                                    }),
+                                    request: Some(update::Request {
+                                        meta: meta.then(|| update::Meta {
+                                            update_id: "update".into(),
+                                            identity: "client".into(),
+                                        }),
+                                        input: Some(update::Input {
+                                            header: None,
+                                            name: "update".into(),
+                                            args: None,
+                                        }),
+                                        ..Default::default()
+                                    }),
+                                    ..Default::default()
+                                },
+                            )),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ))
+            .await
+        }
+    };
+    let applied = call(oversized("running"), true)
+        .await
+        .expect("the update is applied to the running workflow")
+        .into_inner();
+    let Some(workflowservice::execute_multi_operation_response::response::Response::StartWorkflow(
+        started,
+    )) = applied.responses[0].response.clone()
+    else {
+        panic!("the first response is the start's");
+    };
+    assert!(!started.started);
+    assert_eq!(
+        multi_operation_start_error(&call(oversized("new-run"), true).await.unwrap_err()),
+        TOO_LARGE
+    );
+    for workflow_id in ["new-run", "running"] {
+        let status = call(oversized(workflow_id), false)
+            .await
+            .expect_err("the composition is refused");
+        let details = RpcStatus::decode(status.details()).unwrap();
+        let failure = tokeira_proto::public::temporal::api::errordetails::v1::MultiOperationExecutionFailure::decode(
+            details.details[0].value.as_slice(),
+        )
+        .unwrap();
+        assert_eq!(failure.statuses[0].code, Code::Aborted as i32);
+        assert_eq!(failure.statuses[0].message, "Operation was aborted.");
+        assert_eq!(failure.statuses[1].code, Code::InvalidArgument as i32);
+        assert_eq!(
+            failure.statuses[1].message,
+            "Update meta is not set on request."
+        );
+    }
+}
+
+/// Tokeira's own refusals of a multi-operation start (fields v1.31.0 does not
+/// check) apply only where the call is about to start a run, after v1.31.0's
+/// checks and ID policies and before anything is written
+/// (service/history/api/multioperation/api.go:186-236, 360-368;
+/// service/history/api/startworkflow/api.go:119-142, 182-189, 329-347, 412-462
+/// @ v1.31.0). The clock starts paused: no worker takes an applied update, so
+/// its wait runs out on the test's clock.
+#[tokio::test(start_paused = true)]
+async fn a_multi_operation_makes_tokeiras_own_start_refusals_only_where_a_run_starts() {
+    use prost::Message as _;
+    use tokeira_proto::public::temporal::api::update::v1 as update;
+    use workflowservice::execute_multi_operation_request::{Operation, operation};
+
+    let grpc = grpc_with_registered_attributes().await;
+    let refused_field = |workflow_id: &str, policy: enums::WorkflowIdConflictPolicy| {
+        let mut start = start_request(workflow_id);
+        start.continued_failure = Some(Failure::default());
+        start.workflow_id_conflict_policy = policy as i32;
+        start
+    };
+    let call = |start: workflowservice::StartWorkflowExecutionRequest, update_id: &str| {
+        let grpc = &grpc;
+        let workflow_id = start.workflow_id.clone();
+        let update_id = update_id.to_owned();
+        async move {
+            grpc.execute_multi_operation(Request::new(
+                workflowservice::ExecuteMultiOperationRequest {
+                    namespace: "default".into(),
+                    operations: vec![
+                        Operation {
+                            operation: Some(operation::Operation::StartWorkflow(start)),
+                        },
+                        Operation {
+                            operation: Some(operation::Operation::UpdateWorkflow(
+                                workflowservice::UpdateWorkflowExecutionRequest {
+                                    namespace: "default".into(),
+                                    workflow_execution: Some(WorkflowExecution {
+                                        workflow_id,
+                                        run_id: String::new(),
+                                    }),
+                                    wait_policy: Some(update::WaitPolicy {
+                                        lifecycle_stage:
+                                            enums::UpdateWorkflowExecutionLifecycleStage::Accepted
+                                                as i32,
+                                    }),
+                                    request: Some(update::Request {
+                                        meta: Some(update::Meta {
+                                            update_id,
+                                            identity: "client".into(),
+                                        }),
+                                        input: Some(update::Input {
+                                            header: None,
+                                            name: "update".into(),
+                                            args: None,
+                                        }),
+                                        ..Default::default()
+                                    }),
+                                    ..Default::default()
+                                },
+                            )),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ))
+            .await
+        }
+    };
+    let status_of = |workflow_id: &str| {
+        let grpc = &grpc;
+        let workflow_id = workflow_id.to_owned();
+        async move {
+            grpc.describe_workflow_execution(Request::new(
+                workflowservice::DescribeWorkflowExecutionRequest {
+                    namespace: "default".into(),
+                    execution: Some(WorkflowExecution {
+                        workflow_id,
+                        run_id: String::new(),
+                    }),
+                },
+            ))
+            .await
+            .map(|response| {
+                response
+                    .into_inner()
+                    .workflow_execution_info
+                    .expect("workflow info")
+                    .status
+            })
+            .map_err(|status| status.code())
+        }
+    };
+    let unspecified = enums::WorkflowIdConflictPolicy::Unspecified;
+
+    // The text is the one a start on its own is refused with.
+    let own = start_by(&grpc, StartPath::Start, refused_field("plain", unspecified))
+        .await
+        .expect_err("a start on its own is refused");
+
+    // No workflow: Tokeira's refusal, the update aborted, nothing created.
+    assert_eq!(
+        multi_operation_start_error(
+            &call(refused_field("absent", unspecified), "update")
+                .await
+                .unwrap_err()
+        ),
+        own
+    );
+    assert_eq!(status_of("absent").await, Err(Code::NotFound));
+
+    // A history fault beside it: history's text.
+    let mut both = refused_field("absent", unspecified);
+    both.input = Some(Payloads {
+        payloads: vec![Payload {
+            data: vec![b'x'; 2 * 1024 * 1024 + 1],
+            ..Default::default()
+        }],
+    });
+    assert_eq!(
+        multi_operation_start_error(&call(both, "update").await.unwrap_err()),
+        "Blob data size exceeds limit."
+    );
+    assert_eq!(status_of("absent").await, Err(Code::NotFound));
+
+    // A running workflow, started with a known request ID.
+    let mut running = start_request("running");
+    running.request_id = "first-start".into();
+    assert_eq!(start_by(&grpc, StartPath::Start, running).await, Ok(()));
+    let running_status = enums::WorkflowExecutionStatus::Running as i32;
+
+    // FAIL: the ID policy's answer, not Tokeira's refusal.
+    let status = call(
+        refused_field("running", enums::WorkflowIdConflictPolicy::Fail),
+        "update",
+    )
+    .await
+    .unwrap_err();
+    let details = RpcStatus::decode(status.details()).unwrap();
+    let failure = tokeira_proto::public::temporal::api::errordetails::v1::MultiOperationExecutionFailure::decode(
+        details.details[0].value.as_slice(),
+    )
+    .unwrap();
+    assert_eq!(failure.statuses[0].code, Code::AlreadyExists as i32);
+    assert!(
+        failure.statuses[0]
+            .message
+            .starts_with("Workflow execution is already running."),
+        "{}",
+        failure.statuses[0].message
+    );
+    assert_eq!(failure.statuses[1].code, Code::Aborted as i32);
+
+    // TERMINATE_EXISTING would start a run: refused, and the running workflow
+    // is still running.
+    assert_eq!(
+        multi_operation_start_error(
+            &call(
+                refused_field(
+                    "running",
+                    enums::WorkflowIdConflictPolicy::TerminateExisting
+                ),
+                "update",
+            )
+            .await
+            .unwrap_err()
+        ),
+        own
+    );
+    assert_eq!(status_of("running").await, Ok(running_status));
+
+    // The attach paths are accepted, as without the field: USE_EXISTING, a
+    // known update, and a start deduplicated by its request ID.
+    let started = |response: tonic::Response<workflowservice::ExecuteMultiOperationResponse>| {
+        match response.into_inner().responses[0].response.clone() {
+            Some(
+                workflowservice::execute_multi_operation_response::response::Response::StartWorkflow(
+                    start,
+                ),
+            ) => start.started,
+            _ => panic!("the first response is the start's"),
+        }
+    };
+    let applied = call(
+        refused_field("running", enums::WorkflowIdConflictPolicy::UseExisting),
+        "use-existing",
+    )
+    .await
+    .expect("USE_EXISTING applies the update");
+    assert!(!started(applied));
+    let attached = call(
+        refused_field("running", enums::WorkflowIdConflictPolicy::Fail),
+        "use-existing",
+    )
+    .await
+    .expect("a known update is attached to");
+    assert!(!started(attached));
+    let mut deduplicated = refused_field("running", enums::WorkflowIdConflictPolicy::Fail);
+    deduplicated.request_id = "first-start".into();
+    let applied = call(deduplicated, "deduplicated")
+        .await
+        .expect("a deduplicated start applies the update");
+    assert!(!started(applied));
+    assert_eq!(status_of("running").await, Ok(running_status));
+}
+
+/// UpdateWorkflowExecutionOptions in v1.31.0's order: the frontend's checks
+/// of the mask's paths and of the priority; then history's: the workflow, a
+/// closed workflow, the requested override whatever the mask names, and last
+/// the merge's own fault
+/// (service/frontend/workflow_handler.go:6805-6824;
+/// service/history/api/updateworkflowoptions/api.go:35-90, 179-203
+/// @ v1.31.0).
+#[tokio::test]
+async fn update_workflow_execution_options_checks_in_v1_31_0_order() {
+    use tokeira_proto::public::temporal::api::workflow::v1 as workflow;
+
+    const COMPLETED: &str = "workflow execution already completed";
+    const OVERRIDE_FAULT: &str = "must provide version if override is pinned.";
+    const MERGE_FAULT: &str =
+        "error applying update_options: versioning_override fields must be updated together";
+    let grpc = grpc_with_registered_attributes().await;
+    let call = |workflow_id: &str, options: workflow::WorkflowExecutionOptions, paths: &[&str]| {
+        let grpc = &grpc;
+        let request = workflowservice::UpdateWorkflowExecutionOptionsRequest {
+            namespace: "default".into(),
+            workflow_execution: Some(WorkflowExecution {
+                workflow_id: workflow_id.into(),
+                run_id: String::new(),
+            }),
+            workflow_execution_options: Some(options),
+            update_mask: Some(prost_types::FieldMask {
+                paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+            }),
+            identity: "client".into(),
+        };
+        async move {
+            grpc.update_workflow_execution_options(Request::new(request))
+                .await
+                .map(|response| response.into_inner().workflow_execution_options)
+                .map_err(|status| (status.code(), status.message().to_owned()))
+        }
+    };
+    let bad_override = || workflow::WorkflowExecutionOptions {
+        versioning_override: Some(workflow::VersioningOverride {
+            r#override: Some(workflow::versioning_override::Override::Pinned(
+                workflow::versioning_override::PinnedOverride {
+                    behavior: workflow::versioning_override::PinnedOverrideBehavior::Unspecified
+                        as i32,
+                    version: None,
+                },
+            )),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let bad_priority = || workflow::WorkflowExecutionOptions {
+        priority: Some(Priority {
+            priority_key: -1,
+            ..Default::default()
+        }),
+        ..bad_override()
+    };
+    let invalid = |text: &str| Err((Code::InvalidArgument, text.to_owned()));
+    let half = &["versioning_override.deployment"][..];
+
+    assert_eq!(
+        start_by(&grpc, StartPath::Start, start_request("options")).await,
+        Ok(())
+    );
+
+    // The frontend's checks come before the workflow is looked for: the mask,
+    // then the priority.
+    for workflow_id in ["options", "missing"] {
+        assert_eq!(
+            call(workflow_id, bad_priority(), &["priority.priorityKey"]).await,
+            invalid(
+                "error parsing UpdateMask: proto: invalid path \"priority.priorityKey\" for \
+                 message \"temporal.api.workflow.v1.WorkflowExecutionOptions\""
+            )
+        );
+        assert_eq!(
+            call(workflow_id, bad_priority(), half).await,
+            invalid("priority key can't be negative")
+        );
+    }
+
+    // A workflow that is not found, ahead of history's other checks.
+    assert_eq!(
+        call("missing", bad_override(), half)
+            .await
+            .map_err(|(code, _)| code),
+        Err(Code::NotFound)
+    );
+
+    // A running workflow: the override, whatever the mask names, then the
+    // merge's own fault.
+    for paths in [half, &[], &["priority"]] {
+        assert_eq!(
+            call("options", bad_override(), paths).await,
+            invalid(OVERRIDE_FAULT),
+            "{paths:?}"
+        );
+    }
+    assert_eq!(
+        call("options", Default::default(), half).await,
+        invalid(MERGE_FAULT)
+    );
+
+    // A path the merge does not use is accepted and changes nothing.
+    let auto_upgrade = || workflow::WorkflowExecutionOptions {
+        versioning_override: Some(workflow::VersioningOverride {
+            r#override: Some(workflow::versioning_override::Override::AutoUpgrade(true)),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for path in [
+        "versioning_override.auto_upgrade",
+        "versioning_override.pinned",
+        "versioning_override.pinned_version",
+        "time_skipping_config",
+    ] {
+        assert_eq!(
+            call("options", auto_upgrade(), &[path]).await,
+            Ok(Some(workflow::WorkflowExecutionOptions::default())),
+            "{path}"
+        );
+    }
+    // The path the merge uses changes the override.
+    let changed = call("options", auto_upgrade(), &["versioning_override"])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(changed.versioning_override.is_some());
+
+    // A closed workflow, ahead of the override and the merge, and for a mask
+    // that names nothing.
+    grpc.terminate_workflow_execution(Request::new(
+        workflowservice::TerminateWorkflowExecutionRequest {
+            namespace: "default".into(),
+            workflow_execution: Some(WorkflowExecution {
+                workflow_id: "options".into(),
+                run_id: String::new(),
+            }),
+            reason: "closed".into(),
+            identity: "client".into(),
+            ..Default::default()
+        },
+    ))
+    .await
+    .unwrap();
+    for (options, paths) in [
+        (bad_override(), half),
+        (Default::default(), half),
+        (Default::default(), &[][..]),
+        (auto_upgrade(), &["versioning_override"][..]),
+    ] {
+        assert_eq!(
+            call("options", options, paths).await,
+            Err((Code::NotFound, COMPLETED.to_owned())),
+            "{paths:?}"
+        );
+    }
+}
+
+const START_PATHS: [StartPath; 3] = [
+    StartPath::Start,
+    StartPath::SignalWithStart,
+    StartPath::MultiOperation,
+];
+
+/// Send `start` down `path`. The error is the start's own: for
+/// ExecuteMultiOperation, the start operation's status, with the update aborted.
+async fn start_by(
+    grpc: &WorkflowServiceGrpc,
+    path: StartPath,
+    start: workflowservice::StartWorkflowExecutionRequest,
+) -> Result<(), String> {
+    match path {
+        StartPath::Start => grpc
+            .start_workflow_execution(Request::new(start))
+            .await
+            .map(|_| ())
+            .map_err(refused),
+        StartPath::SignalWithStart => grpc
+            .signal_with_start_workflow_execution(Request::new(
+                workflowservice::SignalWithStartWorkflowExecutionRequest {
+                    namespace: start.namespace,
+                    workflow_id: start.workflow_id,
+                    workflow_type: start.workflow_type,
+                    task_queue: start.task_queue,
+                    signal_name: "signal".into(),
+                    search_attributes: start.search_attributes,
+                    priority: start.priority,
+                    input: start.input,
+                    workflow_id_reuse_policy: start.workflow_id_reuse_policy,
+                    workflow_id_conflict_policy: start.workflow_id_conflict_policy,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .map(|_| ())
+            .map_err(refused),
+        StartPath::MultiOperation => {
+            use tokeira_proto::public::temporal::api::update::v1 as update;
+            use workflowservice::execute_multi_operation_request::{Operation, operation};
+            let workflow_id = start.workflow_id.clone();
+            let request = workflowservice::ExecuteMultiOperationRequest {
+                namespace: "default".into(),
+                operations: vec![
+                    Operation {
+                        operation: Some(operation::Operation::StartWorkflow(start)),
+                    },
+                    Operation {
+                        operation: Some(operation::Operation::UpdateWorkflow(
+                            workflowservice::UpdateWorkflowExecutionRequest {
+                                namespace: "default".into(),
+                                workflow_execution: Some(WorkflowExecution {
+                                    workflow_id,
+                                    run_id: String::new(),
+                                }),
+                                // Return once the update is admitted, so an
+                                // accepted start needs no worker.
+                                wait_policy: Some(update::WaitPolicy {
+                                    lifecycle_stage:
+                                        enums::UpdateWorkflowExecutionLifecycleStage::Accepted
+                                            as i32,
+                                }),
+                                request: Some(update::Request {
+                                    meta: Some(update::Meta {
+                                        update_id: "update".into(),
+                                        identity: "client".into(),
+                                    }),
+                                    input: Some(update::Input {
+                                        header: None,
+                                        name: "update".into(),
+                                        args: None,
+                                    }),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                        )),
+                    },
+                ],
+                ..Default::default()
+            };
+            match grpc.execute_multi_operation(Request::new(request)).await {
+                Ok(_) => Ok(()),
+                Err(status) => Err(multi_operation_start_error(&status)),
+            }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct RpcStatus {
+    #[prost(int32, tag = "1")]
+    code: i32,
+    #[prost(string, tag = "2")]
+    message: String,
+    #[prost(message, repeated, tag = "3")]
+    details: Vec<prost_types::Any>,
+}
+
+/// The start operation's error in a failed ExecuteMultiOperation, checking
+/// that the update operation was aborted.
+fn multi_operation_start_error(status: &tonic::Status) -> String {
+    use prost::Message as _;
+    assert_eq!(status.message(), "Update-with-Start could not be executed.");
+    assert_eq!(status.code(), Code::InvalidArgument);
+    let details = RpcStatus::decode(status.details()).unwrap();
+    let failure =
+        tokeira_proto::public::temporal::api::errordetails::v1::MultiOperationExecutionFailure::decode(
+            details.details[0].value.as_slice(),
+        )
+        .unwrap();
+    assert_eq!(failure.statuses.len(), 2);
+    assert_eq!(failure.statuses[0].code, Code::InvalidArgument as i32);
+    assert_eq!(failure.statuses[1].code, Code::Aborted as i32);
+    assert_eq!(failure.statuses[1].message, "Operation was aborted.");
+    failure.statuses[0].message.clone()
+}
+
+/// Every start path checks its search attributes against the namespace's
+/// registered attributes (service/frontend/workflow_handler.go:656-665,
+/// 715-728, 2342; common/searchattribute/validator.go:60-177;
+/// common/searchattribute/mapper.go:173-207 @ v1.31.0).
+#[tokio::test]
+async fn a_starts_search_attributes_are_checked_against_the_registry() {
+    let refusals: Vec<(Vec<(&str, Payload)>, &str)> = vec![
+        (
+            vec![("Unregistered", typed("\"a\"", "Keyword"))],
+            "Namespace default has no mapping defined for search attribute Unregistered",
+        ),
+        (
+            vec![("WorkflowId", typed("\"a\"", "Keyword"))],
+            "WorkflowId attribute can't be set in SearchAttributes",
+        ),
+        (
+            vec![("TemporalWorkerDeployment", typed("\"a\"", "Keyword"))],
+            "TemporalWorkerDeployment attribute can't be set in SearchAttributes",
+        ),
+        (
+            vec![("CustomInt", typed("\"seven\"", "Int"))],
+            "invalid value for search attribute CustomInt of type Int: seven",
+        ),
+        // The registered type decides, not the payload's own.
+        (
+            vec![("CustomKeyword", typed("7", "Int"))],
+            "invalid value for search attribute CustomKeyword of type Keyword: 7",
+        ),
+        // A single string is not a list.
+        (
+            vec![("CustomList", typed("\"a\"", "KeywordList"))],
+            "invalid value for search attribute CustomList of type KeywordList: a",
+        ),
+        // Several values for a scalar type.
+        (
+            vec![("CustomKeyword", typed("[\"a\",\"b\"]", "Keyword"))],
+            "invalid value for search attribute CustomKeyword of type Keyword: [a b]",
+        ),
+    ];
+    let grpc = grpc_with_registered_attributes().await;
+    for path in START_PATHS {
+        for (fields, text) in &refusals {
+            let mut start = start_request("refused");
+            start.search_attributes = attributes(fields);
+            assert_eq!(
+                start_by(&grpc, path, start).await,
+                Err((*text).to_owned()),
+                "{path:?}"
+            );
+        }
+    }
+
+    // Accepted: values of the registered types, a nil value, and a one-value
+    // list for a scalar type. An accepted ExecuteMultiOperation would wait on
+    // a worker for its update, so the two other paths stand for all three:
+    // they share the check.
+    for (index, path) in [StartPath::Start, StartPath::SignalWithStart]
+        .into_iter()
+        .enumerate()
+    {
+        let mut start = start_request(&format!("accepted-{index}"));
+        start.search_attributes = attributes(&[
+            ("CustomKeyword", typed("\"a\"", "Keyword")),
+            ("CustomInt", typed("7", "Int")),
+            ("CustomList", typed("[\"a\",\"b\"]", "KeywordList")),
+        ]);
+        assert_eq!(start_by(&grpc, path, start).await, Ok(()), "{path:?}");
+
+        let mut start = start_request(&format!("accepted-nil-{index}"));
+        start.search_attributes = attributes(&[("CustomInt", nil())]);
+        assert_eq!(start_by(&grpc, path, start).await, Ok(()), "{path:?}");
+
+        let mut start = start_request(&format!("accepted-list-{index}"));
+        start.search_attributes = attributes(&[("CustomKeyword", typed("[\"a\"]", "Keyword"))]);
+        assert_eq!(start_by(&grpc, path, start).await, Ok(()), "{path:?}");
+    }
+}
+
+/// ExecuteMultiOperation converts each operation on its own and reports every
+/// operation's fault: a start's search attribute fault stands beside the
+/// update's, and the two workflow IDs are compared only when both converted
+/// (`convertToHistoryMultiOperationRequest`,
+/// service/frontend/workflow_handler.go:754-791 @ v1.31.0).
+#[tokio::test]
+async fn a_multi_operation_reports_the_starts_search_attribute_fault_beside_the_updates() {
+    use prost::Message as _;
+    use tokeira_proto::public::temporal::api::update::v1 as update;
+    use workflowservice::execute_multi_operation_request::{Operation, operation};
+
+    const UNREGISTERED: &str =
+        "Namespace default has no mapping defined for search attribute Unregistered";
+    const META_NOT_SET: &str = "Update meta is not set on request.";
+    const ABORTED: &str = "Operation was aborted.";
+    let grpc = grpc_with_registered_attributes().await;
+    let unregistered = || attributes(&[("Unregistered", typed("\"a\"", "Keyword"))]);
+    let registered = || attributes(&[("CustomKeyword", typed("\"a\"", "Keyword"))]);
+    let update_of =
+        |workflow_id: &str, meta: bool| workflowservice::UpdateWorkflowExecutionRequest {
+            namespace: "default".into(),
+            workflow_execution: Some(WorkflowExecution {
+                workflow_id: workflow_id.into(),
+                run_id: String::new(),
+            }),
+            request: Some(update::Request {
+                meta: meta.then(|| update::Meta {
+                    update_id: "update".into(),
+                    identity: "client".into(),
+                }),
+                input: Some(update::Input {
+                    header: None,
+                    name: "update".into(),
+                    args: None,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+    let statuses = |start: workflowservice::StartWorkflowExecutionRequest,
+                    update: workflowservice::UpdateWorkflowExecutionRequest| {
+        let grpc = &grpc;
+        async move {
+            let status = grpc
+                .execute_multi_operation(Request::new(
+                    workflowservice::ExecuteMultiOperationRequest {
+                        namespace: "default".into(),
+                        operations: vec![
+                            Operation {
+                                operation: Some(operation::Operation::StartWorkflow(start)),
+                            },
+                            Operation {
+                                operation: Some(operation::Operation::UpdateWorkflow(update)),
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .expect_err("the composition is refused");
+            assert_eq!(status.message(), "Update-with-Start could not be executed.");
+            assert_eq!(status.code(), Code::InvalidArgument);
+            let details = RpcStatus::decode(status.details()).unwrap();
+            let failure = tokeira_proto::public::temporal::api::errordetails::v1::MultiOperationExecutionFailure::decode(
+                details.details[0].value.as_slice(),
+            )
+            .unwrap();
+            let [start, update] = failure.statuses.try_into().expect("two statuses");
+            ((start.code, start.message), (update.code, update.message))
+        }
+    };
+    let invalid = |text: &str| (Code::InvalidArgument as i32, text.to_owned());
+    let aborted = || (Code::Aborted as i32, ABORTED.to_owned());
+
+    // Both operations at fault.
+    let mut start = start_request("pair");
+    start.search_attributes = unregistered();
+    assert_eq!(
+        statuses(start, update_of("pair", false)).await,
+        (invalid(UNREGISTERED), invalid(META_NOT_SET))
+    );
+
+    // Sound search attributes: only the update is at fault.
+    let mut start = start_request("pair");
+    start.search_attributes = registered();
+    assert_eq!(
+        statuses(start, update_of("pair", false)).await,
+        (aborted(), invalid(META_NOT_SET))
+    );
+
+    // A fault after the search attributes is the start's, behind them.
+    let mut start = start_request("pair");
+    start.search_attributes = registered();
+    start.priority = Some(Priority {
+        priority_key: -1,
+        ..Default::default()
+    });
+    assert_eq!(
+        statuses(start, update_of("pair", false)).await,
+        (
+            invalid("priority key can't be negative"),
+            invalid(META_NOT_SET)
+        )
+    );
+
+    // Different workflow IDs: the update's fault beside a clean start, and
+    // aborted beside a start fault.
+    let mut start = start_request("pair");
+    start.search_attributes = registered();
+    assert_eq!(
+        statuses(start, update_of("another", true)).await,
+        (
+            aborted(),
+            invalid("WorkflowId is not consistent with previous operation(s).")
+        )
+    );
+    let mut start = start_request("pair");
+    start.search_attributes = unregistered();
+    assert_eq!(
+        statuses(start, update_of("another", true)).await,
+        (invalid(UNREGISTERED), aborted())
+    );
+
+    // Nothing was started by any of them.
+    let status = grpc
+        .describe_workflow_execution(Request::new(
+            workflowservice::DescribeWorkflowExecutionRequest {
+                namespace: "default".into(),
+                execution: Some(WorkflowExecution {
+                    workflow_id: "pair".into(),
+                    run_id: String::new(),
+                }),
+            },
+        ))
+        .await
+        .expect_err("no run exists");
+    assert_eq!(status.code(), Code::NotFound);
+}
+
+/// The search attributes take their v1.31.0 place among a start's checks:
+/// after the ID policies, before the priority and the input.
+#[tokio::test]
+async fn a_starts_search_attributes_are_checked_in_their_v1_31_0_place() {
+    const UNREGISTERED: &str =
+        "Namespace default has no mapping defined for search attribute Unregistered";
+    let grpc = grpc_with_registered_attributes().await;
+    let unregistered = || attributes(&[("Unregistered", typed("\"a\"", "Keyword"))]);
+    let registered = || attributes(&[("CustomKeyword", typed("\"a\"", "Keyword"))]);
+    let bad_priority = || {
+        Some(Priority {
+            priority_key: -1,
+            ..Default::default()
+        })
+    };
+
+    for path in START_PATHS {
+        // An earlier check answers first.
+        let mut start = start_request("order");
+        start.search_attributes = unregistered();
+        start.workflow_id_reuse_policy = enums::WorkflowIdReusePolicy::RejectDuplicate as i32;
+        start.workflow_id_conflict_policy =
+            enums::WorkflowIdConflictPolicy::TerminateExisting as i32;
+        let error = start_by(&grpc, path, start).await.unwrap_err();
+        assert!(
+            error.starts_with("Invalid WorkflowIDReusePolicy"),
+            "{path:?}: {error}"
+        );
+
+        // The search attributes answer before a later check.
+        let mut start = start_request("order");
+        start.search_attributes = unregistered();
+        start.priority = bad_priority();
+        assert_eq!(
+            start_by(&grpc, path, start).await,
+            Err(UNREGISTERED.to_owned()),
+            "{path:?}"
+        );
+        let mut start = start_request("order");
+        start.search_attributes = unregistered();
+        start.input = Some(Payloads {
+            payloads: vec![Payload {
+                data: vec![b'x'; 2 * 1024 * 1024 + 1],
+                ..Default::default()
+            }],
+        });
+        assert_eq!(
+            start_by(&grpc, path, start).await,
+            Err(UNREGISTERED.to_owned()),
+            "{path:?}"
+        );
+
+        // With sound search attributes the later check answers.
+        let mut start = start_request("order");
+        start.search_attributes = registered();
+        start.priority = bad_priority();
+        assert_eq!(
+            start_by(&grpc, path, start).await,
+            Err("priority key can't be negative".to_owned()),
+            "{path:?}"
+        );
+    }
+
+    // Within the search attributes: an unregistered key, the key count, a
+    // key's own fault, then the sizes.
+    let many: Vec<(String, Payload)> = (0..=100)
+        .map(|index| (format!("Unregistered{index:03}"), typed("\"a\"", "Keyword")))
+        .collect();
+    let mut start = start_request("order");
+    start.search_attributes = Some(SearchAttributes {
+        indexed_fields: many.into_iter().collect(),
+    });
+    assert_eq!(
+        start_by(&grpc, StartPath::Start, start).await,
+        Err(
+            "Namespace default has no mapping defined for search attribute Unregistered000"
+                .to_owned()
+        )
+    );
+    let mut start = start_request("order");
+    let oversized = format!("\"{}\"", "x".repeat(3000));
+    start.search_attributes = attributes(&[
+        ("CustomInt", typed("\"seven\"", "Int")),
+        ("CustomKeyword", typed(&oversized, "Keyword")),
+    ]);
+    assert_eq!(
+        start_by(&grpc, StartPath::Start, start).await,
+        Err("invalid value for search attribute CustomInt of type Int: seven".to_owned())
+    );
+    let mut start = start_request("order");
+    start.search_attributes = attributes(&[("CustomKeyword", typed(&oversized, "Keyword"))]);
+    assert_eq!(
+        start_by(&grpc, StartPath::Start, start).await,
+        Err("search attribute CustomKeyword value size 3002 exceeds size limit 2048".to_owned())
+    );
+}
+
+/// A service without a registry refuses no custom key and checks no custom
+/// attribute's type; the checks that need no registry still apply.
+#[tokio::test]
+async fn a_service_without_a_registry_still_refuses_reserved_keys() {
+    let grpc = build_grpc(Arc::new(InMemoryStore::default())).await;
+    for path in START_PATHS {
+        let mut start = start_request("reserved");
+        start.search_attributes = attributes(&[("RunId", typed("\"a\"", "Keyword"))]);
+        assert_eq!(
+            start_by(&grpc, path, start).await,
+            Err("RunId attribute can't be set in SearchAttributes".to_owned()),
+            "{path:?}"
+        );
+    }
+    let mut start = start_request("anything");
+    start.search_attributes = attributes(&[("Anything", typed("\"a\"", "Keyword"))]);
+    assert_eq!(start_by(&grpc, StartPath::Start, start).await, Ok(()));
+}
+
+async fn describe_run(
+    grpc: &WorkflowServiceGrpc,
+    workflow_id: &str,
+) -> Result<(String, i32), Code> {
+    grpc.describe_workflow_execution(Request::new(
+        workflowservice::DescribeWorkflowExecutionRequest {
+            namespace: "default".into(),
+            execution: Some(WorkflowExecution {
+                workflow_id: workflow_id.into(),
+                run_id: String::new(),
+            }),
+        },
+    ))
+    .await
+    .map(|response| {
+        let info = response
+            .into_inner()
+            .workflow_execution_info
+            .expect("workflow info");
+        (info.execution.expect("execution").run_id, info.status)
+    })
+    .map_err(|status| status.code())
+}
+
+async fn terminate(grpc: &WorkflowServiceGrpc, workflow_id: &str) {
+    grpc.terminate_workflow_execution(Request::new(
+        workflowservice::TerminateWorkflowExecutionRequest {
+            namespace: "default".into(),
+            workflow_execution: Some(WorkflowExecution {
+                workflow_id: workflow_id.into(),
+                run_id: String::new(),
+            }),
+            ..Default::default()
+        },
+    ))
+    .await
+    .expect("terminated");
+}
+
+const RUNNING: i32 = enums::WorkflowExecutionStatus::Running as i32;
+
+/// Tokeira's own refusals of a StartWorkflowExecution (fields v1.31.0 does
+/// not check) are made only where the call is about to start a run, after
+/// v1.31.0's checks and ID policies and before anything is written: the
+/// paths that start no run answer as v1.31.0 answers them
+/// (service/history/api/startworkflow/api.go:119-142, 182-232, 329-347, 412-462
+/// @ v1.31.0).
+#[tokio::test]
+async fn a_start_makes_tokeiras_own_refusals_only_where_a_run_starts() {
+    use tokeira_proto::public::temporal::api::{
+        common::v1::TimeSkippingConfig, deployment::v1 as deployment,
+    };
+
+    type Start = workflowservice::StartWorkflowExecutionRequest;
+    type Apply = fn(&mut Start);
+    let fields: [(&str, Apply); 4] = [
+        ("eager_worker_deployment_options", |start| {
+            start.eager_worker_deployment_options = Some(deployment::WorkerDeploymentOptions {
+                worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
+                ..Default::default()
+            });
+        }),
+        ("time_skipping_config", |start| {
+            start.time_skipping_config = Some(TimeSkippingConfig {
+                enabled: true,
+                ..Default::default()
+            });
+        }),
+        ("continued_failure", |start| {
+            start.continued_failure = Some(Failure::default());
+        }),
+        ("last_completion_result", |start| {
+            start.last_completion_result = Some(Payloads::default());
+        }),
+    ];
+
+    for (field, apply) in fields {
+        let grpc = grpc_with_registered_attributes().await;
+        let own = format!("missing required field: StartWorkflowExecutionRequest.{field}");
+        let request = |workflow_id: &str,
+                       conflict: enums::WorkflowIdConflictPolicy,
+                       reuse: enums::WorkflowIdReusePolicy,
+                       request_id: &str| {
+            let mut start = start_request(workflow_id);
+            apply(&mut start);
+            start.workflow_id_conflict_policy = conflict as i32;
+            start.workflow_id_reuse_policy = reuse as i32;
+            start.request_id = request_id.into();
+            start
+        };
+        let conflict_unspecified = enums::WorkflowIdConflictPolicy::Unspecified;
+        let reuse_unspecified = enums::WorkflowIdReusePolicy::Unspecified;
+        let send = |start: Start| {
+            let grpc = &grpc;
+            async move {
+                grpc.start_workflow_execution(Request::new(start))
+                    .await
+                    .map(tonic::Response::into_inner)
+            }
+        };
+
+        // No workflow: a run would start. Refused, and nothing is created.
+        let status = send(request(
+            "absent",
+            conflict_unspecified,
+            reuse_unspecified,
+            "",
+        ))
+        .await
+        .expect_err(field);
+        assert_eq!(refused(status), own, "{field}");
+        assert_eq!(describe_run(&grpc, "absent").await, Err(Code::NotFound));
+
+        // A fault v1.31.0 finds beside it answers first.
+        let mut both = request("absent", conflict_unspecified, reuse_unspecified, "");
+        both.input = Some(Payloads {
+            payloads: vec![Payload {
+                data: vec![b'x'; 2 * 1024 * 1024 + 1],
+                ..Default::default()
+            }],
+        });
+        assert_eq!(
+            refused(send(both).await.expect_err(field)),
+            "Blob data size exceeds limit.",
+            "{field}"
+        );
+
+        // A running workflow, started with a known request ID.
+        let mut running = start_request("running");
+        running.request_id = "first-start".into();
+        let first = send(running).await.expect("started");
+        assert!(first.started);
+        let untouched = Ok((first.run_id.clone(), RUNNING));
+
+        // USE_EXISTING: the running workflow's run, no refusal.
+        let used = send(request(
+            "running",
+            enums::WorkflowIdConflictPolicy::UseExisting,
+            reuse_unspecified,
+            "",
+        ))
+        .await
+        .unwrap_or_else(|status| panic!("{field}: USE_EXISTING is accepted: {status:?}"));
+        assert!(!used.started, "{field}");
+        assert_eq!(used.run_id, first.run_id, "{field}");
+
+        // The request ID the run was started with: the same run, no refusal.
+        let deduplicated = send(request(
+            "running",
+            conflict_unspecified,
+            reuse_unspecified,
+            "first-start",
+        ))
+        .await
+        .unwrap_or_else(|status| panic!("{field}: a repeated start is accepted: {status:?}"));
+        assert_eq!(deduplicated.run_id, first.run_id, "{field}");
+
+        // FAIL: the conflict policy's answer.
+        for conflict in [conflict_unspecified, enums::WorkflowIdConflictPolicy::Fail] {
+            let status = send(request("running", conflict, reuse_unspecified, ""))
+                .await
+                .expect_err(field);
+            assert_eq!(status.code(), Code::AlreadyExists, "{field}: {status:?}");
+            assert!(
+                status
+                    .message()
+                    .starts_with("Workflow execution is already running."),
+                "{field}: {}",
+                status.message()
+            );
+        }
+
+        // TERMINATE_EXISTING would start a run: refused, and the running
+        // workflow is neither terminated nor replaced.
+        let status = send(request(
+            "running",
+            enums::WorkflowIdConflictPolicy::TerminateExisting,
+            reuse_unspecified,
+            "",
+        ))
+        .await
+        .expect_err(field);
+        assert_eq!(refused(status), own, "{field}");
+        assert_eq!(describe_run(&grpc, "running").await, untouched, "{field}");
+
+        // A closed workflow. A reuse policy that refuses it answers as
+        // v1.31.0 does; one that allows a new run meets the refusal.
+        terminate(&grpc, "running").await;
+        let closed = describe_run(&grpc, "running").await;
+        let status = send(request(
+            "running",
+            conflict_unspecified,
+            enums::WorkflowIdReusePolicy::RejectDuplicate,
+            "",
+        ))
+        .await
+        .expect_err(field);
+        assert_eq!(status.code(), Code::AlreadyExists, "{field}: {status:?}");
+        assert_ne!(status.message(), own, "{field}");
+        let status = send(request(
+            "running",
+            conflict_unspecified,
+            enums::WorkflowIdReusePolicy::AllowDuplicate,
+            "",
+        ))
+        .await
+        .expect_err(field);
+        assert_eq!(refused(status), own, "{field}");
+        assert_eq!(describe_run(&grpc, "running").await, closed, "{field}");
+    }
+}
+
+/// Tokeira's own refusal of a SignalWithStartWorkflowExecution is made only
+/// where the call is about to start a run: a running workflow is signalled
+/// as v1.31.0 signals it
+/// (service/history/api/signalwithstartworkflow/api.go:68-77;
+/// service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:30-55
+/// @ v1.31.0).
+#[tokio::test]
+async fn a_signal_with_start_makes_tokeiras_own_refusal_only_where_a_run_starts() {
+    use tokeira_proto::public::temporal::api::common::v1::TimeSkippingConfig;
+
+    const OWN: &str =
+        "missing required field: SignalWithStartWorkflowExecutionRequest.time_skipping_config";
+    let grpc = grpc_with_registered_attributes().await;
+    let send = |workflow_id: &str,
+                conflict: enums::WorkflowIdConflictPolicy,
+                reuse: enums::WorkflowIdReusePolicy,
+                skipping: bool| {
+        let grpc = &grpc;
+        let request = workflowservice::SignalWithStartWorkflowExecutionRequest {
+            namespace: "default".into(),
+            workflow_id: workflow_id.into(),
+            workflow_type: Some(tokeira_proto::common::WorkflowType {
+                name: "validation".into(),
+            }),
+            task_queue: queue(),
+            signal_name: "signal".into(),
+            workflow_id_conflict_policy: conflict as i32,
+            workflow_id_reuse_policy: reuse as i32,
+            time_skipping_config: skipping.then(|| TimeSkippingConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        async move {
+            grpc.signal_with_start_workflow_execution(Request::new(request))
+                .await
+                .map(tonic::Response::into_inner)
+        }
+    };
+    let conflict_unspecified = enums::WorkflowIdConflictPolicy::Unspecified;
+    let reuse_unspecified = enums::WorkflowIdReusePolicy::Unspecified;
+
+    // No workflow: a run would start. Refused, and nothing is created.
+    let status = send("absent", conflict_unspecified, reuse_unspecified, true)
+        .await
+        .expect_err("refused");
+    assert_eq!(refused(status), OWN);
+    assert_eq!(describe_run(&grpc, "absent").await, Err(Code::NotFound));
+
+    // A running workflow is signalled, with no refusal.
+    let first = send("running", conflict_unspecified, reuse_unspecified, false)
+        .await
+        .expect("started");
+    assert!(first.started);
+    for conflict in [
+        conflict_unspecified,
+        enums::WorkflowIdConflictPolicy::UseExisting,
+    ] {
+        let signalled = send("running", conflict, reuse_unspecified, true)
+            .await
+            .expect("a running workflow is signalled");
+        assert!(!signalled.started);
+        assert_eq!(signalled.run_id, first.run_id);
+    }
+
+    // TERMINATE_EXISTING would start a run: refused, and the running
+    // workflow is neither terminated nor replaced.
+    let status = send(
+        "running",
+        enums::WorkflowIdConflictPolicy::TerminateExisting,
+        reuse_unspecified,
+        true,
+    )
+    .await
+    .expect_err("refused");
+    assert_eq!(refused(status), OWN);
+    assert_eq!(
+        describe_run(&grpc, "running").await,
+        Ok((first.run_id.clone(), RUNNING))
+    );
+
+    // A closed workflow: a reuse policy that refuses it answers as v1.31.0
+    // does; one that allows a new run meets the refusal.
+    terminate(&grpc, "running").await;
+    let closed = describe_run(&grpc, "running").await;
+    let status = send(
+        "running",
+        conflict_unspecified,
+        enums::WorkflowIdReusePolicy::RejectDuplicate,
+        true,
+    )
+    .await
+    .expect_err("the reuse policy refuses");
+    assert_eq!(status.code(), Code::AlreadyExists, "{status:?}");
+    let status = send(
+        "running",
+        conflict_unspecified,
+        enums::WorkflowIdReusePolicy::AllowDuplicate,
+        true,
+    )
+    .await
+    .expect_err("refused");
+    assert_eq!(refused(status), OWN);
+    assert_eq!(describe_run(&grpc, "running").await, closed);
+}
+
+const ADMITTED_NOT_SUPPORTED: &str = "UpdateWorkflowExecution issued asynchronously and waiting on update admitted is not supported.";
+
+fn update_request(
+    workflow_id: &str,
+    stage: enums::UpdateWorkflowExecutionLifecycleStage,
+) -> workflowservice::UpdateWorkflowExecutionRequest {
+    use tokeira_proto::public::temporal::api::update::v1 as update;
+    workflowservice::UpdateWorkflowExecutionRequest {
+        namespace: "default".into(),
+        workflow_execution: Some(WorkflowExecution {
+            workflow_id: workflow_id.into(),
+            run_id: String::new(),
+        }),
+        wait_policy: Some(update::WaitPolicy {
+            lifecycle_stage: stage as i32,
+        }),
+        request: Some(update::Request {
+            meta: Some(update::Meta {
+                update_id: "update".into(),
+                identity: "client".into(),
+            }),
+            input: Some(update::Input {
+                header: None,
+                name: "update".into(),
+                args: None,
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn multi_operation_statuses(status: &tonic::Status) -> Vec<(i32, String, Vec<String>)> {
+    use prost::Message as _;
+    let details = RpcStatus::decode(status.details()).unwrap();
+    let failure =
+        tokeira_proto::public::temporal::api::errordetails::v1::MultiOperationExecutionFailure::decode(
+            details.details[0].value.as_slice(),
+        )
+        .unwrap();
+    failure
+        .statuses
+        .into_iter()
+        .map(|status| {
+            (
+                status.code,
+                status.message,
+                status
+                    .details
+                    .into_iter()
+                    .map(|detail| detail.type_url)
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+async fn multi_operation(
+    grpc: &WorkflowServiceGrpc,
+    start: workflowservice::StartWorkflowExecutionRequest,
+    update: workflowservice::UpdateWorkflowExecutionRequest,
+) -> Result<workflowservice::ExecuteMultiOperationResponse, tonic::Status> {
+    use workflowservice::execute_multi_operation_request::{Operation, operation};
+    grpc.execute_multi_operation(Request::new(
+        workflowservice::ExecuteMultiOperationRequest {
+            namespace: "default".into(),
+            operations: vec![
+                Operation {
+                    operation: Some(operation::Operation::StartWorkflow(start)),
+                },
+                Operation {
+                    operation: Some(operation::Operation::UpdateWorkflow(update)),
+                },
+            ],
+            ..Default::default()
+        },
+    ))
+    .await
+    .map(tonic::Response::into_inner)
+}
+
+/// Waiting for ADMITTED is refused with v1.31.0's PermissionDenied, after the
+/// update's other request checks and before the workflow is looked up; in
+/// ExecuteMultiOperation it is the update operation's error
+/// (service/frontend/workflow_handler.go:766-785, 837-845, 5207, 5236-5287;
+/// service/frontend/errors.go:128 @ v1.31.0).
+#[tokio::test]
+async fn an_update_waiting_for_admitted_is_refused_with_permission_denied() {
+    use prost::Message as _;
+
+    const PERMISSION_DENIED_FAILURE: &str =
+        "type.googleapis.com/temporal.api.errordetails.v1.PermissionDeniedFailure";
+    let grpc = grpc_with_registered_attributes().await;
+    let admitted = enums::UpdateWorkflowExecutionLifecycleStage::Admitted;
+
+    // No such workflow: the refusal comes before the lookup.
+    let status = grpc
+        .update_workflow_execution(Request::new(update_request("absent", admitted)))
+        .await
+        .expect_err("refused");
+    assert_eq!(status.code(), Code::PermissionDenied, "{status:?}");
+    assert_eq!(status.message(), ADMITTED_NOT_SUPPORTED);
+    let details = RpcStatus::decode(status.details()).unwrap();
+    assert_eq!(details.details.len(), 1);
+    assert_eq!(details.details[0].type_url, PERMISSION_DENIED_FAILURE);
+    let failure =
+        tokeira_proto::public::temporal::api::errordetails::v1::PermissionDeniedFailure::decode(
+            details.details[0].value.as_slice(),
+        )
+        .unwrap();
+    assert_eq!(failure.reason, "");
+
+    // The same on a running workflow.
+    assert_eq!(
+        start_by(&grpc, StartPath::Start, start_request("running")).await,
+        Ok(())
+    );
+    let status = grpc
+        .update_workflow_execution(Request::new(update_request("running", admitted)))
+        .await
+        .expect_err("refused");
+    assert_eq!(status.code(), Code::PermissionDenied, "{status:?}");
+    assert_eq!(status.message(), ADMITTED_NOT_SUPPORTED);
+
+    // The update's earlier checks answer first.
+    let mut unnamed = update_request("absent", admitted);
+    unnamed
+        .request
+        .as_mut()
+        .unwrap()
+        .input
+        .as_mut()
+        .unwrap()
+        .name = String::new();
+    let status = grpc
+        .update_workflow_execution(Request::new(unnamed))
+        .await
+        .expect_err("refused");
+    assert_eq!(refused(status), "Update name is not set on request.");
+
+    // ExecuteMultiOperation: the update's error, the start aborted, and
+    // nothing started.
+    let aborted = (
+        Code::Aborted as i32,
+        "Operation was aborted.".to_owned(),
+        vec![
+            "type.googleapis.com/temporal.api.failure.v1.MultiOperationExecutionAborted".to_owned(),
+        ],
+    );
+    let denied = (
+        Code::PermissionDenied as i32,
+        ADMITTED_NOT_SUPPORTED.to_owned(),
+        vec![PERMISSION_DENIED_FAILURE.to_owned()],
+    );
+    let status = multi_operation(
+        &grpc,
+        start_request("multi"),
+        update_request("multi", admitted),
+    )
+    .await
+    .expect_err("refused");
+    assert_eq!(status.code(), Code::PermissionDenied, "{status:?}");
+    assert_eq!(
+        multi_operation_statuses(&status),
+        vec![aborted.clone(), denied.clone()]
+    );
+    assert_eq!(describe_run(&grpc, "multi").await, Err(Code::NotFound));
+
+    // It comes before the update's run ID prohibitions.
+    let mut with_run = update_request("multi", admitted);
+    with_run.first_execution_run_id = "b4b3e1f0-0000-0000-0000-000000000000".into();
+    let status = multi_operation(&grpc, start_request("multi"), with_run)
+        .await
+        .expect_err("refused");
+    assert_eq!(
+        multi_operation_statuses(&status),
+        vec![aborted, denied.clone()]
+    );
+
+    // Beside a fault of the start's, each operation carries its own; the
+    // same where the start's fault is among its search attributes.
+    let mut faulty = start_request("multi");
+    faulty.workflow_type = None;
+    let status = multi_operation(&grpc, faulty, update_request("multi", admitted))
+        .await
+        .expect_err("refused");
+    let statuses = multi_operation_statuses(&status);
+    assert_eq!(statuses[0].0, Code::InvalidArgument as i32);
+    assert_eq!(statuses[0].1, "WorkflowType is not set on request.");
+    assert_eq!(statuses[1], denied);
+    let mut faulty = start_request("multi");
+    faulty.search_attributes = attributes(&[("Unregistered", json("\"a\""))]);
+    let status = multi_operation(&grpc, faulty, update_request("multi", admitted))
+        .await
+        .expect_err("refused");
+    let statuses = multi_operation_statuses(&status);
+    assert_eq!(statuses[0].0, Code::InvalidArgument as i32, "{statuses:?}");
+    assert_eq!(statuses[1], denied);
+    // Sound search attributes leave the start aborted.
+    let mut sound = start_request("multi");
+    sound.search_attributes = attributes(&[("CustomKeyword", typed("\"a\"", "Keyword"))]);
+    let status = multi_operation(&grpc, sound, update_request("multi", admitted))
+        .await
+        .expect_err("refused");
+    let statuses = multi_operation_statuses(&status);
+    assert_eq!(statuses[0].0, Code::Aborted as i32, "{statuses:?}");
+    assert_eq!(statuses[1], denied);
+    assert_eq!(describe_run(&grpc, "multi").await, Err(Code::NotFound));
+}
+
+#[allow(deprecated)]
+fn override_of(
+    form: &str,
+) -> tokeira_proto::public::temporal::api::workflow::v1::VersioningOverride {
+    use tokeira_proto::public::temporal::api::{
+        deployment::v1 as deployment,
+        workflow::v1::{VersioningOverride, versioning_override},
+    };
+    match form {
+        "pinned" => VersioningOverride {
+            r#override: Some(versioning_override::Override::Pinned(
+                versioning_override::PinnedOverride {
+                    behavior: versioning_override::PinnedOverrideBehavior::Pinned as i32,
+                    version: Some(deployment::WorkerDeploymentVersion {
+                        deployment_name: "absent-deployment".into(),
+                        build_id: "build".into(),
+                    }),
+                },
+            )),
+            ..Default::default()
+        },
+        "pinned_version" => VersioningOverride {
+            behavior: enums::VersioningBehavior::Pinned as i32,
+            pinned_version: "absent-deployment.build".into(),
+            ..Default::default()
+        },
+        "deployment" => VersioningOverride {
+            behavior: enums::VersioningBehavior::Pinned as i32,
+            deployment: Some(deployment::Deployment {
+                series_name: "absent-deployment".into(),
+                build_id: "build".into(),
+            }),
+            ..Default::default()
+        },
+        other => panic!("unknown form {other}"),
+    }
+}
+
+const VERSION_NOT_IN_QUEUE: &str = "Pinned version 'absent-deployment:build' is not present in task queue 'validation' of type 'Workflow'";
+
+/// A pinned override's version must be in the start's task queue, on every
+/// path of StartWorkflowExecution and SignalWithStartWorkflowExecution, and
+/// for SignalWithStart before the signal's size is checked; a pin made with
+/// the deprecated deployment field is not checked
+/// (common/worker_versioning/worker_versioning.go:66-79, 625-669, 672-725;
+/// service/history/api/startworkflow/api.go:133-142;
+/// service/history/api/signalwithstartworkflow/api.go:68-77;
+/// service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:85-94
+/// @ v1.31.0).
+#[tokio::test]
+async fn a_pinned_overrides_version_is_looked_for_in_the_task_queue() {
+    let grpc = grpc_with_registered_attributes().await;
+    let oversized = || {
+        Some(Payloads {
+            payloads: vec![Payload {
+                data: vec![b'x'; 2 * 1024 * 1024 + 1],
+                ..Default::default()
+            }],
+        })
+    };
+    let signal_with_start = |workflow_id: &str, form: Option<&str>, large_signal: bool| {
+        let grpc = &grpc;
+        let request = workflowservice::SignalWithStartWorkflowExecutionRequest {
+            namespace: "default".into(),
+            workflow_id: workflow_id.into(),
+            workflow_type: Some(tokeira_proto::common::WorkflowType {
+                name: "validation".into(),
+            }),
+            task_queue: queue(),
+            signal_name: "signal".into(),
+            signal_input: if large_signal { oversized() } else { None },
+            versioning_override: form.map(override_of),
+            ..Default::default()
+        };
+        async move {
+            grpc.signal_with_start_workflow_execution(Request::new(request))
+                .await
+                .map(tonic::Response::into_inner)
+        }
+    };
+    let absent_version = |status: tonic::Status| {
+        assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+        assert_eq!(status.message(), VERSION_NOT_IN_QUEUE);
+    };
+
+    assert_eq!(
+        start_by(&grpc, StartPath::Start, start_request("running")).await,
+        Ok(())
+    );
+    for form in ["pinned", "pinned_version"] {
+        // Where a run would start, and where the call would use a running
+        // workflow.
+        for (workflow_id, conflict) in [
+            ("absent", enums::WorkflowIdConflictPolicy::Unspecified),
+            ("running", enums::WorkflowIdConflictPolicy::UseExisting),
+        ] {
+            let mut start = start_request(workflow_id);
+            start.versioning_override = Some(override_of(form));
+            start.workflow_id_conflict_policy = conflict as i32;
+            absent_version(
+                grpc.start_workflow_execution(Request::new(start))
+                    .await
+                    .expect_err(form),
+            );
+            // Before the signal's size.
+            for large_signal in [false, true] {
+                absent_version(
+                    signal_with_start(workflow_id, Some(form), large_signal)
+                        .await
+                        .expect_err(form),
+                );
+            }
+        }
+        assert_eq!(describe_run(&grpc, "absent").await, Err(Code::NotFound));
+    }
+
+    // The deprecated deployment form is not looked for: the signal's size
+    // answers, and without that fault the call is accepted.
+    for workflow_id in ["deployment-signal", "running"] {
+        let status = signal_with_start(workflow_id, Some("deployment"), true)
+            .await
+            .expect_err("the signal is too large");
+        assert_eq!(refused(status), "Blob data size exceeds limit.");
+    }
+    assert_eq!(
+        describe_run(&grpc, "deployment-signal").await,
+        Err(Code::NotFound)
+    );
+    assert!(
+        signal_with_start("deployment-signal", Some("deployment"), false)
+            .await
+            .expect("accepted")
+            .started
+    );
+    let mut start = start_request("deployment-start");
+    start.versioning_override = Some(override_of("deployment"));
+    assert!(
+        grpc.start_workflow_execution(Request::new(start))
+            .await
+            .expect("accepted")
+            .into_inner()
+            .started
+    );
+    // With no override the signal's size is still checked on both paths.
+    for workflow_id in ["no-override", "running"] {
+        let status = signal_with_start(workflow_id, None, true)
+            .await
+            .expect_err("the signal is too large");
+        assert_eq!(refused(status), "Blob data size exceeds limit.");
+    }
+}
+
+/// ExecuteMultiOperation looks for the start's pinned version as history
+/// does when it prepares the start: the refusal is the start operation's,
+/// after its input's fault, and is not made where the call uses a running
+/// workflow (service/history/api/multioperation/api.go:186-236, 360-368;
+/// service/history/api/startworkflow/api.go:119-142 @ v1.31.0). The clock
+/// starts paused: no worker takes an applied update, so its wait runs out on
+/// the test's clock.
+#[tokio::test(start_paused = true)]
+async fn a_multi_operation_looks_for_the_pinned_version_where_it_checks_the_start() {
+    let grpc = grpc_with_registered_attributes().await;
+    let accepted = enums::UpdateWorkflowExecutionLifecycleStage::Accepted;
+    let pinned = |workflow_id: &str, conflict: enums::WorkflowIdConflictPolicy, form: &str| {
+        let mut start = start_request(workflow_id);
+        start.versioning_override = Some(override_of(form));
+        start.workflow_id_conflict_policy = conflict as i32;
+        start
+    };
+    let unspecified = enums::WorkflowIdConflictPolicy::Unspecified;
+    let aborted = (
+        Code::Aborted as i32,
+        "Operation was aborted.".to_owned(),
+        vec![
+            "type.googleapis.com/temporal.api.failure.v1.MultiOperationExecutionAborted".to_owned(),
+        ],
+    );
+
+    // The status a start on its own is refused with.
+    let alone = grpc
+        .start_workflow_execution(Request::new(pinned("alone", unspecified, "pinned")))
+        .await
+        .expect_err("refused");
+    assert_eq!(alone.code(), Code::FailedPrecondition);
+    assert_eq!(alone.message(), VERSION_NOT_IN_QUEUE);
+
+    assert_eq!(
+        start_by(&grpc, StartPath::Start, start_request("running")).await,
+        Ok(())
+    );
+    let (running_run, _) = describe_run(&grpc, "running").await.unwrap();
+
+    for form in ["pinned", "pinned_version"] {
+        // The paths that check the start: no workflow, and a running one
+        // that the conflict policy does not use or would terminate.
+        for (workflow_id, conflict) in [
+            ("absent", unspecified),
+            ("running", enums::WorkflowIdConflictPolicy::Fail),
+            (
+                "running",
+                enums::WorkflowIdConflictPolicy::TerminateExisting,
+            ),
+        ] {
+            let status = multi_operation(
+                &grpc,
+                pinned(workflow_id, conflict, form),
+                update_request(workflow_id, accepted),
+            )
+            .await
+            .expect_err(form);
+            assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+            let statuses = multi_operation_statuses(&status);
+            assert_eq!(statuses.len(), 2);
+            assert_eq!(
+                (statuses[0].0, statuses[0].1.as_str()),
+                (Code::FailedPrecondition as i32, VERSION_NOT_IN_QUEUE),
+                "{form} {workflow_id} {conflict:?}"
+            );
+            assert_eq!(statuses[1], aborted);
+        }
+        assert_eq!(describe_run(&grpc, "absent").await, Err(Code::NotFound));
+        assert_eq!(
+            describe_run(&grpc, "running").await,
+            Ok((running_run.clone(), RUNNING))
+        );
+
+        // The input's fault answers first.
+        let mut both = pinned("absent", unspecified, form);
+        both.input = Some(Payloads {
+            payloads: vec![Payload {
+                data: vec![b'x'; 2 * 1024 * 1024 + 1],
+                ..Default::default()
+            }],
+        });
+        let status = multi_operation(&grpc, both, update_request("absent", accepted))
+            .await
+            .expect_err(form);
+        assert_eq!(
+            multi_operation_start_error(&status),
+            "Blob data size exceeds limit."
+        );
+
+        // USE_EXISTING on the running workflow: the update is applied and
+        // the version is not looked for.
+        let mut update = update_request("running", accepted);
+        update
+            .request
+            .as_mut()
+            .unwrap()
+            .meta
+            .as_mut()
+            .unwrap()
+            .update_id = form.into();
+        let applied = multi_operation(
+            &grpc,
+            pinned(
+                "running",
+                enums::WorkflowIdConflictPolicy::UseExisting,
+                form,
+            ),
+            update,
+        )
+        .await
+        .unwrap_or_else(|status| panic!("{form}: the update is applied: {status:?}"));
+        let Some(
+            workflowservice::execute_multi_operation_response::response::Response::StartWorkflow(
+                start,
+            ),
+        ) = applied.responses[0].response.clone()
+        else {
+            panic!("the first response is the start's");
+        };
+        assert!(!start.started);
+        assert_eq!(start.run_id, running_run);
+    }
+
+    // The deprecated deployment form is not looked for: the call starts.
+    let started = multi_operation(
+        &grpc,
+        pinned("deployment", unspecified, "deployment"),
+        update_request("deployment", accepted),
+    )
+    .await
+    .expect("started");
+    let Some(workflowservice::execute_multi_operation_response::response::Response::StartWorkflow(
+        start,
+    )) = started.responses[0].response.clone()
+    else {
+        panic!("the first response is the start's");
+    };
+    assert!(start.started);
+}
+
+/// The runtime's Worker Deployment API, except that every pinned version
+/// counts as present in its task queue and each reactivation the service
+/// asks for is recorded.
+struct RecordingDeployments {
+    inner: Arc<dyn tokeira_edge::workflow_service::WorkerDeploymentRuntimeApi>,
+    reactivated: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+}
+
+#[async_trait]
+impl tokeira_edge::workflow_service::WorkerDeploymentRuntimeApi for RecordingDeployments {
+    async fn create_worker_deployment(
+        &self,
+        req: tokeira_runtime::CreateDeployment,
+    ) -> tokeira_edge::EdgeResult<
+        tokeira_edge::workflow_service::DeploymentMutationOutcome<tokeira_runtime::DeploymentView>,
+    > {
+        self.inner.create_worker_deployment(req).await
+    }
+
+    async fn describe_worker_deployment(
+        &self,
+        key: tokeira_storage::DeploymentKey,
+    ) -> tokeira_edge::EdgeResult<tokeira_runtime::DeploymentView> {
+        self.inner.describe_worker_deployment(key).await
+    }
+
+    async fn delete_worker_deployment(
+        &self,
+        req: tokeira_runtime::DeleteDeployment,
+    ) -> tokeira_edge::EdgeResult<()> {
+        self.inner.delete_worker_deployment(req).await
+    }
+
+    async fn list_worker_deployments(
+        &self,
+        req: tokeira_runtime::ListDeployments,
+    ) -> tokeira_edge::EdgeResult<tokeira_runtime::DeploymentPage> {
+        self.inner.list_worker_deployments(req).await
+    }
+
+    async fn create_worker_deployment_version(
+        &self,
+        req: tokeira_runtime::CreateVersion,
+    ) -> tokeira_edge::EdgeResult<()> {
+        self.inner.create_worker_deployment_version(req).await
+    }
+
+    async fn describe_worker_deployment_version(
+        &self,
+        req: tokeira_runtime::DescribeVersion,
+    ) -> tokeira_edge::EdgeResult<tokeira_runtime::VersionView> {
+        self.inner.describe_worker_deployment_version(req).await
+    }
+
+    async fn delete_worker_deployment_version(
+        &self,
+        req: tokeira_runtime::DeleteVersion,
+    ) -> tokeira_edge::EdgeResult<()> {
+        self.inner.delete_worker_deployment_version(req).await
+    }
+
+    async fn set_worker_deployment_current_version(
+        &self,
+        req: tokeira_runtime::SetCurrent,
+    ) -> tokeira_edge::EdgeResult<
+        tokeira_edge::workflow_service::DeploymentMutationOutcome<
+            tokeira_runtime::SetCurrentOutcome,
+        >,
+    > {
+        self.inner.set_worker_deployment_current_version(req).await
+    }
+
+    async fn set_worker_deployment_ramping_version(
+        &self,
+        req: tokeira_runtime::SetRamping,
+    ) -> tokeira_edge::EdgeResult<
+        tokeira_edge::workflow_service::DeploymentMutationOutcome<
+            tokeira_runtime::SetRampingOutcome,
+        >,
+    > {
+        self.inner.set_worker_deployment_ramping_version(req).await
+    }
+
+    async fn update_worker_deployment_version_compute_config(
+        &self,
+        req: tokeira_runtime::UpdateComputeConfig,
+    ) -> tokeira_edge::EdgeResult<()> {
+        self.inner
+            .update_worker_deployment_version_compute_config(req)
+            .await
+    }
+
+    async fn validate_worker_deployment_version_compute_config(
+        &self,
+        req: tokeira_runtime::ValidateComputeConfig,
+    ) -> tokeira_edge::EdgeResult<()> {
+        self.inner
+            .validate_worker_deployment_version_compute_config(req)
+            .await
+    }
+
+    async fn update_worker_deployment_version_metadata(
+        &self,
+        req: tokeira_runtime::UpdateMetadata,
+    ) -> tokeira_edge::EdgeResult<tokeira_runtime::VersionMetadataView> {
+        self.inner
+            .update_worker_deployment_version_metadata(req)
+            .await
+    }
+
+    async fn set_worker_deployment_manager(
+        &self,
+        req: tokeira_runtime::SetManager,
+    ) -> tokeira_edge::EdgeResult<
+        tokeira_edge::workflow_service::DeploymentMutationOutcome<
+            tokeira_runtime::SetManagerOutcome,
+        >,
+    > {
+        self.inner.set_worker_deployment_manager(req).await
+    }
+
+    async fn register_polled_deployment(
+        &self,
+        req: tokeira_runtime::RegisterPolledDeployment,
+    ) -> tokeira_edge::EdgeResult<()> {
+        self.inner.register_polled_deployment(req).await
+    }
+
+    async fn apply_version_drainage(
+        &self,
+        namespace_id: NamespaceId,
+        deployment_name: tokeira_storage::DeploymentName,
+        build_id: tokeira_storage::BuildId,
+        status: tokeira_storage::VersionDrainageStatus,
+    ) -> tokeira_edge::EdgeResult<()> {
+        self.inner
+            .apply_version_drainage(namespace_id, deployment_name, build_id, status)
+            .await
+    }
+
+    async fn task_queue_versioning(
+        &self,
+        namespace_id: NamespaceId,
+        task_queue: String,
+    ) -> tokeira_edge::EdgeResult<Option<tokeira_runtime::TaskQueueVersioningView>> {
+        self.inner
+            .task_queue_versioning(namespace_id, task_queue)
+            .await
+    }
+
+    async fn validate_pinned_workflow_version(
+        &self,
+        _namespace_id: NamespaceId,
+        _task_queue: String,
+        _deployment_name: String,
+        _build_id: String,
+    ) -> tokeira_edge::EdgeResult<()> {
+        Ok(())
+    }
+
+    async fn reactivate_pinned_version(
+        &self,
+        _namespace_id: NamespaceId,
+        deployment_name: String,
+        build_id: String,
+    ) -> tokeira_edge::EdgeResult<()> {
+        self.reactivated
+            .lock()
+            .unwrap()
+            .push((deployment_name, build_id));
+        Ok(())
+    }
+}
+
+/// A service that records the reactivations it asks for, and the record.
+async fn grpc_recording_reactivations() -> (
+    WorkflowServiceGrpc,
+    Arc<std::sync::Mutex<Vec<(String, String)>>>,
+) {
+    let reactivated = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = reactivated.clone();
+    let grpc = build_grpc_with_deployments(
+        Arc::new(InMemoryStore::default()),
+        vec![ResolvedNamespace::default()],
+        Arc::new(EmptyVisibilityApi),
+        move |inner| Arc::new(RecordingDeployments { inner, reactivated }),
+    )
+    .await;
+    (grpc, record)
+}
+
+/// A start pinned to version `build` of `absent-deployment`.
+fn pinned_start(workflow_id: &str, build: &str) -> workflowservice::StartWorkflowExecutionRequest {
+    let mut start = start_request(workflow_id);
+    let mut pinned = override_of("pinned");
+    if let Some(
+        tokeira_proto::public::temporal::api::workflow::v1::versioning_override::Override::Pinned(
+            pin,
+        ),
+    ) = pinned.r#override.as_mut()
+    {
+        pin.version.as_mut().unwrap().build_id = build.into();
+    }
+    start.versioning_override = Some(pinned);
+    start
+}
+
+/// The same pin made with the deprecated `deployment` field, which no task
+/// queue check stands before. The multi-operation start looks for a pinned
+/// version in the runtime's own registry, which holds none here.
+#[allow(deprecated)]
+fn deployment_pinned_start(
+    workflow_id: &str,
+    build: &str,
+) -> workflowservice::StartWorkflowExecutionRequest {
+    let mut start = start_request(workflow_id);
+    let mut pinned = override_of("deployment");
+    pinned.deployment.as_mut().unwrap().build_id = build.into();
+    start.versioning_override = Some(pinned);
+    start
+}
+
+fn reactivation(build: &str) -> (String, String) {
+    ("absent-deployment".to_owned(), build.to_owned())
+}
+
+/// StartWorkflowExecution reactivates its pinned version only where it
+/// starts a run: a new workflow, a running one terminated and replaced, or a
+/// closed one reused; not a running workflow it uses, a repeated request ID
+/// or a refused start
+/// (service/history/api/startworkflow/api.go:212-217, 224 @ v1.31.0).
+#[tokio::test]
+async fn a_start_reactivates_its_pinned_version_only_where_it_starts_a_run() {
+    let (grpc, reactivated) = grpc_recording_reactivations().await;
+    let taken = || std::mem::take(&mut *reactivated.lock().unwrap());
+    let send = |start: workflowservice::StartWorkflowExecutionRequest| {
+        let grpc = &grpc;
+        async move {
+            grpc.start_workflow_execution(Request::new(start))
+                .await
+                .map(tonic::Response::into_inner)
+        }
+    };
+
+    // A brand-new run.
+    let mut first = pinned_start("workflow", "new");
+    first.request_id = "first-start".into();
+    let started = send(first).await.expect("started");
+    assert!(started.started);
+    assert_eq!(taken(), vec![reactivation("new")]);
+
+    // USE_EXISTING on the running workflow.
+    let mut existing = pinned_start("workflow", "use-existing");
+    existing.workflow_id_conflict_policy = enums::WorkflowIdConflictPolicy::UseExisting as i32;
+    let used = send(existing).await.expect("the running workflow is used");
+    assert!(!used.started);
+    assert_eq!(used.run_id, started.run_id);
+    assert_eq!(taken(), vec![]);
+
+    // The request ID the run was started with.
+    let mut repeated = pinned_start("workflow", "repeated");
+    repeated.request_id = "first-start".into();
+    let deduplicated = send(repeated).await.expect("deduplicated");
+    assert_eq!(deduplicated.run_id, started.run_id);
+    assert_eq!(taken(), vec![]);
+
+    // A start the conflict policy refuses.
+    let status = send(pinned_start("workflow", "refused"))
+        .await
+        .expect_err("already running");
+    assert_eq!(status.code(), Code::AlreadyExists);
+    assert_eq!(taken(), vec![]);
+
+    // TERMINATE_EXISTING starts a run.
+    let mut replacing = pinned_start("workflow", "replacing");
+    replacing.workflow_id_conflict_policy =
+        enums::WorkflowIdConflictPolicy::TerminateExisting as i32;
+    let replaced = send(replacing).await.expect("replaced");
+    assert!(replaced.started);
+    assert_ne!(replaced.run_id, started.run_id);
+    assert_eq!(taken(), vec![reactivation("replacing")]);
+
+    // A closed run reused starts one too.
+    terminate(&grpc, "workflow").await;
+    let reused = send(pinned_start("workflow", "reused"))
+        .await
+        .expect("reused");
+    assert!(reused.started);
+    assert_eq!(taken(), vec![reactivation("reused")]);
+}
+
+/// SignalWithStartWorkflowExecution reactivates its pinned version only
+/// where it starts a run, not where it signals a running workflow
+/// (service/history/api/signalwithstartworkflow/api.go:92-94 @ v1.31.0).
+#[tokio::test]
+async fn a_signal_with_start_reactivates_its_pinned_version_only_where_it_starts_a_run() {
+    let (grpc, reactivated) = grpc_recording_reactivations().await;
+    let taken = || std::mem::take(&mut *reactivated.lock().unwrap());
+    let send = |build: &str| {
+        let grpc = &grpc;
+        let start = pinned_start("workflow", build);
+        async move {
+            grpc.signal_with_start_workflow_execution(Request::new(
+                workflowservice::SignalWithStartWorkflowExecutionRequest {
+                    namespace: start.namespace,
+                    workflow_id: start.workflow_id,
+                    workflow_type: start.workflow_type,
+                    task_queue: start.task_queue,
+                    signal_name: "signal".into(),
+                    versioning_override: start.versioning_override,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .map(tonic::Response::into_inner)
+        }
+    };
+
+    let started = send("started").await.expect("started");
+    assert!(started.started);
+    assert_eq!(taken(), vec![reactivation("started")]);
+
+    let signalled = send("signalled").await.expect("signalled");
+    assert!(!signalled.started);
+    assert_eq!(signalled.run_id, started.run_id);
+    assert_eq!(taken(), vec![]);
+
+    // A closed run reused starts a run.
+    terminate(&grpc, "workflow").await;
+    let reused = send("reused").await.expect("started");
+    assert!(reused.started);
+    assert_eq!(taken(), vec![reactivation("reused")]);
+}
+
+/// The start of ExecuteMultiOperation reactivates its pinned version as soon
+/// as it has started a run, whatever becomes of the update, and not where
+/// the call uses a running workflow
+/// (service/history/api/startworkflow/api.go:212-217, 224;
+/// service/history/api/multioperation/api.go:186-236 @ v1.31.0). The clock
+/// starts paused: no worker takes an applied update, so its wait runs out on
+/// the test's clock.
+#[tokio::test(start_paused = true)]
+async fn a_multi_operation_reactivates_its_pinned_version_only_where_it_starts_a_run() {
+    let (grpc, reactivated) = grpc_recording_reactivations().await;
+    let taken = || std::mem::take(&mut *reactivated.lock().unwrap());
+    let accepted = enums::UpdateWorkflowExecutionLifecycleStage::Accepted;
+    let completed = enums::UpdateWorkflowExecutionLifecycleStage::Completed;
+    let start_response = |response: workflowservice::ExecuteMultiOperationResponse| match response
+        .responses[0]
+        .response
+        .clone()
+    {
+        Some(
+            workflowservice::execute_multi_operation_response::response::Response::StartWorkflow(
+                start,
+            ),
+        ) => start,
+        _ => panic!("the first response is the start's"),
+    };
+
+    // Started, and the update applied.
+    let started = start_response(
+        multi_operation(
+            &grpc,
+            deployment_pinned_start("workflow", "started"),
+            update_request("workflow", accepted),
+        )
+        .await
+        .expect("started"),
+    );
+    assert!(started.started);
+    assert_eq!(taken(), vec![reactivation("started")]);
+
+    // USE_EXISTING on the running workflow.
+    let mut existing = deployment_pinned_start("workflow", "use-existing");
+    existing.workflow_id_conflict_policy = enums::WorkflowIdConflictPolicy::UseExisting as i32;
+    let mut update = update_request("workflow", accepted);
+    update
+        .request
+        .as_mut()
+        .unwrap()
+        .meta
+        .as_mut()
+        .unwrap()
+        .update_id = "second".into();
+    let used = start_response(
+        multi_operation(&grpc, existing, update)
+            .await
+            .expect("the running workflow is used"),
+    );
+    assert!(!used.started);
+    assert_eq!(used.run_id, started.run_id);
+    assert_eq!(taken(), vec![]);
+
+    // Started, and the update then fails: the workflow is terminated while
+    // the call waits for the update to complete.
+    let call = multi_operation(
+        &grpc,
+        deployment_pinned_start("failing", "update-failed"),
+        update_request("failing", completed),
+    );
+    let close = async {
+        while describe_run(&grpc, "failing").await.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        terminate(&grpc, "failing").await;
+    };
+    let (outcome, ()) = tokio::join!(call, close);
+    let status = outcome.expect_err("the update fails");
+    let statuses = multi_operation_statuses(&status);
+    assert_eq!(statuses[0].0, Code::Ok as i32, "{statuses:?}");
+    assert_ne!(statuses[1].0, Code::Ok as i32, "{statuses:?}");
+    assert_ne!(statuses[1].0, Code::Aborted as i32, "{statuses:?}");
+    assert_eq!(taken(), vec![reactivation("update-failed")]);
+}
+
+/// A StartWorkflowExecution whose request ID the closed latest run records
+/// as its start is answered as that start's repeat, a field Tokeira refuses
+/// itself notwithstanding, and writes nothing
+/// (service/history/api/startworkflow/api.go:329-347 @ v1.31.0).
+#[tokio::test]
+async fn a_repeated_start_of_a_closed_run_is_deduplicated_without_tokeiras_refusal() {
+    let grpc = grpc_with_registered_attributes().await;
+    let history_length = |grpc: &WorkflowServiceGrpc| {
+        let grpc = grpc.clone();
+        async move {
+            let info = grpc
+                .describe_workflow_execution(Request::new(
+                    workflowservice::DescribeWorkflowExecutionRequest {
+                        namespace: "default".into(),
+                        execution: Some(WorkflowExecution {
+                            workflow_id: "closed".into(),
+                            run_id: String::new(),
+                        }),
+                    },
+                ))
+                .await
+                .expect("described")
+                .into_inner()
+                .workflow_execution_info
+                .expect("workflow info");
+            (
+                info.execution.expect("execution").run_id,
+                info.status,
+                info.history_length,
+            )
+        }
+    };
+    let repeat = |refused_field: bool| {
+        let mut start = start_request("closed");
+        start.request_id = "first-start".into();
+        if refused_field {
+            start.continued_failure = Some(Failure::default());
+        }
+        start
+    };
+
+    let first = grpc
+        .start_workflow_execution(Request::new(repeat(false)))
+        .await
+        .expect("started")
+        .into_inner();
+    terminate(&grpc, "closed").await;
+    let closed = history_length(&grpc).await;
+    assert_eq!(closed.0, first.run_id);
+    assert_eq!(closed.1, enums::WorkflowExecutionStatus::Terminated as i32);
+
+    // The repeat without the field, then with it: the same answer.
+    let plain = grpc
+        .start_workflow_execution(Request::new(repeat(false)))
+        .await
+        .expect("deduplicated")
+        .into_inner();
+    assert_eq!(plain.run_id, first.run_id);
+    assert_eq!(
+        plain.status,
+        enums::WorkflowExecutionStatus::Terminated as i32
+    );
+    let with_field = grpc
+        .start_workflow_execution(Request::new(repeat(true)))
+        .await
+        .expect("deduplicated, not refused")
+        .into_inner();
+    assert_eq!(with_field, plain);
+    assert_eq!(history_length(&grpc).await, closed);
+
+    // Another request ID would start a run, and is refused.
+    let mut other = repeat(true);
+    other.request_id = "second-start".into();
+    let status = grpc
+        .start_workflow_execution(Request::new(other))
+        .await
+        .expect_err("refused");
+    assert_eq!(
+        refused(status),
+        "missing required field: StartWorkflowExecutionRequest.continued_failure"
+    );
+    assert_eq!(history_length(&grpc).await, closed);
+}

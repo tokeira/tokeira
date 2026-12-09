@@ -11,7 +11,6 @@
 
 use std::collections::BTreeMap;
 
-use time::format_description::well_known::Rfc3339;
 use tokeira_types::{Headers, Memo, Payload, Payloads, SearchAttrValue, SearchAttributes};
 
 use crate::{
@@ -217,7 +216,7 @@ pub fn search_attribute_payload_size(value: &SearchAttrValue) -> PayloadSize {
         SearchAttrValue::Double(value) => serde_json::json!(value),
         SearchAttrValue::Bool(value) => serde_json::json!(value),
         SearchAttrValue::Datetime(value) => {
-            serde_json::json!(value.format(&Rfc3339).unwrap_or_default())
+            serde_json::json!(tokeira_types::datetime_rfc3339(value))
         }
     };
     let data = serde_json::to_vec(&json).map_or(0, |data| data.len());

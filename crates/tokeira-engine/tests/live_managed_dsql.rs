@@ -157,6 +157,14 @@ where
     Ok(Resp::decode(response.proto.as_slice())?)
 }
 
+/// A worker's poll, with the 70-second deadline Temporal's Go SDK gives one: the edge
+/// refuses a task poll without a deadline.
+fn worker_poll<T>(message: T) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request.set_timeout(Duration::from_secs(70));
+    request
+}
+
 fn trace_headers(trace_id: &str, span_id: &str) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -324,7 +332,7 @@ async fn exercise_network_worker(addr: std::net::SocketAddr, workflow_id: &str) 
     ensure!(!started.run_id.is_empty());
     let task = tokio::time::timeout(
         Duration::from_secs(30),
-        client.poll_workflow_task_queue(PollWorkflowTaskQueueRequest {
+        client.poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
             namespace: "default".to_owned(),
             task_queue: Some(TaskQueue {
                 name: queue.to_owned(),
@@ -332,7 +340,7 @@ async fn exercise_network_worker(addr: std::net::SocketAddr, workflow_id: &str) 
             }),
             identity: "managed-live-network-worker".to_owned(),
             ..Default::default()
-        }),
+        })),
     )
     .await
     .context("the network worker must receive the workflow task")??

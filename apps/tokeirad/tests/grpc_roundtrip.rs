@@ -47,6 +47,14 @@ use tokeira_runtime::{
 use tokeira_storage::{InMemoryStore, RunRepository};
 use tokeira_types::{ExecutionRef, WorkflowId};
 
+/// A worker's poll, with the 70-second deadline Temporal's Go SDK gives one: the edge
+/// refuses a task poll without a deadline.
+fn worker_poll<T>(message: T) -> Request<T> {
+    let mut request = Request::new(message);
+    request.set_timeout(std::time::Duration::from_secs(70));
+    request
+}
+
 #[tokio::test]
 async fn grpc_roundtrip_start_describe_and_reflection() -> Result<()> {
     let (addr, shutdown_tx, server) = spawn_test_server().await?;
@@ -244,7 +252,7 @@ async fn grpc_roundtrip_reset_returns_successor_and_updates_current_run() -> Res
         .into_inner();
 
     let poll = workflow
-        .poll_workflow_task_queue(PollWorkflowTaskQueueRequest {
+        .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
             namespace: "default".to_string(),
             task_queue: Some(TaskQueue {
                 name: "queue-a".to_string(),
@@ -252,7 +260,7 @@ async fn grpc_roundtrip_reset_returns_successor_and_updates_current_run() -> Res
             }),
             identity: "worker-1".to_string(),
             ..Default::default()
-        })
+        }))
         .await?
         .into_inner();
     assert!(!poll.task_token.is_empty());
@@ -437,7 +445,7 @@ async fn grpc_roundtrip_signal_then_query_returns_latest_buffered_result() -> Re
         .into_inner();
 
     let initial = workflow
-        .poll_workflow_task_queue(PollWorkflowTaskQueueRequest {
+        .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
             namespace: "default".to_string(),
             task_queue: Some(TaskQueue {
                 name: "queue-a".to_string(),
@@ -445,7 +453,7 @@ async fn grpc_roundtrip_signal_then_query_returns_latest_buffered_result() -> Re
             }),
             identity: "worker-1".to_string(),
             ..Default::default()
-        })
+        }))
         .await?
         .into_inner();
     workflow
@@ -499,7 +507,7 @@ async fn grpc_roundtrip_signal_then_query_returns_latest_buffered_result() -> Re
     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
     let poll = workflow
-        .poll_workflow_task_queue(PollWorkflowTaskQueueRequest {
+        .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
             namespace: "default".to_string(),
             task_queue: Some(TaskQueue {
                 name: "queue-a".to_string(),
@@ -507,7 +515,7 @@ async fn grpc_roundtrip_signal_then_query_returns_latest_buffered_result() -> Re
             }),
             identity: "worker-1".to_string(),
             ..Default::default()
-        })
+        }))
         .await?
         .into_inner();
     assert_eq!(poll.queries.len(), 1);
@@ -590,7 +598,7 @@ async fn grpc_roundtrip_update_completed_through_protocol_messages() -> Result<(
         .into_inner();
 
     let initial = workflow
-        .poll_workflow_task_queue(PollWorkflowTaskQueueRequest {
+        .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
             namespace: "default".to_string(),
             task_queue: Some(TaskQueue {
                 name: "queue-a".to_string(),
@@ -598,7 +606,7 @@ async fn grpc_roundtrip_update_completed_through_protocol_messages() -> Result<(
             }),
             identity: "worker-1".to_string(),
             ..Default::default()
-        })
+        }))
         .await?
         .into_inner();
     workflow
@@ -649,7 +657,7 @@ async fn grpc_roundtrip_update_completed_through_protocol_messages() -> Result<(
 
     let poll = loop {
         let poll = workflow
-            .poll_workflow_task_queue(PollWorkflowTaskQueueRequest {
+            .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
                 namespace: "default".to_string(),
                 task_queue: Some(TaskQueue {
                     name: "queue-a".to_string(),
@@ -657,7 +665,7 @@ async fn grpc_roundtrip_update_completed_through_protocol_messages() -> Result<(
                 }),
                 identity: "worker-1".to_string(),
                 ..Default::default()
-            })
+            }))
             .await?
             .into_inner();
 

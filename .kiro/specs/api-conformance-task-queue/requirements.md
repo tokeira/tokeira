@@ -66,3 +66,4 @@ from runtime diagnostics and worker/versioning stores.
 2. Missing task queue SHALL return `INVALID_ARGUMENT`.
 3. `TASK_QUEUE_KIND_NORMAL` and `TASK_QUEUE_KIND_STICKY` SHALL be accepted where the RPC supports them.
 4. Unrecognized task queue kind enum values SHALL return `INVALID_ARGUMENT`.
+5. The task queue a workflow start names (`StartWorkflowExecution`, `SignalWithStartWorkflowExecution` and the start operation of `ExecuteMultiOperation`) SHALL be checked as `api-conformance-start-fields` Requirement 6.5 states: presence, an empty name, the 1,000-byte length limit, the reserved `/_sys/` prefix, a sticky queue's normal name, then the internal per-namespace queue (`common/tqid/task_queue_validator.go:63-145 @ v1.31.0`). The polls and the task-queue administration calls are unchanged.

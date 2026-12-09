@@ -46,7 +46,24 @@ pub enum VersioningOverride {
         deployment_series: String,
         build_id: String,
     },
+    /// The same pin, asked for with the deprecated `behavior` and
+    /// `deployment` fields. v1.31.0 checks that form's names and does not
+    /// check that the version is present in the task queue
+    /// (`common/worker_versioning/worker_versioning.go:697-699 @ v1.31.0`).
+    PinnedDeployment {
+        deployment_series: String,
+        build_id: String,
+    },
     AutoUpgrade,
+}
+
+impl VersioningOverride {
+    /// Whether v1.31.0 checks that this override's version is present in the
+    /// task queue: it does for a pin, except one asked for with the
+    /// deprecated deployment form.
+    pub fn checks_membership(&self) -> bool {
+        matches!(self, Self::Pinned { .. })
+    }
 }
 
 /// The `versioning_override` change an `UpdateWorkflowExecutionOptions` request applies,
@@ -89,6 +106,17 @@ pub struct UpdateWorkflowExecutionOptionsRequest {
     pub versioning_override: VersioningOverrideChange,
     pub priority: PriorityChange,
     pub identity: String,
+    /// The fault of the requested versioning override. v1.31.0's history
+    /// service validates the override whatever the mask names, once the
+    /// workflow is found running
+    /// (`service/history/api/updateworkflowoptions/api.go:35-85 @ v1.31.0`).
+    pub override_fault: Option<String>,
+    /// The requested override when it is sound and complete, whatever the
+    /// mask names: a pinned version is checked against the task queue.
+    pub checked_override: Option<VersioningOverride>,
+    /// The merge's own fault, reported after the override's checks
+    /// (`api.go:87-90, 189-203 @ v1.31.0`).
+    pub merge_fault: Option<String>,
 }
 
 /// The post-update execution options echoed back to the caller.
@@ -174,6 +202,26 @@ pub struct OnConflictOptions {
     pub attach_links: bool,
 }
 
+/// A start's search attributes, left by the gRPC translation for the service
+/// to check once the namespace is admitted.
+///
+/// v1.31.0 checks a start's search attributes against the namespace's
+/// registered attributes in the middle of its request checks
+/// (`service/frontend/workflow_handler.go:656-665, 2342 @ v1.31.0`).
+/// Translation runs before admission and cannot read the registry, so it
+/// carries the attributes as sent, together with the outcome of the checks
+/// v1.31.0 makes after them. The service refuses a search attribute fault
+/// first and `later_refusal` second, which keeps v1.31.0's order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchAttributeAdmission {
+    /// The search attributes as the client sent them.
+    pub sent: tokeira_proto::public::temporal::api::common::v1::SearchAttributes,
+    /// The first fault among the checks that follow the search attributes, as
+    /// the text of an `InvalidArgument`. When it is set the request's other
+    /// fields are not to be used: the request is refused either way.
+    pub later_refusal: Option<String>,
+}
+
 /// Edge-facing request for `StartWorkflowExecution`.
 ///
 /// This is intentionally close to the client-facing contract rather than the
@@ -189,6 +237,12 @@ pub struct StartWorkflowExecutionRequest {
     pub request_id: Option<String>,
     pub memo: Memo,
     pub search_attributes: SearchAttributes,
+    /// The search attributes as the client sent them, when the gRPC
+    /// translation leaves them for the service to check against the
+    /// namespace's registered attributes and convert into
+    /// `search_attributes`. `None` when the caller supplies
+    /// `search_attributes` itself.
+    pub search_attribute_admission: Option<SearchAttributeAdmission>,
     pub identity: Option<String>,
     pub request_eager_execution: bool,
     pub workflow_start_delay: Option<time::Duration>,
@@ -215,6 +269,10 @@ pub struct StartWorkflowExecutionRequest {
     pub on_conflict_options: Option<OnConflictOptions>,
     pub priority: Option<Priority>,
     pub cron_schedule: Option<String>,
+    /// A refusal of Tokeira's own, of a field v1.31.0 does not check, as the
+    /// text of an `InvalidArgument`. It is answered only where the call is
+    /// about to start a run, after the ID policies and before any write.
+    pub own_refusal: Option<String>,
     pub run_key: Option<RunKey>,
     pub run_id: Option<RunId>,
     pub now: Option<OffsetDateTime>,
@@ -270,6 +328,10 @@ pub struct SignalWorkflowExecutionResponse {
 pub struct PollWorkflowTaskQueueRequest {
     pub namespace: String,
     pub task_queue: String,
+    /// Whether the request carried a task queue at all. The edge refuses a poll without
+    /// one after its deadline check, where v1.31.0's handler refuses it, so translation
+    /// carries the absence rather than refusing the request itself.
+    pub task_queue_present: bool,
     /// Declared normal queue for a sticky poll; absent for normal queues.
     pub normal_task_queue: Option<String>,
     /// Whether `task_queue` is an SDK-generated sticky queue.
@@ -716,6 +778,20 @@ pub struct NamespaceDescription {
     pub retention: time::Duration,
 }
 
+/// A retention period as a namespace request carried it.
+///
+/// The edge decides whether it is acceptable, after authorization and in
+/// v1.31.0's place among the other checks
+/// (`service/frontend/namespace_handler.go:1065-1081 @ v1.31.0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestedRetention {
+    /// Negative, or with seconds and nanoseconds of opposite signs.
+    Malformed,
+    /// A well-formed period, already capped at 100 years. A request that
+    /// carries no period carries zero.
+    Period(time::Duration),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegisterNamespaceRequest {
     pub namespace: String,
@@ -725,9 +801,12 @@ pub struct RegisterNamespaceRequest {
     pub owner_email: String,
     /// Caller metadata to store verbatim.
     pub data: BTreeMap<String, String>,
-    /// Requested workflow-execution retention period (defaulted by the gRPC
-    /// translator when the request omits a positive value).
-    pub retention: time::Duration,
+    /// Requested workflow-execution retention period. There is no default: a
+    /// request without one asks for zero, which is refused.
+    pub retention: RequestedRetention,
+    /// The request asks for a global namespace, which Tokeira's single cluster
+    /// refuses (`service/frontend/namespace_handler.go:97-102 @ v1.31.0`).
+    pub is_global_namespace: bool,
 }
 
 /// Target namespace lifecycle state for an [`UpdateNamespaceRequest`].
@@ -749,9 +828,10 @@ pub enum NamespaceStateUpdate {
 /// Edge representation of `UpdateNamespaceRequest`.
 ///
 /// Only the fields Tokeira's scoped namespace model can honour are carried: the
-/// target name, an optional state transition, and caller metadata updates.
-/// Replication, config, and security-token fields are accepted at the wire layer
-/// but not modelled here — Tokeira runs a single non-global cluster.
+/// target name, an optional state transition, caller metadata updates, the
+/// retention period and the promotion flag (carried to be refused). Replication,
+/// the rest of the config, and security-token fields are accepted at the wire
+/// layer but not modelled here — Tokeira runs a single non-global cluster.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateNamespaceRequest {
     pub namespace: String,
@@ -767,6 +847,14 @@ pub struct UpdateNamespaceRequest {
     /// map changes nothing (`service/frontend/namespace_handler.go:426-430, 930-942
     /// @ v1.31.0`).
     pub data: BTreeMap<String, String>,
+    /// `config.workflow_execution_retention_ttl` when the request carries one;
+    /// `None` leaves the stored retention unchanged
+    /// (`service/frontend/namespace_handler.go:439-451 @ v1.31.0`).
+    pub retention: Option<RequestedRetention>,
+    /// The request asks to promote the namespace to a global one, which
+    /// Tokeira's single cluster refuses
+    /// (`service/frontend/namespace_handler.go:368, 520-533 @ v1.31.0`).
+    pub promote_namespace: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -781,6 +869,10 @@ pub struct ListNamespacesResponse {
 pub struct PollActivityTaskQueueRequest {
     pub namespace: String,
     pub task_queue: String,
+    /// Whether the request carried a task queue at all. The edge refuses a poll without
+    /// one after its deadline check, where v1.31.0's handler refuses it, so translation
+    /// carries the absence rather than refusing the request itself.
+    pub task_queue_present: bool,
     /// Declared normal queue for a sticky poll; absent for normal queues.
     pub normal_task_queue: Option<String>,
     /// Whether `task_queue` is an SDK-generated sticky queue.
@@ -872,6 +964,13 @@ pub struct RespondActivityTaskFailedRequest {
     /// heartbeat (respondactivitytaskfailed/api.go:87-94 @ v1.31.0).
     pub last_heartbeat_details: Option<Payloads>,
     pub identity: String,
+    /// Whether the worker sent a failure that has no ApplicationFailureInfo.
+    /// v1.31.0 refuses one once the task token is admitted
+    /// (service/frontend/workflow_handler.go:1791-1793 @ v1.31.0), so the
+    /// verdict travels with the request and the service raises it there. It is
+    /// judged on the worker's own failure: a server failure that replaces an
+    /// oversized result, heartbeat or failure is never refused.
+    pub non_application_failure: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1175,6 +1274,12 @@ pub struct SignalWithStartWorkflowExecutionRequest {
     pub request_id: Option<String>,
     pub memo: Memo,
     pub search_attributes: SearchAttributes,
+    /// The search attributes as the client sent them, when the gRPC
+    /// translation leaves them for the service to check against the
+    /// namespace's registered attributes and convert into
+    /// `search_attributes`. `None` when the caller supplies
+    /// `search_attributes` itself.
+    pub search_attribute_admission: Option<SearchAttributeAdmission>,
     pub identity: Option<String>,
     pub workflow_execution_timeout: Option<time::Duration>,
     pub workflow_run_timeout: Option<time::Duration>,
@@ -1191,6 +1296,14 @@ pub struct SignalWithStartWorkflowExecutionRequest {
     pub cron_schedule: Option<String>,
     pub signal_name: String,
     pub signal_input: Payloads,
+    /// A fault of the signal's size, as the text of an `InvalidArgument`.
+    /// v1.31.0 checks it after the override's pinned version, so the service
+    /// answers it there.
+    pub signal_refusal: Option<String>,
+    /// A refusal of Tokeira's own, of a field v1.31.0 does not check, as the
+    /// text of an `InvalidArgument`. It is answered only where the call is
+    /// about to start a run, after the ID policies and before any write.
+    pub own_refusal: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1224,6 +1337,15 @@ pub struct ExecuteMultiOperationRequest {
     /// `RequestContext.caller_identity` (the shared update DTO does not carry
     /// identity; the admitted-update transport needs it).
     pub update_identity: Option<String>,
+    /// The start's first fault among the checks v1.31.0's history service
+    /// makes of a start: the input and memo limits and the versioning
+    /// override. It is the start's error only if the call goes on to start a
+    /// run (`service/history/api/multioperation/api.go:186-236 @ v1.31.0`).
+    pub start_new_run_refusal: Option<String>,
+    /// Tokeira's own refusal of the start, of a field v1.31.0 does not check.
+    /// It is the start's error only where a run is about to be started, after
+    /// v1.31.0's checks and the ID policies.
+    pub start_own_refusal: Option<String>,
 }
 
 /// Ordered Update-with-Start success payload: the start leg's

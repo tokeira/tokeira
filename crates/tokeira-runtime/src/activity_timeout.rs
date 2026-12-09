@@ -615,7 +615,10 @@ impl Default for ActivityTimeoutScannerConfig {
 /// heartbeat deadline with a heartbeat at or after the reloaded start.
 ///
 /// Choose the earliest active deadline, breaking ties by wire timeout enum order
-/// (service/history/workflow/timer_sequence.go:394-425 @ v1.31.0). Due times are
+/// (service/history/workflow/timer_sequence.go:394-425 @ v1.31.0). The one exception is an
+/// eager start, which shares its scheduling transition's instant: a deadline anchored on it
+/// follows a schedule-to-close deadline at the same instant, as v1.31.0's later start stamp
+/// orders them. Due times are
 /// inclusive at millisecond precision (service/history/queues/queue_scheduled.go:286-300 and
 /// common/constants.go:46 @ v1.31.0). Only the current attempt contributes timers;
 /// a heartbeat cannot move its anchor before that attempt's start.
@@ -640,30 +643,50 @@ fn evaluate_activity_timeout_with_heartbeat(
     // several distinct deadlines fall in the same millisecond. Only one timer
     // can resolve an attempt (service/history/timer_queue_active_task_executor.go:243-267,292-295
     // @ v1.31.0); the commit rechecks this same choice against durable anchors.
-    let deadline = |anchor, timeout: Option<Duration>, kind| {
+    //
+    // `after_schedule` marks a deadline anchored on a start that shares the schedule's
+    // instant. v1.31.0 reads the clock again for every start, after the schedule it starts:
+    // an eager start is recorded once the completion's commands are applied
+    // (`handlePostCommandEagerExecuteActivity`,
+    // service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:533-565),
+    // stamped `timeSource.Now()` (service/history/workflow/mutable_state_impl.go:4147, or the
+    // started event's time, service/history/historybuilder/event_factory.go:262 @ v1.31.0).
+    // A deadline anchored on that start is later there than a schedule-to-close deadline of
+    // the same length, so schedule-to-close fires first. Tokeira's eager start takes the
+    // scheduling transition's instant, so the two tie here; ranking the start-anchored
+    // deadline second restores v1.31.0's order. Any other tie happens in v1.31.0 too, and
+    // keeps the timeout enum order.
+    let deadline = |anchor, timeout: Option<Duration>, kind, after_schedule: bool| {
         timeout
             .filter(|timeout| *timeout > Duration::ZERO)
-            .map(|timeout| (deadline_after(anchor, timeout), kind))
+            .map(|timeout| (deadline_after(anchor, timeout), after_schedule, kind))
     };
     let close = deadline(
         activity.scheduled_at,
         activity.schedule_to_close_timeout,
         TimeoutViolation::ScheduleToClose,
+        false,
     );
     let (start, execution, heartbeat) = match activity.started_at {
-        Some(started) => (
-            None,
-            deadline(
-                started,
-                activity.start_to_close_timeout,
-                TimeoutViolation::StartToClose,
-            ),
-            deadline(
-                heartbeat_at.unwrap_or(started).max(started),
-                activity.heartbeat_timeout,
-                TimeoutViolation::Heartbeat,
-            ),
-        ),
+        Some(started) => {
+            let eager = started == activity.scheduled_at;
+            let heartbeat_anchor = heartbeat_at.unwrap_or(started).max(started);
+            (
+                None,
+                deadline(
+                    started,
+                    activity.start_to_close_timeout,
+                    TimeoutViolation::StartToClose,
+                    eager,
+                ),
+                deadline(
+                    heartbeat_anchor,
+                    activity.heartbeat_timeout,
+                    TimeoutViolation::Heartbeat,
+                    eager && heartbeat_anchor == started,
+                ),
+            )
+        }
         None => (
             deadline(
                 activity
@@ -671,6 +694,7 @@ fn evaluate_activity_timeout_with_heartbeat(
                     .unwrap_or(activity.scheduled_at),
                 activity.schedule_to_start_timeout,
                 TimeoutViolation::ScheduleToStart,
+                false,
             ),
             None,
             None,
@@ -679,9 +703,11 @@ fn evaluate_activity_timeout_with_heartbeat(
     [close, start, execution, heartbeat]
         .into_iter()
         .flatten()
-        .min_by_key(|(at, kind)| (*at, proto_timeout_type(*kind) as i32))
-        .filter(|(at, _)| timeout_tick(*at) <= timeout_tick(now))
-        .map(|(_, kind)| kind)
+        .min_by_key(|(at, after_schedule, kind)| {
+            (*at, *after_schedule, proto_timeout_type(*kind) as i32)
+        })
+        .filter(|(at, _, _)| timeout_tick(*at) <= timeout_tick(now))
+        .map(|(_, _, kind)| kind)
 }
 
 /// Volatile evidence carried with a scanner mutation, never serialized with commands.
@@ -1492,20 +1518,92 @@ mod tests {
             activity_id: "a".into(),
             original_scheduled_at: now - Duration::seconds(10),
             last_dispatched_at: now - Duration::seconds(10),
-            started_at: Some(now - Duration::seconds(10)),
-            last_heartbeat_at: Some(now - Duration::seconds(10)),
+            started_at: Some(now - Duration::seconds(9)),
+            last_heartbeat_at: Some(now - Duration::seconds(9)),
             cancel_requested: false,
         };
         let mut activity = sample_activity();
         activity.scheduled_at = entry.original_scheduled_at;
         activity.started_at = entry.started_at;
-        activity.schedule_to_close_timeout = Some(Duration::seconds(1));
+        activity.schedule_to_close_timeout = Some(Duration::seconds(2));
         activity.start_to_close_timeout = Some(Duration::seconds(1));
         activity.heartbeat_timeout = Some(Duration::seconds(1));
         assert_eq!(
             evaluate_activity_timeout(&entry, &activity, now),
             Some(TimeoutViolation::StartToClose)
         );
+    }
+
+    // An eager start shares its schedule's instant, which v1.31.0's start never does
+    // (service/history/workflow/mutable_state_impl.go:4147 @ v1.31.0).
+    #[test]
+    fn eager_start_deadlines_follow_an_equal_schedule_to_close() {
+        let scheduled = OffsetDateTime::UNIX_EPOCH + Duration::days(20_000);
+        let mut activity = sample_activity();
+        activity.scheduled_at = scheduled;
+        activity.current_attempt_scheduled_at = Some(scheduled);
+        activity.started_at = Some(scheduled);
+        activity.schedule_to_close_timeout = Some(Duration::seconds(1));
+        activity.start_to_close_timeout = Some(Duration::seconds(1));
+        activity.heartbeat_timeout = Some(Duration::seconds(1));
+        let due = scheduled + Duration::seconds(1);
+        assert_eq!(
+            evaluate_activity_timeout_with_heartbeat(&activity, None, due),
+            Some(TimeoutViolation::ScheduleToClose)
+        );
+        // Two deadlines anchored on the same start still tie in enum order.
+        activity.schedule_to_close_timeout = Some(Duration::seconds(2));
+        assert_eq!(
+            evaluate_activity_timeout_with_heartbeat(&activity, None, due),
+            Some(TimeoutViolation::StartToClose)
+        );
+        // A later heartbeat anchors its deadline off the shared instant, so that deadline
+        // precedes a start-to-close deadline at the same instant, as in v1.31.0.
+        activity.schedule_to_close_timeout = None;
+        activity.start_to_close_timeout = Some(Duration::seconds(2));
+        let heartbeat = Some(scheduled + Duration::seconds(1));
+        assert_eq!(
+            evaluate_activity_timeout_with_heartbeat(
+                &activity,
+                heartbeat,
+                scheduled + Duration::seconds(2)
+            ),
+            Some(TimeoutViolation::Heartbeat)
+        );
+    }
+
+    proptest! {
+        // Coinciding schedule-to-close and start-to-close deadlines resolve to
+        // schedule-to-close exactly when the start shares the schedule's instant, as an
+        // eager start does; any later start ties as v1.31.0 does, in timeout enum order.
+        #[test]
+        fn property_coinciding_close_deadlines_follow_the_start_anchor(
+            start_delay_ns in prop_oneof![Just(0i64), 1i64..5_000_000_000],
+            start_to_close_ms in 1i64..600_000,
+            with_heartbeat in any::<bool>(),
+            late_ns in 0i64..2_000_000_000,
+        ) {
+            let scheduled = OffsetDateTime::UNIX_EPOCH + Duration::days(20_000);
+            let started = scheduled + Duration::nanoseconds(start_delay_ns);
+            let start_to_close = Duration::milliseconds(start_to_close_ms);
+            let mut activity = sample_activity();
+            activity.scheduled_at = scheduled;
+            activity.current_attempt_scheduled_at = Some(scheduled);
+            activity.started_at = Some(started);
+            activity.schedule_to_close_timeout =
+                Some(start_to_close + Duration::nanoseconds(start_delay_ns));
+            activity.start_to_close_timeout = Some(start_to_close);
+            activity.heartbeat_timeout = with_heartbeat.then_some(start_to_close);
+            let now = started + start_to_close + Duration::nanoseconds(late_ns);
+            prop_assert_eq!(
+                evaluate_activity_timeout_with_heartbeat(&activity, None, now),
+                Some(if start_delay_ns == 0 {
+                    TimeoutViolation::ScheduleToClose
+                } else {
+                    TimeoutViolation::StartToClose
+                })
+            );
+        }
     }
 }
 

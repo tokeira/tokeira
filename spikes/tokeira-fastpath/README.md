@@ -157,8 +157,8 @@ another namespace is refused before its completion commits (v1.31.0 refuses
 commands across namespaces by default anyway,
 `system.enableCrossNamespaceCommands`). A child that would terminate a running
 workflow to take its id (`TerminateIfRunning`) is refused, as a start that
-would is. Worker versioning is out of the spike's scope, so a child inherits
-none.
+would is. Worker versioning is refused (see *Conformance with v1.31.0*), so a
+child inherits none.
 
 **Ground truth followed over the existing runtime.** A child's started event
 carries no identity, as v1.31.0's child start sends none (`startWorkflow`,
@@ -1455,7 +1455,7 @@ run that is not sticky.
   five-minute window; v1.31.0's cache also counts an identity silent for
   longer until the queue next lists its pollers. In the corpus,
   `TestPollerScalingFunctionalSuite`'s scaling tests pass on the fast path; its
-  two worker-versioning tests are outside the spike's scope.
+  two worker-versioning tests fail on the refusal of worker versioning.
 - **Sticky queues.** A completion's sticky attributes reach the kernel, which
   schedules the run's next first-attempt task on the worker's sticky queue with
   the sticky schedule-to-start deadline. Dispatch puts it there while a poll
@@ -1505,6 +1505,20 @@ calls on activities
 (`UpdateActivityOptions`, `PauseActivity`, `UnpauseActivity`, `ResetActivity`)
 and on a run (`DeleteWorkflowExecution`, `UpdateWorkflowExecutionOptions`,
 `PauseWorkflowExecution`, `UnpauseWorkflowExecution`).
+
+**Worker versioning** is refused too. The fast path keeps one queue per task
+queue name and kind, where v1.31.0 gives each Worker Deployment Version its own
+queue and hands an unversioned queue's tasks to the current or ramping
+version's pollers. A versioned worker's poll is refused where the edge would
+register its version with the task queue (`RoutedWorkerDeployments`), so no
+fast-path task queue ever joins a version and setting a version current or
+ramping moves none of its tasks. A start that names a version is refused
+before it commits: a versioning override, a deployment to route its first task
+to, or versioning a child or continued run would inherit. The other Worker
+Deployment calls reach the existing registry unchanged. The corpus's
+worker-versioning tests fail on the refusal, including those in
+`TestTaskQueueStats_Classic_Suite` and `TestTaskQueueStats_Pri_Suite` whose
+workers poll as a version.
 
 **Matches v1.31.0's default, not its other settings:** eager activities are
 stripped, which v1.31.0 also does by default (`system.enableActivityEagerExecution`
@@ -1701,9 +1715,12 @@ their commits, rollbacks and timeouts under the existing runtime's metric
 names. For refusals, a closing run refusing
 updates and new signals, a repeated signal request writing one event, an invalid
 command failing the task and aborting its updates, a task failed as too large
-terminating the run, operator calls refused as `Unimplemented`, a sticky
+terminating the run, operator calls refused as `Unimplemented`, a versioned
+poll and a start naming a version refused before anything commits, a sticky
 reset answering a running run and a closed one, and a task completion on a
-closed run finding no task. A run's history size read by describe. A
+closed run finding no task. `tests/deployments.rs` holds a versioned poll in a
+fast-path namespace to being refused before its version registers, and one in
+another namespace to reaching the existing registry. A run's history size read by describe. A
 run timeout waking a history long-poll, failing an accepted update and aborting
 a sent one. A terminate failing a started speculative task before the
 terminated event, waking a history long-poll, aborting a sent update and

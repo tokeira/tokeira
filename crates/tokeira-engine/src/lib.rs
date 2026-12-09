@@ -129,7 +129,7 @@ use tokeira_edge::{
     nexus_http::MAX_NEXUS_PAYLOAD_BYTES,
     operator_service::{ClusterInfo, OperatorApi, SearchAttributeDefinition},
     run_routing_subscription,
-    workflow_service::{ExecutionResolver, WorkflowRuntimeApi},
+    workflow_service::{ExecutionResolver, WorkerDeploymentRuntimeApi, WorkflowRuntimeApi},
 };
 pub use tokeira_edge::{InProcessGrpcRequest, InProcessGrpcResponse};
 
@@ -4519,12 +4519,15 @@ where
         repo.clone(),
         namespaces.clone(),
     ));
-    // Spike: the fast-path switch replaces only the edge's view of the runtime
-    // and the repository; the runtime keeps the unrouted repository.
+    let edge_deployments: Arc<dyn WorkerDeploymentRuntimeApi> = runtime_adapter.clone();
+    // Spike: the fast-path switch replaces only the edge's view of the runtime,
+    // the repository and the Worker Deployment registry; the runtime keeps the
+    // unrouted repository.
     #[cfg(feature = "fastpath")]
-    let (edge_runtime, edge_repo, resolver) = match fastpath::open(
+    let (edge_runtime, edge_repo, resolver, edge_deployments) = match fastpath::open(
         edge_runtime.clone(),
         edge_repo.clone(),
+        edge_deployments.clone(),
         namespaces.as_ref(),
         history_waits.clone(),
         buffered_queries.clone(),
@@ -4552,8 +4555,9 @@ where
             fast.repo.clone() as Arc<dyn RunRepository>,
             Arc::new(StoreExecutionResolver::new(fast.repo, namespaces.clone()))
                 as Arc<dyn ExecutionResolver>,
+            fast.deployments,
         ),
-        None => (edge_runtime, edge_repo, resolver),
+        None => (edge_runtime, edge_repo, resolver, edge_deployments),
     };
     // A Nexus completion names its caller's run, which may be a fast-path run,
     // so the callback paths take the edge's runtime: the routing one when the
@@ -4661,7 +4665,7 @@ where
         .with_nexus_http_waiters(nexus_http_waiters.clone())
         .with_worker_task_provenance(worker_task_provenance)
         .with_scoped_worker_sessions(ScopedWorkerSessionRegistry::default())
-        .with_worker_deployment_runtime(runtime_adapter);
+        .with_worker_deployment_runtime(edge_deployments);
     // The Nexus endpoint admin shares the dispatch store, gated through the operator
     // interceptor (create/update/delete = OperatorWrite, get/list = OperatorRead).
     // Limits come from config (raise, never hardcode); the namespace resolver backs

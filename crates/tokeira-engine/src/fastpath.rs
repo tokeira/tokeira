@@ -26,12 +26,13 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
 use tokeira_edge::{
-    HistoryWaitRegistry, NamespaceCache, ResolvedNamespace, workflow_service::WorkflowRuntimeApi,
+    HistoryWaitRegistry, NamespaceCache, ResolvedNamespace,
+    workflow_service::{WorkerDeploymentRuntimeApi, WorkflowRuntimeApi},
 };
 use tokeira_fastpath::{
     FaultPlan, Log, MemoryLog,
     backend::{FastPath, FastPathConfig, NamespaceSelection, NexusDeps},
-    route::{FastPathRuntime, RoutedRunRepository, RoutedRuntime},
+    route::{FastPathRuntime, RoutedRunRepository, RoutedRuntime, RoutedWorkerDeployments},
     visibility::VisibilityConfig,
 };
 use tokeira_projection::VisibilityStore;
@@ -53,14 +54,17 @@ const SYSTEM_NAMESPACE: &str = "temporal-system";
 /// When set, every 15 seconds the engine logs where open fast-path runs wait.
 const STALL_REPORT: &str = "TOKEIRA_FASTPATH_STALL_REPORT";
 
-/// The edge-facing pair the switch hands the edge when the fast path is on.
+/// The edge-facing handles the switch hands the edge when the fast path is on.
 pub(crate) struct FastPathEdge {
     pub(crate) runtime: Arc<dyn WorkflowRuntimeApi>,
     pub(crate) repo: Arc<RoutedRunRepository>,
+    pub(crate) deployments: Arc<dyn WorkerDeploymentRuntimeApi>,
 }
 
 /// Open the fast path if `TOKEIRA_FASTPATH_NAMESPACES` names any namespace, and
-/// wrap `runtime` and `repo` so calls for those namespaces reach it.
+/// wrap `runtime` and `repo` so calls for those namespaces reach it. `deployments`
+/// is wrapped too, to refuse a versioned worker's poll in those namespaces
+/// (`RoutedWorkerDeployments`): the fast path does not route tasks by version.
 ///
 /// Each named namespace is registered in `namespaces` if it is not there yet, so
 /// a worker can use it without a `RegisterNamespace` call first. `waits` is the
@@ -81,6 +85,7 @@ pub(crate) struct FastPathEdge {
 pub(crate) async fn open(
     runtime: Arc<dyn WorkflowRuntimeApi>,
     repo: Arc<dyn RunRepository>,
+    deployments: Arc<dyn WorkerDeploymentRuntimeApi>,
     namespaces: &dyn NamespaceCache,
     waits: HistoryWaitRegistry,
     buffered_queries: BufferedQueryRegistry,
@@ -156,7 +161,8 @@ pub(crate) async fn open(
             runtime,
             Arc::new(FastPathRuntime::new(fast.clone())),
         )),
-        repo: Arc::new(RoutedRunRepository::new(repo, fast)),
+        repo: Arc::new(RoutedRunRepository::new(repo, fast.clone())),
+        deployments: Arc::new(RoutedWorkerDeployments::new(deployments, fast)),
     }))
 }
 

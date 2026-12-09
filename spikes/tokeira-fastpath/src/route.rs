@@ -11,6 +11,10 @@
 //!   current run, a namespace's runs) for fast-path runs from the fast path, and
 //!   refuses any other call that names a fast-path run, so no fast-path run can
 //!   reach the existing run tables.
+//! - [`RoutedWorkerDeployments`] serves the edge's Worker Deployment calls from
+//!   the existing runtime and refuses a versioned poll's version registration in
+//!   a fast-path namespace, since the fast path's queues are not split by
+//!   version.
 //!
 //! The edge's own resolver reads only through the repository, so built over a
 //! [`RoutedRunRepository`] it resolves and describes fast-path runs unchanged.
@@ -30,8 +34,12 @@ use std::{collections::BTreeMap, future::Future, sync::Arc};
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use time::OffsetDateTime;
-use tokeira_edge::workflow_service::{
-    WorkflowCompletionDetails, WorkflowMutationOutcome, WorkflowRuntimeApi,
+use tokeira_edge::{
+    EdgeError, EdgeResult,
+    workflow_service::{
+        DeploymentMutationOutcome, WorkerDeploymentRuntimeApi, WorkflowCompletionDetails,
+        WorkflowMutationOutcome, WorkflowRuntimeApi,
+    },
 };
 use tokeira_kernel::{
     CancelRequest, FieldChange, HistoryEvent, LoadedRun, NexusResolution, ResetRequest,
@@ -39,19 +47,23 @@ use tokeira_kernel::{
     WorkflowState, WorkflowTaskCompletedRequest,
 };
 use tokeira_runtime::{
-    DeleteWorkflowRequest, MultiOperationResult, PendingUpdateTransport, QueryResult,
-    ResetWorkflowResult, SignalWithStartResult, StartWorkflowResult, StartedActivityTask,
-    StartedWorkflowTask, UpdateActivitiesOptionsRequest, UpdateLifecycleSnapshot,
-    UpdateTransportResolution, UpdateWaitPolicy, WorkflowActivation, WorkflowDeletion,
+    CreateDeployment, CreateVersion, DeleteDeployment, DeleteVersion, DeleteWorkflowRequest,
+    DeploymentPage, DeploymentView, DescribeVersion, ListDeployments, MultiOperationResult,
+    PendingUpdateTransport, QueryResult, RegisterPolledDeployment, ResetWorkflowResult, SetCurrent,
+    SetCurrentOutcome, SetManager, SetManagerOutcome, SetRamping, SetRampingOutcome,
+    SignalWithStartResult, StartWorkflowResult, StartedActivityTask, StartedWorkflowTask,
+    TaskQueueVersioningView, UpdateActivitiesOptionsRequest, UpdateComputeConfig,
+    UpdateLifecycleSnapshot, UpdateMetadata, UpdateTransportResolution, UpdateWaitPolicy,
+    ValidateComputeConfig, VersionMetadataView, VersionView, WorkflowActivation, WorkflowDeletion,
 };
 use tokeira_storage::{
     ActivityDispatchIdentity, AttributedHistoryEvent, BacklogBandStats, BacklogEntry,
-    BacklogPersistError, CommitResult, DeleteRunRequest, DeleteRunResult, DispatchableActivityTask,
-    DispatchableWorkflowTask, DueActivityDispatch, DueTimer, PairCommitResult, RecoveryCursor,
-    RecoveryPage, RequestRecord, RunBulkWrite, RunHistoryStats, RunRepository, StaleTimer,
-    TransitionAuditRecord, VersionTaskQueue, WorkerDeploymentVersionKey, WorkflowDiscoveryRange,
-    WorkflowDispatchPage, WorkflowDispatchPosition, WorkflowRuleCreateResult,
-    WorkflowRuleDeleteResult, WriteFence,
+    BacklogPersistError, CommitResult, DeleteRunRequest, DeleteRunResult, DeploymentKey,
+    DispatchableActivityTask, DispatchableWorkflowTask, DueActivityDispatch, DueTimer,
+    PairCommitResult, RecoveryCursor, RecoveryPage, RequestRecord, RunBulkWrite, RunHistoryStats,
+    RunRepository, StaleTimer, TransitionAuditRecord, VersionTaskQueue, WorkerDeploymentVersionKey,
+    WorkflowDiscoveryRange, WorkflowDispatchPage, WorkflowDispatchPosition,
+    WorkflowRuleCreateResult, WorkflowRuleDeleteResult, WriteFence,
 };
 use tokeira_types::{
     ActivityTaskToken, EventPrincipal, ExecutionRef, NamespaceId, Payload, Payloads, QueueKey,
@@ -64,10 +76,15 @@ use crate::{backend::FastPath, workflow::FailOutcome};
 /// Everything the fast path does not run is refused this way, never answered
 /// differently from v1.31.0, so a client learns to use the existing path.
 pub(crate) fn unimplemented(what: &str) -> anyhow::Error {
-    anyhow::Error::new(tonic::Status::unimplemented(format!(
+    anyhow::Error::new(tonic::Status::unimplemented(out_of_scope(what)))
+}
+
+/// What a refusal of `what` says, whichever error type carries it.
+fn out_of_scope(what: &str) -> String {
+    format!(
         "{what} is outside the fast path's scope; run this workflow in a namespace on the \
          existing path"
-    )))
+    )
 }
 
 fn outcome(state: &WorkflowState) -> WorkflowMutationOutcome {
@@ -2585,5 +2602,181 @@ impl RunRepository for RoutedRunRepository {
         reason: StaleTimer,
     ) -> Result<bool> {
         self.inner.delete_due_timer_if_matches(timer, reason).await
+    }
+}
+
+/// The edge's Worker Deployment calls, served by the existing runtime, with
+/// the one that would put a fast-path namespace's task queue into a Worker
+/// Deployment Version refused.
+///
+/// Worker versioning is outside the fast path's scope: its queues are not
+/// split by version (`backend::QueueId`). A versioned worker's poll registers
+/// its version with the task queue before the poll reaches matching (the edge's
+/// `PollWorkflowTaskQueue`, `PollActivityTaskQueue` and `PollNexusTaskQueue`),
+/// and in v1.31.0 a registered version that becomes current or ramping takes
+/// the queue's unversioned tasks for its own pollers. Refusing the registration
+/// refuses the poll before anything commits, so no fast-path task queue ever
+/// belongs to a version. Every other call reaches the existing registry
+/// unchanged: with no version holding a fast-path task queue, none of them
+/// changes where a fast-path task goes. A start that names a version is
+/// refused by the fast path itself (`backend::refuse_versioned_start`).
+#[derive(Clone)]
+pub struct RoutedWorkerDeployments {
+    existing: Arc<dyn WorkerDeploymentRuntimeApi>,
+    fast: Arc<FastPath>,
+}
+
+impl std::fmt::Debug for RoutedWorkerDeployments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoutedWorkerDeployments")
+            .finish_non_exhaustive()
+    }
+}
+
+impl RoutedWorkerDeployments {
+    /// Serve `existing`, refusing version registration in `fast`'s namespaces.
+    pub fn new(existing: Arc<dyn WorkerDeploymentRuntimeApi>, fast: Arc<FastPath>) -> Self {
+        Self { existing, fast }
+    }
+}
+
+#[async_trait]
+impl WorkerDeploymentRuntimeApi for RoutedWorkerDeployments {
+    async fn create_worker_deployment(
+        &self,
+        req: CreateDeployment,
+    ) -> EdgeResult<DeploymentMutationOutcome<DeploymentView>> {
+        self.existing.create_worker_deployment(req).await
+    }
+
+    async fn describe_worker_deployment(&self, key: DeploymentKey) -> EdgeResult<DeploymentView> {
+        self.existing.describe_worker_deployment(key).await
+    }
+
+    async fn delete_worker_deployment(&self, req: DeleteDeployment) -> EdgeResult<()> {
+        self.existing.delete_worker_deployment(req).await
+    }
+
+    async fn list_worker_deployments(&self, req: ListDeployments) -> EdgeResult<DeploymentPage> {
+        self.existing.list_worker_deployments(req).await
+    }
+
+    async fn create_worker_deployment_version(&self, req: CreateVersion) -> EdgeResult<()> {
+        self.existing.create_worker_deployment_version(req).await
+    }
+
+    async fn describe_worker_deployment_version(
+        &self,
+        req: DescribeVersion,
+    ) -> EdgeResult<VersionView> {
+        self.existing.describe_worker_deployment_version(req).await
+    }
+
+    async fn delete_worker_deployment_version(&self, req: DeleteVersion) -> EdgeResult<()> {
+        self.existing.delete_worker_deployment_version(req).await
+    }
+
+    async fn set_worker_deployment_current_version(
+        &self,
+        req: SetCurrent,
+    ) -> EdgeResult<DeploymentMutationOutcome<SetCurrentOutcome>> {
+        self.existing
+            .set_worker_deployment_current_version(req)
+            .await
+    }
+
+    async fn set_worker_deployment_ramping_version(
+        &self,
+        req: SetRamping,
+    ) -> EdgeResult<DeploymentMutationOutcome<SetRampingOutcome>> {
+        self.existing
+            .set_worker_deployment_ramping_version(req)
+            .await
+    }
+
+    async fn update_worker_deployment_version_compute_config(
+        &self,
+        req: UpdateComputeConfig,
+    ) -> EdgeResult<()> {
+        self.existing
+            .update_worker_deployment_version_compute_config(req)
+            .await
+    }
+
+    async fn validate_worker_deployment_version_compute_config(
+        &self,
+        req: ValidateComputeConfig,
+    ) -> EdgeResult<()> {
+        self.existing
+            .validate_worker_deployment_version_compute_config(req)
+            .await
+    }
+
+    async fn update_worker_deployment_version_metadata(
+        &self,
+        req: UpdateMetadata,
+    ) -> EdgeResult<VersionMetadataView> {
+        self.existing
+            .update_worker_deployment_version_metadata(req)
+            .await
+    }
+
+    async fn set_worker_deployment_manager(
+        &self,
+        req: SetManager,
+    ) -> EdgeResult<DeploymentMutationOutcome<SetManagerOutcome>> {
+        self.existing.set_worker_deployment_manager(req).await
+    }
+
+    async fn register_polled_deployment(&self, req: RegisterPolledDeployment) -> EdgeResult<()> {
+        if self.fast.owns_namespace(req.namespace_id) {
+            return Err(EdgeError::Unimplemented(out_of_scope("worker versioning")));
+        }
+        self.existing.register_polled_deployment(req).await
+    }
+
+    async fn apply_version_drainage(
+        &self,
+        namespace_id: NamespaceId,
+        deployment_name: tokeira_storage::DeploymentName,
+        build_id: tokeira_storage::BuildId,
+        status: tokeira_storage::VersionDrainageStatus,
+    ) -> EdgeResult<()> {
+        self.existing
+            .apply_version_drainage(namespace_id, deployment_name, build_id, status)
+            .await
+    }
+
+    async fn task_queue_versioning(
+        &self,
+        namespace_id: NamespaceId,
+        task_queue: String,
+    ) -> EdgeResult<Option<TaskQueueVersioningView>> {
+        self.existing
+            .task_queue_versioning(namespace_id, task_queue)
+            .await
+    }
+
+    async fn validate_pinned_workflow_version(
+        &self,
+        namespace_id: NamespaceId,
+        task_queue: String,
+        deployment_name: String,
+        build_id: String,
+    ) -> EdgeResult<()> {
+        self.existing
+            .validate_pinned_workflow_version(namespace_id, task_queue, deployment_name, build_id)
+            .await
+    }
+
+    async fn reactivate_pinned_version(
+        &self,
+        namespace_id: NamespaceId,
+        deployment_name: String,
+        build_id: String,
+    ) -> EdgeResult<()> {
+        self.existing
+            .reactivate_pinned_version(namespace_id, deployment_name, build_id)
+            .await
     }
 }

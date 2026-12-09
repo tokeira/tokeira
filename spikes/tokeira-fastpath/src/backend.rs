@@ -214,8 +214,41 @@ impl FastPathConfig {
 }
 
 /// A queue: one namespace's task queue of one kind. Worker versioning is out of
-/// the spike's scope, so deployment and build id do not partition queues.
+/// the spike's scope, so deployment and build id do not partition queues; a
+/// versioned poll or start is refused instead ([`refuse_versioned_queue`],
+/// [`refuse_versioned_start`]), so every task the fast path holds is unversioned.
 type QueueId = (NamespaceId, String, TaskKind);
+
+/// Refuse a poll from a versioned worker. v1.31.0 gives each Worker Deployment
+/// Version its own physical queue and hands an unversioned queue's tasks to the
+/// current or ramping version's pollers (`physical_task_queue_manager.go`,
+/// `task_queue_partition_manager.go` @ v1.31.0); one queue per name cannot
+/// answer such a poll as v1.31.0 does, so it is refused before it waits. The
+/// edge normally refuses it sooner, at the version's registration
+/// ([`crate::route::RoutedWorkerDeployments`]); this is for an edge built
+/// without a deployment registry, which polls without registering.
+fn refuse_versioned_queue(queue: &QueueKey) -> Result<()> {
+    if queue.deployment.is_some() || queue.build_id.is_some() {
+        return Err(unimplemented("worker versioning"));
+    }
+    Ok(())
+}
+
+/// Refuse a start that names a version: a versioning override (pinned or
+/// auto-upgrade), a deployment and build id to route its first task to, or
+/// versioning a child or continued run inherits. The fast path routes no task
+/// by version ([`refuse_versioned_queue`]), so a start pinned to a version
+/// would be dispatched to any worker. Refused before anything commits.
+fn refuse_versioned_start(req: &StartRequest) -> Result<()> {
+    if req.versioning_override.is_some()
+        || req.deployment.is_some()
+        || req.build_id.is_some()
+        || req.inherited_versioning_info.is_some()
+    {
+        return Err(unimplemented("worker versioning"));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 enum Entry {
@@ -1506,6 +1539,7 @@ impl FastPath {
         update_id: Option<String>,
         callback_limit: Option<usize>,
     ) -> Result<StartWorkflowResult> {
+        refuse_versioned_start(&req)?;
         dedup_callback_links(&mut req);
         apply_client_cron(&mut req)?;
         // An update-with-start never runs eagerly: v1.31.0's frontend refuses
@@ -1828,6 +1862,7 @@ impl FastPath {
         timeout: Duration,
         include_queries: bool,
     ) -> Result<Option<WorkflowActivation>> {
+        refuse_versioned_queue(queue)?;
         let deadline = tokio::time::Instant::now() + timeout;
         let id = (
             queue.namespace_id,
@@ -2626,6 +2661,7 @@ impl FastPath {
         policy: UpdateWaitPolicy,
         request_bytes: u64,
     ) -> Result<MultiOperationResult> {
+        refuse_versioned_start(&start)?;
         // An update the current run already knows: attach, start nothing.
         if let Some(current) = self
             .resolve(start.namespace_id, &start.workflow_id, None)
@@ -3078,6 +3114,7 @@ impl FastPath {
         identity: WorkerIdentity,
         timeout: Duration,
     ) -> Result<Option<StartedActivityTask>> {
+        refuse_versioned_queue(queue)?;
         let deadline = tokio::time::Instant::now() + timeout;
         let id = (
             queue.namespace_id,

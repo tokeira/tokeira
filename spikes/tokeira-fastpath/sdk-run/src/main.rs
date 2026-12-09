@@ -986,9 +986,30 @@ async fn main() -> Result<()> {
     }
     let driver = tokio::spawn(drive(starters, args.clone(), prefix));
 
-    let runs = futures::future::select_all(workers.iter_mut().map(|w| Box::pin(w.run())));
+    // Each worker on its own thread. The SDK runs a worker's workflow code in a
+    // `LocalSet` (`Worker::run`), which runs on whichever thread polls `run()`.
+    // Polled together from `main`, every worker's workflow code shared the one
+    // main thread, so that thread, not the server, capped the workflows a second
+    // the tool could carry, however many workers or cores it had. A thread each
+    // gives the workers what separate worker processes have; the core's pollers
+    // and the activities still run on the shared runtime.
+    let handle = tokio::runtime::Handle::current();
+    let (stopped_tx, mut stopped) = tokio::sync::mpsc::unbounded_channel();
+    for (index, mut worker) in workers.into_iter().enumerate() {
+        let (handle, stopped_tx) = (handle.clone(), stopped_tx.clone());
+        std::thread::Builder::new()
+            .name(format!("sdk-worker-{index}"))
+            .spawn(move || {
+                let run = handle.block_on(worker.run());
+                let _ = stopped_tx.send(run.map_err(anyhow::Error::from));
+            })?;
+    }
+    drop(stopped_tx);
     let outcome = tokio::select! {
-        (run, _, _) = runs => run.map_err(anyhow::Error::from).and_then(|()| bail!("a worker stopped early")),
+        run = stopped.recv() => match run {
+            Some(run) => run.and_then(|()| bail!("a worker stopped early")),
+            None => bail!("every worker thread ended"),
+        },
         driven = driver => driven.map_err(anyhow::Error::from).and_then(|r| r),
     };
     for shutdown in shutdowns {

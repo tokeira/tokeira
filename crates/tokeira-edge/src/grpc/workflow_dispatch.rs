@@ -138,7 +138,17 @@ impl WorkflowTaskDecorations {
     }
 }
 
-fn update_message(
+/// The protocol message that delivers an update's request to the worker,
+/// sequenced at `event_id`. v1.32.0 keeps the request it admitted whole and
+/// sends that request as the message body, so the worker receives the update's
+/// ID, the caller's identity and the input's name, header and arguments as the
+/// caller sent them (`Update.Admit` and `Update.Send`,
+/// `service/history/workflow/update/update.go:320-352, 563-591 @ v1.32.0`).
+/// Tokeira keeps no update's `request_id`, completion callbacks or links, so
+/// the worker receives those three empty where v1.32.0 sends them as the
+/// caller sent them; the v1.32 compatibility design classifies the three
+/// fields Deferred.
+pub(crate) fn update_message(
     update: &tokeira_runtime::PendingUpdateTransport,
     event_id: i64,
 ) -> ProtocolMessageDto {
@@ -151,7 +161,10 @@ fn update_message(
             identity: update.identity.clone(),
         }),
         input: Some(tokeira_proto::public::temporal::api::update::v1::Input {
-            header: None,
+            header: update
+                .header
+                .as_ref()
+                .map(tokeira_proto::conversions::common::headers_from_domain),
             name: update.update_name.clone(),
             args: Some(tokeira_proto::conversions::common::payloads_from_domain(
                 &update.input,
@@ -735,6 +748,7 @@ mod tests {
                     input: tokeira_types::Payloads(vec![tokeira_types::Payload::new(
                         vec![255; 2 * 1024 * 1024 - 1024],
                     )]),
+                    header: None,
                 })
                 .collect();
         let decorations = WorkflowTaskDecorations {
@@ -837,6 +851,7 @@ mod tests {
                 "owner-update".into(),
                 "update-handler".into(),
                 tokeira_types::Payloads(vec![tokeira_types::Payload::new(vec![255; update_bytes])]),
+                None,
                 tokeira_types::RequestContext::unattributed(clock.now()),
                 time::Duration::seconds(30),
                 tokeira_runtime::UpdateWaitPolicy::Admitted,

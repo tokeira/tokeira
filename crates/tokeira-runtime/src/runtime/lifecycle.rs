@@ -494,23 +494,29 @@ where
 
     /// Execute the composed Update-with-Start: exactly `[Start, Update]`.
     ///
-    /// Decision ladder mirrors `multioperation/api.go @ v1.31.0`, consulting
-    /// the current/latest run BEFORE start adjudication: (1) an update id the
-    /// run already knows replays/attaches with NO mutation — durable outcomes
-    /// replay even on CLOSED workflows, and an in-flight update passes the
-    /// running-workflow refusals before attaching even under TERMINATE_EXISTING;
-    /// (2) request-id dedup and USE_EXISTING attach to the running incumbent;
-    /// (3) conflict-policy FAIL rejects the start leg; (4) fresh
-    /// starts fold run creation + update admission into ONE
-    /// `Command::StartAndUpdate` transition so a crash can never separate
-    /// them.
+    /// The decision ladder is v1.32.0's, read against the workflow's current
+    /// or latest run before any start is decided
+    /// (`service/history/api/multioperation/api.go:183-233 @ v1.32.0`):
+    /// (1) an update the run has completed is answered with its stored outcome
+    /// and nothing changes, whether the run is running or closed; (2) on a
+    /// running workflow, a known update, a start whose request ID the run
+    /// records as its start, and USE_EXISTING apply the update to that run,
+    /// after the refusals a running workflow makes, even under
+    /// TERMINATE_EXISTING; (3) every other call, a closed run's included, goes
+    /// to the start, whose ID policies decide it, and a run it starts takes the
+    /// update in ONE `Command::StartAndUpdate` transition so a crash can never
+    /// separate them.
+    ///
+    /// `update_header` and `update_request.caller_identity` are the update's
+    /// input header and `Meta.identity` as the caller sent them; the worker
+    /// receives both in the update's request.
     ///
     /// `callbacks_without_request_id` says the update carries completion
-    /// callbacks and no request id. Every leg but the return of an already
-    /// completed update refuses it, failing the update leg: an attach to the
-    /// running workflow after that workflow's other refusals, any other leg
-    /// after history's checks of the start and before the start meets an
-    /// existing run.
+    /// callbacks and no request id. Every leg but the return of a completed
+    /// update refuses it, failing the update leg: an attach to the running
+    /// workflow after that workflow's other refusals, any other leg after
+    /// history's checks of the start and the update's payload limit, before
+    /// the start meets an existing run.
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_multi_operation(
         &self,
@@ -518,6 +524,7 @@ where
         update_id: String,
         update_name: String,
         update_input: Payloads,
+        update_header: Option<Headers>,
         update_request: RequestContext,
         update_timeout: Duration,
         wait_policy: UpdateWaitPolicy,
@@ -529,6 +536,7 @@ where
             update_id,
             update_name,
             update_input,
+            update_header,
             update_request,
             update_timeout,
             wait_policy,
@@ -540,28 +548,24 @@ where
     }
 
     /// [`Self::execute_multi_operation`] for a start that carries refusals
-    /// which do not apply on every path. v1.31.0's history service checks a
-    /// start (its input, memo and versioning override) only when the call
-    /// goes on to start a run, so a completed update's replay and, on a
-    /// running workflow, an attach to a known update, a start whose request
-    /// ID the workflow records as its start and USE_EXISTING all proceed
-    /// without those checks, and every other path answers
-    /// `refusals.history`, then an absent pinned version, as the start's
-    /// error before the ID policies are applied
-    /// (`service/history/api/multioperation/api.go:186-236, 360-368`;
-    /// `service/history/api/startworkflow/api.go:119-142, 182-189, 329-347, 412-462
-    /// @ v1.31.0`).
-    ///
-    /// This method also skips the checks where the latest run is closed and
-    /// records the start's request ID as its start: it applies the update to
-    /// that closed run. v1.31.0 makes the checks there and then answers the
-    /// start with Unavailable, `Workflow was not started: StartDeduped`
-    /// (`multioperation/api.go:370-383 @ v1.31.0`).
+    /// which do not apply on every path. v1.32.0's history service checks a
+    /// start (its input, memo and versioning override) only when the call goes
+    /// to the start, so the return of a completed update and, on a running
+    /// workflow, an attach to a known update, a start whose request ID the
+    /// workflow records as its start and USE_EXISTING all proceed without those
+    /// checks. Every other path, a closed run's included, answers
+    /// `refusals.history`, then an absent pinned version, as the start's error,
+    /// and then refuses the update on its in-flight payload limit and on
+    /// callbacks without a request id, all before the ID policies are applied
+    /// (`service/history/api/multioperation/api.go:183-233, 235-283`;
+    /// `service/history/api/startworkflow/api.go:119-160, 182-221, 254-271
+    /// @ v1.32.0`).
     ///
     /// Tokeira's own refusal, `refusals.own`, follows the ID policies: a
-    /// policy's rejection is answered as v1.31.0 answers it, and the refusal
-    /// is given only where a run is about to be started, before anything is
-    /// written, so TERMINATE_EXISTING leaves the running workflow alone.
+    /// policy's rejection, or a closed run's deduplication of the start, is
+    /// answered as v1.32.0 answers it, and the refusal is given only where a
+    /// run is about to be started, before anything is written, so
+    /// TERMINATE_EXISTING leaves the running workflow alone.
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_multi_operation_refusing_new_run(
         &self,
@@ -569,6 +573,7 @@ where
         update_id: String,
         update_name: String,
         update_input: Payloads,
+        update_header: Option<Headers>,
         update_request: RequestContext,
         update_timeout: Duration,
         wait_policy: UpdateWaitPolicy,
@@ -582,6 +587,7 @@ where
                 update_id.clone(),
                 update_name.clone(),
                 update_input.clone(),
+                update_header.clone(),
                 update_request.clone(),
                 update_timeout,
                 wait_policy.clone(),
@@ -602,6 +608,7 @@ where
         update_id: String,
         update_name: String,
         update_input: Payloads,
+        update_header: Option<Headers>,
         update_request: RequestContext,
         update_timeout: Duration,
         wait_policy: UpdateWaitPolicy,
@@ -618,6 +625,27 @@ where
                 message: message.clone(),
             }),
             None => Ok(()),
+        };
+        // A run the start would make holds no update yet, so of the update
+        // limits only the in-flight payload limit can refuse the update applied
+        // to it: the request alone at or over that limit
+        // (`Registry.FindOrCreate` and `Update.Admit`,
+        // `service/history/workflow/update/registry.go:226-236, 391-436`;
+        // `service/history/workflow/update/update.go:327-331 @ v1.32.0`).
+        let refuse_payload = || {
+            tokeira_kernel::limits::check_update_admission(
+                &crate::update::update_limits(),
+                0,
+                0,
+                0,
+                update_request_bytes,
+            )
+            .map_err(|refusal| MultiOperationError::UpdateFailed {
+                started: false,
+                source: anyhow::Error::new(crate::KernelRejected(
+                    tokeira_kernel::Reject::UpdateLimitExceeded(refusal),
+                )),
+            })
         };
         let current = ExecutionRef {
             namespace_id: request.namespace_id,
@@ -642,58 +670,58 @@ where
             };
             let run_id = state.run_id;
             let execution_status = state.status;
-            let update_already_completed = snapshot.stage == UpdateLifecycleStage::Completed;
-            // Only a completed outcome bypasses ApplyRequest. An in-flight
-            // update on an open run must pass the same refusals as a new one
-            // (`multioperation/api.go:193-223, 303-318`,
-            // `updateworkflow/api.go:118-155 @ v1.32.0`), before waiting can
-            // attach a caller.
-            if !update_already_completed {
-                self.refuse_update(run_key, &state).map_err(|source| {
-                    MultiOperationError::UpdateFailed {
+            // Only an update whose completion the run records is returned as it
+            // stands, on a running or a closed run. An update the run accepted
+            // and never completed before it closed reads as completed, with
+            // the server's failure, but it has no completion, so v1.32.0 finds
+            // no outcome for it (`GetUpdateOutcome`,
+            // `service/history/workflow/mutable_state_impl.go:1535-1560`;
+            // `service/history/api/multioperation/api.go:193-205 @ v1.32.0`).
+            let update_already_completed = snapshot.stage == UpdateLifecycleStage::Completed
+                && !matches!(snapshot.outcome, Some(UpdateOutcome::AcceptedRunClosed));
+            // Any other known update is used only on a running workflow: the
+            // update is attached to after the refusals a running workflow
+            // makes, then the callback refusal that attaching makes
+            // (`multioperation/api.go:207-223, 303-342`;
+            // `updateworkflow/api.go:118-171`; `update/update.go:384-395
+            // @ v1.32.0`). On a closed run the call goes to the start below, as
+            // it would if the run did not know the update
+            // (`multioperation/api.go:225-232 @ v1.32.0`).
+            if update_already_completed || execution_status.is_open() {
+                if !update_already_completed {
+                    self.refuse_update(run_key, &state).map_err(|source| {
+                        MultiOperationError::UpdateFailed {
+                            started: false,
+                            source,
+                        }
+                    })?;
+                    if callbacks_without_request_id {
+                        return Err(refuse_callbacks().into());
+                    }
+                }
+                let update = self
+                    .wait_for_update_stage(
+                        run_key,
+                        current.clone(),
+                        update_id,
+                        wait_policy,
+                        update_timeout,
+                    )
+                    .await
+                    .map_err(|source| MultiOperationError::UpdateFailed {
                         started: false,
                         source,
-                    }
-                })?;
-                // On a running workflow, attaching to the known update refuses
-                // callbacks without a request id (`AttachCallbacks`,
-                // `update/update.go:384-395 @ v1.32.0`). A closed run is refused
-                // nothing above, so the wait below attaches to the update in
-                // that closed run. This is a known divergence: v1.31.0 and
-                // v1.32.0 both start a new run and apply the update to it
-                // (`multioperation/api.go:193-205, 225-232 @ v1.32.0`).
-                // Tokeira's v1.31.0 baseline on main has the same divergence and
-                // owns it; the v1.32.0 delta does not. The callback refusal
-                // matches on both paths, since applying the update to a new run
-                // validates the request the same way
-                // (`multioperation/api.go:275-281`, `update/update.go:332-334`,
-                // `update/validation.go:56-69 @ v1.32.0`).
-                if callbacks_without_request_id {
-                    return Err(refuse_callbacks().into());
-                }
-            }
-            let update = self
-                .wait_for_update_stage(
+                    })?;
+                return Ok(MultiOperationResult {
                     run_key,
-                    current.clone(),
-                    update_id,
-                    wait_policy,
-                    update_timeout,
-                )
-                .await
-                .map_err(|source| MultiOperationError::UpdateFailed {
+                    run_id,
+                    first_execution_run_id: state.first_execution_run_id.unwrap_or(run_id),
                     started: false,
-                    source,
-                })?;
-            return Ok(MultiOperationResult {
-                run_key,
-                run_id,
-                first_execution_run_id: state.first_execution_run_id.unwrap_or(run_id),
-                started: false,
-                update_already_completed,
-                execution_status,
-                update,
-            });
+                    update_already_completed,
+                    execution_status,
+                    update,
+                });
+            }
         }
 
         // Same bounded re-resolution loop as `start_workflow_with_policy`:
@@ -710,13 +738,19 @@ where
                     None,
                 )
                 .await?;
-            // Only an attach to the running workflow defers the callback check
-            // to the update's own checks. Every other leg builds the new run
-            // and applies the update to it before the start meets an existing
-            // run, so the update refuses callbacks without a request id before
-            // a conflict, reuse or termination is decided
-            // (`startworkflow/api.go:186-221, 254-271`;
-            // `multioperation/api.go:235-283 @ v1.32.0`).
+            // Only applying the update to the running workflow, by the start's
+            // request ID or USE_EXISTING, leaves the update's checks to that
+            // workflow (`multioperation/api.go:207-223, 303-342 @ v1.32.0`).
+            // Every other call goes to the start, a closed run's included. The
+            // starter checks the start, then builds the new run and applies the
+            // update to it, all before the start meets an existing run: history's
+            // checks of the start come first, then the update's payload limit and
+            // its callback refusal, and only then the ID policies and a closed
+            // run's deduplication of the start (`Starter.prepare`,
+            // `Starter.Invoke` and `prepareNewWorkflow`,
+            // `startworkflow/api.go:119-160, 182-221, 254-271, 338-359`;
+            // `multioperation/api.go:235-283`; `update/update.go:320-334
+            // @ v1.32.0`). A refusal fails its own leg and aborts the other.
             let attaches = match &resolution {
                 ConflictResolution::UseExisting { .. } => true,
                 ConflictResolution::DedupRetried {
@@ -724,32 +758,14 @@ where
                 } => execution_status.is_open(),
                 _ => false,
             };
-            // History's checks of the start come first on every path that
-            // starts a run or applies the ID policies: the starter validates
-            // the request and its pinned version before it builds the run the
-            // update is applied to (`Starter.prepare` and `Starter.Invoke`,
-            // `startworkflow/api.go:119-160, 186-193, 268 @ v1.32.0`). A start
-            // refused there fails its own leg, ahead of the callback refusal.
-            // The exception is a closed run that records the start's request
-            // ID. v1.32.0 checks the start there as well
-            // (`multioperation/api.go:207-232`; `startworkflow/api.go:186-188
-            // @ v1.32.0`), but this method makes none of those checks there:
-            // the difference recorded on
-            // `execute_multi_operation_refusing_new_run`. That path still
-            // meets the callback refusal below, as in v1.32.0.
-            if matches!(
-                resolution,
-                ConflictResolution::Absent
-                    | ConflictResolution::ClosedAllowReuse
-                    | ConflictResolution::TerminateAndStart { .. }
-                    | ConflictResolution::Rejected { .. }
-            ) {
+            if !attaches {
                 refuse(&refusals.history)?;
                 self.refuse_absent_pinned_version(&request, &refusals)
                     .await?;
-            }
-            if callbacks_without_request_id && !attaches {
-                return Err(refuse_callbacks().into());
+                refuse_payload()?;
+                if callbacks_without_request_id {
+                    return Err(refuse_callbacks().into());
+                }
             }
             match resolution {
                 ConflictResolution::Absent | ConflictResolution::ClosedAllowReuse => {
@@ -760,6 +776,7 @@ where
                             &update_id,
                             &update_name,
                             &update_input,
+                            &update_header,
                             &update_request,
                             update_timeout,
                             wait_policy.clone(),
@@ -780,6 +797,7 @@ where
                             &update_id,
                             &update_name,
                             &update_input,
+                            &update_header,
                             &update_request,
                             update_timeout,
                             wait_policy.clone(),
@@ -791,6 +809,16 @@ where
                         Some(result) => return Ok(result),
                         None => continue,
                     }
+                }
+                // The closed run records the start's request ID as its start:
+                // the start is deduplicated against it and starts nothing, so
+                // the update has no run. Tokeira's own refusal does not apply,
+                // since no run is started (`multioperation/api.go:354-367`;
+                // `startworkflow/api.go:338-359 @ v1.32.0`).
+                ConflictResolution::DedupRetried {
+                    execution_status, ..
+                } if !execution_status.is_open() => {
+                    return Err(MultiOperationError::StartDeduped.into());
                 }
                 ConflictResolution::UseExisting {
                     run_key,
@@ -814,6 +842,7 @@ where
                             update_id,
                             update_name,
                             update_input,
+                            update_header,
                             update_request,
                             update_timeout,
                             wait_policy,
@@ -894,10 +923,11 @@ where
     }
 
     /// Fresh-start leg: register the update transport BEFORE the commit (the
-    /// registry carries the name/input the first WFT delivery needs; the
-    /// kernel folds only the id), submit the atomic `StartAndUpdate`, then
-    /// drive the update wait. Returns `None` on a lost start race so the
-    /// caller re-resolves.
+    /// registry carries the name, input, header and identity the first
+    /// workflow task delivers; the kernel folds only the id), submit the atomic
+    /// `StartAndUpdate`, then drive the update wait. Returns `None` on a lost
+    /// start race so the caller re-resolves. The caller has already refused an
+    /// update the new run's limits would refuse.
     #[allow(clippy::too_many_arguments)]
     async fn start_and_update_fresh(
         &self,
@@ -905,6 +935,7 @@ where
         update_id: &str,
         update_name: &str,
         update_input: &Payloads,
+        update_header: &Option<Headers>,
         update_request: &RequestContext,
         update_timeout: Duration,
         wait_policy: UpdateWaitPolicy,
@@ -919,6 +950,7 @@ where
             update_id.to_string(),
             update_name.to_string(),
             update_input.clone(),
+            update_header.clone(),
             update_request.caller_identity.clone().unwrap_or_default(),
             update_request_bytes,
             wait_policy.clone(),
@@ -952,21 +984,6 @@ where
             }
             Err(error) => {
                 self.update_registry.remove(request.run_key, update_id);
-                // A fresh run's update refused for the total limit fails the
-                // update leg with no run started
-                // (service/history/api/multioperation/api.go @ v1.32.0).
-                if matches!(
-                    error.downcast_ref::<crate::KernelRejected>(),
-                    Some(crate::KernelRejected(tokeira_kernel::Reject::UpdateLimitExceeded(
-                        refusal
-                    ))) if refusal.limit == tokeira_kernel::limits::UpdateLimit::Total
-                ) {
-                    return Err(MultiOperationError::UpdateFailed {
-                        started: false,
-                        source: error,
-                    }
-                    .into());
-                }
                 return Err(error);
             }
         }

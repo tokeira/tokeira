@@ -17,7 +17,7 @@ use std::{
 };
 
 use tokeira_kernel::limits::{self, UpdateLimits};
-use tokeira_types::{ExecutionRef, Payload, Payloads, RunKey};
+use tokeira_types::{ExecutionRef, Headers, Payload, Payloads, RunKey};
 use tokio::sync::oneshot;
 
 /// An update limit: v1.31.0's value, which only the Temporal functional
@@ -122,7 +122,10 @@ pub enum UpdateWaitPolicy {
 ///
 /// The edge drains these from the [`UpdateRegistry`] when a worker needs the set
 /// of updates still awaiting processing for a run (for example after a worker
-/// reconnects), carrying the original caller-supplied name, input, and identity.
+/// reconnects). Each carries the request's parts as the caller sent them: v1.32.0
+/// keeps the admitted request whole and sends that request to the worker
+/// (`Update.Admit` and `Update.Send`,
+/// `service/history/workflow/update/update.go:320-352, 563-591 @ v1.32.0`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingUpdateTransport {
     /// Caller-assigned update identifier, unique within the run.
@@ -131,7 +134,10 @@ pub struct PendingUpdateTransport {
     pub update_name: String,
     /// Serialized update arguments as supplied by the caller.
     pub input: Payloads,
-    /// Identity of the caller that issued the update.
+    /// The input's header as the caller sent it; `None` when it sent none.
+    pub header: Option<Headers>,
+    /// The request's `Meta.identity`: the identity of the caller that issued
+    /// the update, empty when it sent none.
     pub identity: String,
 }
 
@@ -204,6 +210,9 @@ pub(crate) struct UpdateWaiter {
 pub(crate) struct UpdateRegistryEntry {
     pub update_name: String,
     pub input: Payloads,
+    /// The input's header as the caller sent it, which the worker receives
+    /// with the request ([`PendingUpdateTransport::header`]).
+    pub header: Option<Headers>,
     pub identity: String,
     pub waiters: Vec<UpdateWaiter>,
     /// True once this update has been shipped to a worker on a workflow
@@ -237,6 +246,19 @@ pub(crate) struct UpdateRegistryEntry {
     pub admitted_seq: u64,
 }
 
+impl UpdateRegistryEntry {
+    /// The update's request as a worker receives it.
+    fn transport(&self, update_id: &str) -> PendingUpdateTransport {
+        PendingUpdateTransport {
+            update_id: update_id.to_owned(),
+            update_name: self.update_name.clone(),
+            input: self.input.clone(),
+            header: self.header.clone(),
+            identity: self.identity.clone(),
+        }
+    }
+}
+
 /// In-memory registry of waiting update callers.
 #[derive(Clone, Default, Debug)]
 pub struct UpdateRegistry {
@@ -266,6 +288,7 @@ impl UpdateRegistry {
         update_id: String,
         update_name: String,
         input: Payloads,
+        header: Option<Headers>,
         identity: String,
         request_bytes: u64,
         wait_policy: UpdateWaitPolicy,
@@ -287,6 +310,7 @@ impl UpdateRegistry {
                 vacant.insert(UpdateRegistryEntry {
                     update_name,
                     input,
+                    header,
                     identity,
                     waiters: vec![UpdateWaiter { wait_policy, tx }],
                     accepted: false,
@@ -362,8 +386,8 @@ impl UpdateRegistry {
         &self,
         run_key: RunKey,
         include_sent: bool,
-    ) -> Vec<(String, String, Payloads, String)> {
-        let mut deliverable: Vec<(u64, String, String, Payloads, String)> = self
+    ) -> Vec<PendingUpdateTransport> {
+        let mut deliverable: Vec<(u64, PendingUpdateTransport)> = self
             .inner
             .lock()
             .expect("inner lock poisoned")
@@ -373,25 +397,14 @@ impl UpdateRegistry {
             })
             .map(|((_entry_run_key, update_id), entry)| {
                 entry.sent = true;
-                (
-                    entry.admitted_seq,
-                    update_id.clone(),
-                    entry.update_name.clone(),
-                    entry.input.clone(),
-                    entry.identity.clone(),
-                )
+                (entry.admitted_seq, entry.transport(update_id))
             })
             .collect();
         // v1.31.0 delivers updates to the worker in admission order
         // (`TestUpdatesAreSentToWorkerInOrderOfAdmission`); the backing map is
         // unordered, so sort by the admission sequence recorded at register.
-        deliverable.sort_by_key(|(seq, _, _, _, _)| *seq);
-        deliverable
-            .into_iter()
-            .map(|(_, update_id, update_name, input, identity)| {
-                (update_id, update_name, input, identity)
-            })
-            .collect()
+        deliverable.sort_by_key(|(seq, _)| *seq);
+        deliverable.into_iter().map(|(_, update)| update).collect()
     }
 
     /// Snapshot sendable payloads without consuming delivery state. A transport
@@ -405,12 +418,7 @@ impl UpdateRegistry {
         entries.sort_by_key(|(_, entry)| entry.admitted_seq);
         entries
             .into_iter()
-            .map(|((_, id), entry)| PendingUpdateTransport {
-                update_id: id.clone(),
-                update_name: entry.update_name.clone(),
-                input: entry.input.clone(),
-                identity: entry.identity.clone(),
-            })
+            .map(|((_, id), entry)| entry.transport(id))
             .collect()
     }
 
@@ -432,6 +440,7 @@ impl UpdateRegistry {
                     || (entry.sent && !include_sent)
                     || entry.update_name != selected.update_name
                     || entry.input != selected.input
+                    || entry.header != selected.header
                     || entry.identity != selected.identity
                 {
                     return None;
@@ -755,6 +764,7 @@ mod tests {
             "first".into(),
             "handler".into(),
             Payloads::default(),
+            None,
             "worker".into(),
             0,
             UpdateWaitPolicy::Admitted,
@@ -767,6 +777,7 @@ mod tests {
             "second".into(),
             "handler".into(),
             Payloads::default(),
+            None,
             "worker".into(),
             0,
             UpdateWaitPolicy::Admitted,
@@ -785,7 +796,7 @@ mod tests {
         );
         let remaining = registry.drain_pending_updates(run, false);
         assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].0, "second");
+        assert_eq!(remaining[0].update_id, "second");
     }
 
     #[tokio::test]
@@ -799,6 +810,7 @@ mod tests {
             "update-1".into(),
             "name".into(),
             Payloads::default(),
+            None,
             "worker".into(),
             0,
             UpdateWaitPolicy::Completed,
@@ -837,6 +849,7 @@ mod tests {
             "update-1".into(),
             "pause".into(),
             Payloads::default(),
+            None,
             "worker".into(),
             0,
             UpdateWaitPolicy::Completed,
@@ -881,6 +894,7 @@ mod tests {
             "update-1".into(),
             "name-1".into(),
             Payloads::default(),
+            None,
             "worker".into(),
             0,
             UpdateWaitPolicy::Completed,
@@ -891,6 +905,7 @@ mod tests {
             "update-2".into(),
             "name-2".into(),
             Payloads::default(),
+            None,
             "worker".into(),
             0,
             UpdateWaitPolicy::Completed,
@@ -951,6 +966,7 @@ mod tests {
                         update_id.clone(),
                         update_name.clone(),
                         input.clone(),
+                        None,
                         req_ctx(&update_id),
                         Duration::milliseconds(500),
                         UpdateWaitPolicy::Accepted,
@@ -1065,6 +1081,7 @@ mod tests {
                         update_id.clone(),
                         "handler".into(),
                         Payloads::default(),
+                        None,
                         req_ctx(&update_id),
                         Duration::milliseconds(200),
                         UpdateWaitPolicy::Completed,
@@ -1113,6 +1130,7 @@ mod tests {
                         update_id.clone(),
                         "handler".into(),
                         Payloads::default(),
+                        None,
                         req_ctx(&update_id),
                         Duration::milliseconds(500),
                         UpdateWaitPolicy::Accepted,
@@ -1186,6 +1204,7 @@ mod tests {
                         uid.clone(),
                         format!("name-{i}"),
                         Payloads::default(),
+                        None,
                         format!("worker-{i}"),
                         0,
                         UpdateWaitPolicy::Completed,
@@ -1329,6 +1348,7 @@ mod tests {
                         update_id.clone(),
                         "slow".into(),
                         Payloads::default(),
+                        None,
                         req_ctx(&update_id),
                         Duration::milliseconds(20),
                         UpdateWaitPolicy::Completed,
@@ -1401,6 +1421,7 @@ mod tests {
                         uid.clone(),
                         format!("name-{i}"),
                         Payloads::default(),
+                        None,
                         format!("worker-{i}"),
                         0,
                         UpdateWaitPolicy::Completed,
@@ -1472,6 +1493,7 @@ mod tests {
                         uid.clone(),
                         format!("name-{i}"),
                         Payloads::default(),
+                        None,
                         format!("worker-{i}"),
                         0,
                         UpdateWaitPolicy::Completed,
@@ -1529,6 +1551,7 @@ mod tests {
                 uid.into(),
                 "name".into(),
                 Payloads::default(),
+                None,
                 "worker".into(),
                 0,
                 UpdateWaitPolicy::Completed,

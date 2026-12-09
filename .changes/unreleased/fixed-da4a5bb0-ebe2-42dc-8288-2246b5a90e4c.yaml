@@ -1,0 +1,5 @@
+kind: fixed
+body: The update request a worker receives carries the header and identity the caller sent, through UpdateWorkflowExecution and update-with-start, as in v1.32.0.
+time: 2026-12-09T20:56:26+00:00
+custom:
+    Slice: da4a5bb0-ebe2-42dc-8288-2246b5a90e4c

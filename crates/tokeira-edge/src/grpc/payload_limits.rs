@@ -806,9 +806,9 @@ mod tests {
                 ..Default::default()
             }
         };
-        // History checks the start's input only when the call starts a new
-        // run, so the fault travels with the converted request
-        // (service/history/api/multioperation/api.go:186-236 @ v1.31.0).
+        // History checks the start's input only where the call goes to the
+        // start, so the fault travels with the converted request
+        // (service/history/api/multioperation/api.go:183-233 @ v1.32.0).
         assert_eq!(
             translate::multi_operation_request_to_edge(multi_operation(start(over.clone())))
                 .unwrap()

@@ -328,6 +328,12 @@ where
     /// oneshot until the lane notifies the `UpdateRegistry` with the final
     /// resolution.
     ///
+    /// `header` is the input's header and `request.caller_identity` the
+    /// request's `Meta.identity`, both as the caller sent them. A new update
+    /// keeps them with its name and input, and the worker receives all four in
+    /// the update's request (`Update.Admit` and `Update.Send`,
+    /// `service/history/workflow/update/update.go:320-352, 563-591 @ v1.32.0`).
+    ///
     /// `request_bytes` is the request's protobuf-encoded size, which the edge
     /// measured; the in-flight payload limit sums it over a run's held updates
     /// (`signal-update-limits` criterion 2.11).
@@ -344,6 +350,7 @@ where
         update_id: String,
         update_name: String,
         input: Payloads,
+        header: Option<Headers>,
         request: RequestContext,
         timeout_after: Duration,
         wait_policy: UpdateWaitPolicy,
@@ -411,6 +418,7 @@ where
             update_id.clone(),
             update_name.clone(),
             input.clone(),
+            header,
             request.caller_identity.clone().unwrap_or_default(),
             request_bytes,
             wait_policy.clone(),

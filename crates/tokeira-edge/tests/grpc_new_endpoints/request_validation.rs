@@ -2317,6 +2317,58 @@ async fn multi_operation(
     .map(tonic::Response::into_inner)
 }
 
+/// An Update-with-Start whose workflow's latest run is closed and records the
+/// start's request ID as its start is deduplicated against that run and
+/// starts nothing, leaving no run for the update: the start operation answers
+/// v1.32.0's Unavailable and the update is aborted
+/// (service/history/api/multioperation/api.go:27, 354-367;
+/// service/history/api/startworkflow/api.go:338-359, 887-900;
+/// service/frontend/workflow_handler.go:788-796 @ v1.32.0).
+#[tokio::test]
+async fn update_with_start_is_unavailable_where_a_closed_run_deduplicates_its_start() {
+    let grpc = build_grpc(Arc::new(InMemoryStore::default())).await;
+    let mut start = start_request("deduplicated");
+    start.request_id = "the-start".into();
+    grpc.start_workflow_execution(Request::new(start.clone()))
+        .await
+        .unwrap();
+    terminate(&grpc, "deduplicated").await;
+    let closed = describe_run(&grpc, "deduplicated").await;
+    assert!(matches!(closed, Ok((_, status)) if status != RUNNING));
+
+    let status = multi_operation(
+        &grpc,
+        start,
+        update_request(
+            "deduplicated",
+            enums::UpdateWorkflowExecutionLifecycleStage::Completed,
+        ),
+    )
+    .await
+    .expect_err("nothing is started");
+    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+    assert_eq!(status.message(), "Update-with-Start could not be executed.");
+    assert_eq!(
+        multi_operation_statuses(&status),
+        vec![
+            (
+                Code::Unavailable as i32,
+                "Workflow was not started: StartDeduped".to_owned(),
+                Vec::new(),
+            ),
+            (
+                Code::Aborted as i32,
+                "Operation was aborted.".to_owned(),
+                vec![
+                    "type.googleapis.com/temporal.api.failure.v1.MultiOperationExecutionAborted"
+                        .to_owned()
+                ],
+            ),
+        ]
+    );
+    assert_eq!(describe_run(&grpc, "deduplicated").await, closed);
+}
+
 /// Waiting for ADMITTED is refused with v1.31.0's PermissionDenied, after the
 /// update's other request checks and before the workflow is looked up; in
 /// ExecuteMultiOperation it is the update operation's error

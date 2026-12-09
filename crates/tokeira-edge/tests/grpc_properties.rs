@@ -1809,6 +1809,8 @@ proptest! {
             request_id: String::new(),
             update_name: update_name.clone(),
             input: input.clone(),
+            header: None,
+            identity: None,
             wait_policy,
             timeout: Duration::from_secs(30),
             request_bytes: 0,

@@ -568,15 +568,14 @@ pub struct MultiOperationResult {
 
 /// Refusals of an Update-with-Start's start that apply only on some of the
 /// call's paths. None applies where the call uses a workflow that exists and
-/// starts no run: a completed update's replay; on a running workflow, a known
-/// update or USE_EXISTING; and a start whose request ID the latest run,
-/// running or closed, records as its start.
+/// starts no run: the return of an update the run has completed, and, on a
+/// running workflow, a known update, a start whose request ID the run records
+/// as its start, or USE_EXISTING.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewRunRefusals {
-    /// A fault among the checks v1.31.0's history service makes of a start
-    /// (its input, memo and versioning override). It is answered on every
-    /// path that would start a run or apply the ID policies, before those
-    /// policies.
+    /// A fault among the checks the history service makes of a start (its
+    /// input, memo and versioning override). It is answered on every other
+    /// path, a closed run's included, before the ID policies.
     pub history: Option<String>,
     /// Whether to check, after `history` and on the same paths, that the
     /// start's pinned version is present in its task queue: the last of
@@ -628,6 +627,14 @@ pub enum MultiOperationError {
     /// as the sibling.
     #[error("update-with-start start leg refused: {0}")]
     StartVersionRefused(#[source] crate::deployment_registry::RegistryError),
+    /// The workflow's latest run is closed and records the start's request
+    /// ID as its start, so the start is deduplicated against that run and
+    /// starts nothing, leaving no run for the update. The text is v1.32.0's
+    /// error for the START leg, an Unavailable; the update leg aborts as the
+    /// sibling (`service/history/api/multioperation/api.go:354-367`;
+    /// `service/history/api/startworkflow/api.go:338-359, 887-900 @ v1.32.0`).
+    #[error("Workflow was not started: StartDeduped")]
+    StartDeduped,
     /// The UPDATE leg failed. `started` records whether the start leg
     /// created a run (its op serializes OK) or aborts as the sibling.
     #[error("update-with-start update leg failed: {source}")]
@@ -2006,16 +2013,6 @@ where
     ) -> Vec<PendingUpdateTransport> {
         self.update_registry
             .drain_pending_updates(run_key, include_sent)
-            .into_iter()
-            .map(
-                |(update_id, update_name, input, identity)| PendingUpdateTransport {
-                    update_id,
-                    update_name,
-                    input,
-                    identity,
-                },
-            )
-            .collect()
     }
 
     pub fn resolve_update_transport(

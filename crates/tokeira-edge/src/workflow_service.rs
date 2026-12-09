@@ -23,7 +23,6 @@ use std::{
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use http::HeaderMap;
-use prost::Message as _;
 use serde::de::DeserializeOwned;
 use time::OffsetDateTime;
 use tokeira_clock::Clock;
@@ -66,7 +65,7 @@ use tokeira_storage::{
     worker_task_token_digest,
 };
 use tokeira_types::{
-    ActivityTaskToken, ArchetypeId, BuildId, DeploymentId, ExecutionRef, ExecutionStatus,
+    ActivityTaskToken, ArchetypeId, BuildId, DeploymentId, ExecutionRef, ExecutionStatus, Headers,
     HeartbeatStore, Payload, Payloads, QueueKey, RequestContext, RequestId, RunId, RunKey,
     TaskKind, TaskQueueName, WorkerIdentity, WorkerInstanceKey, WorkflowId,
 };
@@ -105,8 +104,8 @@ use crate::{
         NamespaceCapabilities, NamespaceDescription, NamespaceStateUpdate, PauseActivityRequest,
         PauseActivityResponse, PauseWorkflowExecutionRequest, PauseWorkflowExecutionResponse,
         PollActivityTaskQueueRequest, PollActivityTaskQueueResponse, PollWorkflowTaskQueueRequest,
-        PollWorkflowTaskQueueResponse, PriorityChange, ProtocolMessageDto, QueryResultDto,
-        QueryWorkflowRequest, QueryWorkflowResponse, RecordActivityTaskHeartbeatByIdRequest,
+        PollWorkflowTaskQueueResponse, PriorityChange, QueryResultDto, QueryWorkflowRequest,
+        QueryWorkflowResponse, RecordActivityTaskHeartbeatByIdRequest,
         RecordActivityTaskHeartbeatByIdResponse, RecordActivityTaskHeartbeatRequest,
         RecordActivityTaskHeartbeatResponse, RegisterNamespaceRequest,
         RequestCancelWorkflowExecutionRequest, RequestCancelWorkflowExecutionResponse,
@@ -1129,10 +1128,13 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         timeout: std::time::Duration,
     ) -> Result<QueryResult>;
 
-    /// `request_bytes` is the update's request, measured as the edge received
-    /// it (`signal-update-limits` criterion 2.11). `callbacks_without_request_id`
-    /// says the request carries completion callbacks and no request id, which
-    /// the runtime refuses after the update's other checks.
+    /// `header` and `request.caller_identity` are the update's input header and
+    /// `Meta.identity` as the caller sent them, which the worker receives in
+    /// the update's request. `request_bytes` is the update's request, measured
+    /// as the edge received it (`signal-update-limits` criterion 2.11).
+    /// `callbacks_without_request_id` says the request carries completion
+    /// callbacks and no request id, which the runtime refuses after the
+    /// update's other checks.
     #[allow(clippy::too_many_arguments)]
     async fn update_workflow(
         &self,
@@ -1140,6 +1142,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         update_id: String,
         update_name: String,
         input: Payloads,
+        header: Option<Headers>,
         request: RequestContext,
         timeout: std::time::Duration,
         wait_policy: UpdateWaitPolicy,
@@ -1148,9 +1151,11 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
     ) -> Result<UpdateLifecycleSnapshot>;
 
     /// Execute the composed Update-with-Start (`ExecuteMultiOperation`,
-    /// exactly `[Start, Update]` — `multioperation/api.go @ v1.31.0`).
-    /// Defaulted so workflow-task-only test doubles need no change; the
-    /// runtime adapter overrides it.
+    /// exactly `[Start, Update]` —
+    /// `service/history/api/multioperation/api.go @ v1.32.0`). The update's
+    /// `header` and `request.caller_identity` are as for
+    /// [`Self::update_workflow`]. Defaulted so workflow-task-only test doubles
+    /// need no change; the runtime adapter overrides it.
     #[allow(clippy::too_many_arguments)]
     async fn execute_multi_operation(
         &self,
@@ -1158,6 +1163,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         update_id: String,
         update_name: String,
         input: Payloads,
+        header: Option<Headers>,
         request: RequestContext,
         timeout: std::time::Duration,
         wait_policy: UpdateWaitPolicy,
@@ -1170,6 +1176,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
             update_id,
             update_name,
             input,
+            header,
             request,
             timeout,
             wait_policy,
@@ -5434,36 +5441,15 @@ impl WorkflowService {
             .await
             .map_err(EdgeError::from)?
         {
-            let request = tokeira_proto::public::temporal::api::update::v1::Request {
-                request_id: String::new(),
-                completion_callbacks: Vec::new(),
-                links: Vec::new(),
-                meta: Some(tokeira_proto::public::temporal::api::update::v1::Meta {
-                    update_id: update.update_id.clone(),
-                    identity: update.identity,
-                }),
-                input: Some(tokeira_proto::public::temporal::api::update::v1::Input {
-                    header: None,
-                    name: update.update_name,
-                    args: Some(tokeira_proto::conversions::common::payloads_from_domain(
-                        &update.input,
-                    )),
-                }),
-            };
-            let body = prost_types::Any {
-                type_url: "type.googleapis.com/temporal.api.update.v1.Request".to_string(),
-                value: request.encode_to_vec(),
-            };
             // The SDK requires sequencing_event_id to determine where in the
             // history replay the update should be processed. Temporal sets
             // this to workflowTaskStartedEventID - 1.
-            let sequencing_event_id = started.token.started_event_id - 1;
-            decorations.messages.push(ProtocolMessageDto {
-                id: format!("{}/request", update.update_id),
-                protocol_instance_id: update.update_id,
-                body: body.encode_to_vec(),
-                sequencing_event_id: Some(sequencing_event_id),
-            });
+            decorations
+                .messages
+                .push(crate::grpc::workflow_dispatch::update_message(
+                    &update,
+                    started.token.started_event_id - 1,
+                ));
         }
 
         Ok(decorations)
@@ -7392,13 +7378,15 @@ impl WorkflowService {
                         ));
                     }
                 };
-                // Same per-update RequestContext shape as standalone update,
-                // plus the update `Meta.identity` threaded into
-                // `caller_identity` (v1.31.0 records the update's identity on
-                // the admitted transport, not the start identity).
+                // The same per-update RequestContext as standalone update: its
+                // `caller_identity` is the update's `Meta.identity`, not the
+                // start's identity, and the worker receives it with the header
+                // in the update's request
+                // (service/history/workflow/update/update.go:320-352, 563-591
+                // @ v1.32.0).
                 let update_request = RequestContext {
                     request_id: tokeira_types::RequestId(self.identities().next_uuid().to_string()),
-                    caller_identity: req.update_identity,
+                    caller_identity: req.update.identity,
                     principal: ctx.event_principal(),
                     received_at: self.clock().now(),
                 };
@@ -7410,6 +7398,7 @@ impl WorkflowService {
                         req.update.update_id,
                         req.update.update_name,
                         req.update.input,
+                        req.update.header,
                         update_request,
                         req.update.timeout,
                         wait_policy,
@@ -7465,11 +7454,12 @@ impl WorkflowService {
                                 start_request_id,
                             }),
                         )),
-                        // The call would start a run, and history's checks of
-                        // the start, or a refusal of Tokeira's own, refuse it:
-                        // the start's own error, with the update aborted
-                        // (service/history/api/multioperation/api.go:360-368
-                        // @ v1.31.0).
+                        // The call goes to the start, and history's checks of
+                        // the start, or where a run is about to start a
+                        // refusal of Tokeira's own, refuse it: the start's own
+                        // error, with the update aborted
+                        // (service/history/api/multioperation/api.go:344-353
+                        // @ v1.32.0).
                         Ok(MultiOperationError::StartRefused { message }) => {
                             Ok(ExecuteMultiOperationOutcome::Failed(
                                 MultiOperationFailure::Start(EdgeError::BadRequest(message)),
@@ -7482,6 +7472,16 @@ impl WorkflowService {
                         Ok(MultiOperationError::StartVersionRefused(error)) => Ok(
                             ExecuteMultiOperationOutcome::Failed(MultiOperationFailure::Start(
                                 crate::grpc::runtime_adapter::registry_error_to_edge(error),
+                            )),
+                        ),
+                        // A closed run deduplicated the start, so no run was
+                        // started for the update: the start's own Unavailable,
+                        // with the update aborted
+                        // (service/history/api/multioperation/api.go:354-367
+                        // @ v1.32.0).
+                        Ok(error @ MultiOperationError::StartDeduped) => Ok(
+                            ExecuteMultiOperationOutcome::Failed(MultiOperationFailure::Start(
+                                EdgeError::ServiceUnavailable(error.to_string()),
                             )),
                         ),
                         // Update leg failed: run its source through the same
@@ -9053,9 +9053,13 @@ impl WorkflowService {
                     crate::translate::UpdateWaitPolicyDto::Completed => UpdateWaitPolicy::Completed,
                 };
 
+                // `caller_identity` is the update's `Meta.identity`, which the
+                // worker receives with the header in the update's request
+                // (service/history/workflow/update/update.go:320-352, 563-591
+                // @ v1.32.0).
                 let request = RequestContext {
                     request_id: tokeira_types::RequestId(self.identities().next_uuid().to_string()),
-                    caller_identity: None,
+                    caller_identity: req.identity,
                     principal: ctx.event_principal(),
                     received_at: self.clock().now(),
                 };
@@ -9067,6 +9071,7 @@ impl WorkflowService {
                         update_id,
                         req.update_name,
                         req.input,
+                        req.header,
                         request,
                         req.timeout,
                         wait_policy,
@@ -11050,12 +11055,13 @@ mod tests {
         poller_registry::PollerRegistry,
         routing::LocalOnlyRouter,
         translate::{
-            ActivityOptions, PollWorkflowTaskQueueRequest, Priority,
-            RespondWorkflowTaskCompletedRequest, SignalWorkflowExecutionRequest,
-            SystemCapabilities, UpdateActivityOptionsRequest, UpdateWaitPolicyDto,
-            UpdateWorkflowExecutionRequest,
+            ActivityOptions, ExecuteMultiOperationOutcome, ExecuteMultiOperationRequest,
+            PollWorkflowTaskQueueRequest, Priority, RespondWorkflowTaskCompletedRequest,
+            SignalWorkflowExecutionRequest, SystemCapabilities, UpdateActivityOptionsRequest,
+            UpdateWaitPolicyDto, UpdateWorkflowExecutionRequest,
         },
     };
+    use prost::Message as _;
     use tokeira_auth::{AuthError, ClaimMapper, Claims, DefaultAuthorizer, WorkerScope};
 
     #[test]
@@ -11976,6 +11982,7 @@ mod tests {
                 "not-sent".into(),
                 "handler".into(),
                 Payloads::default(),
+                None,
                 RequestContext {
                     request_id: RequestId("admit-not-sent".into()),
                     ..RequestContext::unattributed(first.scheduled_time)
@@ -12424,6 +12431,7 @@ mod tests {
                 "already-sent".into(),
                 "handler".into(),
                 Payloads::default(),
+                None,
                 RequestContext {
                     request_id: RequestId("admit-already-sent".into()),
                     ..RequestContext::unattributed(OffsetDateTime::now_utc())
@@ -12482,6 +12490,7 @@ mod tests {
                 "new-admission".into(),
                 "handler".into(),
                 Payloads::default(),
+                None,
                 RequestContext {
                     request_id: RequestId("admit-new-admission".into()),
                     ..RequestContext::unattributed(OffsetDateTime::now_utc())
@@ -12548,6 +12557,7 @@ mod tests {
                 "update".into(),
                 "handler".into(),
                 Payloads::default(),
+                None,
                 RequestContext::unattributed(OffsetDateTime::now_utc()),
                 Duration::seconds(1),
                 UpdateWaitPolicy::Admitted,
@@ -13760,6 +13770,8 @@ mod tests {
                 data: b"input".to_vec(),
                 external_payloads: Vec::new(),
             }]),
+            header: None,
+            identity: None,
             wait_policy,
             timeout: std::time::Duration::from_millis(20),
             request_bytes: 0,
@@ -14173,6 +14185,7 @@ mod tests {
                 "update-1".to_string(),
                 "update-handler".to_string(),
                 Payloads::default(),
+                None,
                 RequestContext {
                     request_id: RequestId("update-1".to_string()),
                     caller_identity: None,
@@ -14226,6 +14239,143 @@ mod tests {
             crate::translate::UpdateLifecycleStageDto::Admitted
         );
         assert!(response.outcome.is_none());
+        Ok(())
+    }
+
+    // The worker's update request carries the update's input header and the
+    // caller's identity as sent, through UpdateWorkflowExecution and through
+    // Update-with-Start (`Update.Admit` and `Update.Send`,
+    // service/history/workflow/update/update.go:320-352, 563-591 @ v1.32.0).
+    #[tokio::test]
+    async fn the_workers_update_request_carries_the_header_and_identity_as_sent() -> Result<()> {
+        let (service, _runtime, _namespace_id, workflow_id, run_id) = update_test_service().await?;
+        let header = tokeira_types::Headers(BTreeMap::from([(
+            "trace".to_string(),
+            Payload {
+                data: b"span".to_vec(),
+                metadata: BTreeMap::from([("encoding".to_string(), "binary/plain".to_string())]),
+                external_payloads: Vec::new(),
+            },
+        )]));
+        let mut update = update_request(
+            &workflow_id,
+            Some(run_id),
+            UpdateWaitPolicyDto::Unspecified,
+            "plain-update",
+        );
+        update.header = Some(header.clone());
+        update.identity = Some("client-a".to_string());
+        service
+            .update_workflow_execution(&HeaderMap::new(), update)
+            .await?;
+
+        let started_workflow = WorkflowId("update-with-start-request".to_string());
+        let mut update = update_request(
+            &started_workflow,
+            None,
+            UpdateWaitPolicyDto::Unspecified,
+            "update-with-start",
+        );
+        update.header = Some(header.clone());
+        update.identity = Some("client-b".to_string());
+        let outcome = service
+            .execute_multi_operation(
+                &HeaderMap::new(),
+                ExecuteMultiOperationRequest {
+                    namespace: "default".to_string(),
+                    start: start_request_for(
+                        &started_workflow,
+                        tokeira_kernel::WorkflowIdConflictPolicy::Fail,
+                        "update-with-start-request",
+                    ),
+                    update,
+                    start_new_run_refusal: None,
+                    start_own_refusal: None,
+                },
+            )
+            .await?;
+        let ExecuteMultiOperationOutcome::Completed(response) = outcome else {
+            panic!("the start and its update are taken: {outcome:?}");
+        };
+        assert!(response.started);
+
+        let mut sent = BTreeMap::new();
+        for _ in 0..2 {
+            let task = service
+                .poll_workflow_task_queue(
+                    &HeaderMap::new(),
+                    PollWorkflowTaskQueueRequest {
+                        namespace: "default".to_owned(),
+                        task_queue: "queue-a".to_owned(),
+                        task_queue_present: true,
+                        normal_task_queue: None,
+                        is_sticky: false,
+                        worker_identity: "worker-a".to_owned(),
+                        worker_instance_key: "worker-instance-a".to_owned(),
+                        worker_control_task_queue: "worker-control-a".to_owned(),
+                        scoped_versioned: false,
+                        versioning_metadata_present: false,
+                        deployment: None,
+                        build_id: None,
+                        sticky_run: None,
+                        timeout: std::time::Duration::from_secs(1),
+                        caller_deadline: Some(
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                        ),
+                        sticky_ttl: std::time::Duration::from_secs(10),
+                    },
+                )
+                .await?
+                .expect("a workflow task");
+            for message in task.messages {
+                let body = prost_types::Any::decode(message.body.as_slice())?;
+                assert_eq!(
+                    body.type_url,
+                    "type.googleapis.com/temporal.api.update.v1.Request"
+                );
+                let request = tokeira_proto::public::temporal::api::update::v1::Request::decode(
+                    body.value.as_slice(),
+                )?;
+                sent.insert(message.protocol_instance_id, request);
+            }
+        }
+        let expected = |update_id: &str, identity: &str| {
+            tokeira_proto::public::temporal::api::update::v1::Request {
+                request_id: String::new(),
+                completion_callbacks: Vec::new(),
+                links: Vec::new(),
+                meta: Some(tokeira_proto::public::temporal::api::update::v1::Meta {
+                    update_id: update_id.to_string(),
+                    identity: identity.to_string(),
+                }),
+                input: Some(tokeira_proto::public::temporal::api::update::v1::Input {
+                    header: Some(tokeira_proto::conversions::common::headers_from_domain(
+                        &header,
+                    )),
+                    name: "update-handler".to_string(),
+                    args: Some(tokeira_proto::conversions::common::payloads_from_domain(
+                        &Payloads(vec![Payload {
+                            metadata: Default::default(),
+                            data: b"input".to_vec(),
+                            external_payloads: Vec::new(),
+                        }]),
+                    )),
+                }),
+            }
+        };
+        assert_eq!(
+            sent,
+            BTreeMap::from([
+                (
+                    "plain-update".to_string(),
+                    expected("plain-update", "client-a")
+                ),
+                (
+                    "update-with-start".to_string(),
+                    expected("update-with-start", "client-b")
+                ),
+            ])
+        );
         Ok(())
     }
 

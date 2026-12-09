@@ -89,6 +89,25 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     `TestUpdateWorkflowSdkSuite` (minus the D5 leaf), `TestNilSearchAttributeSuite`,
     and the D6 leaves of `TestLinksTestSuite` clean three times; Ledger rows updated.
     - _Requirements: 18.4_
+  - [x] 1.20 Update-with-start returns only a completed update and refuses in order
+    - The ladder returns an update's stored outcome only where the run recorded its
+      completion, and uses any other known update only on a running run, so a
+      closed run's call goes to the start. Every call that goes to the start checks
+      the start, its pinned version, the in-flight payload limit and the callbacks
+      refusal before the ID policies; a closed run that records the start's request
+      id answers `MultiOperationError::StartDeduped`, which the edge returns as the
+      start leg's `UNAVAILABLE`.
+    - _Requirements: 3.7, 3.8, 3.9, 3.10, 7.4_
+  - [x] 1.21 Header and identity on the worker's update request
+    - The edge keeps the update's header and `Meta.identity` on both update paths,
+      the registry keeps them with the update, and `update_message` builds every
+      worker message from the registry's transport.
+    - _Requirements: 19.1, 19.2_
+  - [x] 1.22 Property tests: Property 21, Property 22, Property 23
+    - Tags: `… Property 21: a closed run answers only an update it completed`,
+      `… Property 22: refusal order where a call goes to the start`,
+      `… Property 23: the worker's update request carries the header and identity as sent`
+    - _Requirements: 3.7–3.10, 7.4, 19.1, 19.2_
 
 - [x] 2. Phase B — workflow pause gate and validation order
   - [x] 2.1 Gate and validation order
@@ -179,6 +198,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "1.11": ["1.9"], "1.12": ["1.10", "1.11"], "1.13": [], "1.14": ["1.13"],
   "1.15": [], "1.16": [], "1.17": [], "1.18": ["1.15", "1.16", "1.17"],
   "1.19": ["1.3", "1.5", "1.8", "1.12", "1.14", "1.18"],
+  "1.20": ["1.7", "1.15"], "1.21": [], "1.22": ["1.20", "1.21"],
   "2.1": ["1.19"], "2.2": ["2.1"],
   "3.1": ["1.19"], "3.2": ["3.1"], "3.3": ["5.3"], "3.4": ["3.3"], "3.5": [], "3.6": ["3.5"],
   "3.7": ["1.19"], "3.8": ["3.7"], "3.9": ["3.2", "3.4", "3.6", "3.8"],
@@ -372,12 +392,6 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   checks that every update limit, in flight, total and payload, comes before the
   callback refusal (`service/history/workflow/update/registry.go:226-236, 391-453
   @ v1.32.0`).
-- The update-with-start comment in `execute_multi_operation_once` describes what the
-  runtime does for a known update that has not completed on a closed run: it waits on
-  that run, where `1.31.0` and `1.32.0` start a new run and apply the update to it
-  (`service/history/api/multioperation/api.go:193-205, 225-232 @ v1.32.0`). The
-  divergence is the same on the `1.31.0` baseline, which owns it. The callback refusal
-  matches on both paths.
 - Citations. Requirements 1.1 and 1.8, the contract table and A3 cite the new-start
   response at `startworkflow/api.go:226-232` beside the terminate-then-start response
   at `:543-549`, and the contract table names `:817` as `generateResponse`'s non-eager
@@ -391,3 +405,55 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
 - In the umbrella spec, workflow-task-failed cause 39 is a `No-op` row, never emitted
   while pause is off, and the pin, trailer-check and checkpoint lines name the pins at
   `pinned.rs:18, 20, 26` and the `bumpTrailer` check of the Dagger `ci` module.
+
+### Update-with-start legs and the worker's update request — 2026-12-09
+
+- Tasks 1.20–1.22 are complete. `1.32.0` returns a stored update outcome only from the
+  update's completion: `GetUpdateOutcome` fails for an update the run admitted or
+  accepted and never completed, and the rungs that use an existing run (the start's
+  own request id, a known update, `USE_EXISTING`) apply only while it is running
+  (`service/history/api/multioperation/api.go:183-233`;
+  `service/history/workflow/mutable_state_impl.go:1535-1560 @ v1.32.0`). The runtime
+  answered a closed run's accepted, never completed update from that run; that call
+  now goes to the start, as Requirement 3.8 and A3 state.
+- Every call that goes to the start meets one order. The starter's `prepare` checks
+  the start and its pinned version; `prepareNewWorkflow` builds the new run, whose
+  lease callback applies the update to it, so the update's limits (of which only the
+  in-flight payload limit can refuse, against the request alone) and its request
+  checks, the callbacks refusal among them, come next; only then does the start meet
+  an existing run, where `handleConflict` deduplicates the start or applies the ID
+  policies (`service/history/api/startworkflow/api.go:119-160, 182-221, 254-271,
+  324-382`; `multioperation/api.go:235-283`;
+  `service/history/workflow/update/registry.go:226-236, 415-436`;
+  `service/history/workflow/update/update.go:320-334 @ v1.32.0`). The runtime makes
+  these checks in that order on every such call, a closed run's included, and keeps
+  Tokeira's own refusal after the ID policies, where a run is about to start.
+  Requirement 3.9 states the order, and Requirement 7.4 and A6 place the callbacks
+  refusal in it.
+- A closed run that records the start's request id deduplicates the start, and
+  `startAndUpdateWorkflow` answers any outcome but `StartNew` with the start leg's
+  `UNAVAILABLE` `"Workflow was not started: StartDeduped"`, the update aborted; the
+  frontend sets the top-level message (`multioperation/api.go:27, 354-367`;
+  `startworkflow/api.go:338-359, 887-900`;
+  `service/frontend/workflow_handler.go:788-796 @ v1.32.0`). The runtime answers
+  `MultiOperationError::StartDeduped` there in place of applying the update to the
+  closed run, and the edge maps it to that status (Requirement 3.10).
+- The worker's update request carries the update's header and the caller's identity
+  (task 1.21, Requirement 19). `Update.Admit` keeps the admitted request whole and
+  `Update.Send` sends it as the message body, and the frontend passes both values
+  through untouched (`service/history/workflow/update/update.go:320-352, 563-591`;
+  `service/frontend/workflow_handler.go:5428-5479 @ v1.32.0`). The edge keeps them on
+  the update request of both update paths, the registry keeps them with the update,
+  and `update_message` builds every worker message. The request's `request_id`,
+  callbacks and links reach the worker empty, and the update's history events are as
+  Requirement 7.5 states.
+- Property 21 and Property 22 run 100 cases each in
+  `crates/tokeira-runtime/tests/runtime_update_refusals.rs`, and Property 23 runs 100
+  cases over three update paths in `crates/tokeira-runtime/tests/runtime_update.rs`
+  and 128 cases in `crates/tokeira-edge/src/grpc/fidelity_properties.rs`. Example
+  tests pair each refusal with the next over the start paths, answer a closed run
+  that accepted and never completed the update, check the `StartDeduped` status over
+  gRPC, and decode the worker's request after both edge update paths.
+- Requirement 6.5 and A5 cite `isNilPayload` at its `v1.32.0` lines
+  (`common/payload/payload.go:90-95`). The `api-conformance-multi-operation`
+  Requirement 1.6 states the same update-with-start contract.

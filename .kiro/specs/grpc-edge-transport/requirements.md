@@ -19,7 +19,7 @@ Requirements 1–8 cover the initial gRPC transport milestone: workflow task pol
 - **Server_Builder**: The bootstrap component in `tokeirad` that constructs the tonic `Server`, registers service implementations, and binds to a configurable address.
 - **WorkflowRuntimeApi**: The async trait in `tokeira_edge::workflow_service` that abstracts the runtime behind the edge service layer. The `RuntimeAdapter` in `tokeira-edge::grpc::runtime_adapter` implements this trait by delegating to `TokeiraRuntime`.
 - **ActivityTaskToken**: An opaque token encoding `run_key`, `activity_id`, `schedule_event_id`, `attempt`, and `shard_epoch`, serialized as bytes in the proto response and deserialized from bytes in completion/failure/heartbeat requests.
-- **LongPollGate**: The concurrency limiter that bounds the number of simultaneous long-poll requests (workflow task polls and activity task polls) to prevent resource exhaustion.
+- **LongPollGate**: The edge's count of open task polls (workflow, activity and Nexus together), kept only when the operator sets the emergency poll cap (`emergency.cap_poll_admission`). Over the cap a task poll is refused at once; without a cap every task poll is admitted.
 
 ## Requirements
 

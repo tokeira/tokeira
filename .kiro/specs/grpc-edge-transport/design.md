@@ -88,13 +88,13 @@ This boundary is already reflected in the existing codebase: `tokeira-edge/src/l
 
 The gRPC transport must preserve these invariants for poll traffic:
 
-1. **No durable state allocation**: A waiting poll should not allocate durable state. The `LongPollGate` semaphore and the in-memory `InMemoryBroker` waiter are the only resources consumed.
+1. **No durable state allocation**: A waiting poll should not allocate durable state. The `LongPollPermit` (a place under the emergency poll cap, when one is set) and the in-memory `InMemoryBroker` waiter are the only resources consumed.
 2. **No DSQL session pinning**: A waiting poll should not pin a DSQL session. Poll waiters live entirely in the edge/broker memory layer.
 3. **Client-disconnect cancellability**: A waiting poll should be cancellable by client disconnect. When tonic detects a dropped connection, the poll future is dropped, releasing the `LongPollPermit`.
 4. **No refusal for load**: A parked poll holds a stream and a waiter, so the number open says little about load, and a refused poll leaves tasks unclaimed. The `LongPollGate` refuses only over the operator's emergency poll cap, at once, with `EdgeError::TooManyLongPolls` → `RESOURCE_EXHAUSTED` (`CONCURRENT_LIMIT`, `NAMESPACE`). Load is handled by refusing new starts ([load-driven-admission](../load-driven-admission/requirements.md)).
 5. **Blast-radius isolation**: A runtime/broker stall should not collapse the entire public API fleet. Because `api` and `poll` traffic have separate pressure profiles, the role separation (even within a single process) ensures that poll backpressure does not starve `api` request handling.
 
-These invariants inform how `WorkflowServiceGrpc` handles `poll_workflow_task_queue` differently from other RPCs — it acquires a `LongPollPermit` before entering the broker wait, and the permit is released on drop (timeout, task delivery, or client disconnect).
+These invariants inform how `WorkflowServiceGrpc` handles task polls differently from other RPCs — each takes a `LongPollPermit` from `LongPollGate::try_acquire` before entering the broker wait, and the permit is released on drop (timeout, task delivery, or client disconnect).
 
 ## Architecture
 
@@ -411,7 +411,7 @@ async fn main() -> Result<()> {
     let runtime_adapter = Arc::new(RuntimeAdapter::new(runtime));
     let resolver = Arc::new(StoreExecutionResolver::new(store.clone()));
     let visibility = Arc::new(EmptyVisibilityApi);
-    let long_polls = LongPollGate::new(LongPollConfig::default());
+    let long_polls = LongPollGate::new(None); // no emergency poll cap
 
     let wf_service = WorkflowService::new(
         runtime_adapter, resolver, visibility,
@@ -482,8 +482,7 @@ The translation layer maps between proto wire types and the existing edge DTOs d
 | `NamespaceNotFound` | `NOT_FOUND` | Requested namespace does not exist |
 | `WorkflowNotFound` | `NOT_FOUND` | Requested workflow does not exist |
 | `NamespaceDeleted` | `FAILED_PRECONDITION` | Namespace exists but is soft-deleted |
-| `TooManyLongPolls` | `RESOURCE_EXHAUSTED` | Semaphore full, SDK should back off |
-| `LongPollAdmissionTimeout` | `DEADLINE_EXCEEDED` | Timed out waiting for admission |
+| `TooManyLongPolls` | `RESOURCE_EXHAUSTED` (`CONCURRENT_LIMIT`, `NAMESPACE`) | Over the operator's emergency poll cap, SDK should back off |
 | `RemoteRouteUnsupported` | `UNAVAILABLE` | Routing target not reachable |
 | `Internal` | `INTERNAL` | Unexpected server error |
 
@@ -559,21 +558,20 @@ EdgeError::Unauthorized  → Status::unauthenticated(msg)
 EdgeError::Forbidden     → Status::permission_denied(msg)
 EdgeError::*NotFound     → Status::not_found(msg)
 EdgeError::*Deleted      → Status::failed_precondition(msg)
-EdgeError::TooManyLongPolls → Status::resource_exhausted(msg)
-EdgeError::LongPollAdmissionTimeout → Status::deadline_exceeded(msg)
+EdgeError::TooManyLongPolls → resource_exhausted_status(ConcurrentLimit, Namespace, msg)
 EdgeError::Internal      → Status::internal(msg)
 anyhow::Error (unexpected) → Status::internal("internal error")
 ```
 
 ### Long-Poll Error Behavior
 
-Long-poll handling is governed by the poll invariants defined in the Edge Boundary Philosophy section. The key design consequence: `poll_workflow_task_queue` is the only RPC that acquires a `LongPollPermit`, and the permit is released on drop — whether the poll completes with a task, times out, or the client disconnects. This ensures invariants 1–3 (no durable state, no DSQL session, client-disconnect cancellability) are structurally enforced.
+Long-poll handling is governed by the poll invariants defined in the Edge Boundary Philosophy section. The key design consequence: the task polls (workflow, activity and Nexus) are the only RPCs that take a `LongPollPermit`, and the permit is released on drop — whether the poll completes with a task, times out, or the client disconnects. This ensures invariants 1–3 (no durable state, no DSQL session, client-disconnect cancellability) are structurally enforced.
 
 When `PollWorkflowTaskQueue` times out without a task, this is NOT an error. The adapter returns a default empty `PollWorkflowTaskQueueResponse` (all fields at zero/empty values). This matches Temporal SDK expectations where an empty poll response triggers the SDK to re-poll.
 
-When the `LongPollGate` semaphore is exhausted, the edge service returns `EdgeError::TooManyLongPolls`, which the adapter maps to `RESOURCE_EXHAUSTED`. SDKs should interpret this as a backoff signal. This implements invariant 4 (visible backpressure). The `LongPollGate::available_permits()` method should be exported as a metric so operators can observe poll pressure and trigger scaling decisions for the poll role.
+Over the operator's emergency poll cap (`emergency.cap_poll_admission`), `LongPollGate::try_acquire` fails at once with `EdgeError::TooManyLongPolls`, which the adapter maps to `RESOURCE_EXHAUSTED` with cause `CONCURRENT_LIMIT` and scope `NAMESPACE`. SDKs should interpret this as a backoff signal. Without the cap no task poll is refused, which is invariant 4: load is handled by refusing new starts, not polls ([load-driven-admission](../load-driven-admission/requirements.md)).
 
-Invariant 5 (blast-radius isolation) is addressed by the api/poll role separation. Even in Shape A (single process), the `LongPollGate` bounds poll concurrency independently of api request handling. In Shape B, poll overload on the poll fleet cannot affect the api fleet at all.
+Invariant 5 (blast-radius isolation) is addressed by the api/poll role separation. Even in Shape A (single process), a parked poll holds no durable state and no DSQL session (invariants 1 and 2), and the emergency poll cap, when the operator sets one, bounds poll concurrency independently of api request handling. In Shape B, poll overload on the poll fleet cannot affect the api fleet at all.
 
 ### Command Translation Errors
 
@@ -662,7 +660,7 @@ The new endpoints fall into the existing api/poll traffic classes:
 | `QueryWorkflow` | **api** | Dispatched to worker, bounded timeout |
 | `UpdateWorkflowExecution` | **api** | May wait for completion, bounded timeout |
 
-`PollActivityTaskQueue` shares the `LongPollGate` with `PollWorkflowTaskQueue`. Both poll types compete for the same semaphore, which is the correct behavior: the gate limits total open poll connections regardless of task kind, preserving the blast-radius isolation invariant.
+`PollActivityTaskQueue` shares the `LongPollGate` with `PollWorkflowTaskQueue` and `PollNexusTaskQueue`. Under the emergency poll cap every task poll kind counts against the same places, which is the correct behavior: the cap bounds total open poll connections regardless of task kind, preserving the blast-radius isolation invariant.
 
 ## Architecture (Extended)
 
@@ -909,7 +907,7 @@ impl WorkflowService {
             Action::PollActivityTaskQueue, true,
         ).await?;
         ensure_local(self.router.route_task_queue(&req.namespace, &req.task_queue).await?)?;
-        let _permit = self.long_polls.acquire().await?;
+        let _permit = self.long_polls.try_acquire()?;
         let internal = to_internal::poll_activity_request(req);
         let started = self.runtime
             .poll_activity_task(internal.queue, internal.worker_identity, internal.timeout)
@@ -1792,7 +1790,7 @@ fields map to `ProtoConversionError::InvalidArgument` and gRPC
 
 ### Long-Poll Gate Exhaustion
 
-`PollActivityTaskQueue` shares the `LongPollGate` with `PollWorkflowTaskQueue`. When the gate is exhausted, the edge returns `EdgeError::TooManyLongPolls` → `Status::resource_exhausted`. Both poll types compete for the same semaphore, which correctly bounds total open poll connections.
+`PollActivityTaskQueue` shares the `LongPollGate` with `PollWorkflowTaskQueue`. Over the emergency poll cap, the edge returns `EdgeError::TooManyLongPolls` → `RESOURCE_EXHAUSTED` (`CONCURRENT_LIMIT`, `NAMESPACE`) at once. Both poll types count against the same cap, which bounds total open poll connections.
 
 
 ## Testing Strategy (Extended)
@@ -1834,7 +1832,7 @@ Unit tests complement property tests by covering specific examples and edge case
 - **Matched task start budget**: Verify that a task whose start outlasts the poll's wait still starts, and that a start never runs past the caller's deadline.
 - **Default query timeout**: Verify that the adapter applies 10s timeout default for queries.
 - **Default update timeout**: Verify that the adapter applies 30s timeout default for updates.
-- **Activity poll shares LongPollGate**: Verify that activity polls and workflow polls compete for the same semaphore by exhausting the gate with workflow polls and verifying activity polls are rejected with `RESOURCE_EXHAUSTED`.
+- **Activity poll shares LongPollGate**: Verify that activity polls and workflow polls count against the same emergency poll cap by filling the cap with workflow polls and verifying activity polls are refused with `RESOURCE_EXHAUSTED`.
 
 ### Integration Tests (Extended)
 

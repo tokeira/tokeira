@@ -36,8 +36,8 @@ more than 22,000 operations were waiting for one (see *Evidence*).
 This spec makes six changes:
 
 1. **The engine plans on nine tenths of each cluster quota.** That is 9,000 connections, 90 new connections a
-   second and a burst of 900 by default. The last tenth is left for clients the engine cannot see, such as
-   schema tools, consoles and `psql`.
+   second and a burst of 900 by default. The last tenth covers connections the ledger does not book, such as
+   those `tkr schema` opens, and the ledger's own error.
 2. **A node holds its share of the cluster.**
    - A node that is the cluster's only engine holds the whole budget: about 9,000 connections.
    - A node in a fleet holds the share its placement controller gives it.
@@ -444,10 +444,15 @@ or stalled by refusals.
   fallback, adds up across nodes: a hundred nodes at 10 a second can ask for 1,000 a second. While the
   ledger is out of reach, a node keeps to its share, and the shares add up to the budget. A share cannot
   borrow what other nodes are not using, so refills are slower while the ledger is away.
-- **Why a tenth is held back.** The engine cannot see every client of the cluster: schema tools, consoles,
-  `psql`, and an engine process that connects to check the owner claim before it learns that another holds
-  it. The reserve leaves them room, and it absorbs the difference between the documented quotas and what DSQL
-  enforces.
+- **Why a tenth is held back.** Some connections to the cluster are never booked from the ledger:
+  - `tkr schema setup` and `tkr schema status` each open an admin connection of their own;
+  - a second embedded engine started against the same cluster connects to check the `embedded-owner` claim
+    before it learns that another process holds it, and its ledger is its own;
+  - a person may open a SQL session of their own.
+
+  The ledger also errs a little. Its admissions follow each node's own clock, so nodes whose clocks differ
+  can together admit slightly more than the rate. A node whose record lapses while it is stalled, rather than
+  stopped, still holds its connections. The reserve absorbs both.
 - **Why a refusal pauses everyone.** A refusal means the cluster's rate or count is spent, whichever node
   hears it. If each node backs off on its own, the others keep asking, and the storm lasts longer. A refused
   connection may itself cost DSQL a token; this spec assumes it does (see the open questions). Reopening the

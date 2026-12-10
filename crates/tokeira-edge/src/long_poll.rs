@@ -15,7 +15,7 @@
 //!
 //! Each task poll's wait cap is cut by a random amount, so polls that began together
 //! do not all end, and reconnect, together (`jittered_task_poll_timeout`). The gate
-//! draws the cut once per poll ([`LongPollGate::task_poll_timeout`]), and a test pins
+//! draws the cut once per poll (`LongPollGate::task_poll_timeout`), and a test pins
 //! the draw ([`LongPollGate::with_pinned_poll_jitter`]).
 
 use std::{num::NonZeroU32, sync::Arc, time::Duration};

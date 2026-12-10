@@ -375,7 +375,7 @@ Wire the existing `tokeira-edge` service layer and `tokeira-proto` generated bin
 - [x] 33. Answer a call past its deadline with a deadline error
   - [x] 33.1 End a Temporal service call whose `grpc-timeout` has passed with `DEADLINE_EXCEEDED` "context deadline exceeded"
     - Add `grpc::deadline::CallDeadlineLayer` as the outermost layer of the engine's plain, TLS and embedded gRPC servers.
-    - DONE 2026-12-10. `grpc::deadline::tests` pins the status and message, that an answer in time passes unchanged, which calls the layer leaves alone, and the `grpc-timeout` reading over any value.
+    - DONE 2026-12-10. `grpc::deadline::tests` pins the status and message, that an answer in time passes unchanged, which calls the layer leaves alone, and the `grpc-timeout` reading over any value. `a_call_past_its_deadline_is_answered_deadline_exceeded_on_the_wire` sends a call over a bare HTTP/2 connection to a listener and reads the status the server answers.
     - _Requirements: 13.1, 13.2, 13.3_
 
 ## Notes

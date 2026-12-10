@@ -621,7 +621,6 @@ fn expected_code(err: &EdgeError) -> Code {
         EdgeError::NamespaceInvalidState { .. } => Code::FailedPrecondition,
         EdgeError::NamespaceAlreadyExists(_) => Code::AlreadyExists,
         EdgeError::TooManyLongPolls => Code::ResourceExhausted,
-        EdgeError::LongPollAdmissionTimeout => Code::DeadlineExceeded,
         EdgeError::RemoteRouteUnsupported { .. } => Code::Unavailable,
         EdgeError::ServiceUnavailable(_) => Code::Unavailable,
         EdgeError::NotShardOwner { .. } => Code::Aborted,
@@ -1493,7 +1492,6 @@ fn arb_edge_error() -> impl Strategy<Value = EdgeError> {
             }
         }),
         any::<bool>().prop_map(|_| EdgeError::TooManyLongPolls),
-        any::<bool>().prop_map(|_| EdgeError::LongPollAdmissionTimeout),
         arb_small_string().prop_map(|target| EdgeError::RemoteRouteUnsupported { target }),
         arb_small_string().prop_map(EdgeError::Internal),
     ]

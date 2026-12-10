@@ -10,8 +10,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use tokeira_edge::{
     EdgeInterceptors, EmptyVisibilityApi, InMemoryNamespaceCache, InMemoryOperatorApi,
-    LocalOnlyRouter, LongPollConfig, LongPollGate, NamespaceCache, PendingQueryStore,
-    PollerRegistry, ResolvedNamespace, WorkflowExecutionDescription, WorkflowService,
+    LocalOnlyRouter, LongPollGate, NamespaceCache, PendingQueryStore, PollerRegistry,
+    ResolvedNamespace, WorkflowExecutionDescription, WorkflowService,
     grpc::workflow_service::WorkflowServiceGrpc, workflow_service::ExecutionResolver,
 };
 use tokeira_kernel::LoadedRun;
@@ -343,7 +343,7 @@ async fn build_service_with_deployments(
     let workflow_broker = runtime.broker();
     let runtime_adapter = Arc::new(RuntimeAdapter::new(runtime));
     let resolver = Arc::new(StoreExecutionResolver::new(store.clone(), ns_id));
-    let long_polls = LongPollGate::new(LongPollConfig::default());
+    let long_polls = LongPollGate::new(None);
 
     WorkflowService::new(
         runtime_adapter.clone(),

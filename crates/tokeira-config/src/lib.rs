@@ -1522,6 +1522,14 @@ impl TokeiraConfig {
                 message: "must be positive".to_string(),
             });
         }
+        // A cap of 0 would refuse every task poll, so no worker could claim a task. The
+        // field is optional: leave it unset for no cap.
+        if self.emergency.cap_poll_admission == Some(0) {
+            errors.push(ValidationError::Field {
+                field: "emergency.cap_poll_admission".to_string(),
+                message: "must be positive; leave it unset for no cap".to_string(),
+            });
+        }
 
         if errors.is_empty() {
             Ok(())
@@ -2216,6 +2224,23 @@ mod tests {
         let encoded = config.to_toml().unwrap();
         let decoded: TokeiraConfig = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded, config);
+    }
+
+    #[test]
+    fn a_poll_admission_cap_of_zero_is_refused() {
+        let mut config = TokeiraConfig::default();
+        config.emergency.cap_poll_admission = Some(0);
+        let ConfigError::Validation(errors) = config.validate().unwrap_err() else {
+            panic!("a cap of 0 is a validation error");
+        };
+        assert!(errors.iter().any(|error| match error {
+            ValidationError::Field { field, .. } => field == "emergency.cap_poll_admission",
+        }));
+
+        config.emergency.cap_poll_admission = Some(1);
+        config.validate().expect("a cap of 1 is valid");
+        config.emergency.cap_poll_admission = None;
+        config.validate().expect("no cap is valid");
     }
 
     #[test]

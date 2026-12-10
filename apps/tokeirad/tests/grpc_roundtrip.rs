@@ -16,9 +16,9 @@ use tonic_reflection::pb::v1alpha::{
 };
 
 use tokeira_edge::{
-    EdgeInterceptors, InMemoryNamespaceCache, InMemoryOperatorApi, LocalOnlyRouter, LongPollConfig,
-    LongPollGate, NamespaceCache, OperatorService, PendingQueryStore, PollerRegistry,
-    ResolvedNamespace, WorkflowExecutionDescription, WorkflowService,
+    EdgeInterceptors, InMemoryNamespaceCache, InMemoryOperatorApi, LocalOnlyRouter, LongPollGate,
+    NamespaceCache, OperatorService, PendingQueryStore, PollerRegistry, ResolvedNamespace,
+    WorkflowExecutionDescription, WorkflowService,
     grpc::{
         operator_service::OperatorServiceGrpc, runtime_adapter::RuntimeAdapter,
         workflow_service::WorkflowServiceGrpc,
@@ -886,7 +886,7 @@ async fn spawn_test_server() -> Result<(
         PendingQueryStore::default(),
         buffered_queries,
         workflow_broker,
-        LongPollGate::new(LongPollConfig::default()),
+        LongPollGate::new(None),
         Arc::new(LocalOnlyRouter),
     );
     let operator_service = OperatorService::new(operator_api, interceptors);

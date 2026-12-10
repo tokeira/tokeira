@@ -113,3 +113,11 @@ Waves (each wave's tasks may proceed once prior waves complete):
   - Verify existing and newly armed deadlines with a one-hour interval, close
     deadlines, failure isolation, bounded planning and due-only selection.
   - _Requirements: 1.3, 9.2._
+
+- [x] 9. Evaluate due timers concurrently
+  - Start a pass's evaluations in deadline order and run up to 32 at once inside the
+    sweeper's task; re-arm each execution after its own evaluation.
+  - Verify that due evaluations overlap, that each execution is re-armed to its own
+    next deadline, and that a pass never exceeds the bound yet evaluates every due
+    execution.
+  - _Requirements: 1.3._

@@ -55,6 +55,12 @@ dispatch queue are re-derivable from node state.
     Every `arm_timer` notifies the shared `DeadlineWake` for an earlier deadline,
     including commits, re-arms and rebuilds. Planning walks the map under its lock;
     selection copies only due, unattempted executions, sorted by deadline and key.
+    A pass starts evaluations in that order and runs up to 32 at once, polled
+    inside the sweeper's own task so the runtime's shutdown boundary still joins
+    them; each execution is re-armed after its own evaluation. The selection holds
+    an execution once and passes do not overlap, so one execution is never
+    evaluated twice at once. v1.31.0 runs due timer tasks on 512 workers; the bound
+    is lower because each evaluation holds a storage connection across its commit.
     A failed evaluation remains armed but is suppressed until the full pass.
     Logical timestamps come from the engine's clock and convert without overflow;
     Tokio supplies the wait. The evaluator and its re-arming semantics stay intact.

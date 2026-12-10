@@ -293,8 +293,10 @@ callback header name in the caller's case. The kernel never reads inside them.
   when the update id is in `history_admitted_updates`, the set of updates a
   `WorkflowExecutionUpdateAdmitted` event of the run carries (Req 20.2), and refuses
   an acceptance without a request for any other update as not found (Req 20.11), so
-  an accepted event lacks a request only after an admitted event that has it. The
-  handler name is kept beside the request because the pending update and the
+  an accepted event lacks a request only after an admitted event that has it. For an
+  update whose admission the run holds, that refusal makes no total-limit check, where
+  `1.32.0`'s `TryResurrect` checks the total limit first and, at the limit, answers
+  its error (`update/registry.go:243-247 @ v1.32.0`). The handler name is kept beside the request because the pending update and the
   completed event name the handler when the request is absent.
 - *Completion.* `UpdateProtocolBody::Completed` carries the response's
   `meta.identity`, which the completed event records (Req 20.5). The event's update id

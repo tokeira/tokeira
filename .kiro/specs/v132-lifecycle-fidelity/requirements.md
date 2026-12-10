@@ -930,7 +930,10 @@ that replay, reset and history readers see the update that ran.
     (`service/history/workflow/update/registry.go:255-264`;
     `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:418-422
     @ v1.32.0`). An accepted event therefore lacks a request only after an admitted
-    event that has it.
+    event that has it. For an update whose admission the run holds, THE refusal SHALL
+    be not-found without a check of the total update limit, where `1.32.0`'s
+    `TryResurrect` checks that limit first and, at the limit, answers its error
+    (`service/history/workflow/update/registry.go:243-247 @ v1.32.0`).
 
 ## Iteration and Feedback Notes
 

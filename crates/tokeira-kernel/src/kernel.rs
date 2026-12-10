@@ -6939,14 +6939,21 @@ fn apply_workflow_command(
                         .as_ref()
                         .map(|request| request.update_name.clone())
                         .unwrap_or_default();
-                    // Check order mirrors v1.31.0's `handleMessage` →
-                    // `OnProtocolMessage`: (1) unknown-id resolution
-                    // (resurrect or NotFound, registry.Find/TryResurrect,
-                    // workflow_task_completed_handler.go:375-390), then
-                    // (2) the state-machine check (`checkStateSet`,
-                    // update/update.go:648-656), then (3) message validation
-                    // (`validateAcceptanceMsg`, update/validation.go:62-68).
-                    // Spec speculative-wft K5/K6 + owner amendment F5.
+                    // Check order mirrors v1.32.0's `handleMessage` →
+                    // `onAcceptanceMsg`: (1) unknown-id resolution, where
+                    // `TryResurrect` checks the total limit, then needs the
+                    // echoed request, else the message fails not-found
+                    // (workflow_task_completed_handler.go:410-422;
+                    // update/registry.go:243-247, 263-264); then (2) the
+                    // state-machine check (`checkStateSet`,
+                    // update/update.go:617-619); then (3) message validation
+                    // (`validateAcceptanceMsg`, update/update.go:620-622,
+                    // update/validation.go:72-78 @ v1.32.0). The not-found
+                    // refusal of a requestless acceptance for an update the
+                    // run admitted durably, below, sits after (2) and makes
+                    // no total-limit check: at the limit v1.32.0 answers that
+                    // limit's error for this acceptance where Tokeira answers
+                    // not-found. Spec speculative-wft K5/K6 + owner amendment F5.
                     if !builder.state.pending_updates.contains_key(&update_id)
                         && !builder.state.admitted_updates.contains(&update_id)
                     {

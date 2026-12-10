@@ -2484,8 +2484,8 @@ pub enum WorkflowCommand {
         workflow_type: String,
         task_queue: String,
     },
-    /// Carry a validated continue-as-new backoff without changing the positional
-    /// encoding of the existing command. Only wraps `ContinueAsNew`.
+    /// Carry a validated continue-as-new backoff with the `ContinueAsNew`
+    /// command it wraps, which it leaves unchanged. Only wraps `ContinueAsNew`.
     ///
     /// The close event records this requested delay verbatim; successor
     /// dispatch separately enforces the minimum interval between runs

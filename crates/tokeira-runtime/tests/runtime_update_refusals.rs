@@ -219,10 +219,11 @@ async fn request_update(
     runtime
         .update_workflow(
             execution(namespace_id),
-            UPDATE_ID.to_string(),
-            UPDATE_NAME.to_string(),
-            payloads("input"),
-            None,
+            tokeira_kernel::AdmittedUpdateRequest::new(
+                UPDATE_ID.to_string(),
+                UPDATE_NAME.to_string(),
+                payloads("input"),
+            ),
             context(request_id),
             Duration::milliseconds(50),
             UpdateWaitPolicy::Admitted,
@@ -378,9 +379,12 @@ async fn completed_update(
                 WorkflowCommand::ProtocolMessage {
                     message_id: "accept".to_string(),
                     body: UpdateProtocolBody::Accepted {
+                        accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+                            UPDATE_ID.to_string(),
+                            UPDATE_NAME.to_string(),
+                            payloads("input"),
+                        )),
                         update_id: UPDATE_ID.to_string(),
-                        update_name: UPDATE_NAME.to_string(),
-                        input: payloads("input"),
                         sequencing_event_id: 1,
                     },
                 },
@@ -390,6 +394,7 @@ async fn completed_update(
                         update_id: UPDATE_ID.to_string(),
                         result: payloads("done"),
                         failure: None,
+                        identity: String::new(),
                     },
                 },
             ],
@@ -441,7 +446,7 @@ async fn assert_message_fails_the_task(
         .filter(|event| {
             matches!(
                 &event.kind,
-                HistoryEventKind::WorkflowExecutionUpdateAccepted { update_id, .. }
+                HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 { update_id, .. }
                     if update_id == UPDATE_ID
             )
         })
@@ -476,9 +481,12 @@ async fn an_acceptance_for_a_completed_update_fails_the_task() -> Result<()> {
         task,
         "Acceptance",
         UpdateProtocolBody::Accepted {
+            accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+                UPDATE_ID.to_string(),
+                UPDATE_NAME.to_string(),
+                payloads("input"),
+            )),
             update_id: UPDATE_ID.to_string(),
-            update_name: UPDATE_NAME.to_string(),
-            input: payloads("input"),
             sequencing_event_id: 1,
         },
     )
@@ -526,6 +534,7 @@ async fn a_response_for_a_completed_update_fails_the_task() -> Result<()> {
             update_id: UPDATE_ID.to_string(),
             result: payloads("again"),
             failure: None,
+            identity: String::new(),
         },
     )
     .await
@@ -634,10 +643,11 @@ async fn assert_multi_operation_refused(
     let error = runtime
         .execute_multi_operation(
             start_request(namespace_id),
-            UPDATE_ID.to_string(),
-            UPDATE_NAME.to_string(),
-            payloads("input"),
-            None,
+            tokeira_kernel::AdmittedUpdateRequest::new(
+                UPDATE_ID.to_string(),
+                UPDATE_NAME.to_string(),
+                payloads("input"),
+            ),
             context("repeat-with-start"),
             Duration::milliseconds(50),
             UpdateWaitPolicy::Admitted,
@@ -714,10 +724,11 @@ async fn update_with_start_refuses_callbacks_before_the_start() -> Result<()> {
                     request: context("another-start"),
                     ..start_request(namespace_id)
                 },
-                "new-update".to_string(),
-                UPDATE_NAME.to_string(),
-                payloads("input"),
-                None,
+                tokeira_kernel::AdmittedUpdateRequest::new(
+                    "new-update".to_string(),
+                    UPDATE_NAME.to_string(),
+                    payloads("input"),
+                ),
                 context("update-with-start"),
                 Duration::milliseconds(50),
                 UpdateWaitPolicy::Admitted,
@@ -775,10 +786,11 @@ async fn a_closed_run_answers_a_completed_update_despite_callbacks() -> Result<(
                 run_id: Some(closed.run_id),
                 ..execution(namespace_id)
             },
-            UPDATE_ID.to_string(),
-            UPDATE_NAME.to_string(),
-            payloads("input"),
-            None,
+            tokeira_kernel::AdmittedUpdateRequest::new(
+                UPDATE_ID.to_string(),
+                UPDATE_NAME.to_string(),
+                payloads("input"),
+            ),
             context("after-close"),
             Duration::milliseconds(50),
             UpdateWaitPolicy::Completed,
@@ -811,10 +823,11 @@ async fn update_with_start_returns_an_already_completed_update_unchanged() -> Re
         let result = runtime
             .execute_multi_operation(
                 start_request(namespace_id),
-                UPDATE_ID.to_string(),
-                UPDATE_NAME.to_string(),
-                payloads("input"),
-                None,
+                tokeira_kernel::AdmittedUpdateRequest::new(
+                    UPDATE_ID.to_string(),
+                    UPDATE_NAME.to_string(),
+                    payloads("input"),
+                ),
                 context("repeat-with-start"),
                 Duration::milliseconds(50),
                 UpdateWaitPolicy::Admitted,
@@ -931,10 +944,11 @@ async fn assert_start_refusals_apply_only_to_a_new_run(
             runtime
                 .execute_multi_operation_refusing_new_run(
                     request,
-                    update_id.clone(),
-                    UPDATE_NAME.to_string(),
-                    payloads("input"),
-                    None,
+                    tokeira_kernel::AdmittedUpdateRequest::new(
+                        update_id.clone(),
+                        UPDATE_NAME.to_string(),
+                        payloads("input"),
+                    ),
                     context(&format!("request-{update_id}")),
                     Duration::milliseconds(50),
                     UpdateWaitPolicy::Admitted,
@@ -1190,10 +1204,11 @@ async fn assert_update_refused_after_the_starts_checks(
             runtime
                 .execute_multi_operation_refusing_new_run(
                     request,
-                    "new-update".to_string(),
-                    UPDATE_NAME.to_string(),
-                    payloads("input"),
-                    None,
+                    tokeira_kernel::AdmittedUpdateRequest::new(
+                        "new-update".to_string(),
+                        UPDATE_NAME.to_string(),
+                        payloads("input"),
+                    ),
                     context("update-with-start"),
                     Duration::milliseconds(50),
                     UpdateWaitPolicy::Admitted,
@@ -1454,10 +1469,11 @@ async fn update_with_start_deduplicates_a_start_its_closed_run_records() -> Resu
         let answer = runtime
             .execute_multi_operation_refusing_new_run(
                 start_request(namespace_id),
-                "new-update".to_string(),
-                UPDATE_NAME.to_string(),
-                payloads("input"),
-                None,
+                tokeira_kernel::AdmittedUpdateRequest::new(
+                    "new-update".to_string(),
+                    UPDATE_NAME.to_string(),
+                    payloads("input"),
+                ),
                 context("update-with-start"),
                 Duration::milliseconds(50),
                 UpdateWaitPolicy::Admitted,
@@ -1525,9 +1541,12 @@ async fn close_with_an_accepted_update(
             vec![WorkflowCommand::ProtocolMessage {
                 message_id: "accept".to_string(),
                 body: UpdateProtocolBody::Accepted {
+                    accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+                        UPDATE_ID.to_string(),
+                        UPDATE_NAME.to_string(),
+                        payloads("input"),
+                    )),
                     update_id: UPDATE_ID.to_string(),
-                    update_name: UPDATE_NAME.to_string(),
-                    input: payloads("input"),
                     sequencing_event_id: 1,
                 },
             }],
@@ -1577,10 +1596,11 @@ async fn update_with_start_goes_to_the_start_for_an_update_its_closed_run_never_
                 run_id: Some(closed.run_id),
                 ..execution(namespace_id)
             },
-            UPDATE_ID.to_string(),
-            UPDATE_NAME.to_string(),
-            payloads("input"),
-            None,
+            tokeira_kernel::AdmittedUpdateRequest::new(
+                UPDATE_ID.to_string(),
+                UPDATE_NAME.to_string(),
+                payloads("input"),
+            ),
             context("after-close"),
             Duration::milliseconds(50),
             UpdateWaitPolicy::Completed,
@@ -1600,10 +1620,11 @@ async fn update_with_start_goes_to_the_start_for_an_update_its_closed_run_never_
             runtime
                 .execute_multi_operation(
                     request,
-                    UPDATE_ID.to_string(),
-                    UPDATE_NAME.to_string(),
-                    payloads("input"),
-                    None,
+                    tokeira_kernel::AdmittedUpdateRequest::new(
+                        UPDATE_ID.to_string(),
+                        UPDATE_NAME.to_string(),
+                        payloads("input"),
+                    ),
                     context("update-with-start"),
                     Duration::milliseconds(50),
                     UpdateWaitPolicy::Admitted,
@@ -1822,11 +1843,7 @@ proptest! {
             let answered = answer(
                 runtime
                     .update_workflow(
-                        execution(namespace_id),
-                        update_id.to_string(),
-                        UPDATE_NAME.to_string(),
-                        payloads("input"),
-                        None,
+                        execution(namespace_id), tokeira_kernel::AdmittedUpdateRequest::new(update_id.to_string(), UPDATE_NAME.to_string(), payloads("input")),
                         context("request"),
                         Duration::milliseconds(50),
                         UpdateWaitPolicy::Admitted,
@@ -1913,11 +1930,7 @@ proptest! {
             let answered = answer(
                 runtime
                     .update_workflow(
-                        execution(namespace_id),
-                        update_id.to_string(),
-                        UPDATE_NAME.to_string(),
-                        payloads("input"),
-                        None,
+                        execution(namespace_id), tokeira_kernel::AdmittedUpdateRequest::new(update_id.to_string(), UPDATE_NAME.to_string(), payloads("input")),
                         context("request"),
                         Duration::milliseconds(50),
                         UpdateWaitPolicy::Admitted,
@@ -2044,11 +2057,7 @@ proptest! {
             };
             let result = runtime
                 .execute_multi_operation(
-                    request,
-                    UPDATE_ID.to_string(),
-                    UPDATE_NAME.to_string(),
-                    payloads("input"),
-                    None,
+                    request, tokeira_kernel::AdmittedUpdateRequest::new(UPDATE_ID.to_string(), UPDATE_NAME.to_string(), payloads("input")),
                     context("update-with-start"),
                     Duration::milliseconds(50),
                     UpdateWaitPolicy::Admitted,
@@ -2154,11 +2163,7 @@ proptest! {
             };
             let result = runtime
                 .execute_multi_operation_refusing_new_run(
-                    request,
-                    "new-update".to_string(),
-                    UPDATE_NAME.to_string(),
-                    payloads("input"),
-                    None,
+                    request, tokeira_kernel::AdmittedUpdateRequest::new("new-update".to_string(), UPDATE_NAME.to_string(), payloads("input")),
                     context("update-with-start"),
                     Duration::milliseconds(50),
                     UpdateWaitPolicy::Admitted,

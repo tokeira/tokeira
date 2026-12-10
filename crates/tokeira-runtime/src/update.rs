@@ -16,8 +16,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+pub use tokeira_kernel::AdmittedUpdateRequest;
 use tokeira_kernel::limits::{self, UpdateLimits};
-use tokeira_types::{ExecutionRef, Headers, Payload, Payloads, RunKey};
+use tokeira_types::{ExecutionRef, Payload, Payloads, RunKey};
 use tokio::sync::oneshot;
 
 /// An update limit: v1.31.0's value, which only the Temporal functional
@@ -117,32 +118,6 @@ pub enum UpdateWaitPolicy {
     Completed,
 }
 
-/// A single admitted-but-unresolved update, surfaced to the worker so it can be
-/// (re)delivered.
-///
-/// The edge drains these from the [`UpdateRegistry`] when a worker needs the set
-/// of updates still awaiting processing for a run (for example after a worker
-/// reconnects). Each carries the request's parts as the caller sent them, as
-/// v1.32.0 keeps the admitted request whole (`Update.Admit`,
-/// `service/history/workflow/update/update.go:320-352 @ v1.32.0`). The edge
-/// builds the worker's message from it and leaves the header out, since the
-/// update's accepted event, from which a replay rebuilds the request, records
-/// none.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PendingUpdateTransport {
-    /// Caller-assigned update identifier, unique within the run.
-    pub update_id: String,
-    /// Update handler name to invoke on the worker.
-    pub update_name: String,
-    /// Serialized update arguments as supplied by the caller.
-    pub input: Payloads,
-    /// The input's header as the caller sent it; `None` when it sent none.
-    pub header: Option<Headers>,
-    /// The request's `Meta.identity`: the identity of the caller that issued
-    /// the update, empty when it sent none.
-    pub identity: String,
-}
-
 /// Worker-reported outcome of processing an update, fed back into the registry
 /// to resolve any [`UpdateWaitPolicy::Completed`] caller.
 #[derive(Clone, Debug, PartialEq)]
@@ -210,12 +185,14 @@ pub(crate) struct UpdateWaiter {
 
 #[derive(Debug)]
 pub(crate) struct UpdateRegistryEntry {
-    pub update_name: String,
-    pub input: Payloads,
-    /// The input's header as the caller sent it, kept with the admitted
-    /// request ([`PendingUpdateTransport::header`]).
-    pub header: Option<Headers>,
-    pub identity: String,
+    /// The request as admitted. The worker's message carries it whole, and
+    /// the accepted event records it, so the worker and a replay see one
+    /// request (`Update.Admit`, `Update.Send` and `onAcceptanceMsg`,
+    /// `service/history/workflow/update/update.go:320-352, 563-591, 625-647
+    /// @ v1.32.0`). A later caller that names the same id attaches a waiter
+    /// and leaves this request as it is, as v1.32.0's `Admit` returns early
+    /// for an update it already holds (`update.go:320-326 @ v1.32.0`).
+    pub request: AdmittedUpdateRequest,
     pub waiters: Vec<UpdateWaiter>,
     /// True once this update has been shipped to a worker on a workflow
     /// task. A sent update is not re-offered on subsequent tasks — v1.31.0
@@ -248,20 +225,6 @@ pub(crate) struct UpdateRegistryEntry {
     pub admitted_seq: u64,
 }
 
-impl UpdateRegistryEntry {
-    /// The update's request as admitted, from which the worker's message is
-    /// built.
-    fn transport(&self, update_id: &str) -> PendingUpdateTransport {
-        PendingUpdateTransport {
-            update_id: update_id.to_owned(),
-            update_name: self.update_name.clone(),
-            input: self.input.clone(),
-            header: self.header.clone(),
-            identity: self.identity.clone(),
-        }
-    }
-}
-
 /// In-memory registry of waiting update callers.
 #[derive(Clone, Default, Debug)]
 pub struct UpdateRegistry {
@@ -284,21 +247,16 @@ impl UpdateRegistry {
     /// in-flight update — v1.31.0's `FindOrCreate` dedupe: every caller
     /// sharing an update id shares one update and one outcome
     /// (registry.go:398-452 @ v1.31.0).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn register(
         &self,
         run_key: RunKey,
-        update_id: String,
-        update_name: String,
-        input: Payloads,
-        header: Option<Headers>,
-        identity: String,
+        request: AdmittedUpdateRequest,
         request_bytes: u64,
         wait_policy: UpdateWaitPolicy,
         tx: oneshot::Sender<UpdateResolution>,
     ) -> bool {
         let mut inner = self.inner.lock().expect("inner lock poisoned");
-        match inner.entry((run_key, update_id)) {
+        match inner.entry((run_key, request.update_id.clone())) {
             std::collections::hash_map::Entry::Occupied(mut occupied) => {
                 occupied
                     .get_mut()
@@ -311,10 +269,7 @@ impl UpdateRegistry {
                     .next_seq
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 vacant.insert(UpdateRegistryEntry {
-                    update_name,
-                    input,
-                    header,
-                    identity,
+                    request,
                     waiters: vec![UpdateWaiter { wait_policy, tx }],
                     accepted: false,
                     sent: false,
@@ -389,8 +344,8 @@ impl UpdateRegistry {
         &self,
         run_key: RunKey,
         include_sent: bool,
-    ) -> Vec<PendingUpdateTransport> {
-        let mut deliverable: Vec<(u64, PendingUpdateTransport)> = self
+    ) -> Vec<AdmittedUpdateRequest> {
+        let mut deliverable: Vec<(u64, AdmittedUpdateRequest)> = self
             .inner
             .lock()
             .expect("inner lock poisoned")
@@ -398,9 +353,9 @@ impl UpdateRegistry {
             .filter(|((entry_run_key, _), entry)| {
                 *entry_run_key == run_key && !entry.accepted && (include_sent || !entry.sent)
             })
-            .map(|((_entry_run_key, update_id), entry)| {
+            .map(|(_, entry)| {
                 entry.sent = true;
-                (entry.admitted_seq, entry.transport(update_id))
+                (entry.admitted_seq, entry.request.clone())
             })
             .collect();
         // v1.31.0 delivers updates to the worker in admission order
@@ -412,7 +367,7 @@ impl UpdateRegistry {
 
     /// Snapshot sendable payloads without consuming delivery state. A transport
     /// can validate its complete envelope before committing a task start.
-    pub fn snapshot_pending_updates(&self, run_key: RunKey) -> Vec<PendingUpdateTransport> {
+    pub fn snapshot_pending_updates(&self, run_key: RunKey) -> Vec<AdmittedUpdateRequest> {
         let inner = self.inner.lock().expect("inner lock poisoned");
         let mut entries: Vec<_> = inner
             .iter()
@@ -421,7 +376,7 @@ impl UpdateRegistry {
         entries.sort_by_key(|(_, entry)| entry.admitted_seq);
         entries
             .into_iter()
-            .map(|((_, id), entry)| entry.transport(id))
+            .map(|(_, entry)| entry.request.clone())
             .collect()
     }
 
@@ -431,7 +386,7 @@ impl UpdateRegistry {
     pub fn mark_prepared_updates_sent(
         &self,
         run_key: RunKey,
-        selected: &[PendingUpdateTransport],
+        selected: &[AdmittedUpdateRequest],
         include_sent: bool,
     ) -> Vec<String> {
         let mut inner = self.inner.lock().expect("inner lock poisoned");
@@ -439,13 +394,7 @@ impl UpdateRegistry {
             .iter()
             .filter_map(|selected| {
                 let entry = inner.get_mut(&(run_key, selected.update_id.clone()))?;
-                if entry.accepted
-                    || (entry.sent && !include_sent)
-                    || entry.update_name != selected.update_name
-                    || entry.input != selected.input
-                    || entry.header != selected.header
-                    || entry.identity != selected.identity
-                {
+                if entry.accepted || (entry.sent && !include_sent) || entry.request != *selected {
                     return None;
                 }
                 entry.sent = true;
@@ -701,13 +650,17 @@ impl UpdateRegistry {
         count
     }
 
-    /// Read the update_name and input for a registered update without removing it.
-    pub fn peek_update_info(&self, run_key: RunKey, update_id: &str) -> Option<(String, Payloads)> {
+    /// The admitted request the registry holds for an update, left in place.
+    pub fn peek_update_info(
+        &self,
+        run_key: RunKey,
+        update_id: &str,
+    ) -> Option<AdmittedUpdateRequest> {
         self.inner
             .lock()
             .expect("inner lock poisoned")
             .get(&(run_key, update_id.to_string()))
-            .map(|entry| (entry.update_name.clone(), entry.input.clone()))
+            .map(|entry| entry.request.clone())
     }
 
     pub fn contains_registered_update(&self, run_key: RunKey, update_id: &str) -> bool {
@@ -764,11 +717,14 @@ mod tests {
         let (tx, _rx) = oneshot::channel();
         registry.register(
             run,
-            "first".into(),
-            "handler".into(),
-            Payloads::default(),
-            None,
-            "worker".into(),
+            tokeira_kernel::AdmittedUpdateRequest {
+                update_id: "first".into(),
+                update_name: "handler".into(),
+                input: Some(Payloads::default()),
+                header: None,
+                identity: "worker".into(),
+                ..Default::default()
+            },
             0,
             UpdateWaitPolicy::Admitted,
             tx,
@@ -777,11 +733,14 @@ mod tests {
         let (tx, _rx) = oneshot::channel();
         registry.register(
             run,
-            "second".into(),
-            "handler".into(),
-            Payloads::default(),
-            None,
-            "worker".into(),
+            tokeira_kernel::AdmittedUpdateRequest {
+                update_id: "second".into(),
+                update_name: "handler".into(),
+                input: Some(Payloads::default()),
+                header: None,
+                identity: "worker".into(),
+                ..Default::default()
+            },
             0,
             UpdateWaitPolicy::Admitted,
             tx,
@@ -810,11 +769,14 @@ mod tests {
 
         registry.register(
             run_key,
-            "update-1".into(),
-            "name".into(),
-            Payloads::default(),
-            None,
-            "worker".into(),
+            tokeira_kernel::AdmittedUpdateRequest {
+                update_id: "update-1".into(),
+                update_name: "name".into(),
+                input: Some(Payloads::default()),
+                header: None,
+                identity: "worker".into(),
+                ..Default::default()
+            },
             0,
             UpdateWaitPolicy::Completed,
             tx,
@@ -849,11 +811,14 @@ mod tests {
 
         registry.register(
             run_key,
-            "update-1".into(),
-            "pause".into(),
-            Payloads::default(),
-            None,
-            "worker".into(),
+            tokeira_kernel::AdmittedUpdateRequest {
+                update_id: "update-1".into(),
+                update_name: "pause".into(),
+                input: Some(Payloads::default()),
+                header: None,
+                identity: "worker".into(),
+                ..Default::default()
+            },
             0,
             UpdateWaitPolicy::Completed,
             tx,
@@ -894,22 +859,28 @@ mod tests {
 
         registry.register(
             run_key,
-            "update-1".into(),
-            "name-1".into(),
-            Payloads::default(),
-            None,
-            "worker".into(),
+            tokeira_kernel::AdmittedUpdateRequest {
+                update_id: "update-1".into(),
+                update_name: "name-1".into(),
+                input: Some(Payloads::default()),
+                header: None,
+                identity: "worker".into(),
+                ..Default::default()
+            },
             0,
             UpdateWaitPolicy::Completed,
             tx1,
         );
         registry.register(
             run_key,
-            "update-2".into(),
-            "name-2".into(),
-            Payloads::default(),
-            None,
-            "worker".into(),
+            tokeira_kernel::AdmittedUpdateRequest {
+                update_id: "update-2".into(),
+                update_name: "name-2".into(),
+                input: Some(Payloads::default()),
+                header: None,
+                identity: "worker".into(),
+                ..Default::default()
+            },
             0,
             UpdateWaitPolicy::Completed,
             tx2,
@@ -965,11 +936,7 @@ mod tests {
 
                 let outcome = runtime
                     .update_workflow(
-                        exec_ref(ns, &update_id),
-                        update_id.clone(),
-                        update_name.clone(),
-                        input.clone(),
-                        None,
+                        exec_ref(ns, &update_id), tokeira_kernel::AdmittedUpdateRequest::new(update_id.clone(), update_name.clone(), input.clone()),
                         req_ctx(&update_id),
                         Duration::milliseconds(500),
                         UpdateWaitPolicy::Accepted,
@@ -1080,11 +1047,7 @@ mod tests {
                 // Now try to update — should fail.
                 let err = runtime
                     .update_workflow(
-                        exec_ref(ns, &wf_id),
-                        update_id.clone(),
-                        "handler".into(),
-                        Payloads::default(),
-                        None,
+                        exec_ref(ns, &wf_id), tokeira_kernel::AdmittedUpdateRequest::new(update_id.clone(), "handler".to_string(), Payloads::default()),
                         req_ctx(&update_id),
                         Duration::milliseconds(200),
                         UpdateWaitPolicy::Completed,
@@ -1129,11 +1092,7 @@ mod tests {
 
                 let outcome = runtime
                     .update_workflow(
-                        exec_ref(ns, &update_id),
-                        update_id.clone(),
-                        "handler".into(),
-                        Payloads::default(),
-                        None,
+                        exec_ref(ns, &update_id), tokeira_kernel::AdmittedUpdateRequest::new(update_id.clone(), "handler".to_string(), Payloads::default()),
                         req_ctx(&update_id),
                         Duration::milliseconds(500),
                         UpdateWaitPolicy::Accepted,
@@ -1203,12 +1162,7 @@ mod tests {
                     let uid = format!("upd-{i}");
                     let (tx, rx) = oneshot::channel();
                     registry.register(
-                        run_key,
-                        uid.clone(),
-                        format!("name-{i}"),
-                        Payloads::default(),
-                        None,
-                        format!("worker-{i}"),
+                        run_key, tokeira_kernel::AdmittedUpdateRequest { update_id: uid.clone(), update_name: format!("name-{i}"), input: Some(Payloads::default()), header: None, identity: format!("worker-{i}"), ..Default::default() },
                         0,
                         UpdateWaitPolicy::Completed,
                         tx,
@@ -1347,11 +1301,7 @@ mod tests {
 
                 let snapshot = runtime
                     .update_workflow(
-                        exec_ref(ns, &update_id),
-                        update_id.clone(),
-                        "slow".into(),
-                        Payloads::default(),
-                        None,
+                        exec_ref(ns, &update_id), tokeira_kernel::AdmittedUpdateRequest::new(update_id.clone(), "slow".to_string(), Payloads::default()),
                         req_ctx(&update_id),
                         Duration::milliseconds(20),
                         UpdateWaitPolicy::Completed,
@@ -1420,12 +1370,7 @@ mod tests {
                     let uid = format!("upd-{i}");
                     let (tx, rx) = oneshot::channel();
                     registry.register(
-                        run_key,
-                        uid.clone(),
-                        format!("name-{i}"),
-                        Payloads::default(),
-                        None,
-                        format!("worker-{i}"),
+                        run_key, tokeira_kernel::AdmittedUpdateRequest { update_id: uid.clone(), update_name: format!("name-{i}"), input: Some(Payloads::default()), header: None, identity: format!("worker-{i}"), ..Default::default() },
                         0,
                         UpdateWaitPolicy::Completed,
                         tx,
@@ -1492,12 +1437,7 @@ mod tests {
                     let uid = format!("upd-{i}");
                     let (tx, rx) = oneshot::channel();
                     registry.register(
-                        run_key,
-                        uid.clone(),
-                        format!("name-{i}"),
-                        Payloads::default(),
-                        None,
-                        format!("worker-{i}"),
+                        run_key, tokeira_kernel::AdmittedUpdateRequest { update_id: uid.clone(), update_name: format!("name-{i}"), input: Some(Payloads::default()), header: None, identity: format!("worker-{i}"), ..Default::default() },
                         0,
                         UpdateWaitPolicy::Completed,
                         tx,
@@ -1550,12 +1490,7 @@ mod tests {
             let uid = "cleanup-test";
             let (tx, rx) = oneshot::channel();
             registry.register(
-                run_key,
-                uid.into(),
-                "name".into(),
-                Payloads::default(),
-                None,
-                "worker".into(),
+                run_key, tokeira_kernel::AdmittedUpdateRequest { update_id: uid.into(), update_name: "name".into(), input: Some(Payloads::default()), header: None, identity: "worker".into(), ..Default::default() },
                 0,
                 UpdateWaitPolicy::Completed,
                 tx,

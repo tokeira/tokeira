@@ -3753,34 +3753,21 @@ fn resolve_protocol_message_body(
             .map_err(|_| {
                 ProtoConversionError::MissingField("update.v1.Acceptance decode failed")
             })?;
-            // The embedded `accepted_request` is the worker's echo of the
-            // original request — v1.31.0's resurrect source (`TryResurrect`,
-            // update/registry.go:238-281). Decode its name/args as the
-            // FALLBACK; the edge core's registry hydration
-            // (workflow_service.rs) remains the primary source and
-            // overwrites these when the update is still registered.
-            let (update_name, input) = acceptance
-                .accepted_request
-                .and_then(|request| request.input)
-                .map(|input| {
-                    (
-                        input.name,
-                        input
-                            .args
-                            .as_ref()
-                            .map(payloads_to_domain)
-                            .unwrap_or_default(),
-                    )
-                })
-                .unwrap_or_default();
+            // The worker's echo of the request stands in for an update the
+            // owner no longer holds: v1.32.0 rebuilds the update from it
+            // (`TryResurrect`,
+            // `service/history/workflow/update/registry.go:238-281
+            // @ v1.32.0`). The owner's own request replaces it when the
+            // update registry holds one (workflow_service.rs).
+            let accepted_request = acceptance.accepted_request.as_ref().map(|request| {
+                crate::translate::history_serializer::update_request_from_proto(
+                    &protocol_instance_id,
+                    request,
+                )
+            });
             Ok(tokeira_kernel::UpdateProtocolBody::Accepted {
+                accepted_request,
                 update_id: protocol_instance_id,
-                update_name,
-                input,
-                // Worker-provided sequencing anchor, validated and recorded
-                // by the kernel (spec speculative-wft K6 + owner amendment
-                // F5; `validateAcceptanceMsg`, update/validation.go:62-68
-                // @ v1.31.0).
                 sequencing_event_id: acceptance.accepted_request_sequencing_event_id,
             })
         }
@@ -3789,6 +3776,9 @@ fn resolve_protocol_message_body(
                 any.value.as_slice(),
             )
             .map_err(|_| ProtoConversionError::MissingField("update.v1.Response decode failed"))?;
+            // The completed event records the response's own meta, so the
+            // identity is the worker's (`update/update.go:775-785 @ v1.32.0`).
+            let identity = response.meta.map(|meta| meta.identity).unwrap_or_default();
             match response.outcome.and_then(|o| o.value) {
                 Some(
                     tokeira_proto::public::temporal::api::update::v1::outcome::Value::Success(
@@ -3798,6 +3788,7 @@ fn resolve_protocol_message_body(
                     update_id: protocol_instance_id,
                     result: payloads_to_domain(&payloads),
                     failure: None,
+                    identity,
                 }),
                 Some(
                     tokeira_proto::public::temporal::api::update::v1::outcome::Value::Failure(
@@ -3807,6 +3798,7 @@ fn resolve_protocol_message_body(
                     update_id: protocol_instance_id,
                     result: Payloads::default(),
                     failure: Some(failure_to_payload(&failure)),
+                    identity,
                 }),
                 None => Err(ProtoConversionError::MissingField(
                     "update.v1.Response missing outcome",
@@ -3836,6 +3828,14 @@ fn resolve_protocol_message_body(
             "unknown protocol message type_url",
         )),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn protocol_message_body_for_test(
+    body_bytes: &[u8],
+    protocol_instance_id: String,
+) -> Result<tokeira_kernel::UpdateProtocolBody, ProtoConversionError> {
+    resolve_protocol_message_body(body_bytes, protocol_instance_id)
 }
 
 pub fn describe_request_to_edge(
@@ -6594,9 +6594,8 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
             Ok(WorkflowCommand::ProtocolMessage {
                 message_id: attrs.message_id,
                 body: tokeira_kernel::UpdateProtocolBody::Accepted {
+                    accepted_request: None,
                     update_id: String::new(),
-                    update_name: String::new(),
-                    input: Payloads::default(),
                     sequencing_event_id: 0,
                 },
             })
@@ -8076,6 +8075,14 @@ pub fn update_request_to_edge(
         request_id: request
             .map(|request| request.request_id.clone())
             .unwrap_or_default(),
+        completion_callbacks: request
+            .map(|request| {
+                crate::translate::history_serializer::encode_each(&request.completion_callbacks)
+            })
+            .unwrap_or_default(),
+        links: request
+            .map(|request| crate::translate::history_serializer::encode_each(&request.links))
+            .unwrap_or_default(),
         workflow_id: execution.workflow_id.clone(),
         run_id,
         first_execution_run_id: non_empty(req.first_execution_run_id),
@@ -8083,10 +8090,9 @@ pub fn update_request_to_edge(
         update_name: input_msg.map(|i| i.name.clone()).unwrap_or_default(),
         input: input_msg
             .and_then(|i| i.args.as_ref())
-            .map(payloads_to_domain)
-            .unwrap_or_default(),
-        // The frontend passes the header and the identity through untouched,
-        // and history keeps both in the request it admitted
+            .map(payloads_to_domain),
+        // The frontend passes the request through untouched, and history
+        // keeps it whole as the request it admitted
         // (`prepareUpdateWorkflowRequest`,
         // service/frontend/workflow_handler.go:5428-5479;
         // service/history/workflow/update/update.go:320-352 @ v1.32.0).

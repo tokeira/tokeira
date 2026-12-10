@@ -283,9 +283,12 @@ impl Run {
 
 fn accepted(update_id: &str) -> UpdateProtocolBody {
     UpdateProtocolBody::Accepted {
+        accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+            update_id.to_string(),
+            "handler".to_string(),
+            payloads("update"),
+        )),
         update_id: update_id.into(),
-        update_name: "handler".into(),
-        input: payloads("update"),
         sequencing_event_id: 1,
     }
 }
@@ -295,6 +298,7 @@ fn responded(update_id: &str) -> UpdateProtocolBody {
         update_id: update_id.into(),
         result: payloads("result"),
         failure: None,
+        identity: String::new(),
     }
 }
 
@@ -428,7 +432,7 @@ fn completed_update_ids_reads_both_completion_forms() {
         event(
             2,
             HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
-                update_id: "current".into(),
+                update_id: "failure-capable".into(),
                 update_name: "handler".into(),
                 accepted_event_id: 1,
                 outcome: UpdateEventOutcome::Success(payloads("result")),
@@ -436,17 +440,31 @@ fn completed_update_ids_reads_both_completion_forms() {
         ),
         event(
             3,
-            HistoryEventKind::WorkflowExecutionUpdateAccepted {
+            HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+                update_id: "current".into(),
+                identity: "worker".into(),
+                update_name: "handler".into(),
+                accepted_event_id: 1,
+                outcome: UpdateEventOutcome::Success(payloads("result")),
+            },
+        ),
+        event(
+            4,
+            HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
                 update_id: "accepted-only".into(),
                 update_name: "handler".into(),
-                input: payloads("update"),
                 accepted_request_sequencing_event_id: 1,
+                accepted_request: None,
             },
         ),
     ];
     assert_eq!(
         completed_update_ids(&history),
-        BTreeSet::from(["current".to_string(), "legacy".to_string()])
+        BTreeSet::from([
+            "current".to_string(),
+            "failure-capable".to_string(),
+            "legacy".to_string()
+        ])
     );
 }
 

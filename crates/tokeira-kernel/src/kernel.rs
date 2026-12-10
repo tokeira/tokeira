@@ -44,7 +44,10 @@ use crate::{
         WorkflowTaskFailedRequest, WorkflowTaskTimedOutRequest, WorkflowTaskTimeoutType,
         WorkflowTaskWorkerVersion,
     },
-    event::{ActivityResolution, HistoryEvent, HistoryEventKind, UpdateEventOutcome},
+    event::{
+        ActivityResolution, AdmittedUpdateRequest, HistoryEvent, HistoryEventKind,
+        UpdateEventOutcome,
+    },
     integrity::{PriorRun, check_transition},
     limits,
     state::{
@@ -3905,7 +3908,11 @@ impl BasicKernel {
                     } => {
                         builder.state.children.remove(child_workflow_id);
                     }
-                    HistoryEventKind::WorkflowExecutionUpdateAdmitted { update_id, .. } => {
+                    HistoryEventKind::WorkflowExecutionUpdateAdmitted { update_id, .. }
+                    | HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 {
+                        request: AdmittedUpdateRequest { update_id, .. },
+                        ..
+                    } => {
                         builder.state.admitted_updates.insert(update_id.clone());
                         builder
                             .state
@@ -5078,6 +5085,11 @@ impl BasicKernel {
                 update_id,
                 update_name,
                 ..
+            }
+            | HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+                update_id,
+                update_name,
+                ..
             } => {
                 state.pending_updates.insert(
                     update_id.clone(),
@@ -5094,7 +5106,11 @@ impl BasicKernel {
                 // WFTs forever.
                 state.admitted_updates.remove(update_id);
             }
-            HistoryEventKind::WorkflowExecutionUpdateAdmitted { update_id, .. } => {
+            HistoryEventKind::WorkflowExecutionUpdateAdmitted { update_id, .. }
+            | HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 {
+                request: AdmittedUpdateRequest { update_id, .. },
+                ..
+            } => {
                 // A reset-reapplied update re-enters the successor as ADMITTED
                 // (awaiting re-acceptance by the successor's worker), not accepted
                 // — reconstruct that registry entry on cold replay so recovery
@@ -5117,7 +5133,8 @@ impl BasicKernel {
             // `update/registry.go:219-221 @ v1.31.0`; `signal-update-limits`
             // criterion 2.7). A rejection never does.
             HistoryEventKind::WorkflowExecutionUpdateCompleted { update_id, .. }
-            | HistoryEventKind::WorkflowExecutionUpdateCompletedV2 { update_id, .. } => {
+            | HistoryEventKind::WorkflowExecutionUpdateCompletedV2 { update_id, .. }
+            | HistoryEventKind::WorkflowExecutionUpdateCompletedV3 { update_id, .. } => {
                 state.pending_updates.remove(update_id);
                 state.admitted_updates.remove(update_id);
                 state.completed_update_count = state.completed_update_count.saturating_add(1);
@@ -6876,11 +6893,11 @@ fn apply_workflow_command(
                 .get(&update_id)
                 .map(|update| (update.accepted_event_id, update.name.clone()))
                 .unwrap_or_default();
-            // The legacy success-only completed variant is decode-only; every
-            // emitter writes the failure-capable V2 shape (spec
-            // speculative-wft K6).
-            builder.emit(HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
+            // This command carries no response meta, so the event's identity
+            // is empty.
+            builder.emit(HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
                 update_id: update_id.clone(),
+                identity: String::new(),
                 update_name,
                 accepted_event_id,
                 outcome: UpdateEventOutcome::Success(result),
@@ -6915,18 +6932,28 @@ fn apply_workflow_command(
             match body {
                 UpdateProtocolBody::Accepted {
                     update_id,
-                    update_name,
-                    input,
+                    accepted_request,
                     sequencing_event_id,
                 } => {
-                    // Check order mirrors v1.31.0's `handleMessage` →
-                    // `OnProtocolMessage`: (1) unknown-id resolution
-                    // (resurrect or NotFound, registry.Find/TryResurrect,
-                    // workflow_task_completed_handler.go:375-390), then
-                    // (2) the state-machine check (`checkStateSet`,
-                    // update/update.go:648-656), then (3) message validation
-                    // (`validateAcceptanceMsg`, update/validation.go:62-68).
-                    // Spec speculative-wft K5/K6 + owner amendment F5.
+                    let update_name = accepted_request
+                        .as_ref()
+                        .map(|request| request.update_name.clone())
+                        .unwrap_or_default();
+                    // Check order mirrors v1.32.0's `handleMessage` →
+                    // `onAcceptanceMsg`: (1) unknown-id resolution, where
+                    // `TryResurrect` checks the total limit, then needs the
+                    // echoed request, else the message fails not-found
+                    // (workflow_task_completed_handler.go:410-422;
+                    // update/registry.go:243-247, 263-264); then (2) the
+                    // state-machine check (`checkStateSet`,
+                    // update/update.go:617-619); then (3) message validation
+                    // (`validateAcceptanceMsg`, update/update.go:620-622,
+                    // update/validation.go:72-78 @ v1.32.0). The not-found
+                    // refusal of a requestless acceptance for an update the
+                    // run admitted durably, below, sits after (2) and makes
+                    // no total-limit check: at the limit v1.32.0 answers that
+                    // limit's error for this acceptance where Tokeira answers
+                    // not-found. Spec speculative-wft K5/K6 + owner amendment F5.
                     if !builder.state.pending_updates.contains_key(&update_id)
                         && !builder.state.admitted_updates.contains(&update_id)
                     {
@@ -6938,24 +6965,16 @@ fn apply_workflow_command(
                             ));
                         }
                         // Unknown update. When the worker echoed the original
-                        // request (non-empty handler name), RESURRECT it and
-                        // proceed as if admitted (`TryResurrect` rebuilds the
-                        // update from `Acceptance.accepted_request`,
-                        // update/registry.go:238-281 @ v1.31.0), once the total
-                        // limit allows it, which v1.31.0 checks first. Without
-                        // the payload the update is unrecoverable — exact wire
-                        // message from
-                        // workflow_task_completed_handler.go:381 @ v1.31.0.
+                        // request, RESURRECT it and proceed as if admitted:
+                        // `TryResurrect` rebuilds the update whenever
+                        // `Acceptance.accepted_request` is present, whatever it
+                        // holds (update/registry.go:238-281 @ v1.32.0), once
+                        // the total limit allows it, which it checks first.
+                        // Without the request the update is unrecoverable and
+                        // the check below refuses it.
                         builder.resurrect_update(limits.total_updates)?;
-                        if update_name.is_empty() {
-                            return Err(Reject::BadUpdateMessage {
-                                message: format!(
-                                    "update {update_id} wasn't found on the server. This is most \
-                                     likely a transient error which will be resolved automatically \
-                                     by retries"
-                                ),
-                                not_found: true,
-                            });
+                        if accepted_request.is_none() {
+                            return Err(update_not_found(&update_id));
                         }
                     }
                     if builder.state.pending_updates.contains_key(&update_id) {
@@ -6971,7 +6990,7 @@ fn apply_workflow_command(
                         let accepted_this_transition = builder.history_events.iter().any(|event| {
                             matches!(
                                 &event.kind,
-                                HistoryEventKind::WorkflowExecutionUpdateAccepted {
+                                HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
                                     update_id: accepted_id,
                                     ..
                                 } if *accepted_id == update_id
@@ -6989,6 +7008,23 @@ fn apply_workflow_command(
                             ),
                             not_found: false,
                         });
+                    }
+                    // An acceptance without a request is recordable only for
+                    // an update that an admitted event of this run carries,
+                    // whose request an SDK replays from that event. For any
+                    // other update the owner supplies the request it holds, so
+                    // none here means the owner lost it and the worker did not
+                    // echo it. v1.32.0 holds no such update (`TryResurrect`
+                    // returns nil without the echoed request,
+                    // update/registry.go:255-264 @ v1.32.0) and fails the
+                    // message not-found. An update the run admitted durably
+                    // is refused the same way: its accepted event would name
+                    // no handler and carry no request, with no admitted event
+                    // for an SDK to replay or a reset to reapply.
+                    if accepted_request.is_none()
+                        && !builder.state.history_admitted_updates.contains(&update_id)
+                    {
+                        return Err(update_not_found(&update_id));
                     }
                     if sequencing_event_id == 0 {
                         // Exact `validateAcceptanceMsg` rendering: `%T` of
@@ -7025,18 +7061,33 @@ fn apply_workflow_command(
                             not_found: false,
                         });
                     }
+                    // An update that a WorkflowExecutionUpdateAdmitted event of
+                    // this run carries is accepted without a request, whatever
+                    // the command holds: v1.32.0 rebuilds such an update with
+                    // no request and writes none to the accepted event, and
+                    // the SDK replays it from the admitted event
+                    // (`update/registry.go:189-204`, `update/update.go:625-647
+                    // @ v1.32.0`). Read before the id leaves the admitted set,
+                    // which ends its history-admitted entry with this
+                    // transition.
+                    let accepted_request =
+                        if builder.state.history_admitted_updates.contains(&update_id) {
+                            None
+                        } else {
+                            accepted_request
+                        };
                     // Move from admitted to pending on worker acceptance
                     // (resurrected ids are absent from the set; remove is a
                     // no-op).
                     builder.state.admitted_updates.remove(&update_id);
                     let accepted_event_id =
-                        builder.emit(HistoryEventKind::WorkflowExecutionUpdateAccepted {
+                        builder.emit(HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
                             update_id: update_id.clone(),
                             update_name: update_name.clone(),
-                            input,
                             // Worker-provided, recorded verbatim
-                            // (event_factory.go:424-440 @ v1.31.0; Req 7.1).
+                            // (event_factory.go:432-448 @ v1.32.0; Req 7.1).
                             accepted_request_sequencing_event_id: sequencing_event_id,
+                            accepted_request,
                         });
                     builder.state.pending_updates.insert(
                         update_id.clone(),
@@ -7051,6 +7102,7 @@ fn apply_workflow_command(
                     update_id,
                     result,
                     failure,
+                    identity,
                 } => {
                     if !builder.state.pending_updates.contains_key(&update_id) {
                         // v1.31.0 splits the not-accepted cases: an update the
@@ -7078,14 +7130,7 @@ fn apply_workflow_command(
                         // `TryResurrect` still makes its total check before it
                         // finds no request in a Response (criterion 2.13).
                         builder.check_resurrection(limits.total_updates)?;
-                        return Err(Reject::BadUpdateMessage {
-                            message: format!(
-                                "update {update_id} wasn't found on the server. This is most \
-                                 likely a transient error which will be resolved automatically \
-                                 by retries"
-                            ),
-                            not_found: true,
-                        });
+                        return Err(update_not_found(&update_id));
                     }
                     let (accepted_event_id, update_name) = builder
                         .state
@@ -7101,8 +7146,12 @@ fn apply_workflow_command(
                         Some(failure) => UpdateEventOutcome::Failure(failure),
                         None => UpdateEventOutcome::Success(result),
                     };
-                    builder.emit(HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
+                    builder.emit(HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
                         update_id: update_id.clone(),
+                        // The worker's own meta, not the admitted request's
+                        // (`update/update.go:775-785`,
+                        // `event_factory.go:450-463 @ v1.32.0`).
+                        identity,
                         update_name,
                         accepted_event_id,
                         outcome,
@@ -7167,6 +7216,20 @@ fn apply_workflow_command(
     }
 }
 
+/// The refusal of an update message that names an update the server cannot
+/// find or rebuild, with v1.32.0's message
+/// (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:418-422
+/// @ v1.32.0`).
+fn update_not_found(update_id: &str) -> Reject {
+    Reject::BadUpdateMessage {
+        message: format!(
+            "update {update_id} wasn't found on the server. This is most likely a transient error \
+             which will be resolved automatically by retries"
+        ),
+        not_found: true,
+    }
+}
+
 /// v1.31.0's answer to an update message for an update that has completed: a
 /// completed update's state machine takes no acceptance, rejection or response.
 /// v1.31.0's registry finds the completed update, so the message never rebuilds
@@ -7189,6 +7252,7 @@ fn completed_update_message(
             &event.kind,
             HistoryEventKind::WorkflowExecutionUpdateCompleted { update_id: id, .. }
                 | HistoryEventKind::WorkflowExecutionUpdateCompletedV2 { update_id: id, .. }
+                | HistoryEventKind::WorkflowExecutionUpdateCompletedV3 { update_id: id, .. }
                 if id == update_id
         )
     });
@@ -7218,7 +7282,8 @@ pub fn completed_update_ids<'a>(
         .into_iter()
         .filter_map(|event| match &event.kind {
             HistoryEventKind::WorkflowExecutionUpdateCompleted { update_id, .. }
-            | HistoryEventKind::WorkflowExecutionUpdateCompletedV2 { update_id, .. } => {
+            | HistoryEventKind::WorkflowExecutionUpdateCompletedV2 { update_id, .. }
+            | HistoryEventKind::WorkflowExecutionUpdateCompletedV3 { update_id, .. } => {
                 Some(update_id.clone())
             }
             _ => None,
@@ -7319,8 +7384,10 @@ fn is_externally_originated(kind: &HistoryEventKind) -> bool {
         | HistoryEventKind::NexusOperationCancelRequested { .. }
         // Written from an update message.
         | HistoryEventKind::WorkflowExecutionUpdateAccepted { .. }
+        | HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 { .. }
         | HistoryEventKind::WorkflowExecutionUpdateCompleted { .. }
-        | HistoryEventKind::WorkflowExecutionUpdateCompletedV2 { .. } => false,
+        | HistoryEventKind::WorkflowExecutionUpdateCompletedV2 { .. }
+        | HistoryEventKind::WorkflowExecutionUpdateCompletedV3 { .. } => false,
 
         // A timer firing buffers, so a CancelTimer in the started task's
         // completion can still win by deleting the buffered fired event
@@ -7366,6 +7433,7 @@ fn is_externally_originated(kind: &HistoryEventKind) -> bool {
         // Written only when a reset reapplies an update onto the new run, where
         // no task is started; v1.31.0's default branch buffers it.
         | HistoryEventKind::WorkflowExecutionUpdateAdmitted { .. }
+        | HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 { .. }
         // Decode-only — never written. Classified by v1.31.0's default branch.
         | HistoryEventKind::WorkflowExecutionUpdateRejected { .. } => true,
     }

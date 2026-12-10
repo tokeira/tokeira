@@ -328,12 +328,12 @@ where
     /// oneshot until the lane notifies the `UpdateRegistry` with the final
     /// resolution.
     ///
-    /// `header` is the input's header and `request.caller_identity` the
-    /// request's `Meta.identity`, both as the caller sent them. A new update
-    /// keeps them with its name and input, as v1.32.0 keeps the request it
-    /// admitted whole (`Update.Admit`,
+    /// `update` is the request as the caller sent it. A new update keeps it
+    /// whole, as v1.32.0 keeps the request it admitted (`Update.Admit`,
     /// `service/history/workflow/update/update.go:320-352 @ v1.32.0`); the
-    /// worker's request carries all but the header.
+    /// worker's request and the accepted event carry it. An update the run
+    /// already knows keeps the request it was admitted with, and this call
+    /// attaches to it.
     ///
     /// `request_bytes` is the request's protobuf-encoded size, which the edge
     /// measured; the in-flight payload limit sums it over a run's held updates
@@ -348,16 +348,14 @@ where
     pub async fn update_workflow(
         &self,
         execution: ExecutionRef,
-        update_id: String,
-        update_name: String,
-        input: Payloads,
-        header: Option<Headers>,
+        update: AdmittedUpdateRequest,
         request: RequestContext,
         timeout_after: Duration,
         wait_policy: UpdateWaitPolicy,
         request_bytes: u64,
         callbacks_without_request_id: bool,
     ) -> Result<UpdateLifecycleSnapshot> {
+        let update_id = update.update_id.clone();
         let run_key = self
             .repo
             .resolve_execution(&execution)
@@ -414,13 +412,11 @@ where
         };
 
         let (wait_tx, wait_rx) = oneshot::channel::<UpdateResolution>();
+        let update_name = update.update_name.clone();
+        let input = update.input.clone().unwrap_or_default();
         let created = self.update_registry.register(
             run_key,
-            update_id.clone(),
-            update_name.clone(),
-            input.clone(),
-            header,
-            request.caller_identity.clone().unwrap_or_default(),
+            update,
             request_bytes,
             wait_policy.clone(),
             wait_tx,
@@ -827,6 +823,11 @@ where
                     update_id: event_update_id,
                     update_name,
                     ..
+                }
+                | HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+                    update_id: event_update_id,
+                    update_name,
+                    ..
                 } if event_update_id == update_id => {
                     accepted = Some((event.event_id, update_name));
                 }
@@ -860,6 +861,13 @@ where
                     update_name,
                     accepted_event_id,
                     outcome,
+                }
+                | HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+                    update_id: event_update_id,
+                    update_name,
+                    accepted_event_id,
+                    outcome,
+                    ..
                 } if event_update_id == update_id => {
                     let resolved_name = if update_name.is_empty() {
                         accepted
@@ -949,9 +957,10 @@ where
             .contains_registered_update(run_key, update_id)
             || state.history_admitted_updates.contains(update_id)
         {
-            let (update_name, _) = self
+            let update_name = self
                 .update_registry
                 .peek_update_info(run_key, update_id)
+                .map(|request| request.update_name)
                 .unwrap_or_default();
             return Ok(UpdateLookup::Found(UpdateLifecycleSnapshot {
                 workflow_execution: workflow_execution.clone(),

@@ -80,7 +80,7 @@ use crate::{
         WorkflowTimeoutScannerConfig, WorkflowTimeoutTrackingState, run_workflow_timeout_scanner,
     },
     update::{
-        PendingUpdateTransport, UpdateLifecycleSnapshot, UpdateLifecycleStage, UpdateOutcome,
+        AdmittedUpdateRequest, UpdateLifecycleSnapshot, UpdateLifecycleStage, UpdateOutcome,
         UpdateRegistry, UpdateResolution, UpdateTransportResolution, UpdateWaitPolicy,
     },
     wft_timeout::{WftTimeoutScannerConfig, WftTimeoutTrackingState, run_wft_timeout_scanner},
@@ -2010,7 +2010,7 @@ where
         &self,
         run_key: RunKey,
         include_sent: bool,
-    ) -> Vec<PendingUpdateTransport> {
+    ) -> Vec<AdmittedUpdateRequest> {
         self.update_registry
             .drain_pending_updates(run_key, include_sent)
     }

@@ -1128,16 +1128,17 @@ pub struct UpdateWorkflowExecutionRequest {
     pub first_execution_run_id: Option<String>,
     pub update_id: String,
     pub update_name: String,
-    pub input: Payloads,
+    /// `Request.input.args` as sent; `None` when the caller sent none, which
+    /// is a different request on the wire from one with an empty `args`.
+    pub input: Option<Payloads>,
     /// `Request.input.header` as sent; `None` when the caller sent none. The
-    /// update keeps it with the request it admitted
-    /// (`service/history/workflow/update/update.go:320-352 @ v1.32.0`); the
-    /// worker's update request carries no header
-    /// (`crate::grpc::workflow_dispatch::update_message`).
+    /// worker receives it in the update's request and the accepted event
+    /// records it
+    /// (`service/history/workflow/update/update.go:320-352, 563-591, 625-647
+    /// @ v1.32.0`).
     pub header: Option<Headers>,
-    /// `Request.meta.identity` as sent; `None` when empty. The worker receives
-    /// it in the update's request
-    /// (`service/history/workflow/update/update.go:320-352, 563-591 @ v1.32.0`).
+    /// `Request.meta.identity` as sent; `None` when empty. Carried as `header`
+    /// is.
     pub identity: Option<String>,
     pub wait_policy: UpdateWaitPolicyDto,
     pub timeout: Duration,
@@ -1146,8 +1147,17 @@ pub struct UpdateWorkflowExecutionRequest {
     /// The runtime sums it over a run's held updates for the in-flight payload
     /// limit (`signal-update-limits` criterion 2.11).
     pub request_bytes: u64,
-    /// Caller-supplied update request identity for response links.
+    /// `Request.request_id` as sent.
     pub request_id: String,
+    /// `Request.completion_callbacks` as sent, each the protobuf encoding of
+    /// its `temporal.api.common.v1.Callback`. The frontend passes an update's
+    /// callbacks and links through unchecked
+    /// (`service/frontend/workflow_handler.go:5428-5479 @ v1.32.0`), and the
+    /// worker's request and the accepted event carry them as sent.
+    pub completion_callbacks: Vec<Vec<u8>>,
+    /// `Request.links` as sent, each the protobuf encoding of its
+    /// `temporal.api.common.v1.Link`.
+    pub links: Vec<Vec<u8>>,
     /// The request carries completion callbacks and an empty `request_id`.
     /// Callbacks are not registered; the runtime refuses such a request where
     /// v1.32.0 does, after the update's other checks

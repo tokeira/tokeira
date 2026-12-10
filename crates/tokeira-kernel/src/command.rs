@@ -2214,14 +2214,15 @@ pub enum UpdateProtocolBody {
     /// The worker accepted the update.
     Accepted {
         update_id: String,
-        /// Handler name echoed from the acceptance's embedded
-        /// `accepted_request` (the resurrect source, `TryResurrect`,
-        /// update/registry.go:238-281 @ v1.31.0). Empty when the worker did
-        /// not echo the original request; the edge core hydrates it from the
-        /// update registry when available.
-        update_name: String,
-        /// Original update arguments echoed with `update_name` (see above).
-        input: Payloads,
+        /// The request the accepted event records: the admitted request the
+        /// owner's update registry holds or, when it holds none, the request
+        /// the worker echoed in the acceptance, from which v1.32.0 rebuilds
+        /// an update it no longer knows (`TryResurrect`,
+        /// `service/history/workflow/update/registry.go:238-281`;
+        /// `update.go:625-647 @ v1.32.0`). `None` when neither exists. The
+        /// kernel records no request for an update that a
+        /// WorkflowExecutionUpdateAdmitted event of the run already carries.
+        accepted_request: Option<crate::event::AdmittedUpdateRequest>,
         /// Worker-provided `accepted_request_sequencing_event_id`, recorded
         /// verbatim on the `WorkflowExecutionUpdateAccepted` event
         /// (`CreateWorkflowExecutionUpdateAcceptedEvent`,
@@ -2243,6 +2244,11 @@ pub enum UpdateProtocolBody {
         /// `Some` = COMPLETED stage with a Failure outcome.
         #[serde(default)]
         failure: Option<Payload>,
+        /// The response's `meta.identity` as the worker sent it, which the
+        /// completed event records
+        /// (`service/history/historybuilder/event_factory.go:450-463 @
+        /// v1.32.0`).
+        identity: String,
     },
     /// The worker rejected the update.
     Rejected { update_id: String, failure: Payload },
@@ -2252,8 +2258,7 @@ pub enum UpdateProtocolBody {
     /// `BadUpdateWorkflowExecutionMessage` so it flows through the same
     /// WFT-failure seam as every other bad update message (waiter abort +
     /// InvalidArgument "…referenced absent message ID", Req 6.1;
-    /// workflow_task_completed_handler.go @ v1.31.0). Appended last —
-    /// postcard append-only discipline.
+    /// workflow_task_completed_handler.go @ v1.31.0).
     UnresolvedMessage { message_id: String },
 }
 
@@ -2452,15 +2457,16 @@ pub enum WorkflowCommand {
     RequestNewWorkflowTask,
     /// Merge a per-key memo patch and record `WorkflowPropertiesModified`.
     ///
-    /// Appended instead of changing [`Self::UpsertMemo`] because workflow
-    /// commands are postcard-persisted; the legacy replacement variant remains
-    /// decode-compatible for previously written transitions.
+    /// A variant of its own beside [`Self::UpsertMemo`], which replaces the
+    /// whole memo. Commands live in memory only, between the edge that
+    /// decodes a completion and the kernel that applies it: they are never
+    /// stored or sent, so no encoding of them has to stay readable.
     UpsertMemoPatch(MemoPatch),
     /// Merge a per-key search-attribute patch and record
     /// `UpsertWorkflowSearchAttributes`.
     ///
-    /// Appended for the same positional-encoding reason as
-    /// [`Self::UpsertMemoPatch`].
+    /// A variant of its own beside the replacing form, as
+    /// [`Self::UpsertMemoPatch`] is.
     UpsertSearchAttributesPatch(SearchAttributesPatch),
     /// Fail the workflow task through the normal invalid-command seam after
     /// edge validation finds an invalid search attribute.
@@ -2478,8 +2484,8 @@ pub enum WorkflowCommand {
         workflow_type: String,
         task_queue: String,
     },
-    /// Carry a validated continue-as-new backoff without changing the positional
-    /// encoding of the existing command. Only wraps `ContinueAsNew`.
+    /// Carry a validated continue-as-new backoff with the `ContinueAsNew`
+    /// command it wraps, which it leaves unchanged. Only wraps `ContinueAsNew`.
     ///
     /// The close event records this requested delay verbatim; successor
     /// dispatch separately enforces the minimum interval between runs
@@ -2490,7 +2496,7 @@ pub enum WorkflowCommand {
         backoff: Duration,
     },
     /// Anchor a validated timeout at the transition clock so history records
-    /// the exact capped duration. Appended to preserve legacy command encoding.
+    /// the exact capped duration.
     StartTimerWithTimeout { timer_id: String, timeout: Duration },
 }
 

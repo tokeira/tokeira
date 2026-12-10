@@ -284,11 +284,14 @@ async fn history_failure_preserves_close_and_update_waiter() {
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         runtime.update_registry.register(
             start.run_key,
-            "update".into(),
-            "name".into(),
-            Payloads::default(),
-            None,
-            "worker".into(),
+            tokeira_kernel::AdmittedUpdateRequest {
+                update_id: "update".into(),
+                update_name: "name".into(),
+                input: Some(Payloads::default()),
+                header: None,
+                identity: "worker".into(),
+                ..Default::default()
+            },
             0,
             UpdateWaitPolicy::Completed,
             tx,

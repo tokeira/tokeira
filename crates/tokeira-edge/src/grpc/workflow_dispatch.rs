@@ -142,45 +142,13 @@ impl WorkflowTaskDecorations {
 /// sequenced at `event_id`. v1.32.0 keeps the request it admitted whole and
 /// sends that request as the message body (`Update.Admit` and `Update.Send`,
 /// `service/history/workflow/update/update.go:320-352, 563-591 @ v1.32.0`).
-/// The worker receives the update's ID, the caller's identity and the input's
-/// name and arguments as the caller sent them, and no header, though the
-/// update keeps the caller's header with its request.
-///
-/// The header stays out because a replay must see the request the first
-/// execution saw. An SDK replaying the workflow rebuilds an update's request
-/// from the accepted event's `accepted_request` (Go SDK v1.44.0
-/// `inferMessageFromAcceptedEvent`, `internal/internal_task_handlers.go:553-562`),
-/// and Tokeira's accepted event records no header (v132-lifecycle-fidelity
-/// Requirements 7.5 and 19.3). A header sent only here would give a replayed
-/// handler a different request from the one the first execution saw. That
-/// event records no identity either, and the identity is sent all the same:
-/// the Go SDK hands a handler the update's ID, name, arguments and header and
-/// never reads the request's identity (`internal/internal_update.go:135-147`).
-///
-/// Tokeira keeps no update's `request_id`, completion callbacks or links, so
-/// the worker receives those three empty where v1.32.0 sends them as the
-/// caller sent them; the v1.32 compatibility design classifies the three
-/// fields Deferred.
+/// The body is the rendering the accepted event's `accepted_request` uses, so
+/// the worker receives the request an SDK later rebuilds from history.
 pub(crate) fn update_message(
-    update: &tokeira_runtime::PendingUpdateTransport,
+    update: &tokeira_runtime::AdmittedUpdateRequest,
     event_id: i64,
 ) -> ProtocolMessageDto {
-    let request = tokeira_proto::public::temporal::api::update::v1::Request {
-        request_id: String::new(),
-        completion_callbacks: Vec::new(),
-        links: Vec::new(),
-        meta: Some(tokeira_proto::public::temporal::api::update::v1::Meta {
-            update_id: update.update_id.clone(),
-            identity: update.identity.clone(),
-        }),
-        input: Some(tokeira_proto::public::temporal::api::update::v1::Input {
-            header: None,
-            name: update.update_name.clone(),
-            args: Some(tokeira_proto::conversions::common::payloads_from_domain(
-                &update.input,
-            )),
-        }),
-    };
+    let request = crate::translate::history_serializer::update_request_to_proto(update);
     ProtocolMessageDto {
         id: format!("{}/request", update.update_id),
         protocol_instance_id: update.update_id.clone(),
@@ -749,18 +717,17 @@ mod tests {
 
     #[test]
     fn protobuf_attachments_carry_the_default_inflight_update_budget_and_query() {
-        let updates: Vec<_> =
-            (0..10)
-                .map(|index| tokeira_runtime::PendingUpdateTransport {
-                    update_id: format!("update-{index}"),
-                    update_name: "handler".into(),
-                    identity: "worker".into(),
-                    input: tokeira_types::Payloads(vec![tokeira_types::Payload::new(
-                        vec![255; 2 * 1024 * 1024 - 1024],
-                    )]),
-                    header: None,
-                })
-                .collect();
+        let updates: Vec<_> = (0..10)
+            .map(|index| tokeira_runtime::AdmittedUpdateRequest {
+                update_id: format!("update-{index}"),
+                update_name: "handler".into(),
+                identity: "worker".into(),
+                input: Some(tokeira_types::Payloads(vec![tokeira_types::Payload::new(
+                    vec![255; 2 * 1024 * 1024 - 1024],
+                )])),
+                ..Default::default()
+            })
+            .collect();
         let decorations = WorkflowTaskDecorations {
             messages: updates
                 .iter()
@@ -858,10 +825,14 @@ mod tests {
         runtime
             .update_workflow(
                 execution.clone(),
-                "owner-update".into(),
-                "update-handler".into(),
-                tokeira_types::Payloads(vec![tokeira_types::Payload::new(vec![255; update_bytes])]),
-                None,
+                tokeira_kernel::AdmittedUpdateRequest::new(
+                    "owner-update".to_string(),
+                    "update-handler".to_string(),
+                    tokeira_types::Payloads(vec![tokeira_types::Payload::new(vec![
+                        255;
+                        update_bytes
+                    ])]),
+                ),
                 tokeira_types::RequestContext::unattributed(clock.now()),
                 time::Duration::seconds(30),
                 tokeira_runtime::UpdateWaitPolicy::Admitted,
@@ -1182,7 +1153,7 @@ mod tests {
         assert!(
             history.iter().any(|event| matches!(
                 event.kind,
-                tokeira_kernel::HistoryEventKind::WorkflowExecutionUpdateCompletedV2 { .. }
+                tokeira_kernel::HistoryEventKind::WorkflowExecutionUpdateCompletedV3 { .. }
             )),
             "owner history: {history:#?}"
         );

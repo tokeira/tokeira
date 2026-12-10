@@ -98,16 +98,32 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       id answers `MultiOperationError::StartDeduped`, which the edge returns as the
       start leg's `UNAVAILABLE`.
     - _Requirements: 3.7, 3.8, 3.9, 3.10, 7.4_
-  - [x] 1.21 Identity, and no header, on the worker's update request
-    - The edge keeps the update's header and `Meta.identity` on both update paths,
-      the registry keeps them with the update, and `update_message` builds every
-      worker message from the registry's transport, with the identity and no header.
-    - _Requirements: 19.1, 19.2, 19.3, 19.4_
+  - [x] 1.21 The worker's update request is the request as sent
+    - The edge builds one `AdmittedUpdateRequest` from the update on both update
+      paths, the registry keeps it with the update, and `update_message` builds every
+      worker message from it: identity, header, name, arguments, `request_id`,
+      callbacks and links.
+    - _Requirements: 19.1, 19.2, 19.3, 19.5_
   - [x] 1.22 Property tests: Property 21, Property 22, Property 23
     - Tags: `… Property 21: a closed run answers only an update it completed`,
       `… Property 22: refusal order where a call goes to the start`,
-      `… Property 23: the worker's update request carries the identity and no header`
-    - _Requirements: 3.7–3.10, 7.4, 19.1–19.3_
+      `… Property 23: the worker's update request is the request history records`
+    - _Requirements: 3.7–3.10, 7.4, 19.1–19.4_
+  - [x] 1.23 Update events record the admitted request and the worker's meta
+    - `WorkflowExecutionUpdateAcceptedV2`, `WorkflowExecutionUpdateAdmittedV2` and
+      `WorkflowExecutionUpdateCompletedV3` are appended to `HistoryEventKind` and are
+      the forms every writer uses; the earlier update variants are read only. The
+      acceptance command carries the request and the completion the worker's
+      identity; the kernel writes no request for an update an admitted event
+      carries and refuses an acceptance without a request for any other update; a
+      reset reapplies requests whole; the serializer renders the request,
+      the accepted event's links and the completed meta; the buffered size counts
+      the admitted request.
+    - _Requirements: 20.1–20.11_
+  - [x] 1.24 Property tests: Property 24, Property 25
+    - Tags: `… Property 24: update events record what v1.32.0 records`,
+      `… Property 25: update event forms`
+    - _Requirements: 20.1, 20.2, 20.5, 20.6, 20.8, 20.11_
 
 - [x] 2. Phase B — workflow pause gate and validation order
   - [x] 2.1 Gate and validation order
@@ -199,6 +215,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "1.15": [], "1.16": [], "1.17": [], "1.18": ["1.15", "1.16", "1.17"],
   "1.19": ["1.3", "1.5", "1.8", "1.12", "1.14", "1.18"],
   "1.20": ["1.7", "1.15"], "1.21": [], "1.22": ["1.20", "1.21"],
+  "1.23": ["1.21"], "1.24": ["1.23"],
   "2.1": ["1.19"], "2.2": ["2.1"],
   "3.1": ["1.19"], "3.2": ["3.1"], "3.3": ["5.3"], "3.4": ["3.3"], "3.5": [], "3.6": ["3.5"],
   "3.7": ["1.19"], "3.8": ["3.7"], "3.9": ["3.2", "3.4", "3.6", "3.8"],
@@ -441,28 +458,49 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   deduplicates against request ids that later starts attached to the run, which
   `resolve_conflict` does not compare; Requirement 3.10 states the difference, and
   that `1.32.0`'s single frontend retry of the call gets the same answer.
-- The worker's update request carries the caller's identity and no header (task
-  1.21, Requirement 19). `Update.Admit` keeps the admitted request whole and
-  `Update.Send` sends it as the message body, and the frontend passes the header and
-  the identity through untouched (`service/history/workflow/update/update.go:320-352,
-  563-591`; `service/frontend/workflow_handler.go:5428-5479 @ v1.32.0`). The edge
-  keeps both on the update request of both update paths, the registry keeps them
-  with the update, and `update_message` builds every worker message, with the
-  identity and without the header: an SDK replaying the workflow rebuilds the
-  request from the accepted event, which records neither value (Requirements 7.5
-  and 19.3). The request's `request_id`, callbacks and links reach the worker empty.
+- The worker's update request is the request as sent (task 1.21, Requirement 19).
+  `Update.Admit` keeps the admitted request whole and `Update.Send` sends it as the
+  message body, and the frontend passes the request through untouched
+  (`service/history/workflow/update/update.go:320-352, 563-591`;
+  `service/frontend/workflow_handler.go:5428-5479 @ v1.32.0`). The edge builds one
+  `AdmittedUpdateRequest` on both update paths, the registry keeps it with the
+  update, and `update_message` builds every worker message from it.
 - Property 21 and Property 22 run 100 cases each in
   `crates/tokeira-runtime/tests/runtime_update_refusals.rs`: Property 21 over closed
   runs that never saw the update, admitted it, accepted it or completed it, and
   Property 22 with a pinned version absent from the task queue among its faults.
   Property 23 runs 100 cases over three update paths in
   `crates/tokeira-runtime/tests/runtime_update.rs` and 128 cases in
-  `crates/tokeira-edge/src/grpc/fidelity_properties.rs`. Example tests pair each
+  `crates/tokeira-edge/src/grpc/fidelity_properties.rs`, where the request the worker
+  receives is compared with the accepted event's, a worker's echo and the admitted
+  event's, over requests with no arguments, empty arguments and payloads with
+  metadata. Example tests pair each
   refusal with the next over the start paths, the pinned version's refusal included,
   answer a closed run that accepted and never completed the update, check over gRPC
   the `StartDeduped` status and the start's checks answered ahead of it, and decode
-  the worker's request, and the header the update keeps, after both edge update
-  paths.
+  the worker's request after both edge update paths, with a second caller attached
+  under another header, and compare it with the accepted event the acceptance
+  writes.
+- Tasks 1.23 and 1.24 are complete (Requirement 20, A10). The accepted event records
+  the request as admitted, or none where an admitted event of the run carries the
+  update; the completed event records the worker's response meta; a reset reapplies
+  requests whole (`service/history/workflow/update/update.go:625-647, 775-785`;
+  `service/history/workflow/update/registry.go:189-204, 238-281`;
+  `service/history/historybuilder/event_factory.go:432-474`;
+  `service/history/ndc/workflow_resetter.go:970-1013 @ v1.32.0`). The three event
+  forms are appended to `HistoryEventKind`; the earlier forms are read and not
+  written, and a release without the three cannot read a batch that holds one.
+  Property 24 runs 256 cases in
+  `crates/tokeira-kernel/tests/admitted_updates_after_restart.rs` and 256 over reset
+  reapply in `crates/tokeira-runtime/src/lane/tests/reset_reapply_updates.rs`.
+  An example test beside Property 24 in the kernel refuses an acceptance without a
+  request for an update no admitted event carries (Requirement 20.11;
+  `service/history/workflow/update/registry.go:255-264 @ v1.32.0`).
+  Property 25 is the two literal-bytes fixtures in
+  `crates/tokeira-storage/src/dsql/codec.rs`, one of the earlier forms and one of
+  the three that carry the request, and the rendering test in
+  `crates/tokeira-edge/src/translate/history_serializer.rs`. A unit test in
+  `crates/tokeira-kernel/src/payload_size.rs` covers the buffered size.
 - Requirement 6.5 and A5 cite `isNilPayload` at its `v1.32.0` lines
   (`common/payload/payload.go:90-95`). The `api-conformance-multi-operation`
   Requirement 1.6 states the same update-with-start contract.

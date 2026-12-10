@@ -11,10 +11,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use proptest::prelude::*;
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
-    BasicKernel, Command, ContinueAsNewAdvicePolicy, HistoryEvent, LoadedRun, PendingUpdate,
-    PendingWorkflowTask, Reject, ReplayContext, StartRequest, StartWorkflowTaskRequest,
-    TerminateRequest, Transition, UpdateProtocolBody, UpdateRequest, WorkflowCommand,
-    WorkflowState, WorkflowTaskCompletedRequest, WorkflowTaskCompletionLimits,
+    AdmittedUpdateRequest, BasicKernel, Command, ContinueAsNewAdvicePolicy, HistoryEvent,
+    LoadedRun, PendingUpdate, PendingWorkflowTask, Reject, ReplayContext, StartRequest,
+    StartWorkflowTaskRequest, TerminateRequest, Transition, UpdateProtocolBody, UpdateRequest,
+    WorkflowCommand, WorkflowState, WorkflowTaskCompletedRequest, WorkflowTaskCompletionLimits,
     WorkflowTaskFailedCause, WorkflowTaskFailedRequest, WorkflowTaskType,
     event::HistoryEventKind,
     forget_lost_updates,
@@ -22,7 +22,7 @@ use tokeira_kernel::{
     limits::{UpdateLimit, UpdateLimitExceeded, UpdateLimits},
 };
 use tokeira_types::{
-    ExecutionStatus, LogicalTaskSeq, Memo, NamespaceId, Payload, Payloads, RequestContext,
+    ExecutionStatus, Headers, LogicalTaskSeq, Memo, NamespaceId, Payload, Payloads, RequestContext,
     RequestId, RunId, RunKey, SearchAttributes, ShardEpoch, TaskQueueName, TransitionSeq,
     WorkerIdentity, WorkflowId, WorkflowTaskToken, WorkflowType,
 };
@@ -325,9 +325,12 @@ fn message(index: usize, body: UpdateProtocolBody) -> WorkflowCommand {
 
 fn accepted(update_id: &str) -> UpdateProtocolBody {
     UpdateProtocolBody::Accepted {
+        accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+            update_id.to_string(),
+            "handler".to_string(),
+            payloads("update"),
+        )),
         update_id: update_id.into(),
-        update_name: "handler".into(),
-        input: payloads("update"),
         sequencing_event_id: 1,
     }
 }
@@ -612,6 +615,183 @@ proptest! {
             prop_assert!(terminated.next_state.history_admitted_updates.is_empty());
         }
     }
+}
+
+fn request_strategy() -> impl Strategy<Value = AdmittedUpdateRequest> {
+    let bytes = || proptest::collection::vec(proptest::collection::vec(any::<u8>(), 0..6), 0..3);
+    (
+        "[a-z]{0,8}",
+        proptest::option::of("[a-z]{0,6}"),
+        "[a-z]{0,8}",
+        bytes(),
+        bytes(),
+    )
+        .prop_map(
+            |(identity, header, request_id, completion_callbacks, links)| AdmittedUpdateRequest {
+                update_id: "update".into(),
+                identity,
+                update_name: "handler".into(),
+                header: header.map(|value| {
+                    Headers(BTreeMap::from([(
+                        "key".to_string(),
+                        Payload::new(value.into_bytes()),
+                    )]))
+                }),
+                input: Some(payloads("update")),
+                request_id,
+                completion_callbacks,
+                links,
+            },
+        )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    // Feature: v132-lifecycle-fidelity, Property 24: update events record what v1.32.0 records
+    // The accepted event carries the request the completion names, whole,
+    // unless a WorkflowExecutionUpdateAdmitted event of the run carries the
+    // update, when it carries none; the completed event carries the worker's
+    // identity (update/update.go:625-647, 775-785; update/registry.go:189-204;
+    // historybuilder/event_factory.go:432-463 @ v1.32.0).
+    #[test]
+    fn update_events_record_the_request_and_the_workers_meta(
+        request in request_strategy(),
+        history_admitted in any::<bool>(),
+        worker in "[a-z]{0,8}",
+        sequencing_event_id in 1i64..13,
+    ) {
+        let id = BTreeSet::from(["update".to_string()]);
+        let none = BTreeSet::new();
+        let (held, reapplied) = if history_admitted { (&none, &id) } else { (&id, &none) };
+        let state = with_task(
+            with_updates(open_state(), held, reapplied, 0),
+            WorkflowTaskType::Normal,
+            true,
+        );
+        let transition = BasicKernel
+            .apply(
+                LoadedRun::Existing(state.clone()),
+                completion(
+                    &state,
+                    vec![
+                        message(0, UpdateProtocolBody::Accepted {
+                            update_id: "update".into(),
+                            accepted_request: Some(request.clone()),
+                            sequencing_event_id,
+                        }),
+                        message(1, UpdateProtocolBody::Completed {
+                            update_id: "update".into(),
+                            result: payloads("result"),
+                            failure: None,
+                            identity: worker.clone(),
+                        }),
+                    ],
+                    vec!["update".into()],
+                    usize::MAX,
+                ),
+            )
+            .unwrap();
+        let update_events: Vec<_> = transition
+            .history_events
+            .iter()
+            .filter(|event| matches!(
+                event.kind,
+                HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 { .. }
+                    | HistoryEventKind::WorkflowExecutionUpdateCompletedV3 { .. }
+            ))
+            .collect();
+        prop_assert_eq!(update_events.len(), 2);
+        prop_assert_eq!(
+            &update_events[0].kind,
+            &HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+                update_id: "update".into(),
+                update_name: "handler".into(),
+                accepted_request_sequencing_event_id: sequencing_event_id,
+                accepted_request: (!history_admitted).then_some(request),
+            }
+        );
+        prop_assert_eq!(
+            &update_events[1].kind,
+            &HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+                update_id: "update".into(),
+                identity: worker,
+                update_name: "handler".into(),
+                accepted_event_id: update_events[0].event_id,
+                outcome: tokeira_kernel::UpdateEventOutcome::Success(payloads("result")),
+            }
+        );
+        prop_assert!(transition.next_state.history_admitted_updates.is_empty());
+    }
+}
+
+/// An acceptance that carries no request is recorded only for an update an
+/// admitted event of the run carries. For an update the run only admitted
+/// durably, or does not know, it is refused as not found, since no event
+/// would hold the request; with a request, an unknown update is rebuilt
+/// whatever the request holds (`update/registry.go:255-264`;
+/// `respondworkflowtaskcompleted/workflow_task_completed_handler.go:418-422 @
+/// v1.32.0`).
+#[test]
+fn an_acceptance_without_a_request_needs_an_admitted_event() {
+    let id = BTreeSet::from(["update".to_string()]);
+    let none = BTreeSet::new();
+    let accept = |held: &BTreeSet<String>,
+                  reapplied: &BTreeSet<String>,
+                  accepted_request: Option<AdmittedUpdateRequest>| {
+        let state = with_task(
+            with_updates(open_state(), held, reapplied, 0),
+            WorkflowTaskType::Normal,
+            true,
+        );
+        BasicKernel
+            .apply(
+                LoadedRun::Existing(state.clone()),
+                completion(
+                    &state,
+                    vec![message(
+                        0,
+                        UpdateProtocolBody::Accepted {
+                            update_id: "update".into(),
+                            accepted_request,
+                            sequencing_event_id: 1,
+                        },
+                    )],
+                    vec!["update".into()],
+                    usize::MAX,
+                ),
+            )
+            .map(|transition| {
+                transition
+                    .history_events
+                    .into_iter()
+                    .find_map(|event| match event.kind {
+                        HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+                            accepted_request,
+                            ..
+                        } => Some(accepted_request),
+                        _ => None,
+                    })
+                    .expect("the acceptance writes its event")
+            })
+    };
+    let not_found = |result: Result<Option<AdmittedUpdateRequest>, Reject>| {
+        matches!(
+            result,
+            Err(Reject::BadUpdateMessage { not_found: true, ref message })
+                if message.starts_with("update update wasn't found on the server.")
+        )
+    };
+
+    assert!(not_found(accept(&id, &none, None)));
+    assert!(not_found(accept(&none, &none, None)));
+    assert_eq!(accept(&none, &id, None), Ok(None));
+    // A request with no handler name is still a request.
+    let unnamed = AdmittedUpdateRequest::default();
+    assert_eq!(
+        accept(&none, &none, Some(unnamed.clone())),
+        Ok(Some(unnamed))
+    );
 }
 
 /// A speculative workflow task a worker has started stays for its completion,

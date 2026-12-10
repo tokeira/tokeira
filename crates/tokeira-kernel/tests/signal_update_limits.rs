@@ -305,9 +305,12 @@ fn message(index: usize, body: UpdateProtocolBody) -> WorkflowCommand {
 
 fn accepted(update_id: &str, update_name: &str) -> UpdateProtocolBody {
     UpdateProtocolBody::Accepted {
+        accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+            update_id.to_string(),
+            update_name.to_string(),
+            payloads("update"),
+        )),
         update_id: update_id.into(),
-        update_name: update_name.into(),
-        input: payloads("update"),
         sequencing_event_id: 1,
     }
 }
@@ -538,11 +541,7 @@ proptest! {
                 // both count as completed.
                 0 | 1 => vec![
                     message(2 * index, accepted(&update_id, "handler")),
-                    message(2 * index + 1, UpdateProtocolBody::Completed {
-                        update_id: update_id.clone(),
-                        result: payloads("result"),
-                        failure: (outcome == 1).then(|| Payload::new(b"failed".to_vec())),
-                    }),
+                    message(2 * index + 1, UpdateProtocolBody::Completed { update_id: update_id.clone(), result: payloads("result"), failure: (outcome == 1).then(|| Payload::new(b"failed".to_vec())), identity: String::new() }),
                 ],
                 // Rejected: never counts.
                 _ => vec![message(2 * index, UpdateProtocolBody::Rejected {
@@ -585,16 +584,16 @@ proptest! {
         }
         let body = match kind {
             0 => accepted("ghost", "handler"),
-            1 => accepted("ghost", ""),
+            1 => UpdateProtocolBody::Accepted {
+                update_id: "ghost".into(),
+                accepted_request: None,
+                sequencing_event_id: 1,
+            },
             2 => UpdateProtocolBody::Rejected {
                 update_id: "ghost".into(),
                 failure: Payload::new(b"rejected".to_vec()),
             },
-            _ => UpdateProtocolBody::Completed {
-                update_id: "ghost".into(),
-                result: payloads("result"),
-                failure: None,
-            },
+            _ => UpdateProtocolBody::Completed { update_id: "ghost".into(), result: payloads("result"), failure: None, identity: String::new() },
         };
         for index in 0..admitted_updates {
             state.admitted_updates.insert(format!("admitted-{index}"));

@@ -7,7 +7,7 @@ use tokeira_kernel::{
     StartRequest, UpdateProtocolBody, WorkflowCommand, WorkflowTaskCompletedRequest,
 };
 use tokeira_runtime::{
-    LaneConfig, PendingUpdateTransport, TimerScannerConfig, TokeiraRuntime, UpdateLifecycleError,
+    AdmittedUpdateRequest, LaneConfig, TimerScannerConfig, TokeiraRuntime, UpdateLifecycleError,
     UpdateLifecycleStage, UpdateOutcome, UpdateWaitPolicy, WorkflowTimeoutScannerConfig,
 };
 use tokeira_storage::{CommitResult, InMemoryStore, RunRepository};
@@ -34,10 +34,11 @@ async fn update_completed_notifies_waiting_caller() -> Result<()> {
                     workflow_id: workflow_id_for_update,
                     run_id: None,
                 },
-                "update-1".into(),
-                "set-value".into(),
-                payloads("input"),
-                None,
+                tokeira_kernel::AdmittedUpdateRequest::new(
+                    "update-1".to_string(),
+                    "set-value".to_string(),
+                    payloads("input"),
+                ),
                 request_context("update-1"),
                 Duration::milliseconds(200),
                 UpdateWaitPolicy::Completed,
@@ -65,9 +66,12 @@ async fn update_completed_notifies_waiting_caller() -> Result<()> {
                 WorkflowCommand::ProtocolMessage {
                     message_id: "msg-accept-update-1".into(),
                     body: UpdateProtocolBody::Accepted {
+                        accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+                            "update-1".to_string(),
+                            "set-value".to_string(),
+                            payloads("input"),
+                        )),
                         update_id: "update-1".into(),
-                        update_name: "set-value".into(),
-                        input: payloads("input"),
                         sequencing_event_id: 1,
                     },
                 },
@@ -118,10 +122,11 @@ async fn update_rejected_notifies_waiting_caller() -> Result<()> {
                     workflow_id: workflow_id_for_update,
                     run_id: None,
                 },
-                "update-1".into(),
-                "reject-me".into(),
-                payloads("input"),
-                None,
+                tokeira_kernel::AdmittedUpdateRequest::new(
+                    "update-1".to_string(),
+                    "reject-me".to_string(),
+                    payloads("input"),
+                ),
                 request_context("update-1"),
                 Duration::milliseconds(200),
                 UpdateWaitPolicy::Completed,
@@ -149,9 +154,12 @@ async fn update_rejected_notifies_waiting_caller() -> Result<()> {
                 WorkflowCommand::ProtocolMessage {
                     message_id: "msg-accept-update-1".into(),
                     body: UpdateProtocolBody::Accepted {
+                        accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+                            "update-1".to_string(),
+                            "reject-me".to_string(),
+                            payloads("input"),
+                        )),
                         update_id: "update-1".into(),
-                        update_name: "reject-me".into(),
-                        input: payloads("input"),
                         sequencing_event_id: 1,
                     },
                 },
@@ -202,10 +210,11 @@ async fn update_accepted_wait_returns_stage_without_outcome() -> Result<()> {
                     workflow_id: workflow_id_for_update,
                     run_id: None,
                 },
-                "update-1".into(),
-                "accept-only".into(),
-                payloads("input"),
-                None,
+                tokeira_kernel::AdmittedUpdateRequest::new(
+                    "update-1".to_string(),
+                    "accept-only".to_string(),
+                    payloads("input"),
+                ),
                 request_context("update-1"),
                 Duration::milliseconds(200),
                 UpdateWaitPolicy::Accepted,
@@ -232,9 +241,12 @@ async fn update_accepted_wait_returns_stage_without_outcome() -> Result<()> {
             commands: vec![WorkflowCommand::ProtocolMessage {
                 message_id: "msg-accept-update-1".into(),
                 body: UpdateProtocolBody::Accepted {
+                    accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+                        "update-1".to_string(),
+                        "accept-only".to_string(),
+                        payloads("input"),
+                    )),
                     update_id: "update-1".into(),
-                    update_name: "accept-only".into(),
-                    input: payloads("input"),
                     sequencing_event_id: 1,
                 },
             }],
@@ -278,10 +290,11 @@ async fn poll_update_reports_current_stage_and_unknown_not_found() -> Result<()>
                 workflow_id: workflow_id.clone(),
                 run_id: None,
             },
-            "update-1".into(),
-            "current-stage".into(),
-            payloads("input"),
-            None,
+            tokeira_kernel::AdmittedUpdateRequest::new(
+                "update-1".to_string(),
+                "current-stage".to_string(),
+                payloads("input"),
+            ),
             request_context("update-1"),
             Duration::milliseconds(200),
             UpdateWaitPolicy::Admitted,
@@ -349,10 +362,11 @@ async fn poll_update_waits_for_history_stage_or_returns_reached_stage() -> Resul
                     workflow_id: workflow_id_for_update,
                     run_id: None,
                 },
-                "update-1".into(),
-                "history-stage".into(),
-                payloads("input"),
-                None,
+                tokeira_kernel::AdmittedUpdateRequest::new(
+                    "update-1".to_string(),
+                    "history-stage".to_string(),
+                    payloads("input"),
+                ),
                 request_context("update-1"),
                 Duration::milliseconds(200),
                 UpdateWaitPolicy::Accepted,
@@ -379,9 +393,12 @@ async fn poll_update_waits_for_history_stage_or_returns_reached_stage() -> Resul
             commands: vec![WorkflowCommand::ProtocolMessage {
                 message_id: "msg-accept-update-1".into(),
                 body: UpdateProtocolBody::Accepted {
+                    accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+                        "update-1".to_string(),
+                        "history-stage".to_string(),
+                        payloads("input"),
+                    )),
                     update_id: "update-1".into(),
-                    update_name: "history-stage".into(),
-                    input: payloads("input"),
                     sequencing_event_id: 1,
                 },
             }],
@@ -436,10 +453,11 @@ async fn terminal_update_outcome_survives_runtime_recreation() -> Result<()> {
                 workflow_id: workflow_id.clone(),
                 run_id: None,
             },
-            "update-1".into(),
-            "restart-success".into(),
-            payloads("input"),
-            None,
+            tokeira_kernel::AdmittedUpdateRequest::new(
+                "update-1".to_string(),
+                "restart-success".to_string(),
+                payloads("input"),
+            ),
             request_context("update-1"),
             Duration::milliseconds(200),
             UpdateWaitPolicy::Admitted,
@@ -466,9 +484,12 @@ async fn terminal_update_outcome_survives_runtime_recreation() -> Result<()> {
                 WorkflowCommand::ProtocolMessage {
                     message_id: "msg-accept-update-1".into(),
                     body: UpdateProtocolBody::Accepted {
+                        accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+                            "update-1".to_string(),
+                            "restart-success".to_string(),
+                            payloads("input"),
+                        )),
                         update_id: "update-1".into(),
-                        update_name: "restart-success".into(),
-                        input: payloads("input"),
                         sequencing_event_id: 1,
                     },
                 },
@@ -519,15 +540,14 @@ async fn terminal_update_outcome_survives_runtime_recreation() -> Result<()> {
     let terminal_events = history
         .iter()
         .filter(|event| {
-            // The kernel now emits the failure-capable V2 completed shape
-            // (spec speculative-wft K6); the original variant stays
-            // decode-only.
+            // The kernel emits the current completed form (V3); the earlier
+            // forms stay decode-only.
             matches!(
                 &event.kind,
                 tokeira_kernel::HistoryEventKind::WorkflowExecutionUpdateCompleted {
                     update_id,
                     ..
-                } | tokeira_kernel::HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
+                } | tokeira_kernel::HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
                     update_id,
                     ..
                 } if update_id == "update-1"
@@ -553,10 +573,11 @@ async fn poll_update_is_read_only_for_known_and_unknown_updates() -> Result<()> 
                 workflow_id,
                 run_id: None,
             },
-            "update-1".into(),
-            "read-only".into(),
-            payloads("input"),
-            None,
+            tokeira_kernel::AdmittedUpdateRequest::new(
+                "update-1".to_string(),
+                "read-only".to_string(),
+                payloads("input"),
+            ),
             request_context("update-1"),
             Duration::milliseconds(200),
             UpdateWaitPolicy::Admitted,
@@ -622,10 +643,11 @@ async fn update_timeout_does_not_block_late_completion_commit() -> Result<()> {
                 workflow_id: workflow_id.clone(),
                 run_id: None,
             },
-            "update-1".into(),
-            "slow".into(),
-            payloads("input"),
-            None,
+            tokeira_kernel::AdmittedUpdateRequest::new(
+                "update-1".to_string(),
+                "slow".to_string(),
+                payloads("input"),
+            ),
             request_context("update-1"),
             Duration::milliseconds(20),
             UpdateWaitPolicy::Completed,
@@ -655,9 +677,12 @@ async fn update_timeout_does_not_block_late_completion_commit() -> Result<()> {
                 WorkflowCommand::ProtocolMessage {
                     message_id: "msg-accept-update-1".into(),
                     body: UpdateProtocolBody::Accepted {
+                        accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+                            "update-1".to_string(),
+                            "slow".to_string(),
+                            payloads("input"),
+                        )),
                         update_id: "update-1".into(),
-                        update_name: "slow".into(),
-                        input: payloads("input"),
                         sequencing_event_id: 1,
                     },
                 },
@@ -680,10 +705,10 @@ async fn update_timeout_does_not_block_late_completion_commit() -> Result<()> {
 
     wait_for_history(&store, run_key, |history| {
         history.iter().any(|event| {
-            // V2 completed shape (spec speculative-wft K6).
+            // The current completed form (V3).
             matches!(
                 &event.kind,
-                tokeira_kernel::HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
+                tokeira_kernel::HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
                     update_id,
                     outcome: tokeira_kernel::UpdateEventOutcome::Success(result),
                     ..
@@ -713,10 +738,11 @@ async fn run_close_notifies_waiting_update_callers() -> Result<()> {
                     workflow_id: workflow_id_for_update,
                     run_id: None,
                 },
-                "update-1".into(),
-                "close-me".into(),
-                payloads("input"),
-                None,
+                tokeira_kernel::AdmittedUpdateRequest::new(
+                    "update-1".to_string(),
+                    "close-me".to_string(),
+                    payloads("input"),
+                ),
                 request_context("update-1"),
                 Duration::milliseconds(200),
                 UpdateWaitPolicy::Completed,
@@ -787,10 +813,11 @@ async fn multiple_updates_resolved_in_single_wft() -> Result<()> {
                 workflow_id: wf1,
                 run_id: None,
             },
-            "update-1".into(),
-            "handler-a".into(),
-            payloads("input-1"),
-            None,
+            tokeira_kernel::AdmittedUpdateRequest::new(
+                "update-1".to_string(),
+                "handler-a".to_string(),
+                payloads("input-1"),
+            ),
             request_context("update-1"),
             Duration::milliseconds(500),
             UpdateWaitPolicy::Completed,
@@ -809,10 +836,11 @@ async fn multiple_updates_resolved_in_single_wft() -> Result<()> {
                 workflow_id: wf2,
                 run_id: None,
             },
-            "update-2".into(),
-            "handler-b".into(),
-            payloads("input-2"),
-            None,
+            tokeira_kernel::AdmittedUpdateRequest::new(
+                "update-2".to_string(),
+                "handler-b".to_string(),
+                payloads("input-2"),
+            ),
             request_context("update-2"),
             Duration::milliseconds(500),
             UpdateWaitPolicy::Completed,
@@ -846,9 +874,12 @@ async fn multiple_updates_resolved_in_single_wft() -> Result<()> {
                 WorkflowCommand::ProtocolMessage {
                     message_id: "msg-accept-update-1".into(),
                     body: UpdateProtocolBody::Accepted {
+                        accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+                            "update-1".to_string(),
+                            "handler-a".to_string(),
+                            payloads("input-1"),
+                        )),
                         update_id: "update-1".into(),
-                        update_name: "handler-a".into(),
-                        input: payloads("input-1"),
                         sequencing_event_id: 1,
                     },
                 },
@@ -859,9 +890,12 @@ async fn multiple_updates_resolved_in_single_wft() -> Result<()> {
                 WorkflowCommand::ProtocolMessage {
                     message_id: "msg-accept-update-2".into(),
                     body: UpdateProtocolBody::Accepted {
+                        accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+                            "update-2".to_string(),
+                            "handler-b".to_string(),
+                            payloads("input-2"),
+                        )),
                         update_id: "update-2".into(),
-                        update_name: "handler-b".into(),
-                        input: payloads("input-2"),
                         sequencing_event_id: 1,
                     },
                 },
@@ -913,21 +947,26 @@ async fn multiple_updates_resolved_in_single_wft() -> Result<()> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
 
-    // Feature: v132-lifecycle-fidelity, Property 23: the worker's update request carries the identity and no header
-    // The update keeps the input's header and the caller's identity exactly
-    // as sent, from which the edge builds the worker's request, whether the
-    // update reached a running workflow on its own or through an
+    // Feature: v132-lifecycle-fidelity, Property 23: the worker's update request is the request history records
+    // The update the worker is given is the request exactly as sent, whether
+    // the update reached a running workflow on its own or through an
     // Update-with-Start, or the run an Update-with-Start started
-    // (update/update.go:320-352; multioperation/api.go:207-223, 235-283
-    // @ v1.32.0).
+    // (update/update.go:320-352, 563-591; multioperation/api.go:207-223,
+    // 235-283 @ v1.32.0).
     #[test]
-    fn the_update_keeps_the_header_and_identity_as_sent(
+    fn the_workers_update_request_is_the_request_as_sent(
         fields in proptest::option::of(proptest::collection::btree_map(
             "[a-z]{1,8}",
             proptest::collection::vec(any::<u8>(), 0..8),
             0..3,
         )),
-        identity in proptest::option::of("[a-z]{0,12}"),
+        identity in "[a-z]{0,12}",
+        request_id in "[a-z]{0,12}",
+        completion_callbacks in proptest::collection::vec(
+            proptest::collection::vec(any::<u8>(), 0..8),
+            0..3,
+        ),
+        links in proptest::collection::vec(proptest::collection::vec(any::<u8>(), 0..8), 0..3),
         path in 0u8..3,
     ) {
         let tokio = tokio::runtime::Runtime::new().unwrap();
@@ -953,9 +992,16 @@ proptest! {
                         .collect(),
                 )
             });
-            let request = RequestContext {
-                caller_identity: identity.clone(),
-                ..request_context("update")
+            let request = request_context("update");
+            let sent = AdmittedUpdateRequest {
+                update_id: "update-1".into(),
+                identity,
+                update_name: "handler".into(),
+                header,
+                input: Some(payloads("input")),
+                request_id,
+                completion_callbacks,
+                links,
             };
             // 0: UpdateWorkflowExecution on a running workflow; 1: an
             // Update-with-Start that starts the run; 2: one applied to the
@@ -972,10 +1018,7 @@ proptest! {
                 let result = runtime
                     .execute_multi_operation(
                         start,
-                        "update-1".into(),
-                        "handler".into(),
-                        payloads("input"),
-                        header.clone(),
+                        sent.clone(),
                         request,
                         Duration::milliseconds(50),
                         UpdateWaitPolicy::Admitted,
@@ -996,10 +1039,7 @@ proptest! {
                             workflow_id,
                             run_id: None,
                         },
-                        "update-1".into(),
-                        "handler".into(),
-                        payloads("input"),
-                        header.clone(),
+                        sent.clone(),
                         request,
                         Duration::milliseconds(50),
                         UpdateWaitPolicy::Admitted,
@@ -1014,13 +1054,7 @@ proptest! {
                 .unwrap();
             prop_assert_eq!(
                 runtime.pending_update_transports(task.run_key, false),
-                vec![PendingUpdateTransport {
-                    update_id: "update-1".into(),
-                    update_name: "handler".into(),
-                    input: payloads("input"),
-                    header,
-                    identity: identity.unwrap_or_default(),
-                }]
+                vec![sent]
             );
             Ok(())
         })?;

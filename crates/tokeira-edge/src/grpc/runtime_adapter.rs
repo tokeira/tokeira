@@ -7,22 +7,22 @@ use tokeira_kernel::{
     TerminateRequest, WorkflowTaskCompletedRequest,
 };
 use tokeira_runtime::{
-    CreateDeployment, CreateVersion, DeleteDeployment, DeleteVersion, DeleteWorkflowRequest,
-    DeploymentPage, DeploymentRegistry, DeploymentView, DescribeVersion, ListDeployments,
-    MultiOperationResult, PendingUpdateTransport, QueryResult, RegisterPolledDeployment,
-    RegistryError, ResetWorkflowResult, SetCurrent, SetCurrentOutcome, SetManager,
-    SetManagerOutcome, SetRamping, SetRampingOutcome, SignalWithStartResult, StartWorkflowResult,
-    StartedActivityTask, TaskQueueVersioningView, TokeiraRuntime, UpdateActivitiesOptionsRequest,
-    UpdateComputeConfig, UpdateLifecycleSnapshot, UpdateMetadata, UpdateTransportResolution,
-    UpdateWaitPolicy, ValidateComputeConfig, VersionMetadataView, VersionView, WorkflowDeletion,
+    AdmittedUpdateRequest, CreateDeployment, CreateVersion, DeleteDeployment, DeleteVersion,
+    DeleteWorkflowRequest, DeploymentPage, DeploymentRegistry, DeploymentView, DescribeVersion,
+    ListDeployments, MultiOperationResult, QueryResult, RegisterPolledDeployment, RegistryError,
+    ResetWorkflowResult, SetCurrent, SetCurrentOutcome, SetManager, SetManagerOutcome, SetRamping,
+    SetRampingOutcome, SignalWithStartResult, StartWorkflowResult, StartedActivityTask,
+    TaskQueueVersioningView, TokeiraRuntime, UpdateActivitiesOptionsRequest, UpdateComputeConfig,
+    UpdateLifecycleSnapshot, UpdateMetadata, UpdateTransportResolution, UpdateWaitPolicy,
+    ValidateComputeConfig, VersionMetadataView, VersionView, WorkflowDeletion,
 };
 use tokeira_storage::{
     CommitResult, ConflictToken, DeploymentKey, DeploymentTaskQueueType, RunRepository,
     WorkerDeploymentVersionStatus,
 };
 use tokeira_types::{
-    ActivityTaskToken, BuildId, DeploymentId, ExecutionRef, Headers, NamespaceId, Payload,
-    Payloads, QueueKey, RequestContext, RunKey, TaskKind, TaskQueueName, WorkerIdentity,
+    ActivityTaskToken, BuildId, DeploymentId, ExecutionRef, NamespaceId, Payload, Payloads,
+    QueueKey, RequestContext, RunKey, TaskKind, TaskQueueName, WorkerIdentity,
 };
 
 use crate::{
@@ -741,10 +741,7 @@ where
     async fn update_workflow(
         &self,
         execution: ExecutionRef,
-        update_id: String,
-        update_name: String,
-        input: Payloads,
-        header: Option<Headers>,
+        update: AdmittedUpdateRequest,
         request: RequestContext,
         timeout: std::time::Duration,
         wait_policy: UpdateWaitPolicy,
@@ -756,10 +753,7 @@ where
         self.runtime
             .update_workflow(
                 execution,
-                update_id,
-                update_name,
-                input,
-                header,
+                update,
                 request,
                 timeout,
                 wait_policy,
@@ -772,10 +766,7 @@ where
     async fn execute_multi_operation(
         &self,
         start: StartRequest,
-        update_id: String,
-        update_name: String,
-        input: Payloads,
-        header: Option<Headers>,
+        update: AdmittedUpdateRequest,
         request: RequestContext,
         timeout: std::time::Duration,
         wait_policy: UpdateWaitPolicy,
@@ -788,10 +779,7 @@ where
         self.runtime
             .execute_multi_operation_refusing_new_run(
                 start,
-                update_id,
-                update_name,
-                input,
-                header,
+                update,
                 request,
                 timeout,
                 wait_policy,
@@ -820,7 +808,7 @@ where
         &self,
         run_key: tokeira_types::RunKey,
         include_sent: bool,
-    ) -> Result<Vec<PendingUpdateTransport>> {
+    ) -> Result<Vec<AdmittedUpdateRequest>> {
         Ok(self
             .runtime
             .pending_update_transports(run_key, include_sent))
@@ -841,7 +829,7 @@ where
         &self,
         run_key: tokeira_types::RunKey,
         update_id: String,
-    ) -> Result<Option<(String, Payloads)>> {
+    ) -> Result<Option<AdmittedUpdateRequest>> {
         Ok(self
             .runtime
             .update_registry()

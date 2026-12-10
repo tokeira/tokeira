@@ -20,9 +20,9 @@ use tokeira_kernel::{
     WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowTaskCompletedRequest,
 };
 use tokeira_runtime::{
-    BatchOperationEntry, BatchOperationParams, BatchOperationState, BatchOperationStore,
-    BatchOperationType, BatchProgressCounters, BatchResetTarget, BufferedQueryRegistry,
-    DeleteWorkflowRequest, InMemoryBroker, JobId, LaneConfig, PendingUpdateTransport, QueryResult,
+    AdmittedUpdateRequest, BatchOperationEntry, BatchOperationParams, BatchOperationState,
+    BatchOperationStore, BatchOperationType, BatchProgressCounters, BatchResetTarget,
+    BufferedQueryRegistry, DeleteWorkflowRequest, InMemoryBroker, JobId, LaneConfig, QueryResult,
     ResetWorkflowResult, ScheduleStore, SignalWithStartResult, StartWorkflowResult,
     TimerScannerConfig, TokeiraRuntime, UpdateLifecycleSnapshot, UpdateTransportResolution,
     UpdateWaitPolicy, WorkerRegistry, WorkflowDeletion, WorkflowExecutionRef,
@@ -306,10 +306,7 @@ impl WorkflowRuntimeApi for RecordingRuntime {
     async fn update_workflow(
         &self,
         _execution: ExecutionRef,
-        _update_id: String,
-        _update_name: String,
-        _input: Payloads,
-        _header: Option<tokeira_types::Headers>,
+        _update: tokeira_runtime::AdmittedUpdateRequest,
         _request: RequestContext,
         _timeout: Duration,
         _wait_policy: UpdateWaitPolicy,
@@ -323,7 +320,7 @@ impl WorkflowRuntimeApi for RecordingRuntime {
         &self,
         _run_key: RunKey,
         _include_sent: bool,
-    ) -> Result<Vec<PendingUpdateTransport>> {
+    ) -> Result<Vec<AdmittedUpdateRequest>> {
         Ok(Vec::new())
     }
 
@@ -340,7 +337,7 @@ impl WorkflowRuntimeApi for RecordingRuntime {
         &self,
         _run_key: RunKey,
         _update_id: String,
-    ) -> Result<Option<(String, Payloads)>> {
+    ) -> Result<Option<AdmittedUpdateRequest>> {
         Ok(None)
     }
 

@@ -6006,12 +6006,7 @@ proptest! {
                 sticky: None,
                 commands: vec![WorkflowCommand::ProtocolMessage {
                     message_id: "msg-1".into(),
-                    body: UpdateProtocolBody::Accepted {
-                        update_id: "update-1".into(),
-                        update_name: "handler".into(),
-                        input,
-                        sequencing_event_id: 1,
-                    },
+                    body: UpdateProtocolBody::Accepted { accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new("update-1".to_string(), "handler".to_string(), input)), update_id: "update-1".into(), sequencing_event_id: 1 },
                 }],
                 eager_activities: Default::default(),
                 inline_workflow_task: None,
@@ -6050,11 +6045,7 @@ proptest! {
                 sticky: None,
                 commands: vec![WorkflowCommand::ProtocolMessage {
                     message_id: "msg-2".into(),
-                    body: UpdateProtocolBody::Completed {
-                        update_id: "update-1".into(),
-                        result,
-                        failure: None,
-                    },
+                    body: UpdateProtocolBody::Completed { update_id: "update-1".into(), result, failure: None, identity: String::new() },
                 }],
                 eager_activities: Default::default(),
                 inline_workflow_task: None,
@@ -8890,22 +8881,13 @@ proptest! {
                             if accepted.contains(&update_id) {
                                 continue;
                             }
-                            UpdateProtocolBody::Accepted {
-                                update_id: update_id.clone(),
-                                update_name: "handler".into(),
-                                input: payloads("update"),
-                                sequencing_event_id: 1,
-                            }
+                            UpdateProtocolBody::Accepted { accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(update_id.clone(), "handler".to_string(), payloads("update"))), update_id: update_id.clone(), sequencing_event_id: 1 }
                         }
                         2 => {
                             if !accepted.contains(&update_id) {
                                 continue;
                             }
-                            UpdateProtocolBody::Completed {
-                                update_id: update_id.clone(),
-                                result: payloads("result"),
-                                failure: None,
-                            }
+                            UpdateProtocolBody::Completed { update_id: update_id.clone(), result: payloads("result"), failure: None, identity: String::new() }
                         }
                         _ => UpdateProtocolBody::Rejected {
                             update_id: update_id.clone(),

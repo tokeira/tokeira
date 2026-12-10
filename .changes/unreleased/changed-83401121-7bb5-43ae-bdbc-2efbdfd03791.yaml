@@ -1,0 +1,5 @@
+kind: changed
+body: Older binaries cannot read the update history events this release writes, so a run that holds one fails to load on an older node, during a rolling upgrade or after a rollback.
+time: 2026-12-10T02:10:00+00:00
+custom:
+    Slice: 83401121-7bb5-43ae-bdbc-2efbdfd03791

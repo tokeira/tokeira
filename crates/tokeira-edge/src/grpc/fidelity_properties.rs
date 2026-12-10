@@ -183,8 +183,8 @@ proptest! {
     }
 
     // Feature: v132-lifecycle-fidelity, Property 11: callback precondition
-    // Translation carries whether callbacks come without a request id and
-    // otherwise translates as if there were none; the refusal it leads to is the
+    // Translation carries the callbacks as sent and whether they come without
+    // a request id, and changes nothing else; the refusal it leads to is the
     // complete INVALID_ARGUMENT, alone or as the update leg of a multi-operation
     // (service/history/workflow/update/validation.go:47-54, update.go:384-395;
     // service/history/api/multioperation/api.go:399-418 @ v1.32.0).
@@ -204,6 +204,8 @@ proptest! {
         without_callbacks.request.as_mut().unwrap().completion_callbacks.clear();
         // The measured size is the request's as received, callbacks included.
         let mut expected = update_request_to_edge(without_callbacks).unwrap();
+        prop_assert_eq!(accepted.completion_callbacks.len(), callbacks);
+        expected.completion_callbacks = accepted.completion_callbacks.clone();
         expected.request_bytes = accepted.request_bytes;
         expected.callbacks_without_request_id = accepted.callbacks_without_request_id;
         prop_assert_eq!(accepted, expected);
@@ -222,45 +224,116 @@ proptest! {
         prop_assert_eq!(&failure.statuses[1].message, tokeira_kernel::UPDATE_CALLBACKS_WITHOUT_REQUEST_ID);
     }
 
-    // Feature: v132-lifecycle-fidelity, Property 23: the worker's update request carries the identity and no header
-    // Translation keeps the update's input header and the caller's identity,
-    // and the request message the worker receives carries the identity, name
-    // and arguments as sent and no header, which the update's accepted event
-    // does not record (service/frontend/workflow_handler.go:5428-5479;
-    // service/history/workflow/update/update.go:320-352, 563-591 @ v1.32.0).
+    // Feature: v132-lifecycle-fidelity, Property 23: the worker's update request is the request history records
+    // The request the worker receives is the request as sent, and it equals
+    // the request an SDK rebuilds from history: the accepted event's
+    // `accepted_request`, the request a worker echoes for an update the owner
+    // no longer holds, and the admitted event's request where the accepted
+    // event has none (service/frontend/workflow_handler.go:5428-5479;
+    // service/history/workflow/update/update.go:320-352, 563-591, 625-647;
+    // service/history/ndc/workflow_resetter.go:970-1013 @ v1.32.0).
     #[test]
-    fn the_workers_update_request_carries_the_identity_and_no_header(
+    fn the_workers_update_request_is_the_request_history_records(
         fields in proptest::option::of(proptest::collection::btree_map("[a-z]{1,8}", proptest::collection::vec(any::<u8>(), 0..8), 0..3)),
         identity in "[a-z]{0,12}",
+        request_id in "[a-z]{0,12}",
+        callback_urls in proptest::collection::vec("[A-Za-z]{1,12}", 0..3),
+        link_ids in proptest::collection::vec("[a-z]{1,8}", 0..3),
+        // No arguments field, an empty one, or payloads: three different
+        // requests on the wire. Payload metadata is generated as text, which
+        // is how a stored payload keeps it.
+        args in proptest::option::of(proptest::collection::vec(
+            (proptest::collection::vec(any::<u8>(), 0..8), proptest::collection::btree_map("[a-z]{1,6}", "[ -~]{0,8}", 0..3)),
+            0..3,
+        )),
         event_id in 1i64..1_000,
     ) {
+        let args = args.map(|payloads| proto_common::Payloads {
+            payloads: payloads.into_iter().map(|(data, metadata)| proto_common::Payload {
+                data, metadata: metadata.into_iter().map(|(key, value)| (key, value.into_bytes())).collect(), ..Default::default()
+            }).collect(),
+        });
         let header = fields.map(|fields| proto_common::Header {
             fields: fields.into_iter().map(|(key, data)| (key, proto_common::Payload { data, ..Default::default() })).collect(),
         });
-        let input = update::Input { header, name: "handler".into(), args: Some(proto_common::Payloads::default()) };
-        let request = workflowservice::UpdateWorkflowExecutionRequest {
+        let link = |id: &String| proto_common::Link {
+            variant: Some(proto_common::link::Variant::Workflow(proto_common::link::Workflow {
+                namespace: "default".into(), workflow_id: id.clone(), ..Default::default()
+            })),
+        };
+        let links: Vec<_> = link_ids.iter().map(link).collect();
+        // Header names keep their case, and an internal callback is kept as sent.
+        let mut completion_callbacks: Vec<_> = callback_urls.iter().map(|url| proto_common::Callback {
+            variant: Some(proto_common::callback::Variant::Nexus(proto_common::callback::Nexus {
+                url: url.clone(), header: [("Token-Header".to_string(), url.clone())].into(),
+            })),
+            links: links.clone(),
+        }).collect();
+        completion_callbacks.push(proto_common::Callback {
+            variant: Some(proto_common::callback::Variant::Internal(proto_common::callback::Internal { data: vec![1, 2, 3] })),
+            links: links.clone(),
+        });
+        let as_sent = update::Request {
+            // A request with callbacks needs a request id to be admitted.
+            request_id: format!("r{request_id}"), completion_callbacks, links,
+            meta: Some(update::Meta { update_id: "update".into(), identity: identity.clone() }),
+            input: Some(update::Input { header, name: "handler".into(), args }),
+        };
+        let edge = update_request_to_edge(workflowservice::UpdateWorkflowExecutionRequest {
             namespace: "default".into(), workflow_execution: Some(proto_common::WorkflowExecution { workflow_id: "workflow".into(), run_id: String::new() }),
-            request: Some(update::Request {
-                meta: Some(update::Meta { update_id: "update".into(), identity: identity.clone() }),
-                input: Some(input.clone()), ..Default::default()
-            }), ..Default::default()
-        };
-        let edge = update_request_to_edge(request).unwrap();
+            request: Some(as_sent.clone()), ..Default::default()
+        }).unwrap();
         prop_assert_eq!(edge.identity.as_deref(), Some(identity.as_str()).filter(|identity| !identity.is_empty()));
-        prop_assert_eq!(edge.header.as_ref().map(tokeira_proto::conversions::common::headers_from_domain), input.header.clone());
-        // The runtime holds the identity as the update's caller identity, empty
-        // when none was sent.
-        let transport = tokeira_runtime::PendingUpdateTransport {
-            update_id: edge.update_id, update_name: edge.update_name, input: edge.input,
-            header: edge.header, identity: edge.identity.unwrap_or_default(),
+        let admitted = tokeira_runtime::AdmittedUpdateRequest {
+            update_id: edge.update_id, identity: edge.identity.unwrap_or_default(), update_name: edge.update_name,
+            header: edge.header, input: edge.input, request_id: edge.request_id,
+            completion_callbacks: edge.completion_callbacks, links: edge.links,
         };
-        let message = crate::grpc::workflow_dispatch::update_message(&transport, event_id);
+
+        let message = crate::grpc::workflow_dispatch::update_message(&admitted, event_id);
         prop_assert_eq!(message.protocol_instance_id.as_str(), "update");
         prop_assert_eq!(message.sequencing_event_id, Some(event_id));
         let body = prost_types::Any::decode(message.body.as_slice()).unwrap();
         prop_assert_eq!(body.type_url.as_str(), "type.googleapis.com/temporal.api.update.v1.Request");
-        let sent = update::Request::decode(body.value.as_slice()).unwrap();
-        prop_assert_eq!(sent.meta, Some(update::Meta { update_id: "update".into(), identity }));
-        prop_assert_eq!(sent.input, Some(update::Input { header: None, ..input }));
+        let received = update::Request::decode(body.value.as_slice()).unwrap();
+        prop_assert_eq!(&received, &as_sent);
+
+        let event = |kind| tokeira_kernel::HistoryEvent { event_id, happened_at: time::OffsetDateTime::UNIX_EPOCH, kind };
+        let serialized = |kind| tokeira_proto::history::History::decode(crate::translate::history_serializer::serialize_history(&[event(kind)]).as_slice()).unwrap().events.remove(0);
+        let accepted = serialized(tokeira_kernel::HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+            update_id: "update".into(), update_name: "handler".into(),
+            accepted_request_sequencing_event_id: event_id, accepted_request: Some(admitted.clone()),
+        });
+        // The accepted event's own links are those of its Nexus callbacks.
+        prop_assert_eq!(accepted.links.len(), callback_urls.len() * link_ids.len());
+        let Some(tokeira_proto::history::history_event::Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(accepted)) = accepted.attributes else {
+            return Err(TestCaseError::fail("accepted attributes"));
+        };
+        prop_assert_eq!(accepted.accepted_request.as_ref(), Some(&received));
+
+        // An update the owner no longer holds is accepted with the request the
+        // worker echoes, which is the request it received.
+        let acceptance = update::Acceptance {
+            accepted_request_message_id: message.id.clone(), accepted_request_sequencing_event_id: event_id,
+            accepted_request: Some(received.clone()),
+        };
+        let echoed = crate::grpc::translate::protocol_message_body_for_test(
+            &prost_types::Any { type_url: "type.googleapis.com/temporal.api.update.v1.Acceptance".into(), value: acceptance.encode_to_vec() }.encode_to_vec(),
+            "update".into(),
+        ).unwrap();
+        prop_assert_eq!(echoed, tokeira_kernel::UpdateProtocolBody::Accepted {
+            update_id: "update".into(), accepted_request: Some(admitted.clone()), sequencing_event_id: event_id,
+        });
+
+        // A reset's admitted event carries the request, and the accepted event
+        // after it carries none.
+        let reapplied = serialized(tokeira_kernel::HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 {
+            request: admitted, origin: tokeira_kernel::UpdateAdmittedOrigin::Reapply,
+        });
+        let Some(tokeira_proto::history::history_event::Attributes::WorkflowExecutionUpdateAdmittedEventAttributes(reapplied)) = reapplied.attributes else {
+            return Err(TestCaseError::fail("admitted attributes"));
+        };
+        prop_assert_eq!(reapplied.request.as_ref(), Some(&received));
+        prop_assert_eq!(reapplied.origin, tokeira_proto::enums::UpdateAdmittedEventOrigin::Reapply as i32);
     }
 }

@@ -4754,10 +4754,7 @@ mod tests {
         async fn update_workflow(
             &self,
             _execution: tokeira_types::ExecutionRef,
-            _update_id: String,
-            _update_name: String,
-            _input: tokeira_types::Payloads,
-            _header: Option<tokeira_types::Headers>,
+            _update: tokeira_runtime::AdmittedUpdateRequest,
             _request: tokeira_types::RequestContext,
             _timeout: std::time::Duration,
             _wait_policy: tokeira_runtime::UpdateWaitPolicy,
@@ -4771,7 +4768,7 @@ mod tests {
             &self,
             _run_key: tokeira_types::RunKey,
             _include_sent: bool,
-        ) -> Result<Vec<tokeira_runtime::PendingUpdateTransport>> {
+        ) -> Result<Vec<tokeira_runtime::AdmittedUpdateRequest>> {
             Ok(Vec::new())
         }
 
@@ -4787,7 +4784,7 @@ mod tests {
             &self,
             _run_key: tokeira_types::RunKey,
             _update_id: String,
-        ) -> Result<Option<(String, tokeira_types::Payloads)>> {
+        ) -> Result<Option<tokeira_runtime::AdmittedUpdateRequest>> {
             Ok(None)
         }
 
@@ -4949,10 +4946,7 @@ mod tests {
         async fn update_workflow(
             &self,
             _execution: tokeira_types::ExecutionRef,
-            _update_id: String,
-            _update_name: String,
-            _input: tokeira_types::Payloads,
-            _header: Option<tokeira_types::Headers>,
+            _update: tokeira_runtime::AdmittedUpdateRequest,
             _request: tokeira_types::RequestContext,
             _timeout: std::time::Duration,
             _wait_policy: tokeira_runtime::UpdateWaitPolicy,
@@ -4966,7 +4960,7 @@ mod tests {
             &self,
             _run_key: tokeira_types::RunKey,
             _include_sent: bool,
-        ) -> Result<Vec<tokeira_runtime::PendingUpdateTransport>> {
+        ) -> Result<Vec<tokeira_runtime::AdmittedUpdateRequest>> {
             Ok(Vec::new())
         }
 
@@ -4982,7 +4976,7 @@ mod tests {
             &self,
             _run_key: tokeira_types::RunKey,
             _update_id: String,
-        ) -> Result<Option<(String, tokeira_types::Payloads)>> {
+        ) -> Result<Option<tokeira_runtime::AdmittedUpdateRequest>> {
             Ok(None)
         }
 
@@ -5142,10 +5136,7 @@ mod tests {
         async fn update_workflow(
             &self,
             _execution: tokeira_types::ExecutionRef,
-            _update_id: String,
-            _update_name: String,
-            _input: tokeira_types::Payloads,
-            _header: Option<tokeira_types::Headers>,
+            _update: tokeira_runtime::AdmittedUpdateRequest,
             _request: tokeira_types::RequestContext,
             _timeout: std::time::Duration,
             _wait_policy: tokeira_runtime::UpdateWaitPolicy,
@@ -5159,7 +5150,7 @@ mod tests {
             &self,
             _run_key: tokeira_types::RunKey,
             _include_sent: bool,
-        ) -> Result<Vec<tokeira_runtime::PendingUpdateTransport>> {
+        ) -> Result<Vec<tokeira_runtime::AdmittedUpdateRequest>> {
             Ok(Vec::new())
         }
 
@@ -5176,7 +5167,7 @@ mod tests {
             &self,
             _run_key: tokeira_types::RunKey,
             _update_id: String,
-        ) -> Result<Option<(String, tokeira_types::Payloads)>> {
+        ) -> Result<Option<tokeira_runtime::AdmittedUpdateRequest>> {
             Ok(None)
         }
 

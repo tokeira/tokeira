@@ -155,11 +155,10 @@ update.
    `service/history/workflow/update/update.go:301-315 @ v1.31.0`). `v1.32.0` does the same, and
    refuses an update carrying completion callbacks without a request ID after the payload limit
    (`v132-lifecycle-fidelity` Requirements 3.8–3.10 and 7.4).
-   Tokeira compares the start's request ID with the request ID that started the run and with no
-   other. This is a difference from `v1.31.0` and `v1.32.0`, which also deduplicate the start
-   against a request ID that a later start attached to the run, running or closed
-   (`service/history/api/startworkflow/api.go:328-347 @ v1.31.0`; `:338-359 @ v1.32.0`); Tokeira
-   sends such a start on to the ID policies.
+   The start is deduplicated against every request ID the run records, running or closed: the
+   one that started it, each one a later start attached and each update's
+   (`service/history/api/startworkflow/api.go:338-359 @ v1.32.0`; `v132-lifecycle-fidelity`
+   Requirement 21).
    A run the call starts with a pinned override reactivates its pinned version as soon as the run
    is made, so also when the update operation then fails; a call that uses an existing workflow
    reactivates nothing (`service/history/api/startworkflow/api.go:212-217, 224 @ v1.31.0`).

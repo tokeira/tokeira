@@ -77,11 +77,11 @@ Add the serde-skipped time to the kernel, persist it through the State_Extension
     - _Requirements: 5.1, 5.3_
 
 - [x] 6. Edge and engine
-  - [x] 6.1 `translate::RespondActivityTaskFailedRequest.last_heartbeat_details`, mapped by `respond_activity_failed_to_edge`; `WorkflowRuntimeApi::fail_activity_task` and its implementations take it; the by-id path passes `None`
+  - [x] 6.1 `translate::RespondActivityTaskFailedRequest.last_heartbeat_details`, mapped by `respond_activity_failed_to_edge`; `WorkflowRuntimeApi::fail_activity_task` and its implementations take it; `respond_activity_failed_by_id_to_edge` maps the by-id request's details and `fail_activity_task_by_id` takes them
     - _Requirements: 4.3, 4.4_
   - [x] 6.2 `PendingActivityDescription.last_heartbeat_at`, filled by the engine's Describe builder; `pending_activity_to_proto` sets `last_heartbeat_time`
     - _Requirements: 6.1, 6.2, 6.3_
-  - [x] 6.3 Unit tests: the failure's details reach the runtime; a by-id failure with details changes neither details nor time; Describe with and without a time, and with details but no time
+  - [x] 6.3 Unit tests: the failure's details reach the runtime; a by-id failure with details records them in the retry (`failed_by_id_records_the_heartbeat_details_it_carries`, `failure_by_id_with_heartbeat_details_records_progress_in_the_retry`); Describe with and without a time, and with details but no time
     - _Requirements: 4.4, 6.1, 6.2, 6.3_
 
 - [x] 7. Documentation: describe the State_Extension in `docs/crates/storage.md`, and the heartbeat time in the kernel's activity documentation

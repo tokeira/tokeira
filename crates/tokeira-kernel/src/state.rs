@@ -294,11 +294,22 @@ pub struct WorkflowState {
     pub close_failure: Option<Payload>,
     /// Maps each request id that authored an event on this run to the authoring
     /// event (mirrors `persistencespb.RequestIDInfo`,
-    /// `WorkflowExecutionInfo.request_ids @ v1.31.0`). The start request id maps
-    /// to the `WorkflowExecutionStarted` event; each request that attaches via a
-    /// `UseExisting` conflict resolution maps to the `WorkflowExecutionOptionsUpdated`
-    /// event it authored. Surfaced through `DescribeWorkflowExecution`'s
+    /// `WorkflowExecutionState.request_ids`, which `AttachRequestID` writes,
+    /// `service/history/workflow/mutable_state_impl.go:2584-2601 @ v1.32.0`).
+    /// The start request id maps to the `WorkflowExecutionStarted` event; each
+    /// request that attaches via a `UseExisting` conflict resolution maps to
+    /// the `WorkflowExecutionOptionsUpdated` event it authored; and an update's
+    /// request id maps to the `WorkflowExecutionUpdateAdmitted` or
+    /// `WorkflowExecutionUpdateAccepted` event that carries the update's
+    /// request (`mutable_state_impl.go:5640-5643, 5717-5721 @ v1.32.0`). A
+    /// start that reuses any of these ids is answered from the run instead of
+    /// starting another. Surfaced through `DescribeWorkflowExecution`'s
     /// `WorkflowExtendedInfo.request_id_infos`.
+    ///
+    /// The runtime also records each signal's request id here, for Describe.
+    /// v1.32.0 keeps those apart from the ids a start is checked against, so
+    /// an entry of the signaled event type never deduplicates a start, and a
+    /// signal that reuses an id replaces that id's entry.
     #[serde(default)]
     pub request_id_infos: BTreeMap<String, RequestIdInfo>,
     /// Events admitted while a workflow task was started, held here (without
@@ -377,6 +388,17 @@ pub const EVENT_TYPE_WORKFLOW_EXECUTION_STARTED: i32 = 1;
 /// See [`EVENT_TYPE_WORKFLOW_EXECUTION_STARTED`]. `WorkflowExecutionOptionsUpdated`
 /// is the event an attaching `UseExisting` request authors.
 pub const EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED: i32 = 55;
+/// See [`EVENT_TYPE_WORKFLOW_EXECUTION_STARTED`]. `WorkflowExecutionUpdateAccepted`
+/// is the event an update's request id authors when the event carries the
+/// update's request.
+pub const EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED: i32 = 41;
+/// See [`EVENT_TYPE_WORKFLOW_EXECUTION_STARTED`]. `WorkflowExecutionUpdateAdmitted`
+/// is the event an update's request id authors when a reset reapplies the
+/// update onto its new run.
+pub const EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED: i32 = 47;
+/// See [`EVENT_TYPE_WORKFLOW_EXECUTION_STARTED`]. `WorkflowExecutionSignaled` is
+/// the event a signal's request id authors.
+pub const EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED: i32 = 26;
 
 /// Per-run record of the event a request id authored.
 ///

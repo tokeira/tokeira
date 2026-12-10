@@ -961,7 +961,7 @@ pub struct RespondActivityTaskFailedRequest {
     /// Outer failure fields consumed by the runtime retry decision.
     pub failure_classification: tokeira_runtime::retry::ActivityFailure,
     /// Progress the worker reports with the failure; a retry records it as a
-    /// heartbeat (respondactivitytaskfailed/api.go:87-94 @ v1.31.0).
+    /// heartbeat (respondactivitytaskfailed/api.go:87-95 @ v1.32.0).
     pub last_heartbeat_details: Option<Payloads>,
     pub identity: String,
     /// Whether the worker sent a failure that has no ApplicationFailureInfo.
@@ -985,6 +985,9 @@ pub struct RespondActivityTaskFailedByIdRequest {
     pub failure: Payload,
     /// Outer failure fields consumed by the runtime retry decision.
     pub failure_classification: tokeira_runtime::retry::ActivityFailure,
+    /// Progress the worker reports with the failure, recorded as on the call
+    /// by task token (`service/frontend/workflow_handler.go:2028-2033 @ v1.32.0`).
+    pub last_heartbeat_details: Option<Payloads>,
     pub identity: String,
 }
 

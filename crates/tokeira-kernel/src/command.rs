@@ -2249,6 +2249,13 @@ pub enum UpdateProtocolBody {
         /// (`service/history/historybuilder/event_factory.go:450-463 @
         /// v1.32.0`).
         identity: String,
+        /// The response's `meta.update_id` as the worker sent it; `None` when
+        /// the response has no `meta`. The kernel refuses a response without
+        /// `meta`, with an empty id, or with an id other than `update_id`
+        /// (`validateResponseMsg`,
+        /// `service/history/workflow/update/validation.go:80-88 @ v1.32.0`).
+        #[serde(default)]
+        meta_update_id: Option<String>,
     },
     /// The worker rejected the update.
     Rejected { update_id: String, failure: Payload },

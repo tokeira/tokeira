@@ -1,0 +1,5 @@
+kind: changed
+body: A start that reuses a request ID its workflow's run already records, an update's included, is answered from that run and starts nothing, as in v1.32.0.
+time: 2026-12-10T12:00:00+00:00
+custom:
+    Slice: 07e1b420-e77a-4083-96c9-625cd5be7b50

@@ -395,6 +395,7 @@ async fn completed_update(
                         result: payloads("done"),
                         failure: None,
                         identity: String::new(),
+                        meta_update_id: Some(UPDATE_ID.to_string()),
                     },
                 },
             ],
@@ -535,6 +536,7 @@ async fn a_response_for_a_completed_update_fails_the_task() -> Result<()> {
             result: payloads("again"),
             failure: None,
             identity: String::new(),
+            meta_update_id: Some(UPDATE_ID.to_string()),
         },
     )
     .await

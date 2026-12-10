@@ -1352,12 +1352,14 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .await?;
         // Answer empty at once when the caller's deadline leaves no more than the tail
         // room, after admission (service/frontend/workflow_handler.go:1313-1315
-        // @ v1.31.0). Standalone availability and workflow offers share this deadline.
+        // @ v1.31.0). Standalone availability and workflow offers share this deadline,
+        // so the poll's jitter is drawn once, here (`pollTask`,
+        // `service/matching/matching_engine.go:3036-3050 @ v1.32.0`).
         let entered = tokio::time::Instant::now();
         let Some(poll_deadline) = crate::long_poll::task_poll_deadline(
             edge_req.caller_deadline,
             entered,
-            edge_req.timeout,
+            self.inner.long_polls().task_poll_timeout(edge_req.timeout),
         ) else {
             return Ok(Response::new(
                 workflowservice::PollActivityTaskQueueResponse::default(),
@@ -4566,6 +4568,20 @@ mod tests {
 
     struct PollNoneRuntime;
 
+    tokio::task_local! {
+        /// Set around a test whose idle polls should wait their whole budget out
+        /// on the paused clock, as a poll of an idle queue does. Elsewhere
+        /// [`PollNoneRuntime`] answers a poll at once.
+        static IDLE_POLLS_WAIT: ();
+    }
+
+    /// Wait `timeout` out when the calling test asked idle polls to wait.
+    async fn idle_poll_wait(timeout: std::time::Duration) {
+        if IDLE_POLLS_WAIT.try_with(|()| ()).is_ok() {
+            tokio::time::sleep(timeout).await;
+        }
+    }
+
     struct BlockingPollRuntime {
         ready: Arc<Notify>,
         release: Arc<Notify>,
@@ -4665,8 +4681,9 @@ mod tests {
             &self,
             _queue: tokeira_types::QueueKey,
             _worker_identity: tokeira_types::WorkerIdentity,
-            _timeout: std::time::Duration,
+            timeout: std::time::Duration,
         ) -> Result<Option<tokeira_runtime::StartedWorkflowTask>> {
+            idle_poll_wait(timeout).await;
             Ok(None)
         }
 
@@ -4681,8 +4698,9 @@ mod tests {
             &self,
             _queue: tokeira_types::QueueKey,
             _worker_identity: tokeira_types::WorkerIdentity,
-            _timeout: std::time::Duration,
+            timeout: std::time::Duration,
         ) -> Result<Option<tokeira_runtime::StartedActivityTask>> {
+            idle_poll_wait(timeout).await;
             Ok(None)
         }
 
@@ -6578,6 +6596,15 @@ mod tests {
         nexus_http_waiters: crate::nexus_http::NexusHttpWaiterRegistry,
         router: Arc<dyn crate::routing::EdgeRouter>,
     ) -> (WorkflowServiceGrpc, NexusTaskBroker) {
+        nexus_test_service_with_gate(runtime, nexus_http_waiters, router, LongPollGate::new(None))
+    }
+
+    fn nexus_test_service_with_gate(
+        runtime: Arc<dyn WorkflowRuntimeApi>,
+        nexus_http_waiters: crate::nexus_http::NexusHttpWaiterRegistry,
+        router: Arc<dyn crate::routing::EdgeRouter>,
+        long_polls: LongPollGate,
+    ) -> (WorkflowServiceGrpc, NexusTaskBroker) {
         let cache = Arc::new(StaticNamespaceCache);
         let operator_api = Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001"));
         let broker = tokeira_runtime::InMemoryBroker::default();
@@ -6596,7 +6623,7 @@ mod tests {
                 tokeira_runtime::BufferedQueryRegistry::default(),
                 broker,
                 nexus_broker.clone(),
-                LongPollGate::new(None),
+                long_polls,
                 router,
                 HistoryWaitRegistry::default(),
                 WorkerRegistry::default(),
@@ -8947,6 +8974,116 @@ mod tests {
         let response = task.await.expect("join");
         assert!(response.task_token.is_empty());
         assert!(response.request.is_none());
+    }
+
+    // An idle task poll ends at the minute less its jitter draw times ten seconds, or a
+    // second before the caller's deadline when that is sooner
+    // (`service/matching/matching_engine.go:3036-3050 @ v1.32.0`). The draw is pinned, so
+    // the wait is exact: half the jitter ends a 70-second poll at 55 seconds.
+    #[tokio::test(start_paused = true)]
+    async fn idle_task_polls_end_at_the_jittered_cap() {
+        IDLE_POLLS_WAIT
+            .scope((), idle_task_polls_end_at_the_jittered_cap_body())
+            .await;
+    }
+
+    async fn idle_task_polls_end_at_the_jittered_cap_body() {
+        for (draw, timeout, waited) in [
+            (0.0, "70S", 60),
+            (0.5, "70S", 55),
+            (0.9, "70S", 51),
+            (0.5, "30S", 29),
+        ] {
+            let (grpc, _broker) = nexus_test_service_with_gate(
+                Arc::new(PollNoneRuntime),
+                crate::nexus_http::NexusHttpWaiterRegistry::default(),
+                Arc::new(LocalOnlyRouter),
+                LongPollGate::new(None).with_pinned_poll_jitter(draw),
+            );
+            let waited = std::time::Duration::from_secs(waited);
+
+            let started = tokio::time::Instant::now();
+            let workflow = grpc
+                .poll_workflow_task_queue(with_grpc_timeout(
+                    workflowservice::PollWorkflowTaskQueueRequest {
+                        namespace: "default".to_owned(),
+                        task_queue: named_task_queue(Some("queue")),
+                        identity: "worker".to_owned(),
+                        ..Default::default()
+                    },
+                    timeout,
+                ))
+                .await
+                .expect("an idle workflow poll answers empty")
+                .into_inner();
+            assert!(workflow.task_token.is_empty());
+            assert_eq!(started.elapsed(), waited, "workflow {draw} {timeout}");
+
+            let started = tokio::time::Instant::now();
+            let activity = grpc
+                .poll_activity_task_queue(with_grpc_timeout(
+                    workflowservice::PollActivityTaskQueueRequest {
+                        namespace: "default".to_owned(),
+                        task_queue: named_task_queue(Some("queue")),
+                        identity: "worker".to_owned(),
+                        ..Default::default()
+                    },
+                    timeout,
+                ))
+                .await
+                .expect("an idle activity poll answers empty")
+                .into_inner();
+            assert!(activity.task_token.is_empty());
+            assert_eq!(started.elapsed(), waited, "activity {draw} {timeout}");
+
+            let started = tokio::time::Instant::now();
+            let nexus = grpc
+                .poll_nexus_task_queue(with_grpc_timeout(
+                    workflowservice::PollNexusTaskQueueRequest {
+                        namespace: "default".to_owned(),
+                        task_queue: named_task_queue(Some("queue")),
+                        identity: "worker".to_owned(),
+                        ..Default::default()
+                    },
+                    timeout,
+                ))
+                .await
+                .expect("an idle Nexus poll answers empty")
+                .into_inner();
+            assert!(nexus.task_token.is_empty());
+            assert_eq!(started.elapsed(), waited, "nexus {draw} {timeout}");
+        }
+    }
+
+    // Without a pinned draw, an idle 70-second poll ends within the ten seconds before
+    // the minute (`service/matching/matching_engine.go:75-82, 3036-3049 @ v1.32.0`).
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_task_poll_ends_between_fifty_and_sixty_seconds() {
+        IDLE_POLLS_WAIT
+            .scope((), async {
+                let (grpc, _broker) = nexus_test_service(Arc::new(PollNoneRuntime));
+                for _ in 0..16 {
+                    let started = tokio::time::Instant::now();
+                    grpc.poll_workflow_task_queue(with_grpc_timeout(
+                        workflowservice::PollWorkflowTaskQueueRequest {
+                            namespace: "default".to_owned(),
+                            task_queue: named_task_queue(Some("queue")),
+                            identity: "worker".to_owned(),
+                            ..Default::default()
+                        },
+                        "70S",
+                    ))
+                    .await
+                    .expect("an idle workflow poll answers empty");
+                    let waited = started.elapsed();
+                    assert!(
+                        waited > std::time::Duration::from_secs(50)
+                            && waited <= std::time::Duration::from_secs(60),
+                        "{waited:?}"
+                    );
+                }
+            })
+            .await;
     }
 
     // A Nexus poll with under two seconds left is refused before it records the worker

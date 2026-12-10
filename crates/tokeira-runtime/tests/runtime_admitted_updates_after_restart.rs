@@ -252,6 +252,7 @@ fn complete(update_id: &str) -> WorkflowCommand {
             result: result_of(update_id),
             failure: None,
             identity: String::new(),
+            meta_update_id: Some(update_id.to_string()),
         },
     }
 }

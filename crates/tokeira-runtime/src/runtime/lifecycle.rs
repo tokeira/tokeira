@@ -366,15 +366,24 @@ where
                     run_id,
                     first_execution_run_id,
                     execution_status,
+                    started_by_request,
                 } => {
-                    let eager_workflow_task = self
-                        .reconstruct_retried_eager_workflow_task(run_key, &request)
-                        .await?;
+                    // Only a retry of the start itself is answered with the
+                    // start's first task; an ID the run records against
+                    // another event gets the run and its status alone
+                    // (startworkflow/api.go:343-357 @ v1.32.0).
+                    let eager_workflow_task = if started_by_request {
+                        self.reconstruct_retried_eager_workflow_task(run_key, &request)
+                            .await?
+                    } else {
+                        None
+                    };
                     return Ok(StartWorkflowResult::Deduped {
                         run_key,
                         run_id,
                         first_execution_run_id,
                         execution_status,
+                        started_by_request,
                         eager_workflow_task,
                     });
                 }
@@ -736,11 +745,19 @@ where
             // `startworkflow/api.go:119-160, 182-221, 254-271, 338-359`;
             // `multioperation/api.go:235-283`; `update/update.go:320-334
             // @ v1.32.0`). A refusal fails its own leg and aborts the other.
+            // The running workflow takes the update when the start's request
+            // ID started it, or under USE_EXISTING. A request ID the run
+            // records against another event does not make the start a retry
+            // here: only the ID that created the run does (`canDedup`,
+            // `multioperation/api.go:207-223 @ v1.32.0`).
+            let use_existing = request.conflict_policy == WorkflowIdConflictPolicy::UseExisting;
             let attaches = match &resolution {
                 ConflictResolution::UseExisting { .. } => true,
                 ConflictResolution::DedupRetried {
-                    execution_status, ..
-                } => execution_status.is_open(),
+                    execution_status,
+                    started_by_request,
+                    ..
+                } => execution_status.is_open() && (*started_by_request || use_existing),
                 _ => false,
             };
             if !attaches {
@@ -791,13 +808,11 @@ where
                 // the start is deduplicated against it and starts nothing, so
                 // the update has no run. Tokeira's own refusal does not apply,
                 // since no run is started (`multioperation/api.go:354-367`;
-                // `startworkflow/api.go:338-359 @ v1.32.0`). v1.32.0 also
-                // deduplicates against a request ID that a later start attached
-                // to the run; `resolve_conflict` compares only the one that
-                // started it (v132-lifecycle-fidelity Requirement 3.10).
-                ConflictResolution::DedupRetried {
-                    execution_status, ..
-                } if !execution_status.is_open() => {
+                // `startworkflow/api.go:338-359 @ v1.32.0`). The same holds
+                // for a request ID that a run, open or closed, records against
+                // another event, unless the running workflow takes the update
+                // under USE_EXISTING.
+                ConflictResolution::DedupRetried { .. } if !attaches => {
                     return Err(MultiOperationError::StartDeduped.into());
                 }
                 ConflictResolution::UseExisting {
@@ -1798,12 +1813,11 @@ where
             };
             let start_request_id = self.start_request_id_for_run(&state).await?;
             if state.status.is_open() {
-                // v1.31.0 handleConflict (startworkflow/api.go:329-338): a retried start whose
-                // RequestId already authored this run's WorkflowExecutionStarted is deduped to the
-                // incumbent BEFORE any conflict policy applies.
-                if dedupe_run.is_none_or(|expected| expected == run_key)
-                    && !request_id.is_empty()
-                    && start_request_id == request_id
+                // A start whose request ID this run records is deduplicated
+                // against it before any conflict policy applies
+                // (`handleConflict`, startworkflow/api.go:338-359 @ v1.32.0).
+                if let Some(started_by_request) =
+                    recorded_request(&state, &start_request_id, request_id, dedupe_run)
                 {
                     return Ok(ConflictResolution::DedupRetried {
                         run_key,
@@ -1812,6 +1826,7 @@ where
                             .first_execution_run_id
                             .unwrap_or(state.run_id),
                         execution_status: state.status,
+                        started_by_request,
                     });
                 }
                 return Ok(match conflict_policy {
@@ -1846,15 +1861,15 @@ where
         };
         let start_request_id = self.start_request_id_for_run(&state).await?;
         if state.status.is_open() {
-            if dedupe_run.is_none_or(|expected| expected == run_key)
-                && !request_id.is_empty()
-                && start_request_id == request_id
+            if let Some(started_by_request) =
+                recorded_request(&state, &start_request_id, request_id, dedupe_run)
             {
                 return Ok(ConflictResolution::DedupRetried {
                     run_key,
                     run_id: state.run_id,
                     first_execution_run_id: state.first_execution_run_id.unwrap_or(state.run_id),
                     execution_status: state.status,
+                    started_by_request,
                 });
             }
             return Ok(match conflict_policy {
@@ -1876,23 +1891,22 @@ where
             });
         }
 
-        // A retried start whose RequestId authored THIS (now closed) run's
-        // WorkflowExecutionStarted dedupes to it BEFORE any reuse policy —
-        // v1.31.0's handleConflict consults the current run's request ids
-        // regardless of open/closed and responds to the retried request with
-        // the incumbent (startworkflow/api.go handleConflict +
-        // signal_with_start_workflow.go:264-266 @ v1.31.0). Without this, a
-        // network-retried start after a fast-closing first run would silently
-        // create a second run.
-        if dedupe_run.is_none_or(|expected| expected == run_key)
-            && !request_id.is_empty()
-            && start_request_id == request_id
+        // A start whose request ID THIS (now closed) run records is
+        // deduplicated against it before any reuse policy: `handleConflict`
+        // consults the current run's request IDs whether it is open or closed
+        // (startworkflow/api.go:338-359;
+        // signalwithstartworkflow/signal_with_start_workflow.go:264-266
+        // @ v1.32.0). Without this, a network-retried start after a
+        // fast-closing first run would silently create a second run.
+        if let Some(started_by_request) =
+            recorded_request(&state, &start_request_id, request_id, dedupe_run)
         {
             return Ok(ConflictResolution::DedupRetried {
                 run_key,
                 run_id: state.run_id,
                 first_execution_run_id: state.first_execution_run_id.unwrap_or(state.run_id),
                 execution_status: state.status,
+                started_by_request,
             });
         }
 
@@ -1933,7 +1947,55 @@ where
             },
         })
     }
+}
 
+/// Whether `state`'s run records `request_id` for start deduplication, and if
+/// so whether the ID authored the run's start event (`Some(true)`) or another
+/// event (`Some(false)`).
+///
+/// v1.32.0 looks the start's request ID up among every ID attached to the
+/// current run: the one that started it, each one a later start attached under
+/// `USE_EXISTING`, and each update's
+/// (`service/history/api/startworkflow/api.go:338-359`;
+/// `service/history/workflow/mutable_state_impl.go:2584-2601, 5640-5643,
+/// 5717-5721, 5897-5917 @ v1.32.0`). A signal's request ID is not among them:
+/// Tokeira keeps signal IDs in the same map for Describe, so entries of the
+/// signaled event type are passed over. A signal that reused an attached ID
+/// has replaced that entry, and the start is then not deduplicated.
+///
+/// `dedupe_run` is signal-with-start's: it deduplicates only a retry of its
+/// own start of that run, so for it only the ID that authored the start event
+/// counts (`signalwithstartworkflow/signal_with_start_workflow.go:264-266
+/// @ v1.32.0`).
+pub(super) fn recorded_request(
+    state: &tokeira_kernel::WorkflowState,
+    start_request_id: &str,
+    request_id: &str,
+    dedupe_run: Option<RunKey>,
+) -> Option<bool> {
+    if request_id.is_empty() || dedupe_run.is_some_and(|expected| expected != state.run_key) {
+        return None;
+    }
+    if start_request_id == request_id {
+        return Some(true);
+    }
+    if dedupe_run.is_some() {
+        return None;
+    }
+    state
+        .request_id_infos
+        .get(request_id)
+        .filter(|info| {
+            info.event_type != tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED
+                && info.event_type != tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_STARTED
+        })
+        .map(|_| false)
+}
+
+impl<R> TokeiraRuntime<R>
+where
+    R: RunRepository + 'static,
+{
     /// The successor identity is fixed before either history is built. Only a
     /// size refusal may expose a closed incumbent before the new run is current.
     async fn replace_running_run(

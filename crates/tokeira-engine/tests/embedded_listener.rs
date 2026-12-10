@@ -230,7 +230,10 @@ async fn respond_update(
         accepted_request: None,
     };
     let response = UpdateResponse {
-        meta: None,
+        meta: Some(tokeira_proto::public::temporal::api::update::v1::Meta {
+            update_id: message.protocol_instance_id.clone(),
+            identity: String::new(),
+        }),
         outcome: Some(UpdateOutcome {
             value: Some(outcome::Value::Success(payloads(result))),
         }),

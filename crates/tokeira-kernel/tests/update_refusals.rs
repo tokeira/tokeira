@@ -299,6 +299,7 @@ fn responded(update_id: &str) -> UpdateProtocolBody {
         result: payloads("result"),
         failure: None,
         identity: String::new(),
+        meta_update_id: Some(update_id.into()),
     }
 }
 

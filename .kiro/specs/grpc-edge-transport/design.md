@@ -490,7 +490,7 @@ The translation layer maps between proto wire types and the existing edge DTOs d
 
 The proto `PollWorkflowTaskQueueRequest` does not carry explicit timeout or sticky TTL fields. The adapter applies sensible defaults:
 
-- `timeout`: 60 seconds, the longest a poll waits (`matching.longPollExpirationInterval`'s default in v1.31.0)
+- `timeout`: 60 seconds, the longest a poll waits (`matching.longPollExpirationInterval`'s default, `common/dynamicconfig/constants.go:1278-1282 @ v1.32.0`). Each poll handler cuts it once, where it decides the poll's wait, with `LongPollGate::task_poll_timeout`: the cut is a uniform draw from zero up to one sixth of the cap, lowered so the cap never falls below 10 seconds (`long_poll::jittered_task_poll_timeout`; `service/matching/matching_engine.go:3036-3050 @ v1.32.0`). The draw is random in a serving engine; a test fixes it with `LongPollGate::with_pinned_poll_jitter`
 - `caller_deadline`: the request's gRPC deadline, read from `grpc-timeout` by the gRPC adapter; `None` when the caller sent none, and the poll is then refused
 - `sticky_ttl`: 30 seconds
 - `sticky_run`: `None` (sticky execution not yet wired)

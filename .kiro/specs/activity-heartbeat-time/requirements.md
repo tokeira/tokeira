@@ -64,7 +64,7 @@ Amends:
 
 - **Every accepted heartbeat records progress.** RecordActivityTaskHeartbeat validates the token and then calls `UpdateActivityProgress`, whether or not the activity is paused or cancel-requested (`history/api/recordactivitytaskheartbeat/api.go:86-87`). `UpdateActivityProgress` sets `LastHeartbeatDetails` and then `LastHeartbeatUpdateTime = now` (`history/workflow/mutable_state_impl.go:1964-1966`).
 - **A failure that carries heartbeat details records progress too.** RespondActivityTaskFailed calls `UpdateActivityProgress` when `LastHeartbeatDetails` is set (`history/api/respondactivitytaskfailed/api.go:87-94`), before `RetryActivity` (`:105`). The frontend forwards the whole request (`frontend/workflow_handler.go:1842-1845`).
-- **RespondActivityTaskFailedById does not.** The frontend builds the history request with only the task token, the failure and the identity (`frontend/workflow_handler.go:1965-1969`).
+- **RespondActivityTaskFailedById does the same, as of v1.32.0.** The frontend builds the history request with the task token, the failure, the identity and the last heartbeat details (`frontend/workflow_handler.go:2028-2033 @ v1.32.0`), and history records them as it does for RespondActivityTaskFailed (`history/api/respondactivitytaskfailed/api.go:87-95 @ v1.32.0`).
 - **Retries keep the time; resets clear it.**
   - `UpdateActivityInfoForRetries` clears the details and the time only when `ResetHeartbeats` is set (`history/workflow/activity.go:86-90`).
   - `ResetActivity` clears both for a scheduled activity when asked (`activity.go:361-365`).
@@ -101,7 +101,7 @@ Amends:
 |---|---|---|---|---|
 | `RecordActivityTaskHeartbeatRequest.details` and the by-id variant | Stored as heartbeat details | Unchanged; the same commit sets the Last_Heartbeat_Time | Heartbeat_Section | `recordactivitytaskheartbeat/api.go:86-87` |
 | `RespondActivityTaskFailedRequest.last_heartbeat_details` (workflow activities) | Dropped | A Progress_Record, applied before any pending Heartbeat_Reset | Heartbeat details and Heartbeat_Section, when the activity is retried | `respondactivitytaskfailed/api.go:87-94` |
-| `RespondActivityTaskFailedByIdRequest.last_heartbeat_details` | Dropped | Dropped | None | `frontend/workflow_handler.go:1965-1969` |
+| `RespondActivityTaskFailedByIdRequest.last_heartbeat_details` (workflow activities) | A Progress_Record, as for RespondActivityTaskFailed | Unchanged | Heartbeat details and Heartbeat_Section, when the activity is retried | `frontend/workflow_handler.go:2028-2033 @ v1.32.0` |
 | `PendingActivityInfo.last_heartbeat_time` | Unset | The Last_Heartbeat_Time, when set | Read only | `activity.go:147-150` |
 | `PendingActivityInfo.heartbeat_details` | The details, when present | Unchanged (Requirement 6.3) | Read only | `activity.go:147-150` |
 
@@ -160,7 +160,7 @@ No request gains a new validation error.
 1. WHEN the runtime commits a heartbeat from RecordActivityTaskHeartbeat or RecordActivityTaskHeartbeatById, THE same commit SHALL set the activity's Last_Heartbeat_Time to the time of that commit attempt.
 2. WHEN a heartbeat commit is applied, THE owning node SHALL record in its volatile tracking the time that the commit persisted.
 3. WHEN RespondActivityTaskFailed for a workflow activity carries last heartbeat details and the runtime retries the activity, THE retry commit SHALL store those details and set the Last_Heartbeat_Time to the commit's time before it applies any pending Heartbeat_Reset.
-4. WHEN RespondActivityTaskFailedById carries last heartbeat details, THE runtime SHALL leave the activity's heartbeat details and Last_Heartbeat_Time unchanged.
+4. WHEN RespondActivityTaskFailedById for a workflow activity carries last heartbeat details and the runtime retries the activity, THE retry commit SHALL store those details and set the Last_Heartbeat_Time as criterion 3 states for RespondActivityTaskFailed (`service/frontend/workflow_handler.go:2028-2033`; `service/history/api/respondactivitytaskfailed/api.go:87-95 @ v1.32.0`). For example, an activity failed by ID with details "page 7" starts its next attempt with "page 7" as its heartbeat details.
 5. WHEN the runtime prepares a retry of an activity whose `reset_heartbeats` flag is not set, THE retry SHALL keep the activity's Last_Heartbeat_Time.
 6. WHEN a Heartbeat_Reset clears an activity's heartbeat details, THE same transition SHALL clear its Last_Heartbeat_Time.
 7. WHEN an activity attempt starts, THE runtime SHALL leave its Last_Heartbeat_Time unchanged.

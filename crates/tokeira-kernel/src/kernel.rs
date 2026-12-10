@@ -53,7 +53,8 @@ use crate::{
     state::{
         ActivityPauseInfo, ActivityState, AutoResetPoint, ChildWorkflowState,
         DEFAULT_HISTORY_MAX_AUTO_RESET_POINTS, EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
-        EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, Link, LoadedRun, NexusOperationCancellation,
+        EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+        EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED, Link, LoadedRun, NexusOperationCancellation,
         NexusOperationCancellationState, ParentClosePolicy, PauseInfo, PendingExternalCancel,
         PendingExternalSignal, PendingNexusOperation, PendingUpdate, PendingWorkflowTask,
         RecordedAdvice, RequestIdInfo, RetiredField, TimerState, VersioningBehavior,
@@ -3977,6 +3978,14 @@ impl BasicKernel {
                     } => attached_request_id.clone(),
                     _ => None,
                 };
+                // A reapplied update's admitted event carries its request, whose
+                // id is attached to the new run once the event has its id.
+                let admitted_request = match &kind {
+                    HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 { request, .. } => {
+                        Some(request.clone())
+                    }
+                    _ => None,
+                };
                 // A reapplied Started stamps the pending child with the child's
                 // run id and the REAPPLIED event's id (the replay arm anchors
                 // started_event_id the same way) — captured before the emit
@@ -3995,6 +4004,14 @@ impl BasicKernel {
                 }
                 let event_id = builder.emit(kind);
                 builder.principal = principal;
+                if let Some(request) = &admitted_request {
+                    attach_update_request_id(
+                        &mut builder.state,
+                        request,
+                        event_id,
+                        EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED,
+                    );
+                }
                 if let Some((child_workflow_id, child_run_id)) = started_child
                     && let Some(child) = builder.state.children.get_mut(&child_workflow_id)
                 {
@@ -5091,6 +5108,18 @@ impl BasicKernel {
                 update_name,
                 ..
             } => {
+                if let HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+                    accepted_request: Some(request),
+                    ..
+                } = &event.kind
+                {
+                    attach_update_request_id(
+                        state,
+                        request,
+                        event.event_id,
+                        EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+                    );
+                }
                 state.pending_updates.insert(
                     update_id.clone(),
                     PendingUpdate {
@@ -5120,6 +5149,16 @@ impl BasicKernel {
                 // (`update/registry.go:189-204 @ v1.31.0`).
                 state.admitted_updates.insert(update_id.clone());
                 state.history_admitted_updates.insert(update_id.clone());
+                if let HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 { request, .. } =
+                    &event.kind
+                {
+                    attach_update_request_id(
+                        state,
+                        request,
+                        event.event_id,
+                        EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED,
+                    );
+                }
             }
             HistoryEventKind::WorkflowPropertiesModified { patch, .. } => {
                 apply_memo_patch(&mut state.memo, patch);
@@ -6180,12 +6219,16 @@ fn apply_workflow_command(
             // this the successor loses the deadline and the chain never times
             // out (TestContinueAsNewRunExecutionTimeout).
             let workflow_execution_timeout = builder.state.workflow_execution_timeout;
-            // A CaN successor may not target the reserved internal per-namespace
-            // worker task queue — v1.31.0 fails the WFT with
-            // BAD_CONTINUE_AS_NEW_ATTRIBUTES (CheckInternalPerNsTaskQueueAllowed
-            // with no internal parent component, task_queue_validator.go:64-84 @
-            // v1.31.0; TestContinueAsNewWithInternalTaskQueue_Blocked).
-            if task_queue.0 == PER_NS_WORKER_TASK_QUEUE {
+            // A CaN successor may not target a queue reserved for a per-namespace
+            // system worker — v1.32.0 fails the WFT with
+            // BAD_CONTINUE_AS_NEW_ATTRIBUTES (`NormalizeAndValidateUserDefined`,
+            // service/history/api/command_attr_validator.go:418-421;
+            // `CheckInternalPerNsTaskQueueAllowed`,
+            // common/primitives/task_queues.go:57-72 @ v1.32.0;
+            // TestContinueAsNewWithInternalTaskQueue_Blocked). v1.32.0 allows it
+            // when the run's own queue is reserved too; no caller can start a run
+            // there, so Tokeira has no such run to exempt.
+            if is_internal_per_ns_task_queue(&task_queue.0) {
                 return Err(Reject::InvalidCommandAttributes {
                     cause: WorkflowTaskFailedCause::BadContinueAsNewAttributes,
                     message: Some(format!(
@@ -6438,12 +6481,16 @@ fn apply_workflow_command(
             } else {
                 task_queue
             };
-            // A child may not target the reserved internal per-namespace worker
-            // task queue — v1.31.0 fails the WFT with
-            // BAD_START_CHILD_EXECUTION_ATTRIBUTES (CheckInternalPerNsTaskQueue
-            // Allowed with no internal parent component, task_queues.go:24-43 @
-            // v1.31.0; TestStartChildWorkflowWithInternalTaskQueue_Blocked).
-            if task_queue.0 == PER_NS_WORKER_TASK_QUEUE {
+            // A child may not target a queue reserved for a per-namespace system
+            // worker — v1.32.0 fails the WFT with
+            // BAD_START_CHILD_EXECUTION_ATTRIBUTES (`NormalizeAndValidateUserDefined`,
+            // service/history/api/command_attr_validator.go:543;
+            // `CheckInternalPerNsTaskQueueAllowed`,
+            // common/primitives/task_queues.go:57-72 @ v1.32.0;
+            // TestStartChildWorkflowWithInternalTaskQueue_Blocked). v1.32.0 allows
+            // it when the parent's own queue is reserved too; no caller can start
+            // a run there, so Tokeira has no such parent to exempt.
+            if is_internal_per_ns_task_queue(&task_queue.0) {
                 return Err(Reject::InvalidCommandAttributes {
                     cause: WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
                     message: Some(format!(
@@ -6948,12 +6995,12 @@ fn apply_workflow_command(
                     // state-machine check (`checkStateSet`,
                     // update/update.go:617-619); then (3) message validation
                     // (`validateAcceptanceMsg`, update/update.go:620-622,
-                    // update/validation.go:72-78 @ v1.32.0). The not-found
-                    // refusal of a requestless acceptance for an update the
-                    // run admitted durably, below, sits after (2) and makes
-                    // no total-limit check: at the limit v1.32.0 answers that
-                    // limit's error for this acceptance where Tokeira answers
-                    // not-found. Spec speculative-wft K5/K6 + owner amendment F5.
+                    // update/validation.go:72-78 @ v1.32.0). A requestless
+                    // acceptance for an update the run admitted durably and
+                    // holds no request for, below, is the same unknown-id
+                    // case: v1.32.0's registry does not hold that update, so
+                    // it too gets the total-limit check before not-found.
+                    // Spec speculative-wft K5/K6 + owner amendment F5.
                     if !builder.state.pending_updates.contains_key(&update_id)
                         && !builder.state.admitted_updates.contains(&update_id)
                     {
@@ -7024,6 +7071,11 @@ fn apply_workflow_command(
                     if accepted_request.is_none()
                         && !builder.state.history_admitted_updates.contains(&update_id)
                     {
+                        // `TryResurrect` checks the total limit before it looks
+                        // for the echoed request, so a run at the limit answers
+                        // the limit's error here, not not-found
+                        // (update/registry.go:238-247, 438-453 @ v1.32.0).
+                        builder.check_resurrection_of_admitted(limits.total_updates)?;
                         return Err(update_not_found(&update_id));
                     }
                     if sequencing_event_id == 0 {
@@ -7080,6 +7132,7 @@ fn apply_workflow_command(
                     // (resurrected ids are absent from the set; remove is a
                     // no-op).
                     builder.state.admitted_updates.remove(&update_id);
+                    let recorded_request = accepted_request.clone();
                     let accepted_event_id =
                         builder.emit(HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
                             update_id: update_id.clone(),
@@ -7089,6 +7142,18 @@ fn apply_workflow_command(
                             accepted_request_sequencing_event_id: sequencing_event_id,
                             accepted_request,
                         });
+                    // An accepted event that carries the request attaches the
+                    // request's id to the run. One written without a request
+                    // attaches nothing: the admitted event that carries the
+                    // request already did.
+                    if let Some(request) = &recorded_request {
+                        attach_update_request_id(
+                            &mut builder.state,
+                            request,
+                            accepted_event_id,
+                            EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+                        );
+                    }
                     builder.state.pending_updates.insert(
                         update_id.clone(),
                         PendingUpdate {
@@ -7103,6 +7168,7 @@ fn apply_workflow_command(
                     result,
                     failure,
                     identity,
+                    meta_update_id,
                 } => {
                     if !builder.state.pending_updates.contains_key(&update_id) {
                         // v1.31.0 splits the not-accepted cases: an update the
@@ -7131,6 +7197,30 @@ fn apply_workflow_command(
                         // finds no request in a Response (criterion 2.13).
                         builder.check_resurrection(limits.total_updates)?;
                         return Err(update_not_found(&update_id));
+                    }
+                    // The response must name the update it completes. v1.32.0
+                    // validates the message once the update's state allows a
+                    // response: `meta` must be present, its `update_id` set,
+                    // and that id the update's own; a failed check fails the
+                    // workflow task with `BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE`
+                    // and the texts below, where `%T` of `*updatepb.Response`
+                    // prints `*update.Response` and the last check names the
+                    // update's id (`validateResponseMsg`,
+                    // update/validation.go:9-32, 80-88; update/update.go:775-784;
+                    // workflow_task_completed_handler.go:425-428 @ v1.32.0).
+                    let invalid_response = |problem: String| Reject::BadUpdateMessage {
+                        message: format!("invalid *update.Response: {problem}"),
+                        not_found: false,
+                    };
+                    match meta_update_id.as_deref() {
+                        None => return Err(invalid_response("meta is not set".to_string())),
+                        Some("") => {
+                            return Err(invalid_response("meta.update_id is not set".to_string()));
+                        }
+                        Some(named) if named != update_id => {
+                            return Err(invalid_response(format!("meta.update_id != {update_id}")));
+                        }
+                        Some(_) => {}
                     }
                     let (accepted_event_id, update_name) = builder
                         .state
@@ -7214,6 +7304,35 @@ fn apply_workflow_command(
             Ok(false)
         }
     }
+}
+
+/// Record an update's request id against the event that carries the update's
+/// request: `event_type` is the accepted event's type, or the admitted event's
+/// when a reset reapplied the update. v1.32.0 attaches the id to the run as it
+/// applies either event, whether or not the update has callbacks, and attaches
+/// nothing for an empty id
+/// (`service/history/workflow/mutable_state_impl.go:5640-5643, 5717-5721 @
+/// v1.32.0`). A later start that reuses the id is then answered from this run
+/// (`service/history/api/startworkflow/api.go:338-359 @ v1.32.0`). An event
+/// replayed onto a rebuilt state records the same entry, so a run reports the
+/// same ids however its state was built.
+fn attach_update_request_id(
+    state: &mut WorkflowState,
+    request: &AdmittedUpdateRequest,
+    event_id: i64,
+    event_type: i32,
+) {
+    if request.request_id.is_empty() {
+        return;
+    }
+    state.request_id_infos.insert(
+        request.request_id.clone(),
+        RequestIdInfo {
+            event_id,
+            event_type,
+            buffered: false,
+        },
+    );
 }
 
 /// The refusal of an update message that names an update the server cannot
@@ -7337,10 +7456,27 @@ pub const BUFFERED_EVENT_ID: i64 = -123;
 /// waiting for the currently started workflow task to close.
 pub const TRANSIENT_ACTIVITY_STARTED_EVENT_ID: i64 = -124;
 
-/// The engine's reserved internal per-namespace worker task queue
-/// (`primitives.PerNSWorkerTaskQueue`, common/primitives/task_queues.go:12 @
-/// v1.31.0). A child workflow may not target it.
-const PER_NS_WORKER_TASK_QUEUE: &str = "temporal-sys-per-ns-tq";
+/// The prefix of every task queue reserved for a per-namespace system worker
+/// (`internalTaskQueuePerNSPrefix`, common/primitives/task_queues.go:17 @
+/// v1.32.0). `temporal-sys-per-ns-tq` is one such queue.
+const INTERNAL_PER_NS_TASK_QUEUE_PREFIX: &str = "temporal-sys-per-ns-";
+
+/// The one reserved per-namespace queue whose name does not carry the prefix
+/// (`WorkerControllerPerNSWorkerTaskQueue`, common/primitives/task_queues.go:15
+/// @ v1.32.0).
+const WORKER_CONTROLLER_PER_NS_TASK_QUEUE: &str = "temporal-sys-worker-controller-per-ns-tq";
+
+/// Whether `task_queue` is reserved for a per-namespace system worker, which a
+/// caller's start, schedule action, child workflow or continue-as-new may not
+/// name: any name that begins `temporal-sys-per-ns-`, and
+/// `temporal-sys-worker-controller-per-ns-tq` exactly
+/// (`IsInternalPerNsTaskQueue`, common/primitives/task_queues.go:45-49 @
+/// v1.32.0). The comparison is case-sensitive, as v1.32.0's is.
+#[must_use]
+pub fn is_internal_per_ns_task_queue(task_queue: &str) -> bool {
+    task_queue.starts_with(INTERNAL_PER_NS_TASK_QUEUE_PREFIX)
+        || task_queue == WORKER_CONTROLLER_PER_NS_TASK_QUEUE
+}
 
 /// Whether an event kind records something that happened outside the workflow
 /// task — and so buffers while a task is started — following v1.31.0's
@@ -7610,6 +7746,20 @@ impl TransitionBuilder {
         crate::limits::check_update_total(
             total_limit,
             self.resurrection.in_flight,
+            self.resurrection.completed,
+        )
+        .map_err(Reject::UpdateLimitExceeded)
+    }
+
+    /// [`Self::check_resurrection`] for a message about an update the run still
+    /// counts as admitted but holds no request for. v1.32.0's registry holds no
+    /// such update, so its count at the check is one lower than this run's
+    /// in-flight count, which includes the update
+    /// (`update/registry.go:238-247, 438-453 @ v1.32.0`).
+    fn check_resurrection_of_admitted(&self, total_limit: usize) -> Result<(), Reject> {
+        crate::limits::check_update_total(
+            total_limit,
+            self.resurrection.in_flight.saturating_sub(1),
             self.resurrection.completed,
         )
         .map_err(Reject::UpdateLimitExceeded)

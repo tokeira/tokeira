@@ -661,6 +661,7 @@ proptest! {
         worker in "[a-z]{0,8}",
         sequencing_event_id in 1i64..13,
     ) {
+        let request_id = request.request_id.clone();
         let id = BTreeSet::from(["update".to_string()]);
         let none = BTreeSet::new();
         let (held, reapplied) = if history_admitted { (&none, &id) } else { (&id, &none) };
@@ -685,6 +686,7 @@ proptest! {
                             result: payloads("result"),
                             failure: None,
                             identity: worker.clone(),
+                            meta_update_id: Some("update".into()),
                         }),
                     ],
                     vec!["update".into()],
@@ -722,7 +724,233 @@ proptest! {
             }
         );
         prop_assert!(transition.next_state.history_admitted_updates.is_empty());
+        // The accepted event that carries the request attaches the request's
+        // id to the run; an empty id, or an event without the request,
+        // attaches nothing (mutable_state_impl.go:5717-5721 @ v1.32.0).
+        let attached = (!history_admitted && !request_id.is_empty()).then(|| {
+            tokeira_kernel::RequestIdInfo {
+                event_id: update_events[0].event_id,
+                event_type: tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+                buffered: false,
+            }
+        });
+        prop_assert_eq!(
+            transition.next_state.request_id_infos.get(&request_id).cloned(),
+            attached
+        );
     }
+
+    // A reset writes a reapplied update's request onto the new run in an
+    // admitted event, which attaches the request's id to that run; a replay of
+    // the run's history rebuilds the same ids
+    // (mutable_state_impl.go:5640-5643 @ v1.32.0).
+    #[test]
+    fn a_reapplied_update_attaches_its_request_id(
+        requests in proptest::collection::btree_map("[a-z]{1,6}", "[a-z]{0,6}", 0..4),
+    ) {
+        let start = BasicKernel
+            .apply(LoadedRun::Absent, Command::Start(start_request()))
+            .unwrap();
+        let mut history = start.history_events.to_vec();
+        let started = start_task(&start.next_state, 0);
+        history.extend(started.history_events.iter().cloned());
+        let state = started.next_state;
+        let pending = state.pending_workflow_task.clone().unwrap();
+        let reset = BasicKernel
+            .apply(
+                LoadedRun::Existing(state.clone()),
+                Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                    logical_seq: pending.logical_seq,
+                    started_event_id: pending.started_event_id.unwrap(),
+                    failure_cause: WorkflowTaskFailedCause::ResetWorkflow,
+                    failure_details: None,
+                    worker_identity: WorkerIdentity("reset".into()),
+                    request: request("reset"),
+                    now: now(),
+                    reset_reapply: requests
+                        .iter()
+                        .map(|(update_id, request_id)| {
+                            HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 {
+                                request: AdmittedUpdateRequest {
+                                    request_id: format!("update-request-{request_id}"),
+                                    ..AdmittedUpdateRequest::new(
+                                        update_id.clone(),
+                                        "handler",
+                                        payloads("update"),
+                                    )
+                                },
+                                origin: tokeira_kernel::UpdateAdmittedOrigin::Reapply,
+                            }
+                        })
+                        .collect(),
+                    history_size_bytes: 0,
+                    advice_policy: ContinueAsNewAdvicePolicy::V1_31_0,
+                    terminate_reason: None,
+                }),
+            )
+            .unwrap();
+        history.extend(reset.history_events.iter().cloned());
+        let attached: BTreeMap<_, _> = reset
+            .history_events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 { request, .. } => Some((
+                    request.request_id.clone(),
+                    tokeira_kernel::RequestIdInfo {
+                        event_id: event.event_id,
+                        event_type: tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED,
+                        buffered: false,
+                    },
+                )),
+                _ => None,
+            })
+            .collect();
+        let update_ids = |state: &WorkflowState| -> BTreeMap<_, _> {
+            state
+                .request_id_infos
+                .iter()
+                .filter(|(id, _)| id.starts_with("update-request-"))
+                .map(|(id, info)| (id.clone(), info.clone()))
+                .collect()
+        };
+        prop_assert_eq!(&update_ids(&reset.next_state), &attached);
+        prop_assert_eq!(&update_ids(&replay(&reset.next_state, &history)), &attached);
+    }
+}
+
+/// A worker's response must name the update it completes: without `meta`,
+/// with an empty `meta.update_id`, or with another update's id, the workflow
+/// task fails with v1.32.0's text and nothing is written
+/// (`service/history/workflow/update/validation.go:9-32, 80-88 @ v1.32.0`).
+#[test]
+fn a_response_must_name_its_update() {
+    let id = BTreeSet::from(["update".to_string()]);
+    let respond = |meta_update_id: Option<&str>| {
+        let state = with_task(
+            with_updates(open_state(), &id, &BTreeSet::new(), 0),
+            WorkflowTaskType::Normal,
+            true,
+        );
+        BasicKernel
+            .apply(
+                LoadedRun::Existing(state.clone()),
+                completion(
+                    &state,
+                    vec![
+                        message(0, accepted("update")),
+                        message(
+                            1,
+                            UpdateProtocolBody::Completed {
+                                update_id: "update".into(),
+                                result: payloads("result"),
+                                failure: None,
+                                identity: "worker".into(),
+                                meta_update_id: meta_update_id.map(str::to_string),
+                            },
+                        ),
+                    ],
+                    vec!["update".into()],
+                    usize::MAX,
+                ),
+            )
+            .map(|_| ())
+    };
+    let refused = |problem: &str| {
+        Err(Reject::BadUpdateMessage {
+            message: format!("invalid *update.Response: {problem}"),
+            not_found: false,
+        })
+    };
+    assert_eq!(respond(None), refused("meta is not set"));
+    assert_eq!(respond(Some("")), refused("meta.update_id is not set"));
+    assert_eq!(respond(Some("other")), refused("meta.update_id != update"));
+    assert_eq!(respond(Some("update")), Ok(()));
+}
+
+/// The update's state is checked before the response's content: a response
+/// for an update the worker never accepted answers the state error, whatever
+/// its `meta` holds (`update/update.go:771-784 @ v1.32.0`).
+#[test]
+fn a_responses_state_is_checked_before_its_meta() {
+    let id = BTreeSet::from(["update".to_string()]);
+    let state = with_task(
+        with_updates(open_state(), &id, &BTreeSet::new(), 0),
+        WorkflowTaskType::Normal,
+        true,
+    );
+    let result = BasicKernel.apply(
+        LoadedRun::Existing(state.clone()),
+        completion(
+            &state,
+            vec![message(
+                0,
+                UpdateProtocolBody::Completed {
+                    update_id: "update".into(),
+                    result: payloads("result"),
+                    failure: None,
+                    identity: String::new(),
+                    meta_update_id: None,
+                },
+            )],
+            vec!["update".into()],
+            usize::MAX,
+        ),
+    );
+    assert!(matches!(
+        result,
+        Err(Reject::BadUpdateMessage { not_found: false, ref message })
+            if message.ends_with("received *update.Response message while in state Sent")
+    ));
+}
+
+/// An acceptance without a request, for an update the run admitted and holds
+/// no request for, meets the total limit before it is refused as not found:
+/// v1.32.0 holds no such update, so the run's other updates and its
+/// completions are what the limit counts
+/// (`update/registry.go:238-247, 438-453 @ v1.32.0`).
+#[test]
+fn a_requestless_acceptance_meets_the_total_limit_before_not_found() {
+    let id = BTreeSet::from(["update".to_string()]);
+    let accept = |completed: u32, total: usize| {
+        let mut state = with_task(
+            with_updates(open_state(), &id, &BTreeSet::new(), 1),
+            WorkflowTaskType::Normal,
+            true,
+        );
+        state.completed_update_count = completed;
+        BasicKernel.apply(
+            LoadedRun::Existing(state.clone()),
+            completion(
+                &state,
+                vec![message(
+                    0,
+                    UpdateProtocolBody::Accepted {
+                        update_id: "update".into(),
+                        accepted_request: None,
+                        sequencing_event_id: 1,
+                    },
+                )],
+                vec!["update".into()],
+                total,
+            ),
+        )
+    };
+    // One accepted update and four completions: five count toward the total.
+    assert_eq!(update_refusal(accept(4, 5)), Some(UpdateLimit::Total));
+    assert!(matches!(
+        accept(4, 6),
+        Err(Reject::BadUpdateMessage {
+            not_found: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        accept(4, 0),
+        Err(Reject::BadUpdateMessage {
+            not_found: true,
+            ..
+        })
+    ));
 }
 
 /// An acceptance that carries no request is recorded only for an update an

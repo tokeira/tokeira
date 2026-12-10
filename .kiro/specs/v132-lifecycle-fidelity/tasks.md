@@ -124,6 +124,33 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - Tags: `… Property 24: update events record what v1.32.0 records`,
       `… Property 25: update event forms`
     - _Requirements: 20.1, 20.2, 20.5, 20.6, 20.8, 20.11_
+  - [x] 1.25 Starts are deduplicated against every request id the run records
+    - The kernel attaches an update's request id to the run when it writes, replays
+      or reapplies the event that carries the request. `resolve_conflict` reads the
+      run's recorded ids, signals' excepted, before any policy; a plain start answers
+      `started = false` with the run's status and the request-id link for an id that
+      did not start the run, and update-with-start's start is deduplicated the same
+      way.
+    - DONE 2026-12-10. `update_events_record_the_request_and_the_workers_meta` and
+      `a_reapplied_update_attaches_its_request_id` pin the attached ids and their
+      replay; `start_deduplication_reads_every_recorded_request_id` pins the lookup;
+      `a_start_is_deduplicated_against_an_attached_request_id` pins start and
+      update-with-start on a running and a closed run;
+      `start_reusing_an_attached_request_id_is_answered_from_the_run` pins the
+      response.
+    - _Requirements: 3.10, 20.10, 21.1, 21.2, 21.3_
+  - [x] 1.26 A worker's update response must name its update
+    - `UpdateProtocolBody::Completed` carries the response's `meta.update_id`; the
+      kernel fails the workflow task for a response without `meta`, with an empty id
+      or with another update's id, after the update's state check.
+    - DONE 2026-12-10. `a_response_must_name_its_update` and
+      `a_responses_state_is_checked_before_its_meta` pin the texts and the order.
+    - _Requirements: 20.5, 20.12_
+  - [x] 1.27 The total update limit comes before a requestless acceptance's not-found
+    - DONE 2026-12-10.
+      `a_requestless_acceptance_meets_the_total_limit_before_not_found` pins the
+      answer at the limit and one under it.
+    - _Requirements: 20.11_
 
 - [x] 2. Phase B — workflow pause gate and validation order
   - [x] 2.1 Gate and validation order
@@ -454,10 +481,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   `startworkflow/api.go:338-359, 887-900`;
   `service/frontend/workflow_handler.go:788-796 @ v1.32.0`). The runtime answers
   `MultiOperationError::StartDeduped` there in place of applying the update to the
-  closed run, and the edge maps it to that status (Requirement 3.10). `1.32.0` also
-  deduplicates against request ids that later starts attached to the run, which
-  `resolve_conflict` does not compare; Requirement 3.10 states the difference, and
-  that `1.32.0`'s single frontend retry of the call gets the same answer.
+  closed run, and the edge maps it to that status (Requirement 3.10). Requirement
+  3.10 also states that `1.32.0`'s single frontend retry of the call gets the same
+  answer.
 - The worker's update request is the request as sent (task 1.21, Requirement 19).
   `Update.Admit` keeps the admitted request whole and `Update.Send` sends it as the
   message body, and the frontend passes the request through untouched

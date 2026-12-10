@@ -1,0 +1,5 @@
+kind: changed
+body: SignalWithStartWorkflowExecution checks its cron schedule first and words its signal name, workflow type and request ID refusals as v1.32.0 does.
+time: 2026-12-10T12:00:00+00:00
+custom:
+    Slice: 7d2be53e-f2f8-47d6-97ce-e53b2fe421cb

@@ -602,6 +602,7 @@ where
         activity_id: &str,
         failure: Payload,
         failure_classification: tokeira_runtime::retry::ActivityFailure,
+        last_heartbeat_details: Option<Payloads>,
         identity: Option<tokeira_types::WorkerIdentity>,
         request: RequestContext,
     ) -> Result<()> {
@@ -611,6 +612,7 @@ where
                 activity_id,
                 failure,
                 failure_classification,
+                last_heartbeat_details,
                 identity,
                 request,
             )

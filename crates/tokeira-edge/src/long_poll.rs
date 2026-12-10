@@ -12,6 +12,11 @@
 //! (`long_poll_budget`, `task_poll_deadline`) and applied at each poll call site, as is
 //! the check that a task poll's caller set a deadline long enough to poll with
 //! (`validate_task_poll_timeout`).
+//!
+//! Each task poll's wait cap is cut by a random amount, so polls that began together
+//! do not all end, and reconnect, together (`jittered_task_poll_timeout`). The gate
+//! draws the cut once per poll ([`LongPollGate::task_poll_timeout`]), and a test pins
+//! the draw ([`LongPollGate::with_pinned_poll_jitter`]).
 
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
@@ -19,14 +24,78 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     time::Instant,
 };
+use uuid::Uuid;
 
 use crate::errors::{EdgeError, EdgeResult};
 
-/// Longest a task poll waits for work: `matching.longPollExpirationInterval`'s one-minute
-/// default (`common/dynamicconfig/constants.go @ v1.31.0`), which bounds the poll context
-/// in `pollTask` (`service/matching/matching_engine.go @ v1.31.0`). Tokeira maps no
+/// Longest a task poll waits for work, before its jitter: `matching.longPollExpirationInterval`'s
+/// one-minute default (`common/dynamicconfig/constants.go:1278-1282 @ v1.32.0`), which
+/// `pollTask` cuts by the jitter and then bounds the poll context with
+/// (`service/matching/matching_engine.go:3036-3050 @ v1.32.0`). Tokeira maps no
 /// override for that key, so the default is the contract.
 pub(crate) const TASK_POLL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The part of a task poll's wait cap that the jitter may cut, as a divisor: one sixth,
+/// v1.32.0's `forwardedPollJitterRatio`, which is ten seconds of the one-minute cap
+/// (`service/matching/matching_engine.go:75-78 @ v1.32.0`).
+const TASK_POLL_JITTER_DIVISOR: u32 = 6;
+
+/// The wait cap the jitter never cuts below: v1.32.0's `forwardedPollMinInterval`, which
+/// is `common.CriticalLongPollTimeout` (`service/matching/matching_engine.go:79-82`;
+/// `common/constants.go:45 @ v1.32.0`).
+pub(crate) const MIN_JITTERED_TASK_POLL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A task poll's wait cap after the jitter: `timeout` less `draw` times the most the
+/// jitter may cut.
+///
+/// v1.32.0's matching service cuts every poll that no other partition forwarded by a
+/// uniform draw from zero up to, and never reaching, one sixth of the cap, and lowers
+/// that bound so the cap never falls below ten seconds; a cap already at or under ten
+/// seconds is left alone (`pollTask`, `service/matching/matching_engine.go:3036-3049`;
+/// `backoff.FullJitter`, `common/backoff/jitter.go:5-8 @ v1.32.0`). It then waits until
+/// one second before the caller's deadline or for the cut cap, whichever is shorter,
+/// which [`task_poll_deadline`] computes from the value returned here. With the
+/// one-minute cap an idle poll therefore ends between 50 and 60 seconds after it
+/// began. Tokeira forwards no poll between partitions, so every workflow, activity and
+/// Nexus poll takes the cut.
+///
+/// `draw` is the fraction of the bound to cut, in `[0, 1)`. A value outside that range
+/// is brought into it, and one that is not a number cuts nothing, so the result is
+/// always within `[timeout - bound, timeout]`.
+pub(crate) fn jittered_task_poll_timeout(timeout: Duration, draw: f64) -> Duration {
+    let mut bound = timeout / TASK_POLL_JITTER_DIVISOR;
+    if timeout.saturating_sub(bound) < MIN_JITTERED_TASK_POLL_TIMEOUT {
+        bound = timeout.saturating_sub(MIN_JITTERED_TASK_POLL_TIMEOUT);
+    }
+    let draw = if draw.is_nan() {
+        0.0
+    } else {
+        draw.clamp(0.0, 1.0)
+    };
+    timeout.saturating_sub(bound.mul_f64(draw))
+}
+
+/// Where a task poll's jitter draw comes from.
+#[derive(Clone, Copy, Debug)]
+enum PollJitter {
+    /// A fresh uniform draw for every poll.
+    Random,
+    /// The same draw for every poll, so a test knows when a poll ends.
+    Pinned(f64),
+}
+
+impl PollJitter {
+    /// One draw in `[0, 1)`.
+    fn draw(self) -> f64 {
+        match self {
+            // The top 53 bits of a random UUID, scaled as Go's `rand.Float64` scales its
+            // own 53 random bits. The edge already depends on `uuid` for its randomness;
+            // the draw only spreads poll expiries, so it needs no stronger source.
+            Self::Random => (Uuid::new_v4().as_u128() >> 75) as f64 / (1u64 << 53) as f64,
+            Self::Pinned(draw) => draw,
+        }
+    }
+}
 
 /// Time a task poll leaves before the caller's deadline to answer empty instead of letting
 /// that deadline fire. v1.31.0 applies the same second twice: the frontend answers empty
@@ -110,7 +179,9 @@ pub(crate) fn task_poll_deadline(
     Some(now + long_poll_budget(remaining, timeout, TASK_POLL_TAIL_ROOM))
 }
 
-/// Admission for task polls: the operator's emergency poll cap, and nothing else.
+/// Admission for task polls: the operator's emergency poll cap, and nothing else. The
+/// gate also holds the source of each poll's jitter draw, because the three poll
+/// handlers already share it.
 ///
 /// Without a cap the gate admits every poll and counts nothing. With a cap
 /// (`emergency.cap_poll_admission`) it holds one place per open poll, counting workflow,
@@ -128,6 +199,8 @@ pub(crate) fn task_poll_deadline(
 pub struct LongPollGate {
     /// The places under the cap, or `None` when no cap is set.
     cap: Option<Arc<Semaphore>>,
+    /// The source of each admitted poll's jitter draw.
+    jitter: PollJitter,
 }
 
 /// A task poll's place under the cap, released when dropped.
@@ -154,7 +227,24 @@ impl LongPollGate {
                 });
                 Arc::new(Semaphore::new(places))
             }),
+            jitter: PollJitter::Random,
         }
+    }
+
+    /// This gate with every poll's jitter draw fixed at `draw`, a fraction in `[0, 1)`
+    /// of the most the jitter may cut: `0.0` leaves the wait cap whole. For tests that
+    /// assert when a poll ends; a serving engine keeps the random draw.
+    #[must_use]
+    pub fn with_pinned_poll_jitter(mut self, draw: f64) -> Self {
+        self.jitter = PollJitter::Pinned(draw);
+        self
+    }
+
+    /// The wait cap of one task poll: `timeout` after this poll's jitter draw
+    /// ([`jittered_task_poll_timeout`]). Each call draws again, so a poll handler calls
+    /// it once, where it builds the poll's deadline.
+    pub(crate) fn task_poll_timeout(&self, timeout: Duration) -> Duration {
+        jittered_task_poll_timeout(timeout, self.jitter.draw())
     }
 
     /// Take a place for one task poll, without waiting.
@@ -342,6 +432,112 @@ mod tests {
                     prop_assert_eq!(gate.free_places(), None);
                 }
             }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// The jittered cap is never above the cap, never cut by more than a sixth of
+        /// it, never brought below ten seconds, and a cap at or under ten seconds is
+        /// left whole (`service/matching/matching_engine.go:75-82, 3036-3049 @ v1.32.0`).
+        #[test]
+        fn property_the_jittered_poll_cap_stays_within_its_bounds(
+            timeout_millis in 0u64..=600_000,
+            draw in prop_oneof![
+                0.0f64..1.0,
+                Just(0.0),
+                Just(f64::NAN),
+                Just(f64::INFINITY),
+                Just(-1.0),
+                Just(2.0),
+            ],
+        ) {
+            let timeout = Duration::from_millis(timeout_millis);
+            let jittered = jittered_task_poll_timeout(timeout, draw);
+            prop_assert!(jittered <= timeout);
+            prop_assert!(timeout - jittered <= timeout / 6);
+            if timeout <= MIN_JITTERED_TASK_POLL_TIMEOUT {
+                prop_assert_eq!(jittered, timeout);
+            } else {
+                prop_assert!(jittered >= MIN_JITTERED_TASK_POLL_TIMEOUT);
+            }
+        }
+
+        /// A larger draw never gives a longer wait, and the wait a poll gets is the cap
+        /// less the draw's share of the bound.
+        #[test]
+        fn property_the_jittered_poll_cap_falls_as_the_draw_rises(
+            timeout_millis in 0u64..=600_000,
+            (low, high) in (0.0f64..1.0, 0.0f64..1.0)
+                .prop_map(|(a, b)| if a <= b { (a, b) } else { (b, a) }),
+        ) {
+            let timeout = Duration::from_millis(timeout_millis);
+            prop_assert!(
+                jittered_task_poll_timeout(timeout, high)
+                    <= jittered_task_poll_timeout(timeout, low)
+            );
+        }
+
+        /// Every random draw is a fraction in `[0, 1)`.
+        #[test]
+        fn property_a_random_draw_is_a_fraction(_case in 0u8..=255) {
+            let draw = PollJitter::Random.draw();
+            prop_assert!((0.0..1.0).contains(&draw), "{}", draw);
+        }
+    }
+
+    #[test]
+    fn the_minute_cap_loses_up_to_ten_seconds() {
+        assert_eq!(
+            jittered_task_poll_timeout(TASK_POLL_TIMEOUT, 0.0),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            jittered_task_poll_timeout(TASK_POLL_TIMEOUT, 0.5),
+            Duration::from_secs(55)
+        );
+        assert!(jittered_task_poll_timeout(TASK_POLL_TIMEOUT, 0.999_999) > Duration::from_secs(50));
+    }
+
+    #[test]
+    fn a_short_cap_is_never_cut_below_ten_seconds() {
+        // A sixth of eleven seconds would leave under ten, so only one second may go.
+        assert_eq!(
+            jittered_task_poll_timeout(Duration::from_secs(11), 0.5),
+            Duration::from_millis(10_500)
+        );
+        for seconds in [0, 1, 10] {
+            let timeout = Duration::from_secs(seconds);
+            assert_eq!(jittered_task_poll_timeout(timeout, 0.9), timeout);
+        }
+    }
+
+    #[test]
+    fn a_pinned_gate_gives_every_poll_the_same_cap() {
+        let gate = LongPollGate::new(None).with_pinned_poll_jitter(0.25);
+        for _ in 0..4 {
+            assert_eq!(
+                gate.task_poll_timeout(TASK_POLL_TIMEOUT),
+                Duration::from_millis(57_500)
+            );
+        }
+        // Clones share the draw's source as they share the places.
+        assert_eq!(
+            gate.clone().task_poll_timeout(TASK_POLL_TIMEOUT),
+            Duration::from_millis(57_500)
+        );
+    }
+
+    #[test]
+    fn an_unpinned_gate_draws_within_the_ten_seconds() {
+        let gate = LongPollGate::new(None);
+        for _ in 0..64 {
+            let cap = gate.task_poll_timeout(TASK_POLL_TIMEOUT);
+            assert!(
+                cap > Duration::from_secs(50) && cap <= Duration::from_secs(60),
+                "{cap:?}"
+            );
         }
     }
 

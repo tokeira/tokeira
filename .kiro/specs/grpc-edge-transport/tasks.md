@@ -366,6 +366,12 @@ Wire the existing `tokeira-edge` service layer and `tokeira-proto` generated bin
     - DONE. `long_poll::tests::a_poll_without_a_caller_deadline_is_refused` pins the status and message; `task_polls_without_a_deadline_are_refused` pins all three polls, that the refusal comes before the task-queue check, and that no poller or heartbeat is recorded.
     - _Requirements: 7.6_
 
+- [x] 32. Spread the end of idle task polls
+  - [x] 32.1 Cut each workflow, activity and Nexus poll's 60-second wait cap by a random amount under 10 seconds
+    - Draw once per poll in `LongPollGate::task_poll_timeout`, where each handler decides the poll's wait; a test fixes the draw with `with_pinned_poll_jitter`.
+    - DONE 2026-12-10. `long_poll::tests` pins the arithmetic and its bounds over any cap and draw; `idle_task_polls_end_at_the_jittered_cap` pins all three polls at fixed draws; `an_idle_task_poll_ends_between_fifty_and_sixty_seconds` pins the random draw's range.
+    - _Requirements: 7.4_
+
 ## Notes
 
 - Tasks marked with `*` are optional and can be skipped for faster MVP

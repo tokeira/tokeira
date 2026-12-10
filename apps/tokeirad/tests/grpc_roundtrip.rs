@@ -711,7 +711,10 @@ async fn grpc_roundtrip_update_completed_through_protocol_messages() -> Result<(
         value: acceptance.encode_to_vec(),
     };
     let response = UpdateResponse {
-        meta: None,
+        meta: Some(tokeira_proto::public::temporal::api::update::v1::Meta {
+            update_id: update_id.clone(),
+            identity: String::new(),
+        }),
         outcome: Some(UpdateOutcome {
             value: Some(outcome::Value::Success(payloads("5"))),
         }),

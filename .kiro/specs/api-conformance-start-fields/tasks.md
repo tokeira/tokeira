@@ -114,3 +114,14 @@ Implement full external start field handling across `StartWorkflowExecution` and
 
 - [x] Verify Property 6 with the required property and regression tests: `duration_conversions_are_total`, `start_and_signal_with_start_validate_and_record_each_duration`.
   _Requirements: 5._
+
+## Request checks as in v1.32.0
+
+- [x] Signal-with-start checks its cron schedule first and words its signal name, workflow type and request ID faults as v1.32.0's validator for it does. DONE 2026-12-10: `signal_with_start_reports_the_first_fault_in_v1_32_0_order`.
+  _Requirements: 6.2, 6.3._
+- [x] An over-long workflow ID answers its length and the limit on Start, update-with-start's start and signal-with-start. DONE 2026-12-10: the length cases of `crates/tokeira-edge/src/grpc/request_validation_tests.rs`.
+  _Requirements: 6.3._
+- [x] Every `temporal-sys-per-ns-` name and `temporal-sys-worker-controller-per-ns-tq` are reserved, on starts, schedule actions, and continue-as-new and child workflow commands. DONE 2026-12-10: the reserved-queue cases of `request_validation_tests.rs`, `an_action_on_a_reserved_per_namespace_queue_is_refused`, `a_child_or_continue_as_new_on_a_reserved_per_namespace_queue_fails_the_task`.
+  _Requirements: 6.5._
+- [x] `NexusOperation` and `Activity` links are accepted and recorded. DONE 2026-12-10: `nexus_operation_and_activity_links_are_accepted_when_their_fields_are_set`, `nexus_operation_and_activity_links_are_carried_on_the_start`.
+  _Requirements: 6.10._

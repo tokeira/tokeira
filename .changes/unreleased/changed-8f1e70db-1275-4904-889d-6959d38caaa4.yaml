@@ -1,0 +1,5 @@
+kind: changed
+body: NexusOperation and Activity links are accepted on start, signal, cancel and terminate requests and recorded in history, as in v1.32.0.
+time: 2026-12-10T12:00:00+00:00
+custom:
+    Slice: 8f1e70db-1275-4904-889d-6959d38caaa4

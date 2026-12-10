@@ -404,20 +404,23 @@ the multi-operation contract matches `1.32.0`.
    `multioperation/api.go:235-283, 344-353`;
    `service/history/workflow/update/registry.go:226-236, 415-436`;
    `service/history/workflow/update/update.go:320-334 @ v1.32.0`).
-10. WHEN an update-with-start goes to the start and the workflow's latest run is
-    closed and was started by the start's request id, THE start leg SHALL fail
+10. WHEN an update-with-start goes to the start and the workflow's latest run
+    records the start's request id (Requirement 21.1), THE start leg SHALL fail
     `UNAVAILABLE` with `"Workflow was not started: StartDeduped"`, THE update leg
     SHALL be aborted, THE top-level status SHALL be `UNAVAILABLE` with
     `"Update-with-Start could not be executed."`, and THE call SHALL change nothing.
     The start is deduplicated against that run and starts nothing, so no run takes
     the update; Tokeira's own refusals do not apply
     (`multioperation/api.go:27, 354-367`; `startworkflow/api.go:338-359, 887-900`;
-    `service/frontend/workflow_handler.go:788-796 @ v1.32.0`). Tokeira compares the
-    start's request id with the request id that started the run and with no other.
-    This is a difference from `1.32.0`, which also deduplicates the start against a
-    request id that a later start attached to the run, running or closed
-    (`startworkflow/api.go:338-359`); Tokeira sends such a start on to the ID
-    policies. `1.32.0`'s frontend retries a call that fails `UNAVAILABLE` once, after a
+    `service/frontend/workflow_handler.go:788-796 @ v1.32.0`). An update-with-start
+    goes to the start for a closed run, and for a running one unless the start's
+    request id started that run or the conflict policy is `USE_EXISTING`: a request
+    id the running workflow records against another event does not send the update to
+    it (`canDedup`, `multioperation/api.go:207-223 @ v1.32.0`). For example, with
+    request id `r1` attached to a running workflow by an earlier start, an
+    update-with-start that reuses `r1` under `FAIL` fails as above, and under
+    `USE_EXISTING` applies its update to the running workflow. `1.32.0`'s frontend
+    retries a call that fails `UNAVAILABLE` once, after a
     backoff of up to 200 ms, and the retry meets the same closed run and gets the same
     answer, so Tokeira's single attempt answers as `1.32.0` does
     (`service/frontend/fx.go:386-391`; `common/util.go:51-53, 218-222, 356-374`;
@@ -892,9 +895,7 @@ that replay, reset and history readers see the update that ran.
    `service/history/historybuilder/event_factory.go:450-463 @ v1.32.0`). For example,
    an update issued by `client-a` and completed by a response whose meta names
    `worker-1` records `worker-1`. THE event's `meta.update_id` SHALL be the update's
-   own id. Tokeira reads neither the response's `meta.update_id` nor whether the
-   response has a `meta`, where `1.32.0` refuses a response without a `meta` or with
-   another id (`service/history/workflow/update/validation.go:80-88 @ v1.32.0`).
+   own id, which is also the id the response named (criterion 12).
 6. WHEN a reset reapplies updates, THE new run SHALL get one
    `WorkflowExecutionUpdateAdmitted` event with origin `REAPPLY` for each accepted
    event after the reset point that carries a request, holding that request, and one
@@ -917,10 +918,14 @@ that replay, reset and history readers see the update that ran.
 10. THE callbacks an update's request carries SHALL NOT be registered or delivered, as
     in stock `1.32.0`, where update callbacks are off (Requirement 7.2, 7.5;
     `service/history/workflow/mutable_state_impl.go:3355-3372 @ v1.32.0`). THE
-    `request_id` SHALL NOT be attached to the run's request ids. This differs from
-    stock `1.32.0`, which attaches a request id that is set when it writes the
-    update's admitted or accepted event, with callbacks on or off
-    (`service/history/workflow/mutable_state_impl.go:5640-5643, 5717-5721 @ v1.32.0`).
+    request's `request_id`, when it is not empty, SHALL be attached to the run's
+    request ids when the event that carries the request is written, with callbacks on
+    or off: against the `WorkflowExecutionUpdateAccepted` event, or against the
+    `WorkflowExecutionUpdateAdmitted` event when a reset reapplies the update
+    (`service/history/workflow/mutable_state_impl.go:2584-2601, 5640-5643, 5717-5721
+    @ v1.32.0`). An accepted event without a request attaches nothing. A state rebuilt
+    from the run's history SHALL hold the same ids. Requirement 21 states what a later
+    start that reuses the id gets.
 11. WHEN a worker's acceptance carries no request for an update that no
     `WorkflowExecutionUpdateAdmitted` event of the run carries, and the owner holds no
     request for it, THE workflow task SHALL fail with
@@ -930,10 +935,67 @@ that replay, reset and history readers see the update that ran.
     (`service/history/workflow/update/registry.go:255-264`;
     `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:418-422
     @ v1.32.0`). An accepted event therefore lacks a request only after an admitted
-    event that has it. For an update whose admission the run holds, THE refusal SHALL
-    be not-found without a check of the total update limit, where `1.32.0`'s
-    `TryResurrect` checks that limit first and, at the limit, answers its error
-    (`service/history/workflow/update/registry.go:243-247 @ v1.32.0`).
+    event that has it. THE total update limit SHALL be checked before the not-found
+    refusal, in both cases: a run at the limit answers the limit's error for such an
+    acceptance, as `1.32.0`'s `TryResurrect` checks the limit before it looks for the
+    request (`service/history/workflow/update/registry.go:238-247, 438-453 @ v1.32.0`).
+    An update whose admission the run holds does not count toward the limit in that
+    check, since `1.32.0` holds no such update. For example, with a limit of 5, one
+    accepted update and four completed ones, a requestless acceptance for a sixth,
+    admitted update answers the limit's error; with a limit of 6 it answers not-found.
+12. WHEN a worker's response for an accepted update has no `meta`, an empty
+    `meta.update_id`, or a `meta.update_id` other than the update's id, THE workflow
+    task SHALL fail with `BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE` and the message
+    `invalid *update.Response: meta is not set`, `invalid *update.Response:
+    meta.update_id is not set` or `invalid *update.Response: meta.update_id !=
+    <update id>` respectively, and SHALL write no completed event. The check SHALL come
+    after the check that the update's state allows a response
+    (`validateResponseMsg`, `service/history/workflow/update/validation.go:9-32,
+    80-88`; `service/history/workflow/update/update.go:771-784`;
+    `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:425-428
+    @ v1.32.0`). A response without an `outcome` is refused before the completion
+    reaches the run, as an invalid request, where `1.32.0` fails the workflow task with
+    `invalid *update.Response: outcome is not set`.
+
+### Requirement 21: Start deduplication against the run's request ids
+
+**User Story:** As a client that retries, I want a start that reuses a request id the
+workflow's run already records to be answered from that run, so that a retry or a
+reused id never starts a second run.
+
+#### Acceptance Criteria
+
+1. THE run SHALL record, for start deduplication, the request id that started it, each
+   request id that a later start attached to it under `USE_EXISTING`, and each
+   update's request id (Requirement 20.10). A signal's request id SHALL NOT count
+   (`service/history/workflow/mutable_state_impl.go:2584-2601, 5640-5643, 5717-5721,
+   5897-5917 @ v1.32.0`).
+2. WHEN a `StartWorkflowExecution` carries a request id that the workflow's current
+   run records, whether that run is running or closed, THE start SHALL be answered
+   from that run before any conflict or reuse policy applies, and SHALL start nothing.
+   IF the id started the run, THEN the response SHALL be `started = true` with the
+   run's status and a link to its start event. Otherwise the response SHALL be
+   `started = false`, the run's id, first execution run id and status, a link that
+   names the request id with event type `WORKFLOW_EXECUTION_OPTIONS_UPDATED`, and no
+   eager workflow task (`service/history/api/startworkflow/api.go:338-359, 877-885
+   @ v1.32.0`). For example, after an update with request id `u1` is accepted by a
+   running workflow, a start with request id `u1` and conflict policy `FAIL` answers
+   `started = false` and `RUNNING`, where a start with an unrecorded id answers
+   already-started.
+3. Signal-with-start SHALL deduplicate only a retry of its own start of the run, by
+   the request id that started it
+   (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:264-266
+   @ v1.32.0`).
+
+Differences from `1.32.0` that remain:
+
+- Tokeira keeps a signal's request id in the same record as the ids above, for
+  Describe. A signal that reuses an attached or update request id replaces that id's
+  entry, and a later start with the id then meets the ID policies.
+- A run whose update events were written before this requirement holds no entry for
+  those updates' request ids until its state is rebuilt from history.
+- `1.32.0` also attaches a request id that a `workflow_update_options` batch entry
+  names; Tokeira has no such entry.
 
 ## Iteration and Feedback Notes
 

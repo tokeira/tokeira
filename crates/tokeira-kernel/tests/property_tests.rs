@@ -6045,7 +6045,7 @@ proptest! {
                 sticky: None,
                 commands: vec![WorkflowCommand::ProtocolMessage {
                     message_id: "msg-2".into(),
-                    body: UpdateProtocolBody::Completed { update_id: "update-1".into(), result, failure: None, identity: String::new() },
+                    body: UpdateProtocolBody::Completed { update_id: "update-1".into(), result, failure: None, identity: String::new(), meta_update_id: Some("update-1".into()) },
                 }],
                 eager_activities: Default::default(),
                 inline_workflow_task: None,
@@ -8887,7 +8887,7 @@ proptest! {
                             if !accepted.contains(&update_id) {
                                 continue;
                             }
-                            UpdateProtocolBody::Completed { update_id: update_id.clone(), result: payloads("result"), failure: None, identity: String::new() }
+                            UpdateProtocolBody::Completed { update_id: update_id.clone(), result: payloads("result"), failure: None, identity: String::new(), meta_update_id: Some(update_id.clone()) }
                         }
                         _ => UpdateProtocolBody::Rejected {
                             update_id: update_id.clone(),

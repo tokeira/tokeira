@@ -640,3 +640,188 @@ proptest! {
         });
     }
 }
+
+/// A start is deduplicated against a request ID that an earlier start attached
+/// to the run, while the run is open and after it closes: it is answered as
+/// not started, with the run's status, before any conflict or reuse policy.
+/// Update-with-start's start is deduplicated the same way, which leaves its
+/// update without a run, unless USE_EXISTING lets the running workflow take
+/// the update (`service/history/api/startworkflow/api.go:338-359`;
+/// `service/history/api/multioperation/api.go:207-223, 344-367 @ v1.32.0`).
+#[tokio::test]
+async fn a_start_is_deduplicated_against_an_attached_request_id() {
+    let repo = Arc::new(InMemoryStore::default());
+    let runtime = deletion_runtime(repo.clone());
+    let mut first = deletion_start_request();
+    first.now = OffsetDateTime::now_utc();
+    runtime
+        .start_workflow_with_policy(first.clone())
+        .await
+        .unwrap();
+
+    let again = |request_id: &str, conflict_policy: WorkflowIdConflictPolicy| {
+        let mut start = first.clone();
+        start.run_key = RunKey::new();
+        start.run_id = RunId::new();
+        start.request.request_id = RequestId(request_id.to_string());
+        start.conflict_policy = conflict_policy;
+        start
+    };
+    let mut attach = again("attached", WorkflowIdConflictPolicy::UseExisting);
+    attach.on_conflict_options = Some(tokeira_kernel::OnConflictOptions {
+        attach_request_id: true,
+        attach_completion_callbacks: false,
+        attach_links: false,
+    });
+    assert!(matches!(
+        runtime.start_workflow_with_policy(attach).await.unwrap(),
+        StartWorkflowResult::UsedExisting { .. }
+    ));
+
+    let deduped = |execution_status| StartWorkflowResult::Deduped {
+        run_key: first.run_key,
+        run_id: first.run_id,
+        first_execution_run_id: first.run_id,
+        execution_status,
+        started_by_request: false,
+        eager_workflow_task: None,
+    };
+    for conflict_policy in [
+        WorkflowIdConflictPolicy::Fail,
+        WorkflowIdConflictPolicy::UseExisting,
+        WorkflowIdConflictPolicy::TerminateExisting,
+    ] {
+        assert_eq!(
+            runtime
+                .start_workflow_with_policy(again("attached", conflict_policy))
+                .await
+                .unwrap(),
+            deduped(ExecutionStatus::Running)
+        );
+    }
+    // An ID the run does not record meets the conflict policy.
+    assert!(matches!(
+        runtime
+            .start_workflow_with_policy(again("unrecorded", WorkflowIdConflictPolicy::Fail))
+            .await
+            .unwrap(),
+        StartWorkflowResult::Rejected { .. }
+    ));
+
+    let update_with_start = |conflict_policy| {
+        runtime.execute_multi_operation(
+            again("attached", conflict_policy),
+            tokeira_kernel::AdmittedUpdateRequest::new("update", "handler", Payloads::default()),
+            RequestContext::unattributed(first.now),
+            Duration::seconds(1),
+            UpdateWaitPolicy::Admitted,
+            0,
+            false,
+        )
+    };
+    let refused = update_with_start(WorkflowIdConflictPolicy::Fail)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        refused.downcast_ref::<MultiOperationError>(),
+        Some(MultiOperationError::StartDeduped)
+    ));
+    let attached = update_with_start(WorkflowIdConflictPolicy::UseExisting)
+        .await
+        .unwrap();
+    assert_eq!(attached.run_id, first.run_id);
+    assert!(!attached.started);
+
+    let terminated = runtime
+        .terminate_workflow(
+            ExecutionRef {
+                namespace_id: first.namespace_id,
+                workflow_id: first.workflow_id.clone(),
+                run_id: None,
+            },
+            TerminateRequest {
+                reason: "closed".to_string(),
+                details: None,
+                identity: "test".to_string(),
+                links: Vec::new(),
+                request: RequestContext {
+                    request_id: RequestId("terminate".to_string()),
+                    ..RequestContext::unattributed(first.now)
+                },
+                now: first.now,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(terminated, CommitResult::Applied { .. }),
+        "{terminated:?}"
+    );
+    assert_eq!(
+        runtime
+            .start_workflow_with_policy(again("attached", WorkflowIdConflictPolicy::Fail))
+            .await
+            .unwrap(),
+        deduped(ExecutionStatus::Terminated)
+    );
+    let refused = update_with_start(WorkflowIdConflictPolicy::UseExisting)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        refused.downcast_ref::<MultiOperationError>(),
+        Some(MultiOperationError::StartDeduped)
+    ));
+}
+
+proptest! {
+    // A start's request ID is looked up among every ID the run records except
+    // its signals': the ID that authored the start event makes the call a
+    // retry of the start, any other recorded ID answers it as not started, and
+    // signal-with-start counts only its own start of that run
+    // (startworkflow/api.go:338-359;
+    // signalwithstartworkflow/signal_with_start_workflow.go:264-266 @ v1.32.0).
+    #[test]
+    fn start_deduplication_reads_every_recorded_request_id(
+        recorded in proptest::collection::btree_map(
+            "[a-d]",
+            prop_oneof![Just(26i32), Just(41), Just(47), Just(55)],
+            0..4,
+        ),
+        start_id in "[a-e]",
+        probe in "[a-f]?",
+        dedupe in 0u8..3,
+    ) {
+        let mut start = deletion_start_request();
+        start.request.request_id = RequestId(start_id.clone());
+        let mut state = BasicKernel
+            .apply(LoadedRun::Absent, Command::Start(start))
+            .unwrap()
+            .next_state;
+        for (id, event_type) in &recorded {
+            if *id != start_id {
+                state.request_id_infos.insert(
+                    id.clone(),
+                    tokeira_kernel::RequestIdInfo { event_id: 5, event_type: *event_type, buffered: false },
+                );
+            }
+        }
+        let dedupe_run = match dedupe {
+            0 => None,
+            1 => Some(state.run_key),
+            _ => Some(RunKey::new()),
+        };
+        let expected = if probe.is_empty() || dedupe == 2 {
+            None
+        } else if probe == start_id {
+            Some(true)
+        } else if dedupe == 0 && recorded.get(&probe).is_some_and(|event_type| *event_type != 26) {
+            Some(false)
+        } else {
+            None
+        };
+        prop_assert_eq!(
+            super::lifecycle::recorded_request(&state, &start_id, &probe, dedupe_run),
+            expected
+        );
+    }
+}

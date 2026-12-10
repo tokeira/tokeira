@@ -432,7 +432,7 @@ thrown away without cause, so that the fleet spends DSQL's connection rate only 
 #### Acceptance Criteria
 
 1. WHEN DSQL or the network closes a connection that is not in use, THE Reservoir SHALL retire the connection
-   within one second.
+   within an idle-check interval fixed in code.
 2. THE Reservoir SHALL NOT hand a caller a connection that DSQL or the network has closed and that the
    Reservoir has had a second to notice.
 3. WHEN a caller gives up on an operation while its connection is waiting on DSQL, THE Reservoir SHALL finish
@@ -533,7 +533,14 @@ so that I can tell a healthy fleet from one held short or stalled by refusals.
 - **Why a caller that gives up must not cost a connection.** DSQL cannot cancel a statement, so a statement
   whose caller has gone runs to the end anyway. Retiring the connection then costs a new connection on top.
   Under overload, when callers give up most, those connections would come out of the rate that recovery
-  needs.
+  needs. Settling stays brief, though. DSQL bills compute for every second a transaction stays open, and
+  closing the connection ends that at once. So a connection that does not settle within seconds costs more
+  open than a new connection would.
+- **Why idle connections are checked slowly.** An idle connection costs nothing only while it sends nothing.
+  Checking every idle connection each second would keep thousands of them busy. A connection is checked
+  before it is handed out after a second idle, so callers never get one already known dead. The slower check
+  of the rest keeps the count true, and a count that is briefly high errs safe: the fleet thinks it holds
+  more than it does.
 - **Restart after an overload.** On the rig, overloaded steps left hundreds of thousands of runs open. A
   restarted node then spent more than 25 minutes recovering its shards before it listened, at near-zero CPU.
   Recovery reads through the `read` class, so this spec's larger share should shorten it. The validation
@@ -544,5 +551,6 @@ so that I can tell a healthy fleet from one held short or stalled by refusals.
   - How large is the burst DSQL actually allows? One earlier measurement accepted about 2,100 connections at
     once, not 1,000.
   - How quickly does a client see a connection that DSQL closes, idle or at 60 minutes?
+  - Does the protocol's `Sync` message, which an idle check sends, cost DSQL compute?
   - How long does a DynamoDB write take in-Region, and at what write rate does one item throttle?
   - How much memory does one open connection cost the engine?

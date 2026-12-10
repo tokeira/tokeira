@@ -14,8 +14,8 @@ It changes four things that exist today and adds two:
   for an embedded engine that owns its cluster. The ledger paces new connections, counts what each node may
   hold, pauses the fleet after a refusal, and learns the cluster's limits.
 - **One reservoir replaces two.** `reservoir.rs` and `embedded_reservoir.rs` become one reservoir over the
-  ledger. It adds even replacement, a liveness check on idle connections, and recovery of a connection whose
-  caller gave up.
+  ledger. It hands out the most recently used connection first, and adds even replacement, liveness checks
+  on idle connections, and recovery of a connection whose caller gave up.
 - **Class admission replaces the fixed class split.** Any class takes any free connection. Commits and control
   work keep reserves sized from their own recent use.
 - **Settings lose their effect, and the controller stops budgeting.** The keys are still parsed, and each
@@ -38,7 +38,11 @@ The sources are:
   ([DynamoDB quotas](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/ServiceQuotas.html)).
 - sqlx 0.9: `PgConnection::ping` sends the protocol's `Sync` message and waits for `ReadyForQuery`. It runs no
   SQL, and first reads any replies still owed to an earlier, abandoned exchange (`sqlx-postgres` 0.9.0,
-  `src/connection/mod.rs`, `ping` and `wait_until_ready`).
+  `src/connection/mod.rs`, `ping` and `wait_until_ready`). Each connection caches 100 prepared statements by
+  default (`src/options/mod.rs`, `statement_cache_capacity`).
+- Measurements from earlier live runs against throwaway clusters: idle connections billed no compute; an
+  open transaction was billed for every second it stayed open, and closing the connection stopped that; a
+  connect cost 60–160 ms of compute once.
 
 No Temporal behaviour is involved.
 
@@ -52,8 +56,8 @@ No Temporal behaviour is involved.
   - the return processor;
   - the broken flag.
 
-  This design keeps all of them and replaces the clauses listed in the requirements' contract policy. Their
-  texts change in the same change as the code.
+  This design keeps all of them, turns the ready queue into a stack, and replaces the clauses listed in the
+  requirements' contract policy. Their texts change in the same change as the code.
 - **[shard-placement-membership](../shard-placement-membership/requirements.md)** owns the membership stream.
   - The controller stops sending connection budget directives, and stops reading the settings behind them.
   - The heartbeat still reports a node's ready connections. The controller no longer uses that number.
@@ -90,11 +94,11 @@ the node's view of the fleet current.
 flowchart LR
     subgraph Process["Engine process"]
         Ops["Storage operations"] --> CA["Class admission"]
-        CA --> RV["Reservoir: ready queue"]
+        CA --> RV["Reservoir: ready stack"]
         subgraph BG["Reservoir tasks"]
             SZ["Sizer"] --> RF["Refiller"]
             RT["Rotator"] --> RF
-            WT["Watcher"]
+            WT["Idle check"]
             ST["Settler"]
         end
         RF --> RV
@@ -118,14 +122,15 @@ There are three paths:
 
 - **The request path** is the one requests take, and it is unchanged in shape. An operation takes a class
   admission, then a ready connection, waiting at most `CHECKOUT_WAIT` (1 s), and returns the connection when
-  it is done. Nothing on this path calls DynamoDB or connects.
+  it is done. A connection idle for a second or more is pinged before it is handed out. Nothing on this path
+  calls DynamoDB or connects.
 - **The connection path** opens and retires connections:
   - The sizer decides how many connections the node should hold: its allocation from the ledger, capped by
     the process's limits.
   - The refiller books each new connection from the ledger at a priority, then connects. It reports any
     refusal from DSQL to the ledger.
   - The rotator replaces old connections at an even pace.
-  - The watcher retires idle connections that DSQL has closed.
+  - The idle check retires idle connections that DSQL or the network has closed.
   - The settler recovers connections whose callers gave up.
 - **The fleet path** is the refresh loop. Once each refresh interval it:
   - renews this node's entry in the ledger;
@@ -234,18 +239,29 @@ Both attributes change rarely, so the extra conditions seldom fail.
 open ──refusal──▶ paused(until = now + 1 s × 2^n) ──until passes──▶ probe due
   ▲                                                                    │ one node takes the probe
   │                                                                    ▼
-  └──probe connects: tat = now + whole burst (empty), step = 0◀── probing(until = now + 30 s)
+  └──probe connects: tat = now + whole burst (empty), step = 0◀── probing(until = now + 5 s)
                                        refused probe: n = n + 1 (at most 30 s) ──▶ paused
 ```
 
 - A refusal from any node starts a pause, or extends one already under way. A refusal never shortens a pause.
+- Only a refusal, SQLSTATE `53400` or `53300`, starts or extends a pause. A DNS lookup failure, a transport
+  error or a timeout is not a refusal, because DSQL never answered.
 - Only a refused probe doubles the next pause.
-- A node that dies while probing leaves the probe to the first node that asks after the probe's 30 seconds.
+- The probe's connect is bounded by `PROBE_TIMEOUT` (5 s). One hung connect must not hold every node's
+  refills, and a connect takes well under a second.
+- A probe that times out, or fails before DSQL answers, frees the probe at once. The next node that asks takes
+  it, and the pause does not double.
+- A node that dies while probing leaves the probe to the first node that asks after `PROBE_TIMEOUT`.
 - While paused, every node keeps its connections (7.7). The pause stops only new connections.
 
 **Stepped burst** (7.6). After a quiet second, the open burst is 10 connections. It doubles each time a whole
 step is admitted without a refusal, up to the learned burst. The node whose admission completes a step
 advances it, conditional on the step it saw. A refusal or a quiet second sets it back to 10.
+
+A missing rate item counts as a quiet second: the node that creates it starts at the first step. The item
+expires after an idle hour, and a first use finds none. In both cases DSQL's own bucket may already be spent
+by connections the ledger never saw. In a live run, a fresh item that offered the whole burst at once,
+right after a storm outside the ledger, met 179 refusals.
 
 **Learned rate and burst** (2.10–2.12). The rate item's `level` starts at 0, which is 90 a second and a burst
 of 900.
@@ -402,9 +418,17 @@ impl Reservoir {
 }
 ```
 
+- **The ready stack.** Checkout takes the connection returned most recently. Today's first-in, first-out
+  queue goes.
+  - Each connection prepares a statement the first time it runs it, in a round trip of its own, and keeps
+    sqlx's default of 100 prepared statements. Handed out oldest first, 9,000 connections would take turns,
+    and most requests would land on a connection that had not prepared their statement. Handed out most
+    recent first, a small working set stays prepared, and the rest stay idle and cost nothing.
+  - Rotation, the age scan and the idle check take entries from anywhere in the stack.
+  - Waiters wait on a `Notify`.
+  - The stack is unbounded, because a raised target must never block a return.
 - **Sizer.** The node should hold `min(allocation, process max)`. It recomputes that on every view and
   sets the live count's target to it.
-  - The ready queue becomes unbounded, because a raised target must never block a return.
   - The live count still caps what the node holds.
   - When the target falls, the scanner and the return processor retire connections as today. Nothing in
     use is interrupted.
@@ -417,31 +441,44 @@ impl Reservoir {
     connects (5.8).
   - Its exponential backoff goes. After a refusal the ledger's pause decides when connects resume, for every
     node at once (7.2).
-  - A 53400 or 53300 is reported to the ledger with the node's held count.
+  - A 53400 or 53300 is reported to the ledger with the node's held count. Nothing else is: a DNS lookup
+    failure, a transport error or a timeout frees the attempt's place in the live count, and the next
+    admission tries again.
+  - Every connect mints its IAM token from the one shared credential cache, as today. The connector's own
+    credential chain, which would fetch credentials on every connect, stays bypassed.
 - **Rotator** (Requirement 9).
-  - Every `LIFETIME / held` (50 minutes divided by the connections held), it takes the oldest ready
-    connection's turn. It books a `Rotation` admission, connects the replacement, puts it in the ready
+  - Every `LIFETIME / held` (50 minutes divided by the connections held), it takes the turn of the ready
+    connection opened longest ago. It books a `Rotation` admission, connects the replacement, puts it in the ready
     queue, and only then retires the old connection.
   - An admission refused or not granted within its lead skips the turn, and the old connection stays (9.3).
   - The random lifetime jitter goes. Every connection is handed out only while
     `age + GUARD_WINDOW + 5 min ≤ 60 min`, so the hand-out age is at most 54 min 15 s (9.4). The scanner
     retires any connection at that age, whether or not a replacement was admitted (9.5).
-- **Watcher** (10.1, 10.2). Once a second, the watcher calls `ping()` on every ready connection that has
-  been idle for at least a second.
-  - A connection that fails, or does not answer within `PING_TIMEOUT` (5 s), is retired, and its place in
-    the live count is freed at once (10.5).
-  - A connection in use is not pinged, because its own traffic shows whether it is alive.
-  - See *Decisions for review* for what these pings cost.
+- **Liveness** (10.1, 10.2, 10.5). A ping is sqlx's `ping()`: a protocol `Sync`, with no SQL.
+  - **On checkout.** A connection idle for at least `CHECKOUT_PING_IDLE` (1 s) is pinged before it is handed
+    out (10.2). If the ping fails or does not answer within `PING_TIMEOUT` (1 s), the connection is retired
+    and checkout takes the next one, within the same `CHECKOUT_WAIT`. A connection used within the last
+    second is not pinged, because its own traffic shows whether it is alive.
+  - **The idle check.** It pings each ready connection idle for at least `IDLE_CHECK_INTERVAL` (5 min),
+    paced evenly, so each such connection is pinged about once an interval (10.1). At 9,000 idle connections
+    that is 30 pings a second.
+  - A connection whose ping fails or times out is retired, and its place in the live count is freed at
+    once (10.5).
+  - An idle connection costs nothing only while it sends nothing. Pinging every idle connection each second
+    would cost a sole owner 9,000 round trips a second. A connection found dead late errs safe: the fleet
+    thinks it holds more than it does, so it opens fewer, never more.
 - **Settler** (10.3, 10.4).
   - A permit dropped in the middle of an exchange returns its connection marked *unsettled* rather than
     *bad*. The permit sees that because the operation's future was dropped, or because a transaction was
     still open.
   - `guard_transaction_start` marks *unsettled* instead of *bad*.
   - The return processor hands unsettled connections to the settler. The settler calls `ping()`, which first
-    reads every reply still owed, then sends `ROLLBACK`, then returns the connection to the ready queue.
+    reads every reply still owed, then sends `ROLLBACK`, then returns the connection to the ready stack.
     `ROLLBACK` outside a transaction only warns, so it is safe unconditionally.
-  - Settling may take up to DSQL's 5-minute transaction limit, so `SETTLE_TIMEOUT` is 5 min 30 s. A
-    connection that fails to settle, or passes the timeout, is retired.
+  - A connection that fails to settle, or does not settle within `SETTLE_TIMEOUT` (5 s), is closed and
+    retired. DSQL bills compute for every second a transaction stays open, and closing the connection ends
+    that at once. Tokeira's statements take milliseconds, so a settle that waits longer is waiting on
+    something stuck. A new connection costs less than keeping it.
   - A settling connection still counts as held but cannot be checked out.
   - A connection marked *bad* is retired as today. That covers a broken transport, a FATAL error and
     `mark_bad`.
@@ -470,6 +507,9 @@ impl ClassAdmission {
   - A `commit` or `control` operation is also admitted into the free part of its own reserve (12.3).
   - No operation is admitted into another class's reserve (12.4).
   - Waiters are woken in arrival order, by class priority: control, then commit, then the rest.
+  - An operation holds at most one admission at a time. One that took a second while holding the first could
+    wait forever on itself, so an operation that runs several statements runs them on the connection it
+    holds.
 - Reserves resize whenever a peak or the held count changes. The free parts of the reserves never exceed the
   connections held (12.5).
 - Per class, `ClassAdmission` reports its reserve, its connections in use and its waits, on the existing
@@ -556,7 +596,7 @@ arrival time during a rolling upgrade.
 | Attribute | Type | Meaning |
 | --- | --- | --- |
 | `tat_us` | N | Arrival time, as today |
-| `ttl_epoch` | N | Expiry after an idle hour, as today. A lost item is an idle bucket with no pause |
+| `ttl_epoch` | N | Expiry after an idle hour, as today. A missing item has no pause, level 0, and counts as a quiet second |
 | `level` | N | Learned-rate level; 0 is 90 a second and a burst of 900 |
 | `level_at_us` | N | When the level last changed, for the one-a-second rule and recovery |
 | `step` | N | Burst step; the open burst is `min(10 × 2^step, learned burst)` |
@@ -602,7 +642,7 @@ large the fleet. Each node reads all 66 items in one `BatchGetItem` per refresh.
 - **`LedgerView`**, as in *Components*.
 - **`NodeUse`**: held, in use, callers waiting at each priority, and recent peak, reported by the reservoir.
 - **The connection entry**: `ReservoirEntry` loses `max_lifetime` and gains `last_used: Instant` for the
-  watcher, and a state of `Ready`, `InUse`, `Unsettled` or `Retiring`.
+  liveness checks, and a state of `Ready`, `InUse`, `Unsettled` or `Retiring`.
 
 ### Constants fixed in code
 
@@ -614,7 +654,7 @@ large the fleet. Each node reads all 66 items in one `BatchGetItem` per refresh.
 | `CEILING_RECOVERY`, `LEVEL_RECOVERY` | 60 s | Long enough that a recurring cause shows again before the next step |
 | `CEILING_STEP` | 1/20 of the limit | Back to nine tenths in ten minutes after a drop to half |
 | `PAUSE_FIRST`, `PAUSE_LONGEST` | 1 s, 30 s | Requirement 7.3 |
-| `PROBE_TIMEOUT` | 30 s | `CONNECT_TIMEOUT` |
+| `PROBE_TIMEOUT` | 5 s | A connect took 0.2–0.3 s even from outside the cluster's Region; a hung probe must not hold the fleet |
 | `QUIET`, `FIRST_STEP` | 1 s, 10 connections | Requirement 7.6 |
 | `REFILL_HEADROOM`, `ROTATION_HEADROOM` | 1/10, 1/2 of the open burst | Requirement 8.3 |
 | `NEEDED_LEAD`, `OTHER_LEAD` | 1 s, 100 ms | `CHECKOUT_WAIT`; short enough that callers' needs are not queued behind refills |
@@ -624,8 +664,10 @@ large the fleet. Each node reads all 66 items in one `BatchGetItem` per refresh.
 | `PEAK_WINDOW` | 60 s | Longer than a burst of work; shorter than a shift in load |
 | `LIFETIME` | 50 min | Requirement 9.1 |
 | `GUARD_WINDOW`, hand-out age | 45 s; 54 min 15 s | Requirement 9.4 |
-| `PING_INTERVAL`, `PING_TIMEOUT` | 1 s, 5 s | Requirement 10.1 |
-| `SETTLE_TIMEOUT` | 5 min 30 s | DSQL's 5-minute transaction limit and a margin |
+| `CHECKOUT_PING_IDLE` | 1 s | Requirement 10.2 |
+| `IDLE_CHECK_INTERVAL` | 5 min | Requirement 10.1; 30 pings a second at 9,000 idle connections |
+| `PING_TIMEOUT` | 1 s | A `Sync` is answered in one round trip, milliseconds even from another Region |
+| `SETTLE_TIMEOUT` | 5 s | Tokeira's statements take milliseconds; an open transaction is billed by the second |
 | `WARMUP_TIMEOUT` | 30 s | Requirement 11.1 |
 
 ## Correctness Properties
@@ -753,17 +795,20 @@ exactly once.
 
 *For any* sequence of refusals, probe outcomes and elapsed times:
 
+- only a refusal with SQLSTATE `53400` or `53300` SHALL start or extend a pause;
 - no admission SHALL be granted to any node during a pause;
 - at most one probe SHALL be in flight;
 - each pause after a refused probe SHALL be twice the last, up to 30 s;
+- a probe that times out, or fails before DSQL answers, SHALL pass to another node without doubling the
+  pause;
 - after a successful probe, the bucket SHALL be empty.
 
 **Validates: Requirements 7.1, 7.2, 7.3, 7.4, 7.5**
 
 ### Property 15: After a quiet second, the burst reopens in steps
 
-*For any* admission history that includes a second with no admissions, the admissions granted immediately
-after it SHALL number at most `FIRST_STEP`. Each later step SHALL open only after the step before was
+*For any* admission history that includes a second with no admissions, or that starts with no rate item, the
+admissions granted immediately after it SHALL number at most `FIRST_STEP`. Each later step SHALL open only after the step before was
 admitted without a refusal.
 
 **Validates: Requirement 7.6**
@@ -780,7 +825,7 @@ death or a give-back.
 *For any* held count H and any admission outcomes:
 
 - replacement turns SHALL be `LIFETIME / H` apart;
-- each replacement SHALL be in the ready queue before the connection it replaces is retired;
+- each replacement SHALL be in the ready stack before the connection it replaces is retired;
 - a turn whose admission was refused SHALL retire nothing.
 
 **Validates: Requirements 9.1, 9.2, 9.3**
@@ -792,20 +837,22 @@ connection SHALL be retired by then.
 
 **Validates: Requirements 9.4, 9.5**
 
-### Property 19: Dead idle connections leave at once
+### Property 19: Dead idle connections leave
 
-*For any* set of ready connections, some of them closed by the server:
+*For any* set of ready connections, some of them closed by the server, and any sequence of checkouts:
 
-- every closed connection idle for at least a second SHALL be retired within `PING_INTERVAL` plus one ping;
+- every closed connection SHALL be retired within `IDLE_CHECK_INTERVAL` plus one ping;
+- no connection idle for `CHECKOUT_PING_IDLE` or more SHALL be handed out without a successful ping;
 - none SHALL be checked out after it was found closed;
-- the held count SHALL count only open connections.
+- the held count SHALL count only connections not yet found closed.
 
 **Validates: Requirements 10.1, 10.2, 10.5**
 
 ### Property 20: A caller giving up never costs a connection
 
 *For any* point at which an operation's future is dropped mid-exchange, the connection SHALL be returned to
-service after settling, or retired only because settling failed, never only because the caller gave up.
+service after settling, or retired only because settling failed or passed `SETTLE_TIMEOUT`, never only
+because the caller gave up.
 
 **Validates: Requirements 10.3, 10.4**
 
@@ -856,10 +903,11 @@ under 1,000 a second.
 | `TransactionCanceledException` while sweeping a lapse | Left to the next refresh | Nothing |
 | DSQL `53400` | Fleet pause; level may fall | Refusal counter; pause counter; one log line on a level change |
 | DSQL `53300` | Fleet pause; ceiling may fall | Refusal counter; one log line on a ceiling change |
-| Connect timeout or other connect error | The attempt fails; its place in the live count is freed | Existing refill error metrics |
+| Connect timeout, DNS lookup failure or other error before DSQL answers | The attempt fails; its place in the live count is freed. Never reported as a refusal | Existing refill error metrics |
 | Probe refused | Next pause doubles, up to 30 s | Probe counter, outcome `refused` |
-| Ping fails or times out | Connection retired | Retirement reason `dead_idle` |
-| Settling fails or times out | Connection retired | Retirement reason `unsettled` |
+| Probe times out or fails before DSQL answers | The probe passes to the next node that asks; the pause does not double | Probe counter, outcome `unanswered` |
+| Ping fails or times out | Connection retired; a checkout takes the next one | Retirement reason `dead_idle` |
+| Settling fails or passes `SETTLE_TIMEOUT` | Connection closed and retired | Retirement reason `unsettled` |
 | Process limits allow fewer than five | Startup refused | Error naming the limit, its value and how to raise it |
 | A process limit holds the node below its fair share | Node holds what the limit allows | One warning; `limited_by` label |
 | Reservoir empty after `CHECKOUT_WAIT` | `PersistenceCapacityExhausted`, as today | The edge's existing resource-exhausted mapping |
@@ -893,6 +941,7 @@ under 1,000 a second.
   - Properties 18, 19, 20 and 23 use a fake connection factory whose connections can be closed by the
     "server" or left mid-exchange.
   - Property 21 uses injected limits.
+  - An example test checks that checkout takes the connection returned most recently.
   - Properties 1 and 2 go in `tokeira-config` and `tokeira-runtime`.
 - **Live tests** (feature `dsql-integration`, on an ephemeral cluster and a scratch table, never in the
   default suite). They check:
@@ -900,16 +949,25 @@ under 1,000 a second.
   - a ping and a settle against DSQL;
   - a 53400 storm paused and probed;
   - the requirements' open questions: whether refused connects cost a token, the burst DSQL really allows,
-    how soon a closed connection is seen, DynamoDB latency and per-item throttling, and memory per connection.
+    how soon a closed connection is seen, DynamoDB latency and per-item throttling, and memory per connection;
+  - whether a `Sync` costs compute, with 100 and then 1,000 idle connections each pinged once a second,
+    against an idle phase;
+  - memory per connection with sqlx's statement cache at 100 and at a size that holds every statement;
+  - the statement round-trip budget at a large target against a target of 50, to confirm that handing out
+    the most recent connection keeps the round trips per workflow at the warm count.
 - **Load-rig validation.** The 100 and 250 new workflows a second runs from the requirements' evidence are
   run again. Their pass condition is no wait for a read permit while the cluster has connections to spare.
+  If latency moves, check per-connection plan caching first. A prepared statement switches to a generic
+  plan from its sixth run on a connection, and that is measured to be slower for some statements, so which
+  connection a request lands on can change its latency.
 
 ## Decisions for review
 
-1. **The liveness ping is a round trip per idle connection per second.** `ping()` runs no SQL. Whether DSQL
-   bills a `Sync` is not documented. At a sole owner's 9,000 idle connections that is 9,000 round trips a
-   second, about half a core on the engine. If the rig shows a cost, the alternative is to ping a connection
-   only before handing it out after a second idle. That meets 10.2 but not 10.1's one second.
+1. **Liveness is checked on checkout and every five minutes, not every second.** Requirement 10.1 is
+   amended to retire a closed idle connection within an interval fixed in code. Whether DSQL bills a `Sync`
+   is not documented. A `SELECT 1` costs about a millisecond of compute, and pinging 9,000 idle
+   connections a second at that price would cost a sole owner more than the rest of an idle node. If the live
+   test shows a `Sync` is free, the interval can shorten.
 2. **Two controller settings the requirements do not name**, `budget_interval_secs` and
    `membership.budget_directive_validity_secs`, lose their meaning too. The design treats them like the
    others: accepted, ignored, one warning each. Requirement 1.3 and the contract table should name them.
@@ -926,3 +984,7 @@ under 1,000 a second.
 6. **Allocations count room, not connections.** They are exact while `unallocated` is not negative. A process
    that dies between taking room and recording it loses that room until the ceiling's own recovery covers it.
    The loss is at most one growth step per such crash, and it errs safe.
+7. **sqlx's statement cache stays at its default of 100 per connection.** The engine has about 320 distinct
+   statements, so even a busy connection prepares some again. A cache that holds all of them costs memory
+   on every connection, which the process limits then trade against the connection count. The live tests
+   measure memory per connection at both sizes, and the choice follows those numbers.

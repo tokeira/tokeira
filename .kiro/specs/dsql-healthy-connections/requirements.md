@@ -2,32 +2,35 @@
 
 ## Introduction
 
-A DSQL cluster's connections are one resource shared by everything that uses the cluster. This spec treats
-them that way:
+A DSQL cluster's connections are one resource, shared by everything that uses the cluster. This spec
+makes the engine treat them that way, and adapt to what the cluster and its own work show it, with no
+settings for an operator to choose:
 
-- each engine node holds as many connections as its share of the cluster allows, never a small, fixed
-  number;
-- the whole fleet opens connections from one budget, and no node paces itself.
+- each node holds a healthy number of connections, never a small, fixed one;
+- the whole fleet opens connections from one budget, and no node paces itself;
+- every limit is learned from DSQL or measured on the node, not configured.
 
-The two halves follow from how DSQL charges and limits connections:
+The first two follow from how DSQL charges and limits connections:
 
 - **Holding a connection is free.** DSQL bills for database activity and storage, not for connections, and
   an idle connection costs nothing ([Aurora DSQL pricing](https://aws.amazon.com/rds/aurora/dsql/pricing/)).
   A node that holds few connections saves nothing. Its work only queues for them while DSQL has room to
   spare.
-- **Opening a connection is scarce, and the scarcity is shared.** A cluster admits 100 new connections a second
-  with a burst of 1,000, and holds at most 10,000 at once. Every process that uses the cluster spends from
-  those same quotas. A limit that one node keeps for itself does not keep the cluster within them: a hundred
-  nodes that each pace themselves at 10 a second can ask for 1,000 a second.
+- **Opening a connection is scarce, and the scarcity is shared.** A cluster admits 100 new connections a
+  second with a burst of 1,000, and holds 10,000 at once by default. Every process that uses the cluster
+  spends from those same quotas. A limit that one node keeps for itself does not keep the cluster within
+  them: a hundred nodes that each pace themselves at 10 a second can ask for 1,000 a second.
 
-Today the engine gets both halves wrong:
+Today the engine gets all three wrong:
 
-- A `tokeirad` node holds at most 50 connections, a code default that no configuration reaches, and reads
-  get 10 of them. A placement controller's share can only lower the 50, never raise it.
-- The embedded engine holds 8 connections by default and refuses more than 16. It opens them at 8 a second.
-- The nodes of a fleet share one rate limiter in DynamoDB. But a node that cannot reach DynamoDB paces itself
-  for 30 seconds, at its share of the rate or at 10 a second. After DSQL refuses a connection, each node
-  backs off on its own.
+- A `tokeirad` node holds at most 50 connections, a code default, and reads get 10 of them.
+- The embedded engine holds 8 connections by default and refuses more than 16, opened at 8 a second.
+- A placement controller divides the cluster's connections and rate evenly among nodes, from two settings an
+  operator can change. Its share can only lower a node's 50.
+- Three more settings, `capacity.dsql.max_connections`, `connection_rate_per_second` and `burst_capacity`,
+  are documented for operators, but nothing reads them.
+- A node that cannot reach the fleet's DynamoDB rate limiter paces itself for 30 seconds, at its share of the
+  rate or at 10 a second. After DSQL refuses a connection, each node backs off on its own.
 
 On a load rig, the engine on `main` ran cleanly at 100 new workflows a second and failed every start at 250 a
 second. At 250 a second it was using less than one of its 16 cores. All 10 read connections were in use and
@@ -35,33 +38,33 @@ more than 22,000 operations were waiting for one (see *Evidence*).
 
 This spec makes six changes:
 
-1. **The engine plans on nine tenths of each cluster quota.** That is 9,000 connections, 90 new connections a
-   second and a burst of 900 by default. The last tenth covers connections the ledger does not book, such as
-   those `tkr schema` opens, and the ledger's own error.
-2. **A node holds its share of the cluster.**
-   - A node that is the cluster's only engine holds the whole budget: about 9,000 connections.
-   - A node in a fleet holds the share its placement controller gives it.
-   - Only the node's own process limits can lower that number: its open files and its memory.
-3. **One ledger admits every new connection, fleet-wide.**
-   - Every connection any node opens is booked from one ledger before it is tried.
-   - The ledger also counts the connections each node holds, so the fleet never holds more than the budget.
-   - A node never paces itself, not even when the ledger is out of reach. It then keeps to its share of the
-     ledger's budget.
+1. **No settings.** Nothing about connections is configurable. The settings that exist today are still
+   accepted, so existing files load, but each is ignored with a warning.
+2. **The limits are learned.**
+   - One ledger books every connection the fleet opens, and counts the connections each node holds.
+   - The ledger starts from DSQL's published quotas and keeps a tenth of each in reserve. That tenth covers
+     connections the ledger does not book, such as those `tkr schema` opens, and the ledger's own error.
+   - When DSQL refuses connections, the ledger lowers what it admits, and it climbs back once DSQL stops
+     refusing.
+3. **Each node holds a healthy share, and demand moves it.**
+   - Every node fills to its fair share of the fleet's connections, whether or not its work needs them yet.
+   - A node whose callers wait can take connections the fleet is not using, or that another node holds idle.
+   - Only the node's own process can hold it lower: its open files and its memory, measured as it runs.
 4. **A refusal stops the fleet, not one node.**
-   - When DSQL refuses a connection, the ledger stops admitting connections to every node.
-   - One probe connection then tests DSQL before the rest resume.
-   - After a quiet spell the burst reopens in small steps, so DSQL refusing the first connections stops the
-     rest.
-5. **Callers come first, and rotation waits.**
-   - Connections that callers are waiting for come before connections that only top a node up.
-   - Connections reach their end of life one at a time, at an even pace, and give way when the rate is busy.
+   - When DSQL refuses a connection, the ledger pauses every node.
+   - One probe connection tests DSQL before the rest resume.
+   - After a quiet spell the burst reopens in small steps.
+5. **Callers come first, and replacement waits.**
+   - Connections that callers are waiting for open before connections that only top a node up.
+   - Old connections are replaced one at a time, at an even pace, and give way when the rate is busy.
 6. **No connection is wasted.**
    - A connection that DSQL has closed leaves the count at once.
    - A caller that gives up on an operation does not cost a connection.
-   - Each class of operation keeps a reserved minimum and shares the rest.
+   - Any class of operation takes any free connection. Commits and control work keep reserves sized from
+     their own recent use.
 
-Nothing here is configurable. Every number is derived from DSQL's published quotas or from the node's own
-process limits.
+What stays fixed are DSQL's own facts, such as a connection's 60 minutes and a transaction's 5, and the
+tenth held in reserve.
 
 **Authority.** The quotas are those on the
 [Aurora DSQL quotas page](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/CHAP_quotas.html). The
@@ -82,57 +85,57 @@ changes. Its validation runs wait on this spec, because a fixed pool decides whe
   and can be raised through a quota increase. DSQL refuses a connection past it with SQLSTATE `53300`.
 - **Cluster connection rate**: how fast new connections may open on a cluster: 100 a second, with a burst of
   1,000. It cannot be changed. DSQL refuses a connection over it with SQLSTATE `53400`.
-- **Budget**: nine tenths of the cluster connection limit, of the cluster connection rate and of its burst.
-  By default that is 9,000 connections, 90 a second and a burst of 900.
-- **Reserve**: the tenth of each quota that the budget leaves out.
+- **Reserve**: the tenth of each quota that the engine leaves unused.
 - **Ledger**: the record that admits every new connection in the fleet and counts the connections each node
   holds. `tokeirad` keeps it in DynamoDB. An embedded engine that is a sole owner keeps it in its own process.
+- **Fleet ceiling**: the most connections the ledger lets the fleet hold. It starts at nine tenths of the
+  cluster connection limit, and falls and recovers with DSQL's refusals.
+- **Learned rate**, **learned burst**: how fast the ledger admits new connections. They start at nine tenths
+  of the cluster connection rate and its burst, and fall and recover with DSQL's refusals. They never exceed
+  their starting values.
 - **Sole owner**: an engine process that holds its cluster's owner claim. That is the `tokeirad-owner` claim
   of a `tokeirad` running without a placement controller, or the `embedded-owner` claim of the embedded engine.
   The claim makes it the only engine using the cluster.
-- **Fleet node**: a `tokeirad` node that a placement controller budgets.
-- **Share**: the connections a node may hold, and the part of the budget's rate and burst that is the node's
-  when the ledger is out of reach. A sole owner's share is the whole budget. A fleet node's share comes from
-  the controller's latest connection budget directive: its `capacity` and its `rate_per_second`.
+- **Fair share**: the fleet ceiling divided by the number of nodes in the ledger's count. A sole owner's fair
+  share is the whole fleet ceiling: about 9,000 connections.
+- **Recent peak use**: the most connections a node, or one class on a node, has had in use at once over a
+  recent window fixed in code.
 - **Process limits**: the engine process's open-file limit and memory limit.
-- **Connection target**: the number of connections a node holds. It is the node's share, lowered only by its
-  process limits.
-- **Starting connections**: the connections a node opens before it serves. That is a twentieth of its
-  connection target, and at least one for each class.
+- **Starting connections**: one connection for each class.
 - **Reservoir**, **Refiller**: a node's DSQL connections, and the task that opens them, as in
   [dsql-reservoir-redesign](../dsql-reservoir-redesign/requirements.md).
-- **Placement_Controller**: the controller that budgets a fleet's nodes, as in
+- **Placement_Controller**: the controller that places a fleet's work, as in
   [shard-placement-membership](../shard-placement-membership/requirements.md).
 - **Class**: the kind of storage operation a connection serves: `control`, `commit`, `read`, `projection` or
   `maintenance`.
 - **Class_Budget**: the admission that gives each operation a connection for its class.
-- **Reserved minimum**: the connections a class can always use, however busy the other classes are.
-- **Shared connection**: a connection of the target that no class has reserved. Any class may use it.
+- **Class reserve**: connections only the `commit` class, or only the `control` class, may use.
 - **Priority**: why a node asks the ledger for a connection:
   - `needed`: a caller is waiting for a connection, or the node holds fewer than its starting connections;
-  - `refill`: the node is topping up to its target;
+  - `refill`: the node is filling towards what it should hold;
   - `rotation`: the node is replacing a connection near the end of its life.
 - **Pause**: a period in which the ledger admits no connection to any node, after DSQL has refused one.
 - **Probe**: the single connection the ledger admits when a pause ends, to test whether DSQL accepts
   connections again.
-- **Lifetime**: 50 minutes. A node replaces each of its connections about once per lifetime.
+- **Lifetime**: 50 minutes, the longest a connection serves before it is replaced. It leaves room within
+  DSQL's 60 minutes for a 5-minute transaction begun at the last moment.
 
 ## Target State
 
-- A sole owner holds about 9,000 connections, and each node of a fleet of N holds about 9,000 / N. Only a
-  node's own process limits hold it to fewer, and then it says so.
-- Every new connection, on every node, is booked from the ledger before it is tried. No node has a rate of its
-  own, as a default or as a fallback.
-- A refusal from DSQL pauses the whole fleet. One probe connection ends the pause.
-- A node serves once it holds its starting connections. It keeps opening connections until it holds its
-  target, after callers' needs and before rotation.
-- Connections are replaced one at a time, at an even pace of a whole target per lifetime.
+- No connection count, rate, burst, creation concurrency or class share is configurable anywhere. Settings
+  that exist today are accepted and ignored with a warning.
+- The ledger books every connection the fleet opens, at a learned rate and burst, and keeps the fleet within a
+  learned ceiling. No node has a rate of its own.
+- A sole owner holds about 9,000 connections. Each node of a fleet of N holds at least about 9,000 / N, and a
+  busy node holds more when the fleet has connections to spare.
+- Only a node's own process limits, measured as it runs, hold it below its fair share, and then it says so.
+- A refusal from DSQL pauses the whole fleet. One probe ends the pause.
+- A node serves once it holds a connection for every class, and keeps filling. Callers' needs come first and
+  replacement last.
+- Connections are replaced one at a time, at an even pace of a node's whole holding per lifetime.
 - A connection that DSQL closes leaves the count at once. A caller that gives up never costs a connection.
-- Each class keeps a reserved minimum. The rest of the target is shared.
-- No connection count, rate, burst, creation concurrency or class share is configurable. The embedded
-  engine's `limits` fields are still accepted, so existing host configurations load, but they are ignored
-  with a warning.
-- Connections are still never closed for being idle.
+- Classes take any free connection. Commits and control work keep reserves sized from their own use.
+- Connections are never closed for being idle.
 
 Out of scope:
 
@@ -148,13 +151,13 @@ Each anchor is at `main` as of this spec.
 | What | Where | Today |
 | --- | --- | --- |
 | The target | `default_target_ready`, `crates/tokeira-storage/src/dsql/config.rs:36` | 50, a code default |
-| The target's floor | `MIN_TARGET`, `crates/tokeira-storage/src/dsql/config.rs:34` | 5, one per class |
-| Creations in flight | `default_inflight_limit`, `crates/tokeira-storage/src/dsql/config.rs:40` | 8 |
-| How `tokeirad` builds its pool | `crates/tokeira-engine/src/lib.rs:2713` | `..DsqlPoolConfig::default()`; no configuration reaches the target |
+| How `tokeirad` builds its pool | `crates/tokeira-engine/src/lib.rs:2713` | `..DsqlPoolConfig::default()`; nothing reaches the target |
 | The class split | `default_allocations`, `crates/tokeira-storage/src/dsql/connection.rs:1218` | control 10%, commit 50%, read 20%, projection 10%, maintenance the rest; each class only its own |
 | A directive | `apply_connection_budget`, `crates/tokeira-storage/src/dsql/connection.rs:484` | `min(configured target, max_reservoir_size, capacity)`, so it can only lower 50 |
-| The controller's split | `compute_connection_budget`, `crates/tokeira-controller/src/placement.rs:165` | the whole 10,000 connections and 100 a second divided among nodes, with no reserve |
-| The shared limiter | `crates/tokeira-storage/src/dsql/distributed_bucket.rs` | one DynamoDB item per endpoint, at the full 100 a second and burst of 1,000 |
+| The controller's settings | `apps/tokeira-controller/src/config.rs:25–28` | `dsql_connection_rate_budget` (100) and `dsql_connection_capacity_budget` (10,000), set by the operator |
+| The controller's split | `compute_connection_budget`, `crates/tokeira-controller/src/placement.rs:165` | both settings divided evenly among nodes |
+| Settings nothing reads | `DsqlCapacityConfig`, `crates/tokeira-config/src/lib.rs:958`; `config.example.toml:197` | `capacity.dsql.*`, documented for operators, read by no engine code |
+| The fleet's limiter | `crates/tokeira-storage/src/dsql/distributed_bucket.rs` | one DynamoDB item per endpoint, at the full 100 a second and burst of 1,000 |
 | The node's own pace | `FALLBACK_PERIOD`, `FALLBACK_RATE`, `crates/tokeira-storage/src/dsql/distributed_bucket.rs:69–72` | after a DynamoDB failure, 30 seconds at the node's rate share, or at 10 a second without one |
 | A refusal | `REFILLER_MAX_BACKOFF`, `crates/tokeira-storage/src/dsql/reservoir.rs:102` | each node backs off on its own, from 250 ms doubling to 10 seconds |
 | Lifetimes | `assign_lifetime`, `crates/tokeira-storage/src/dsql/reservoir.rs:829` | 50 minutes plus a random 0–4 minutes, so connections opened together end together |
@@ -162,9 +165,8 @@ Each anchor is at `main` as of this spec.
 | A caller that gives up during `BEGIN` | `guard_transaction_start`, `crates/tokeira-storage/src/dsql/connection.rs:1056` | the connection is retired, and replacing it costs a new connection |
 | Pressure | `crates/tokeira-storage/src/dsql/connection.rs:317` | a warning, and nothing else |
 | The embedded envelope | `crates/tokeira-config/src/embedded.rs:18–25` | 8 connections (at most 16), 2 creations in flight (at most 4), 8 a second (at most 16), burst 2 (at most 4) |
-| The embedded limiter | `crates/tokeira-storage/src/dsql/connection_coordinator.rs` | a process-local token bucket at the envelope's rate |
 | The sole-owner claim | `crates/tokeira-engine/src/node_claim.rs` | a `tokeirad` without a controller takes `tokeirad-owner`; the embedded engine takes `embedded-owner` |
-| The quota defaults the repo encodes | `crates/tokeira-config/src/lib.rs:1713–1723` | 10,000 connections, 100 a second, burst 1,000 |
+| Connections outside the engine | `apps/tkr/src/commands/schema.rs` | `tkr schema setup` and `status` open an admin connection directly, outside the limiter |
 
 The quotas page gives these limits:
 
@@ -181,132 +183,168 @@ The load rig ran `main` with the start-admission change, on 16 Graviton cores, a
 
 ## Contract Policy
 
+The only contract surfaces are the settings operators can set today and the controller's directive. Each
+loses its effect; none is refused.
+
 | Surface | Today | Target | On invalid input | Side effect |
 | --- | --- | --- | --- | --- |
-| `DsqlPoolConfig.target_ready` | 50 | Replaced by the connection target (Requirement 1) | Not configurable | None |
-| `DsqlPoolConfig.inflight_limit` | 8 | Enough creations in flight to use every admission the ledger grants (Requirement 3.9) | Not configurable | None |
-| Class allocations | Fixed split of the target | Reserved minimums and shared connections (Requirement 10) | Not configurable | None |
-| Connection lifetimes | 50 minutes plus a random 0–4 minutes | Even rotation over a 50-minute lifetime (Requirement 7) | Not configurable | None |
-| DynamoDB item `dsql_connect_gcra#{endpoint}` | The fleet's arrival time | Superseded by the ledger, whose layout the design sets | None | The design says how a fleet moves from one to the other |
-| `FALLBACK_RATE`, `FALLBACK_PERIOD` | 10 a second, 30 seconds | Removed; a node out of reach of the ledger keeps to its share (Requirement 4) | None | None |
-| Refiller backoff after a refusal | Per node | Replaced by the fleet-wide pause and probe (Requirement 5); other connection failures still back off per node | None | None |
-| `EmbeddedDsqlLimits.max_connections` | Default 8, at most 16 | Accepted and ignored with a warning (Requirement 1.8) | Never refused | None |
-| `EmbeddedDsqlLimits.concurrent_connection_creations` | Default 2, at most 4 | Accepted and ignored with a warning | Never refused | None |
-| `EmbeddedDsqlLimits.connection_rate_per_second` | Default 8, at most 16 | Accepted and ignored with a warning; the in-process ledger runs at the budget's rate | Never refused | None |
-| `EmbeddedDsqlLimits.connection_burst` | Default 2, at most 4 | Accepted and ignored with a warning; the in-process ledger runs at the budget's burst | Never refused | None |
-| Controller `dsql_connection_capacity_budget` | Default 10,000, divided whole | Still the cluster connection limit, so a raised quota can be declared; the controller divides nine tenths of it (Requirement 1.4) | Unchanged | None |
-| Controller `dsql_connection_rate_budget` | Default 100, divided whole | Still the cluster connection rate; the controller divides nine tenths of it (Requirement 1.4) | Unchanged | None |
-| `ConnectionBudgetDirective.capacity` | Budget / nodes; can only lower 50 | Budget less the reserve, divided among nodes; sets the node's share | Unchanged | None |
-| `ConnectionBudgetDirective.rate_per_second` | Rate / nodes | The budget's rate divided among nodes; used only while the ledger is out of reach | Unchanged | None |
-| `ConnectionBudgetDirective.max_reservoir_size` | The whole budget | Unchanged | Unchanged | None |
+| `capacity.dsql.max_connections`, `connection_rate_per_second`, `burst_capacity` | Documented; read by nothing | Accepted and ignored with one warning each (Requirement 1.2); dropped from the example configuration and the configuration guide | Never refused | None |
+| Controller `dsql_connection_rate_budget`, `dsql_connection_capacity_budget` | Divided evenly among nodes | Accepted and ignored with one warning each (Requirement 1.3) | Never refused | The controller stops budgeting connections |
+| Embedded `limits`: `max_connections`, `concurrent_connection_creations`, `connection_rate_per_second`, `connection_burst` | The embedded engine's envelope | Accepted and ignored with one warning each (Requirement 1.4) | Never refused | None |
+| `ConnectionBudgetDirective` (controller to node, internal) | Caps a node's target | No longer sent; a node ignores one it receives (Requirement 1.5) | None | The ledger's count decides what each node holds |
 
 Sibling requirements this spec replaces:
 
 | Spec | Requirement | Replaced by |
 | --- | --- | --- |
-| dsql-reservoir-redesign | 7.3: admit 1,000 at once and 100 a second | 3.2 |
-| dsql-reservoir-redesign | 7.8–7.10: the fallback limiter and its 10 a second | 4 |
-| dsql-reservoir-redesign | 8.5: without a controller, a node holds its configured target | 1.1, 1.5 |
-| dsql-reservoir-redesign | 9.1, 9.6, 9.7: the fixed class split, recomputed from the target, at least five | 10 |
-| dsql-reservoir-redesign | 11.1: `target_ready` = 50, `lifetime_jitter` up to 4 minutes and `inflight_limit` = 8 | 1.5, 3.9, 7 |
-| dsql-reservoir-redesign | 12.4, for refusals only: a per-node backoff | 5 |
-| dsql-reservoir-redesign | 15.1, 15.3: warm up to `target_ready` before serving | 9 |
-| shard-placement-membership | 9.1.1: divide the whole connection budget | 1.4 |
-| shard-placement-membership | 9.2.2: cap at `min(configured_target_ready, …)` | 1.2, 1.5 |
-| shard-placement-membership | 9.2.5: run at the configured `target_ready` until a directive arrives | 1.3 |
-| managed-embedded-dsql | 6.5–6.12 and the default resource envelope | 1.7, 1.8, 3.4 |
+| dsql-reservoir-redesign | 7.3: admit 1,000 at once and 100 a second | 2.5 |
+| dsql-reservoir-redesign | 7.8–7.10: the fallback limiter and its 10 a second | 6 |
+| dsql-reservoir-redesign | 8.2: cap the target at the directive's share | 3 |
+| dsql-reservoir-redesign | 8.4: a per-node backoff on `53300` | 2.3, 7 |
+| dsql-reservoir-redesign | 8.5: without a controller, a node holds its configured target | 3 |
+| dsql-reservoir-redesign | 9.1, 9.2, 9.6, 9.7: the fixed class split, recomputed from the target, at least five | 12 |
+| dsql-reservoir-redesign | 11.1: `target_ready` = 50, `lifetime_jitter` up to 4 minutes and `inflight_limit` = 8 | 3, 5.8, 9 |
+| dsql-reservoir-redesign | 12.4, for refusals only: a per-node backoff | 7 |
+| dsql-reservoir-redesign | 15.1, 15.3: warm up to `target_ready` before serving | 11 |
+| shard-placement-membership | 1.1.5: the budget allocation row | 1.5 |
+| shard-placement-membership | 4.3a: the budget allocation's storage | 1.5 |
+| shard-placement-membership | 9.1, 9.2, 9.3: connection budgets from the controller and their settings | 1.3, 1.5, 3 |
+| managed-embedded-dsql | 6.5–6.12 and the default resource envelope | 1.4, 3, 5.3 |
 
 ## Requirements
 
-### Requirement 1: A node holds its share of the cluster
+### Requirement 1: No settings
 
-**User Story:** As an operator, I want each engine node to hold as many DSQL connections as the cluster's quota
-allows it, so that its work never queues for connections that DSQL would give it for nothing.
+**User Story:** As an operator, I want the engine to manage its DSQL connections with nothing for me to set,
+so that no setting of mine can leave it short of connections or take it past DSQL's quotas.
 
 #### Acceptance Criteria
 
-1. WHERE a node is a sole owner, THE Engine SHALL set the node's share to the whole budget.
-2. WHERE a node is a fleet node that has received a connection budget directive, THE Engine SHALL set the
-   node's share from the latest directive.
-3. WHILE a fleet node has received no connection budget directive, THE Engine SHALL hold no more than one
-   connection for each class.
-4. THE Placement_Controller SHALL divide nine tenths of its `dsql_connection_capacity_budget`, and nine tenths
-   of its `dsql_connection_rate_budget`, among its active nodes.
-5. THE Engine SHALL set a node's connection target to its share, lowered only by Requirement 2.
-6. WHERE a node is a sole owner, THE Engine SHALL take the cluster connection limit as DSQL's default of
-   10,000.
-7. THE Engine SHALL NOT take a connection target, a connection rate, a burst, a number of creations in flight
-   or a class share from configuration.
-8. WHEN the embedded engine's configuration sets a field of `limits`, THE Engine SHALL accept the
+1. THE Engine SHALL NOT take a connection count, a connection rate, a burst, a number of creations in flight or
+   a class share from configuration.
+2. WHEN the engine's configuration sets `capacity.dsql.max_connections`, `capacity.dsql.connection_rate_per_second`
+   or `capacity.dsql.burst_capacity`, THE Engine SHALL accept the configuration, SHALL ignore the key, and SHALL
+   log one warning that names the key as no longer used.
+3. WHEN the controller's configuration sets `dsql_connection_rate_budget` or `dsql_connection_capacity_budget`,
+   THE Placement_Controller SHALL accept the configuration, SHALL ignore the key, and SHALL log one warning that
+   names the key as no longer used.
+4. WHEN the embedded engine's configuration sets a field of `limits`, THE Engine SHALL accept the
    configuration, SHALL ignore the field, and SHALL log one warning that names the field as no longer used.
+5. THE Placement_Controller SHALL NOT send connection budget directives, and THE Engine SHALL ignore any
+   connection budget directive it receives.
 
-### Requirement 2: The process's own limits
+### Requirement 2: The cluster's limits are learned
+
+**User Story:** As an operator, I want the engine to learn how many connections the cluster holds and how fast
+it opens them, so that the fleet uses what the cluster gives it without my declaring anything.
+
+#### Acceptance Criteria
+
+1. THE Ledger SHALL take the cluster connection limit from the cluster's applied quota where the engine can
+   read it, and otherwise from DSQL's published default of 10,000.
+2. THE Ledger SHALL start the fleet ceiling at nine tenths of the cluster connection limit.
+3. WHEN DSQL refuses a connection with SQLSTATE `53300` while the fleet holds fewer connections than the fleet
+   ceiling, THE Ledger SHALL lower the fleet ceiling to the connections the fleet held when it was refused.
+4. WHILE DSQL has refused no connection with SQLSTATE `53300` for a recovery period fixed in code, THE Ledger
+   SHALL raise a lowered fleet ceiling step by step towards nine tenths of the cluster connection limit.
+5. THE Ledger SHALL start the learned rate and the learned burst at nine tenths of the cluster connection rate
+   and its burst, and SHALL NOT raise either above those values.
+6. WHEN DSQL refuses a connection with SQLSTATE `53400`, THE Ledger SHALL lower the learned rate and the
+   learned burst.
+7. WHILE DSQL has refused no connection with SQLSTATE `53400` for a recovery period fixed in code, THE Ledger
+   SHALL raise the learned rate and the learned burst step by step towards their starting values.
+
+### Requirement 3: Each node holds a healthy share, and demand moves it
+
+**User Story:** As an operator, I want every node to hold its fair share of the fleet's connections, and a
+busy node to take more when the fleet has them to spare, so that no node's work queues for connections the
+cluster would give it for nothing.
+
+#### Acceptance Criteria
+
+1. THE Refiller SHALL fill each node to its fair share, whether or not the node's callers need the
+   connections yet.
+2. WHEN all of a node's connections are in use and callers are waiting, and the fleet holds fewer connections
+   than the fleet ceiling, THE Ledger SHALL let the node open connections past its fair share.
+3. WHEN a node that holds fewer connections than its fair share needs more, and the fleet holds the fleet
+   ceiling, THE Engine SHALL have nodes that hold more than their fair share give back connections they are
+   not using.
+4. WHEN the fleet holds the fleet ceiling and a node's callers are waiting, while another node holds more
+   connections than its recent peak use and more than its own fair share, THE Engine SHALL move connections
+   from the second node to the first.
+5. WHEN the fleet ceiling or a node's fair share falls below what the fleet or the node holds, THE Engine SHALL
+   give back connections that are not in use until the fleet and the node are within them.
+6. THE Engine SHALL give a connection back only when it is not in use.
+7. THE Engine SHALL NOT give a connection back because it is idle, except as Requirements 3.3–3.5 require.
+
+### Requirement 4: The process's own limits
 
 **User Story:** As an operator, I want a node to hold no more connections than its own process can carry, and
-to tell me when that keeps it below its share, so that a small host neither runs out of files or memory nor
-quietly runs short of connections.
+to tell me when that keeps it below its fair share, so that a small host neither runs out of files or memory
+nor quietly runs short of connections.
 
 #### Acceptance Criteria
 
 1. WHEN a node starts and its open-file soft limit is below its hard limit, THE Engine SHALL raise the soft
    limit to the hard limit.
-2. THE Engine SHALL lower a node's connection target so that its DSQL connections use no more than half of the
-   process's open-file limit.
-3. THE Engine SHALL lower a node's connection target so that its DSQL connections use no more than a quarter of
-   the process's memory limit, at a per-connection cost measured on the engine and fixed in code.
-4. WHERE the process has no memory limit of its own, THE Engine SHALL take the host's memory as the process's
+2. THE Engine SHALL NOT open a connection that would leave the process fewer free open files than it uses
+   for everything other than DSQL connections, as it measures them while it runs.
+3. THE Engine SHALL measure, while it runs, how much memory one DSQL connection costs the process.
+4. THE Engine SHALL NOT open a connection that would leave the process less free memory than it uses for
+   everything other than DSQL connections, as it measures them while it runs.
+5. WHERE the process has no memory limit of its own, THE Engine SHALL take the host's memory as the process's
    memory limit.
-5. IF a process limit lowers a node's connection target below its share, THEN THE Engine SHALL log one warning
-   that names the limit, its value, the target it allows and the share.
-6. IF the process limits allow fewer than one connection for each class, THEN THE Engine SHALL refuse to start
+6. IF a process limit holds a node below its fair share, THEN THE Engine SHALL log one warning that names the
+   limit, its value, the connections it allows and the fair share.
+7. IF the process limits allow fewer than one connection for each class, THEN THE Engine SHALL refuse to start
    with an error that names the limit, its value and how to raise it.
-7. WHERE a Tokeira platform definition runs the engine, THE platform definition SHALL set the engine's
-   open-file limit high enough that Requirement 2.2 does not lower the target below the share.
+8. WHERE a Tokeira platform definition runs the engine, THE platform definition SHALL set the engine's
+   open-file limit high enough that Requirement 4.2 never holds a node below its fair share.
 
-### Requirement 3: One ledger for the fleet
+### Requirement 5: One ledger for the fleet
 
 **User Story:** As an operator, I want every connection any node opens to be booked from one ledger that the
-whole fleet shares, so that the fleet keeps within DSQL's connection quotas however many nodes it has.
+whole fleet shares, so that the fleet keeps within DSQL's quotas however many nodes it has.
 
 #### Acceptance Criteria
 
 1. THE Engine SHALL obtain an admission from the Ledger before it tries any new DSQL connection, on every
    node, at startup and at any other time.
-2. THE Ledger SHALL admit no more than the budget's rate and burst across the whole fleet.
-3. WHERE the engine is `tokeirad`, THE Ledger SHALL be kept in DynamoDB, as one record shared by every
+2. WHERE the engine is `tokeirad`, THE Ledger SHALL be kept in DynamoDB, as one record shared by every
    `tokeirad` process that uses the cluster.
-4. WHERE the engine is an embedded engine that is a sole owner, THE Ledger SHALL be kept in the engine's own
+3. WHERE the engine is an embedded engine that is a sole owner, THE Ledger SHALL be kept in the engine's own
    process.
+4. THE Ledger SHALL admit no more than the learned rate and the learned burst across the whole fleet.
 5. THE Engine SHALL NOT pace a node's connections by a rate of the node's own, as a default or as a fallback,
-   except as Requirement 4 allows.
+   except as Requirement 6 allows.
 6. THE Ledger SHALL record how many connections each node holds, and SHALL drop a node's record when the node
    has not renewed it within a lapse period fixed in code.
-7. THE Ledger SHALL NOT admit a connection that would take the connections the fleet holds past the budget.
-8. THE Ledger SHALL keep the writes to any one DynamoDB item below DynamoDB's per-item write limit, however
+7. THE Ledger SHALL NOT admit a connection that would take the connections the fleet holds past the fleet
+   ceiling.
+8. WHILE a node should hold more connections than it does, THE Refiller SHALL keep enough creations in flight
+   to use every admission the Ledger grants the node.
+9. THE Ledger SHALL keep the writes to any one DynamoDB item below DynamoDB's per-item write limit, however
    many nodes the fleet has.
-9. WHILE a node holds fewer connections than its target, THE Refiller SHALL keep enough creations in flight to
-   use every admission the Ledger grants the node.
 
-### Requirement 4: When the ledger is out of reach
+### Requirement 6: When the ledger is out of reach
 
 **User Story:** As an operator, I want a node that cannot reach the ledger to stay within its part of the
-budget, so that losing DynamoDB slows the fleet's refills without taking it past DSQL's quotas.
+fleet's budget, so that losing DynamoDB slows the fleet's refills without taking it past DSQL's quotas.
 
 #### Acceptance Criteria
 
 1. IF a node cannot reach the Ledger, THEN THE Engine SHALL open connections on that node only within its
-   share of the budget's rate and burst.
-2. THE Engine SHALL size every node's share so that the shares of all nodes add up to no more than the budget.
-3. IF a node can reach neither the Ledger nor a share, THEN THE Engine SHALL open no connection on that node,
-   and SHALL log one warning that it is waiting for one of them.
-4. WHILE a node cannot reach the Ledger, THE Engine SHALL apply Requirement 5's pause and probe within the
+   fair share of the learned rate and the learned burst, as of the last count the node read.
+2. IF a node cannot reach the Ledger and has never read its count, THEN THE Engine SHALL open no connection on
+   that node, and SHALL log one warning that it is waiting for the Ledger.
+3. WHILE a node cannot reach the Ledger, THE Engine SHALL apply Requirement 7's pause and probe within the
    node.
-5. WHEN a node reaches the Ledger again, THE Engine SHALL charge the Ledger for the connections the node opened
+4. WHEN a node reaches the Ledger again, THE Engine SHALL charge the Ledger for the connections the node opened
    while it was out of reach, and SHALL book from the Ledger again.
-6. WHILE a node cannot reach the Ledger, THE Engine SHALL report that through one warning log when it begins
+5. WHILE a node cannot reach the Ledger, THE Engine SHALL report that through one warning log when it begins
    and a gauge that reads one until the Ledger answers again.
 
-### Requirement 5: A refusal stops the fleet
+### Requirement 7: A refusal stops the fleet
 
 **User Story:** As an operator, I want a refusal from DSQL to stop every node from opening connections until
 DSQL accepts them again, so that the fleet never prolongs a refusal storm by asking again from every node.
@@ -317,49 +355,48 @@ DSQL accepts them again, so that the fleet never prolongs a refusal storm by ask
    Ledger.
 2. WHEN the Ledger records a refusal, THE Ledger SHALL begin a pause in which it admits no connection to any
    node.
-3. THE Ledger SHALL make the first pause one second long, and SHALL double each following pause, up to 30
-   seconds, until a probe succeeds.
+3. THE Ledger SHALL lengthen each pause that follows a refused probe, up to a longest pause fixed in code.
 4. WHEN a pause ends, THE Ledger SHALL admit one probe to one node, and SHALL admit no other connection until
    the probe succeeds or is refused.
-5. WHEN the probe succeeds, THE Ledger SHALL reopen the burst from empty.
-6. WHEN the Ledger has admitted no connection for a second, THE Ledger SHALL reopen the burst in steps that
-   start small and grow, rather than all at once.
+5. WHEN the probe succeeds, THE Ledger SHALL reopen the learned burst from empty.
+6. WHEN the Ledger has admitted no connection for a second, THE Ledger SHALL reopen the learned burst in steps
+   that start small and grow, rather than all at once.
 7. WHILE a pause lasts, THE Reservoir SHALL keep every connection it holds in service.
 
-### Requirement 6: Callers come first
+### Requirement 8: Callers come first
 
 **User Story:** As an operator, I want connections that callers are waiting for to open before connections
-that only top a node up, so that a busy rate delays topping up and rotation, never work in progress.
+that only top a node up, so that a busy rate delays filling and replacement, never work in progress.
 
 #### Acceptance Criteria
 
 1. THE Engine SHALL give every request for an admission one priority: `needed`, `refill` or `rotation`.
-2. WHEN the budget's rate allows another connection, THE Ledger SHALL admit a `needed` request, even if that
-   spends the last of the burst.
-3. THE Ledger SHALL admit a `refill` request only while at least a tenth of the budget's burst remains.
-4. THE Ledger SHALL admit a `rotation` request only while at least half of the budget's burst remains.
-5. THE Ledger SHALL admit waiting requests of one priority in turn across nodes, so that no node fills up
+2. WHEN the learned rate allows another connection, THE Ledger SHALL admit a `needed` request, even if that
+   spends the last of the learned burst.
+3. THE Ledger SHALL admit a `refill` request only while it leaves part of the learned burst for `needed`
+   requests, and a `rotation` request only while it leaves a larger part.
+4. THE Ledger SHALL admit waiting requests of one priority in turn across nodes, so that no node fills up
    while another waits at the same priority.
 
-### Requirement 7: Connections are replaced at an even pace
+### Requirement 9: Connections are replaced at an even pace
 
 **User Story:** As an operator, I want each node to replace its connections one at a time at a steady pace, so
 that replacing old connections never turns into a burst against DSQL's rate.
 
 #### Acceptance Criteria
 
-1. THE Reservoir SHALL replace its connections one at a time, at an even pace that replaces the whole
-   connection target once per lifetime.
+1. THE Reservoir SHALL replace its connections one at a time, at an even pace that replaces every connection
+   it holds once per lifetime.
 2. WHEN the Reservoir replaces a connection, THE Reservoir SHALL open the replacement before it retires the
    connection.
 3. WHEN the Ledger does not admit a replacement, THE Reservoir SHALL keep the connection and try again at its
    next turn.
 4. THE Reservoir SHALL NOT hand out a connection whose age, plus the 45-second guard window and DSQL's
    5-minute transaction limit, would exceed DSQL's 60-minute connection limit.
-5. WHEN a connection reaches the age that Requirement 7.4 allows, THE Reservoir SHALL retire it, whether or
+5. WHEN a connection reaches the age that Requirement 9.4 allows, THE Reservoir SHALL retire it, whether or
    not the Ledger admits its replacement.
 
-### Requirement 8: No connection is wasted
+### Requirement 10: No connection is wasted
 
 **User Story:** As an operator, I want the count of a node's connections to be true and no connection to be
 thrown away without cause, so that the fleet spends DSQL's connection rate only on connections it needs.
@@ -375,10 +412,10 @@ thrown away without cause, so that the fleet spends DSQL's connection rate only 
 4. THE Reservoir SHALL NOT retire a connection only because its caller gave up on an operation.
 5. THE Reservoir SHALL count as held only connections that are open.
 
-### Requirement 9: Serving starts with the starting connections
+### Requirement 11: Serving starts with a connection for every class
 
-**User Story:** As an operator, I want a node to start serving as soon as it has enough connections to work
-with, so that a large connection target never delays startup.
+**User Story:** As an operator, I want a node to start serving as soon as every kind of work can run, so that a
+large share never delays startup.
 
 #### Acceptance Criteria
 
@@ -386,64 +423,55 @@ with, so that a large connection target never delays startup.
    the warmup timeout of 30 seconds passes, whichever comes first.
 2. IF the warmup timeout passes before the node holds its starting connections, THEN THE Engine SHALL log a
    warning with the number of connections the node holds and SHALL begin serving with them.
-3. WHILE a node holds fewer connections than its target, THE Refiller SHALL keep opening connections after
-   the node begins serving.
+3. WHILE a node holds fewer connections than it should, THE Refiller SHALL keep opening connections after the
+   node begins serving.
 
-### Requirement 10: Classes share the connections
+### Requirement 12: Classes take any free connection
 
 **User Story:** As an operator, I want every class of storage operation to use any connection that is free,
-while commits keep the connections they need, so that one class never queues behind connections another
-class is not using.
+while commits and control work keep what their own recent use shows they need, so that no class queues
+behind connections another class is not using.
 
 #### Acceptance Criteria
 
-1. THE Class_Budget SHALL give every class a reserved minimum of at least one connection.
-2. THE Class_Budget SHALL give the `commit` class the largest reserved minimum.
-3. THE Class_Budget SHALL derive every reserved minimum from the connection target as a fixed share in code.
-4. WHEN an operation asks for a connection while a shared connection is free, THE Class_Budget SHALL admit the
-   operation without waiting.
-5. WHEN an operation asks for a connection while no shared connection is free and its class has a reserved
-   connection free, THE Class_Budget SHALL admit the operation without waiting.
-6. THE Class_Budget SHALL NOT admit an operation to a connection reserved for another class.
-7. WHEN the connection target changes, THE Class_Budget SHALL recompute the reserved minimums from the new
-   target.
-8. THE Class_Budget SHALL report each class's reserved minimum, its connections in use and its wait for a
-   connection.
+1. THE Class_Budget SHALL give the `commit` class and the `control` class each a class reserve of its own
+   recent peak use, and at least one connection.
+2. WHEN an operation asks for a connection while a connection outside every class reserve is free, THE
+   Class_Budget SHALL admit the operation without waiting.
+3. WHEN a `commit` or `control` operation asks for a connection while its own class reserve has a connection
+   free, THE Class_Budget SHALL admit the operation without waiting.
+4. THE Class_Budget SHALL NOT admit an operation to a connection in another class's reserve.
+5. WHEN a class's recent peak use or the node's connections change, THE Class_Budget SHALL resize the class
+   reserves.
+6. THE Class_Budget SHALL report each class's reserve, its connections in use and its wait for a connection.
 
-### Requirement 11: Idle connections stay open
+### Requirement 13: What an operator sees
 
-**User Story:** As an operator, I want a node to keep connections it is not using, so that a quiet spell
-never turns into a burst of reconnections against DSQL's rate.
+**User Story:** As an operator, I want to see what each node holds and why, and what the ledger has learned,
+so that I can tell a healthy fleet from one held short or stalled by refusals.
 
 #### Acceptance Criteria
 
-1. THE Reservoir SHALL NOT close a connection because it is idle.
-2. THE Reservoir SHALL close a connection only when Requirement 7 replaces it, when it is broken or closed by
-   DSQL, or when the node holds more connections than a lowered target.
-
-### Requirement 12: What an operator sees
-
-**User Story:** As an operator, I want to see how many connections each node aims to hold, what set that
-number, and how the ledger is admitting connections, so that I can tell a healthy fleet from one held short
-or stalled by refusals.
-
-#### Acceptance Criteria
-
-1. THE Engine SHALL export each node's connection target, its share, and the connections it holds as gauges.
-2. THE Engine SHALL export what set the connection target, one of `share`, `open_files` or `memory`, as a
-   label of the target gauge.
-3. WHEN a node's connection target is set or changes, THE Engine SHALL log one line that names the target,
-   the share and what set the target.
+1. THE Engine SHALL export, as gauges, each node's fair share, the connections it holds, and the connections it
+   has in use.
+2. WHEN a process limit holds a node below its fair share, THE Engine SHALL export which limit, `open_files` or
+   `memory`, as a label of the held-connections gauge.
+3. THE Engine SHALL export, as gauges, the cluster connection limit the Ledger uses, the fleet ceiling, the
+   connections the fleet holds, the learned rate and the learned burst.
 4. THE Engine SHALL count admissions by priority, refusals by SQLSTATE, pauses and probes, as metrics.
-5. THE Engine SHALL export the connections the fleet holds, as the Ledger counts them, against the budget.
+5. WHEN the fleet ceiling, the learned rate or a node's fair share changes, THE Engine SHALL log one line that
+   names the new value and what changed it.
 
 ## Notes
 
-- **Why one ledger.** Every node spends from the same three quotas, so only a record that every node books
-  from can keep the fleet within them. A limit that one node keeps for itself, as a default or as a
-  fallback, adds up across nodes: a hundred nodes at 10 a second can ask for 1,000 a second. While the
-  ledger is out of reach, a node keeps to its share, and the shares add up to the budget. A share cannot
-  borrow what other nodes are not using, so refills are slower while the ledger is away.
+- **Why one ledger.** Every node spends from the same quotas, so only a record that every node books from
+  can keep the fleet within them. A limit that one node keeps for itself, as a default or as a fallback,
+  adds up across nodes: a hundred nodes at 10 a second can ask for 1,000 a second. While the ledger is out
+  of reach, each node keeps to its fair share of the learned rate, and the fair shares add up to the whole.
+  A fair share cannot borrow what other nodes are not using, so refills are slower while the ledger is away.
+- **Why learn rather than configure.** A setting is a guess made before the engine runs. DSQL's refusals say
+  what the cluster will take now, including connections the ledger cannot see. Learning from them lets the
+  fleet use the whole of a raised quota, and lets it back away when something else uses the cluster.
 - **Why a tenth is held back.** Some connections to the cluster are never booked from the ledger:
   - `tkr schema setup` and `tkr schema status` each open an admin connection of their own;
   - a second embedded engine started against the same cluster connects to check the `embedded-owner` claim
@@ -452,26 +480,30 @@ or stalled by refusals.
 
   The ledger also errs a little. Its admissions follow each node's own clock, so nodes whose clocks differ
   can together admit slightly more than the rate. A node whose record lapses while it is stalled, rather than
-  stopped, still holds its connections. The reserve absorbs both.
+  stopped, still holds its connections. The reserve absorbs both, so that refusals stay rare and learning
+  starts from a ceiling the fleet can keep.
+- **Why demand moves connections.** Holding a connection costs nothing, so every node fills to its fair
+  share. An even split still leaves a busy node waiting while an idle one holds connections it does not use.
+  Moving those connections costs one new connection each, so the engine moves only connections above the
+  giving node's recent peak use and its fair share.
 - **Why a refusal pauses everyone.** A refusal means the cluster's rate or count is spent, whichever node
   hears it. If each node backs off on its own, the others keep asking, and the storm lasts longer. A refused
-  connection may itself cost DSQL a token; this spec assumes it does (see the open questions). Reopening the
-  burst in small steps means a refusal of the first connections stops the rest.
-- **Why rotation is even.** With a random lifetime, connections that open together close together. A fleet
+  connection may itself cost DSQL a token; this spec assumes it does. Reopening the burst in small steps means
+  a refusal of the first connections stops the rest.
+- **Why replacement is even.** With a random lifetime, connections that open together close together. A fleet
   that started at once would replace most of its 9,000 connections within a few minutes, 50 minutes later,
   at about a third of the cluster's rate. At an even pace, 9,000 connections over 50 minutes is three a
   second.
 - **Why a caller that gives up must not cost a connection.** DSQL cannot cancel a statement, so a statement
   whose caller has gone runs to the end anyway. Retiring the connection then costs a new connection on top.
-  Under overload, when callers give up most, those connections would come out of the rate that recovery needs.
+  Under overload, when callers give up most, those connections would come out of the rate that recovery
+  needs.
 - **Restart after an overload.** On the rig, overloaded steps left hundreds of thousands of runs open. A
   restarted node then spent more than 25 minutes recovering its shards before it listened, at near-zero CPU.
-  Recovery reads through the `read` class, so this spec's larger target should shorten it. The validation
+  Recovery reads through the `read` class, so this spec's larger share should shorten it. The validation
   runs measure it again. If it stays slow, it is a separate defect.
-- **A raised connection quota.** A fleet uses a raised quota once the controller's
-  `dsql_connection_capacity_budget` declares it. A sole owner assumes 10,000, because the engine has no
-  reliable way to read the cluster's applied quota.
 - **Open questions**, each a short test on a throwaway cluster before the design settles:
+  - Can the engine read a cluster's applied connection quota, and with what permission?
   - Does a refused connection cost a token from the cluster's rate? Does a connection refused for the count
     (`53300`)?
   - How large is the burst DSQL actually allows? One earlier measurement accepted about 2,100 connections at

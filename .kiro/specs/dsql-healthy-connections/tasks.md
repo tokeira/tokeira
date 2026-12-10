@@ -2,7 +2,7 @@
 
 ## Overview
 
-The plan lands in three code PRs. Each group is test-first: it starts with the tests that pin its behaviour.
+The plan lands in two code PRs. Each group is test-first: it starts with the tests that pin its behaviour.
 
 - **First PR (tasks 1–9): one ledger.**
   - It measures what the design assumes, adds the Service Quotas client and builds the ledger: its pure
@@ -14,10 +14,9 @@ The plan lands in three code PRs. Each group is test-first: it starts with the t
 - **Second PR (tasks 10–21): a healthy share.**
   - It adds the process limits, one reservoir, demand, class admission and the director's changes.
   - It retires the settings and the directive, and updates the documentation and the sibling specs' texts.
+    The documentation states what the operator provides: the ledger's table, the permissions and the
+    open-file limit.
   - Its validation runs (task 19) use this PR's build and finish before it merges.
-- **Third PR (tasks 22–23): platform definitions.** They add the quota permission, the ledger's batch read
-  and the open-file limit. This PR stands alone and may land at any point. Without it, the engine cannot
-  read the quota and uses 10,000, and a low open-file limit holds a node below its fair share. Both warn.
 
 Property tests use `proptest`:
 
@@ -450,19 +449,23 @@ the engine's `WallClock` and run on Tokio's paused time.
     - _Requirements: 13.1, 13.2, 13.3, 13.4, 13.5_
   - [ ] 17.3 The sibling specs' texts
     - Take a §6 snapshot first. Each amended clause names the requirement of this spec that replaces it.
-    - [dsql-reservoir-redesign](../dsql-reservoir-redesign/requirements.md):
-      - the clauses the requirements' Contract Policy lists;
-      - and these, which also name a retired mechanism: 2.1, 2.2 and 3.1 (the first-in, first-out channel);
-        4.1, 4.3, 7.1, 7.2, 7.4–7.7, 14.2, 14.7, 15.2 and 15.5 (the rate limiter and its one item); 4.5 and
-        12.4 (the refiller's backoff); 4.6 and 11.3 (the lifetime jitter); 9.3 and 12.1 (the class
-        semaphore); 12.3 (the fallback gauge); 13.3 (the retirement reasons); 14.3 (a startup failure when
-        the table cannot be reached, where Requirement 6.2 waits); and 16.3–16.5 (an unsettled connection
-        goes to the settler).
-    - [shard-placement-membership](../shard-placement-membership/requirements.md): 1.1.5, 4.3a, 9.1, 9.2 and
-      9.3.
-    - [managed-embedded-dsql](../managed-embedded-dsql/requirements.md): 6.5–6.12 and the default resource
-      envelope.
-    - _Requirements: 1.3, 1.4, 1.5_
+    - Amend every clause the requirements' Contract Policy lists, in
+      [dsql-reservoir-redesign](../dsql-reservoir-redesign/requirements.md),
+      [shard-placement-membership](../shard-placement-membership/requirements.md) and
+      [managed-embedded-dsql](../managed-embedded-dsql/requirements.md).
+    - In dsql-reservoir-redesign, also extend 13.3's retirement reasons with `dead_idle` and `unsettled`.
+    - _Requirements: 1.3, 1.4, 1.5, 5.10, 6.2_
+  - [ ] 17.4 What the engine needs where it runs
+    - In 060-connection-management, and in the configuration guide's entry for
+      `infrastructure.dsql.rate_limiter_table`, state what the operator provides, as the design lists it:
+      - the ledger's table: its key, on-demand billing, time to live on `ttl_epoch`, the cluster's Region,
+        and its name when the key is unset;
+      - the permissions on it: `GetItem`, `PutItem`, `UpdateItem` and `BatchGetItem`;
+      - `servicequotas:GetServiceQuota` on the DSQL connection quota;
+      - an open-file hard limit of at least 65,536, and how to raise it.
+    - The warnings for a table the engine cannot read, a refused quota read and a process limit point to
+      that section.
+    - _Requirements: 2.6, 4.8, 5.10_
 
 - [ ] 18. Live tests of the new code
   - Under `dsql-integration`, on an ephemeral cluster and a scratch table:
@@ -501,34 +504,6 @@ the engine's `WallClock` and run on Tokio's paused time.
     connections, and `deprecated` for the connection settings that are now ignored with a warning.
   - Tick tasks 10–21 with DONE records in this PR.
 
-- [ ] 22. Platform definitions
-  - [ ] 22.1 EKS (`platforms/eks/helpers.tkd` and `helpers.tkdp`)
-    - Grant the engine's role `servicequotas:GetServiceQuota` on `arn:aws:servicequotas:*:*:dsql/L-AA07A0EE`,
-      as a fixed-resource inline policy.
-    - Add `dynamodb:BatchGetItem` to its grant on the rate limiter table. The ledger reads its items in one
-      batch, and today's grant has only `GetItem`, `PutItem` and `UpdateItem`. Check the Service
-      Authorization Reference for the actions `TransactWriteItems` needs, and grant any that are missing.
-    - Confirm that the node image's container runtime gives the engine a hard open-file limit of at least
-      65,536. The engine raises its soft limit to the hard one. If the hard limit is lower, set it.
-    - Assert the grants in `platforms/eks/tests/definition.rs`.
-    - _Requirements: 2.6, 4.8, 5.2_
-  - [ ] 22.2 Compose
-    - Set `ulimits.nofile` to at least 65,536 on the `tokeirad` service, adding the field to
-      `tokeira-compose`'s service kind. Compose runs with the operator's own credentials, so it grants
-      nothing.
-    - _Requirements: 4.8_
-  - [ ] 22.3 ECS
-    - The ECS platform definition is advanced outside this repository. Hand its owners the same two grants
-      for the engine's task role, and a `nofile` ulimit of at least 65,536 on its task definition.
-    - _Requirements: 2.6, 4.8_
-  - If any of these needs a change to a platform framework crate, stop and propose the smallest shape for
-    approval first.
-
-- [ ] 23. Checkpoint: third PR green
-  - Run the §10.4 bar. Add a hand-written `changed` changie fragment: the platform definitions let the
-    engine read its cluster's connection quota and hold a large number of connections.
-  - Tick tasks 22–23 with DONE records in this PR.
-
 ## Task Dependency Graph
 
 ```json
@@ -553,20 +528,20 @@ the engine's `WallClock` and run on Tokio's paused time.
   "18": ["16"],
   "19": ["16"],
   "20": ["17", "18", "19"],
-  "21": ["20"],
-  "22": [],
-  "23": ["22"]
+  "21": ["20"]
 }
 ```
 
 ## Notes
 
-- **Three PRs.**
+- **Two PRs.**
   - The first stands alone. Nodes keep today's targets, but every connection is booked from one ledger, and
     a refusal pauses the fleet.
   - The second carries the healthy share. Its validation runs come before it merges, because they show
     whether `main` still overloads at 250 a second.
-  - The third may land at any point.
+- **The operator provides the environment.** The ledger's table, its permissions, the quota permission and
+  the open-file limit are the operator's to provide. The engine documents them (task 17.4) and warns when
+  one is missing. No task changes a platform definition.
 - **What this plan waits on.**
   - Approval of the two new dependencies (tasks 2 and 10.2).
   - Rulings on the design's seven decisions. A ruling that changes the design amends the spec before the
@@ -578,15 +553,8 @@ the engine's `WallClock` and run on Tokio's paused time.
     - Decision 5 → task 11;
     - Decision 6 → tasks 4 and 7;
     - Decision 7 → task 1.1, whose measurement decides it.
-- **Gaps in the spec this plan found.**
-  - The design's platform section grants only the quota read. The ledger's batch read also needs
-    `dynamodb:BatchGetItem`, which today's grants lack. Task 22.1 adds it, and the design should name it.
-  - The requirements' table of replaced sibling clauses misses some clauses of dsql-reservoir-redesign. Task
-    17.3 lists them, and the table should too. One is a change of behaviour, not only of names: that spec's
-    14.3 fails startup when the rate limiter table cannot be reached, where this spec's Requirement 6.2 waits
-    and warns.
 - **Load-driven admission.** Its validation runs wait on this plan's second PR, because a fixed pool decides
   where `main` overloads.
 - **Changie fragments.** Each fragment's body is one sentence of 8 to 180 characters.
-- **Boundaries.** `tokeira-kernel` and `tokeira-chasm` are not touched, and no platform framework crate is.
+- **Boundaries.** `tokeira-kernel`, `tokeira-chasm` and the platform definitions are not touched.
   No Temporal behaviour is involved. Build with `--locked`. Only tasks 2 and 10.2 change `Cargo.lock`.

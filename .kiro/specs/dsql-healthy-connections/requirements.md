@@ -199,8 +199,8 @@ The load rig ran `main` with the start-admission change, on 16 Graviton cores, a
 
 ## Contract Policy
 
-The contract surfaces are the settings operators can set today, the controller's directive, and one new
-permission. Each setting loses its effect; none is refused.
+The contract surfaces are the settings operators can set today, the controller's directive, one new
+permission and the ledger's table. Each setting loses its effect; none is refused.
 
 | Surface | Today | Target | On invalid input | Side effect |
 | --- | --- | --- | --- | --- |
@@ -208,21 +208,34 @@ permission. Each setting loses its effect; none is refused.
 | Controller `dsql_connection_rate_budget`, `dsql_connection_capacity_budget` | Divided evenly among nodes | Accepted and ignored with one warning each (Requirement 1.3) | Never refused | The controller stops budgeting connections |
 | Embedded `limits`: `max_connections`, `concurrent_connection_creations`, `connection_rate_per_second`, `connection_burst` | The embedded engine's envelope | Accepted and ignored with one warning each (Requirement 1.4) | Never refused | None |
 | `ConnectionBudgetDirective` (controller to node, internal) | Caps a node's target | No longer sent; a node ignores one it receives (Requirement 1.5) | None | The ledger's count decides what each node holds |
-| The engine's permission `servicequotas:GetServiceQuota` | Not needed | Granted by Tokeira platform definitions (Requirement 2.6) | Without it, the engine uses 10,000 and warns (Requirements 2.2, 2.4) | None |
+| The engine's permission `servicequotas:GetServiceQuota` | Not needed | Granted by the operator, as the engine's documentation names it (Requirement 2.6) | Without it, the engine uses 10,000 and warns (Requirements 2.2, 2.4) | None |
+| The ledger's DynamoDB table, named by `infrastructure.dsql.rate_limiter_table` | Created by a platform definition | Created by the operator, in the shape the engine's documentation gives (Requirement 5.10) | Without it, a node opens no connection and warns (Requirement 6.2) | None |
 
 Sibling requirements this spec replaces:
 
 | Spec | Requirement | Replaced by |
 | --- | --- | --- |
+| dsql-reservoir-redesign | 2.1, 2.2, 3.1: a bounded ready channel, first in, first out | 10.2, and the design's ready stack |
+| dsql-reservoir-redesign | 4.1: fill to `target_ready`, 50 | 3 |
+| dsql-reservoir-redesign | 4.3, 7.1, 7.2, 14.2, 14.7, 15.2, 15.5: admissions from the distributed token bucket | 5.1, 5.2, 5.3, 5.4 |
+| dsql-reservoir-redesign | 4.5, 12.4: the refiller's exponential backoff | 5.8, 7 |
+| dsql-reservoir-redesign | 4.6, 11.3: a random lifetime jitter | 9.1, 9.4 |
 | dsql-reservoir-redesign | 7.3: admit 1,000 at once and 100 a second | 2.10 |
+| dsql-reservoir-redesign | 7.4, 7.5: one DynamoDB item per endpoint, admitting in at most two updates | 5.2, 5.9 |
+| dsql-reservoir-redesign | 7.6: no node compares its clock with a time another node wrote | 7.2–7.6; the reserve absorbs the error (see *Notes*) |
+| dsql-reservoir-redesign | 7.7: refuse an admission that would wait more than 30 seconds | 8.1, 8.2, 8.3 |
 | dsql-reservoir-redesign | 7.8–7.10: the fallback limiter and its 10 a second | 6 |
 | dsql-reservoir-redesign | 8.2: cap the target at the directive's share | 3 |
 | dsql-reservoir-redesign | 8.4: a per-node backoff on `53300` | 2.8, 7 |
 | dsql-reservoir-redesign | 8.5: without a controller, a node holds its configured target | 3 |
 | dsql-reservoir-redesign | 9.1, 9.2, 9.6, 9.7: the fixed class split, recomputed from the target, at least five | 12 |
+| dsql-reservoir-redesign | 9.3, 12.1: a class semaphore permit before checkout | 12 |
 | dsql-reservoir-redesign | 11.1: `target_ready` = 50, `lifetime_jitter` up to 4 minutes and `inflight_limit` = 8 | 3, 5.8, 9 |
-| dsql-reservoir-redesign | 12.4, for refusals only: a per-node backoff | 7 |
+| dsql-reservoir-redesign | 12.3, for the fallback: whether the fallback limiter is in use | 6.5 |
+| dsql-reservoir-redesign | 14.1, 14.4, 14.5, 19: platforms provision the rate limiter table | 5.10 |
+| dsql-reservoir-redesign | 14.3: fail at startup when the table cannot be reached | 6.2 |
 | dsql-reservoir-redesign | 15.1, 15.3: warm up to `target_ready` before serving | 11 |
+| dsql-reservoir-redesign | 16.5: no network operation on a returned connection | 10.3 |
 | shard-placement-membership | 1.1.5: the budget allocation row | 1.5 |
 | shard-placement-membership | 4.3a: the budget allocation's storage | 1.5 |
 | shard-placement-membership | 9.1, 9.2, 9.3: connection budgets from the controller and their settings | 1.3, 1.5, 3 |
@@ -267,8 +280,8 @@ how fast it opens them, so that the fleet uses what the cluster gives it without
    reason, and SHALL NOT log another until a read succeeds.
 5. THE Ledger SHALL read the cluster connection limit again at an interval fixed in code, so that a raised
    quota takes effect without a restart.
-6. WHERE a Tokeira platform definition runs the engine, THE platform definition SHALL grant the engine
-   `servicequotas:GetServiceQuota` on the DSQL connection quota.
+6. THE Engine's documentation SHALL name the permission that reading the cluster connection limit needs,
+   `servicequotas:GetServiceQuota` on the DSQL connection quota, for the operator to grant.
 7. THE Ledger SHALL start the fleet ceiling at nine tenths of the cluster connection limit.
 8. WHEN DSQL refuses a connection with SQLSTATE `53300` while the fleet holds fewer connections than the fleet
    ceiling, THE Ledger SHALL lower the fleet ceiling to the connections the fleet held when it was refused.
@@ -326,8 +339,8 @@ nor quietly runs short of connections.
    limit, its value, the connections it allows and the fair share.
 7. IF the process limits allow fewer than one connection for each class, THEN THE Engine SHALL refuse to start
    with an error that names the limit, its value and how to raise it.
-8. WHERE a Tokeira platform definition runs the engine, THE platform definition SHALL set the engine's
-   open-file limit high enough that Requirement 4.2 never holds a node below its fair share.
+8. THE Engine's documentation SHALL name the open-file limit at which Requirement 4.2 does not hold a node
+   below its fair share, and how to raise the limit.
 
 ### Requirement 5: One ledger for the fleet
 
@@ -353,6 +366,9 @@ whole fleet shares, so that the fleet keeps within DSQL's quotas however many no
    to use every admission the Ledger grants the node.
 9. THE Ledger SHALL keep the writes to any one DynamoDB item below DynamoDB's per-item write limit, however
    many nodes the fleet has.
+10. THE Engine's documentation SHALL describe the DynamoDB table the Ledger needs, for the operator to
+    create: its key, its billing mode, its time-to-live attribute, its Region, and the permissions the engine
+    needs on it.
 
 ### Requirement 6: When the ledger is out of reach
 

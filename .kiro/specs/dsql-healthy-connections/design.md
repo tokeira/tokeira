@@ -204,8 +204,9 @@ impl Ledger {
 
 **Which store an engine uses** (Requirements 5.2, 5.3):
 
-- `tokeirad` uses `DynamoDbLedgerStore` over the table `infrastructure.dsql.rate_limiter_table`, which
-  platform definitions already write. That holds whether or not it has a placement controller.
+- `tokeirad` uses `DynamoDbLedgerStore` over the table that `infrastructure.dsql.rate_limiter_table` names,
+  which the operator creates (see *What the engine needs where it runs*). That holds whether or not it has a
+  placement controller.
 - An embedded engine uses `InProcessLedgerStore`. Its `embedded-owner` claim makes it the only engine using
   the cluster.
 - The tests' database-URL path uses `InProcessLedgerStore` too, so tests need no DynamoDB.
@@ -550,16 +551,28 @@ Two more controller settings lose their meaning with the directive: `budget_inte
 - **A node ignores a directive it receives.** `tokeira-runtime`'s `membership.rs` drops its
   `apply_connection_budget` calls and logs at debug level.
 
-### 9. Platform definitions
+### 9. What the engine needs where it runs
 
-Every Tokeira platform definition that runs the engine on AWS needs two changes:
+The operator provides these, and the engine's documentation states them once, for any environment: the
+connection-management architecture document and the configuration guide's entry for
+`infrastructure.dsql.rate_limiter_table`.
 
-- **It grants `servicequotas:GetServiceQuota` on `arn:aws:servicequotas:*:*:dsql/L-AA07A0EE`** (2.6).
-- **It sets the engine's open-file limit to at least 65,536** (4.8). That covers the whole fleet ceiling at
-  the default quota. A raised quota needs a matching raise of the limit.
-  - ECS: the task definition's `nofile` ulimit.
-  - EKS: the container runtime's default.
-  - Compose: `ulimits.nofile`.
+- **The ledger's table** (5.10). A DynamoDB table in the cluster's Region, with partition key `pk` (string)
+  and no sort key, on-demand billing, and time to live on `ttl_epoch`. The engine creates its items on first
+  use. The configuration key names the table. Unset, it is `{cluster_name}-dsql-rate-limiter`, from
+  `infrastructure.cluster_name`.
+- **Permissions on the table** (5.10): `dynamodb:GetItem`, `dynamodb:PutItem`, `dynamodb:UpdateItem` and
+  `dynamodb:BatchGetItem`.
+  - Each refresh reads every item in one `BatchGetItem`, which is an IAM action of its own.
+  - A lapse sweep is a `TransactWriteItems` of two updates. That operation has no IAM action of its own: IAM
+    checks each operation inside it, here `UpdateItem`
+    ([DynamoDB actions](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazondynamodb.html),
+    [IAM with transactions](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html)).
+- **The quota permission** (2.6): `servicequotas:GetServiceQuota` on
+  `arn:aws:servicequotas:*:*:dsql/L-AA07A0EE`. Without it, the engine uses 10,000 and warns.
+- **An open-file hard limit of at least 65,536** (4.8). The engine raises its soft limit to the hard limit at
+  startup. That covers the whole fleet ceiling at the default quota, and a raised quota needs a matching
+  raise. Below it, the node holds what the limit allows and warns.
 
 ### 10. Observability
 

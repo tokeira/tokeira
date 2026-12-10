@@ -636,3 +636,89 @@ and leaves callback registration disabled (`service/history/workflow/update/upda
 @ v1.32.0`; lifecycle Requirement 7). The other suite leaves remain with
 `v132-lifecycle-fidelity`. The captured counts above and in the manifest are unchanged;
 the manifest records this exact ownership exception in `scope_allocation_note`.
+
+## Request-check differences for the delta specs (2026-12-10)
+
+A reading of v1.32.0's request checks against Tokeira's found the differences
+below. Each belongs to the delta spec named, which states and builds it.
+
+**`v132-worker-deployments`**
+
+- **Partial override masks.** An options update whose mask names a path under
+  `versioning_override` other than the deprecated `behavior` and `deployment`
+  pair is refused with `INVALID_ARGUMENT` "error applying update_options:
+  versioning_override doesn't support partial updates"
+  (`service/history/api/updateworkflowoptions/api.go:150-157, 226-235 @ v1.32.0`).
+  Tokeira accepts such a path and changes nothing.
+- **A pinned override whose behavior is not PINNED.** Only an unknown enum value
+  reaches this case. v1.32.0 no longer routes the run to the override's version
+  (`service/history/workflow/util.go:189-194`;
+  `common/worker_versioning/worker_versioning.go:660-670, 678-679 @ v1.32.0`).
+- **Workflow-poll deployment options.** A workflow poll whose deployment options
+  set only one of the deployment name and the build ID is refused with
+  "Deployment name and build id must be set together."
+  (`service/frontend/errors.go:57 @ v1.32.0`). Tokeira answers another text.
+- **`one_time` overrides.** The override needs a target version, "must provide
+  target deployment version if override is one-time.", checked against the task
+  queue, and the run routes to it until a workflow task completes there
+  (`common/worker_versioning/worker_versioning.go:676-697, 772-777, 827-828
+  @ v1.32.0`). Tokeira does not read the field.
+- **Reactivation is on.** `history.enableVersionReactivationSignals` defaults
+  to true, and a start pinned to a drained or inactive version signals that
+  version, once per version revision
+  (`common/dynamicconfig/constants.go:3252-3266`;
+  `common/worker_versioning/worker_versioning.go:422-460`;
+  `service/worker/workerdeployment/client.go:2054-2123 @ v1.32.0`). Tokeira's
+  default is off.
+
+**`v132-batch-operations-and-workers`**
+
+- **Batch options presence texts.** An options batch without options or without
+  a mask is refused with `INVALID_ARGUMENT` "must provide UpdateOptions" or
+  "must provide UpdateMask", with no prefix
+  (`service/worker/batcher/workflow.go:246-252 @ v1.32.0`). Tokeira puts
+  "invalid batch operation request: " before each.
+- **Worker-commands queues on polls.** A workflow or activity poll on a task
+  queue of kind `TASK_QUEUE_KIND_WORKER_COMMANDS` is refused with
+  `INVALID_ARGUMENT` "worker-commands partitions must have nexus task type,
+  got: <type>. base name: <name>" (`common/tqid/task_queue_id.go:186-194`;
+  `service/matching/matching_engine.go:701, 972, 2744 @ v1.32.0`). Tokeira
+  treats the queue as a normal one.
+
+**`v132-standalone-activities`**
+
+- **On by default.** `activity.enableStandalone` and
+  `activity.startDelayEnabled` default to true
+  (`chasm/lib/activity/config.go:11-15, 31-35 @ v1.32.0`).
+- **Timeout text.** A standalone activity start with neither a start-to-close
+  nor a schedule-to-close timeout is refused with "a valid StartToCloseTimeout
+  or ScheduleToCloseTimeout must be set on the activity. ActivityId=<id>
+  ActivityType=<type>" (`chasm/lib/activity/validator.go:194-195 @ v1.32.0`).
+- **User-metadata limits.** A standalone activity start's `user_metadata` is
+  checked before its search attributes: "user_metadata.summary exceeds size
+  limit. Length=<n> Limit=<n>" and the same for `details`
+  (`chasm/lib/activity/validator.go:399-405, 416-432 @ v1.32.0`).
+
+**`v132-nexus`**
+
+- **Completion-callback cap.** A start may carry up to
+  `callback.maxPerExecution` callbacks, 2000 by default, and one over is
+  refused with "cannot attach more than <n> callbacks to an execution"
+  (`chasm/lib/callback/config.go:17-21`;
+  `chasm/lib/callback/validator.go:42-47 @ v1.32.0`). Tokeira's cap is 32 and
+  its text says "workflow".
+
+**`v132-gated-surfaces`**
+
+- **Time skipping refused when present.** With
+  `frontend.WorkflowTimeSkippingEnabled` off, its default, any
+  `time_skipping_config` present on a start, a signal-with-start, an
+  update-with-start's start, an options update, a reset's options operation or
+  an options batch is refused with `UNIMPLEMENTED` "The Time-Skipping feature is
+  not enabled for namespace." (`service/frontend/workflow_handler.go:699,
+  705-715, 2364, 2414-2423, 5831-5849, 7096`; `service/frontend/errors.go:118`;
+  `common/dynamicconfig/constants.go:3639-3643 @ v1.32.0`). An options update
+  whose mask names a path under `time_skipping_config` is refused with "error
+  applying update_options: time_skipping_config doesn't support partial update"
+  (`service/history/api/updateworkflowoptions/api.go:282-287 @ v1.32.0`).
+  Tokeira refuses a config only when it asks for time to be skipped.

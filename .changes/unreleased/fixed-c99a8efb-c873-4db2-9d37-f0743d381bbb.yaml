@@ -1,0 +1,5 @@
+kind: fixed
+body: A task poll over the emergency poll cap is refused before its deadline and task-queue checks, as in v1.31.0, and records no heartbeat or poller and claims no task.
+time: 2026-12-10T11:59:45+00:00
+custom:
+    Slice: c99a8efb-c873-4db2-9d37-f0743d381bbb

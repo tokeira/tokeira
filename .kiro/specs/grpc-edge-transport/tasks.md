@@ -372,6 +372,12 @@ Wire the existing `tokeira-edge` service layer and `tokeira-proto` generated bin
     - DONE 2026-12-10. `long_poll::tests` pins the arithmetic and its bounds over any cap and draw; `idle_task_polls_end_at_the_jittered_cap` pins all three polls at fixed draws; `an_idle_task_poll_ends_between_fifty_and_sixty_seconds` pins the random draw's range.
     - _Requirements: 7.4_
 
+- [x] 33. Answer a call past its deadline with a deadline error
+  - [x] 33.1 End a Temporal service call whose `grpc-timeout` has passed with `DEADLINE_EXCEEDED` "context deadline exceeded"
+    - Add `grpc::deadline::CallDeadlineLayer` as the outermost layer of the engine's plain, TLS and embedded gRPC servers.
+    - DONE 2026-12-10. `grpc::deadline::tests` pins the status and message, that an answer in time passes unchanged, which calls the layer leaves alone, and the `grpc-timeout` reading over any value.
+    - _Requirements: 13.1, 13.2, 13.3_
+
 ## Notes
 
 - Tasks marked with `*` are optional and can be skipped for faster MVP

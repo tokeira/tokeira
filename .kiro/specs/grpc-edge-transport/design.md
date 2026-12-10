@@ -1856,3 +1856,9 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 Each property-based test runs with `proptest::test_runner::Config { cases: 100, .. }` minimum.
+
+### A Call Past Its Deadline
+
+tonic ends a call whose `grpc-timeout` has passed with `CANCELLED` "Timeout expired". `grpc::deadline::CallDeadlineLayer` answers first, with `DEADLINE_EXCEEDED` "context deadline exceeded" (Requirement 13). It is the outermost layer of the engine's gRPC servers, so it wraps tonic's own timeout, and it starts its timer when the call arrives, before tonic starts its own for the same duration: when both are due, the layer's fires first. The layer races the inner service's response against the timer and prefers a response that is ready, so a call answered in time is unchanged.
+
+The layer reads `grpc-timeout` as gRPC's wire format defines it (up to eight digits and a unit) and acts only on `application/grpc` calls whose path begins `/temporal.api.`. Node-to-node services, gRPC-Web and the HTTP API keep their present behaviour.

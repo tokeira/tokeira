@@ -198,3 +198,15 @@ the outer event (`event.Links`), all at v1.31.0.
 14. THE proto `service.proto` file SHALL be extended with RPC definitions for `PollActivityTaskQueue`, `RespondActivityTaskCompleted`, `RespondActivityTaskFailed`, `RecordActivityTaskHeartbeat`, `TerminateWorkflowExecution`, `RequestCancelWorkflowExecution`, `QueryWorkflow`, and `UpdateWorkflowExecution`, along with the corresponding request and response message types.
 15. FOR ALL valid edge DTOs for the new endpoints, converting to proto and back to edge DTO SHALL produce an equivalent value, excluding fields explicitly deferred (such as activity heartbeat details payloads).
 16. IF a terminate or request-cancel link fails the count, size, variant, or required-identity-field rules, THEN THE Proto_Translator SHALL return a conversion error before invoking the runtime. The rules are those of `api-conformance-start-fields` criterion 6.10 (`common/links/validator.go:14-65 @ v1.32.0`).
+
+### Requirement 13: A Call Past Its Deadline
+
+**User Story:** As a Temporal client, I want a call that outlives its deadline to end with a deadline error, so that my retry and timeout handling sees the same status from Tokeira as from Temporal.
+
+#### Acceptance Criteria
+
+1. WHEN a gRPC call to a Temporal service carries a `grpc-timeout` and has no answer when that time has passed, THE gRPC server SHALL end the call with gRPC status `DEADLINE_EXCEEDED` and the message "context deadline exceeded", the status a v1.32.0 server's handler reports when its call's deadline passes (`status.FromContextError`, `google.golang.org/grpc@v1.83.2/status/status.go:151-157`; `common.IsContextDeadlineExceededErr`, `common/util.go:324-328 @ v1.32.0`). For example, an update that waits for a workflow task that never completes, on a call with a 5-second timeout, ends after 5 seconds with `DEADLINE_EXCEEDED`, not `CANCELLED`.
+2. THE gRPC server SHALL give a call that is answered before its deadline that answer unchanged, and SHALL apply criterion 1 to calls on both the plain and TLS listeners and on an embedded listener.
+3. THE gRPC server SHALL leave untouched a call that carries no `grpc-timeout` or one it cannot read, a call to a service outside `temporal.api`, such as the node-to-node services, and a gRPC-Web or HTTP API call.
+
+Difference from v1.32.0 that remains: a v1.32.0 server may also reset the stream of a call whose deadline has passed (`google.golang.org/grpc@v1.83.2/internal/transport/http2_server.go:602-609`), which a client that has not yet timed out itself reads as `CANCELLED`; Tokeira always answers with the status. A client that enforces the deadline itself, as Temporal's SDKs do, reports its own deadline error either way. A call made in process, without a listener, has no deadline timer.

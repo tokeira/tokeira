@@ -1,0 +1,5 @@
+kind: changed
+body: A gRPC call that outlives its deadline ends with DEADLINE_EXCEEDED and the message context deadline exceeded, not CANCELLED, as in v1.32.0.
+time: 2026-12-10T12:00:00+00:00
+custom:
+    Slice: 1e0321a1-118f-4ca0-a2d2-1fef0613e0e1

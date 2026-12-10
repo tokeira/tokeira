@@ -1029,10 +1029,14 @@ pub enum HistoryEventKind {
     /// admitted request (`service/history/workflow/update/update.go:775-785`;
     /// `service/history/historybuilder/event_factory.go:450-463 @ v1.32.0`).
     WorkflowExecutionUpdateCompletedV3 {
-        /// The update's id. v1.32.0 refuses a response whose
-        /// `meta.update_id` differs from it
+        /// The update's own id, which the event renders as `meta.update_id`.
+        ///
+        /// Deviation: v1.32.0 refuses a response that has no `meta` or whose
+        /// `meta.update_id` differs from the update's
         /// (`service/history/workflow/update/validation.go:80-88 @ v1.32.0`),
-        /// so the response's id and the update's are one value.
+        /// so there the response's id and the update's are one value. Tokeira
+        /// reads neither the response's `meta.update_id` nor whether `meta`
+        /// is present: it takes such a response and records this id.
         update_id: String,
         /// The response's `meta.identity`, as the worker sent it.
         identity: String,
@@ -1139,8 +1143,10 @@ pub struct AdmittedUpdateRequest {
     pub update_name: String,
     /// `input.header`; `None` when the caller sent none.
     pub header: Option<Headers>,
-    /// `input.args`.
-    pub input: Payloads,
+    /// `input.args`; `None` when the caller sent none. An absent `args` and
+    /// an empty one are different requests on the wire, and a Go SDK caller
+    /// sends none for an update without arguments, so the two stay apart.
+    pub input: Option<Payloads>,
     /// `request_id`; empty when the caller sent none.
     pub request_id: String,
     /// `completion_callbacks`: each `temporal.api.common.v1.Callback`,
@@ -1162,7 +1168,7 @@ impl AdmittedUpdateRequest {
         Self {
             update_id: update_id.into(),
             update_name: update_name.into(),
-            input,
+            input: Some(input),
             ..Self::default()
         }
     }

@@ -267,9 +267,40 @@ mod tests {
         114, 103, 115, 0, 0,
     ];
 
+    // A bare batch of five update events in the forms that hold the admitted
+    // request and the worker's identity: admitted with a whole request at
+    // event 10, accepted with that request at 11, accepted without a request
+    // at 12, completed at 13, and admitted with a request that has neither
+    // header nor arguments at 14. Literal bytes, for the reason given above.
+    const UPDATE_EVENTS_WITH_THE_REQUEST: &[u8] = &[
+        5, 20, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 66, 14, 102, 105, 120, 116, 117, 114, 101,
+        45, 117, 112, 100, 97, 116, 101, 14, 102, 105, 120, 116, 117, 114, 101, 45, 99, 108, 105,
+        101, 110, 116, 15, 102, 105, 120, 116, 117, 114, 101, 45, 104, 97, 110, 100, 108, 101, 114,
+        1, 1, 11, 102, 105, 120, 116, 117, 114, 101, 45, 107, 101, 121, 5, 118, 97, 108, 117, 101,
+        0, 0, 1, 1, 12, 102, 105, 120, 116, 117, 114, 101, 45, 97, 114, 103, 115, 0, 0, 15, 102,
+        105, 120, 116, 117, 114, 101, 45, 114, 101, 113, 117, 101, 115, 116, 1, 3, 1, 2, 3, 2, 2,
+        4, 5, 0, 1, 22, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 65, 14, 102, 105, 120, 116, 117,
+        114, 101, 45, 117, 112, 100, 97, 116, 101, 15, 102, 105, 120, 116, 117, 114, 101, 45, 104,
+        97, 110, 100, 108, 101, 114, 12, 1, 14, 102, 105, 120, 116, 117, 114, 101, 45, 117, 112,
+        100, 97, 116, 101, 14, 102, 105, 120, 116, 117, 114, 101, 45, 99, 108, 105, 101, 110, 116,
+        15, 102, 105, 120, 116, 117, 114, 101, 45, 104, 97, 110, 100, 108, 101, 114, 1, 1, 11, 102,
+        105, 120, 116, 117, 114, 101, 45, 107, 101, 121, 5, 118, 97, 108, 117, 101, 0, 0, 1, 1, 12,
+        102, 105, 120, 116, 117, 114, 101, 45, 97, 114, 103, 115, 0, 0, 15, 102, 105, 120, 116,
+        117, 114, 101, 45, 114, 101, 113, 117, 101, 115, 116, 1, 3, 1, 2, 3, 2, 2, 4, 5, 0, 24,
+        206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 65, 16, 102, 105, 120, 116, 117, 114, 101, 45, 97,
+        100, 109, 105, 116, 116, 101, 100, 15, 102, 105, 120, 116, 117, 114, 101, 45, 104, 97, 110,
+        100, 108, 101, 114, 12, 0, 26, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 67, 14, 102, 105,
+        120, 116, 117, 114, 101, 45, 117, 112, 100, 97, 116, 101, 14, 102, 105, 120, 116, 117, 114,
+        101, 45, 119, 111, 114, 107, 101, 114, 15, 102, 105, 120, 116, 117, 114, 101, 45, 104, 97,
+        110, 100, 108, 101, 114, 16, 0, 1, 12, 102, 105, 120, 116, 117, 114, 101, 45, 97, 114, 103,
+        115, 0, 0, 28, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 66, 12, 102, 105, 120, 116, 117,
+        114, 101, 45, 98, 97, 114, 101, 0, 15, 102, 105, 120, 116, 117, 114, 101, 45, 104, 97, 110,
+        100, 108, 101, 114, 0, 0, 0, 0, 0, 0,
+    ];
+
     #[test]
     fn update_events_without_the_request_decode_and_the_current_forms_round_trip() {
-        // Feature: v132-lifecycle-fidelity, Property 25: update event forms.
+        // Feature: v132-lifecycle-fidelity, Property 25: update event forms
         // The earlier forms decode to the events they were written as, and the
         // forms that carry the request and the worker's identity round-trip.
         let args = Payloads(vec![Payload::new(b"fixture-args".to_vec())]);
@@ -317,7 +348,7 @@ mod tests {
             header: Some(tokeira_types::Headers(
                 [("fixture-key".to_string(), Payload::new(b"value".to_vec()))].into(),
             )),
-            input: args.clone(),
+            input: Some(args.clone()),
             request_id: "fixture-request".into(),
             completion_callbacks: vec![vec![1, 2, 3]],
             links: vec![vec![4, 5], Vec::new()],
@@ -347,6 +378,16 @@ mod tests {
                 accepted_event_id: 8,
                 outcome: tokeira_kernel::UpdateEventOutcome::Success(args),
             },
+            // A request that carries nothing optional: no header and no
+            // arguments field.
+            HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 {
+                request: tokeira_kernel::AdmittedUpdateRequest {
+                    update_id: "fixture-bare".into(),
+                    update_name: "fixture-handler".into(),
+                    ..Default::default()
+                },
+                origin: tokeira_kernel::UpdateAdmittedOrigin::Unspecified,
+            },
         ]
         .into_iter()
         .zip(10..)
@@ -356,6 +397,13 @@ mod tests {
             kind,
         })
         .collect();
+        // The bytes pin each form's position in the event enum and the order
+        // of the request's fields, which postcard encodes by position.
+        assert_eq!(encode(&current).unwrap(), UPDATE_EVENTS_WITH_THE_REQUEST);
+        assert_eq!(
+            decode::<Vec<HistoryEvent>>(UPDATE_EVENTS_WITH_THE_REQUEST).unwrap(),
+            current
+        );
         let fixture_run = RunKey(Uuid::from_u128(1));
         let encoded = encode_history_events(&current).unwrap();
         assert_eq!(

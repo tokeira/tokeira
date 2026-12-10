@@ -413,7 +413,7 @@ where
 
         let (wait_tx, wait_rx) = oneshot::channel::<UpdateResolution>();
         let update_name = update.update_name.clone();
-        let input = update.input.clone();
+        let input = update.input.clone().unwrap_or_default();
         let created = self.update_registry.register(
             run_key,
             update,

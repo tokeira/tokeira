@@ -143,9 +143,10 @@ pub fn buffered_event_payload_size(kind: &HistoryEventKind) -> usize {
         }
         // The request's arguments and header, and its callbacks and links,
         // each as a repeated message field. v1.32.0 counts the whole event,
-        // request included (`event_store.go:120-132 @ v1.32.0`).
+        // request included (`SizeInBytesOfBufferedEvents`,
+        // `event_store.go:150-159 @ v1.32.0`).
         HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 { request, .. } => {
-            payloads_encoded_len(&request.input)
+            request.input.as_ref().map_or(0, payloads_encoded_len)
                 + request.header.as_ref().map_or(0, headers_encoded_len)
                 + request
                     .completion_callbacks
@@ -364,7 +365,7 @@ mod tests {
 
     // A buffered admitted event counts its request's arguments, header,
     // callbacks and links, and accepted and completed events, which never
-    // buffer, count nothing (`event_store.go:120-132, 300-341 @ v1.32.0`).
+    // buffer, count nothing (`event_store.go:150-159, 297-341 @ v1.32.0`).
     #[test]
     fn update_events_count_the_admitted_request() {
         let input = Payloads(vec![Payload::new(vec![7; 10])]);

@@ -540,9 +540,8 @@ async fn terminal_update_outcome_survives_runtime_recreation() -> Result<()> {
     let terminal_events = history
         .iter()
         .filter(|event| {
-            // The kernel now emits the failure-capable V2 completed shape
-            // (spec speculative-wft K6); the original variant stays
-            // decode-only.
+            // The kernel emits the current completed form (V3); the earlier
+            // forms stay decode-only.
             matches!(
                 &event.kind,
                 tokeira_kernel::HistoryEventKind::WorkflowExecutionUpdateCompleted {
@@ -706,7 +705,7 @@ async fn update_timeout_does_not_block_late_completion_commit() -> Result<()> {
 
     wait_for_history(&store, run_key, |history| {
         history.iter().any(|event| {
-            // V2 completed shape (spec speculative-wft K6).
+            // The current completed form (V3).
             matches!(
                 &event.kind,
                 tokeira_kernel::HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
@@ -948,7 +947,7 @@ async fn multiple_updates_resolved_in_single_wft() -> Result<()> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
 
-    // Feature: v132-lifecycle-fidelity, Property 23: the worker's update request is the request as sent
+    // Feature: v132-lifecycle-fidelity, Property 23: the worker's update request is the request history records
     // The update the worker is given is the request exactly as sent, whether
     // the update reached a running workflow on its own or through an
     // Update-with-Start, or the run an Update-with-Start started
@@ -999,7 +998,7 @@ proptest! {
                 identity,
                 update_name: "handler".into(),
                 header,
-                input: payloads("input"),
+                input: Some(payloads("input")),
                 request_id,
                 completion_callbacks,
                 links,

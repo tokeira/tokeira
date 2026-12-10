@@ -287,7 +287,7 @@ async fn history_failure_preserves_close_and_update_waiter() {
             tokeira_kernel::AdmittedUpdateRequest {
                 update_id: "update".into(),
                 update_name: "name".into(),
-                input: Payloads::default(),
+                input: Some(Payloads::default()),
                 header: None,
                 identity: "worker".into(),
                 ..Default::default()

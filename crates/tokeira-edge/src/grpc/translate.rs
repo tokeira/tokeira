@@ -3754,7 +3754,7 @@ fn resolve_protocol_message_body(
                 ProtoConversionError::MissingField("update.v1.Acceptance decode failed")
             })?;
             // The worker's echo of the request stands in for an update the
-            // owner no longer holds, and v1.32.0 keeps it whole
+            // owner no longer holds: v1.32.0 rebuilds the update from it
             // (`TryResurrect`,
             // `service/history/workflow/update/registry.go:238-281
             // @ v1.32.0`). The owner's own request replaces it when the
@@ -6594,11 +6594,7 @@ pub(crate) fn proto_command_to_workflow_command_with_identities(
             Ok(WorkflowCommand::ProtocolMessage {
                 message_id: attrs.message_id,
                 body: tokeira_kernel::UpdateProtocolBody::Accepted {
-                    accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
-                        String::new(),
-                        String::new(),
-                        Payloads::default(),
-                    )),
+                    accepted_request: None,
                     update_id: String::new(),
                     sequencing_event_id: 0,
                 },
@@ -8094,8 +8090,7 @@ pub fn update_request_to_edge(
         update_name: input_msg.map(|i| i.name.clone()).unwrap_or_default(),
         input: input_msg
             .and_then(|i| i.args.as_ref())
-            .map(payloads_to_domain)
-            .unwrap_or_default(),
+            .map(payloads_to_domain),
         // The frontend passes the request through untouched, and history
         // keeps it whole as the request it admitted
         // (`prepareUpdateWorkflowRequest`,

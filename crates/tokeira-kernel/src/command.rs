@@ -2248,7 +2248,6 @@ pub enum UpdateProtocolBody {
         /// completed event records
         /// (`service/history/historybuilder/event_factory.go:450-463 @
         /// v1.32.0`).
-        #[serde(default)]
         identity: String,
     },
     /// The worker rejected the update.
@@ -2259,8 +2258,7 @@ pub enum UpdateProtocolBody {
     /// `BadUpdateWorkflowExecutionMessage` so it flows through the same
     /// WFT-failure seam as every other bad update message (waiter abort +
     /// InvalidArgument "…referenced absent message ID", Req 6.1;
-    /// workflow_task_completed_handler.go @ v1.31.0). Appended last —
-    /// postcard append-only discipline.
+    /// workflow_task_completed_handler.go @ v1.31.0).
     UnresolvedMessage { message_id: String },
 }
 
@@ -2459,15 +2457,16 @@ pub enum WorkflowCommand {
     RequestNewWorkflowTask,
     /// Merge a per-key memo patch and record `WorkflowPropertiesModified`.
     ///
-    /// Appended instead of changing [`Self::UpsertMemo`] because workflow
-    /// commands are postcard-persisted; the legacy replacement variant remains
-    /// decode-compatible for previously written transitions.
+    /// A variant of its own beside [`Self::UpsertMemo`], which replaces the
+    /// whole memo. Commands live in memory only, between the edge that
+    /// decodes a completion and the kernel that applies it: they are never
+    /// stored or sent, so no encoding of them has to stay readable.
     UpsertMemoPatch(MemoPatch),
     /// Merge a per-key search-attribute patch and record
     /// `UpsertWorkflowSearchAttributes`.
     ///
-    /// Appended for the same positional-encoding reason as
-    /// [`Self::UpsertMemoPatch`].
+    /// A variant of its own beside the replacing form, as
+    /// [`Self::UpsertMemoPatch`] is.
     UpsertSearchAttributesPatch(SearchAttributesPatch),
     /// Fail the workflow task through the normal invalid-command seam after
     /// edge validation finds an invalid search attribute.
@@ -2497,7 +2496,7 @@ pub enum WorkflowCommand {
         backoff: Duration,
     },
     /// Anchor a validated timeout at the transition clock so history records
-    /// the exact capped duration. Appended to preserve legacy command encoding.
+    /// the exact capped duration.
     StartTimerWithTimeout { timer_id: String, timeout: Duration },
 }
 

@@ -47,13 +47,29 @@ pub(crate) fn encode_each<M: Message>(messages: &[M]) -> Vec<Vec<u8>> {
     messages.iter().map(Message::encode_to_vec).collect()
 }
 
-/// The messages [`encode_each`] encoded. Every stored encoding was written by
-/// `encode_each` from a decoded message, so each decodes; one that did not
-/// would be left out.
-fn decode_each<M: Message + Default>(encoded: &[Vec<u8>]) -> Vec<M> {
+/// The messages [`encode_each`] encoded, for the update `update_id`. The edge
+/// writes every stored encoding with `encode_each` from a decoded message, so
+/// each decodes. An embedder can hand the runtime other bytes; an entry that
+/// does not decode is left out of the rendered request, with a warning that
+/// names the update, since the rendering has no error path.
+fn decode_each<M: Message + Default>(update_id: &str, field: &str, encoded: &[Vec<u8>]) -> Vec<M> {
     encoded
         .iter()
-        .filter_map(|bytes| M::decode(bytes.as_slice()).ok())
+        .enumerate()
+        .filter_map(|(index, bytes)| match M::decode(bytes.as_slice()) {
+            Ok(message) => Some(message),
+            Err(error) => {
+                tracing::warn!(
+                    update_id,
+                    field,
+                    index,
+                    %error,
+                    "an update request's stored entry does not decode and is left out of the \
+                     rendered request"
+                );
+                None
+            }
+        })
         .collect()
 }
 
@@ -67,8 +83,12 @@ fn decode_each<M: Message + Default>(encoded: &[Vec<u8>]) -> Vec<M> {
 pub(crate) fn update_request_to_proto(request: &AdmittedUpdateRequest) -> proto_update::Request {
     proto_update::Request {
         request_id: request.request_id.clone(),
-        completion_callbacks: decode_each(&request.completion_callbacks),
-        links: decode_each(&request.links),
+        completion_callbacks: decode_each(
+            &request.update_id,
+            "completion_callbacks",
+            &request.completion_callbacks,
+        ),
+        links: decode_each(&request.update_id, "links", &request.links),
         meta: Some(proto_update::Meta {
             update_id: request.update_id.clone(),
             identity: request.identity.clone(),
@@ -76,7 +96,7 @@ pub(crate) fn update_request_to_proto(request: &AdmittedUpdateRequest) -> proto_
         input: Some(proto_update::Input {
             header: request.header.as_ref().map(headers_from_domain),
             name: request.update_name.clone(),
-            args: Some(payloads_from_domain(&request.input)),
+            args: request.input.as_ref().map(payloads_from_domain),
         }),
     }
 }
@@ -86,6 +106,12 @@ pub(crate) fn update_request_to_proto(request: &AdmittedUpdateRequest) -> proto_
 /// instance id, which v1.32.0 takes as the rebuilt update's id
 /// (`TryResurrect`, `service/history/workflow/update/registry.go:238-281
 /// @ v1.32.0`).
+///
+/// Deviation: v1.32.0 keeps the echoed request untouched, its `meta`
+/// included. Here the stored request's `meta.update_id` is the message's
+/// protocol instance id, and an absent `meta` or `input` is rendered present,
+/// so an echo that names another id or leaves either out is not recorded as
+/// echoed. A reset reapplies the update under the id its events carry.
 pub(crate) fn update_request_from_proto(
     update_id: &str,
     request: &proto_update::Request,
@@ -104,8 +130,7 @@ pub(crate) fn update_request_from_proto(
             .map(headers_to_domain),
         input: input
             .and_then(|input| input.args.as_ref())
-            .map(payloads_to_domain)
-            .unwrap_or_default(),
+            .map(payloads_to_domain),
         request_id: request.request_id.clone(),
         completion_callbacks: encode_each(&request.completion_callbacks),
         links: encode_each(&request.links),
@@ -330,16 +355,20 @@ fn event_links(event: &HistoryEvent) -> Vec<proto_common::Link> {
         HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
             accepted_request: Some(request),
             ..
-        } => decode_each::<proto_common::Callback>(&request.completion_callbacks)
-            .into_iter()
-            .filter(|callback| {
-                matches!(
-                    callback.variant,
-                    Some(proto_common::callback::Variant::Nexus(_))
-                )
-            })
-            .flat_map(|callback| callback.links)
-            .collect(),
+        } => decode_each::<proto_common::Callback>(
+            &request.update_id,
+            "completion_callbacks",
+            &request.completion_callbacks,
+        )
+        .into_iter()
+        .filter(|callback| {
+            matches!(
+                callback.variant,
+                Some(proto_common::callback::Variant::Nexus(_))
+            )
+        })
+        .flat_map(|callback| callback.links)
+        .collect(),
         _ => Vec::new(),
     }
 }
@@ -2820,7 +2849,7 @@ mod tests {
         ]
     }
 
-    // Feature: v132-lifecycle-fidelity, Property 25: update event forms.
+    // Feature: v132-lifecycle-fidelity, Property 25: update event forms
     // The earlier forms render what they hold, an update's id, name and
     // arguments, and the current forms render the request and the worker's
     // identity (event_factory.go:432-474 @ v1.32.0).

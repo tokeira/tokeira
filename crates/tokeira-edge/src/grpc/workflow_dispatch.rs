@@ -717,18 +717,17 @@ mod tests {
 
     #[test]
     fn protobuf_attachments_carry_the_default_inflight_update_budget_and_query() {
-        let updates: Vec<_> =
-            (0..10)
-                .map(|index| tokeira_runtime::AdmittedUpdateRequest {
-                    update_id: format!("update-{index}"),
-                    update_name: "handler".into(),
-                    identity: "worker".into(),
-                    input: tokeira_types::Payloads(vec![tokeira_types::Payload::new(
-                        vec![255; 2 * 1024 * 1024 - 1024],
-                    )]),
-                    ..Default::default()
-                })
-                .collect();
+        let updates: Vec<_> = (0..10)
+            .map(|index| tokeira_runtime::AdmittedUpdateRequest {
+                update_id: format!("update-{index}"),
+                update_name: "handler".into(),
+                identity: "worker".into(),
+                input: Some(tokeira_types::Payloads(vec![tokeira_types::Payload::new(
+                    vec![255; 2 * 1024 * 1024 - 1024],
+                )])),
+                ..Default::default()
+            })
+            .collect();
         let decorations = WorkflowTaskDecorations {
             messages: updates
                 .iter()

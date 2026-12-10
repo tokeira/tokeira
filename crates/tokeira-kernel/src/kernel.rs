@@ -6958,24 +6958,16 @@ fn apply_workflow_command(
                             ));
                         }
                         // Unknown update. When the worker echoed the original
-                        // request (non-empty handler name), RESURRECT it and
-                        // proceed as if admitted (`TryResurrect` rebuilds the
-                        // update from `Acceptance.accepted_request`,
-                        // update/registry.go:238-281 @ v1.31.0), once the total
-                        // limit allows it, which v1.31.0 checks first. Without
-                        // the payload the update is unrecoverable — exact wire
-                        // message from
-                        // workflow_task_completed_handler.go:381 @ v1.31.0.
+                        // request, RESURRECT it and proceed as if admitted:
+                        // `TryResurrect` rebuilds the update whenever
+                        // `Acceptance.accepted_request` is present, whatever it
+                        // holds (update/registry.go:238-281 @ v1.32.0), once
+                        // the total limit allows it, which it checks first.
+                        // Without the request the update is unrecoverable and
+                        // the check below refuses it.
                         builder.resurrect_update(limits.total_updates)?;
-                        if update_name.is_empty() {
-                            return Err(Reject::BadUpdateMessage {
-                                message: format!(
-                                    "update {update_id} wasn't found on the server. This is most \
-                                     likely a transient error which will be resolved automatically \
-                                     by retries"
-                                ),
-                                not_found: true,
-                            });
+                        if accepted_request.is_none() {
+                            return Err(update_not_found(&update_id));
                         }
                     }
                     if builder.state.pending_updates.contains_key(&update_id) {
@@ -7009,6 +7001,23 @@ fn apply_workflow_command(
                             ),
                             not_found: false,
                         });
+                    }
+                    // An acceptance without a request is recordable only for
+                    // an update that an admitted event of this run carries,
+                    // whose request an SDK replays from that event. For any
+                    // other update the owner supplies the request it holds, so
+                    // none here means the owner lost it and the worker did not
+                    // echo it. v1.32.0 holds no such update (`TryResurrect`
+                    // returns nil without the echoed request,
+                    // update/registry.go:255-264 @ v1.32.0) and fails the
+                    // message not-found. An update the run admitted durably
+                    // is refused the same way: its accepted event would name
+                    // no handler and carry no request, with no admitted event
+                    // for an SDK to replay or a reset to reapply.
+                    if accepted_request.is_none()
+                        && !builder.state.history_admitted_updates.contains(&update_id)
+                    {
+                        return Err(update_not_found(&update_id));
                     }
                     if sequencing_event_id == 0 {
                         // Exact `validateAcceptanceMsg` rendering: `%T` of
@@ -7069,7 +7078,7 @@ fn apply_workflow_command(
                             update_id: update_id.clone(),
                             update_name: update_name.clone(),
                             // Worker-provided, recorded verbatim
-                            // (event_factory.go:424-440 @ v1.31.0; Req 7.1).
+                            // (event_factory.go:432-448 @ v1.32.0; Req 7.1).
                             accepted_request_sequencing_event_id: sequencing_event_id,
                             accepted_request,
                         });
@@ -7114,14 +7123,7 @@ fn apply_workflow_command(
                         // `TryResurrect` still makes its total check before it
                         // finds no request in a Response (criterion 2.13).
                         builder.check_resurrection(limits.total_updates)?;
-                        return Err(Reject::BadUpdateMessage {
-                            message: format!(
-                                "update {update_id} wasn't found on the server. This is most \
-                                 likely a transient error which will be resolved automatically \
-                                 by retries"
-                            ),
-                            not_found: true,
-                        });
+                        return Err(update_not_found(&update_id));
                     }
                     let (accepted_event_id, update_name) = builder
                         .state
@@ -7204,6 +7206,20 @@ fn apply_workflow_command(
             }
             Ok(false)
         }
+    }
+}
+
+/// The refusal of an update message that names an update the server cannot
+/// find or rebuild, with v1.32.0's message
+/// (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:418-422
+/// @ v1.32.0`).
+fn update_not_found(update_id: &str) -> Reject {
+    Reject::BadUpdateMessage {
+        message: format!(
+            "update {update_id} wasn't found on the server. This is most likely a transient error \
+             which will be resolved automatically by retries"
+        ),
+        not_found: true,
     }
 }
 

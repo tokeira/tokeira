@@ -431,13 +431,13 @@ Temporal's Update is a synchronous, tracked write request.[^update] Unlike a sig
 **Behavior:**
 
 1. Emit `RequestDedupeOp` for the request ID.
-2. Emit `WorkflowExecutionUpdateAccepted` event carrying the update ID, update name, and input.
+2. Admit the update: record its ID in the run's admitted updates. No event is written until a worker accepts the update, when `WorkflowExecutionUpdateAccepted` records the admitted request (see ProtocolMessage below).
 3. If no WFT is currently pending, schedule one. The WFT will carry the update to the worker for processing.
 4. If a WFT is already pending, coalesce (same invariant as signals).
 
 The update is not yet *completed* at this point. Completion happens when the worker processes the update during a workflow task and the kernel receives the result via `WorkflowTaskCompleted` carrying an `UpdateCompleted` or `UpdateRejected` workflow command.
 
-**Events produced:** `WorkflowExecutionUpdateAccepted`, and optionally `WorkflowTaskScheduled`.
+**Events produced:** none at admission. `WorkflowExecutionUpdateAccepted` is written when a worker accepts the update.
 
 **Pending updates model:**
 

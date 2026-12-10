@@ -1128,7 +1128,9 @@ pub struct UpdateWorkflowExecutionRequest {
     pub first_execution_run_id: Option<String>,
     pub update_id: String,
     pub update_name: String,
-    pub input: Payloads,
+    /// `Request.input.args` as sent; `None` when the caller sent none, which
+    /// is a different request on the wire from one with an empty `args`.
+    pub input: Option<Payloads>,
     /// `Request.input.header` as sent; `None` when the caller sent none. The
     /// worker receives it in the update's request and the accepted event
     /// records it

@@ -720,7 +720,7 @@ mod tests {
             tokeira_kernel::AdmittedUpdateRequest {
                 update_id: "first".into(),
                 update_name: "handler".into(),
-                input: Payloads::default(),
+                input: Some(Payloads::default()),
                 header: None,
                 identity: "worker".into(),
                 ..Default::default()
@@ -736,7 +736,7 @@ mod tests {
             tokeira_kernel::AdmittedUpdateRequest {
                 update_id: "second".into(),
                 update_name: "handler".into(),
-                input: Payloads::default(),
+                input: Some(Payloads::default()),
                 header: None,
                 identity: "worker".into(),
                 ..Default::default()
@@ -772,7 +772,7 @@ mod tests {
             tokeira_kernel::AdmittedUpdateRequest {
                 update_id: "update-1".into(),
                 update_name: "name".into(),
-                input: Payloads::default(),
+                input: Some(Payloads::default()),
                 header: None,
                 identity: "worker".into(),
                 ..Default::default()
@@ -814,7 +814,7 @@ mod tests {
             tokeira_kernel::AdmittedUpdateRequest {
                 update_id: "update-1".into(),
                 update_name: "pause".into(),
-                input: Payloads::default(),
+                input: Some(Payloads::default()),
                 header: None,
                 identity: "worker".into(),
                 ..Default::default()
@@ -862,7 +862,7 @@ mod tests {
             tokeira_kernel::AdmittedUpdateRequest {
                 update_id: "update-1".into(),
                 update_name: "name-1".into(),
-                input: Payloads::default(),
+                input: Some(Payloads::default()),
                 header: None,
                 identity: "worker".into(),
                 ..Default::default()
@@ -876,7 +876,7 @@ mod tests {
             tokeira_kernel::AdmittedUpdateRequest {
                 update_id: "update-2".into(),
                 update_name: "name-2".into(),
-                input: Payloads::default(),
+                input: Some(Payloads::default()),
                 header: None,
                 identity: "worker".into(),
                 ..Default::default()
@@ -1162,7 +1162,7 @@ mod tests {
                     let uid = format!("upd-{i}");
                     let (tx, rx) = oneshot::channel();
                     registry.register(
-                        run_key, tokeira_kernel::AdmittedUpdateRequest { update_id: uid.clone(), update_name: format!("name-{i}"), input: Payloads::default(), header: None, identity: format!("worker-{i}"), ..Default::default() },
+                        run_key, tokeira_kernel::AdmittedUpdateRequest { update_id: uid.clone(), update_name: format!("name-{i}"), input: Some(Payloads::default()), header: None, identity: format!("worker-{i}"), ..Default::default() },
                         0,
                         UpdateWaitPolicy::Completed,
                         tx,
@@ -1370,7 +1370,7 @@ mod tests {
                     let uid = format!("upd-{i}");
                     let (tx, rx) = oneshot::channel();
                     registry.register(
-                        run_key, tokeira_kernel::AdmittedUpdateRequest { update_id: uid.clone(), update_name: format!("name-{i}"), input: Payloads::default(), header: None, identity: format!("worker-{i}"), ..Default::default() },
+                        run_key, tokeira_kernel::AdmittedUpdateRequest { update_id: uid.clone(), update_name: format!("name-{i}"), input: Some(Payloads::default()), header: None, identity: format!("worker-{i}"), ..Default::default() },
                         0,
                         UpdateWaitPolicy::Completed,
                         tx,
@@ -1437,7 +1437,7 @@ mod tests {
                     let uid = format!("upd-{i}");
                     let (tx, rx) = oneshot::channel();
                     registry.register(
-                        run_key, tokeira_kernel::AdmittedUpdateRequest { update_id: uid.clone(), update_name: format!("name-{i}"), input: Payloads::default(), header: None, identity: format!("worker-{i}"), ..Default::default() },
+                        run_key, tokeira_kernel::AdmittedUpdateRequest { update_id: uid.clone(), update_name: format!("name-{i}"), input: Some(Payloads::default()), header: None, identity: format!("worker-{i}"), ..Default::default() },
                         0,
                         UpdateWaitPolicy::Completed,
                         tx,
@@ -1490,7 +1490,7 @@ mod tests {
             let uid = "cleanup-test";
             let (tx, rx) = oneshot::channel();
             registry.register(
-                run_key, tokeira_kernel::AdmittedUpdateRequest { update_id: uid.into(), update_name: "name".into(), input: Payloads::default(), header: None, identity: "worker".into(), ..Default::default() },
+                run_key, tokeira_kernel::AdmittedUpdateRequest { update_id: uid.into(), update_name: "name".into(), input: Some(Payloads::default()), header: None, identity: "worker".into(), ..Default::default() },
                 0,
                 UpdateWaitPolicy::Completed,
                 tx,

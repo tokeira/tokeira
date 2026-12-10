@@ -134,7 +134,7 @@ proptest! {
             let inline = outcome.workflow_task.unwrap();
             let CommitResult::Applied { new_state } = outcome.commit else { panic!("commit") };
             assert_eq!(new_state.pending_workflow_task.as_ref().unwrap().task_type, WorkflowTaskType::Speculative);
-            let transports = runtime.pending_update_transports(key, false); assert_eq!(transports.len(), 1); assert_eq!(transports[0].input.0[0].data, payload);
+            let transports = runtime.pending_update_transports(key, false); assert_eq!(transports.len(), 1); assert_eq!(transports[0].input.as_ref().expect("the update was sent with arguments").0[0].data, payload);
             let page = store.list_workflow_dispatch_page(&WorkflowDiscoveryRange { namespace_id: q.namespace_id, queue_name: q.task_queue.clone(), routing: WorkflowDispatchRouting::Live }, None, std::num::NonZeroU32::new(64).unwrap()).await.unwrap();
             assert!(page.candidates.is_empty());
             assert!(store.list_sticky_workflow_dispatch(ShardId(0), None, std::num::NonZeroU32::new(64).unwrap()).await.unwrap().candidates.is_empty());

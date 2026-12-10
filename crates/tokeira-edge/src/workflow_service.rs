@@ -13774,11 +13774,11 @@ mod tests {
             completion_callbacks: Vec::new(),
             links: Vec::new(),
             update_name: "update-handler".to_string(),
-            input: Payloads(vec![Payload {
+            input: Some(Payloads(vec![Payload {
                 metadata: Default::default(),
                 data: b"input".to_vec(),
                 external_payloads: Vec::new(),
-            }]),
+            }])),
             header: None,
             identity: None,
             wait_policy,

@@ -584,7 +584,11 @@ proptest! {
         }
         let body = match kind {
             0 => accepted("ghost", "handler"),
-            1 => accepted("ghost", ""),
+            1 => UpdateProtocolBody::Accepted {
+                update_id: "ghost".into(),
+                accepted_request: None,
+                sequencing_event_id: 1,
+            },
             2 => UpdateProtocolBody::Rejected {
                 update_id: "ghost".into(),
                 failure: Payload::new(b"rejected".to_vec()),

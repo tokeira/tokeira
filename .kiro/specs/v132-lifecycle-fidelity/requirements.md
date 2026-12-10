@@ -828,7 +828,10 @@ handler sees the same request on every execution.
    `service/history/workflow/update/update.go:320-352, 563-591 @ v1.32.0`). For
    example, a request with header `{trace: span}`, `request_id` `r1` and one Nexus
    callback reaches the worker with that header, that id and that callback, its
-   header names in the caller's case.
+   header names in the caller's case. A field the caller left out stays out: a
+   request without `input.args`, which a Go SDK caller sends for an update that
+   takes no arguments, reaches the worker without `args`, and a request with an
+   empty `args` reaches it with an empty one.
 2. WHEN an update-with-start admits its update, to the run it starts or to the running
    workflow, THE worker's update request SHALL be the update operation's request in
    the same way, with nothing taken from the start
@@ -860,7 +863,8 @@ that replay, reset and history readers see the update that ran.
 1. WHEN a worker accepts an update, THE `WorkflowExecutionUpdateAccepted` event's
    `accepted_request` SHALL be the request as admitted: `meta.update_id`,
    `meta.identity`, `input.name`, `input.header`, `input.args`, `request_id`,
-   `completion_callbacks` and `links`. The event also carries the update id as
+   `completion_callbacks` and `links`, with `input.header` and `input.args` absent
+   where the request had none. The event also carries the update id as
    `protocol_instance_id`, the request's message id and the sequencing event id the
    worker sent (`service/history/workflow/update/update.go:625-647`;
    `service/history/historybuilder/event_factory.go:432-448 @ v1.32.0`).
@@ -870,10 +874,14 @@ that replay, reset and history readers see the update that ran.
    admitted event has it (`service/history/workflow/update/registry.go:189-204`;
    `update.go:625-647 @ v1.32.0`).
 3. WHEN a worker accepts an update whose request the owner no longer holds, and its
-   acceptance echoes the request, THE accepted event SHALL record the echoed request
-   whole, under the update id the message names. `1.32.0` rebuilds the update from
-   that request (`TryResurrect`, `service/history/workflow/update/registry.go:238-281
-   @ v1.32.0`). An owner that holds the request records its own, not the echo.
+   acceptance echoes the request, THE accepted event SHALL record the echoed request,
+   under the update id the message names. `1.32.0` rebuilds the update from that
+   request whenever the acceptance carries one, whatever it holds (`TryResurrect`,
+   `service/history/workflow/update/registry.go:238-281 @ v1.32.0`). An owner that
+   holds the request records its own, not the echo. Where `1.32.0` keeps the echoed
+   request untouched, the recorded request's `meta.update_id` SHALL be the message's
+   protocol instance id, and an absent `meta` or `input` SHALL be rendered present;
+   the two differ only for a worker that echoes another id or leaves either out.
 4. THE accepted event's own `links` SHALL be the links of the `accepted_request`'s
    Nexus callbacks, in order, and empty where it carries no request
    (`service/history/workflow/mutable_state_impl.go:5652-5673 @ v1.32.0`).
@@ -883,7 +891,10 @@ that replay, reset and history readers see the update that ran.
    (`service/history/workflow/update/update.go:775-785`;
    `service/history/historybuilder/event_factory.go:450-463 @ v1.32.0`). For example,
    an update issued by `client-a` and completed by a response whose meta names
-   `worker-1` records `worker-1`.
+   `worker-1` records `worker-1`. THE event's `meta.update_id` SHALL be the update's
+   own id. Tokeira reads neither the response's `meta.update_id` nor whether the
+   response has a `meta`, where `1.32.0` refuses a response without a `meta` or with
+   another id (`service/history/workflow/update/validation.go:80-88 @ v1.32.0`).
 6. WHEN a reset reapplies updates, THE new run SHALL get one
    `WorkflowExecutionUpdateAdmitted` event with origin `REAPPLY` for each accepted
    event after the reset point that carries a request, holding that request, and one
@@ -894,7 +905,8 @@ that replay, reset and history readers see the update that ran.
 7. WHEN a `WorkflowExecutionUpdateAdmitted` event is buffered, THE buffered-event size
    SHALL count its request's arguments, header, callbacks and links. Accepted and
    completed events are never buffered. `1.32.0` counts the whole event
-   (`service/history/historybuilder/event_store.go:120-132, 300-341 @ v1.32.0`).
+   (`SizeInBytesOfBufferedEvents` and `bufferEvent`,
+   `service/history/historybuilder/event_store.go:150-159, 297-341 @ v1.32.0`).
 8. THE stored history SHALL hold an update's events in forms that carry the admitted
    request and the worker's identity. A history that holds the forms with only the
    update's id, name and arguments SHALL stay readable and SHALL read as it did:
@@ -902,10 +914,23 @@ that replay, reset and history readers see the update that ran.
    the admitted origin is `REAPPLY`, and the completed `meta.identity` is empty.
 9. A release that does not know the forms of criterion 8 SHALL fail to read a history
    batch that holds one, and SHALL NOT read it as other events.
-10. THE callbacks an update's request carries SHALL NOT be registered or delivered, and
-    THE `request_id` SHALL NOT be attached to the run's request ids; both belong to D5
-    with update callbacks (Requirement 7.2, 7.5;
-    `service/history/workflow/mutable_state_impl.go:3355-3372, 5605-5733 @ v1.32.0`).
+10. THE callbacks an update's request carries SHALL NOT be registered or delivered, as
+    in stock `1.32.0`, where update callbacks are off (Requirement 7.2, 7.5;
+    `service/history/workflow/mutable_state_impl.go:3355-3372 @ v1.32.0`). THE
+    `request_id` SHALL NOT be attached to the run's request ids. This differs from
+    stock `1.32.0`, which attaches a request id that is set when it writes the
+    update's admitted or accepted event, with callbacks on or off
+    (`service/history/workflow/mutable_state_impl.go:5640-5643, 5717-5721 @ v1.32.0`).
+11. WHEN a worker's acceptance carries no request for an update that no
+    `WorkflowExecutionUpdateAdmitted` event of the run carries, and the owner holds no
+    request for it, THE workflow task SHALL fail with
+    `BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE` and the not-found message, whether the
+    run does not know the update or only holds its admission. `1.32.0` cannot rebuild
+    such an update and fails the message the same way
+    (`service/history/workflow/update/registry.go:255-264`;
+    `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:418-422
+    @ v1.32.0`). An accepted event therefore lacks a request only after an admitted
+    event that has it.
 
 ## Iteration and Feedback Notes
 

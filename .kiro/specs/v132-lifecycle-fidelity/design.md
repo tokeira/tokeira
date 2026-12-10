@@ -249,7 +249,9 @@ The result has at most 4000 bytes and never splits a code point
 **A9. The worker's update request (Req 19).** One kernel value,
 `AdmittedUpdateRequest` (`crates/tokeira-kernel/src/event.rs`), is the update's
 `update.v1.Request` as admitted: update id, identity, name, header, arguments,
-`request_id`, and the callbacks and links. The edge's update translation builds it
+`request_id`, and the callbacks and links. The header and the arguments are each
+optional, so a request without `input.args` and one with an empty `args` stay two
+requests. The edge's update translation builds it
 from `UpdateWorkflowExecutionRequest` (`crates/tokeira-edge/src/translate/mod.rs`),
 which both `UpdateWorkflowExecution` and the update operation of
 `ExecuteMultiOperation` use, and passes it to the runtime's `update_workflow` and
@@ -280,18 +282,25 @@ callback header name in the caller's case. The kernel never reads inside them.
 | `WorkflowExecutionUpdateCompletedV3` | update id, the worker's `identity`, handler name, accepted event id, outcome | a worker's `Response` |
 
 - *Acceptance.* `UpdateProtocolBody::Accepted` carries `accepted_request`. The edge
-  decodes the request the worker echoes, whole, and replaces it with the registry's
-  request when the owner holds one (`workflow_service.rs`, the completion's hydration
-  step), so the echo stands in only for an update the owner no longer holds (Req 20.3).
-  The kernel writes `None` in its place when the update id is in
-  `history_admitted_updates`, the set of updates a
-  `WorkflowExecutionUpdateAdmitted` event of the run carries (Req 20.2). The handler
-  name is kept beside the request because the pending update and the completed event
-  name the handler when the request is absent.
+  decodes the request the worker echoes and replaces it with the registry's request
+  when the owner holds one (`workflow_service.rs`, the completion's hydration step),
+  so the echo stands in only for an update the owner no longer holds (Req 20.3). The
+  decoded echo takes the message's protocol instance id as its `meta.update_id`, and
+  an absent `meta` or `input` is rendered present, where `1.32.0` keeps the echo
+  untouched (`update/registry.go:262-279 @ v1.32.0`). The kernel rebuilds an update
+  it does not know whenever the acceptance carries a request, as `TryResurrect` does
+  (`update/registry.go:255-264 @ v1.32.0`). It writes `None` in the request's place
+  when the update id is in `history_admitted_updates`, the set of updates a
+  `WorkflowExecutionUpdateAdmitted` event of the run carries (Req 20.2), and refuses
+  an acceptance without a request for any other update as not found (Req 20.11), so
+  an accepted event lacks a request only after an admitted event that has it. The
+  handler name is kept beside the request because the pending update and the
+  completed event name the handler when the request is absent.
 - *Completion.* `UpdateProtocolBody::Completed` carries the response's
   `meta.identity`, which the completed event records (Req 20.5). The event's update id
-  is the update's: `1.32.0` refuses a response whose `meta.update_id` differs
-  (`update/validation.go:80-88 @ v1.32.0`).
+  is the update's own. Tokeira reads neither the response's `meta.update_id` nor
+  whether the response has a `meta`, and takes a response that names another id or
+  has no `meta`; `1.32.0` refuses both (`update/validation.go:80-88 @ v1.32.0`).
 - *Reset.* `collect_reset_reapply` (`crates/tokeira-runtime/src/lane.rs`) turns each
   accepted event that carries a request into an admitted event with origin `REAPPLY`,
   copies an admitted event, and skips an accepted event without a request (Req 20.6).
@@ -315,9 +324,14 @@ callback header name in the caller's case. The kernel never reads inside them.
   envelope keeps its version. A release without the three variants fails to decode a
   batch that holds one, with postcard's unknown-variant error (Req 20.9): a history
   written by this release cannot be read by an earlier one.
-- *Outside D6.* The request's callbacks are not registered and its `request_id` is not
-  attached to the run (Req 20.10). A request's `meta` and `input` are always rendered,
-  and `input.args` is rendered when empty.
+- *Outside D6.* The request's callbacks are not registered, as in stock `1.32.0`,
+  where update callbacks are off (`mutable_state_impl.go:3355-3372 @ v1.32.0`). Its
+  `request_id` is not attached to the run, which differs from stock `1.32.0`: that
+  attaches a request id that is set on the update's admitted and accepted events
+  (`mutable_state_impl.go:5640-5643, 5717-5721 @ v1.32.0`) (Req 20.10). A request's
+  `meta` and `input` are always rendered: `1.32.0` admits no request without them
+  (`update/validation.go:56-71 @ v1.32.0`), so only a worker's malformed echo can
+  lack them.
 
 ### Phase B — workflow pause
 
@@ -401,7 +415,7 @@ basics after the fork's synchronized read; Ledger rows.
 | `StartWorkflowResult`, `SignalWithStartResult` (runtime) | `+ first_execution_run_id: RunId`; `Rejected` also `+ start_request_id: String` | `WorkflowExecutionStartedEventAttributes.first_execution_run_id`; `WorkflowExecutionAlreadyStartedFailure` |
 | `WorkflowCommand::ContinueAsNewWithBackoff` (kernel) | `{ command: Box<WorkflowCommand>, backoff: Duration }`, wrapping `ContinueAsNew` only | `ContinueAsNewWorkflowExecutionCommandAttributes.backoff_start_interval` |
 | Update registry entry (runtime) | `+ distinct_update_count` per run | `history.maxTotalUpdates` |
-| `AdmittedUpdateRequest` (kernel) | the admitted `update.v1.Request`: `update_id`, `identity`, `update_name`, `header`, `input`, `request_id`, `completion_callbacks` and `links`, the last two as encoded messages | `update.v1.Request` |
+| `AdmittedUpdateRequest` (kernel) | the admitted `update.v1.Request`: `update_id`, `identity`, `update_name`, `header` and `input` (each optional), `request_id`, `completion_callbacks` and `links`, the last two as encoded messages | `update.v1.Request` |
 | `UpdateRegistryEntry` (runtime) | holds `request: AdmittedUpdateRequest`, which is also what the registry hands out for delivery | `update/update.go:320-352` |
 | `UpdateWorkflowExecutionRequest` (edge DTO) | `+ header`, `+ identity`, `+ completion_callbacks`, `+ links`, shared by the update operation of `ExecuteMultiOperationRequest` | `update.v1.Request` |
 | `HistoryEventKind` (kernel) | `+ WorkflowExecutionUpdateAcceptedV2`, `+ WorkflowExecutionUpdateAdmittedV2`, `+ WorkflowExecutionUpdateCompletedV3`, appended; the earlier update variants are read and not written | `historybuilder/event_factory.go:432-474` |
@@ -647,7 +661,8 @@ to start; with nothing refused, a run starts.
 
 ### Property 23: The worker's update request is the request history records
 
-*For any* update request (header, identity, `request_id`, callbacks and links) sent by
+*For any* update request (header; no arguments, empty arguments or payloads with
+metadata; identity, `request_id`, callbacks and links) sent by
 `UpdateWorkflowExecution` or as the update operation of an update-with-start that
 starts a run or applies the update to the running workflow, the update request the
 worker receives is that request, and it equals the request an SDK rebuilds from
@@ -665,14 +680,17 @@ writes an accepted event carrying the request, or none when an admitted event of
 run carries the update, and a completion writes a completed event carrying the
 worker's identity. *For any* base history, a reset reapplies each accepted event that
 carries a request, and each admitted event, as an admitted event with that request,
-and nothing for an accepted event without one.
+and nothing for an accepted event without one. An acceptance without a request, for
+an update no admitted event carries, is refused as not found.
 
-**Validates: Requirements 20.1, 20.2, 20.5, 20.6**
+**Validates: Requirements 20.1, 20.2, 20.5, 20.6, 20.11**
 
 ### Property 25: Update event forms
 
 The three variants that carry the request and the worker's identity round-trip
-through the history codec. A batch written with the earlier variants, kept as literal
+through the history codec, and a batch of them, kept as literal bytes, pins each
+variant's position and the order of the request's fields. A batch written with the
+earlier variants, kept as literal
 bytes, decodes to the events it was written as and re-encodes to the same bytes, and
 each earlier variant renders the history it rendered: the update's id, name and
 arguments, origin `REAPPLY`, an empty completed identity.
@@ -746,4 +764,5 @@ The update events of A10 change the stored history. A release with them reads ev
 history an earlier release wrote. An earlier release cannot read a history batch that
 holds one of them and fails with a decode error, so a deployment that has run this
 release cannot go back to an earlier one for runs that accepted, completed or
-reapplied an update since.
+reapplied an update since. The same holds during a rolling upgrade: a node still on
+the earlier release fails to load a run whose history holds one of them.

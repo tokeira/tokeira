@@ -239,8 +239,20 @@ proptest! {
         request_id in "[a-z]{0,12}",
         callback_urls in proptest::collection::vec("[A-Za-z]{1,12}", 0..3),
         link_ids in proptest::collection::vec("[a-z]{1,8}", 0..3),
+        // No arguments field, an empty one, or payloads: three different
+        // requests on the wire. Payload metadata is generated as text, which
+        // is how a stored payload keeps it.
+        args in proptest::option::of(proptest::collection::vec(
+            (proptest::collection::vec(any::<u8>(), 0..8), proptest::collection::btree_map("[a-z]{1,6}", "[ -~]{0,8}", 0..3)),
+            0..3,
+        )),
         event_id in 1i64..1_000,
     ) {
+        let args = args.map(|payloads| proto_common::Payloads {
+            payloads: payloads.into_iter().map(|(data, metadata)| proto_common::Payload {
+                data, metadata: metadata.into_iter().map(|(key, value)| (key, value.into_bytes())).collect(), ..Default::default()
+            }).collect(),
+        });
         let header = fields.map(|fields| proto_common::Header {
             fields: fields.into_iter().map(|(key, data)| (key, proto_common::Payload { data, ..Default::default() })).collect(),
         });
@@ -265,7 +277,7 @@ proptest! {
             // A request with callbacks needs a request id to be admitted.
             request_id: format!("r{request_id}"), completion_callbacks, links,
             meta: Some(update::Meta { update_id: "update".into(), identity: identity.clone() }),
-            input: Some(update::Input { header, name: "handler".into(), args: Some(proto_common::Payloads::default()) }),
+            input: Some(update::Input { header, name: "handler".into(), args }),
         };
         let edge = update_request_to_edge(workflowservice::UpdateWorkflowExecutionRequest {
             namespace: "default".into(), workflow_execution: Some(proto_common::WorkflowExecution { workflow_id: "workflow".into(), run_id: String::new() }),

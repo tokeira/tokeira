@@ -1813,7 +1813,7 @@ proptest! {
             completion_callbacks: Vec::new(),
             links: Vec::new(),
             update_name: update_name.clone(),
-            input: input.clone(),
+            input: Some(input.clone()),
             header: None,
             identity: None,
             wait_policy,

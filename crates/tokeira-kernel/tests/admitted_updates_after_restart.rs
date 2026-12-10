@@ -637,7 +637,7 @@ fn request_strategy() -> impl Strategy<Value = AdmittedUpdateRequest> {
                         Payload::new(value.into_bytes()),
                     )]))
                 }),
-                input: payloads("update"),
+                input: Some(payloads("update")),
                 request_id,
                 completion_callbacks,
                 links,
@@ -723,6 +723,75 @@ proptest! {
         );
         prop_assert!(transition.next_state.history_admitted_updates.is_empty());
     }
+}
+
+/// An acceptance that carries no request is recorded only for an update an
+/// admitted event of the run carries. For an update the run only admitted
+/// durably, or does not know, it is refused as not found, since no event
+/// would hold the request; with a request, an unknown update is rebuilt
+/// whatever the request holds (`update/registry.go:255-264`;
+/// `respondworkflowtaskcompleted/workflow_task_completed_handler.go:418-422 @
+/// v1.32.0`).
+#[test]
+fn an_acceptance_without_a_request_needs_an_admitted_event() {
+    let id = BTreeSet::from(["update".to_string()]);
+    let none = BTreeSet::new();
+    let accept = |held: &BTreeSet<String>,
+                  reapplied: &BTreeSet<String>,
+                  accepted_request: Option<AdmittedUpdateRequest>| {
+        let state = with_task(
+            with_updates(open_state(), held, reapplied, 0),
+            WorkflowTaskType::Normal,
+            true,
+        );
+        BasicKernel
+            .apply(
+                LoadedRun::Existing(state.clone()),
+                completion(
+                    &state,
+                    vec![message(
+                        0,
+                        UpdateProtocolBody::Accepted {
+                            update_id: "update".into(),
+                            accepted_request,
+                            sequencing_event_id: 1,
+                        },
+                    )],
+                    vec!["update".into()],
+                    usize::MAX,
+                ),
+            )
+            .map(|transition| {
+                transition
+                    .history_events
+                    .into_iter()
+                    .find_map(|event| match event.kind {
+                        HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+                            accepted_request,
+                            ..
+                        } => Some(accepted_request),
+                        _ => None,
+                    })
+                    .expect("the acceptance writes its event")
+            })
+    };
+    let not_found = |result: Result<Option<AdmittedUpdateRequest>, Reject>| {
+        matches!(
+            result,
+            Err(Reject::BadUpdateMessage { not_found: true, ref message })
+                if message.starts_with("update update wasn't found on the server.")
+        )
+    };
+
+    assert!(not_found(accept(&id, &none, None)));
+    assert!(not_found(accept(&none, &none, None)));
+    assert_eq!(accept(&none, &id, None), Ok(None));
+    // A request with no handler name is still a request.
+    let unnamed = AdmittedUpdateRequest::default();
+    assert_eq!(
+        accept(&none, &none, Some(unnamed.clone())),
+        Ok(Some(unnamed))
+    );
 }
 
 /// A speculative workflow task a worker has started stays for its completion,

@@ -115,14 +115,15 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       the forms every writer uses; the earlier update variants are read only. The
       acceptance command carries the request and the completion the worker's
       identity; the kernel writes no request for an update an admitted event
-      carries; a reset reapplies requests whole; the serializer renders the request,
+      carries and refuses an acceptance without a request for any other update; a
+      reset reapplies requests whole; the serializer renders the request,
       the accepted event's links and the completed meta; the buffered size counts
       the admitted request.
-    - _Requirements: 20.1–20.10_
+    - _Requirements: 20.1–20.11_
   - [x] 1.24 Property tests: Property 24, Property 25
     - Tags: `… Property 24: update events record what v1.32.0 records`,
       `… Property 25: update event forms`
-    - _Requirements: 20.1, 20.2, 20.5, 20.6, 20.8_
+    - _Requirements: 20.1, 20.2, 20.5, 20.6, 20.8, 20.11_
 
 - [x] 2. Phase B — workflow pause gate and validation order
   - [x] 2.1 Gate and validation order
@@ -472,7 +473,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   `crates/tokeira-runtime/tests/runtime_update.rs` and 128 cases in
   `crates/tokeira-edge/src/grpc/fidelity_properties.rs`, where the request the worker
   receives is compared with the accepted event's, a worker's echo and the admitted
-  event's. Example tests pair each
+  event's, over requests with no arguments, empty arguments and payloads with
+  metadata. Example tests pair each
   refusal with the next over the start paths, the pinned version's refusal included,
   answer a closed run that accepted and never completed the update, check over gRPC
   the `StartDeduped` status and the start's checks answered ahead of it, and decode
@@ -491,8 +493,12 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   Property 24 runs 256 cases in
   `crates/tokeira-kernel/tests/admitted_updates_after_restart.rs` and 256 over reset
   reapply in `crates/tokeira-runtime/src/lane/tests/reset_reapply_updates.rs`.
-  Property 25 is the literal-bytes fixture in
-  `crates/tokeira-storage/src/dsql/codec.rs` and the rendering test in
+  An example test beside Property 24 in the kernel refuses an acceptance without a
+  request for an update no admitted event carries (Requirement 20.11;
+  `service/history/workflow/update/registry.go:255-264 @ v1.32.0`).
+  Property 25 is the two literal-bytes fixtures in
+  `crates/tokeira-storage/src/dsql/codec.rs`, one of the earlier forms and one of
+  the three that carry the request, and the rendering test in
   `crates/tokeira-edge/src/translate/history_serializer.rs`. A unit test in
   `crates/tokeira-kernel/src/payload_size.rs` covers the buffered size.
 - Requirement 6.5 and A5 cite `isNilPayload` at its `v1.32.0` lines

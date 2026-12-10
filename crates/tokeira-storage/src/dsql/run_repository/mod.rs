@@ -92,6 +92,8 @@ mod bulk_write_tests;
 mod commit;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod contract_tests;
+#[cfg(test)]
+mod control_permit_tests;
 mod delete;
 mod derived_record;
 #[cfg(all(test, feature = "dsql-integration"))]

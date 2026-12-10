@@ -1,0 +1,5 @@
+kind: fixed
+body: A placement controller whose routing-generation advance or budget allocation lost a race no longer stalls waiting for a second control connection; it reads the current value on the connection it holds.
+time: 2026-12-10T00:00:00+00:00
+custom:
+    Slice: 8d8c32d5-3f06-46a2-8684-060b4e396659

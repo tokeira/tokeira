@@ -42,8 +42,11 @@ This spec makes six changes:
    accepted, so existing files load, but each is ignored with a warning.
 2. **The limits are learned.**
    - One ledger books every connection the fleet opens, and counts the connections each node holds.
-   - The ledger starts from DSQL's published quotas and keeps a tenth of each in reserve. That tenth covers
-     connections the ledger does not book, such as those `tkr schema` opens, and the ledger's own error.
+   - The ledger reads the cluster's connection quota from AWS Service Quotas, so a raised quota is used
+     without anyone repeating it. The rate and the burst cannot be changed, so it takes DSQL's published
+     values.
+   - It keeps a tenth of each in reserve. That tenth covers connections the ledger does not book, such as
+     those `tkr schema` opens, and the ledger's own error.
    - When DSQL refuses connections, the ledger lowers what it admits, and it climbs back once DSQL stops
      refusing.
 3. **Each node holds a healthy share, and demand moves it.**
@@ -68,7 +71,11 @@ tenth held in reserve.
 
 **Authority.** The quotas are those on the
 [Aurora DSQL quotas page](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/CHAP_quotas.html). The
-billing model is that on the [pricing page](https://aws.amazon.com/rds/aurora/dsql/pricing/). No Temporal
+billing model is that on the [pricing page](https://aws.amazon.com/rds/aurora/dsql/pricing/). A cluster's
+applied connection quota is read through
+[`GetServiceQuota`](https://docs.aws.amazon.com/servicequotas/2019-06-24/apireference/API_GetServiceQuota.html),
+and the permission it needs is in the
+[Service Authorization Reference](https://docs.aws.amazon.com/service-authorization/latest/reference/list_servicequotas.html). No Temporal
 behaviour is involved: connection management is Tokeira's own.
 
 **Siblings.** This spec changes requirements in [dsql-reservoir-redesign](../dsql-reservoir-redesign/requirements.md),
@@ -81,8 +88,9 @@ changes. Its validation runs wait on this spec, because a fixed pool decides whe
 
 - **Engine**: a `tokeirad` node or an embedded engine that stores on DSQL.
 - **Fleet**: every engine process that uses one DSQL cluster.
-- **Cluster connection limit**: the most connections a DSQL cluster holds at once. It is 10,000 by default
-  and can be raised through a quota increase. DSQL refuses a connection past it with SQLSTATE `53300`.
+- **Cluster connection limit**: the most connections a DSQL cluster holds at once. It is 10,000 by default.
+  A quota increase can raise it for every cluster of an account in a Region, or for one cluster. DSQL refuses
+  a connection past it with SQLSTATE `53300`.
 - **Cluster connection rate**: how fast new connections may open on a cluster: 100 a second, with a burst of
   1,000. It cannot be changed. DSQL refuses a connection over it with SQLSTATE `53400`.
 - **Reserve**: the tenth of each quota that the engine leaves unused.
@@ -126,6 +134,8 @@ changes. Its validation runs wait on this spec, because a fixed pool decides whe
   that exist today are accepted and ignored with a warning.
 - The ledger books every connection the fleet opens, at a learned rate and burst, and keeps the fleet within a
   learned ceiling. No node has a rate of its own.
+- The ceiling starts from the cluster's connection quota as AWS reports it, so a raised quota takes effect
+  without a restart or a setting.
 - A sole owner holds about 9,000 connections. Each node of a fleet of N holds at least about 9,000 / N, and a
   busy node holds more when the fleet has connections to spare.
 - Only a node's own process limits, measured as it runs, hold it below its fair share, and then it says so.
@@ -167,12 +177,18 @@ Each anchor is at `main` as of this spec.
 | The embedded envelope | `crates/tokeira-config/src/embedded.rs:18–25` | 8 connections (at most 16), 2 creations in flight (at most 4), 8 a second (at most 16), burst 2 (at most 4) |
 | The sole-owner claim | `crates/tokeira-engine/src/node_claim.rs` | a `tokeirad` without a controller takes `tokeirad-owner`; the embedded engine takes `embedded-owner` |
 | Connections outside the engine | `apps/tkr/src/commands/schema.rs` | `tkr schema setup` and `status` open an admin connection directly, outside the limiter |
+| The cluster's connection quota | `GetServiceQuota`, service code `dsql`, quota code `L-AA07A0EE` ("Connections per cluster") | 10,000 by default, adjustable. Read without a cluster, it returns the value applied to the account in its Region, for every cluster there. Read with a cluster's ARN, it returns that cluster's own value, or `NoSuchResourceException` when the cluster has none. The engine does not read it |
+| Reading the quota | Service Authorization Reference, Service Quotas; the `aws-sdk-servicequotas` crate | needs `servicequotas:GetServiceQuota` (access level Read) on the quota's ARN; the workspace does not use the crate |
+| DSQL's own API | `GetCluster`, `aws-sdk-dsql` | reports no connection limit |
 
 The quotas page gives these limits:
 
 - a cluster holds at most 10,000 connections by default, and that limit can be raised;
 - connections open at up to 100 a second with a burst of 1,000, and neither can be raised;
 - a connection lasts at most 60 minutes, and a transaction at most 5 minutes.
+
+Service Quotas lists four quotas for DSQL: connections per cluster, cluster size, single-Region clusters and
+multi-Region clusters. The rate and the burst are not among them, because they cannot be changed.
 
 The load rig ran `main` with the start-admission change, on 16 Graviton cores, against a fresh cluster:
 
@@ -183,8 +199,8 @@ The load rig ran `main` with the start-admission change, on 16 Graviton cores, a
 
 ## Contract Policy
 
-The only contract surfaces are the settings operators can set today and the controller's directive. Each
-loses its effect; none is refused.
+The contract surfaces are the settings operators can set today, the controller's directive, and one new
+permission. Each setting loses its effect; none is refused.
 
 | Surface | Today | Target | On invalid input | Side effect |
 | --- | --- | --- | --- | --- |
@@ -192,15 +208,16 @@ loses its effect; none is refused.
 | Controller `dsql_connection_rate_budget`, `dsql_connection_capacity_budget` | Divided evenly among nodes | Accepted and ignored with one warning each (Requirement 1.3) | Never refused | The controller stops budgeting connections |
 | Embedded `limits`: `max_connections`, `concurrent_connection_creations`, `connection_rate_per_second`, `connection_burst` | The embedded engine's envelope | Accepted and ignored with one warning each (Requirement 1.4) | Never refused | None |
 | `ConnectionBudgetDirective` (controller to node, internal) | Caps a node's target | No longer sent; a node ignores one it receives (Requirement 1.5) | None | The ledger's count decides what each node holds |
+| The engine's permission `servicequotas:GetServiceQuota` | Not needed | Granted by Tokeira platform definitions (Requirement 2.6) | Without it, the engine uses 10,000 and warns (Requirements 2.2, 2.4) | None |
 
 Sibling requirements this spec replaces:
 
 | Spec | Requirement | Replaced by |
 | --- | --- | --- |
-| dsql-reservoir-redesign | 7.3: admit 1,000 at once and 100 a second | 2.5 |
+| dsql-reservoir-redesign | 7.3: admit 1,000 at once and 100 a second | 2.10 |
 | dsql-reservoir-redesign | 7.8–7.10: the fallback limiter and its 10 a second | 6 |
 | dsql-reservoir-redesign | 8.2: cap the target at the directive's share | 3 |
-| dsql-reservoir-redesign | 8.4: a per-node backoff on `53300` | 2.3, 7 |
+| dsql-reservoir-redesign | 8.4: a per-node backoff on `53300` | 2.8, 7 |
 | dsql-reservoir-redesign | 8.5: without a controller, a node holds its configured target | 3 |
 | dsql-reservoir-redesign | 9.1, 9.2, 9.6, 9.7: the fixed class split, recomputed from the target, at least five | 12 |
 | dsql-reservoir-redesign | 11.1: `target_ready` = 50, `lifetime_jitter` up to 4 minutes and `inflight_limit` = 8 | 3, 5.8, 9 |
@@ -235,24 +252,35 @@ so that no setting of mine can leave it short of connections or take it past DSQ
 
 ### Requirement 2: The cluster's limits are learned
 
-**User Story:** As an operator, I want the engine to learn how many connections the cluster holds and how fast
-it opens them, so that the fleet uses what the cluster gives it without my declaring anything.
+**User Story:** As an operator, I want the engine to read how many connections the cluster allows and learn
+how fast it opens them, so that the fleet uses what the cluster gives it without my declaring anything.
 
 #### Acceptance Criteria
 
-1. THE Ledger SHALL take the cluster connection limit from the cluster's applied quota where the engine can
-   read it, and otherwise from DSQL's published default of 10,000.
-2. THE Ledger SHALL start the fleet ceiling at nine tenths of the cluster connection limit.
-3. WHEN DSQL refuses a connection with SQLSTATE `53300` while the fleet holds fewer connections than the fleet
+1. THE Ledger SHALL take the cluster connection limit from Service Quotas: the value applied to the engine's
+   own cluster where one is set, and otherwise the value applied to the cluster's account in its Region.
+2. IF the Ledger has never read the cluster connection limit, THEN THE Ledger SHALL use DSQL's published
+   default of 10,000 until a read succeeds.
+3. IF a read of the cluster connection limit fails after an earlier read succeeded, THEN THE Ledger SHALL keep
+   the limit it last read.
+4. IF a read of the cluster connection limit fails, THEN THE Engine SHALL log one warning that names the
+   reason, and SHALL NOT log another until a read succeeds.
+5. THE Ledger SHALL read the cluster connection limit again at an interval fixed in code, so that a raised
+   quota takes effect without a restart.
+6. WHERE a Tokeira platform definition runs the engine, THE platform definition SHALL grant the engine
+   `servicequotas:GetServiceQuota` on the DSQL connection quota.
+7. THE Ledger SHALL start the fleet ceiling at nine tenths of the cluster connection limit.
+8. WHEN DSQL refuses a connection with SQLSTATE `53300` while the fleet holds fewer connections than the fleet
    ceiling, THE Ledger SHALL lower the fleet ceiling to the connections the fleet held when it was refused.
-4. WHILE DSQL has refused no connection with SQLSTATE `53300` for a recovery period fixed in code, THE Ledger
-   SHALL raise a lowered fleet ceiling step by step towards nine tenths of the cluster connection limit.
-5. THE Ledger SHALL start the learned rate and the learned burst at nine tenths of the cluster connection rate
-   and its burst, and SHALL NOT raise either above those values.
-6. WHEN DSQL refuses a connection with SQLSTATE `53400`, THE Ledger SHALL lower the learned rate and the
-   learned burst.
-7. WHILE DSQL has refused no connection with SQLSTATE `53400` for a recovery period fixed in code, THE Ledger
-   SHALL raise the learned rate and the learned burst step by step towards their starting values.
+9. WHILE DSQL has refused no connection with SQLSTATE `53300` for a recovery period fixed in code, THE Ledger
+   SHALL raise a fleet ceiling that is below nine tenths of the cluster connection limit step by step
+   towards it.
+10. THE Ledger SHALL start the learned rate and the learned burst at nine tenths of the cluster connection
+    rate and its burst, and SHALL NOT raise either above those values.
+11. WHEN DSQL refuses a connection with SQLSTATE `53400`, THE Ledger SHALL lower the learned rate and the
+    learned burst.
+12. WHILE DSQL has refused no connection with SQLSTATE `53400` for a recovery period fixed in code, THE
+    Ledger SHALL raise the learned rate and the learned burst step by step towards their starting values.
 
 ### Requirement 3: Each node holds a healthy share, and demand moves it
 
@@ -458,8 +486,10 @@ so that I can tell a healthy fleet from one held short or stalled by refusals.
    `memory`, as a label of the held-connections gauge.
 3. THE Engine SHALL export, as gauges, the cluster connection limit the Ledger uses, the fleet ceiling, the
    connections the fleet holds, the learned rate and the learned burst.
-4. THE Engine SHALL count admissions by priority, refusals by SQLSTATE, pauses and probes, as metrics.
-5. WHEN the fleet ceiling, the learned rate or a node's fair share changes, THE Engine SHALL log one line that
+4. THE Engine SHALL export where the cluster connection limit came from, `cluster`, `account` or `default`, as
+   a label of its gauge.
+5. THE Engine SHALL count admissions by priority, refusals by SQLSTATE, pauses and probes, as metrics.
+6. WHEN the fleet ceiling, the learned rate or a node's fair share changes, THE Engine SHALL log one line that
    names the new value and what changed it.
 
 ## Notes
@@ -469,9 +499,15 @@ so that I can tell a healthy fleet from one held short or stalled by refusals.
   adds up across nodes: a hundred nodes at 10 a second can ask for 1,000 a second. While the ledger is out
   of reach, each node keeps to its fair share of the learned rate, and the fair shares add up to the whole.
   A fair share cannot borrow what other nodes are not using, so refills are slower while the ledger is away.
-- **Why learn rather than configure.** A setting is a guess made before the engine runs. DSQL's refusals say
-  what the cluster will take now, including connections the ledger cannot see. Learning from them lets the
-  fleet use the whole of a raised quota, and lets it back away when something else uses the cluster.
+- **Why read and learn rather than configure.** A setting is a guess made before the engine runs, and a
+  connection setting would only repeat what AWS already records. The applied quota says what the cluster
+  allows, so the engine reads it, and a raised quota is used within one read interval. DSQL's refusals say
+  what the cluster will take now, including connections the ledger cannot see, so the ledger also learns from
+  them and backs away when something else uses the cluster. The rate and the burst cannot be raised, so only
+  refusals move them, and never above DSQL's published values.
+- **A new dependency.** Reading the quota needs the AWS SDK's Service Quotas client, the
+  `aws-sdk-servicequotas` crate, which the workspace does not use yet; DSQL's own API reports no connection
+  limit. Adding the crate is an architectural change that needs approval with these requirements.
 - **Why a tenth is held back.** Some connections to the cluster are never booked from the ledger:
   - `tkr schema setup` and `tkr schema status` each open an admin connection of their own;
   - a second embedded engine started against the same cluster connects to check the `embedded-owner` claim
@@ -503,7 +539,6 @@ so that I can tell a healthy fleet from one held short or stalled by refusals.
   Recovery reads through the `read` class, so this spec's larger share should shorten it. The validation
   runs measure it again. If it stays slow, it is a separate defect.
 - **Open questions**, each a short test on a throwaway cluster before the design settles:
-  - Can the engine read a cluster's applied connection quota, and with what permission?
   - Does a refused connection cost a token from the cluster's rate? Does a connection refused for the count
     (`53300`)?
   - How large is the burst DSQL actually allows? One earlier measurement accepted about 2,100 connections at

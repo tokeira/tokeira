@@ -6220,19 +6220,30 @@ fn apply_workflow_command(
             // out (TestContinueAsNewRunExecutionTimeout).
             let workflow_execution_timeout = builder.state.workflow_execution_timeout;
             // A CaN successor may not target a queue reserved for a per-namespace
-            // system worker — v1.32.0 fails the WFT with
-            // BAD_CONTINUE_AS_NEW_ATTRIBUTES (`NormalizeAndValidateUserDefined`,
+            // system worker, unless the run's own queue is reserved too: v1.32.0
+            // passes the run's queue as the parent, and a reserved parent may name
+            // a reserved target (`NormalizeAndValidateUserDefined`,
             // service/history/api/command_attr_validator.go:418-421;
             // `CheckInternalPerNsTaskQueueAllowed`,
             // common/primitives/task_queues.go:57-72 @ v1.32.0;
-            // TestContinueAsNewWithInternalTaskQueue_Blocked). v1.32.0 allows it
-            // when the run's own queue is reserved too; no caller can start a run
-            // there, so Tokeira has no such run to exempt.
-            if is_internal_per_ns_task_queue(&task_queue.0) {
+            // TestContinueAsNewWithInternalTaskQueue_Blocked). Without the
+            // exemption a run on a reserved queue, which inherits that queue when
+            // the command names none, could never continue. The refusal fails the
+            // WFT with BAD_CONTINUE_AS_NEW_ATTRIBUTES and v1.32.0's text, which
+            // prints the task queue as protobuf text.
+            if is_internal_per_ns_task_queue(&task_queue.0)
+                && !is_internal_per_ns_task_queue(&builder.state.task_queue.0)
+            {
                 return Err(Reject::InvalidCommandAttributes {
                     cause: WorkflowTaskFailedCause::BadContinueAsNewAttributes,
                     message: Some(format!(
-                        "unable to schedule workflow on the internal per-namespace task queue: {}",
+                        "error validating ContinueAsNewWorkflowExecutionCommand TaskQueue: {}. \
+                         WorkflowType={} TaskQueue=name:\"{}\" kind:TASK_QUEUE_KIND_NORMAL",
+                        internal_per_ns_task_queue_refusal(
+                            &task_queue.0,
+                            &builder.state.task_queue.0
+                        ),
+                        workflow_type.0,
                         task_queue.0
                     )),
                 });
@@ -6482,20 +6493,32 @@ fn apply_workflow_command(
                 task_queue
             };
             // A child may not target a queue reserved for a per-namespace system
-            // worker — v1.32.0 fails the WFT with
-            // BAD_START_CHILD_EXECUTION_ATTRIBUTES (`NormalizeAndValidateUserDefined`,
-            // service/history/api/command_attr_validator.go:543;
+            // worker, unless the parent's own queue is reserved too: v1.32.0 passes
+            // the parent's queue, and a reserved parent may name a reserved target
+            // (`NormalizeAndValidateUserDefined`,
+            // service/history/api/command_attr_validator.go:543-546;
             // `CheckInternalPerNsTaskQueueAllowed`,
             // common/primitives/task_queues.go:57-72 @ v1.32.0;
-            // TestStartChildWorkflowWithInternalTaskQueue_Blocked). v1.32.0 allows
-            // it when the parent's own queue is reserved too; no caller can start
-            // a run there, so Tokeira has no such parent to exempt.
-            if is_internal_per_ns_task_queue(&task_queue.0) {
+            // TestStartChildWorkflowWithInternalTaskQueue_Blocked). Without the
+            // exemption a parent on a reserved queue could start no child that
+            // inherits its queue. The refusal fails the WFT with
+            // BAD_START_CHILD_EXECUTION_ATTRIBUTES and v1.32.0's text.
+            if is_internal_per_ns_task_queue(&task_queue.0)
+                && !is_internal_per_ns_task_queue(&builder.state.task_queue.0)
+            {
                 return Err(Reject::InvalidCommandAttributes {
                     cause: WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
                     message: Some(format!(
-                        "unable to schedule child workflow on the internal per-namespace task \
-                         queue: {}",
+                        "invalid TaskQueue on StartChildWorkflowExecutionCommand: {}. \
+                         WorkflowId={} WorkflowType={} Namespace={} TaskQueue=name:\"{}\" \
+                         kind:TASK_QUEUE_KIND_NORMAL",
+                        internal_per_ns_task_queue_refusal(
+                            &task_queue.0,
+                            &builder.state.task_queue.0
+                        ),
+                        child_workflow_id.0,
+                        workflow_type.0,
+                        namespace.as_deref().unwrap_or_default(),
                         task_queue.0
                     )),
                 });
@@ -7315,7 +7338,9 @@ fn apply_workflow_command(
 /// v1.32.0`). A later start that reuses the id is then answered from this run
 /// (`service/history/api/startworkflow/api.go:338-359 @ v1.32.0`). An event
 /// replayed onto a rebuilt state records the same entry, so a run reports the
-/// same ids however its state was built.
+/// same ids however its state was built. The stored accepted and admitted forms
+/// that hold only an update's id, name and arguments carry no request id, so a
+/// state rebuilt from them has no entry for those updates.
 fn attach_update_request_id(
     state: &mut WorkflowState,
     request: &AdmittedUpdateRequest,
@@ -7465,6 +7490,17 @@ const INTERNAL_PER_NS_TASK_QUEUE_PREFIX: &str = "temporal-sys-per-ns-";
 /// (`WorkerControllerPerNSWorkerTaskQueue`, common/primitives/task_queues.go:15
 /// @ v1.32.0).
 const WORKER_CONTROLLER_PER_NS_TASK_QUEUE: &str = "temporal-sys-worker-controller-per-ns-tq";
+
+/// The text v1.32.0 gives a reserved `target` queue named from a `parent` queue
+/// that is not reserved (`CheckInternalPerNsTaskQueueAllowed`,
+/// common/primitives/task_queues.go:63-69 @ v1.32.0). A run always has a queue,
+/// so the parent is always named.
+fn internal_per_ns_task_queue_refusal(target: &str, parent: &str) -> String {
+    format!(
+        "cannot use internal per-namespace task queue:{target} (in parent component task queue: \
+         {parent})"
+    )
+}
 
 /// Whether `task_queue` is reserved for a per-namespace system worker, which a
 /// caller's start, schedule action, child workflow or continue-as-new may not

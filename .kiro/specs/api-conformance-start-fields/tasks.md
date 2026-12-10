@@ -121,7 +121,7 @@ Implement full external start field handling across `StartWorkflowExecution` and
   _Requirements: 6.2, 6.3._
 - [x] An over-long workflow ID answers its length and the limit on Start, update-with-start's start and signal-with-start. DONE 2026-12-10: the length cases of `crates/tokeira-edge/src/grpc/request_validation_tests.rs`.
   _Requirements: 6.3._
-- [x] Every `temporal-sys-per-ns-` name and `temporal-sys-worker-controller-per-ns-tq` are reserved, on starts, schedule actions, and continue-as-new and child workflow commands. DONE 2026-12-10: the reserved-queue cases of `request_validation_tests.rs`, `an_action_on_a_reserved_per_namespace_queue_is_refused`, `a_child_or_continue_as_new_on_a_reserved_per_namespace_queue_fails_the_task`.
+- [x] Every `temporal-sys-per-ns-` name and `temporal-sys-worker-controller-per-ns-tq` are reserved, on starts, schedule actions, and continue-as-new and child workflow commands from a run whose own queue is not reserved. DONE 2026-12-10: the reserved-queue cases of `request_validation_tests.rs`, `an_action_on_a_reserved_per_namespace_queue_is_refused`, `a_child_or_continue_as_new_on_a_reserved_per_namespace_queue_fails_the_task`, `a_run_on_a_reserved_queue_may_continue_and_start_a_child_on_one`.
   _Requirements: 6.5._
-- [x] `NexusOperation` and `Activity` links are accepted and recorded. DONE 2026-12-10: `nexus_operation_and_activity_links_are_accepted_when_their_fields_are_set`, `nexus_operation_and_activity_links_are_carried_on_the_start`.
+- [x] `NexusOperation` and `Activity` links are accepted and recorded. DONE 2026-12-10: `nexus_operation_and_activity_links_are_accepted_when_their_fields_are_set`, `nexus_operation_and_activity_links_are_carried_on_the_start`, `nexus_operation_and_activity_links_are_recorded_on_history_events`.
   _Requirements: 6.10._

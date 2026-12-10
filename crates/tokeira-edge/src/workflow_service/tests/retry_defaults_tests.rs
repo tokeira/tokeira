@@ -83,7 +83,7 @@ async fn fixture() -> (
         PollerRegistry::default(),
         crate::PendingQueryStore::default(),
         InMemoryBroker::default(),
-        LongPollGate::new(LongPollConfig::default()),
+        LongPollGate::new(None),
         Arc::new(LocalOnlyRouter),
     );
     (service, runtime, clock)

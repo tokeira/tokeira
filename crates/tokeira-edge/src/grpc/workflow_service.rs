@@ -4296,7 +4296,7 @@ mod tests {
         grpc::operator_service::OperatorServiceGrpc,
         history_wait::{HistoryNotifyingRepository, HistoryWaitRegistry},
         interceptors::{EdgeInterceptors, PolicyAuthenticator},
-        long_poll::{LongPollConfig, LongPollGate},
+        long_poll::LongPollGate,
         namespace_cache::{InMemoryNamespaceCache, NamespaceCache, ResolvedNamespace},
         operator_service::{InMemoryOperatorApi, NamespaceDeletionApi, OperatorService},
         poller_registry::PollerRegistry,
@@ -5251,7 +5251,7 @@ mod tests {
             crate::PendingQueryStore::default(),
             tokeira_runtime::BufferedQueryRegistry::default(),
             broker.clone(),
-            LongPollGate::new(LongPollConfig::default()),
+            LongPollGate::new(None),
             Arc::new(LocalOnlyRouter),
             HistoryWaitRegistry::default(),
         );
@@ -5279,7 +5279,7 @@ mod tests {
             crate::PendingQueryStore::default(),
             tokeira_runtime::BufferedQueryRegistry::default(),
             broker.clone(),
-            LongPollGate::new(LongPollConfig::default()),
+            LongPollGate::new(None),
             Arc::new(LocalOnlyRouter),
             HistoryWaitRegistry::default(),
         );
@@ -5349,7 +5349,7 @@ mod tests {
             PollerRegistry::default(),
             crate::PendingQueryStore::default(),
             tokeira_runtime::InMemoryBroker::default(),
-            LongPollGate::new(LongPollConfig::default()),
+            LongPollGate::new(None),
             Arc::new(LocalOnlyRouter),
         );
         WorkflowServiceGrpc::new(service)
@@ -6021,7 +6021,7 @@ mod tests {
                 tokeira_runtime::BufferedQueryRegistry::default(),
                 broker.clone(),
                 tokeira_runtime::NexusTaskBroker::default(),
-                LongPollGate::new(LongPollConfig::default()),
+                LongPollGate::new(None),
                 Arc::new(LocalOnlyRouter),
                 HistoryWaitRegistry::default(),
                 WorkerRegistry::default(),
@@ -6066,7 +6066,7 @@ mod tests {
                 tokeira_runtime::BufferedQueryRegistry::default(),
                 tokeira_runtime::InMemoryBroker::default(),
                 tokeira_runtime::NexusTaskBroker::default(),
-                LongPollGate::new(LongPollConfig::default()),
+                LongPollGate::new(None),
                 Arc::new(LocalOnlyRouter),
                 HistoryWaitRegistry::default(),
                 WorkerRegistry::default(),
@@ -6137,7 +6137,7 @@ mod tests {
                 tokeira_runtime::BufferedQueryRegistry::default(),
                 tokeira_runtime::InMemoryBroker::default(),
                 tokeira_runtime::NexusTaskBroker::default(),
-                LongPollGate::new(LongPollConfig::default()),
+                LongPollGate::new(None),
                 Arc::new(LocalOnlyRouter),
                 HistoryWaitRegistry::default(),
                 WorkerRegistry::default(),
@@ -6530,7 +6530,7 @@ mod tests {
                 tokeira_runtime::BufferedQueryRegistry::default(),
                 broker,
                 nexus_broker.clone(),
-                LongPollGate::new(LongPollConfig::default()),
+                LongPollGate::new(None),
                 router,
                 HistoryWaitRegistry::default(),
                 WorkerRegistry::default(),
@@ -7359,7 +7359,7 @@ mod tests {
             PollerRegistry::default(),
             crate::PendingQueryStore::default(),
             tokeira_runtime::InMemoryBroker::default(),
-            LongPollGate::new(LongPollConfig::default()),
+            LongPollGate::new(None),
             Arc::new(LocalOnlyRouter),
         );
         let grpc = WorkflowServiceGrpc::new(service);
@@ -7406,7 +7406,7 @@ mod tests {
             PollerRegistry::default(),
             crate::PendingQueryStore::default(),
             tokeira_runtime::InMemoryBroker::default(),
-            LongPollGate::new(LongPollConfig::default()),
+            LongPollGate::new(None),
             Arc::new(LocalOnlyRouter),
         );
         let grpc = WorkflowServiceGrpc::new(service);
@@ -7442,16 +7442,9 @@ mod tests {
         cache.insert(ResolvedNamespace::default()).await.unwrap();
         let operator_api = Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001"));
 
-        // Create a gate with max_concurrent = 1 and
-        // short admission timeout
-        let gate = LongPollGate::new(LongPollConfig {
-            max_concurrent: 1,
-            acquire_timeout: std::time::Duration::from_millis(10),
-        });
-
-        // Directly acquire the single permit to
-        // simulate a workflow poll holding it
-        let permit = gate.acquire().await.unwrap();
+        let gate = LongPollGate::new(std::num::NonZeroU32::new(1));
+        // A workflow poll holds the only place under the cap.
+        let permit = gate.try_acquire().unwrap();
 
         let service = WorkflowService::new(
             Arc::new(PollNoneRuntime),
@@ -7468,8 +7461,7 @@ mod tests {
             Arc::new(LocalOnlyRouter),
         );
 
-        // Activity poll should be rejected because
-        // the gate is exhausted
+        // The activity poll counts against the same cap, so it is refused at once.
         let headers = http::HeaderMap::new();
         let req = crate::translate::PollActivityTaskQueueRequest {
             namespace: "default".to_string(),
@@ -7492,10 +7484,13 @@ mod tests {
 
         assert!(result.is_err());
         let err = result.unwrap_err();
+        assert!(
+            matches!(err, crate::errors::EdgeError::TooManyLongPolls),
+            "{err:?}"
+        );
         let status: tonic::Status = err.into();
-        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
 
-        // Release the permit
         drop(permit);
     }
 
@@ -7521,7 +7516,7 @@ mod tests {
             PollerRegistry::default(),
             crate::PendingQueryStore::default(),
             tokeira_runtime::InMemoryBroker::default(),
-            LongPollGate::new(LongPollConfig::default()),
+            LongPollGate::new(None),
             router,
         );
         WorkflowServiceGrpc::new(service)
@@ -7932,7 +7927,7 @@ mod tests {
             PollerRegistry::default(),
             crate::PendingQueryStore::default(),
             tokeira_runtime::InMemoryBroker::default(),
-            LongPollGate::new(LongPollConfig::default()),
+            LongPollGate::new(None),
             Arc::new(LocalOnlyRouter),
         );
         let grpc = WorkflowServiceGrpc::new(service);
@@ -8014,7 +8009,7 @@ mod tests {
             PollerRegistry::default(),
             crate::PendingQueryStore::default(),
             tokeira_runtime::InMemoryBroker::default(),
-            LongPollGate::new(LongPollConfig::default()),
+            LongPollGate::new(None),
             Arc::new(LocalOnlyRouter),
         );
         let grpc = WorkflowServiceGrpc::new(service);
@@ -8122,7 +8117,7 @@ mod tests {
             PollerRegistry::default(),
             crate::PendingQueryStore::default(),
             tokeira_runtime::InMemoryBroker::default(),
-            LongPollGate::new(LongPollConfig::default()),
+            LongPollGate::new(None),
             Arc::new(LocalOnlyRouter),
         );
         let grpc = WorkflowServiceGrpc::new(service);
@@ -8163,7 +8158,7 @@ mod tests {
             PollerRegistry::default(),
             crate::PendingQueryStore::default(),
             tokeira_runtime::InMemoryBroker::default(),
-            LongPollGate::new(LongPollConfig::default()),
+            LongPollGate::new(None),
             Arc::new(LocalOnlyRouter),
         );
         let grpc = WorkflowServiceGrpc::new(service);
@@ -8208,7 +8203,7 @@ mod tests {
             PollerRegistry::default(),
             crate::PendingQueryStore::default(),
             tokeira_runtime::InMemoryBroker::default(),
-            LongPollGate::new(LongPollConfig::default()),
+            LongPollGate::new(None),
             Arc::new(LocalOnlyRouter),
         );
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -8295,7 +8290,7 @@ mod tests {
             PollerRegistry::default(),
             crate::PendingQueryStore::default(),
             tokeira_runtime::InMemoryBroker::default(),
-            LongPollGate::new(LongPollConfig::default()),
+            LongPollGate::new(None),
             Arc::new(LocalOnlyRouter),
             waits,
         );

@@ -879,7 +879,7 @@ mod tests {
             pending.clone(),
             runtime.buffered_queries(),
             runtime.broker(),
-            crate::LongPollGate::new(crate::LongPollConfig::default()),
+            crate::LongPollGate::new(None),
             Arc::new(crate::LocalOnlyRouter),
             crate::HistoryWaitRegistry::default(),
         );
@@ -1095,7 +1095,7 @@ mod tests {
             crate::PendingQueryStore::default(),
             queue_runtime.buffered_queries(),
             queue_runtime.broker(),
-            crate::LongPollGate::new(crate::LongPollConfig::default()),
+            crate::LongPollGate::new(None),
             Arc::new(crate::CacheBackedRouter::new(cache, IncarnationId::new())),
             crate::HistoryWaitRegistry::default(),
         );

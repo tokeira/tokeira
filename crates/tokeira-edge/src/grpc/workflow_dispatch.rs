@@ -138,7 +138,30 @@ impl WorkflowTaskDecorations {
     }
 }
 
-fn update_message(
+/// The protocol message that delivers an update's request to the worker,
+/// sequenced at `event_id`. v1.32.0 keeps the request it admitted whole and
+/// sends that request as the message body (`Update.Admit` and `Update.Send`,
+/// `service/history/workflow/update/update.go:320-352, 563-591 @ v1.32.0`).
+/// The worker receives the update's ID, the caller's identity and the input's
+/// name and arguments as the caller sent them, and no header, though the
+/// update keeps the caller's header with its request.
+///
+/// The header stays out because a replay must see the request the first
+/// execution saw. An SDK replaying the workflow rebuilds an update's request
+/// from the accepted event's `accepted_request` (Go SDK v1.44.0
+/// `inferMessageFromAcceptedEvent`, `internal/internal_task_handlers.go:553-562`),
+/// and Tokeira's accepted event records no header (v132-lifecycle-fidelity
+/// Requirements 7.5 and 19.3). A header sent only here would give a replayed
+/// handler a different request from the one the first execution saw. That
+/// event records no identity either, and the identity is sent all the same:
+/// the Go SDK hands a handler the update's ID, name, arguments and header and
+/// never reads the request's identity (`internal/internal_update.go:135-147`).
+///
+/// Tokeira keeps no update's `request_id`, completion callbacks or links, so
+/// the worker receives those three empty where v1.32.0 sends them as the
+/// caller sent them; the v1.32 compatibility design classifies the three
+/// fields Deferred.
+pub(crate) fn update_message(
     update: &tokeira_runtime::PendingUpdateTransport,
     event_id: i64,
 ) -> ProtocolMessageDto {
@@ -735,6 +758,7 @@ mod tests {
                     input: tokeira_types::Payloads(vec![tokeira_types::Payload::new(
                         vec![255; 2 * 1024 * 1024 - 1024],
                     )]),
+                    header: None,
                 })
                 .collect();
         let decorations = WorkflowTaskDecorations {
@@ -837,6 +861,7 @@ mod tests {
                 "owner-update".into(),
                 "update-handler".into(),
                 tokeira_types::Payloads(vec![tokeira_types::Payload::new(vec![255; update_bytes])]),
+                None,
                 tokeira_types::RequestContext::unattributed(clock.now()),
                 time::Duration::seconds(30),
                 tokeira_runtime::UpdateWaitPolicy::Admitted,

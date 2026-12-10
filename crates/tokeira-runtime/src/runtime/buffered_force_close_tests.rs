@@ -80,6 +80,7 @@ async fn force_close_history(kind: TaskKindUnderTest) {
                     "update".into(),
                     "handler".into(),
                     Payloads::default(),
+                    None,
                     context("update", 2),
                     Duration::seconds(1),
                     UpdateWaitPolicy::Admitted,

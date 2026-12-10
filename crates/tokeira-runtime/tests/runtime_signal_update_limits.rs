@@ -628,6 +628,7 @@ async fn admit(
             update_id.to_string(),
             "handler".to_string(),
             Payloads::default(),
+            None,
             context(update_id),
             Duration::milliseconds(50),
             UpdateWaitPolicy::Admitted,

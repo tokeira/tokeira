@@ -8085,6 +8085,17 @@ pub fn update_request_to_edge(
             .and_then(|i| i.args.as_ref())
             .map(payloads_to_domain)
             .unwrap_or_default(),
+        // The frontend passes the header and the identity through untouched,
+        // and history keeps both in the request it admitted
+        // (`prepareUpdateWorkflowRequest`,
+        // service/frontend/workflow_handler.go:5428-5479;
+        // service/history/workflow/update/update.go:320-352 @ v1.32.0).
+        header: input_msg
+            .and_then(|i| i.header.as_ref())
+            .map(headers_to_domain),
+        identity: meta
+            .map(|m| m.identity.clone())
+            .filter(|identity| !identity.is_empty()),
         wait_policy,
         timeout: DEFAULT_UPDATE_TIMEOUT,
         request_bytes,
@@ -8407,13 +8418,15 @@ pub(crate) fn multi_operation_request_to_edge_with_identities(
                 history,
                 own,
             }) => {
-                // History's checks apply only if the call goes on to start a
-                // run, which the runtime decides: their fault travels with the
-                // request and is no fault of the operation's conversion
-                // (service/history/api/multioperation/api.go:186-236
-                // @ v1.31.0). Tokeira's own refusal travels too: it applies
-                // only where a run is about to be started, after v1.31.0's
-                // checks and ID policies.
+                // History's checks apply only where the call goes to the
+                // start, which the runtime decides: their fault travels with
+                // the request and is no fault of the operation's conversion
+                // (service/history/api/multioperation/api.go:183-233;
+                // service/history/api/startworkflow/api.go:119-160
+                // @ v1.32.0). Tokeira's own refusal travels too: it applies
+                // only where a run is about to be started, after v1.32.0's
+                // checks of the start, the update's refusals and the ID
+                // policies.
                 start_new_run_refusal = history.map(|error| error.to_string());
                 start_own_refusal = own.map(|error| error.to_string());
                 let fault = frontend;
@@ -8459,9 +8472,6 @@ pub(crate) fn multi_operation_request_to_edge_with_identities(
         .request
         .as_ref()
         .and_then(|request| request.meta.as_ref());
-    let update_identity = update_meta
-        .map(|meta| meta.identity.clone())
-        .filter(|identity| !identity.is_empty());
     let update_input = update_op
         .request
         .as_ref()
@@ -8529,7 +8539,6 @@ pub(crate) fn multi_operation_request_to_edge_with_identities(
             namespace,
             start,
             update,
-            update_identity,
             start_new_run_refusal,
             start_own_refusal,
         }),
@@ -12352,7 +12361,7 @@ mod tests {
         assert_eq!(edge.update.workflow_id, "wf");
         assert_eq!(edge.update.namespace, "default");
         assert_eq!(edge.update.update_name, "my-update");
-        assert_eq!(edge.update_identity.as_deref(), Some("update-client"));
+        assert_eq!(edge.update.identity.as_deref(), Some("update-client"));
         Uuid::parse_str(&edge.update.update_id).expect("empty update id defaults to a UUIDv4");
     }
 

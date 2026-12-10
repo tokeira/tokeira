@@ -238,6 +238,7 @@ proptest! {
                 tokeira_types::ExecutionRef { namespace_id: state.namespace_id, workflow_id: state.workflow_id, run_id: Some(state.run_id) },
                 "prepared-update".into(), "update-handler".into(),
                 tokeira_types::Payloads(vec![tokeira_types::Payload::new(vec![42; bytes])]),
+                None,
                 RequestContext::unattributed(time::OffsetDateTime::now_utc()),
                 time::Duration::seconds(30), tokeira_runtime::UpdateWaitPolicy::Admitted, 64,
                 false,

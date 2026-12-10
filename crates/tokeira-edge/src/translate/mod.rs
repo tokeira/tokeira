@@ -1129,6 +1129,16 @@ pub struct UpdateWorkflowExecutionRequest {
     pub update_id: String,
     pub update_name: String,
     pub input: Payloads,
+    /// `Request.input.header` as sent; `None` when the caller sent none. The
+    /// update keeps it with the request it admitted
+    /// (`service/history/workflow/update/update.go:320-352 @ v1.32.0`); the
+    /// worker's update request carries no header
+    /// (`crate::grpc::workflow_dispatch::update_message`).
+    pub header: Option<Headers>,
+    /// `Request.meta.identity` as sent; `None` when empty. The worker receives
+    /// it in the update's request
+    /// (`service/history/workflow/update/update.go:320-352, 563-591 @ v1.32.0`).
+    pub identity: Option<String>,
     pub wait_policy: UpdateWaitPolicyDto,
     pub timeout: Duration,
     /// The update's `temporal.api.update.v1.Request` as received, measured by
@@ -1333,18 +1343,17 @@ pub struct ExecuteMultiOperationRequest {
     /// update-request translation; `update_id` is defaulted to a fresh UUIDv4
     /// when the client sent none, mirroring standalone update.
     pub update: UpdateWorkflowExecutionRequest,
-    /// `Update.Request.Meta.identity`, threaded into the update leg's
-    /// `RequestContext.caller_identity` (the shared update DTO does not carry
-    /// identity; the admitted-update transport needs it).
-    pub update_identity: Option<String>,
-    /// The start's first fault among the checks v1.31.0's history service
+    /// The start's first fault among the checks v1.32.0's history service
     /// makes of a start: the input and memo limits and the versioning
-    /// override. It is the start's error only if the call goes on to start a
-    /// run (`service/history/api/multioperation/api.go:186-236 @ v1.31.0`).
+    /// override. It is the start's error only where the call goes to the
+    /// start, a closed run's included, ahead of the update's refusals and the
+    /// ID policies (`service/history/api/multioperation/api.go:183-233`;
+    /// `service/history/api/startworkflow/api.go:119-160 @ v1.32.0`).
     pub start_new_run_refusal: Option<String>,
-    /// Tokeira's own refusal of the start, of a field v1.31.0 does not check.
+    /// Tokeira's own refusal of the start, of a field v1.32.0 does not check.
     /// It is the start's error only where a run is about to be started, after
-    /// v1.31.0's checks and the ID policies.
+    /// v1.32.0's checks of the start, the update's refusals and the ID
+    /// policies.
     pub start_own_refusal: Option<String>,
 }
 

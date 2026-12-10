@@ -221,6 +221,7 @@ impl WorkflowRuntimeApi for FakeRuntime {
         _update_id: String,
         _update_name: String,
         _input: Payloads,
+        _header: Option<tokeira_types::Headers>,
         _request: RequestContext,
         _timeout: std::time::Duration,
         _wait_policy: UpdateWaitPolicy,

@@ -221,4 +221,46 @@ proptest! {
         prop_assert_eq!(failure.statuses[1].code, Code::InvalidArgument as i32);
         prop_assert_eq!(&failure.statuses[1].message, tokeira_kernel::UPDATE_CALLBACKS_WITHOUT_REQUEST_ID);
     }
+
+    // Feature: v132-lifecycle-fidelity, Property 23: the worker's update request carries the identity and no header
+    // Translation keeps the update's input header and the caller's identity,
+    // and the request message the worker receives carries the identity, name
+    // and arguments as sent and no header, which the update's accepted event
+    // does not record (service/frontend/workflow_handler.go:5428-5479;
+    // service/history/workflow/update/update.go:320-352, 563-591 @ v1.32.0).
+    #[test]
+    fn the_workers_update_request_carries_the_identity_and_no_header(
+        fields in proptest::option::of(proptest::collection::btree_map("[a-z]{1,8}", proptest::collection::vec(any::<u8>(), 0..8), 0..3)),
+        identity in "[a-z]{0,12}",
+        event_id in 1i64..1_000,
+    ) {
+        let header = fields.map(|fields| proto_common::Header {
+            fields: fields.into_iter().map(|(key, data)| (key, proto_common::Payload { data, ..Default::default() })).collect(),
+        });
+        let input = update::Input { header, name: "handler".into(), args: Some(proto_common::Payloads::default()) };
+        let request = workflowservice::UpdateWorkflowExecutionRequest {
+            namespace: "default".into(), workflow_execution: Some(proto_common::WorkflowExecution { workflow_id: "workflow".into(), run_id: String::new() }),
+            request: Some(update::Request {
+                meta: Some(update::Meta { update_id: "update".into(), identity: identity.clone() }),
+                input: Some(input.clone()), ..Default::default()
+            }), ..Default::default()
+        };
+        let edge = update_request_to_edge(request).unwrap();
+        prop_assert_eq!(edge.identity.as_deref(), Some(identity.as_str()).filter(|identity| !identity.is_empty()));
+        prop_assert_eq!(edge.header.as_ref().map(tokeira_proto::conversions::common::headers_from_domain), input.header.clone());
+        // The runtime holds the identity as the update's caller identity, empty
+        // when none was sent.
+        let transport = tokeira_runtime::PendingUpdateTransport {
+            update_id: edge.update_id, update_name: edge.update_name, input: edge.input,
+            header: edge.header, identity: edge.identity.unwrap_or_default(),
+        };
+        let message = crate::grpc::workflow_dispatch::update_message(&transport, event_id);
+        prop_assert_eq!(message.protocol_instance_id.as_str(), "update");
+        prop_assert_eq!(message.sequencing_event_id, Some(event_id));
+        let body = prost_types::Any::decode(message.body.as_slice()).unwrap();
+        prop_assert_eq!(body.type_url.as_str(), "type.googleapis.com/temporal.api.update.v1.Request");
+        let sent = update::Request::decode(body.value.as_slice()).unwrap();
+        prop_assert_eq!(sent.meta, Some(update::Meta { update_id: "update".into(), identity }));
+        prop_assert_eq!(sent.input, Some(update::Input { header: None, ..input }));
+    }
 }

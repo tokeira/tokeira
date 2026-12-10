@@ -21,8 +21,8 @@ use tokeira_storage::{
     WorkerDeploymentVersionStatus,
 };
 use tokeira_types::{
-    ActivityTaskToken, BuildId, DeploymentId, ExecutionRef, NamespaceId, Payload, Payloads,
-    QueueKey, RequestContext, RunKey, TaskKind, TaskQueueName, WorkerIdentity,
+    ActivityTaskToken, BuildId, DeploymentId, ExecutionRef, Headers, NamespaceId, Payload,
+    Payloads, QueueKey, RequestContext, RunKey, TaskKind, TaskQueueName, WorkerIdentity,
 };
 
 use crate::{
@@ -744,6 +744,7 @@ where
         update_id: String,
         update_name: String,
         input: Payloads,
+        header: Option<Headers>,
         request: RequestContext,
         timeout: std::time::Duration,
         wait_policy: UpdateWaitPolicy,
@@ -758,6 +759,7 @@ where
                 update_id,
                 update_name,
                 input,
+                header,
                 request,
                 timeout,
                 wait_policy,
@@ -773,6 +775,7 @@ where
         update_id: String,
         update_name: String,
         input: Payloads,
+        header: Option<Headers>,
         request: RequestContext,
         timeout: std::time::Duration,
         wait_policy: UpdateWaitPolicy,
@@ -788,6 +791,7 @@ where
                 update_id,
                 update_name,
                 input,
+                header,
                 request,
                 timeout,
                 wait_policy,

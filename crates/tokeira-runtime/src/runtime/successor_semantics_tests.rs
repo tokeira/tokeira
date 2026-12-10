@@ -287,6 +287,7 @@ async fn history_failure_preserves_close_and_update_waiter() {
             "update".into(),
             "name".into(),
             Payloads::default(),
+            None,
             "worker".into(),
             0,
             UpdateWaitPolicy::Completed,

@@ -128,7 +128,7 @@ update.
    The start's input and memo size limits and its versioning override
    (`api-conformance-start-fields` criterion 6.9), its pinned version's presence in the task queue
    last, are the history service's checks, made after every frontend check of both operations and
-   only when the call goes on to start a new run. A completed update's outcome is returned without
+   only when the call goes to the start. A completed update's outcome is returned without
    them, and so is an update applied to a running workflow because the start's request ID is one the
    running workflow already records as its start, because the update is already known, or because
    the conflict policy is `WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING`. On every other path their
@@ -137,12 +137,29 @@ update.
    frontend fault of the update's, a start whose only fault is one of these is aborted.
    _(service/history/api/multioperation/api.go:186-236, 360-368;
    service/history/api/startworkflow/api.go:119-142, 182-189 @ v1.31.0.)_
-   Tokeira also skips these checks when the latest run is closed and records the start's request ID
-   as its start: it applies the update to that closed run, and the update operation fails as an
-   update of a closed workflow does. v1.31.0 makes the checks there and then answers the start
-   operation with `UNAVAILABLE` `Workflow was not started: StartDeduped`
-   (`service/history/api/multioperation/api.go:370-383`;
-   `service/history/api/startworkflow/api.go:329-347, 852-865 @ v1.31.0`).
+   WHEN the workflow's latest run is closed and records no completion of the update, THE runtime
+   SHALL send the call to the start as it does for an update the run never saw, also where the run
+   admitted or accepted the update and closed before completing it; only a recorded completion
+   returns the update's outcome. WHEN the call goes to the start, THE runtime SHALL apply the update
+   to the run the start would make after history's checks of the start and before the ID policies,
+   so an update request alone at or over the in-flight update payload limit fails the update
+   operation with `RESOURCE_EXHAUSTED` and aborts the start. WHEN the call goes to the start and the
+   latest run is closed and was started by the start's request ID, THE runtime SHALL deduplicate the
+   start against that run and start nothing, THE start operation SHALL fail `UNAVAILABLE`
+   `Workflow was not started: StartDeduped`, THE update SHALL be aborted, and THE call SHALL change
+   nothing
+   (`service/history/api/multioperation/api.go:197-235, 238-287, 360-383`;
+   `service/history/api/startworkflow/api.go:253-270, 329-347, 852-865`;
+   `service/history/workflow/mutable_state_impl.go:1412-1425`;
+   `service/history/workflow/update/registry.go:226-236, 415-436`;
+   `service/history/workflow/update/update.go:301-315 @ v1.31.0`). `v1.32.0` does the same, and
+   refuses an update carrying completion callbacks without a request ID after the payload limit
+   (`v132-lifecycle-fidelity` Requirements 3.8–3.10 and 7.4).
+   Tokeira compares the start's request ID with the request ID that started the run and with no
+   other. This is a difference from `v1.31.0` and `v1.32.0`, which also deduplicate the start
+   against a request ID that a later start attached to the run, running or closed
+   (`service/history/api/startworkflow/api.go:328-347 @ v1.31.0`; `:338-359 @ v1.32.0`); Tokeira
+   sends such a start on to the ID policies.
    A run the call starts with a pinned override reactivates its pinned version as soon as the run
    is made, so also when the update operation then fails; a call that uses an existing workflow
    reactivates nothing (`service/history/api/startworkflow/api.go:212-217, 224 @ v1.31.0`).

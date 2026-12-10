@@ -1,0 +1,5 @@
+kind: fixed
+body: Update-with-start for an update a closed run never completed checks its start, such as its pinned version, before the update's callbacks and deduplication, as in v1.32.0.
+time: 2026-12-09T22:25:38+00:00
+custom:
+    Slice: 3662864e-320f-41d1-8662-35887b939cfa

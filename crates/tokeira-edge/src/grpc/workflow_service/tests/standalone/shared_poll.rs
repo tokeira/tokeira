@@ -399,6 +399,7 @@ impl WorkflowRuntimeApi for SharedPollRuntime {
         _update_id: String,
         _update_name: String,
         _input: tokeira_types::Payloads,
+        _header: Option<tokeira_types::Headers>,
         _request: tokeira_types::RequestContext,
         _timeout: std::time::Duration,
         _wait_policy: tokeira_runtime::UpdateWaitPolicy,

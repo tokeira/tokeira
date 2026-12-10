@@ -1,18 +1,19 @@
 use std::{sync::Arc, time::Instant};
 
 use anyhow::Result;
+use proptest::prelude::*;
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
     StartRequest, UpdateProtocolBody, WorkflowCommand, WorkflowTaskCompletedRequest,
 };
 use tokeira_runtime::{
-    LaneConfig, TimerScannerConfig, TokeiraRuntime, UpdateLifecycleError, UpdateLifecycleStage,
-    UpdateOutcome, UpdateWaitPolicy, WorkflowTimeoutScannerConfig,
+    LaneConfig, PendingUpdateTransport, TimerScannerConfig, TokeiraRuntime, UpdateLifecycleError,
+    UpdateLifecycleStage, UpdateOutcome, UpdateWaitPolicy, WorkflowTimeoutScannerConfig,
 };
 use tokeira_storage::{CommitResult, InMemoryStore, RunRepository};
 use tokeira_types::{
-    ExecutionRef, Memo, NamespaceId, Payload, Payloads, QueueKey, RequestContext, RequestId,
-    SearchAttributes, TaskKind, TaskQueueName, WorkerIdentity, WorkflowId, WorkflowType,
+    ExecutionRef, Headers, Memo, NamespaceId, Payload, Payloads, QueueKey, RequestContext,
+    RequestId, SearchAttributes, TaskKind, TaskQueueName, WorkerIdentity, WorkflowId, WorkflowType,
 };
 
 #[tokio::test]
@@ -36,6 +37,7 @@ async fn update_completed_notifies_waiting_caller() -> Result<()> {
                 "update-1".into(),
                 "set-value".into(),
                 payloads("input"),
+                None,
                 request_context("update-1"),
                 Duration::milliseconds(200),
                 UpdateWaitPolicy::Completed,
@@ -119,6 +121,7 @@ async fn update_rejected_notifies_waiting_caller() -> Result<()> {
                 "update-1".into(),
                 "reject-me".into(),
                 payloads("input"),
+                None,
                 request_context("update-1"),
                 Duration::milliseconds(200),
                 UpdateWaitPolicy::Completed,
@@ -202,6 +205,7 @@ async fn update_accepted_wait_returns_stage_without_outcome() -> Result<()> {
                 "update-1".into(),
                 "accept-only".into(),
                 payloads("input"),
+                None,
                 request_context("update-1"),
                 Duration::milliseconds(200),
                 UpdateWaitPolicy::Accepted,
@@ -277,6 +281,7 @@ async fn poll_update_reports_current_stage_and_unknown_not_found() -> Result<()>
             "update-1".into(),
             "current-stage".into(),
             payloads("input"),
+            None,
             request_context("update-1"),
             Duration::milliseconds(200),
             UpdateWaitPolicy::Admitted,
@@ -347,6 +352,7 @@ async fn poll_update_waits_for_history_stage_or_returns_reached_stage() -> Resul
                 "update-1".into(),
                 "history-stage".into(),
                 payloads("input"),
+                None,
                 request_context("update-1"),
                 Duration::milliseconds(200),
                 UpdateWaitPolicy::Accepted,
@@ -433,6 +439,7 @@ async fn terminal_update_outcome_survives_runtime_recreation() -> Result<()> {
             "update-1".into(),
             "restart-success".into(),
             payloads("input"),
+            None,
             request_context("update-1"),
             Duration::milliseconds(200),
             UpdateWaitPolicy::Admitted,
@@ -549,6 +556,7 @@ async fn poll_update_is_read_only_for_known_and_unknown_updates() -> Result<()> 
             "update-1".into(),
             "read-only".into(),
             payloads("input"),
+            None,
             request_context("update-1"),
             Duration::milliseconds(200),
             UpdateWaitPolicy::Admitted,
@@ -617,6 +625,7 @@ async fn update_timeout_does_not_block_late_completion_commit() -> Result<()> {
             "update-1".into(),
             "slow".into(),
             payloads("input"),
+            None,
             request_context("update-1"),
             Duration::milliseconds(20),
             UpdateWaitPolicy::Completed,
@@ -707,6 +716,7 @@ async fn run_close_notifies_waiting_update_callers() -> Result<()> {
                 "update-1".into(),
                 "close-me".into(),
                 payloads("input"),
+                None,
                 request_context("update-1"),
                 Duration::milliseconds(200),
                 UpdateWaitPolicy::Completed,
@@ -780,6 +790,7 @@ async fn multiple_updates_resolved_in_single_wft() -> Result<()> {
             "update-1".into(),
             "handler-a".into(),
             payloads("input-1"),
+            None,
             request_context("update-1"),
             Duration::milliseconds(500),
             UpdateWaitPolicy::Completed,
@@ -801,6 +812,7 @@ async fn multiple_updates_resolved_in_single_wft() -> Result<()> {
             "update-2".into(),
             "handler-b".into(),
             payloads("input-2"),
+            None,
             request_context("update-2"),
             Duration::milliseconds(500),
             UpdateWaitPolicy::Completed,
@@ -898,6 +910,123 @@ async fn multiple_updates_resolved_in_single_wft() -> Result<()> {
     Ok(())
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(100))]
+
+    // Feature: v132-lifecycle-fidelity, Property 23: the worker's update request carries the identity and no header
+    // The update keeps the input's header and the caller's identity exactly
+    // as sent, from which the edge builds the worker's request, whether the
+    // update reached a running workflow on its own or through an
+    // Update-with-Start, or the run an Update-with-Start started
+    // (update/update.go:320-352; multioperation/api.go:207-223, 235-283
+    // @ v1.32.0).
+    #[test]
+    fn the_update_keeps_the_header_and_identity_as_sent(
+        fields in proptest::option::of(proptest::collection::btree_map(
+            "[a-z]{1,8}",
+            proptest::collection::vec(any::<u8>(), 0..8),
+            0..3,
+        )),
+        identity in proptest::option::of("[a-z]{0,12}"),
+        path in 0u8..3,
+    ) {
+        let tokio = tokio::runtime::Runtime::new().unwrap();
+        tokio.block_on(async {
+            let store = Arc::new(InMemoryStore::default());
+            let runtime = make_runtime(store);
+            let namespace_id = NamespaceId::new();
+            let workflow_id = WorkflowId("update-request".into());
+            let header = fields.map(|fields| {
+                Headers(
+                    fields
+                        .into_iter()
+                        .map(|(key, data)| {
+                            (
+                                key,
+                                Payload {
+                                    data,
+                                    metadata: Default::default(),
+                                    external_payloads: Vec::new(),
+                                },
+                            )
+                        })
+                        .collect(),
+                )
+            });
+            let request = RequestContext {
+                caller_identity: identity.clone(),
+                ..request_context("update")
+            };
+            // 0: UpdateWorkflowExecution on a running workflow; 1: an
+            // Update-with-Start that starts the run; 2: one applied to the
+            // running workflow under USE_EXISTING.
+            if path > 0 {
+                if path == 2 {
+                    start_workflow(&runtime, namespace_id, workflow_id.clone(), "queue-a")
+                        .await
+                        .unwrap();
+                }
+                let mut start = start_request(namespace_id, workflow_id, "queue-a");
+                start.conflict_policy = tokeira_kernel::WorkflowIdConflictPolicy::UseExisting;
+                start.request = request_context("update-with-start");
+                let result = runtime
+                    .execute_multi_operation(
+                        start,
+                        "update-1".into(),
+                        "handler".into(),
+                        payloads("input"),
+                        header.clone(),
+                        request,
+                        Duration::milliseconds(50),
+                        UpdateWaitPolicy::Admitted,
+                        0,
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                prop_assert_eq!(result.started, path == 1);
+            } else {
+                start_workflow(&runtime, namespace_id, workflow_id.clone(), "queue-a")
+                    .await
+                    .unwrap();
+                runtime
+                    .update_workflow(
+                        ExecutionRef {
+                            namespace_id,
+                            workflow_id,
+                            run_id: None,
+                        },
+                        "update-1".into(),
+                        "handler".into(),
+                        payloads("input"),
+                        header.clone(),
+                        request,
+                        Duration::milliseconds(50),
+                        UpdateWaitPolicy::Admitted,
+                        0,
+                        false,
+                    )
+                    .await
+                    .unwrap();
+            }
+            let task = poll_wft(&runtime, workflow_queue(namespace_id, "queue-a"))
+                .await
+                .unwrap();
+            prop_assert_eq!(
+                runtime.pending_update_transports(task.run_key, false),
+                vec![PendingUpdateTransport {
+                    update_id: "update-1".into(),
+                    update_name: "handler".into(),
+                    input: payloads("input"),
+                    header,
+                    identity: identity.unwrap_or_default(),
+                }]
+            );
+            Ok(())
+        })?;
+    }
+}
+
 fn make_runtime(store: Arc<InMemoryStore>) -> TokeiraRuntime<InMemoryStore> {
     TokeiraRuntime::new(
         store,
@@ -914,64 +1043,72 @@ async fn start_workflow(
     workflow_id: WorkflowId,
     task_queue: &str,
 ) -> Result<tokeira_types::RunKey> {
-    let run_id = tokeira_types::RunId::new();
     let result = runtime
-        .start_workflow(StartRequest {
-            advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
-            initiator: None,
-            run_key: tokeira_types::RunKey::new(),
-            namespace_id,
-            workflow_id,
-            run_id,
-            workflow_type: WorkflowType("update-workflow".into()),
-            task_queue: TaskQueueName(task_queue.into()),
-            deployment: None,
-            build_id: None,
-            versioning_override: None,
-            workflow_start_delay: None,
-            client_cron_schedule: None,
-            completion_callbacks: Vec::new(),
-            user_metadata: None,
-            links: Vec::new(),
-            on_conflict_options: None,
-            priority: None,
-            input: Payloads::default(),
-            header: None,
-            memo: Memo::default(),
-            search_attributes: SearchAttributes::default(),
-            workflow_execution_timeout: None,
-            workflow_run_timeout: None,
-            workflow_task_timeout: Duration::seconds(10),
-            retry_policy: None,
-            conflict_policy: tokeira_kernel::WorkflowIdConflictPolicy::Fail,
-            reuse_policy: tokeira_kernel::WorkflowIdReusePolicy::AllowDuplicate,
-            continued_execution_run_id: None,
-            attempt: 1,
-            first_execution_run_id: None,
-            first_run_started_at: None,
-            parent_run_key: None,
-            parent_workflow_id: None,
-            parent_run_id: None,
-            parent_namespace_id: None,
-            parent_namespace_name: None,
-            parent_initiated_event_id: 0,
-            root_workflow_id: None,
-            root_run_id: None,
-            original_execution_run_id: Some(run_id),
-            continued_failure: None,
-            last_completion_result: None,
-            request: request_context("start-1"),
-            now: OffsetDateTime::now_utc(),
-            cron_schedule: None,
-            eager_execution_accepted: false,
-            reserved_poller_identity: None,
-            inherited_versioning_info: None,
-        })
+        .start_workflow(start_request(namespace_id, workflow_id, task_queue))
         .await?;
     Ok(match result {
         CommitResult::Applied { new_state } => new_state.run_key,
         other => panic!("unexpected start result: {other:?}"),
     })
+}
+
+fn start_request(
+    namespace_id: NamespaceId,
+    workflow_id: WorkflowId,
+    task_queue: &str,
+) -> StartRequest {
+    let run_id = tokeira_types::RunId::new();
+    StartRequest {
+        advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+        initiator: None,
+        run_key: tokeira_types::RunKey::new(),
+        namespace_id,
+        workflow_id,
+        run_id,
+        workflow_type: WorkflowType("update-workflow".into()),
+        task_queue: TaskQueueName(task_queue.into()),
+        deployment: None,
+        build_id: None,
+        versioning_override: None,
+        workflow_start_delay: None,
+        client_cron_schedule: None,
+        completion_callbacks: Vec::new(),
+        user_metadata: None,
+        links: Vec::new(),
+        on_conflict_options: None,
+        priority: None,
+        input: Payloads::default(),
+        header: None,
+        memo: Memo::default(),
+        search_attributes: SearchAttributes::default(),
+        workflow_execution_timeout: None,
+        workflow_run_timeout: None,
+        workflow_task_timeout: Duration::seconds(10),
+        retry_policy: None,
+        conflict_policy: tokeira_kernel::WorkflowIdConflictPolicy::Fail,
+        reuse_policy: tokeira_kernel::WorkflowIdReusePolicy::AllowDuplicate,
+        continued_execution_run_id: None,
+        attempt: 1,
+        first_execution_run_id: None,
+        first_run_started_at: None,
+        parent_run_key: None,
+        parent_workflow_id: None,
+        parent_run_id: None,
+        parent_namespace_id: None,
+        parent_namespace_name: None,
+        parent_initiated_event_id: 0,
+        root_workflow_id: None,
+        root_run_id: None,
+        original_execution_run_id: Some(run_id),
+        continued_failure: None,
+        last_completion_result: None,
+        request: request_context("start-1"),
+        now: OffsetDateTime::now_utc(),
+        cron_schedule: None,
+        eager_execution_accepted: false,
+        reserved_poller_identity: None,
+        inherited_versioning_info: None,
+    }
 }
 
 async fn poll_wft(

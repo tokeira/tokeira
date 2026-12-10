@@ -1060,11 +1060,6 @@ async fn statuses_and_details_match_across_transports() -> Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Property 5: engine shutdown drains listeners first and within the deadline
-// ---------------------------------------------------------------------------
-
-// Feature: embedded-engine-listener, Property 5: engine shutdown drains listeners first
 // A NexusOperation and an Activity link sent on a start, a signal, a cancel
 // request and a terminate are read back from the history event each call
 // wrote (common/links/validator.go:14-65;
@@ -1310,6 +1305,11 @@ async fn a_call_past_its_deadline_is_answered_deadline_exceeded_on_the_wire() ->
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Property 5: engine shutdown drains listeners first and within the deadline
+// ---------------------------------------------------------------------------
+
+// Feature: embedded-engine-listener, Property 5: engine shutdown drains listeners first
 #[tokio::test]
 async fn engine_shutdown_resets_parked_long_polls_within_the_deadline() -> Result<()> {
     let (engine, _listener, in_process, network) = start_engine_with_listener().await?;

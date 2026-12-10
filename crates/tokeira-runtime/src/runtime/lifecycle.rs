@@ -1964,15 +1964,20 @@ where
 ///
 /// `dedupe_run` is signal-with-start's, and names the run that call is itself
 /// creating. v1.32.0's signal-with-start signals a running workflow and
-/// otherwise creates a run, without a request-ID lookup; only when its create
-/// loses a race does it read the winning run's whole request-ID map and answer
-/// `started = false` for an ID found there
-/// (`signalwithstartworkflow/signal_with_start_workflow.go:42-66, 291-305
-/// @ v1.32.0`). Tokeira's call resolves again after a lost race, and signals the
-/// winner. What is recognised here is the call's own run, already committed
-/// under its own start request ID, which v1.32.0 reports as started
-/// (`:287-290`). Any other run is left to the policies, so a winner that
-/// records the call's request ID is signalled where v1.32.0 answers without
+/// otherwise creates a run, without looking among the run's start, attached
+/// and update request IDs; it skips a signal whose request ID the run already
+/// holds as a signal's, which a run created by signal-with-start does
+/// (`signalwithstartworkflow/signal_with_start_workflow.go:42-66, 333-339`;
+/// `service/history/api/create_workflow_util.go:76-77 @ v1.32.0`). Only when
+/// its create loses a race does it read the winning run's whole request-ID map
+/// and answer `started = false` for an ID found there (`:291-305`). What is
+/// recognised here is the call's own run, already committed under its own
+/// start request ID, which v1.32.0 reports as started (`:287-290`). Any other
+/// run is left to the policies: the call signals it with the same request ID,
+/// and the record the run's start or attach wrote for that ID answers the
+/// signal as a duplicate, so no second signal is delivered and the answer is
+/// `started = false`, as in v1.32.0. A winner that holds the ID only as an
+/// update's has no such record and is signalled, where v1.32.0 answers without
 /// signalling.
 pub(super) fn recorded_request(
     state: &tokeira_kernel::WorkflowState,

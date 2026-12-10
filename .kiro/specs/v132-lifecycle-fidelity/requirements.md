@@ -986,9 +986,11 @@ reused id never starts a second run.
    without looking its request id up among a run's request ids, and SHALL answer
    `started = true` only for the run it created
    (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:42-66,
-   287-290 @ v1.32.0`). For example, a retry of a signal-with-start whose first
-   attempt started a run that is still running signals that run again and answers
-   `started = false`.
+   287-290 @ v1.32.0`). A signal whose request id the run already holds SHALL NOT be
+   delivered again (`signal_with_start_workflow.go:333-339`;
+   `service/history/api/create_workflow_util.go:76-77 @ v1.32.0`). For example, a
+   retry of a signal-with-start whose first attempt started a run that is still
+   running answers `started = false`, and the run's history holds one signal.
 
 Differences from `1.32.0` that remain:
 
@@ -1015,10 +1017,12 @@ Differences from `1.32.0` that remain:
   id answers `started = false` (`service/history/api/startworkflow/api.go:340-358
   @ v1.32.0`). Tokeira compares the start's own id first and answers
   `started = true`.
-- A signal-with-start whose create loses a race to another start: `1.32.0` reads the
-  winning run's request ids and, finding its own, answers `started = false` without
-  signalling (`signal_with_start_workflow.go:291-305 @ v1.32.0`). Tokeira resolves
-  again and signals the winning run.
+- A signal-with-start whose create loses a race to a run that holds its request id
+  only as an update's request id: `1.32.0` reads the winning run's request ids and,
+  finding its own, answers `started = false` without signalling
+  (`signal_with_start_workflow.go:291-305 @ v1.32.0`). Tokeira signals that run. A
+  winner that holds the id from its start or from an attach is not signalled again
+  by either.
 
 ## Iteration and Feedback Notes
 

@@ -755,8 +755,10 @@ These differences from v1.32.0 remain and no delta spec states them.
   answers `started = false` (`service/history/api/startworkflow/api.go:340-358`;
   `service/history/workflow/mutable_state_impl.go:2584-2601 @ v1.32.0`).
   Tokeira answers `started = true`.
-- **A signal-with-start that loses a create race.** v1.32.0 reads the winning
-  run's request IDs and answers `started = false` without signalling when its
-  own is among them
+- **A signal-with-start that loses a create race to a run holding its request
+  ID as an update's.** v1.32.0 reads the winning run's request IDs and answers
+  `started = false` without signalling when its own is among them
   (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:291-305
-  @ v1.32.0`). Tokeira resolves again and signals the winning run.
+  @ v1.32.0`). Tokeira signals the winning run when that run holds the ID only
+  as an update's request ID. A winner that holds the ID from its start or from
+  an attach is not signalled again by either.

@@ -21,6 +21,7 @@
 pub mod config;
 pub mod http;
 pub mod labels;
+pub mod latency;
 pub mod logging;
 pub mod manifest;
 pub mod metrics;
@@ -49,6 +50,7 @@ pub use labels::{
     QueryDispatchOutcomeLabel, QueryDispatchPathLabel, RetryOutcomeLabel, ScalingDirectionLabel,
     SchemaOutcomeLabel, ServiceLabel, StorageOperationLabel, bounded_metric_label,
 };
+pub use latency::LatencyHistogram;
 pub use manifest::{
     FORBIDDEN_METRIC_LABEL_NAMES, LANE_ID_LABEL, LabelCardinality, LabelDescriptor, ManifestError,
     MetricDescriptor, MetricLabel, MetricManifest, MetricType, MetricUnit, NAMESPACE_LABEL,

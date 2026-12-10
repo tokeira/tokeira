@@ -258,6 +258,9 @@ pub struct DsqlRunRepository {
     conflict_policy: CurrentExecutionConflictPolicy,
     /// Duration added to one captured application timestamp for lease expiry.
     lease_duration: Duration,
+    /// The director's measurements, which every commit's time and outcome is
+    /// recorded into for the engine's start admission.
+    signals: Arc<crate::StorageSignals>,
 }
 
 impl DsqlRunRepository {
@@ -281,6 +284,7 @@ impl DsqlRunRepository {
         Ok(Self {
             placement_ready: std::sync::atomic::AtomicBool::new(false),
             outbound_ready: std::sync::atomic::AtomicBool::new(false),
+            signals: director.signals(),
             director: director as Arc<dyn DsqlConnectionAcquirer>,
             shard_count,
             projection_partition_count,
@@ -314,6 +318,7 @@ impl DsqlRunRepository {
             projection_partition_count,
             conflict_policy,
             lease_duration,
+            signals: Arc::new(crate::StorageSignals::default()),
         })
     }
 
@@ -509,6 +514,7 @@ impl DsqlRunRepository {
         ) {
             metrics::record_commit_transition_duration(None, outcome, duration);
         }
+        self.record_commit_signal(operation, outcome, duration);
         if let Some(shard_id) = shard_id {
             metrics::record_dsql_shard_operation(shard_id.0, operation);
             metrics::record_dsql_shard_duration(shard_id.0, duration);
@@ -529,6 +535,41 @@ impl DsqlRunRepository {
                 metrics::record_dsql_connection_error(kind);
             }
         }
+    }
+}
+
+impl DsqlRunRepository {
+    /// Record one commit for the engine's start admission.
+    ///
+    /// Only `commit_transition` is recorded. Every DSQL commit passes through
+    /// it once, including a bundle commit, which wraps it under
+    /// `commit_transition_for_bundle`; recording both would count a bundle
+    /// commit twice. Only the `error` outcome is a failure: a serialization
+    /// conflict is contention on one key and a lost lease fence is ownership
+    /// moving, and neither says the engine is overloaded.
+    fn record_commit_signal(
+        &self,
+        operation: &'static str,
+        outcome: &'static str,
+        duration: std::time::Duration,
+    ) {
+        if operation != "commit_transition" {
+            return;
+        }
+        self.signals.commit_time.record(duration);
+        self.signals
+            .commits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if outcome == "error" {
+            self.signals
+                .failed_commits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn signals(&self) -> &Arc<crate::StorageSignals> {
+        &self.signals
     }
 }
 
@@ -2115,6 +2156,60 @@ mod tests {
         assert_eq!(classify_outcome(&ok), "success");
         assert_eq!(classify_outcome(&generic_error), "error");
         assert_eq!(classify_outcome(&serialization_error), "conflict");
+    }
+
+    #[test]
+    fn commit_signals_count_failures_only_for_the_error_outcome() {
+        let repository = DsqlRunRepository::new_with_acquirer(
+            Arc::new(RecordingAcquirer::default()),
+            4,
+            16,
+            CurrentExecutionConflictPolicy::Reject,
+            Duration::seconds(30),
+        )
+        .unwrap();
+        let elapsed = std::time::Duration::from_millis(5);
+        let record = |result: Result<crate::CommitResult>| {
+            repository.record_commit_operation_result("commit_transition", None, elapsed, &result);
+        };
+        record(Ok(crate::CommitResult::Duplicate));
+        record(Ok(crate::CommitResult::Conflict {
+            reason: "occ".to_owned(),
+        }));
+        record(Err(sqlx::Error::Database(Box::new(TestDatabaseError {
+            message: "test database error",
+            code: Some("40001"),
+        }))
+        .into()));
+        record(Err(crate::LeaseFenceLost {
+            home: tokeira_types::ShardId(1),
+            epoch: ShardEpoch(2),
+            found: None,
+        }
+        .into()));
+        record(Err(anyhow!("connection reset")));
+        // A bundle commit wraps `commit_transition`, which records it once.
+        repository.record_commit_operation_result(
+            "commit_transition_for_bundle",
+            None,
+            elapsed,
+            &Err(anyhow!("connection reset")),
+        );
+
+        let signals = repository.signals();
+        let mut counts = [0; tokeira_observability::LatencyHistogram::BUCKETS];
+        signals.commit_time.drain_into(&mut counts);
+        assert_eq!(tokeira_observability::LatencyHistogram::samples(&counts), 5);
+        assert_eq!(
+            signals.commits.load(std::sync::atomic::Ordering::Relaxed),
+            5
+        );
+        assert_eq!(
+            signals
+                .failed_commits
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
     }
 
     #[test]

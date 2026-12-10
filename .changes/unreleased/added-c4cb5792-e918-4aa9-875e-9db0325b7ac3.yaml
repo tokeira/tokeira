@@ -1,0 +1,5 @@
+kind: added
+body: Under overload the engine refuses new-run starts with RESOURCE_EXHAUSTED, judged from its own load signals. emergency.start_admission picks on, shadow or off.
+time: 2026-12-10T01:24:10+00:00
+custom:
+    Slice: c4cb5792-e918-4aa9-875e-9db0325b7ac3

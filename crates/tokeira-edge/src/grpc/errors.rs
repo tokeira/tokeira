@@ -36,11 +36,13 @@ impl From<EdgeError> for Status {
             error @ EdgeError::WorkflowBusy => {
                 busy_workflow_resource_exhausted_status(error.to_string())
             }
-            EdgeError::LaneOverloaded(message) => resource_exhausted_status(
-                ResourceExhaustedCause::SystemOverloaded,
-                ResourceExhaustedScope::System,
-                message,
-            ),
+            EdgeError::LaneOverloaded(message) | EdgeError::StartRefusedForLoad(message) => {
+                resource_exhausted_status(
+                    ResourceExhaustedCause::SystemOverloaded,
+                    ResourceExhaustedScope::System,
+                    message,
+                )
+            }
             error @ EdgeError::PersistenceLimitExceeded => resource_exhausted_status(
                 ResourceExhaustedCause::PersistenceLimit,
                 ResourceExhaustedScope::System,
@@ -869,6 +871,28 @@ mod tests {
         assert_eq!(
             status.message(),
             tokeira_runtime::LaneOverloaded.to_string()
+        );
+        assert_eq!(
+            decode_resource_exhausted(&status),
+            (
+                ResourceExhaustedCause::SystemOverloaded as i32,
+                ResourceExhaustedScope::System as i32
+            )
+        );
+    }
+
+    #[test]
+    fn a_start_refused_for_load_answers_the_system_overloaded_shape() {
+        // The shape of `ErrCacheFull` (`common/cache/lru.go @ v1.32.0`).
+        let error = EdgeError::from(anyhow::Error::new(tokeira_runtime::StartRefusedForLoad));
+        assert!(matches!(error, EdgeError::StartRefusedForLoad(_)));
+        assert_eq!(error.status_code(), http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(error.action_name(), "start_refused_for_load");
+        let status: Status = error.into();
+        assert_eq!(status.code(), Code::ResourceExhausted);
+        assert_eq!(
+            status.message(),
+            "The server is at capacity; retry the start after a backoff."
         );
         assert_eq!(
             decode_resource_exhausted(&status),

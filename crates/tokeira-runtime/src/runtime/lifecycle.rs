@@ -15,6 +15,7 @@
 use tokeira_kernel::deadline_after;
 
 use super::*;
+use crate::admission::{StartCall, StartRefusedForLoad};
 
 /// Temporal v1.31.0's eager-workflow-start compatibility value is enabled by
 /// default. Keeping it pinned avoids an operator setting changing API behaviour
@@ -176,6 +177,10 @@ where
     /// alone. A deduplicated request, USE_EXISTING on a running workflow and
     /// a policy's rejection are answered as v1.31.0 answers them
     /// (`service/history/api/startworkflow/api.go:329-347, 412-462 @ v1.31.0`).
+    ///
+    /// This is a client's StartWorkflowExecution, so at the same point it
+    /// asks the start limit for a place and, without one, answers
+    /// [`StartRefusedForLoad`].
     pub async fn start_workflow_with_policy_refusing_new_run(
         &self,
         request: StartRequest,
@@ -186,6 +191,7 @@ where
             request,
             Some(completion_callback_limit),
             own_refusal,
+            Some(StartCall::StartWorkflowExecution),
         )
         .await
     }
@@ -199,15 +205,19 @@ where
             request,
             completion_callback_limit,
             None,
+            None,
         )
         .await
     }
 
+    /// `start_call` is set only for a client's start, which alone asks the
+    /// start limit (`load-driven-admission`); engine-own starts pass `None`.
     async fn start_workflow_with_policy_at_callback_limit_refusing(
         &self,
         mut request: StartRequest,
         completion_callback_limit: Option<usize>,
         own_refusal: Option<String>,
+        start_call: Option<StartCall>,
     ) -> Result<StartWorkflowResult> {
         let refuse_new_run = || match &own_refusal {
             Some(message) => Err(NewRunRefused {
@@ -215,6 +225,7 @@ where
             }),
             None => Ok(()),
         };
+        let mut admitted = false;
         // v1.31.0 applies the effective first-WFT backoff before eager gating
         // and conflict handling, including the request-id retry path
         // (service/history/api/startworkflow/api.go:144-158 @ v1.31.0).
@@ -243,6 +254,7 @@ where
             match resolution {
                 ConflictResolution::Absent | ConflictResolution::ClosedAllowReuse => {
                     refuse_new_run()?;
+                    self.admit_new_run(start_call, &mut admitted)?;
                     let StartCommitOutcome {
                         commit_result,
                         eager_workflow_task,
@@ -281,6 +293,7 @@ where
                 }
                 ConflictResolution::TerminateAndStart { run_key } => {
                     refuse_new_run()?;
+                    self.admit_new_run(start_call, &mut admitted)?;
                     let StartCommitOutcome {
                         commit_result,
                         eager_workflow_task,
@@ -335,6 +348,28 @@ where
         Err(anyhow!(
             "workflow start did not converge after {MAX_RESOLUTION_ATTEMPTS} conflict-resolution attempts"
         ))
+    }
+
+    /// Ask the start limit for a client start's place, where the ID policies
+    /// have decided the call creates a run and nothing has been written. A
+    /// call takes at most one place: its resolution loop can reach a new-run
+    /// branch again after losing a start race, and `admitted` remembers the
+    /// place it already holds. Engine-own starts (`start_call` is `None`) and
+    /// a runtime without a limit never ask.
+    fn admit_new_run(
+        &self,
+        start_call: Option<StartCall>,
+        admitted: &mut bool,
+    ) -> std::result::Result<(), StartRefusedForLoad> {
+        let (Some(call), Some(limit)) = (start_call, self.start_limit.as_ref()) else {
+            return Ok(());
+        };
+        if *admitted {
+            return Ok(());
+        }
+        limit.admit(call)?;
+        *admitted = true;
+        Ok(())
     }
 
     /// Rebuild the first eager WFT for an idempotent start retry without
@@ -468,7 +503,7 @@ where
         wait_policy: UpdateWaitPolicy,
         update_request_bytes: u64,
     ) -> Result<MultiOperationResult> {
-        self.execute_multi_operation_refusing_new_run(
+        self.execute_multi_operation_body(
             request,
             update_id,
             update_name,
@@ -478,6 +513,7 @@ where
             wait_policy,
             update_request_bytes,
             NewRunRefusals::default(),
+            None,
         )
         .await
     }
@@ -505,6 +541,10 @@ where
     /// policy's rejection is answered as v1.31.0 answers it, and the refusal
     /// is given only where a run is about to be started, before anything is
     /// written, so TERMINATE_EXISTING leaves the running workflow alone.
+    ///
+    /// This is a client's ExecuteMultiOperation, so after `refusals.own` it
+    /// asks the start limit for a place and, without one, answers
+    /// [`MultiOperationError::StartRefusedForLoad`].
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_multi_operation_refusing_new_run(
         &self,
@@ -518,6 +558,36 @@ where
         update_request_bytes: u64,
         refusals: NewRunRefusals,
     ) -> Result<MultiOperationResult> {
+        self.execute_multi_operation_body(
+            request,
+            update_id,
+            update_name,
+            update_input,
+            update_request,
+            update_timeout,
+            wait_policy,
+            update_request_bytes,
+            refusals,
+            Some(StartCall::ExecuteMultiOperation),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_multi_operation_body(
+        &self,
+        request: StartRequest,
+        update_id: String,
+        update_name: String,
+        update_input: Payloads,
+        update_request: RequestContext,
+        update_timeout: Duration,
+        wait_policy: UpdateWaitPolicy,
+        update_request_bytes: u64,
+        refusals: NewRunRefusals,
+        start_call: Option<StartCall>,
+    ) -> Result<MultiOperationResult> {
+        let mut admitted = false;
         let refuse = |refusal: &Option<String>| match refusal {
             Some(message) => Err(MultiOperationError::StartRefused {
                 message: message.clone(),
@@ -601,6 +671,8 @@ where
                     self.refuse_absent_pinned_version(&request, &refusals)
                         .await?;
                     refuse(&refusals.own)?;
+                    self.admit_new_run(start_call, &mut admitted)
+                        .map_err(MultiOperationError::from)?;
                     match self
                         .start_and_update_fresh(
                             &request,
@@ -624,6 +696,8 @@ where
                     self.refuse_absent_pinned_version(&request, &refusals)
                         .await?;
                     refuse(&refusals.own)?;
+                    self.admit_new_run(start_call, &mut admitted)
+                        .map_err(MultiOperationError::from)?;
                     match self
                         .start_and_update_fresh(
                             &request,
@@ -828,8 +902,7 @@ where
         &self,
         request: SignalWithStartRequest,
     ) -> Result<SignalWithStartResult> {
-        self.signal_with_start_workflow_refusing_new_run(request, None)
-            .await
+        self.signal_with_start_body(request, None, None).await
     }
 
     /// [`Self::signal_with_start_workflow`] for a request that carries a
@@ -839,11 +912,30 @@ where
     /// a running workflow is signalled without it
     /// (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:30-55
     /// @ v1.31.0`).
+    ///
+    /// This is a client's SignalWithStartWorkflowExecution, so at the same
+    /// point it asks the start limit for a place and, without one, answers
+    /// [`StartRefusedForLoad`]; a running workflow is signalled without one.
     pub async fn signal_with_start_workflow_refusing_new_run(
+        &self,
+        request: SignalWithStartRequest,
+        own_refusal: Option<String>,
+    ) -> Result<SignalWithStartResult> {
+        self.signal_with_start_body(
+            request,
+            own_refusal,
+            Some(StartCall::SignalWithStartWorkflowExecution),
+        )
+        .await
+    }
+
+    async fn signal_with_start_body(
         &self,
         mut request: SignalWithStartRequest,
         own_refusal: Option<String>,
+        start_call: Option<StartCall>,
     ) -> Result<SignalWithStartResult> {
+        let mut admitted = false;
         apply_client_cron_signal_backoff(&mut request)?;
         const MAX_RESOLUTION_ATTEMPTS: usize = 5;
         for _ in 0..MAX_RESOLUTION_ATTEMPTS {
@@ -914,6 +1006,7 @@ where
                 }
                 .into());
             }
+            self.admit_new_run(start_call, &mut admitted)?;
             let command = Command::SignalWithStart(request.clone());
             let result = match incumbent {
                 Some(run_key) => {

@@ -7382,6 +7382,16 @@ impl WorkflowService {
                                 crate::grpc::runtime_adapter::registry_error_to_edge(error),
                             )),
                         ),
+                        // The start would create a run while the engine is
+                        // overloaded: the start leg carries the overloaded
+                        // refusal and the update aborts as the sibling, as
+                        // any start-leg error does
+                        // (service/history/api/multioperation/api.go @ v1.32.0).
+                        Ok(MultiOperationError::StartRefusedForLoad(refused)) => Ok(
+                            ExecuteMultiOperationOutcome::Failed(MultiOperationFailure::Start(
+                                EdgeError::StartRefusedForLoad(refused.to_string()),
+                            )),
+                        ),
                         // Update leg failed: run its source through the same
                         // anyhow→EdgeError pipeline standalone update uses so
                         // typed aborts (NotFound closing-abort,
@@ -9975,6 +9985,7 @@ fn grpc_error_code(error: &EdgeError) -> &'static str {
         EdgeError::WorkflowClosing => "resource_exhausted",
         EdgeError::WorkflowBusy => "resource_exhausted",
         EdgeError::LaneOverloaded(_) => "resource_exhausted",
+        EdgeError::StartRefusedForLoad(_) => "resource_exhausted",
         EdgeError::PersistenceLimitExceeded => "resource_exhausted",
         EdgeError::ConsistentQueryBufferExceeded => "resource_exhausted",
         EdgeError::WorkflowNotReady(_) => "failed_precondition",

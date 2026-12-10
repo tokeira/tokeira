@@ -11963,6 +11963,50 @@ mod tests {
         assert_eq!(failure.statuses[1].code, Code::Aborted as i32);
     }
 
+    /// A start leg refused for load carries the overloaded refusal, with its
+    /// `ResourceExhaustedFailure` detail, and the update leg aborts.
+    #[test]
+    fn multi_operation_start_refused_for_load_keeps_the_overloaded_refusal() {
+        use tokeira_proto::public::temporal::api::{
+            enums::v1::{ResourceExhaustedCause, ResourceExhaustedScope},
+            errordetails::v1::ResourceExhaustedFailure,
+        };
+
+        let status = multi_operation_failure_to_status(MultiOperationFailure::Start(
+            crate::errors::EdgeError::StartRefusedForLoad(
+                tokeira_runtime::StartRefusedForLoad.to_string(),
+            ),
+        ));
+        assert_eq!(status.code(), Code::ResourceExhausted);
+        assert_eq!(status.message(), "Update-with-Start could not be executed.");
+
+        let rpc_status = RpcStatus::decode(status.details()).expect("decode google.rpc.Status");
+        let failure = errordetails_proto::MultiOperationExecutionFailure::decode(
+            rpc_status.details[0].value.as_slice(),
+        )
+        .expect("decode MultiOperationExecutionFailure");
+        assert_eq!(failure.statuses.len(), 2);
+        assert_eq!(failure.statuses[0].code, Code::ResourceExhausted as i32);
+        assert_eq!(
+            failure.statuses[0].message,
+            "The server is at capacity; retry the start after a backoff."
+        );
+        let start_detail = &failure.statuses[0].details[0];
+        assert_eq!(
+            start_detail.type_url,
+            "type.googleapis.com/temporal.api.errordetails.v1.ResourceExhaustedFailure"
+        );
+        let exhausted = ResourceExhaustedFailure::decode(start_detail.value.as_slice())
+            .expect("decode ResourceExhaustedFailure");
+        assert_eq!(
+            exhausted.cause,
+            ResourceExhaustedCause::SystemOverloaded as i32
+        );
+        assert_eq!(exhausted.scope, ResourceExhaustedScope::System as i32);
+        assert_eq!(failure.statuses[1].code, Code::Aborted as i32);
+        assert_eq!(failure.statuses[1].message, "Operation was aborted.");
+    }
+
     /// `UpdateFailed{started: true}`: the start leg durably applied, so op0
     /// serializes as code OK (empty message, no details) while op1 carries
     /// the update's own error and drives the top-level code.

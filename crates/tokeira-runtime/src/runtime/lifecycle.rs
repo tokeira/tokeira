@@ -507,9 +507,8 @@ where
     /// update in ONE `Command::StartAndUpdate` transition so a crash can never
     /// separate them.
     ///
-    /// `update_header` and `update_request.caller_identity` are the update's
-    /// input header and `Meta.identity` as the caller sent them; the update
-    /// keeps both, and the worker receives the identity in its request.
+    /// `update` is the update's request as the caller sent it. The worker
+    /// receives it whole, and the update's accepted event records it.
     ///
     /// `callbacks_without_request_id` says the update carries completion
     /// callbacks and no request id. Every leg but the return of a completed
@@ -521,10 +520,7 @@ where
     pub async fn execute_multi_operation(
         &self,
         request: StartRequest,
-        update_id: String,
-        update_name: String,
-        update_input: Payloads,
-        update_header: Option<Headers>,
+        update: AdmittedUpdateRequest,
         update_request: RequestContext,
         update_timeout: Duration,
         wait_policy: UpdateWaitPolicy,
@@ -533,10 +529,7 @@ where
     ) -> Result<MultiOperationResult> {
         self.execute_multi_operation_refusing_new_run(
             request,
-            update_id,
-            update_name,
-            update_input,
-            update_header,
+            update,
             update_request,
             update_timeout,
             wait_policy,
@@ -570,10 +563,7 @@ where
     pub async fn execute_multi_operation_refusing_new_run(
         &self,
         request: StartRequest,
-        update_id: String,
-        update_name: String,
-        update_input: Payloads,
-        update_header: Option<Headers>,
+        update: AdmittedUpdateRequest,
         update_request: RequestContext,
         update_timeout: Duration,
         wait_policy: UpdateWaitPolicy,
@@ -584,10 +574,7 @@ where
         retry_closing_update(|| {
             self.execute_multi_operation_once(
                 request.clone(),
-                update_id.clone(),
-                update_name.clone(),
-                update_input.clone(),
-                update_header.clone(),
+                update.clone(),
                 update_request.clone(),
                 update_timeout,
                 wait_policy.clone(),
@@ -605,10 +592,7 @@ where
     async fn execute_multi_operation_once(
         &self,
         request: StartRequest,
-        update_id: String,
-        update_name: String,
-        update_input: Payloads,
-        update_header: Option<Headers>,
+        update: AdmittedUpdateRequest,
         update_request: RequestContext,
         update_timeout: Duration,
         wait_policy: UpdateWaitPolicy,
@@ -616,6 +600,7 @@ where
         callbacks_without_request_id: bool,
         refusals: NewRunRefusals,
     ) -> Result<MultiOperationResult> {
+        let update_id = update.update_id.clone();
         let refuse_callbacks = || MultiOperationError::UpdateFailed {
             started: false,
             source: crate::errors::UpdateCallbacksWithoutRequestId.into(),
@@ -773,11 +758,7 @@ where
                     match self
                         .start_and_update_fresh(
                             &request,
-                            &update_id,
-                            &update_name,
-                            &update_input,
-                            &update_header,
-                            &update_request,
+                            &update,
                             update_timeout,
                             wait_policy.clone(),
                             update_request_bytes,
@@ -794,11 +775,7 @@ where
                     match self
                         .start_and_update_fresh(
                             &request,
-                            &update_id,
-                            &update_name,
-                            &update_input,
-                            &update_header,
-                            &update_request,
+                            &update,
                             update_timeout,
                             wait_policy.clone(),
                             update_request_bytes,
@@ -842,10 +819,7 @@ where
                     let update = self
                         .update_workflow(
                             execution,
-                            update_id,
-                            update_name,
-                            update_input,
-                            update_header,
+                            update,
                             update_request,
                             update_timeout,
                             wait_policy,
@@ -925,9 +899,9 @@ where
             .map_err(|error| MultiOperationError::StartVersionRefused(error).into())
     }
 
-    /// Fresh-start leg: register the update transport BEFORE the commit (the
-    /// registry keeps the name, input, header and identity the worker's
-    /// message is built from; the kernel folds only the id), submit the atomic
+    /// Fresh-start leg: register the update's request BEFORE the commit (the
+    /// registry carries the request the first workflow task delivers and the
+    /// accepted event records; the kernel folds only the id), submit the atomic
     /// `StartAndUpdate`, then drive the update wait. Returns `None` on a lost
     /// start race so the caller re-resolves. The caller has already refused an
     /// update the new run's limits would refuse.
@@ -935,11 +909,7 @@ where
     async fn start_and_update_fresh(
         &self,
         request: &StartRequest,
-        update_id: &str,
-        update_name: &str,
-        update_input: &Payloads,
-        update_header: &Option<Headers>,
-        update_request: &RequestContext,
+        update: &AdmittedUpdateRequest,
         update_timeout: Duration,
         wait_policy: UpdateWaitPolicy,
         update_request_bytes: u64,
@@ -948,13 +918,10 @@ where
         let mut request = request.clone();
         prepare_start_request(&mut request, false)?;
         let (wait_tx, wait_rx) = oneshot::channel();
+        let update_id = update.update_id.as_str();
         self.update_registry.register(
             request.run_key,
-            update_id.to_string(),
-            update_name.to_string(),
-            update_input.clone(),
-            update_header.clone(),
-            update_request.caller_identity.clone().unwrap_or_default(),
+            update.clone(),
             update_request_bytes,
             wait_policy.clone(),
             wait_tx,

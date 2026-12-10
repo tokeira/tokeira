@@ -902,8 +902,8 @@ ProtocolMessage is the carrier mechanism for update events within a WFT completi
 
 The worker sends `ProtocolMessage` commands interleaved with other workflow commands (ScheduleActivity, StartTimer, etc.). Each ProtocolMessage carries an `UpdateProtocolBody` that determines what event to emit:
 
-- `UpdateProtocolBody::Accepted { update_id, update_name, input }` — emit `WorkflowExecutionUpdateAccepted`, add `PendingUpdate` to state. Reject with `DuplicateUpdateId` if the update_id is already pending.
-- `UpdateProtocolBody::Completed { update_id, result }` — emit `WorkflowExecutionUpdateCompleted`, remove from pending. Reject with `UnknownUpdate` if not found.
+- `UpdateProtocolBody::Accepted { update_id, accepted_request, sequencing_event_id }` — emit `WorkflowExecutionUpdateAccepted` carrying the admitted request (none when a `WorkflowExecutionUpdateAdmitted` event of the run carries the update), add `PendingUpdate` to state. Reject with `DuplicateUpdateId` if the update_id is already pending.
+- `UpdateProtocolBody::Completed { update_id, result, failure, identity }` — emit `WorkflowExecutionUpdateCompleted` carrying the worker's identity, remove from pending. Reject with `UnknownUpdate` if not found.
 - `UpdateProtocolBody::Rejected { update_id, failure }` — emit `WorkflowExecutionUpdateRejected`, remove from pending. Reject with `UnknownUpdate` if not found.
 
 Since the kernel processes workflow commands sequentially, the position of the ProtocolMessage in the command list directly determines where the update event lands in the event sequence. No buffering or reordering is needed.

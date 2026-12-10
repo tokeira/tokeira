@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use prost::Message;
 use tokeira_kernel::{
     command::{FieldChange, MemoPatch, SearchAttributesPatch},
-    event::{HistoryEvent, HistoryEventKind},
+    event::{AdmittedUpdateRequest, HistoryEvent, HistoryEventKind, UpdateAdmittedOrigin},
     state::{
         ContinueAsNewVersioningBehavior, VersionTarget, VersioningBehavior, VersioningOverride,
         WorkerDeploymentVersionRef, WorkflowVersioningInfo,
@@ -28,9 +28,10 @@ use tokeira_kernel::{
 };
 use tokeira_proto::{
     conversions::common::{
-        headers_from_domain, payload_from_domain, payload_to_failure, payload_to_optional_failure,
-        payloads_from_domain, search_attr_value_to_payload, task_queue_from_domain,
-        to_opt_proto_duration, to_proto_duration, to_proto_timestamp,
+        headers_from_domain, headers_to_domain, payload_from_domain, payload_to_failure,
+        payload_to_optional_failure, payloads_from_domain, payloads_to_domain,
+        search_attr_value_to_payload, task_queue_from_domain, to_opt_proto_duration,
+        to_proto_duration, to_proto_timestamp,
     },
     enums, history,
     public::temporal::api::{
@@ -39,6 +40,77 @@ use tokeira_proto::{
     },
 };
 use tokeira_types::EventPrincipal;
+
+/// The protobuf encoding of each message, in order: how an update's callbacks
+/// and links are kept in an [`AdmittedUpdateRequest`].
+pub(crate) fn encode_each<M: Message>(messages: &[M]) -> Vec<Vec<u8>> {
+    messages.iter().map(Message::encode_to_vec).collect()
+}
+
+/// The messages [`encode_each`] encoded. Every stored encoding was written by
+/// `encode_each` from a decoded message, so each decodes; one that did not
+/// would be left out.
+fn decode_each<M: Message + Default>(encoded: &[Vec<u8>]) -> Vec<M> {
+    encoded
+        .iter()
+        .filter_map(|bytes| M::decode(bytes.as_slice()).ok())
+        .collect()
+}
+
+/// An admitted update's request as `temporal.api.update.v1.Request`.
+///
+/// The worker's update message, the accepted event's `accepted_request` and
+/// the admitted event's `request` are all this one rendering of the one stored
+/// request, so the request a worker received is the request an SDK rebuilds
+/// from history (`service/history/workflow/update/update.go:563-591, 625-647`;
+/// `service/history/historybuilder/event_factory.go:432-474 @ v1.32.0`).
+pub(crate) fn update_request_to_proto(request: &AdmittedUpdateRequest) -> proto_update::Request {
+    proto_update::Request {
+        request_id: request.request_id.clone(),
+        completion_callbacks: decode_each(&request.completion_callbacks),
+        links: decode_each(&request.links),
+        meta: Some(proto_update::Meta {
+            update_id: request.update_id.clone(),
+            identity: request.identity.clone(),
+        }),
+        input: Some(proto_update::Input {
+            header: request.header.as_ref().map(headers_from_domain),
+            name: request.update_name.clone(),
+            args: Some(payloads_from_domain(&request.input)),
+        }),
+    }
+}
+
+/// The request a worker echoed in an acceptance, as the request to record for
+/// an update the owner no longer holds. `update_id` is the message's protocol
+/// instance id, which v1.32.0 takes as the rebuilt update's id
+/// (`TryResurrect`, `service/history/workflow/update/registry.go:238-281
+/// @ v1.32.0`).
+pub(crate) fn update_request_from_proto(
+    update_id: &str,
+    request: &proto_update::Request,
+) -> AdmittedUpdateRequest {
+    let input = request.input.as_ref();
+    AdmittedUpdateRequest {
+        update_id: update_id.to_string(),
+        identity: request
+            .meta
+            .as_ref()
+            .map(|meta| meta.identity.clone())
+            .unwrap_or_default(),
+        update_name: input.map(|input| input.name.clone()).unwrap_or_default(),
+        header: input
+            .and_then(|input| input.header.as_ref())
+            .map(headers_to_domain),
+        input: input
+            .and_then(|input| input.args.as_ref())
+            .map(payloads_to_domain)
+            .unwrap_or_default(),
+        request_id: request.request_id.clone(),
+        completion_callbacks: encode_each(&request.completion_callbacks),
+        links: encode_each(&request.links),
+    }
+}
 
 /// Serialize a slice of kernel history events into
 /// proto-encoded bytes representing a
@@ -251,6 +323,23 @@ fn event_links(event: &HistoryEvent) -> Vec<proto_common::Link> {
         HistoryEventKind::WorkflowExecutionOptionsUpdated { attached_links, .. } => {
             attached_links.iter().map(link_to_proto).collect()
         }
+        // The accepted event carries the links of its request's Nexus
+        // callbacks (`AddWorkflowExecutionUpdateAcceptedEvent`,
+        // `service/history/workflow/mutable_state_impl.go:5652-5673
+        // @ v1.32.0`).
+        HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+            accepted_request: Some(request),
+            ..
+        } => decode_each::<proto_common::Callback>(&request.completion_callbacks)
+            .into_iter()
+            .filter(|callback| {
+                matches!(
+                    callback.variant,
+                    Some(proto_common::callback::Variant::Nexus(_))
+                )
+            })
+            .flat_map(|callback| callback.links)
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -374,6 +463,55 @@ fn pause_marker(marker_name: &str, identity: &str, reason: &str, request_id: &st
     })
 }
 
+/// The accepted event's attributes. The server's outgoing message id for the
+/// update's request is `"{update_id}/request"` (`outgoingMessageID`,
+/// `service/history/workflow/update/update.go`), which
+/// `CreateWorkflowExecutionUpdateAcceptedEvent` records with the request
+/// (`service/history/historybuilder/event_factory.go:432-448 @ v1.32.0`).
+fn update_accepted_attributes(
+    update_id: &str,
+    accepted_request_sequencing_event_id: i64,
+    accepted_request: Option<proto_update::Request>,
+) -> Attributes {
+    Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(
+        history::WorkflowExecutionUpdateAcceptedEventAttributes {
+            protocol_instance_id: update_id.to_string(),
+            accepted_request_message_id: format!("{update_id}/request"),
+            accepted_request_sequencing_event_id,
+            accepted_request,
+        },
+    )
+}
+
+/// The completed event's attributes: `meta`, `outcome` and
+/// `accepted_event_id`
+/// (`service/history/historybuilder/event_factory.go:450-463 @ v1.32.0`).
+fn update_completed_attributes(
+    update_id: &str,
+    identity: &str,
+    accepted_event_id: i64,
+    outcome: &tokeira_kernel::UpdateEventOutcome,
+) -> Attributes {
+    let value = match outcome {
+        tokeira_kernel::UpdateEventOutcome::Success(result) => {
+            proto_update::outcome::Value::Success(payloads_from_domain(result))
+        }
+        tokeira_kernel::UpdateEventOutcome::Failure(failure) => {
+            proto_update::outcome::Value::Failure(payload_to_failure(failure))
+        }
+    };
+    Attributes::WorkflowExecutionUpdateCompletedEventAttributes(
+        history::WorkflowExecutionUpdateCompletedEventAttributes {
+            meta: Some(proto_update::Meta {
+                update_id: update_id.to_string(),
+                identity: identity.to_string(),
+            }),
+            outcome: Some(proto_update::Outcome { value: Some(value) }),
+            accepted_event_id,
+        },
+    )
+}
+
 fn event_type_for_kind(kind: &HistoryEventKind) -> i32 {
     use tokeira_proto::enums::EventType as E;
     let et = match kind {
@@ -466,10 +604,12 @@ fn event_type_for_kind(kind: &HistoryEventKind) -> i32 {
         HistoryEventKind::NexusOperationCancelRequestFailed { .. } => {
             E::NexusOperationCancelRequestFailed
         }
-        HistoryEventKind::WorkflowExecutionUpdateAccepted { .. } => {
+        HistoryEventKind::WorkflowExecutionUpdateAccepted { .. }
+        | HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 { .. } => {
             E::WorkflowExecutionUpdateAccepted
         }
-        HistoryEventKind::WorkflowExecutionUpdateAdmitted { .. } => {
+        HistoryEventKind::WorkflowExecutionUpdateAdmitted { .. }
+        | HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 { .. } => {
             E::WorkflowExecutionUpdateAdmitted
         }
         HistoryEventKind::WorkflowPropertiesModified { .. } => E::WorkflowPropertiesModified,
@@ -477,7 +617,8 @@ fn event_type_for_kind(kind: &HistoryEventKind) -> i32 {
             E::UpsertWorkflowSearchAttributes
         }
         HistoryEventKind::WorkflowExecutionUpdateCompleted { .. }
-        | HistoryEventKind::WorkflowExecutionUpdateCompletedV2 { .. } => {
+        | HistoryEventKind::WorkflowExecutionUpdateCompletedV2 { .. }
+        | HistoryEventKind::WorkflowExecutionUpdateCompletedV3 { .. } => {
             E::WorkflowExecutionUpdateCompleted
         }
         HistoryEventKind::WorkflowExecutionUpdateRejected { .. } => {
@@ -1766,63 +1907,64 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                 ..Default::default()
             },
         ),
+        // The earlier form holds the update's id, name and arguments, which
+        // are all of the request it can render.
         HistoryEventKind::WorkflowExecutionUpdateAccepted {
             update_id,
             update_name,
             input,
             accepted_request_sequencing_event_id,
-        } => Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(
-            history::WorkflowExecutionUpdateAcceptedEventAttributes {
-                protocol_instance_id: update_id.clone(),
-                // The server's outgoing message id for the update request is
-                // `"{update_id}/request"` (`outgoingMessageID`,
-                // update/update.go:451-454, recorded on the accepted event by
-                // event_factory.go:424-440 @ v1.31.0; spec speculative-wft
-                // Req 7.1).
-                accepted_request_message_id: format!("{update_id}/request"),
-                accepted_request_sequencing_event_id: *accepted_request_sequencing_event_id,
-                accepted_request: Some(proto_update::Request {
-                    request_id: String::new(),
-                    completion_callbacks: Vec::new(),
-                    links: Vec::new(),
-                    meta: Some(proto_update::Meta {
-                        update_id: update_id.clone(),
-                        identity: String::new(),
-                    }),
-                    input: Some(proto_update::Input {
-                        header: None,
-                        name: update_name.clone(),
-                        args: Some(payloads_from_domain(input)),
-                    }),
-                }),
-                ..Default::default()
-            },
+        } => update_accepted_attributes(
+            update_id,
+            *accepted_request_sequencing_event_id,
+            Some(update_request_to_proto(&AdmittedUpdateRequest::new(
+                update_id.clone(),
+                update_name.clone(),
+                input.clone(),
+            ))),
         ),
+        HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+            update_id,
+            update_name: _,
+            accepted_request_sequencing_event_id,
+            accepted_request,
+        } => update_accepted_attributes(
+            update_id,
+            *accepted_request_sequencing_event_id,
+            accepted_request.as_ref().map(update_request_to_proto),
+        ),
+        // The earlier form was written only by a reset's reapply, so its
+        // origin is REAPPLY.
         HistoryEventKind::WorkflowExecutionUpdateAdmitted {
             update_id,
             update_name,
             input,
         } => Attributes::WorkflowExecutionUpdateAdmittedEventAttributes(
             history::WorkflowExecutionUpdateAdmittedEventAttributes {
-                request: Some(proto_update::Request {
-                    request_id: String::new(),
-                    completion_callbacks: Vec::new(),
-                    links: Vec::new(),
-                    meta: Some(proto_update::Meta {
-                        update_id: update_id.clone(),
-                        identity: String::new(),
-                    }),
-                    input: Some(proto_update::Input {
-                        header: None,
-                        name: update_name.clone(),
-                        args: Some(payloads_from_domain(input)),
-                    }),
-                }),
-                // The only admitted-event author today is the reset reapply
-                // path (UPDATE_ADMITTED_EVENT_ORIGIN_REAPPLY).
-                origin: tokeira_proto::enums::UpdateAdmittedEventOrigin::Reapply as i32,
+                request: Some(update_request_to_proto(&AdmittedUpdateRequest::new(
+                    update_id.clone(),
+                    update_name.clone(),
+                    input.clone(),
+                ))),
+                origin: enums::UpdateAdmittedEventOrigin::Reapply as i32,
             },
         ),
+        // `CreateWorkflowExecutionUpdateAdmittedEvent` writes the request and
+        // the origin (`service/history/historybuilder/event_factory.go:465-474
+        // @ v1.32.0`).
+        HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 { request, origin } => {
+            Attributes::WorkflowExecutionUpdateAdmittedEventAttributes(
+                history::WorkflowExecutionUpdateAdmittedEventAttributes {
+                    request: Some(update_request_to_proto(request)),
+                    origin: match origin {
+                        UpdateAdmittedOrigin::Unspecified => {
+                            enums::UpdateAdmittedEventOrigin::Unspecified
+                        }
+                        UpdateAdmittedOrigin::Reapply => enums::UpdateAdmittedEventOrigin::Reapply,
+                    } as i32,
+                },
+            )
+        }
         HistoryEventKind::WorkflowPropertiesModified {
             workflow_task_completed_event_id,
             patch,
@@ -1873,29 +2015,19 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             update_name: _,
             accepted_event_id,
             outcome,
-        } => {
-            let outcome_value = match outcome {
-                tokeira_kernel::UpdateEventOutcome::Success(result) => {
-                    proto_update::outcome::Value::Success(payloads_from_domain(result))
-                }
-                tokeira_kernel::UpdateEventOutcome::Failure(failure) => {
-                    proto_update::outcome::Value::Failure(payload_to_failure(failure))
-                }
-            };
-            Attributes::WorkflowExecutionUpdateCompletedEventAttributes(
-                history::WorkflowExecutionUpdateCompletedEventAttributes {
-                    meta: Some(proto_update::Meta {
-                        update_id: update_id.clone(),
-                        identity: String::new(),
-                    }),
-                    outcome: Some(proto_update::Outcome {
-                        value: Some(outcome_value),
-                    }),
-                    accepted_event_id: *accepted_event_id,
-                    ..Default::default()
-                },
-            )
-        }
+        } => update_completed_attributes(update_id, "", *accepted_event_id, outcome),
+        // The event's meta is the worker's response meta: the update's id and
+        // the identity the worker sent
+        // (`service/history/workflow/update/update.go:775-785`;
+        // `service/history/historybuilder/event_factory.go:450-463
+        // @ v1.32.0`).
+        HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+            update_id,
+            identity,
+            update_name: _,
+            accepted_event_id,
+            outcome,
+        } => update_completed_attributes(update_id, identity, *accepted_event_id, outcome),
         HistoryEventKind::WorkflowExecutionUpdateRejected {
             update_id,
             failure,
@@ -2686,6 +2818,145 @@ mod tests {
                 }
             }),
         ]
+    }
+
+    // Feature: v132-lifecycle-fidelity, Property 25: update event forms.
+    // The earlier forms render what they hold, an update's id, name and
+    // arguments, and the current forms render the request and the worker's
+    // identity (event_factory.go:432-474 @ v1.32.0).
+    #[test]
+    fn update_event_forms_render_what_they_hold() {
+        let args = Payloads(vec![Payload::new(b"args".to_vec())]);
+        let bare = proto_update::Request {
+            meta: Some(proto_update::Meta {
+                update_id: "update".into(),
+                identity: String::new(),
+            }),
+            input: Some(proto_update::Input {
+                header: None,
+                name: "handler".into(),
+                args: Some(payloads_from_domain(&args)),
+            }),
+            ..Default::default()
+        };
+        let render = |kind| {
+            let mut history = history_to_proto(&[HistoryEvent {
+                event_id: 9,
+                happened_at: OffsetDateTime::UNIX_EPOCH,
+                kind,
+            }]);
+            let event = history.events.remove(0);
+            (event.event_type, event.attributes.expect("attributes"))
+        };
+        let accepted = |accepted_request| {
+            (
+                enums::EventType::WorkflowExecutionUpdateAccepted as i32,
+                Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(
+                    history::WorkflowExecutionUpdateAcceptedEventAttributes {
+                        protocol_instance_id: "update".into(),
+                        accepted_request_message_id: "update/request".into(),
+                        accepted_request_sequencing_event_id: 4,
+                        accepted_request,
+                    },
+                ),
+            )
+        };
+        let admitted = |origin| {
+            (
+                enums::EventType::WorkflowExecutionUpdateAdmitted as i32,
+                Attributes::WorkflowExecutionUpdateAdmittedEventAttributes(
+                    history::WorkflowExecutionUpdateAdmittedEventAttributes {
+                        request: Some(bare.clone()),
+                        origin: origin as i32,
+                    },
+                ),
+            )
+        };
+        let completed = |identity: &str| {
+            (
+                enums::EventType::WorkflowExecutionUpdateCompleted as i32,
+                Attributes::WorkflowExecutionUpdateCompletedEventAttributes(
+                    history::WorkflowExecutionUpdateCompletedEventAttributes {
+                        meta: Some(proto_update::Meta {
+                            update_id: "update".into(),
+                            identity: identity.into(),
+                        }),
+                        outcome: Some(proto_update::Outcome {
+                            value: Some(proto_update::outcome::Value::Success(
+                                payloads_from_domain(&args),
+                            )),
+                        }),
+                        accepted_event_id: 8,
+                    },
+                ),
+            )
+        };
+        let request = AdmittedUpdateRequest::new("update", "handler", args.clone());
+        let outcome = tokeira_kernel::UpdateEventOutcome::Success(args.clone());
+
+        assert_eq!(
+            render(HistoryEventKind::WorkflowExecutionUpdateAccepted {
+                update_id: "update".into(),
+                update_name: "handler".into(),
+                input: args.clone(),
+                accepted_request_sequencing_event_id: 4,
+            }),
+            accepted(Some(bare.clone()))
+        );
+        assert_eq!(
+            render(HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+                update_id: "update".into(),
+                update_name: "handler".into(),
+                accepted_request_sequencing_event_id: 4,
+                accepted_request: None,
+            }),
+            accepted(None)
+        );
+        assert_eq!(
+            render(HistoryEventKind::WorkflowExecutionUpdateAdmitted {
+                update_id: "update".into(),
+                update_name: "handler".into(),
+                input: args.clone(),
+            }),
+            admitted(enums::UpdateAdmittedEventOrigin::Reapply)
+        );
+        for (origin, rendered) in [
+            (
+                UpdateAdmittedOrigin::Unspecified,
+                enums::UpdateAdmittedEventOrigin::Unspecified,
+            ),
+            (
+                UpdateAdmittedOrigin::Reapply,
+                enums::UpdateAdmittedEventOrigin::Reapply,
+            ),
+        ] {
+            assert_eq!(
+                render(HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 {
+                    request: request.clone(),
+                    origin,
+                }),
+                admitted(rendered)
+            );
+        }
+        assert_eq!(
+            render(HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
+                update_id: "update".into(),
+                update_name: "handler".into(),
+                accepted_event_id: 8,
+                outcome: outcome.clone(),
+            }),
+            completed("")
+        );
+        assert_eq!(
+            render(HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+                update_id: "update".into(),
+                identity: "worker".into(),
+                update_name: "handler".into(),
+                accepted_event_id: 8,
+                outcome,
+            }),
+            completed("worker")
+        );
     }
 
     fn arb_history_event() -> impl Strategy<Value = HistoryEvent> {

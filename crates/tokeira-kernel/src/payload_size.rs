@@ -141,6 +141,19 @@ pub fn buffered_event_payload_size(kind: &HistoryEventKind) -> usize {
         HistoryEventKind::WorkflowExecutionUpdateAdmitted { input, .. } => {
             payloads_encoded_len(input)
         }
+        // The request's arguments and header, and its callbacks and links,
+        // each as a repeated message field. v1.32.0 counts the whole event,
+        // request included (`event_store.go:120-132 @ v1.32.0`).
+        HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 { request, .. } => {
+            payloads_encoded_len(&request.input)
+                + request.header.as_ref().map_or(0, headers_encoded_len)
+                + request
+                    .completion_callbacks
+                    .iter()
+                    .chain(&request.links)
+                    .map(|message| 1 + varint_len(message.len() as u64) + message.len())
+                    .sum::<usize>()
+        }
         // Buffered kinds that carry no payload.
         HistoryEventKind::TimerFired { .. }
         | HistoryEventKind::WorkflowExecutionCancelRequested { .. }
@@ -188,8 +201,10 @@ pub fn buffered_event_payload_size(kind: &HistoryEventKind) -> usize {
         | HistoryEventKind::NexusOperationScheduled { .. }
         | HistoryEventKind::NexusOperationCancelRequested { .. }
         | HistoryEventKind::WorkflowExecutionUpdateAccepted { .. }
+        | HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 { .. }
         | HistoryEventKind::WorkflowExecutionUpdateCompleted { .. }
-        | HistoryEventKind::WorkflowExecutionUpdateCompletedV2 { .. } => 0,
+        | HistoryEventKind::WorkflowExecutionUpdateCompletedV2 { .. }
+        | HistoryEventKind::WorkflowExecutionUpdateCompletedV3 { .. } => 0,
     }
 }
 
@@ -345,6 +360,51 @@ mod tests {
         assert_eq!(varint_len(16_383), 2);
         assert_eq!(varint_len(16_384), 3);
         assert_eq!(varint_len(u64::MAX), 10);
+    }
+
+    // A buffered admitted event counts its request's arguments, header,
+    // callbacks and links, and accepted and completed events, which never
+    // buffer, count nothing (`event_store.go:120-132, 300-341 @ v1.32.0`).
+    #[test]
+    fn update_events_count_the_admitted_request() {
+        let input = Payloads(vec![Payload::new(vec![7; 10])]);
+        let header = Headers([("key".to_string(), Payload::new(vec![7; 5]))].into());
+        let bare = crate::event::AdmittedUpdateRequest::new("update", "handler", input.clone());
+        let admitted = |request| HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 {
+            request,
+            origin: crate::event::UpdateAdmittedOrigin::Reapply,
+        };
+        let args = payloads_encoded_len(&input);
+        assert_eq!(buffered_event_payload_size(&admitted(bare.clone())), args);
+        let whole = crate::event::AdmittedUpdateRequest {
+            header: Some(header.clone()),
+            completion_callbacks: vec![vec![0; 3], vec![0; 200]],
+            links: vec![Vec::new()],
+            ..bare
+        };
+        assert_eq!(
+            buffered_event_payload_size(&admitted(whole.clone())),
+            args + headers_encoded_len(&header) + (2 + 3) + (3 + 200) + 2
+        );
+        assert_eq!(
+            buffered_event_payload_size(&HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+                update_id: "update".into(),
+                update_name: "handler".into(),
+                accepted_request_sequencing_event_id: 1,
+                accepted_request: Some(whole),
+            }),
+            0
+        );
+        assert_eq!(
+            buffered_event_payload_size(&HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+                update_id: "update".into(),
+                identity: "worker".into(),
+                update_name: "handler".into(),
+                accepted_event_id: 1,
+                outcome: crate::event::UpdateEventOutcome::Success(input),
+            }),
+            0
+        );
     }
 
     // The lengths of Go's `json.Marshal` of each list, recorded from Go.

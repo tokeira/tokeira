@@ -7073,7 +7073,7 @@ fn update_completed_happy_path() {
     // variant is decode-only (spec speculative-wft K6).
     assert!(matches!(
         transition.history_events[1].kind,
-        HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
+        HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
             outcome: tokeira_kernel::UpdateEventOutcome::Success(..),
             ..
         }
@@ -7269,9 +7269,12 @@ fn protocol_message_accepted_body() {
                 commands: vec![WorkflowCommand::ProtocolMessage {
                     message_id: "msg-1".into(),
                     body: UpdateProtocolBody::Accepted {
+                        accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+                            "update-1".to_string(),
+                            "handler".to_string(),
+                            payloads("input"),
+                        )),
                         update_id: "update-1".into(),
-                        update_name: "handler".into(),
-                        input: payloads("input"),
                         sequencing_event_id: 1,
                     },
                 }],
@@ -7292,7 +7295,7 @@ fn protocol_message_accepted_body() {
 
     assert!(matches!(
         transition.history_events[1].kind,
-        HistoryEventKind::WorkflowExecutionUpdateAccepted { .. }
+        HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 { .. }
     ));
     assert!(
         transition
@@ -7332,6 +7335,7 @@ fn protocol_message_completed_body() {
                         update_id: "update-1".into(),
                         result: payloads("done"),
                         failure: None,
+                        identity: String::new(),
                     },
                 }],
                 eager_activities: Default::default(),
@@ -7352,7 +7356,7 @@ fn protocol_message_completed_body() {
     // decode-only (spec speculative-wft K6).
     assert!(matches!(
         transition.history_events[1].kind,
-        HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
+        HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
             outcome: tokeira_kernel::UpdateEventOutcome::Success(..),
             ..
         }
@@ -9468,9 +9472,12 @@ fn speculative_completion_request(
 
 fn accepted_body(update_id: &str, sequencing_event_id: i64) -> UpdateProtocolBody {
     UpdateProtocolBody::Accepted {
+        accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+            update_id.to_string(),
+            "handler".to_string(),
+            payloads("input"),
+        )),
         update_id: update_id.into(),
-        update_name: "handler".into(),
-        input: payloads("input"),
         sequencing_event_id,
     }
 }
@@ -9610,6 +9617,7 @@ fn speculative_accept_complete_materializes_late() {
                             update_id: "update-1".into(),
                             result: payloads("done"),
                             failure: None,
+                            identity: String::new(),
                         },
                     },
                 ],
@@ -9643,7 +9651,7 @@ fn speculative_accept_complete_materializes_late() {
         }
     ));
     match &transition.history_events[3].kind {
-        HistoryEventKind::WorkflowExecutionUpdateAccepted {
+        HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
             update_id,
             accepted_request_sequencing_event_id,
             ..
@@ -9655,7 +9663,7 @@ fn speculative_accept_complete_materializes_late() {
         other => panic!("expected UpdateAccepted, got {other:?}"),
     }
     match &transition.history_events[4].kind {
-        HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
+        HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
             update_id,
             accepted_event_id,
             outcome,
@@ -10011,9 +10019,12 @@ fn bad_update_message_taxonomy() {
                 vec![WorkflowCommand::ProtocolMessage {
                     message_id: "msg-accept".into(),
                     body: UpdateProtocolBody::Accepted {
+                        accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+                            "update-ghost".to_string(),
+                            String::new(),
+                            Payloads::default(),
+                        )),
                         update_id: "update-ghost".into(),
-                        update_name: String::new(),
-                        input: Payloads::default(),
                         sequencing_event_id: 5,
                     },
                 }],
@@ -10051,7 +10062,7 @@ fn bad_update_message_taxonomy() {
     );
     assert!(resurrected.history_events.iter().any(|event| matches!(
         &event.kind,
-        HistoryEventKind::WorkflowExecutionUpdateAccepted { update_id, .. }
+        HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 { update_id, .. }
             if update_id == "update-ghost"
     )));
 
@@ -10111,6 +10122,7 @@ fn bad_update_message_taxonomy() {
                         update_id: "update-1".into(),
                         result: payloads("done"),
                         failure: None,
+                        identity: String::new(),
                     },
                 }],
             )),
@@ -10152,6 +10164,7 @@ fn update_completed_with_failure_outcome_persists_v2_failure() {
                             update_id: "update-1".into(),
                             result: Payloads::default(),
                             failure: Some(payload("handler-failed")),
+                            identity: String::new(),
                         },
                     },
                 ],
@@ -10160,7 +10173,7 @@ fn update_completed_with_failure_outcome_persists_v2_failure() {
         .unwrap();
 
     match &transition.history_events[4].kind {
-        HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
+        HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
             accepted_event_id,
             outcome,
             ..
@@ -10620,6 +10633,7 @@ fn child_completion_while_speculative_started_then_accepted_keeps_the_update_anc
                             update_id: "update-1".into(),
                             result: payloads("done"),
                             failure: None,
+                            identity: String::new(),
                         },
                     },
                 ],
@@ -10634,8 +10648,8 @@ fn child_completion_while_speculative_started_then_accepted_keeps_the_update_anc
             (5, "WorkflowTaskScheduled"),
             (6, "WorkflowTaskStarted"),
             (7, "WorkflowTaskCompleted"),
-            (8, "WorkflowExecutionUpdateAccepted"),
-            (9, "WorkflowExecutionUpdateCompletedV2"),
+            (8, "WorkflowExecutionUpdateAcceptedV2"),
+            (9, "WorkflowExecutionUpdateCompletedV3"),
             (10, "ChildWorkflowExecutionCompleted"),
             (11, "WorkflowTaskScheduled"),
         ])

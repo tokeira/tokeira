@@ -2214,14 +2214,15 @@ pub enum UpdateProtocolBody {
     /// The worker accepted the update.
     Accepted {
         update_id: String,
-        /// Handler name echoed from the acceptance's embedded
-        /// `accepted_request` (the resurrect source, `TryResurrect`,
-        /// update/registry.go:238-281 @ v1.31.0). Empty when the worker did
-        /// not echo the original request; the edge core hydrates it from the
-        /// update registry when available.
-        update_name: String,
-        /// Original update arguments echoed with `update_name` (see above).
-        input: Payloads,
+        /// The request the accepted event records: the admitted request the
+        /// owner's update registry holds or, when it holds none, the request
+        /// the worker echoed in the acceptance, from which v1.32.0 rebuilds
+        /// an update it no longer knows (`TryResurrect`,
+        /// `service/history/workflow/update/registry.go:238-281`;
+        /// `update.go:625-647 @ v1.32.0`). `None` when neither exists. The
+        /// kernel records no request for an update that a
+        /// WorkflowExecutionUpdateAdmitted event of the run already carries.
+        accepted_request: Option<crate::event::AdmittedUpdateRequest>,
         /// Worker-provided `accepted_request_sequencing_event_id`, recorded
         /// verbatim on the `WorkflowExecutionUpdateAccepted` event
         /// (`CreateWorkflowExecutionUpdateAcceptedEvent`,
@@ -2243,6 +2244,12 @@ pub enum UpdateProtocolBody {
         /// `Some` = COMPLETED stage with a Failure outcome.
         #[serde(default)]
         failure: Option<Payload>,
+        /// The response's `meta.identity` as the worker sent it, which the
+        /// completed event records
+        /// (`service/history/historybuilder/event_factory.go:450-463 @
+        /// v1.32.0`).
+        #[serde(default)]
+        identity: String,
     },
     /// The worker rejected the update.
     Rejected { update_id: String, failure: Payload },

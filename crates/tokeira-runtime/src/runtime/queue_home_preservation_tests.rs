@@ -128,7 +128,7 @@ proptest! {
             runtime.start_workflow(req).await.unwrap();
             let first = runtime.poll_workflow_task(q.clone(), WorkerIdentity("worker".into()), std::time::Duration::ZERO).await.unwrap().unwrap();
             let update_id = format!("update-{index}");
-            runtime.update_workflow(ExecutionRef { namespace_id: q.namespace_id, workflow_id: first.workflow_id.clone(), run_id: Some(first.run_id) }, update_id.clone(), "handler".into(), Payloads(vec![tokeira_types::Payload::new(payload.clone())]), None, RequestContext { request_id: RequestId(format!("admit-{index}")), ..RequestContext::unattributed(clock.now()) }, Duration::seconds(1), UpdateWaitPolicy::Admitted, 0, false).await.unwrap();
+            runtime.update_workflow(ExecutionRef { namespace_id: q.namespace_id, workflow_id: first.workflow_id.clone(), run_id: Some(first.run_id) }, tokeira_kernel::AdmittedUpdateRequest::new(update_id.clone(), "handler".to_string(), Payloads(vec![tokeira_types::Payload::new(payload.clone())])), RequestContext { request_id: RequestId(format!("admit-{index}")), ..RequestContext::unattributed(clock.now()) }, Duration::seconds(1), UpdateWaitPolicy::Admitted, 0, false).await.unwrap();
             let mut completion = completion_inline_tests::completion(&first, true); completion.now = clock.now(); completion.request = RequestContext::unattributed(clock.now());
             let outcome = runtime.complete_workflow_task_with_result(completion).await.unwrap();
             let inline = outcome.workflow_task.unwrap();

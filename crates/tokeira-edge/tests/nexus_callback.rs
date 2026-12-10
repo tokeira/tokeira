@@ -19,7 +19,7 @@ use tokeira_kernel::{
     StartRequest, TerminateRequest, WorkflowTaskCompletedRequest,
 };
 use tokeira_runtime::{
-    NexusCompletionFailureBody, NexusCompletionToken, PendingUpdateTransport, QueryResult,
+    AdmittedUpdateRequest, NexusCompletionFailureBody, NexusCompletionToken, QueryResult,
     ResetWorkflowResult, SignalWithStartResult, StartWorkflowResult, UpdateLifecycleSnapshot,
     UpdateTransportResolution, UpdateWaitPolicy,
 };
@@ -218,10 +218,7 @@ impl WorkflowRuntimeApi for FakeRuntime {
     async fn update_workflow(
         &self,
         _execution: ExecutionRef,
-        _update_id: String,
-        _update_name: String,
-        _input: Payloads,
-        _header: Option<tokeira_types::Headers>,
+        _update: tokeira_runtime::AdmittedUpdateRequest,
         _request: RequestContext,
         _timeout: std::time::Duration,
         _wait_policy: UpdateWaitPolicy,
@@ -235,7 +232,7 @@ impl WorkflowRuntimeApi for FakeRuntime {
         &self,
         _run_key: RunKey,
         _include_sent: bool,
-    ) -> Result<Vec<PendingUpdateTransport>> {
+    ) -> Result<Vec<AdmittedUpdateRequest>> {
         unreachable!()
     }
 
@@ -252,7 +249,7 @@ impl WorkflowRuntimeApi for FakeRuntime {
         &self,
         _run_key: RunKey,
         _update_id: String,
-    ) -> Result<Option<(String, Payloads)>> {
+    ) -> Result<Option<AdmittedUpdateRequest>> {
         unreachable!()
     }
 }

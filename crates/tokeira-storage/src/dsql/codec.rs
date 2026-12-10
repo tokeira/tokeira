@@ -251,6 +251,119 @@ mod tests {
         0, 0, 0, 1, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
 
+    // A bare batch of three update events in the forms that hold an update's
+    // id, name and arguments only: admitted at event 5, accepted at 8 and
+    // completed at 9. Literal bytes, for the reason given above.
+    const UPDATE_EVENTS_WITHOUT_THE_REQUEST: &[u8] = &[
+        3, 10, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 56, 16, 102, 105, 120, 116, 117, 114, 101,
+        45, 97, 100, 109, 105, 116, 116, 101, 100, 15, 102, 105, 120, 116, 117, 114, 101, 45, 104,
+        97, 110, 100, 108, 101, 114, 1, 12, 102, 105, 120, 116, 117, 114, 101, 45, 97, 114, 103,
+        115, 0, 0, 16, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 46, 14, 102, 105, 120, 116, 117,
+        114, 101, 45, 117, 112, 100, 97, 116, 101, 15, 102, 105, 120, 116, 117, 114, 101, 45, 104,
+        97, 110, 100, 108, 101, 114, 1, 12, 102, 105, 120, 116, 117, 114, 101, 45, 97, 114, 103,
+        115, 0, 0, 12, 18, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 54, 14, 102, 105, 120, 116,
+        117, 114, 101, 45, 117, 112, 100, 97, 116, 101, 15, 102, 105, 120, 116, 117, 114, 101, 45,
+        104, 97, 110, 100, 108, 101, 114, 16, 0, 1, 12, 102, 105, 120, 116, 117, 114, 101, 45, 97,
+        114, 103, 115, 0, 0,
+    ];
+
+    #[test]
+    fn update_events_without_the_request_decode_and_the_current_forms_round_trip() {
+        // Feature: v132-lifecycle-fidelity, Property 25: update event forms.
+        // The earlier forms decode to the events they were written as, and the
+        // forms that carry the request and the worker's identity round-trip.
+        let args = Payloads(vec![Payload::new(b"fixture-args".to_vec())]);
+        let decoded: Vec<HistoryEvent> = decode(UPDATE_EVENTS_WITHOUT_THE_REQUEST).unwrap();
+        assert_eq!(
+            decoded
+                .iter()
+                .map(|event| (event.event_id, event.kind.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    5,
+                    HistoryEventKind::WorkflowExecutionUpdateAdmitted {
+                        update_id: "fixture-admitted".into(),
+                        update_name: "fixture-handler".into(),
+                        input: args.clone(),
+                    }
+                ),
+                (
+                    8,
+                    HistoryEventKind::WorkflowExecutionUpdateAccepted {
+                        update_id: "fixture-update".into(),
+                        update_name: "fixture-handler".into(),
+                        input: args.clone(),
+                        accepted_request_sequencing_event_id: 6,
+                    }
+                ),
+                (
+                    9,
+                    HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
+                        update_id: "fixture-update".into(),
+                        update_name: "fixture-handler".into(),
+                        accepted_event_id: 8,
+                        outcome: tokeira_kernel::UpdateEventOutcome::Success(args.clone()),
+                    }
+                ),
+            ]
+        );
+        assert_eq!(encode(&decoded).unwrap(), UPDATE_EVENTS_WITHOUT_THE_REQUEST);
+
+        let request = tokeira_kernel::AdmittedUpdateRequest {
+            update_id: "fixture-update".into(),
+            identity: "fixture-client".into(),
+            update_name: "fixture-handler".into(),
+            header: Some(tokeira_types::Headers(
+                [("fixture-key".to_string(), Payload::new(b"value".to_vec()))].into(),
+            )),
+            input: args.clone(),
+            request_id: "fixture-request".into(),
+            completion_callbacks: vec![vec![1, 2, 3]],
+            links: vec![vec![4, 5], Vec::new()],
+        };
+        let happened_at = decoded[0].happened_at;
+        let current: Vec<HistoryEvent> = [
+            HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 {
+                request: request.clone(),
+                origin: tokeira_kernel::UpdateAdmittedOrigin::Reapply,
+            },
+            HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+                update_id: "fixture-update".into(),
+                update_name: "fixture-handler".into(),
+                accepted_request_sequencing_event_id: 6,
+                accepted_request: Some(request),
+            },
+            HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+                update_id: "fixture-admitted".into(),
+                update_name: "fixture-handler".into(),
+                accepted_request_sequencing_event_id: 6,
+                accepted_request: None,
+            },
+            HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+                update_id: "fixture-update".into(),
+                identity: "fixture-worker".into(),
+                update_name: "fixture-handler".into(),
+                accepted_event_id: 8,
+                outcome: tokeira_kernel::UpdateEventOutcome::Success(args),
+            },
+        ]
+        .into_iter()
+        .zip(10..)
+        .map(|(kind, event_id)| HistoryEvent {
+            event_id,
+            happened_at,
+            kind,
+        })
+        .collect();
+        let fixture_run = RunKey(Uuid::from_u128(1));
+        let encoded = encode_history_events(&current).unwrap();
+        assert_eq!(
+            decode_history_events(fixture_run, &encoded).unwrap(),
+            current
+        );
+    }
+
     #[test]
     fn legacy_empty_projection_ops_data_is_postcard_empty_sequence() {
         let decoded: Vec<()> = decode(LEGACY_EMPTY_PROJECTION_OPS_DATA).unwrap();

@@ -229,9 +229,12 @@ fn accept(update_id: &str) -> WorkflowCommand {
     WorkflowCommand::ProtocolMessage {
         message_id: format!("{update_id}/accept"),
         body: UpdateProtocolBody::Accepted {
+            accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+                update_id.to_string(),
+                "handler".to_string(),
+                Payloads::default(),
+            )),
             update_id: update_id.to_string(),
-            update_name: "handler".to_string(),
-            input: Payloads::default(),
             sequencing_event_id: 1,
         },
     }
@@ -248,6 +251,7 @@ fn complete(update_id: &str) -> WorkflowCommand {
             update_id: update_id.to_string(),
             result: result_of(update_id),
             failure: None,
+            identity: String::new(),
         },
     }
 }
@@ -261,10 +265,11 @@ async fn admit(
     runtime
         .update_workflow(
             execution(namespace_id),
-            update_id.to_string(),
-            "handler".to_string(),
-            Payloads::default(),
-            None,
+            tokeira_kernel::AdmittedUpdateRequest::new(
+                update_id.to_string(),
+                "handler".to_string(),
+                Payloads::default(),
+            ),
             context(update_id),
             Duration::milliseconds(200),
             UpdateWaitPolicy::Admitted,
@@ -364,10 +369,11 @@ async fn retry_while_working(
         let answer = runtime
             .update_workflow(
                 execution(namespace_id),
-                update_id.to_string(),
-                "handler".to_string(),
-                Payloads::default(),
-                None,
+                tokeira_kernel::AdmittedUpdateRequest::new(
+                    update_id.to_string(),
+                    "handler".to_string(),
+                    Payloads::default(),
+                ),
                 context(&format!("{update_id}-retry")),
                 Duration::seconds(3),
                 UpdateWaitPolicy::Completed,
@@ -629,10 +635,11 @@ async fn a_resets_reapplied_updates_survive_a_restart() -> Result<()> {
     let joined = after
         .update_workflow(
             execution(namespace_id),
-            ids[0].clone(),
-            "handler".to_string(),
-            Payloads::default(),
-            None,
+            tokeira_kernel::AdmittedUpdateRequest::new(
+                ids[0].clone(),
+                "handler".to_string(),
+                Payloads::default(),
+            ),
             context("rejoin"),
             Duration::milliseconds(200),
             UpdateWaitPolicy::Admitted,

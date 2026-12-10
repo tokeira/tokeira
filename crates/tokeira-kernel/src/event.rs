@@ -658,8 +658,10 @@ pub enum HistoryEventKind {
         /// Terminal call failure returned by the handler/runtime.
         failure: Payload,
     },
-    /// A workflow update was accepted and is awaiting
-    /// completion by the worker.
+    /// A workflow update was accepted, recorded with its id, name and
+    /// arguments only. Decode-only: every acceptance is written as
+    /// [`Self::WorkflowExecutionUpdateAcceptedV2`], which carries the request
+    /// as admitted.
     WorkflowExecutionUpdateAccepted {
         update_id: String,
         update_name: String,
@@ -775,6 +777,10 @@ pub enum HistoryEventKind {
     /// postcard-persisted and variants encode by declaration index, so the
     /// new shape is APPENDED at the end and the old variant becomes
     /// decode-only (the kernel stops emitting it; old history still decodes).
+    ///
+    /// Decode-only itself: every completion is written as
+    /// [`Self::WorkflowExecutionUpdateCompletedV3`], which adds the worker's
+    /// identity.
     WorkflowExecutionUpdateCompletedV2 {
         update_id: String,
         /// Handler name from the accepted update, carried for read-model
@@ -868,14 +874,10 @@ pub enum HistoryEventKind {
         /// Whether the first WFT was accepted and started inline with run creation.
         eager_execution_accepted: bool,
     },
-    /// An update whose acceptance was reapplied onto a reset successor before it
-    /// has been re-processed. v1.31.0's resetter re-admits a post-fork
-    /// accepted/admitted update onto the successor branch as
-    /// `WorkflowExecutionUpdateAdmitted` (`reapplyEvents` →
-    /// `AddWorkflowExecutionUpdateAdmittedEvent`, workflow_resetter.go @
-    /// v1.31.0) rather than re-accepting it — the update is re-queued for the
-    /// successor's worker to accept afresh. Appended at the enum tail so the
-    /// postcard positional index stays additive.
+    /// An update a reset reapplied onto its new run, recorded with its id, name
+    /// and arguments only. Decode-only: every admitted event is written as
+    /// [`Self::WorkflowExecutionUpdateAdmittedV2`], which carries the request
+    /// as admitted and the event's origin.
     WorkflowExecutionUpdateAdmitted {
         update_id: String,
         update_name: String,
@@ -976,6 +978,72 @@ pub enum HistoryEventKind {
         initiated_event_id: i64,
         started_event_id: i64,
     },
+    /// A workflow update was accepted and awaits its completion by the
+    /// worker. Maps to `EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED`, as
+    /// [`Self::WorkflowExecutionUpdateAccepted`] does.
+    ///
+    /// Appended because postcard encodes a variant by its declaration index
+    /// and its fields by position, so the earlier variant cannot gain a
+    /// field. A release without this variant fails to decode a history batch
+    /// that holds one.
+    WorkflowExecutionUpdateAcceptedV2 {
+        /// The update's id: the event's `protocol_instance_id`.
+        update_id: String,
+        /// The update handler's name, kept beside the request because the
+        /// run's pending update and the completed event name the handler
+        /// even when `accepted_request` is absent.
+        update_name: String,
+        /// Worker-provided, recorded verbatim
+        /// (`service/history/historybuilder/event_factory.go:432-448 @
+        /// v1.32.0`).
+        accepted_request_sequencing_event_id: i64,
+        /// The request as admitted. `None` when a
+        /// WorkflowExecutionUpdateAdmitted event of this run already carries
+        /// it: v1.32.0 then writes the accepted event without a request, and
+        /// an SDK replays the update from the admitted event
+        /// (`service/history/workflow/update/update.go:625-647 @ v1.32.0`).
+        accepted_request: Option<AdmittedUpdateRequest>,
+    },
+    /// An update a reset reapplied onto its new run, where it waits for that
+    /// run's worker to accept it. Maps to
+    /// `EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED`, as
+    /// [`Self::WorkflowExecutionUpdateAdmitted`] does, and is appended for the
+    /// reason [`Self::WorkflowExecutionUpdateAcceptedV2`] gives.
+    ///
+    /// v1.32.0's reset turns each accepted update after the reset point into
+    /// an admitted event that carries the accepted event's request
+    /// (`service/history/ndc/workflow_resetter.go:970-1013`;
+    /// `service/history/historybuilder/event_factory.go:465-474 @ v1.32.0`).
+    WorkflowExecutionUpdateAdmittedV2 {
+        /// The request as admitted.
+        request: AdmittedUpdateRequest,
+        /// Why the event was written.
+        origin: UpdateAdmittedOrigin,
+    },
+    /// A workflow update completed. Maps to
+    /// `EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED`, as
+    /// [`Self::WorkflowExecutionUpdateCompletedV2`] does, and is appended for
+    /// the reason [`Self::WorkflowExecutionUpdateAcceptedV2`] gives.
+    ///
+    /// The event's `meta` is the meta of the worker's response, not of the
+    /// admitted request (`service/history/workflow/update/update.go:775-785`;
+    /// `service/history/historybuilder/event_factory.go:450-463 @ v1.32.0`).
+    WorkflowExecutionUpdateCompletedV3 {
+        /// The update's id. v1.32.0 refuses a response whose
+        /// `meta.update_id` differs from it
+        /// (`service/history/workflow/update/validation.go:80-88 @ v1.32.0`),
+        /// so the response's id and the update's are one value.
+        update_id: String,
+        /// The response's `meta.identity`, as the worker sent it.
+        identity: String,
+        /// Handler name from the accepted update, carried for read-model
+        /// hydration.
+        update_name: String,
+        /// Event id of the update's accepted event.
+        accepted_event_id: i64,
+        /// Success result or post-acceptance handler failure.
+        outcome: UpdateEventOutcome,
+    },
 }
 
 impl HistoryEventKind {
@@ -1039,6 +1107,77 @@ pub enum UpdateEventOutcome {
     /// The update handler failed post-acceptance
     /// (`Outcome.Failure` @ v1.31.0).
     Failure(Payload),
+}
+
+/// A workflow update's request as it was admitted: the kernel's record of
+/// `temporal.api.update.v1.Request`.
+///
+/// v1.32.0 keeps the admitted request whole, sends it to the worker as the
+/// update's message, and writes it to the update's accepted event, or to the
+/// admitted event a reset writes
+/// (`service/history/workflow/update/update.go:320-352, 563-591, 625-647 @
+/// v1.32.0`). One value serves all three here: the owner's update registry
+/// holds it, the worker's message is built from it, and
+/// [`HistoryEventKind::WorkflowExecutionUpdateAcceptedV2`] and
+/// [`HistoryEventKind::WorkflowExecutionUpdateAdmittedV2`] store it. A
+/// request the worker received and a request an SDK rebuilds from history
+/// are therefore the same request.
+///
+/// The frontend passes an update's callbacks and links through unchecked,
+/// where it checks a start's
+/// (`service/frontend/workflow_handler.go:5428-5479 @ v1.32.0`). They are
+/// therefore kept as the protobuf encoding of each message, which holds any
+/// callback or link a caller can send. The kernel never reads inside them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmittedUpdateRequest {
+    /// `meta.update_id`.
+    pub update_id: String,
+    /// `meta.identity`: the caller that issued the update; empty when it
+    /// sent none.
+    pub identity: String,
+    /// `input.name`: the update handler to invoke.
+    pub update_name: String,
+    /// `input.header`; `None` when the caller sent none.
+    pub header: Option<Headers>,
+    /// `input.args`.
+    pub input: Payloads,
+    /// `request_id`; empty when the caller sent none.
+    pub request_id: String,
+    /// `completion_callbacks`: each `temporal.api.common.v1.Callback`,
+    /// protobuf-encoded, in the caller's order.
+    pub completion_callbacks: Vec<Vec<u8>>,
+    /// `links`: each `temporal.api.common.v1.Link`, protobuf-encoded, in the
+    /// caller's order.
+    pub links: Vec<Vec<u8>>,
+}
+
+impl AdmittedUpdateRequest {
+    /// A request that carries an id, a handler name and arguments, and
+    /// nothing else.
+    pub fn new(
+        update_id: impl Into<String>,
+        update_name: impl Into<String>,
+        input: Payloads,
+    ) -> Self {
+        Self {
+            update_id: update_id.into(),
+            update_name: update_name.into(),
+            input,
+            ..Self::default()
+        }
+    }
+}
+
+/// Why a WorkflowExecutionUpdateAdmitted event was written: the kernel model
+/// of `temporal.api.enums.v1.UpdateAdmittedEventOrigin`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateAdmittedOrigin {
+    /// `UPDATE_ADMITTED_EVENT_ORIGIN_UNSPECIFIED`.
+    #[default]
+    Unspecified,
+    /// `UPDATE_ADMITTED_EVENT_ORIGIN_REAPPLY`: a reset turned an accepted
+    /// update into an admitted one on the new run.
+    Reapply,
 }
 
 /// How an activity task was resolved by the runtime.

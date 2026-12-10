@@ -625,10 +625,11 @@ async fn admit(
     runtime
         .update_workflow(
             execution(namespace_id, "updates"),
-            update_id.to_string(),
-            "handler".to_string(),
-            Payloads::default(),
-            None,
+            tokeira_kernel::AdmittedUpdateRequest::new(
+                update_id.to_string(),
+                "handler".to_string(),
+                Payloads::default(),
+            ),
             context(update_id),
             Duration::milliseconds(50),
             UpdateWaitPolicy::Admitted,
@@ -686,9 +687,12 @@ async fn the_in_flight_payload_limit_counts_held_requests() -> Result<()> {
             vec![WorkflowCommand::ProtocolMessage {
                 message_id: "accepted/accept".to_string(),
                 body: UpdateProtocolBody::Accepted {
+                    accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+                        "accepted".to_string(),
+                        "handler".to_string(),
+                        Payloads::default(),
+                    )),
                     update_id: "accepted".to_string(),
-                    update_name: "handler".to_string(),
-                    input: Payloads::default(),
                     sequencing_event_id: 1,
                 },
             }],
@@ -736,9 +740,12 @@ async fn the_total_limit_refuses_admission_and_resurrection() -> Result<()> {
             vec![WorkflowCommand::ProtocolMessage {
                 message_id: "ghost/accept".to_string(),
                 body: UpdateProtocolBody::Accepted {
+                    accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+                        "ghost".to_string(),
+                        "handler".to_string(),
+                        Payloads::default(),
+                    )),
                     update_id: "ghost".to_string(),
-                    update_name: "handler".to_string(),
-                    input: Payloads::default(),
                     sequencing_event_id: 1,
                 },
             }],

@@ -1410,10 +1410,13 @@ fn arb_workflow_command() -> impl Strategy<Value = WorkflowCommand> {
         arb_payloads().prop_map(|input| WorkflowCommand::ProtocolMessage {
             message_id: "msg-1".into(),
             body: tokeira_kernel::UpdateProtocolBody::Accepted {
+                accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+                    "update-1".to_string(),
+                    "handler".to_string(),
+                    input
+                )),
                 update_id: "update-1".into(),
-                update_name: "handler".into(),
-                input,
-                sequencing_event_id: 1,
+                sequencing_event_id: 1
             },
         }),
     ]
@@ -1807,6 +1810,8 @@ proptest! {
             first_execution_run_id: None,
             update_id: update_id.clone(),
             request_id: String::new(),
+            completion_callbacks: Vec::new(),
+            links: Vec::new(),
             update_name: update_name.clone(),
             input: input.clone(),
             header: None,

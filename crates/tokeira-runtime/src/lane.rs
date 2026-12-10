@@ -1685,6 +1685,10 @@ async fn run_activation_with_cache<K, R, P, C>(
                                 HistoryEventKind::WorkflowExecutionUpdateAccepted {
                                     update_id,
                                     ..
+                                }
+                                | HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+                                    update_id,
+                                    ..
                                 } => {
                                     update_registry.notify_accepted(
                                         message.run_key,
@@ -1715,6 +1719,11 @@ async fn run_activation_with_cache<K, R, P, C>(
                                     );
                                 }
                                 HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
+                                    update_id,
+                                    outcome,
+                                    ..
+                                }
+                                | HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
                                     update_id,
                                     outcome,
                                     ..
@@ -3114,10 +3123,12 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
         HistoryEventKind::NexusOperationCancelRequestFailed { .. } => {
             "NexusOperationCancelRequestFailed"
         }
-        HistoryEventKind::WorkflowExecutionUpdateAccepted { .. } => {
+        HistoryEventKind::WorkflowExecutionUpdateAccepted { .. }
+        | HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 { .. } => {
             "WorkflowExecutionUpdateAccepted"
         }
-        HistoryEventKind::WorkflowExecutionUpdateAdmitted { .. } => {
+        HistoryEventKind::WorkflowExecutionUpdateAdmitted { .. }
+        | HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 { .. } => {
             "WorkflowExecutionUpdateAdmitted"
         }
         HistoryEventKind::WorkflowPropertiesModified { .. } => "WorkflowPropertiesModified",
@@ -3137,9 +3148,9 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
             "WorkflowExecutionContinuedAsNew"
         }
         HistoryEventKind::WorkflowExecutionCanceled { .. } => "WorkflowExecutionCanceled",
-        // The failure-capable V2 shape serializes to the same public event
-        // type as its decode-only predecessor (spec speculative-wft K6).
-        HistoryEventKind::WorkflowExecutionUpdateCompletedV2 { .. } => {
+        // Every completed variant serializes to the one public event type.
+        HistoryEventKind::WorkflowExecutionUpdateCompletedV2 { .. }
+        | HistoryEventKind::WorkflowExecutionUpdateCompletedV3 { .. } => {
             "WorkflowExecutionUpdateCompleted"
         }
     }
@@ -3188,22 +3199,44 @@ pub(crate) fn collect_reset_reapply(
             HistoryEventKind::WorkflowExecutionSignaled { .. } if !exclude_signal => {
                 Some(event.kind.clone())
             }
+            // v1.32.0 reapplies an accepted update as an admitted event that
+            // carries the accepted event's request, with origin REAPPLY, and an
+            // admitted event with its own request and origin. An accepted event
+            // without a request is skipped: the admitted event before it
+            // carries the request and is reapplied itself
+            // (`service/history/ndc/workflow_resetter.go:970-1013 @ v1.32.0`).
+            HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+                accepted_request, ..
+            } if !exclude_update => accepted_request.as_ref().map(|request| {
+                HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 {
+                    request: request.clone(),
+                    origin: tokeira_kernel::UpdateAdmittedOrigin::Reapply,
+                }
+            }),
+            HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 { .. } if !exclude_update => {
+                Some(event.kind.clone())
+            }
+            // The earlier forms hold the update's id, name and arguments, which
+            // become the reapplied request. A reset writes them only in the
+            // current form.
             HistoryEventKind::WorkflowExecutionUpdateAccepted {
                 update_id,
                 update_name,
                 input,
                 ..
-            } if !exclude_update => Some(HistoryEventKind::WorkflowExecutionUpdateAdmitted {
-                update_id: update_id.clone(),
-                update_name: update_name.clone(),
-                input: input.clone(),
-            }),
-            // A base that is itself a reset successor may carry re-admitted
-            // updates from ITS reset; a further reset reapplies them as-is
-            // (still admitted, still unprocessed).
-            HistoryEventKind::WorkflowExecutionUpdateAdmitted { .. } if !exclude_update => {
-                Some(event.kind.clone())
             }
+            | HistoryEventKind::WorkflowExecutionUpdateAdmitted {
+                update_id,
+                update_name,
+                input,
+            } if !exclude_update => Some(HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 {
+                request: tokeira_kernel::AdmittedUpdateRequest::new(
+                    update_id.clone(),
+                    update_name.clone(),
+                    input.clone(),
+                ),
+                origin: tokeira_kernel::UpdateAdmittedOrigin::Reapply,
+            }),
             // Child lifecycle events on the tail re-deliver onto the successor
             // when it still holds the matching pending child (whose Initiated
             // event lies inside the copied prefix) — v1.31.0 `reapplyChildEvents`
@@ -3357,6 +3390,7 @@ mod tests {
     mod concurrency;
     mod heartbeat;
     mod outbound_publication;
+    mod reset_reapply_updates;
     use std::{
         collections::{BTreeMap, HashMap, VecDeque},
         future::poll_fn,

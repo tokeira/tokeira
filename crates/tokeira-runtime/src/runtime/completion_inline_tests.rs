@@ -92,10 +92,11 @@ async fn admit(runtime: &TokeiraRuntime<InMemoryStore>, task: &StartedWorkflowTa
                 workflow_id: task.workflow_id.clone(),
                 run_id: Some(task.run_id),
             },
-            id.into(),
-            "handler".into(),
-            Payloads::default(),
-            None,
+            tokeira_kernel::AdmittedUpdateRequest::new(
+                id.to_string(),
+                "handler".to_string(),
+                Payloads::default(),
+            ),
             RequestContext {
                 request_id: RequestId(format!("admit-{id}")),
                 ..RequestContext::unattributed(OffsetDateTime::now_utc())

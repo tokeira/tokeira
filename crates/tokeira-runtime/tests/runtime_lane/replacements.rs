@@ -31,10 +31,11 @@ async fn call_replacement(
         },
         1 => Ok(Box::pin(caller.execute_multi_operation(
             next.clone(),
-            "update".into(),
-            "name".into(),
-            Payloads::default(),
-            None,
+            tokeira_kernel::AdmittedUpdateRequest::new(
+                "update".to_string(),
+                "name".to_string(),
+                Payloads::default(),
+            ),
             RequestContext::unattributed(next.now),
             Duration::seconds(1),
             UpdateWaitPolicy::Admitted,
@@ -329,10 +330,11 @@ async fn replacement_update_is_admitted_in_the_pair() -> Result<()> {
     let result = caller
         .execute_multi_operation(
             next.clone(),
-            "update".into(),
-            "name".into(),
-            Payloads::default(),
-            None,
+            tokeira_kernel::AdmittedUpdateRequest::new(
+                "update".to_string(),
+                "name".to_string(),
+                Payloads::default(),
+            ),
             RequestContext::unattributed(next.now),
             Duration::seconds(1),
             UpdateWaitPolicy::Admitted,

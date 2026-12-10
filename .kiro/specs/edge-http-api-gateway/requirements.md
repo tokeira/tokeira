@@ -259,6 +259,13 @@ so that I do not need to construct encoding metadata and base64 data manually.
 9. IF shorthand emission encounters an unsupported encoding in a context where v1.31.0 returns a
    marshal error, THEN THE HTTP_API_Gateway SHALL surface the corresponding HTTP error rather than
    corrupt or omit the payload.
+10. WHEN a map field's values are `Payload` or `Payloads` messages, or messages that hold them,
+    THE HTTP_API_Gateway SHALL apply criteria 1-9 to each value of the map, on input and on
+    output, as Temporal's protobuf-JSON codec does
+    (`go.temporal.io/api@v1.63.5/internal/protojson/json_marshal.go:321-336`,
+    `json_unmarshal.go:601-604`). For example, a start whose `memo.fields` is
+    `{"note": "hello"}` stores the memo value as a `json/plain` payload holding `"hello"`, and
+    a header's `fields` are read the same way. A map whose values are scalars is left as it is.
 
 ### Requirement 7: Header and caller-context forwarding
 

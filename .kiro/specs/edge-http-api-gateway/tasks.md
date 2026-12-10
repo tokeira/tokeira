@@ -186,6 +186,13 @@ dispatch, with no copied Temporal service architecture.
       token reaching the request.
     - _Requirements: 3.9_
 
+- [x] 13. Apply payload shorthand to map values
+  - [x] 13.1 Visit each value of a map field by the kind of the map entry's value field
+    - DONE 2026-12-10. `payload_shorthand_applies_to_map_values` pins a memo and a header read
+      from shorthand and written back as shorthand; `a_map_of_scalars_is_untouched_by_the_shorthand`
+      pins that other maps are left alone.
+    - _Requirements: 6.10_
+
 ## Task Dependency Graph
 
 ```json

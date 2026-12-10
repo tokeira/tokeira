@@ -282,6 +282,11 @@ The transform preserves v1.31.0's all-or-nothing `Payloads` rule:
 - `json/protobuf` is shorthand-eligible only with exactly encoding plus non-empty message type;
 - if one member is ineligible, the whole `Payloads` value remains canonical.
 
+The transform walks a message's fields by descriptor. For a list it visits each element. For a
+map it visits each value by the kind of the map entry's value field, so `Memo.fields`,
+`SearchAttributes.indexed_fields` and `Header.fields`, whose values are `Payload` messages, take
+the shorthand as a singular `Payload` field does; a map of scalars is not visited.
+
 Inbound representation is selected from `Content-Type`; outbound representation is selected from
 `Accept`. The presence of the `pretty` and `noPayloadShorthand` query keys rewrites outbound
 selection exactly as `serveHTTP` does in v1.31.0, independent of their values. Unary success and

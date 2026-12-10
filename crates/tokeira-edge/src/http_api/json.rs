@@ -208,6 +208,16 @@ fn transform_field(
         return Ok(());
     };
     if is_map {
+        // A map field's kind is its generated entry message; the JSON object's
+        // values are that entry's `value` field. Temporal's JSON codec treats
+        // each map value as a message of the value's own type, so a Payload in
+        // a map (a memo, search attributes or header field) takes the shorthand
+        // like any other (`marshalMap`, `unmarshalMap`,
+        // internal/protojson/json_marshal.go:321-336, json_unmarshal.go:601-604
+        // in go.temporal.io/api v1.63.5, the module v1.32.0 builds against).
+        let Kind::Message(message) = message.map_entry_value_field().kind() else {
+            return Ok(());
+        };
         if let Some(values) = value.as_object_mut() {
             for value in values.values_mut() {
                 if expanding {
@@ -500,6 +510,130 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<Value>(&encoded).expect("JSON"),
             serde_json::from_slice::<Value>(shorthand).expect("JSON")
+        );
+    }
+
+    // A Payload that is a map's value takes the shorthand in both directions,
+    // as one in a list or a plain field does: a memo, header or search
+    // attribute field written `"key": "value"` is read as a `json/plain`
+    // payload and written back the same way (`marshalMap`, `unmarshalMap`,
+    // internal/protojson/json_marshal.go:321-336, json_unmarshal.go:601-604 in
+    // go.temporal.io/api v1.63.5).
+    #[test]
+    fn payload_shorthand_applies_to_map_values() {
+        let descriptor = || {
+            pool()
+                .get_message_by_name(
+                    "temporal.api.workflowservice.v1.StartWorkflowExecutionRequest",
+                )
+                .expect("StartWorkflowExecutionRequest")
+        };
+        let shorthand = serde_json::json!({
+            "workflowId": "wf",
+            "input": ["argument"],
+            "memo": {"fields": {"note": "remember", "count": 3, "nothing": null}},
+            "header": {"fields": {"trace": {"id": "abc"}}},
+            "searchAttributes": {
+                "indexedFields": {"CustomKeywordField": "value", "CustomIntField": 7}
+            }
+        });
+        let message = decode_json_message(
+            descriptor(),
+            &serde_json::to_vec(&shorthand).expect("JSON"),
+            true,
+        )
+        .expect("decode");
+        let request = tokeira_proto::workflowservice::StartWorkflowExecutionRequest::decode(
+            message.encode_to_vec().as_slice(),
+        )
+        .expect("the request");
+        let memo = request.memo.expect("memo").fields;
+        assert_eq!(memo["note"].metadata["encoding"], b"json/plain");
+        assert_eq!(memo["note"].data, br#""remember""#);
+        assert_eq!(memo["count"].data, b"3");
+        assert_eq!(memo["nothing"].metadata["encoding"], b"binary/null");
+        assert!(memo["nothing"].data.is_empty());
+        assert_eq!(
+            request.header.expect("header").fields["trace"].data,
+            br#"{"id":"abc"}"#
+        );
+        let attributes = request
+            .search_attributes
+            .expect("search attributes")
+            .indexed_fields;
+        assert_eq!(attributes["CustomKeywordField"].data, br#""value""#);
+        assert_eq!(attributes["CustomIntField"].data, b"7");
+
+        let encoded = encode_json_message(
+            &message,
+            JsonRepresentation {
+                payload_shorthand: true,
+                pretty: false,
+            },
+        )
+        .expect("encode");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&encoded).expect("JSON"),
+            shorthand
+        );
+
+        // Without the shorthand the map's values stay canonical payloads.
+        let canonical = encode_json_message(
+            &message,
+            JsonRepresentation {
+                payload_shorthand: false,
+                pretty: false,
+            },
+        )
+        .expect("encode");
+        let canonical: Value = serde_json::from_slice(&canonical).expect("JSON");
+        assert_eq!(
+            canonical["memo"]["fields"]["note"],
+            serde_json::json!({
+                "metadata": {"encoding": STANDARD.encode("json/plain")},
+                "data": STANDARD.encode(r#""remember""#)
+            })
+        );
+        // The canonical form is still read when the shorthand is on.
+        let reread = decode_json_message(
+            descriptor(),
+            &serde_json::to_vec(&canonical).expect("JSON"),
+            true,
+        )
+        .expect("decode");
+        assert_eq!(
+            tokeira_proto::workflowservice::StartWorkflowExecutionRequest::decode(
+                reread.encode_to_vec().as_slice(),
+            )
+            .expect("the request"),
+            tokeira_proto::workflowservice::StartWorkflowExecutionRequest::decode(
+                message.encode_to_vec().as_slice(),
+            )
+            .expect("the request")
+        );
+    }
+
+    // A map whose values are not messages is left as it is.
+    #[test]
+    fn a_map_of_scalars_is_untouched_by_the_shorthand() {
+        let descriptor = pool()
+            .get_message_by_name("temporal.api.workflowservice.v1.RegisterNamespaceRequest")
+            .expect("RegisterNamespaceRequest");
+        let body = serde_json::json!({"namespace": "ns", "data": {"team": "payments"}});
+        let message =
+            decode_json_message(descriptor, &serde_json::to_vec(&body).expect("JSON"), true)
+                .expect("decode");
+        let encoded = encode_json_message(
+            &message,
+            JsonRepresentation {
+                payload_shorthand: true,
+                pretty: false,
+            },
+        )
+        .expect("encode");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&encoded).expect("JSON"),
+            body
         );
     }
 

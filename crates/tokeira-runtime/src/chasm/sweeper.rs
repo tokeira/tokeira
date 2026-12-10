@@ -1,13 +1,38 @@
-//! Fires due CHASM timers in deadline order with a stable execution tie-break. Each archetype may
-//! retain an existing timeout evaluator; other roots execute registered pure tasks
-//! under a fenced transition. The armed map is disposable and rebuilt from state.
+//! Fires due CHASM timers, starting them in deadline order with a stable execution
+//! tie-break and evaluating up to `MAX_CONCURRENT_EVALUATIONS` executions at once.
+//! Each archetype may retain an existing timeout evaluator; other roots execute
+//! registered pure tasks under a fenced transition. The armed map is disposable and
+//! rebuilt from state.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
 
 use async_trait::async_trait;
 use tokeira_chasm::ExecutionKey;
 
 use super::ChasmEngine;
+
+/// The most executions one pass evaluates at once.
+///
+/// An evaluation that fires a timeout commits a fenced transition, so a pass that
+/// evaluated one execution at a time fired no faster than one commit after another:
+/// about 60 timeouts a second at DSQL's commit latency. A burst of timeouts, such
+/// as a stalled worker fleet's task timeouts, then drained over minutes, and each
+/// timeout fired long after its deadline. v1.31.0 hands due timer tasks to a host
+/// pool of 512 workers (`history.timerProcessorSchedulerWorkerCount`,
+/// `common/dynamicconfig/constants.go`; `service/history/timer_queue_factory.go`
+/// @ v1.31.0), so one slow timer never queues the others behind it.
+///
+/// The bound here is deliberately far lower than 512: each evaluation holds a
+/// storage connection across its commit, and the sweeper shares the connection
+/// pool with request transitions. 32 matches the outbound driver's in-flight
+/// bound (`outbound/driver.rs`).
+pub(crate) const MAX_CONCURRENT_EVALUATIONS: usize = 32;
 
 /// Applies due timeouts for one execution. Implemented by the activity edge bridge
 /// over the pure retry/timeout semantics; the sweeper drives it without knowing the
@@ -95,32 +120,76 @@ impl ChasmTimerSweeper {
 
     /// One sweep pass at the engine's current logical time: fire every due armed
     /// timeout and re-arm to its next deadline. Returns how many executions were
-    /// evaluated (due this pass). A single evaluation error is logged and skipped so
-    /// one stuck execution never stalls the others.
+    /// evaluated successfully (due this pass). A single evaluation error is logged
+    /// and skipped, and evaluations run concurrently, so a failing or slow
+    /// execution never holds back the others' evaluations. The pass itself still
+    /// ends only when its slowest evaluation does.
     pub async fn sweep_once(&self) -> usize {
         self.sweep_at(self.engine.now(), true).await
     }
 
     async fn sweep_at(&self, now: i64, full: bool) -> usize {
+        // Only selected executions are copied; no lock crosses an await. The
+        // selection holds each execution once, and the next pass starts only after
+        // this one ends, so two evaluations of one execution never overlap.
+        let mut due = self.engine.due_timers(now, full).into_iter();
+        let mut running = Vec::with_capacity(MAX_CONCURRENT_EVALUATIONS);
         let mut evaluated = 0usize;
-        // Only selected executions are copied; no lock crosses an await.
-        for (key, _) in self.engine.due_timers(now, full) {
-            match self.evaluate(&key, now).await {
-                Ok(next) => {
-                    // Re-arm to the state-derived next deadline (or clear it). This
-                    // overrides the engine's pure-task-derived arming, which can be
-                    // stale once a heartbeat pushes the deadline out — the sweeper's
-                    // re-derivation from durable state is authoritative for "when
-                    // next to wake" (Property 4: derived).
-                    self.engine.set_armed_timer(&key, next);
-                    evaluated += 1;
+        // The evaluations are polled inside this future rather than spawned. They
+        // stay inside the sweeper's task and its runtime shutdown boundary, which
+        // joins that task and not tasks it would spawn, and they can borrow the
+        // sweeper. Each wake polls at most MAX_CONCURRENT_EVALUATIONS futures.
+        std::future::poll_fn(|cx: &mut Context<'_>| {
+            loop {
+                // Start in selection order, deadline then execution key, so the
+                // earliest deadlines are the first to fire.
+                while running.len() < MAX_CONCURRENT_EVALUATIONS
+                    && let Some((key, _)) = due.next()
+                {
+                    running.push(Box::pin(self.fire(key, now)));
                 }
-                Err(error) => {
-                    tracing::warn!(?error, ?key, "chasm timeout evaluation failed");
+                if running.is_empty() {
+                    return Poll::Ready(());
+                }
+                let before = running.len();
+                running.retain_mut(|evaluation: &mut Pin<Box<_>>| {
+                    match evaluation.as_mut().poll(cx) {
+                        Poll::Ready(fired) => {
+                            evaluated += usize::from(fired);
+                            false
+                        }
+                        Poll::Pending => true,
+                    }
+                });
+                // Nothing finished: every pending evaluation has registered this
+                // task's waker, so wait. Otherwise refill the freed slots now.
+                if running.len() == before {
+                    return Poll::Pending;
                 }
             }
-        }
+        })
+        .await;
         evaluated
+    }
+
+    /// Evaluate one execution and re-arm it, reporting whether the evaluation held.
+    async fn fire(&self, key: ExecutionKey, now: i64) -> bool {
+        match self.evaluate(&key, now).await {
+            Ok(next) => {
+                // Re-arm to the state-derived next deadline (or clear it). This
+                // overrides the engine's pure-task-derived arming, which can be
+                // stale once a heartbeat pushes the deadline out — the sweeper's
+                // re-derivation from durable state is authoritative for "when
+                // next to wake" (Property 4: derived). It follows this execution's
+                // own evaluation, whatever the others in the pass are doing.
+                self.engine.set_armed_timer(&key, next);
+                true
+            }
+            Err(error) => {
+                tracing::warn!(?error, ?key, "chasm timeout evaluation failed");
+                false
+            }
+        }
     }
 }
 
@@ -172,7 +241,10 @@ impl ChasmSweepPass {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex, atomic::AtomicI64};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, AtomicUsize, Ordering},
+    };
 
     use async_trait::async_trait;
     use tokeira_chasm::ExecutionKey;
@@ -268,6 +340,99 @@ mod tests {
         pass.plan(&sweeper);
         pass.run_once(&sweeper).await;
         assert_eq!(evaluator.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// Holds each evaluation until every party is evaluating, then answers each
+    /// execution with its own next deadline.
+    struct Rendezvous {
+        barrier: tokio::sync::Barrier,
+        next: HashMap<ExecutionKey, i64>,
+    }
+
+    #[async_trait]
+    impl TimeoutEvaluator for Rendezvous {
+        async fn evaluate_timeouts(
+            &self,
+            key: &ExecutionKey,
+            _now: i64,
+        ) -> anyhow::Result<Option<i64>> {
+            self.barrier.wait().await;
+            Ok(self.next.get(key).copied())
+        }
+    }
+
+    // A due execution's evaluation runs while the others' are still running, and
+    // each execution is re-armed from its own evaluation.
+    #[tokio::test]
+    async fn evaluates_due_executions_concurrently_and_rearms_each() {
+        let engine = engine(Arc::new(AtomicI64::new(100)));
+        let keys: Vec<_> = (0..4).map(test_support::key).collect();
+        for (deadline, key) in (10..).zip(&keys) {
+            test_support::start(&engine, key.clone()).await;
+            engine.set_armed_timer(key, Some(deadline));
+        }
+        let evaluator = Arc::new(Rendezvous {
+            barrier: tokio::sync::Barrier::new(keys.len()),
+            next: keys.iter().cloned().zip(1_000..).collect(),
+        });
+        let sweeper = ChasmTimerSweeper::new(engine.clone())
+            .with_evaluator(archetype_id_for_fqn(Root::FQN), evaluator);
+
+        // Evaluated one at a time, the first evaluation would wait at the barrier
+        // for the others forever.
+        let swept = tokio::time::timeout(std::time::Duration::from_secs(30), sweeper.sweep_once())
+            .await
+            .expect("due executions are evaluated concurrently");
+        assert_eq!(swept, keys.len());
+        for (next, key) in (1_000..).zip(&keys) {
+            assert_eq!(engine.armed_timer(key), Some(next));
+        }
+    }
+
+    /// Counts evaluations in flight; each yields once so a pass's evaluations overlap.
+    #[derive(Default)]
+    struct InFlight {
+        current: AtomicUsize,
+        peak: AtomicUsize,
+        done: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl TimeoutEvaluator for InFlight {
+        async fn evaluate_timeouts(
+            &self,
+            _key: &ExecutionKey,
+            _now: i64,
+        ) -> anyhow::Result<Option<i64>> {
+            let current = self.current.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(current, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            self.current.fetch_sub(1, Ordering::SeqCst);
+            self.done.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    // A pass never evaluates more than the bound at once, and still evaluates every
+    // due execution.
+    #[tokio::test]
+    async fn bounds_concurrent_evaluations() {
+        let engine = engine(Arc::new(AtomicI64::new(100)));
+        let due = MAX_CONCURRENT_EVALUATIONS + 8;
+        for key in (0..due).map(test_support::key) {
+            test_support::start(&engine, key.clone()).await;
+            engine.set_armed_timer(&key, Some(50));
+        }
+        let evaluator = Arc::new(InFlight::default());
+        let sweeper = ChasmTimerSweeper::new(engine)
+            .with_evaluator(archetype_id_for_fqn(Root::FQN), evaluator.clone());
+
+        assert_eq!(sweeper.sweep_once().await, due);
+        assert_eq!(evaluator.done.load(Ordering::SeqCst), due);
+        assert_eq!(
+            evaluator.peak.load(Ordering::SeqCst),
+            MAX_CONCURRENT_EVALUATIONS
+        );
     }
 
     #[tokio::test]

@@ -1,23 +1,23 @@
-//! Long-poll admission control.
+//! Task-poll admission and the poll deadline budget.
 //!
-//! Long polls (workflow/activity/Nexus task polls, history waits) are a transport
-//! concern: they tie up sockets, memory, and scheduler slots while the caller
-//! blocks for work. The danger is letting that pressure reach down into the
-//! authoritative planes — a blocked poll must **not** pin durable runtime state or
-//! hold a DSQL session open. [`LongPollGate`] enforces that boundary with a
-//! semaphore bounding concurrent long polls *before* the request reaches the
-//! broker/runtime; admission beyond the bound fails fast with
-//! [`EdgeError::LongPollAdmissionTimeout`]
-//! rather than queueing unboundedly. The complementary "return empty just before
-//! the caller's deadline" budget is computed here (`long_poll_budget`,
-//! `task_poll_deadline`) and applied at each poll call site, as is the check that a task
-//! poll's caller set a deadline long enough to poll with (`validate_task_poll_timeout`).
+//! A parked task poll (workflow, activity or Nexus) holds a stream and a waiter at the
+//! edge. It pins no durable runtime state and holds no DSQL session, so the number of
+//! open polls says little about load, and refusing one leaves tasks the engine has
+//! ready unclaimed. The engine sheds load by refusing new-run starts instead
+//! (`.kiro/specs/load-driven-admission/`). [`LongPollGate`] therefore admits every
+//! task poll unless the operator sets the emergency poll cap, and never makes a poll
+//! wait for admission.
+//!
+//! The "return empty just before the caller's deadline" budget is computed here
+//! (`long_poll_budget`, `task_poll_deadline`) and applied at each poll call site, as is
+//! the check that a task poll's caller set a deadline long enough to poll with
+//! (`validate_task_poll_timeout`).
 
-use std::{sync::Arc, time::Duration};
+use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
-    time::{Instant, timeout},
+    time::Instant,
 };
 
 use crate::errors::{EdgeError, EdgeResult};
@@ -110,66 +110,252 @@ pub(crate) fn task_poll_deadline(
     Some(now + long_poll_budget(remaining, timeout, TASK_POLL_TAIL_ROOM))
 }
 
-/// Admission control for long-poll requests.
+/// Admission for task polls: the operator's emergency poll cap, and nothing else.
 ///
-/// Long polls are primarily an edge concern: they tie up sockets, memory, and
-/// scheduler slots. They should *not* cause the runtime to pin durable state or
-/// the storage layer to pin DSQL sessions.
+/// Without a cap the gate admits every poll and counts nothing. With a cap
+/// (`emergency.cap_poll_admission`) it holds one place per open poll, counting workflow,
+/// activity and Nexus polls in every namespace together, and refuses a poll that arrives
+/// while every place is taken. One gate is shared by the three poll handlers; clones share
+/// the same places.
 ///
-/// This gate therefore limits concurrency before the request reaches the broker/runtime.
-#[derive(Clone, Debug)]
-pub struct LongPollConfig {
-    pub max_concurrent: usize,
-    pub acquire_timeout: Duration,
-}
-
-impl Default for LongPollConfig {
-    fn default() -> Self {
-        Self {
-            max_concurrent: 10_000,
-            acquire_timeout: Duration::from_millis(250),
-        }
-    }
-}
-
+/// v1.32.0 refuses a poll over its concurrent-poll limit at once, never queueing it
+/// (`ConcurrentRequestLimitInterceptor.Allow`,
+/// `common/rpc/interceptor/concurrent_request_limit.go @ v1.32.0`, the same at v1.31.0);
+/// [`LongPollGate::try_acquire`] does the same. Unlike v1.32.0, which counts per
+/// namespace and per method, the cap counts every task poll together, because it bounds
+/// what the whole process holds open.
 #[derive(Clone, Debug)]
 pub struct LongPollGate {
-    sem: Arc<Semaphore>,
-    config: LongPollConfig,
+    /// The places under the cap, or `None` when no cap is set.
+    cap: Option<Arc<Semaphore>>,
 }
 
+/// A task poll's place under the cap, released when dropped.
+///
+/// The poll handler keeps the permit in its own future, so whichever way the poll ends
+/// (a task, an empty response, an error, or the caller's disconnect dropping the
+/// future) the place is released. Without a cap the permit holds nothing.
 #[derive(Debug)]
 pub struct LongPollPermit {
-    _permit: OwnedSemaphorePermit,
+    _place: Option<OwnedSemaphorePermit>,
 }
 
 impl LongPollGate {
-    pub fn new(config: LongPollConfig) -> Self {
+    /// A gate with the emergency poll cap `cap`, or one that admits every poll when `cap`
+    /// is `None`. A cap of zero is unrepresentable: configuration refuses
+    /// `emergency.cap_poll_admission = 0` before the gate is built.
+    pub fn new(cap: Option<NonZeroU32>) -> Self {
         Self {
-            sem: Arc::new(Semaphore::new(config.max_concurrent)),
-            config,
+            cap: cap.map(|cap| {
+                // A `u32` cap fits `Semaphore::MAX_PERMITS` on 64-bit targets; clamp rather
+                // than panic where it would not.
+                let places = usize::try_from(cap.get()).map_or(Semaphore::MAX_PERMITS, |places| {
+                    places.min(Semaphore::MAX_PERMITS)
+                });
+                Arc::new(Semaphore::new(places))
+            }),
         }
     }
 
-    pub fn available_permits(&self) -> usize {
-        self.sem.available_permits()
+    /// Take a place for one task poll, without waiting.
+    ///
+    /// Without a cap this always succeeds. With one, it fails with
+    /// [`EdgeError::TooManyLongPolls`] when every place is taken as the poll arrives.
+    pub fn try_acquire(&self) -> EdgeResult<LongPollPermit> {
+        let place = match &self.cap {
+            None => None,
+            // The gate never closes its semaphore, so `TryAcquireError::Closed` cannot
+            // occur; every failure here is `NoPermits`.
+            Some(places) => Some(
+                places
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| EdgeError::TooManyLongPolls)?,
+            ),
+        };
+        Ok(LongPollPermit { _place: place })
     }
 
-    pub async fn acquire(&self) -> EdgeResult<LongPollPermit> {
-        let sem = self.sem.clone();
-
-        let permit = timeout(self.config.acquire_timeout, sem.acquire_owned())
-            .await
-            .map_err(|_| EdgeError::LongPollAdmissionTimeout)?
-            .map_err(|_| EdgeError::TooManyLongPolls)?;
-
-        Ok(LongPollPermit { _permit: permit })
+    /// The places not taken under the cap, or `None` without a cap.
+    #[cfg(test)]
+    fn free_places(&self) -> Option<usize> {
+        self.cap.as_ref().map(|places| places.available_permits())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use proptest::prelude::*;
+    use tokio::sync::oneshot;
+
     use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum PollKind {
+        Workflow,
+        Activity,
+        Nexus,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum PollEnd {
+        Task,
+        Empty,
+        Error,
+        Dropped,
+    }
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        Arrive {
+            kind: PollKind,
+            namespace: u8,
+        },
+        End {
+            which: prop::sample::Index,
+            how: PollEnd,
+        },
+    }
+
+    type PollFuture = Pin<Box<dyn Future<Output = EdgeResult<Option<PollKind>>>>>;
+
+    /// An open poll: its future, the way to end it, and what it was.
+    struct OpenPoll {
+        future: PollFuture,
+        end: oneshot::Sender<PollEnd>,
+        kind: PollKind,
+    }
+
+    /// A task poll shaped like the three handlers: take a place, keep the permit in the
+    /// future, wait for the poll's end.
+    fn task_poll(
+        gate: LongPollGate,
+        kind: PollKind,
+        _namespace: u8,
+        end: oneshot::Receiver<PollEnd>,
+    ) -> PollFuture {
+        Box::pin(async move {
+            let _permit = gate.try_acquire()?;
+            match end.await {
+                Ok(PollEnd::Task) => Ok(Some(kind)),
+                Ok(PollEnd::Empty) => Ok(None),
+                Ok(PollEnd::Error | PollEnd::Dropped) | Err(_) => {
+                    Err(EdgeError::Internal("poll failed".to_owned()))
+                }
+            }
+        })
+    }
+
+    fn poll_once(future: &mut PollFuture) -> Poll<EdgeResult<Option<PollKind>>> {
+        future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    fn arb_step() -> impl Strategy<Value = Step> {
+        let kind = prop_oneof![
+            Just(PollKind::Workflow),
+            Just(PollKind::Activity),
+            Just(PollKind::Nexus),
+        ];
+        let how = prop_oneof![
+            Just(PollEnd::Task),
+            Just(PollEnd::Empty),
+            Just(PollEnd::Error),
+            Just(PollEnd::Dropped),
+        ];
+        prop_oneof![
+            3 => (kind, 0u8..3).prop_map(|(kind, namespace)| Step::Arrive { kind, namespace }),
+            2 => (any::<prop::sample::Index>(), how)
+                .prop_map(|(which, how)| Step::End { which, how }),
+        ]
+    }
+
+    // Feature: load-driven-admission, Property 11: The poll gate counts open polls exactly
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// A poll is refused exactly when `cap` polls are open as it arrives, the refusal
+        /// comes on the poll's first step, and after every end the places taken equal the
+        /// polls not yet ended. Without a cap nothing is refused.
+        #[test]
+        fn property_the_poll_gate_counts_open_polls_exactly(
+            cap in prop::option::of(1u32..=6),
+            steps in prop::collection::vec(arb_step(), 0..64),
+        ) {
+            let cap = cap.and_then(NonZeroU32::new);
+            let gate = LongPollGate::new(cap);
+            let mut open: Vec<OpenPoll> = Vec::new();
+            for step in steps {
+                match step {
+                    Step::Arrive { kind, namespace } => {
+                        let (end, ended) = oneshot::channel();
+                        let mut future = task_poll(gate.clone(), kind, namespace, ended);
+                        let full = cap.is_some_and(|cap| open.len() == cap.get() as usize);
+                        match poll_once(&mut future) {
+                            Poll::Ready(Err(EdgeError::TooManyLongPolls)) => {
+                                prop_assert!(full, "refused with {} of {cap:?} open", open.len());
+                            }
+                            Poll::Pending => {
+                                prop_assert!(!full, "admitted with {} of {cap:?} open", open.len());
+                                open.push(OpenPoll { future, end, kind });
+                            }
+                            Poll::Ready(other) => {
+                                prop_assert!(false, "a poll's first step ended it: {other:?}");
+                            }
+                        }
+                    }
+                    Step::End { which, how } => {
+                        if open.is_empty() {
+                            continue;
+                        }
+                        let OpenPoll { mut future, end, kind } = open.remove(which.index(open.len()));
+                        if how == PollEnd::Dropped {
+                            drop(future);
+                        } else {
+                            prop_assert!(end.send(how).is_ok());
+                            let outcome = poll_once(&mut future);
+                            match (how, outcome) {
+                                (PollEnd::Task, Poll::Ready(Ok(Some(task)))) => {
+                                    prop_assert_eq!(task, kind);
+                                }
+                                (PollEnd::Empty, Poll::Ready(Ok(None)))
+                                | (PollEnd::Error, Poll::Ready(Err(EdgeError::Internal(_)))) => {}
+                                (how, outcome) => {
+                                    prop_assert!(false, "{how:?} ended as {outcome:?}");
+                                }
+                            }
+                            drop(future);
+                        }
+                    }
+                }
+                if let Some(cap) = cap {
+                    let free = gate.free_places().expect("a capped gate has places");
+                    prop_assert_eq!(cap.get() as usize - free, open.len());
+                } else {
+                    prop_assert_eq!(gate.free_places(), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_dropped_permit_frees_its_place() {
+        let gate = LongPollGate::new(NonZeroU32::new(1));
+        let permit = gate.try_acquire().expect("the first poll is admitted");
+        assert!(matches!(
+            gate.try_acquire(),
+            Err(EdgeError::TooManyLongPolls)
+        ));
+        drop(permit);
+        assert!(gate.try_acquire().is_ok());
+    }
 
     fn deadline_after(now: Instant, millis: u64) -> Option<Instant> {
         Some(now + Duration::from_millis(millis))

@@ -93,7 +93,7 @@ impl Harness {
             crate::PendingQueryStore::default(),
             tokeira_runtime::BufferedQueryRegistry::default(),
             tokeira_runtime::InMemoryBroker::default(),
-            LongPollGate::new(LongPollConfig::default()),
+            LongPollGate::new(None),
             Arc::new(LocalOnlyRouter),
             HistoryWaitRegistry::default(),
         );
@@ -957,7 +957,7 @@ fn scoped_grpc_with_runtime(
         crate::PendingQueryStore::default(),
         tokeira_runtime::BufferedQueryRegistry::default(),
         tokeira_runtime::InMemoryBroker::default(),
-        LongPollGate::new(LongPollConfig::default()),
+        LongPollGate::new(None),
         Arc::new(LocalOnlyRouter),
         HistoryWaitRegistry::default(),
     )

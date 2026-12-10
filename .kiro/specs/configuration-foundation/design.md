@@ -226,6 +226,17 @@ pub struct EmergencyConfig {
     pub freeze_projection: bool,        // false
     #[serde(default)]
     pub cap_poll_admission: Option<u32>, // None
+    #[serde(default)]
+    pub start_admission: StartAdmission, // On
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StartAdmission {
+    #[default]
+    On,
+    Shadow,
+    Off,
 }
 ```
 
@@ -373,6 +384,12 @@ impl TokeiraConfig {
         }
         if let Some(cap) = self.emergency.cap_poll_admission {
             warnings.push(format!("emergency override active: cap_poll_admission = {cap}"));
+        }
+        if self.emergency.start_admission != StartAdmission::On {
+            warnings.push(format!(
+                "emergency override active: start_admission = {}",
+                self.emergency.start_admission.as_str()
+            ));
         }
         warnings
     }

@@ -5,8 +5,7 @@ use std::sync::Arc;
 use proptest::prelude::*;
 use tokeira_edge::{
     EdgeInterceptors, EmptyVisibilityApi, InMemoryNamespaceCache, InMemoryOperatorApi,
-    LocalOnlyRouter, LongPollConfig, LongPollGate, PendingQueryStore, PollerRegistry,
-    WorkflowService,
+    LocalOnlyRouter, LongPollGate, PendingQueryStore, PollerRegistry, WorkflowService,
     grpc::{runtime_adapter::RuntimeAdapter, workflow_service::WorkflowServiceGrpc},
     workflow_service::InMemoryExecutionResolver,
 };
@@ -43,7 +42,7 @@ fn service() -> WorkflowServiceGrpc {
         PollerRegistry::default(),
         PendingQueryStore::default(),
         broker,
-        LongPollGate::new(LongPollConfig::default()),
+        LongPollGate::new(None),
         Arc::new(LocalOnlyRouter),
     ))
 }

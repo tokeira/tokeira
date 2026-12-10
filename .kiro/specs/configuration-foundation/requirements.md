@@ -115,8 +115,9 @@ The implementation is organized into 3 phases:
 
 #### Acceptance Criteria
 
-1. THE Emergency_Config SHALL include optional fields for: `disable_stickiness` (boolean, default `false`), `freeze_projection` (boolean, default `false`), and `cap_poll_admission` (optional u32, default `None`).
+1. THE Emergency_Config SHALL include optional fields for: `disable_stickiness` (boolean, default `false`), `freeze_projection` (boolean, default `false`), `cap_poll_admission` (optional u32, default `None`), and `start_admission` (`on`, `shadow` or `off`, default `on`).
 2. WHEN any Emergency_Config field is set to a non-default value, THE Config_Loader SHALL log a warning at startup indicating that emergency overrides are active.
+3. THE Engine SHALL apply `cap_poll_admission` and `start_admission` as [load-driven-admission](../load-driven-admission/requirements.md) Requirements 5 and 6 define: `cap_poll_admission` is the most task polls the edge holds open at once, and `start_admission` switches start admission to report-only or off.
 
 ### Requirement 1.7: Config Loading and Parsing
 

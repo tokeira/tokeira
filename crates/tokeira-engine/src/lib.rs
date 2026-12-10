@@ -26,6 +26,7 @@ use std::{
     convert::Infallible,
     future::Future,
     net::SocketAddr,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
@@ -114,9 +115,9 @@ pub use tokeira_storage::dsql::{SchemaIncompatibility, SchemaIncompatibilityCate
 use tokeira_edge::{
     Authenticator, CacheBackedRouter, CallbackResponse, EdgeInterceptors, EdgeRoutingConfig,
     HistoryNotifyingRepository, HistoryWaitRegistry, HttpApiCatalog, HttpApiPolicy,
-    InMemoryOperatorApi, InProcessGrpcService, LocalOnlyRouter, LongPollConfig, LongPollGate,
-    NamespaceCache, OperatorService, PendingQueryStore, PollerRegistry,
-    RepositoryBackedNamespaceCache, ResolvedNamespace, RoutingCache, ScopedWorkerSessionRegistry,
+    InMemoryOperatorApi, InProcessGrpcService, LocalOnlyRouter, LongPollGate, NamespaceCache,
+    OperatorService, PendingQueryStore, PollerRegistry, RepositoryBackedNamespaceCache,
+    ResolvedNamespace, RoutingCache, ScopedWorkerSessionRegistry,
     WorkerComputeNamespaceCatalogAdapter, WorkflowExecutionDescription, WorkflowService,
     conformance::{WireCoverageLayer, WireCoverageRecorder},
     grpc::{
@@ -4528,7 +4529,15 @@ where
     .context("failed to seed Temporal predefined search attributes")?;
     let operator_visibility_store = visibility_query_store.clone();
     let visibility = Arc::new(VisibilityQueryService::new(visibility_query_store.clone()));
-    let long_polls = LongPollGate::new(LongPollConfig::default());
+    // Task polls are refused only over the operator's emergency cap. Every entry point
+    // validates the configuration first, and validation refuses a cap of 0, so `None` here
+    // only ever means the cap is unset.
+    let long_polls = LongPollGate::new(
+        effective_config
+            .emergency
+            .cap_poll_admission
+            .and_then(NonZeroU32::new),
+    );
     let operator_api = Arc::new(
         VisibilityRegistryOperatorApi::new(
             InMemoryOperatorApi::new("tokeira-local", tokeira_build_info::SERVER_VERSION),

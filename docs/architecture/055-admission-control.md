@@ -2,7 +2,8 @@
 
 **Status:** future direction — not yet implemented; spec authors should treat as intent, not decided architecture  
 **Decision direction:** preferred  
-**Related docs:** [015-configuration](015-configuration.md), [030-runtime-lanes](030-runtime-lanes.md), [040-delivery-broker](040-delivery-broker.md), [050-dsql-storage](050-dsql-storage.md), [060-connection-management](060-connection-management.md), [065-runtime-auto-tune](065-runtime-auto-tune.md), [090-failover-and-recovery](090-failover-and-recovery.md)
+**Related docs:** [015-configuration](015-configuration.md), [030-runtime-lanes](030-runtime-lanes.md), [040-delivery-broker](040-delivery-broker.md), [050-dsql-storage](050-dsql-storage.md), [060-connection-management](060-connection-management.md), [065-runtime-auto-tune](065-runtime-auto-tune.md), [090-failover-and-recovery](090-failover-and-recovery.md)  
+**Specified:** start admission and the long-poll gate, in [load-driven-admission](../../.kiro/specs/load-driven-admission/requirements.md)
 
 ## Intent
 
@@ -163,12 +164,13 @@ The important point is that admission happens **before** work is turned into dee
 
 `edge-poll` should have an explicit **LongPollGate**.
 
-A long poll should only be admitted if:
+A long poll should be admitted unless:
 
-- there is open waiter capacity globally,
-- the namespace has not exhausted its fair share,
-- the task queue is not already dominating the poll fleet,
-- the edge process has sufficient memory and event-loop headroom.
+- the edge process is short of memory or event-loop headroom,
+- the namespace has used up its fair share of that headroom, or
+- the task queue is already dominating the poll fleet.
+
+The number of polls already open is never a reason to refuse one on its own (see *Poll overload policy*).
 
 A long poll should consume:
 
@@ -187,11 +189,15 @@ That is the primary defense against the “worker pollers overwhelm Frontend” 
 
 ### Poll overload policy
 
-When `edge-poll` is under pressure, it should respond in this order:
+A poll takes work out of the engine. Refusing one leaves a task unclaimed, so when the engine is overloaded it refuses new starts instead (see *Runtime ingress admission*) and keeps answering polls.
 
-1. reduce per-namespace or per-queue open-poll share,
-2. shorten poll admission window,
-3. reject excess polls quickly with retryable status,
+We measured this. In a load test on 16 Graviton5 cores, the edge's fixed limit of 10,000 open task polls refused 32,547 polls at 14,000 workflows a second, while the engine used 2.4 to 4.4 of its 16 cores. The workers backed off, their sticky polls went missing, and each workflow's next task waited out its sticky timeout. 100,000 workflows piled up. Refusing polls deepened the overload it was meant to relieve.
+
+When `edge-poll` runs short of memory, it should respond in this order:
+
+1. shed cached state it can rebuild,
+2. reduce per-namespace or per-queue share of the remaining headroom,
+3. reject excess polls at once with a retryable status,
 4. signal autoscaler to add more poll-edge tasks.
 
 The system should never solve poll overload by allowing long polls to spill into correctness-path resources.
@@ -210,6 +216,8 @@ A runtime node should admit ingress based on:
 - current degraded mode.
 
 Runtime ingress is where the platform decides whether work can be handled **now**, should be **queued locally**, or should be **deflected/retried**.
+
+Under load, the first work refused is a new start: a call about to create a run. Work for runs already admitted keeps flowing: polls, completions, signals and updates. The limit on new starts follows the engine's own signals, such as how late its tasks run and how long its commits take. It disappears once the engine is healthy again.
 
 A runtime node should not accept unbounded ingress merely because Edge accepted it.
 
@@ -286,7 +294,7 @@ Under storage pressure, Tokeira should degrade in this order:
 1. slow or pause projection,
 2. slow visibility reads,
 3. tighten broker backlog writes and keep more work in live-ready where safe,
-4. tighten edge poll admission,
+4. refuse new starts,
 5. preserve control and commit permits as long as possible.
 
 The platform should never let visibility or projector traffic steal the last sessions needed for correctness.
@@ -402,7 +410,7 @@ When DSQL latency or OCC conflicts rise:
 
 - projection should yield,
 - visibility reads should slow,
-- poll admission should tighten,
+- new starts should be refused before any other work,
 - correctness-critical commit and control permits should be preserved,
 - autoscaler may add runtime hosts only if the bottleneck is not purely storage-side.
 
@@ -410,7 +418,7 @@ When DSQL latency or OCC conflicts rise:
 
 When workers over-poll:
 
-- `edge-poll` should reject or limit excess waiters,
+- `edge-poll` should limit excess waiters only when they cost memory it does not have, never because of a count,
 - broker should avoid turning poll load into backlog churn,
 - runtime should stay insulated from open-poll count,
 - autoscaler may add poll-edge tasks if memory/event-loop pressure is the limiting factor.
@@ -460,8 +468,7 @@ Even here, the intention is to configure **policy class** and **envelope**, not 
 
 1. Do we want namespace service classes only, or also task-queue-level isolation classes for large multi-tenant namespaces?
 2. Should `edge-poll` have a separate fairness model from `edge-api`, or should they share namespace-level weights with different local realizations?
-3. How aggressive should the system be in rejecting excess polls versus holding them briefly in the waiter gate?
-4. Do we want a small explicit business-quota API in addition to service classes, or should service class remain the only supported public policy surface initially?
+3. Do we want a small explicit business-quota API in addition to service classes, or should service class remain the only supported public policy surface initially?
 
 ## References
 

@@ -65,9 +65,9 @@
 //!   through its domain service like the others.
 //! - **Long-poll** — blocking RPCs (poll, `GetWorkflowExecutionHistory`,
 //!   activity/Nexus describe) return *empty slightly before* the caller's deadline,
-//!   leaving room to resubmit. [`long_poll`] caps concurrent long polls and
-//!   [`history_wait`] supplies the wait primitive; the runtime is never asked to
-//!   block.
+//!   leaving room to resubmit. [`long_poll`] admits task polls (refusing only over
+//!   the operator's emergency cap, never making one wait) and [`history_wait`]
+//!   supplies the wait primitive; the runtime is never asked to block.
 //! - **Routing** — in a multi-node deployment a request may arrive at a node that
 //!   does not own the target shard. [`routing`] + [`routing_cache`] resolve the
 //!   owning node from a controller-fed snapshot and forward; ownership is

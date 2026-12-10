@@ -169,7 +169,7 @@ pub(super) async fn owner_service<R: RunRepository + 'static>(
         crate::PendingQueryStore::default(),
         owner.buffered_queries(),
         owner.broker(),
-        crate::LongPollGate::new(crate::LongPollConfig::default()),
+        crate::LongPollGate::new(None),
         Arc::new(crate::LocalOnlyRouter),
         crate::HistoryWaitRegistry::default(),
     );

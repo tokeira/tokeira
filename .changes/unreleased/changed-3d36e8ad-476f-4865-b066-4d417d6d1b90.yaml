@@ -1,0 +1,5 @@
+kind: changed
+body: Task polls are no longer refused for their number. A poll over the emergency cap gets RESOURCE_EXHAUSTED with cause CONCURRENT_LIMIT, at once, and a cap of 0 is refused.
+time: 2026-12-09T22:47:00+00:00
+custom:
+    Slice: 3d36e8ad-476f-4865-b066-4d417d6d1b90

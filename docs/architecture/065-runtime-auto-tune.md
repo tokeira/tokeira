@@ -2,7 +2,8 @@
 
 **Status:** future direction — not yet implemented; spec authors should treat as intent, not decided architecture  
 **Decision direction:** preferred  
-**Related docs:** [015-configuration](015-configuration.md), [030-runtime-lanes](030-runtime-lanes.md), [040-delivery-broker](040-delivery-broker.md), [045-autoscaling-on-ecs-ec2](045-autoscaling-on-ecs-ec2.md), [050-dsql-storage](050-dsql-storage.md), [055-admission-control](055-admission-control.md), [060-connection-management](060-connection-management.md), [090-failover-and-recovery](090-failover-and-recovery.md)
+**Related docs:** [015-configuration](015-configuration.md), [030-runtime-lanes](030-runtime-lanes.md), [040-delivery-broker](040-delivery-broker.md), [045-autoscaling-on-ecs-ec2](045-autoscaling-on-ecs-ec2.md), [050-dsql-storage](050-dsql-storage.md), [055-admission-control](055-admission-control.md), [060-connection-management](060-connection-management.md), [090-failover-and-recovery](090-failover-and-recovery.md)  
+**Specified:** start admission and the long-poll gate, in [load-driven-admission](../../.kiro/specs/load-driven-admission/requirements.md)
 
 ## Intent
 
@@ -146,11 +147,12 @@ For **poll** traffic, the edge should watch:
 
 Actions the edge should take automatically:
 
-- tighten or loosen per-queue open-poll caps,
-- tighten or loosen per-namespace open-poll caps,
+- refuse new starts first when the engine is overloaded,
 - shift namespaces into fair-share admission,
-- reject excess pollers early instead of letting them pile up,
+- limit a queue's or a namespace's open polls only when they cost memory the edge does not have,
 - shed low-priority read traffic before write traffic.
+
+The number of open polls is measured but is not a load signal. A parked poll holds a stream and a waiter, and refusing it leaves a task unclaimed ([055-admission-control](055-admission-control.md), *Poll overload policy*).
 
 This directly addresses a common Temporal pain point: worker pollers can become a major operational variable, and Temporal’s own docs point operators toward schedule-to-start, poll success, and sync-match rate as the tuning signals.[^temporal-worker-health]
 
@@ -338,8 +340,8 @@ Expected response:
 
 Expected response:
 
-1. edge poll gate clamps admissions,
-2. low-priority or excess pollers get early backpressure,
+1. the edge keeps answering polls while it has memory for them, since each costs a stream and a waiter,
+2. if memory runs short, excess pollers are refused at once with a retryable status, the heaviest queues and namespaces first,
 3. broker and runtime continue serving admitted work,
 4. autoscaler can add `edge-poll` tasks if the pressure is legitimate capacity demand rather than pathological overpolling.
 
@@ -350,13 +352,15 @@ The system should degrade in this order:
 1. optional read paths,
 2. projection catch-up speed,
 3. background maintenance,
-4. poll admission generosity,
+4. new workflow starts,
 5. non-critical API concurrency,
 
 and only then threaten:
 
 6. task start latency,
 7. workflow transition commits.
+
+Polls are not on this list. A poll takes work out of the engine, and refusing one under load deepens the overload.
 
 That is the opposite of what happens when every class of traffic competes equally.
 

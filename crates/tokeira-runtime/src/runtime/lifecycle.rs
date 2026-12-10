@@ -1894,10 +1894,9 @@ where
         // A start whose request ID THIS (now closed) run records is
         // deduplicated against it before any reuse policy: `handleConflict`
         // consults the current run's request IDs whether it is open or closed
-        // (startworkflow/api.go:338-359;
-        // signalwithstartworkflow/signal_with_start_workflow.go:264-266
-        // @ v1.32.0). Without this, a network-retried start after a
-        // fast-closing first run would silently create a second run.
+        // (startworkflow/api.go:338-359 @ v1.32.0). Without this, a
+        // network-retried start after a fast-closing first run would silently
+        // create a second run.
         if let Some(started_by_request) =
             recorded_request(&state, &start_request_id, request_id, dedupe_run)
         {
@@ -1963,10 +1962,18 @@ where
 /// signaled event type are passed over. A signal that reused an attached ID
 /// has replaced that entry, and the start is then not deduplicated.
 ///
-/// `dedupe_run` is signal-with-start's: it deduplicates only a retry of its
-/// own start of that run, so for it only the ID that authored the start event
-/// counts (`signalwithstartworkflow/signal_with_start_workflow.go:264-266
-/// @ v1.32.0`).
+/// `dedupe_run` is signal-with-start's, and names the run that call is itself
+/// creating. v1.32.0's signal-with-start signals a running workflow and
+/// otherwise creates a run, without a request-ID lookup; only when its create
+/// loses a race does it read the winning run's whole request-ID map and answer
+/// `started = false` for an ID found there
+/// (`signalwithstartworkflow/signal_with_start_workflow.go:42-66, 291-305
+/// @ v1.32.0`). Tokeira's call resolves again after a lost race, and signals the
+/// winner. What is recognised here is the call's own run, already committed
+/// under its own start request ID, which v1.32.0 reports as started
+/// (`:287-290`). Any other run is left to the policies, so a winner that
+/// records the call's request ID is signalled where v1.32.0 answers without
+/// signalling.
 pub(super) fn recorded_request(
     state: &tokeira_kernel::WorkflowState,
     start_request_id: &str,

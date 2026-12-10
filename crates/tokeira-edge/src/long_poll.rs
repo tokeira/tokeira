@@ -89,7 +89,9 @@ impl PollJitter {
     fn draw(self) -> f64 {
         match self {
             // The top 53 bits of a random UUID, scaled as Go's `rand.Float64` scales its
-            // own 53 random bits. The edge already depends on `uuid` for its randomness;
+            // 53 bits. The top 48 are random; of the five below them four are the
+            // UUID's fixed version and one is random, so the fixed bits weigh under
+            // 2^-48 of the draw. The edge already depends on `uuid` for its randomness;
             // the draw only spreads poll expiries, so it needs no stronger source.
             Self::Random => (Uuid::new_v4().as_u128() >> 75) as f64 / (1u64 << 53) as f64,
             Self::Pinned(draw) => draw,

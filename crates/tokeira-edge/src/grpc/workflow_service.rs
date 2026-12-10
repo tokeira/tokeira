@@ -1352,9 +1352,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .await?;
         // Answer empty at once when the caller's deadline leaves no more than the tail
         // room, after admission (service/frontend/workflow_handler.go:1313-1315
-        // @ v1.31.0). Standalone availability and workflow offers share this deadline,
-        // so the poll's jitter is drawn once, here (`pollTask`,
-        // `service/matching/matching_engine.go:3036-3050 @ v1.32.0`).
+        // @ v1.31.0). With standalone activities on, standalone availability and
+        // workflow offers share this deadline, so the poll's jitter is drawn once,
+        // here (`pollTask`, `service/matching/matching_engine.go:3036-3050 @ v1.32.0`).
+        // With them off, this deadline decides only the answer below, and the
+        // workflow-activity poll draws again for its own wait.
         let entered = tokio::time::Instant::now();
         let Some(poll_deadline) = crate::long_poll::task_poll_deadline(
             edge_req.caller_deadline,

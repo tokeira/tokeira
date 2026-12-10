@@ -982,20 +982,43 @@ reused id never starts a second run.
    running workflow, a start with request id `u1` and conflict policy `FAIL` answers
    `started = false` and `RUNNING`, where a start with an unrecorded id answers
    already-started.
-3. Signal-with-start SHALL deduplicate only a retry of its own start of the run, by
-   the request id that started it
-   (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:264-266
-   @ v1.32.0`).
+3. Signal-with-start SHALL signal a running workflow and otherwise start a run,
+   without looking its request id up among a run's request ids, and SHALL answer
+   `started = true` only for the run it created
+   (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:42-66,
+   287-290 @ v1.32.0`). For example, a retry of a signal-with-start whose first
+   attempt started a run that is still running signals that run again and answers
+   `started = false`.
 
 Differences from `1.32.0` that remain:
 
-- Tokeira keeps a signal's request id in the same record as the ids above, for
-  Describe. A signal that reuses an attached or update request id replaces that id's
-  entry, and a later start with the id then meets the ID policies.
-- A run whose update events were written before this requirement holds no entry for
-  those updates' request ids until its state is rebuilt from history.
-- `1.32.0` also attaches a request id that a `workflow_update_options` batch entry
-  names; Tokeira has no such entry.
+- With `history.enableCHASMSignalBacklinks` on, which is off by default, Tokeira keeps
+  a signal's request id in the same record as the ids above, for Describe, one entry
+  for each id. A signal that reuses an attached or update request id replaces that
+  id's entry, and a later start with the id then meets the ID policies. An attach or
+  an update that reuses a signal's request id replaces the signal's entry, where
+  `1.32.0`'s Describe shows the signal for a shared id
+  (`service/history/api/describeworkflow/api.go:173-181, 295-306 @ v1.32.0`).
+- A run holds no entry for an update whose stored accepted or admitted event carries
+  no request, which is every such event written by a release without the request
+  forms. A state rebuilt from history cannot recover those ids, because the events
+  do not hold them.
+- `1.32.0` also attaches the request id named by a
+  `workflow_update_options[].attached_request_id` entry of a
+  `WorkflowExecutionOptionsUpdated` event, which it writes when callbacks attach to
+  an update in flight (`service/history/workflow/update/update.go:466-499`;
+  `service/history/workflow/mutable_state_impl.go:5911-5917 @ v1.32.0`), with
+  `history.enableUpdateCallbacks` on, which is off by default. Tokeira writes no such
+  entry.
+- An update, or an update-with-start's update, whose request id equals the id that
+  started the run: `1.32.0` replaces the start's entry, so a retried start with that
+  id answers `started = false` (`service/history/api/startworkflow/api.go:340-358
+  @ v1.32.0`). Tokeira compares the start's own id first and answers
+  `started = true`.
+- A signal-with-start whose create loses a race to another start: `1.32.0` reads the
+  winning run's request ids and, finding its own, answers `started = false` without
+  signalling (`signal_with_start_workflow.go:291-305 @ v1.32.0`). Tokeira resolves
+  again and signals the winning run.
 
 ## Iteration and Feedback Notes
 

@@ -306,10 +306,13 @@ pub struct WorkflowState {
     /// starting another. Surfaced through `DescribeWorkflowExecution`'s
     /// `WorkflowExtendedInfo.request_id_infos`.
     ///
-    /// The runtime also records each signal's request id here, for Describe.
+    /// With `history.enableCHASMSignalBacklinks` on (off by default), the
+    /// runtime also records each signal's request id here, for Describe.
     /// v1.32.0 keeps those apart from the ids a start is checked against, so
-    /// an entry of the signaled event type never deduplicates a start, and a
-    /// signal that reuses an id replaces that id's entry.
+    /// an entry of the signaled event type never deduplicates a start. One
+    /// entry per id means the later writer wins: a signal that reuses an
+    /// attached or update id replaces that entry, and an attach or update that
+    /// reuses a signal's id replaces the signal's.
     #[serde(default)]
     pub request_id_infos: BTreeMap<String, RequestIdInfo>,
     /// Events admitted while a workflow task was started, held here (without

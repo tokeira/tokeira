@@ -722,3 +722,41 @@ below. Each belongs to the delta spec named, which states and builds it.
   applying update_options: time_skipping_config doesn't support partial update"
   (`service/history/api/updateworkflowoptions/api.go:282-287 @ v1.32.0`).
   Tokeira refuses a config only when it asks for time to be skipped.
+
+**No delta spec yet**
+
+These differences from v1.32.0 remain and no delta spec states them.
+
+- **Reserved queues on activity surfaces.** v1.32.0 refuses a queue reserved for
+  a per-namespace system worker on an activity schedule command, with the
+  workflow's queue as the parent, on a workflow activity options update, on a
+  standalone activity start and on a standalone activity options update
+  (`service/history/api/command_attr_validator.go:117`;
+  `service/history/api/updateactivityoptions/api.go:215, 241`;
+  `chasm/lib/activity/validator.go:38, 65, 563 @ v1.32.0`). Tokeira makes none
+  of these checks, so a worker can schedule an activity on
+  `temporal-sys-per-ns-tq`, and
+  `TestActivityAPIBatchSecurityTestSuite/TestScheduleActivityOnPerNSTQ_Blocked`
+  (`tests/activity_api_batch_security_test.go:32 @ v1.32.0`) fails. v1.31.0
+  made the same checks for the exact name.
+- **Schedule workflow-ID lengths.** v1.32.0 checks the length of
+  `temporal-sys-scheduler:` plus the schedule ID on CreateSchedule, and of a
+  start-workflow action's workflow ID plus a 21-byte timestamp, both against
+  the ID length limit, with "WorkflowId exceeds maximum allowed length
+  (<length>/<limit>)" (`service/frontend/workflow_handler.go:3827-3833, 3937`;
+  `chasm/lib/workflow/validator.go:51-61 @ v1.32.0`). Tokeira makes neither
+  check. v1.31.0 made both, with its own text.
+- **A poll's wait is computed once.** v1.32.0 computes a poll's wait and its
+  jitter again each time the poll discards a task it was handed and waits for
+  another (`service/matching/matching_engine.go:3036-3050 @ v1.32.0`). Tokeira
+  computes them once for the call.
+- **A retried start whose request ID an update reused.** v1.32.0 replaces the
+  start's entry when an update carries the same request ID, so a retried start
+  answers `started = false` (`service/history/api/startworkflow/api.go:340-358`;
+  `service/history/workflow/mutable_state_impl.go:2584-2601 @ v1.32.0`).
+  Tokeira answers `started = true`.
+- **A signal-with-start that loses a create race.** v1.32.0 reads the winning
+  run's request IDs and answers `started = false` without signalling when its
+  own is among them
+  (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:291-305
+  @ v1.32.0`). Tokeira resolves again and signals the winning run.

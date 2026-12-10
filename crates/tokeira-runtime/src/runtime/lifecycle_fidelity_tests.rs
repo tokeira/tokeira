@@ -776,10 +776,9 @@ async fn a_start_is_deduplicated_against_an_attached_request_id() {
 proptest! {
     // A start's request ID is looked up among every ID the run records except
     // its signals': the ID that authored the start event makes the call a
-    // retry of the start, any other recorded ID answers it as not started, and
-    // signal-with-start counts only its own start of that run
-    // (startworkflow/api.go:338-359;
-    // signalwithstartworkflow/signal_with_start_workflow.go:264-266 @ v1.32.0).
+    // retry of the start, and any other recorded ID answers it as not started
+    // (startworkflow/api.go:338-359 @ v1.32.0). Signal-with-start recognises
+    // only the run it is itself creating, by that run's start request ID.
     #[test]
     fn start_deduplication_reads_every_recorded_request_id(
         recorded in proptest::collection::btree_map(

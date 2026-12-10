@@ -1,5 +1,5 @@
 kind: fixed
-body: The HTTP API reads and writes payload shorthand inside map fields, such as a memo's or a header's fields.
+body: The HTTP API reads and writes payload shorthand inside map fields, such as memo fields, header fields and search attributes.
 time: 2026-12-10T12:00:00+00:00
 custom:
     Slice: 14e86551-51d1-4441-811d-39ec22a83cde

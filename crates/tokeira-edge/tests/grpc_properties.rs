@@ -668,7 +668,11 @@ fn arb_header_value() -> impl Strategy<Value = String> {
 
 fn arb_payload() -> impl Strategy<Value = Payload> {
     (
-        prop::collection::btree_map(arb_small_string(), arb_small_string(), 0..3),
+        prop::collection::btree_map(
+            arb_small_string(),
+            prop::collection::vec(any::<u8>(), 0..8),
+            0..3,
+        ),
         prop::collection::vec(any::<u8>(), 0..8),
     )
         .prop_map(|(metadata, data)| Payload {

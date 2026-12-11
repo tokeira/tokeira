@@ -382,7 +382,21 @@ fn contract_payload_in_place(value: &mut Value) -> Result<bool, HttpApiError> {
             Ok(true)
         }
         b"json/protobuf" if metadata.len() == 2 => {
-            let Some(message_type) = metadata.get(MESSAGE_TYPE).filter(|value| !value.is_empty())
+            // The message type is written as a JSON string, so one that isn't
+            // UTF-8 keeps the canonical form, whose base64 carries its bytes.
+            // This is a deliberate difference: v1.32.0 answers 200 with a body
+            // that isn't JSON. Its encoder writes the message type up to the
+            // first byte that isn't UTF-8 and returns an error without closing
+            // the string (`appendString`, internal/protojson/json/encode.go:91-98),
+            // the shorthand writer drops that error (`marshalValue`,
+            // internal/temporalcommonv1/payload_json.go:164-178, 196), and the
+            // rest of the object follows, so the type `pkg.` `ff` `Name` comes
+            // out as `"_protoMessageType":"pkg.,"value":1` (go.temporal.io/api
+            // v1.63.5, the module v1.32.0 builds against).
+            let Some(message_type) = metadata
+                .get(MESSAGE_TYPE)
+                .filter(|value| !value.is_empty())
+                .and_then(|value| std::str::from_utf8(value).ok())
             else {
                 return Ok(false);
             };
@@ -396,16 +410,19 @@ fn contract_payload_in_place(value: &mut Value) -> Result<bool, HttpApiError> {
             };
             decoded.insert(
                 PROTO_TYPE_KEY.to_owned(),
-                Value::String(String::from_utf8_lossy(message_type).into_owned()),
+                Value::String(message_type.to_owned()),
             );
             *value = Value::Object(std::mem::take(decoded));
             Ok(true)
         }
         b"json/plain" | b"json/protobuf" => Ok(false),
-        _ => Err(HttpApiError::InvalidGrpcResponse(format!(
-            "unsupported encoding {}",
-            String::from_utf8_lossy(encoding)
-        ))),
+        // Any other encoding has no shorthand and keeps the canonical form, as
+        // in v1.32.0: `toJSONShorthand` reports it unhandled, and an unhandled
+        // payload is written canonically with the error dropped
+        // (internal/temporalcommonv1/payload_json.go:248-250, 325-327, 382-383
+        // and internal/protojson/json_marshal.go:184-191 in go.temporal.io/api
+        // v1.63.5).
+        _ => Ok(false),
     }
 }
 
@@ -702,6 +719,154 @@ mod tests {
             serde_json::from_slice::<Value>(&encoded).expect("JSON"),
             canonical
         );
+    }
+
+    #[test]
+    fn a_protobuf_message_type_that_is_not_utf8_keeps_the_canonical_shape() {
+        let descriptor = pool()
+            .get_message_by_name("temporal.api.common.v1.Payload")
+            .expect("Payload");
+        let wire = tokeira_proto::common::Payload {
+            metadata: [
+                ("encoding".to_owned(), b"json/protobuf".to_vec()),
+                ("messageType".to_owned(), b"pkg.\xffMessage".to_vec()),
+            ]
+            .into(),
+            data: b"{\"value\":1}".to_vec(),
+            ..Default::default()
+        };
+        let message = DynamicMessage::decode(descriptor.clone(), wire.encode_to_vec().as_slice())
+            .expect("payload");
+        let encoded = encode_json_message(
+            &message,
+            JsonRepresentation {
+                payload_shorthand: true,
+                pretty: false,
+            },
+        )
+        .expect("encode");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&encoded).expect("JSON"),
+            serde_json::json!({
+                "metadata": {
+                    "encoding": STANDARD.encode("json/protobuf"),
+                    "messageType": STANDARD.encode(b"pkg.\xffMessage")
+                },
+                "data": STANDARD.encode("{\"value\":1}")
+            })
+        );
+        let decoded = decode_json_message(descriptor, &encoded, true).expect("decode");
+        assert_eq!(
+            tokeira_proto::common::Payload::decode(decoded.encode_to_vec().as_slice())
+                .expect("payload"),
+            wire
+        );
+    }
+
+    /// A payload in an encoding without a shorthand is written canonically, as
+    /// v1.32.0 writes it, rather than failing the response; a list holding one
+    /// is written as the canonical `Payloads` object.
+    #[test]
+    fn a_payload_in_an_encoding_without_a_shorthand_keeps_the_canonical_shape() {
+        let shorthand = JsonRepresentation {
+            payload_shorthand: true,
+            pretty: false,
+        };
+        let payload = |metadata: &[(&str, &[u8])], data: &[u8]| tokeira_proto::common::Payload {
+            metadata: metadata
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), value.to_vec()))
+                .collect(),
+            data: data.to_vec(),
+            ..Default::default()
+        };
+        let descriptor = pool()
+            .get_message_by_name("temporal.api.common.v1.Payload")
+            .expect("Payload");
+        for wire in [
+            payload(
+                &[
+                    ("encoding", b"binary/protobuf"),
+                    ("messageType", b"pkg.Msg"),
+                ],
+                b"\x08\x01",
+            ),
+            payload(&[("encoding", b"binary/encrypted")], b"sealed"),
+            payload(&[("encoding", b"json/plain\xff")], b"1"),
+        ] {
+            let message =
+                DynamicMessage::decode(descriptor.clone(), wire.encode_to_vec().as_slice())
+                    .expect("payload");
+            let encoded = encode_json_message(&message, shorthand).expect("encode");
+            let json = serde_json::from_slice::<Value>(&encoded).expect("JSON");
+            assert_eq!(json["data"], Value::String(STANDARD.encode(&wire.data)));
+            for (key, value) in &wire.metadata {
+                assert_eq!(json["metadata"][key], Value::String(STANDARD.encode(value)));
+            }
+            let decoded = decode_json_message(descriptor.clone(), &encoded, true).expect("decode");
+            assert_eq!(
+                tokeira_proto::common::Payload::decode(decoded.encode_to_vec().as_slice())
+                    .expect("payload"),
+                wire
+            );
+        }
+
+        let descriptor = pool()
+            .get_message_by_name("temporal.api.common.v1.Payloads")
+            .expect("Payloads");
+        let wire = tokeira_proto::common::Payloads {
+            payloads: vec![
+                payload(&[("encoding", b"json/plain")], b"1"),
+                payload(&[("encoding", b"binary/plain")], b"abc"),
+            ],
+        };
+        let message = DynamicMessage::decode(descriptor.clone(), wire.encode_to_vec().as_slice())
+            .expect("payloads");
+        let encoded = encode_json_message(&message, shorthand).expect("encode");
+        let json = serde_json::from_slice::<Value>(&encoded).expect("JSON");
+        assert!(json["payloads"].is_array(), "{json}");
+        let decoded = decode_json_message(descriptor, &encoded, true).expect("decode");
+        assert_eq!(
+            tokeira_proto::common::Payloads::decode(decoded.encode_to_vec().as_slice())
+                .expect("payloads"),
+            wire
+        );
+    }
+
+    proptest! {
+        // Payload metadata crosses the HTTP API as base64, so every value
+        // comes back byte for byte, UTF-8 or not.
+        #[test]
+        fn payload_metadata_round_trips_through_http_json(
+            metadata in proptest::collection::btree_map(
+                "[a-zA-Z]{1,8}",
+                proptest::collection::vec(any::<u8>(), 0..12),
+                0..4,
+            ),
+            data in proptest::collection::vec(any::<u8>(), 0..12),
+        ) {
+            let descriptor = pool()
+                .get_message_by_name("temporal.api.common.v1.Payload")
+                .expect("Payload");
+            let wire = tokeira_proto::common::Payload { metadata, data, ..Default::default() };
+            let message = DynamicMessage::decode(descriptor.clone(), wire.encode_to_vec().as_slice())
+                .expect("payload");
+            let encoded = encode_json_message(
+                &message,
+                JsonRepresentation { payload_shorthand: false, pretty: false },
+            ).expect("encode");
+            let json = serde_json::from_slice::<Value>(&encoded).expect("JSON");
+            for (key, value) in &wire.metadata {
+                prop_assert_eq!(&json["metadata"][key], &Value::String(STANDARD.encode(value)));
+            }
+            let decoded = decode_json_message(descriptor, &encoded, false).expect("decode");
+            // Map entries may be encoded in any order, so the messages are compared.
+            prop_assert_eq!(
+                tokeira_proto::common::Payload::decode(decoded.encode_to_vec().as_slice())
+                    .expect("payload"),
+                wire
+            );
+        }
     }
 
     proptest! {

@@ -1,4 +1,8 @@
-//! Go's `%q` quoting, for messages that v1.31.0 formats with it.
+//! Go's `%q` quoting, for the messages and headers Temporal formats with it.
+//!
+//! This is the one copy: the edge quotes names in error messages with it and
+//! both Nexus payload serializers quote message types with it, so every place
+//! renders a value exactly as Go's `strconv.Quote` does.
 
 /// Quote `value` as Go's `%q` verb does, the form v1.31.0 gives a namespace name
 /// in its already-exists message (`service/frontend/namespace_handler.go:116-122
@@ -9,29 +13,53 @@
 /// other character is written as `\x`, `\u` or `\U` with its code in lower-case
 /// hexadecimal.
 #[must_use]
-pub(crate) fn go_quote(value: &str) -> String {
+pub fn go_quote(value: &str) -> String {
+    go_quote_bytes(value.as_bytes())
+}
+
+/// Quote `value` as Go's `%q` verb quotes a string holding these bytes, which
+/// need not be UTF-8: each byte that doesn't belong to a well-formed UTF-8
+/// character is written as `\x` and its two lower-case hexadecimal digits, and
+/// every character as [`go_quote`] writes it (`appendQuotedWith`,
+/// `src/strconv/quote.go:31-52` in Go 1.26.8, the toolchain v1.32.0 builds with,
+/// `go.mod:3 @ v1.32.0`). So the bytes `pkg.` `ff` quote as `"pkg.\xff"`.
+///
+/// Rust and Go agree on which bytes are well-formed UTF-8, and every byte of a
+/// sequence Rust rejects is one Go decodes as a one-byte error, so writing each
+/// rejected byte separately matches Go byte for byte.
+#[must_use]
+pub fn go_quote_bytes(value: &[u8]) -> String {
     let mut quoted = String::with_capacity(value.len() + 2);
     quoted.push('"');
-    for character in value.chars() {
-        let code = u32::from(character);
-        match character {
-            '"' => quoted.push_str("\\\""),
-            '\\' => quoted.push_str("\\\\"),
-            character if is_go_printable(character) => quoted.push(character),
-            '\u{07}' => quoted.push_str("\\a"),
-            '\u{08}' => quoted.push_str("\\b"),
-            '\u{0c}' => quoted.push_str("\\f"),
-            '\n' => quoted.push_str("\\n"),
-            '\r' => quoted.push_str("\\r"),
-            '\t' => quoted.push_str("\\t"),
-            '\u{0b}' => quoted.push_str("\\v"),
-            _ if code < 0x20 || code == 0x7f => quoted.push_str(&format!("\\x{code:02x}")),
-            _ if code < 0x1_0000 => quoted.push_str(&format!("\\u{code:04x}")),
-            _ => quoted.push_str(&format!("\\U{code:08x}")),
+    for chunk in value.utf8_chunks() {
+        for character in chunk.valid().chars() {
+            push_quoted_character(&mut quoted, character);
+        }
+        for byte in chunk.invalid() {
+            quoted.push_str(&format!("\\x{byte:02x}"));
         }
     }
     quoted.push('"');
     quoted
+}
+
+fn push_quoted_character(quoted: &mut String, character: char) {
+    let code = u32::from(character);
+    match character {
+        '"' => quoted.push_str("\\\""),
+        '\\' => quoted.push_str("\\\\"),
+        character if is_go_printable(character) => quoted.push(character),
+        '\u{07}' => quoted.push_str("\\a"),
+        '\u{08}' => quoted.push_str("\\b"),
+        '\u{0c}' => quoted.push_str("\\f"),
+        '\n' => quoted.push_str("\\n"),
+        '\r' => quoted.push_str("\\r"),
+        '\t' => quoted.push_str("\\t"),
+        '\u{0b}' => quoted.push_str("\\v"),
+        _ if code < 0x20 || code == 0x7f => quoted.push_str(&format!("\\x{code:02x}")),
+        _ if code < 0x1_0000 => quoted.push_str(&format!("\\u{code:04x}")),
+        _ => quoted.push_str(&format!("\\U{code:08x}")),
+    }
 }
 
 /// Whether Go prints `character` as itself: a letter, mark, number, punctuation
@@ -54,8 +82,9 @@ fn is_go_printable(character: char) -> bool {
 
 /// The code points `strconv.IsPrint` rejects, as inclusive first and last pairs
 /// in ascending order. They follow Unicode 15.0.0, the version of the tables in
-/// the Go 1.26 toolchain that v1.31.0 builds with (`go.mod:3 @ v1.31.0`), so a
-/// character assigned by a later Unicode version is escaped here as it is there.
+/// the Go 1.26 toolchain that v1.31.0 and v1.32.0 build with (`go.mod:3
+/// @ v1.31.0`, `go.mod:3 @ v1.32.0`), so a character assigned by a later Unicode
+/// version is escaped here as it is there.
 #[rustfmt::skip]
 const GO_NON_PRINTABLE: &[u32] = &[
     0x0, 0x1f, 0x7f, 0xa0, 0xad, 0xad, 0x378, 0x379, 0x380, 0x383, 0x38b, 0x38b, 0x38d, 0x38d,
@@ -231,6 +260,28 @@ mod tests {
             ("plane16\u{10ffff}", r#""plane16\U0010ffff""#),
         ] {
             assert_eq!(go_quote(value), quoted, "{value:?}");
+        }
+    }
+
+    /// Go 1.26.8's `fmt.Sprintf("%q", s)` for strings holding these bytes.
+    #[test]
+    fn go_quote_bytes_escapes_each_byte_that_is_not_utf8_as_go_does() {
+        for (value, quoted) in [
+            (&b"pkg.\xff"[..], r#""pkg.\xff""#),
+            (b"\xe2\x82A", r#""\xe2\x82A""#),
+            (b"\xed\xa0\x80", r#""\xed\xa0\x80""#),
+            (b"\xc0\xaf", r#""\xc0\xaf""#),
+            (b"\xe0\x80\x80", r#""\xe0\x80\x80""#),
+            (b"\xf0\x9f\x98!", r#""\xf0\x9f\x98!""#),
+            (b"\xf4\x90\x80\x80", r#""\xf4\x90\x80\x80""#),
+            (b"\xf8\x88\x80\x80\x80", r#""\xf8\x88\x80\x80\x80""#),
+            (b"\xff\xfe\xfd", r#""\xff\xfe\xfd""#),
+            (b"\xc3\xa9\x80", "\"\u{e9}\\x80\""),
+            (b"\xef\xbf\xbd", "\"\u{fffd}\""),
+            (b"\x00\xff", r#""\x00\xff""#),
+            (b"a\"b\\c\xfe", r#""a\"b\\c\xfe""#),
+        ] {
+            assert_eq!(go_quote_bytes(value), quoted, "{value:?}");
         }
     }
 

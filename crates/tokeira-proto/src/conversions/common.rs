@@ -15,13 +15,12 @@ use tokeira_types::{
     SearchAttributes as DomainSearchAttributes, TaskQueueName, TaskToken, WorkflowId,
 };
 
+/// The wire form of a stored payload. Metadata values are copied byte for
+/// byte into the wire's `map<string,bytes>`
+/// (`proto/upstream/temporal/api/common/v1/message.proto:34`).
 pub fn payload_from_domain(value: &DomainPayload) -> common::Payload {
     common::Payload {
-        metadata: value
-            .metadata
-            .iter()
-            .map(|(k, v)| (k.clone(), v.as_bytes().to_vec()))
-            .collect(),
+        metadata: value.metadata.clone(),
         data: value.data.clone(),
         external_payloads: value
             .external_payloads
@@ -33,13 +32,14 @@ pub fn payload_from_domain(value: &DomainPayload) -> common::Payload {
     }
 }
 
+/// The stored form of a wire payload, with every metadata value kept byte for
+/// byte, including values that are not UTF-8. v1.32.0 stores a payload as part
+/// of its proto message (`SerializeEvents`,
+/// `common/persistence/serialization/serializer.go:193 @ v1.32.0`), so the
+/// metadata an SDK codec writes reaches every reader exactly as it was sent.
 pub fn payload_to_domain(value: &common::Payload) -> DomainPayload {
     DomainPayload {
-        metadata: value
-            .metadata
-            .iter()
-            .map(|(k, v)| (k.clone(), String::from_utf8_lossy(v).into_owned()))
-            .collect(),
+        metadata: value.metadata.clone(),
         data: value.data.clone(),
         external_payloads: value
             .external_payloads
@@ -53,7 +53,7 @@ pub fn payload_to_domain(value: &common::Payload) -> DomainPayload {
 
 pub fn failure_to_payload(value: &failure_proto::Failure) -> DomainPayload {
     let mut metadata = std::collections::BTreeMap::new();
-    metadata.insert("encoding".to_string(), "temporal/failure+proto".to_string());
+    metadata.insert("encoding".to_string(), b"temporal/failure+proto".to_vec());
     DomainPayload {
         data: value.encode_to_vec(),
         metadata,
@@ -287,37 +287,37 @@ pub fn search_attr_payload_to_domain(
 ) -> Result<SearchAttrValue, ProtoConversionError> {
     let invalid = |_| ProtoConversionError::MissingField("SearchAttributes: invalid payload data");
     let json: serde_json::Value = serde_json::from_slice(&value.data).map_err(invalid)?;
-    let type_name = value
-        .metadata
-        .get("type")
-        .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+    // The type name is compared byte for byte, as v1.32.0 compares
+    // `string(p.Metadata["type"])` (`common/searchattribute/sadefs/util.go:15
+    // @ v1.32.0`): a value that is not UTF-8 names no type.
+    let type_name = value.metadata.get("type").map(Vec::as_slice);
 
     let type_mismatch =
         || ProtoConversionError::MissingField("SearchAttributes: invalid payload data");
-    match type_name.as_deref() {
-        Some("Keyword") => Ok(SearchAttrValue::Keyword(
+    match type_name {
+        Some(b"Keyword") => Ok(SearchAttrValue::Keyword(
             json.as_str().ok_or_else(type_mismatch)?.to_string(),
         )),
-        Some("Text") => Ok(SearchAttrValue::Text(
+        Some(b"Text") => Ok(SearchAttrValue::Text(
             json.as_str().ok_or_else(type_mismatch)?.to_string(),
         )),
-        Some("Int") => Ok(SearchAttrValue::Int(
+        Some(b"Int") => Ok(SearchAttrValue::Int(
             json.as_i64().ok_or_else(type_mismatch)?,
         )),
-        Some("Double") => Ok(SearchAttrValue::Double(
+        Some(b"Double") => Ok(SearchAttrValue::Double(
             json.as_f64().ok_or_else(type_mismatch)?,
         )),
-        Some("Bool") => Ok(SearchAttrValue::Bool(
+        Some(b"Bool") => Ok(SearchAttrValue::Bool(
             json.as_bool().ok_or_else(type_mismatch)?,
         )),
-        Some("Datetime") => {
+        Some(b"Datetime") => {
             let text = json.as_str().ok_or_else(type_mismatch)?;
             let parsed =
                 OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
                     .map_err(|_| type_mismatch())?;
             Ok(SearchAttrValue::Datetime(parsed))
         }
-        Some("KeywordList") => keyword_list_from_json(&json).ok_or_else(type_mismatch),
+        Some(b"KeywordList") => keyword_list_from_json(&json).ok_or_else(type_mismatch),
         // No (or unrecognised) type metadata: infer from the JSON shape.
         _ => match &json {
             serde_json::Value::String(text) => Ok(SearchAttrValue::Keyword(text.clone())),
@@ -461,6 +461,40 @@ mod tests {
             let decoded = search_attr_payload_to_domain(&payload).expect("round trip");
             assert_eq!(decoded, value);
         }
+    }
+
+    #[test]
+    fn payload_metadata_values_round_trip_byte_for_byte() {
+        let wire = common::Payload {
+            metadata: BTreeMap::from([
+                ("encoding".to_string(), b"binary/encrypted".to_vec()),
+                ("key-id".to_string(), vec![0xff, 0x00, 0xc3, 0x28, 0x80]),
+                ("empty".to_string(), Vec::new()),
+            ]),
+            data: vec![1, 2, 3],
+            external_payloads: vec![common::payload::ExternalPayloadDetails { size_bytes: 9 }],
+        };
+        let stored = payload_to_domain(&wire);
+        assert_eq!(stored.metadata, wire.metadata);
+        assert_eq!(payload_from_domain(&stored), wire);
+    }
+
+    #[test]
+    fn search_attribute_type_is_compared_byte_for_byte() {
+        let mut text = json_payload(br#""words""#);
+        text.metadata.insert("type".to_string(), b"Text".to_vec());
+        assert_eq!(
+            search_attr_payload_to_domain(&text).expect("typed"),
+            SearchAttrValue::Text("words".to_string())
+        );
+        // A type name with a byte that isn't UTF-8 names no type, so the value
+        // is read from its JSON shape.
+        text.metadata
+            .insert("type".to_string(), b"Text\xff".to_vec());
+        assert_eq!(
+            search_attr_payload_to_domain(&text).expect("untyped"),
+            SearchAttrValue::Keyword("words".to_string())
+        );
     }
 
     #[test]

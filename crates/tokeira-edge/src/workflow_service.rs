@@ -14353,7 +14353,7 @@ mod tests {
             "trace".to_string(),
             Payload {
                 data: b"span".to_vec(),
-                metadata: BTreeMap::from([("encoding".to_string(), "binary/plain".to_string())]),
+                metadata: BTreeMap::from([("encoding".to_string(), b"binary/plain".to_vec())]),
                 external_payloads: Vec::new(),
             },
         )]));

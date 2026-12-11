@@ -5874,7 +5874,7 @@ mod tests {
                 error.message(),
                 format!(
                     "Namespace {} already exists",
-                    crate::go_quote::go_quote(name)
+                    tokeira_runtime::go_quote::go_quote(name)
                 )
             );
             let details = crate::grpc::errors::status_details(&error);

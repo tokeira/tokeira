@@ -74,8 +74,8 @@ fn assert_terminate(history: &[tokeira_kernel::HistoryEvent], new_run: RunId) {
     assert_eq!(identity, "history-service");
     let payload = &details.as_ref().unwrap().0[0];
     assert_eq!(
-        payload.metadata.get("encoding").unwrap().as_str(),
-        "json/plain"
+        payload.metadata.get("encoding").unwrap().as_slice(),
+        b"json/plain"
     );
     assert_eq!(
         serde_json::from_slice::<String>(&payload.data).unwrap(),

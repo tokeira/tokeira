@@ -771,7 +771,7 @@ fn arb_failure_payload() -> impl Strategy<Value = Payload> {
         let mut data = Vec::new();
         failure.encode(&mut data).unwrap();
         let mut metadata = BTreeMap::new();
-        metadata.insert("encoding".to_string(), "temporal/failure+proto".to_string());
+        metadata.insert("encoding".to_string(), b"temporal/failure+proto".to_vec());
         Payload {
             data,
             metadata,

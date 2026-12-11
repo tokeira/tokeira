@@ -177,10 +177,12 @@ pub fn provider_nexus_invocation(
         input: Payloads(vec![Payload {
             data: action.request_data.clone(),
             metadata: BTreeMap::from([
-                ("encoding".to_owned(), "binary/protobuf".to_owned()),
+                ("encoding".to_owned(), b"binary/protobuf".to_vec()),
                 (
                     "messageType".to_owned(),
-                    tokeira_proto::compute::INVOKE_WORKER_REQUEST_MESSAGE_TYPE.to_owned(),
+                    tokeira_proto::compute::INVOKE_WORKER_REQUEST_MESSAGE_TYPE
+                        .as_bytes()
+                        .to_vec(),
                 ),
             ]),
             external_payloads: Vec::new(),
@@ -234,10 +236,12 @@ fn validate_sync_payload(action_id: Uuid, payloads: &Payloads) -> WorkerComputeP
     if payload.external_payloads.is_empty()
         && payload.metadata
             == BTreeMap::from([
-                ("encoding".to_owned(), "binary/protobuf".to_owned()),
+                ("encoding".to_owned(), b"binary/protobuf".to_vec()),
                 (
                     "messageType".to_owned(),
-                    tokeira_proto::compute::INVOKE_WORKER_RESPONSE_MESSAGE_TYPE.to_owned(),
+                    tokeira_proto::compute::INVOKE_WORKER_RESPONSE_MESSAGE_TYPE
+                        .as_bytes()
+                        .to_vec(),
                 ),
             ])
         && let Ok(response) = InvokeWorkerResponse::decode(payload.data.as_slice())
@@ -296,10 +300,12 @@ mod tests {
             }
             .encode_to_vec(),
             metadata: BTreeMap::from([
-                ("encoding".to_owned(), "binary/protobuf".to_owned()),
+                ("encoding".to_owned(), b"binary/protobuf".to_vec()),
                 (
                     "messageType".to_owned(),
-                    tokeira_proto::compute::INVOKE_WORKER_RESPONSE_MESSAGE_TYPE.to_owned(),
+                    tokeira_proto::compute::INVOKE_WORKER_RESPONSE_MESSAGE_TYPE
+                        .as_bytes()
+                        .to_vec(),
                 ),
             ]),
             external_payloads: Vec::new(),
@@ -331,12 +337,12 @@ mod tests {
         };
         assert_eq!(payload.data, action.request_data);
         assert_eq!(
-            payload.metadata.get("encoding").map(String::as_str),
-            Some("binary/protobuf")
+            payload.metadata.get("encoding").map(Vec::as_slice),
+            Some(b"binary/protobuf".as_slice())
         );
         assert_eq!(
-            payload.metadata.get("messageType").map(String::as_str),
-            Some(tokeira_proto::compute::INVOKE_WORKER_REQUEST_MESSAGE_TYPE)
+            payload.metadata.get("messageType").map(Vec::as_slice),
+            Some(tokeira_proto::compute::INVOKE_WORKER_REQUEST_MESSAGE_TYPE.as_bytes())
         );
     }
 
@@ -403,7 +409,7 @@ mod tests {
                 provider_type: "yadori".to_owned(),
                 details: Some(Payload {
                     data: br#"{"pool":"default"}"#.to_vec(),
-                    metadata: BTreeMap::from([("encoding".to_owned(), "json/plain".to_owned())]),
+                    metadata: BTreeMap::from([("encoding".to_owned(), b"json/plain".to_vec())]),
                     external_payloads: Vec::new(),
                 }),
                 nexus_endpoint: "yadori".to_owned(),
@@ -441,18 +447,22 @@ mod tests {
             Some(invocation.request_id.as_str())
         );
         assert_eq!(
-            fixture["request_payload"]["encoding"].as_str(),
+            fixture["request_payload"]["encoding"]
+                .as_str()
+                .map(str::as_bytes),
             invocation.input.0[0]
                 .metadata
                 .get("encoding")
-                .map(String::as_str)
+                .map(Vec::as_slice)
         );
         assert_eq!(
-            fixture["request_payload"]["message_type"].as_str(),
+            fixture["request_payload"]["message_type"]
+                .as_str()
+                .map(str::as_bytes),
             invocation.input.0[0]
                 .metadata
                 .get("messageType")
-                .map(String::as_str)
+                .map(Vec::as_slice)
         );
         assert_eq!(
             STANDARD

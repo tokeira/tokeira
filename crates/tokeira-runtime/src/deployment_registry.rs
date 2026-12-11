@@ -3659,7 +3659,7 @@ mod tests {
         // retain `scaler.type = no-sync` while replacing only `scaler.details`.
         let scaler_details = Payload {
             data: br#"{"scale_up_backlog_threshold":1}"#.to_vec(),
-            metadata: BTreeMap::from([("encoding".to_string(), "json/plain".to_string())]),
+            metadata: BTreeMap::from([("encoding".to_string(), b"json/plain".to_vec())]),
             external_payloads: Vec::new(),
         };
         ComputeConfigScalingGroup {

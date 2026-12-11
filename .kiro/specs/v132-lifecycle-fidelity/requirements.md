@@ -853,7 +853,13 @@ handler sees the same request on every execution.
    precedes the accepted event (`internal/internal_task_handlers.go:519-528,
    1108-1121`). Requirement 20 states what those events record.
 5. THE header and argument payloads of an update's request SHALL be held as Tokeira
-   holds every payload, so a payload's metadata values are kept as text.
+   holds every payload, with each metadata value kept byte for byte, whether or not it
+   is UTF-8. The wire carries metadata values as bytes (`map<string,bytes> metadata`,
+   `proto/upstream/temporal/api/common/v1/message.proto:34`), and `1.32.0` holds the
+   request as the message it was sent as
+   (`service/history/workflow/update/update.go:347-351 @ v1.32.0`). For example, a
+   header payload whose `key-id` metadata value is the two bytes `ff 00` reaches the
+   worker with those two bytes.
 
 ### Requirement 20: What an update's history events record
 

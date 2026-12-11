@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 /// Opaque application payload.
 ///
-/// We model payloads as bytes plus string metadata so that
-/// this crate remains neutral about codecs. The platform
+/// We model payloads as bytes plus metadata with byte values so
+/// that this crate remains neutral about codecs. The platform
 /// should be able to carry JSON, Protobuf, encrypted blobs,
 /// or future codecs without changing its semantic types.
 ///
@@ -24,12 +24,25 @@ use serde::{Deserialize, Serialize};
 pub struct Payload {
     /// Raw serialised bytes. The server treats this as opaque.
     pub data: Vec<u8>,
-    /// Codec hints (e.g. `"encoding" → "json/plain"`).
+    /// Codec hints (e.g. `"encoding" → b"json/plain"`), with text keys and
+    /// byte values as on the wire (`map<string,bytes> metadata = 1`,
+    /// `proto/upstream/temporal/api/common/v1/message.proto:34`).
+    ///
+    /// Values are kept byte for byte and need not be UTF-8. Where the server
+    /// reads a value as text it compares bytes, as v1.32.0 does with
+    /// `string(p.Metadata["type"])` (`common/searchattribute/sadefs/util.go:15
+    /// @ v1.32.0`); converting a value through a `String` would replace the
+    /// bytes of an SDK codec's metadata that isn't UTF-8.
+    ///
+    /// Postcard writes each value as a length followed by its bytes, which is
+    /// also how it writes a `String` of the same bytes, so stored blobs that
+    /// hold text values decode as they are. A self-describing encoding such as
+    /// JSON writes a value as an array of byte values.
     ///
     /// A `BTreeMap` is used instead of `HashMap` so that
     /// serialisation order is deterministic, which simplifies
     /// snapshot testing and history comparison.
-    pub metadata: BTreeMap<String, String>,
+    pub metadata: BTreeMap<String, Vec<u8>>,
     /// References to payload content stored OUTSIDE the event blob
     /// (`Payload.external_payloads` on the wire). The server never
     /// dereferences these; they round-trip opaquely and feed the

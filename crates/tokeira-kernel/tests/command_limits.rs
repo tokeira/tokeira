@@ -1012,7 +1012,7 @@ fn arb_text() -> impl Strategy<Value = String> {
 
 fn arb_domain_payload() -> impl Strategy<Value = Payload> {
     (
-        prop::collection::btree_map(arb_text(), arb_text(), 0..4),
+        prop::collection::btree_map(arb_text(), prop::collection::vec(any::<u8>(), 0..40), 0..4),
         prop::collection::vec(any::<u8>(), 0..300),
         prop::collection::vec(any::<i64>(), 0..3),
     )

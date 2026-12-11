@@ -330,7 +330,7 @@ fn decode_no_sync_config(
     let Some(details) = details else {
         return Ok(NoSyncConfig::default());
     };
-    if details.metadata.get("encoding").map(String::as_str) != Some("json/plain")
+    if details.metadata.get("encoding").map(Vec::as_slice) != Some(b"json/plain".as_slice())
         || !details.external_payloads.is_empty()
     {
         return invalid(
@@ -521,7 +521,7 @@ fn append_payload(target: &mut Vec<u8>, payload: Option<&Payload>) {
             append_u64(target, payload.metadata.len() as u64);
             for (key, value) in &payload.metadata {
                 append_bytes(target, key.as_bytes());
-                append_bytes(target, value.as_bytes());
+                append_bytes(target, value);
             }
             append_bytes(target, &payload.data);
         }
@@ -587,7 +587,7 @@ mod tests {
     fn json_payload(value: serde_json::Value) -> Payload {
         Payload {
             data: serde_json::to_vec(&value).expect("JSON value serializes"),
-            metadata: BTreeMap::from([("encoding".to_owned(), "json/plain".to_owned())]),
+            metadata: BTreeMap::from([("encoding".to_owned(), b"json/plain".to_vec())]),
             external_payloads: Vec::new(),
         }
     }
@@ -734,7 +734,7 @@ mod tests {
                         data: b"{}".to_vec(),
                         metadata: BTreeMap::from([(
                             "encoding".to_owned(),
-                            "binary/plain".to_owned(),
+                            b"binary/plain".to_vec(),
                         )]),
                         external_payloads: vec![ExternalPayloadDetail { size_bytes: 2 }],
                     }),
@@ -750,7 +750,7 @@ mod tests {
         let mut provider_details = Payload::new(b"provider-details".to_vec());
         provider_details
             .metadata
-            .insert("encoding".to_owned(), "binary/plain".to_owned());
+            .insert("encoding".to_owned(), b"binary/plain".to_vec());
         let scaler_details = json_payload(serde_json::json!({
             "metrics_poll_interval_ms": 10000,
             "scale_up_cooloff_ms": 100
@@ -862,7 +862,7 @@ mod tests {
             if !supported_encoding {
                 details
                     .metadata
-                    .insert("encoding".to_owned(), "binary/plain".to_owned());
+                    .insert("encoding".to_owned(), b"binary/plain".to_vec());
             }
             let config = ComputeConfig {
                 scaling_groups: BTreeMap::from([(

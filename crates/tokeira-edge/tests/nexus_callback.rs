@@ -277,7 +277,7 @@ fn failure_body(message: &str) -> Vec<u8> {
             data: b"failure-detail".to_vec(),
             metadata: std::collections::BTreeMap::from([(
                 "encoding".to_string(),
-                "json/plain".to_string(),
+                b"json/plain".to_vec(),
             )]),
             external_payloads: Vec::new(),
         },
@@ -356,8 +356,8 @@ async fn failed_completion_wraps_failure_and_returns_200() {
             // structure is asserted in translate::nexus tests and end-to-end by the
             // TestNexusAsyncOperationErrorRehydration conformance leaf.
             assert_eq!(
-                failure.metadata.get("encoding").map(String::as_str),
-                Some("temporal/failure+proto"),
+                failure.metadata.get("encoding").map(Vec::as_slice),
+                Some(b"temporal/failure+proto".as_slice()),
                 "completion failure must be wrapped as a temporal failure, got {:?}",
                 failure.metadata
             );

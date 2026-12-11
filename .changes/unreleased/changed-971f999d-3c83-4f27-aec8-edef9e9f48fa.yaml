@@ -1,0 +1,5 @@
+kind: changed
+body: Older binaries cannot read a payload metadata value that isn't UTF-8, so a run that holds one fails to load on an older node, during a rolling upgrade or after a rollback.
+time: 2026-12-11T04:00:00+00:00
+custom:
+    Slice: 971f999d-3c83-4f27-aec8-edef9e9f48fa

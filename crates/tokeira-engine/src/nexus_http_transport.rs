@@ -98,12 +98,17 @@ where
                     }
                 }
             }
+            // A value is kept when it is UTF-8, so a `Content-*` value with
+            // non-ASCII text reaches the payload metadata it becomes
+            // (`to_str` takes visible ASCII only). v1.32.0 keeps any value's
+            // bytes there (`setUnknownNexusContent`,
+            // `common/nexus/payload_serializer.go:92-97 @ v1.32.0`); headers
+            // are text here, so a value that isn't UTF-8 is still dropped.
             let headers = parts
                 .headers
                 .iter()
                 .filter_map(|(name, value)| {
-                    value
-                        .to_str()
+                    std::str::from_utf8(value.as_bytes())
                         .ok()
                         .map(|value| (name.as_str().to_owned(), value.to_owned()))
                 })

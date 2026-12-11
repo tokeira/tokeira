@@ -251,14 +251,29 @@ so that I do not need to construct encoding metadata and base64 data manually.
 5. WHEN a `Payloads` field is shorthand-enabled, THE HTTP_API_Gateway SHALL represent it as a JSON
    array and SHALL accept JSON `null` as an empty payload list.
 6. WHEN emitting shorthand, THE HTTP_API_Gateway SHALL directly emit `binary/null`, eligible
-   `json/plain`, and eligible `json/protobuf` payloads using the v1.31.0 rules.
+   `json/plain`, and eligible `json/protobuf` payloads.
 7. IF a `json/plain` payload carries metadata beyond `encoding`, or a `json/protobuf` payload lacks
-   exactly `encoding` plus non-empty `messageType`, THEN that payload SHALL NOT be shorthand-eligible.
+   exactly `encoding` plus a non-empty `messageType`, or that `messageType` is not UTF-8, THEN that
+   payload SHALL NOT be shorthand-eligible. The UTF-8 condition is a deliberate difference that
+   keeps the response JSON: v1.32.0 writes such a type into the shorthand only up to its first
+   byte that is not UTF-8, leaves the string unclosed, and answers 200 with a body that is not
+   JSON, because its encoder stops at that byte with an error that the shorthand writer drops
+   (`appendString`, `internal/protojson/json/encode.go:91-98`; `marshalValue`,
+   `internal/temporalcommonv1/payload_json.go:164-178, 196`; in `go.temporal.io/api@v1.63.5`, the
+   module v1.32.0 builds against, and unchanged from v1.62.8, the one v1.31.0 builds against). For
+   example, a payload with data `{"value":1}` and the `messageType` bytes `pkg.` `ff` `Msg` is
+   emitted as its canonical object, whose base64 keeps the type's bytes, where v1.32.0 writes
+   `{"_protoMessageType":"pkg.,"value":1}`.
 8. IF any member of one `Payloads` value is not shorthand-eligible, THEN THE HTTP_API_Gateway SHALL
    emit the complete `Payloads` value canonically rather than mixing shorthand and canonical members.
-9. IF shorthand emission encounters an unsupported encoding in a context where v1.31.0 returns a
-   marshal error, THEN THE HTTP_API_Gateway SHALL surface the corresponding HTTP error rather than
-   corrupt or omit the payload.
+9. WHEN a payload's `encoding` is none of `binary/null`, `json/plain` and `json/protobuf`, THE
+   HTTP_API_Gateway SHALL emit that payload in its canonical form rather than fail the response,
+   as v1.32.0 does: `toJSONShorthand` reports such a payload unhandled, and an unhandled payload
+   is marshalled canonically with that error dropped
+   (`internal/temporalcommonv1/payload_json.go:248-250, 325-327, 382-383` and
+   `internal/protojson/json_marshal.go:184-191` in `go.temporal.io/api@v1.63.5`, unchanged from
+   v1.62.8). A `Payloads` value holding one is emitted as criterion 8 states. For example, a memo
+   field whose payload is `binary/protobuf` is returned as that payload's canonical object.
 10. WHEN a map field's values are `Payload` or `Payloads` messages, or messages that hold them,
     THE HTTP_API_Gateway SHALL apply criteria 1-9 to each value of the map, on input and on
     output, as Temporal's protobuf-JSON codec does

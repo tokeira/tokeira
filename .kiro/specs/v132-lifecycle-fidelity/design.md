@@ -671,7 +671,7 @@ to start; with nothing refused, a run starts.
 ### Property 23: The worker's update request is the request history records
 
 *For any* update request (header; no arguments, empty arguments or payloads with
-metadata; identity, `request_id`, callbacks and links) sent by
+metadata values of any bytes; identity, `request_id`, callbacks and links) sent by
 `UpdateWorkflowExecution` or as the update operation of an update-with-start that
 starts a run or applies the update to the running workflow, the update request the
 worker receives is that request, and it equals the request an SDK rebuilds from
@@ -680,7 +680,7 @@ request, the same when the owner has lost it and the worker echoes what it recei
 and the admitted event's request where a reset reapplied the update and the accepted
 event carries none. A later caller that names a held update changes neither.
 
-**Validates: Requirements 19.1, 19.2, 19.3, 19.4**
+**Validates: Requirements 19.1, 19.2, 19.3, 19.4, 19.5**
 
 ### Property 24: Update events record what `1.32.0` records
 

@@ -27,8 +27,8 @@ use tokeira_kernel::{
 };
 use tokeira_storage::RunRepository;
 use tokeira_types::{
-    BuildId, DeploymentId, NamespaceId, Payload, Payloads, RunKey, ShardId, TaskQueueName,
-    WorkerComputeTaskType, WorkerIdentity, WorkerTaskClass, WorkerTaskOrigin,
+    BuildId, DeploymentId, ExternalPayloadDetail, NamespaceId, Payload, Payloads, RunKey, ShardId,
+    TaskQueueName, WorkerComputeTaskType, WorkerIdentity, WorkerTaskClass, WorkerTaskOrigin,
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -952,17 +952,25 @@ impl NexusCompletion {
 
 /// The JSON body of a `failed`/`canceled` completion `POST`. Carries the human-readable
 /// message and the originating failure as a kernel [`Payload`] (a serialized
-/// `temporal.api.failure.v1.Failure`), so the inbound `/nexus/callback` handler (Wave 5)
+/// `temporal.api.failure.v1.Failure`), so the inbound `/nexus/callback` handler
 /// reconstructs the exact failure to record on the originator's terminal
 /// `NexusOperationFailed`/`Canceled` event.
 ///
-/// This is tokeira's **single-cluster loopback** failure shape — it is encoded here
-/// (firing) and decoded by tokeira's own inbound endpoint. It deliberately differs from
-/// v1.31.0's external `nexus.Failure` JSON (`{message, metadata, details}` with `details`
-/// carrying an encoded payload); full external wire-parity is a `nexus-multi-cluster`
-/// concern (design "Out of Scope"). The `Content-Type` is still `application/json`, so a
-/// v1.31.0 peer's content-type check (Wave 5) is satisfied.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// The body goes to whatever callback URL the caller attached: with the default system
+/// callback address a node posts to itself, and an external URL gets the body as it is
+/// ([`invoke_nexus_callback`](crate::publisher::invoke_nexus_callback)). Its shape is
+/// Tokeira's own and deliberately differs from the `nexus.Failure` JSON v1.32.0 posts
+/// (`common/nexus/nexusrpc/completion.go:119-135 @ v1.32.0`); full external wire parity
+/// is a `nexus-multi-cluster` concern (design "Out of Scope"). The `Content-Type` is
+/// `application/json`, as there.
+///
+/// A metadata value of the failure payload is written as a JSON string when it is UTF-8,
+/// as releases that held metadata as text wrote every value, and as an array of byte
+/// values otherwise; [`decode`](Self::decode) reads either. Every failure payload
+/// Tokeira builds has UTF-8 metadata (`failure_to_payload`), so the body it writes is
+/// byte-identical to an earlier release's and nodes on either release read each other's
+/// bodies.
+#[derive(Clone, Debug, PartialEq)]
 pub struct NexusCompletionFailureBody {
     pub message: String,
     pub failure: Payload,
@@ -971,16 +979,79 @@ pub struct NexusCompletionFailureBody {
 impl NexusCompletionFailureBody {
     /// Serialize to the JSON body bytes carried in a `NexusCompletion::Failed`/`Canceled`.
     pub fn encode(&self) -> Vec<u8> {
-        // A plain struct of (String, Payload) cannot fail to serialize; fall back to an
-        // empty body rather than panicking on the off chance it does.
-        serde_json::to_vec(self).unwrap_or_default()
+        let wire = FailureBodyWire {
+            message: self.message.clone(),
+            failure: FailurePayloadWire {
+                data: self.failure.data.clone(),
+                metadata: self
+                    .failure
+                    .metadata
+                    .iter()
+                    .map(|(key, value)| {
+                        let value = match String::from_utf8(value.clone()) {
+                            Ok(text) => MetadataValueWire::Text(text),
+                            Err(error) => MetadataValueWire::Bytes(error.into_bytes()),
+                        };
+                        (key.clone(), value)
+                    })
+                    .collect(),
+                external_payloads: self.failure.external_payloads.clone(),
+            },
+        };
+        // Strings, byte lists and integers cannot fail to serialize; fall back to an
+        // empty body rather than panicking on the off chance they do.
+        serde_json::to_vec(&wire).unwrap_or_default()
     }
 
-    /// Decode the JSON body bytes (used by the inbound `/nexus/callback` handler, Wave 5).
+    /// Decode the JSON body bytes (used by the inbound `/nexus/callback` handler).
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        serde_json::from_slice(bytes)
-            .map_err(|error| anyhow!("invalid nexus completion failure body: {error}"))
+        let wire: FailureBodyWire = serde_json::from_slice(bytes)
+            .map_err(|error| anyhow!("invalid nexus completion failure body: {error}"))?;
+        Ok(Self {
+            message: wire.message,
+            failure: Payload {
+                data: wire.failure.data,
+                metadata: wire
+                    .failure
+                    .metadata
+                    .into_iter()
+                    .map(|(key, value)| {
+                        let value = match value {
+                            MetadataValueWire::Text(text) => text.into_bytes(),
+                            MetadataValueWire::Bytes(bytes) => bytes,
+                        };
+                        (key, value)
+                    })
+                    .collect(),
+                external_payloads: wire.failure.external_payloads,
+            },
+        })
     }
+}
+
+/// [`NexusCompletionFailureBody`] as it is written: the same fields, in the same order,
+/// as the derived form of the body and its [`Payload`] when metadata was text.
+#[derive(Serialize, Deserialize)]
+struct FailureBodyWire {
+    message: String,
+    failure: FailurePayloadWire,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FailurePayloadWire {
+    data: Vec<u8>,
+    metadata: BTreeMap<String, MetadataValueWire>,
+    // An absent list read as empty, as `Payload` reads it.
+    #[serde(default)]
+    external_payloads: Vec<ExternalPayloadDetail>,
+}
+
+/// A metadata value: a JSON string when it is UTF-8, else an array of byte values.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum MetadataValueWire {
+    Text(String),
+    Bytes(Vec<u8>),
 }
 
 /// Outcome of a single completion-callback `POST`. The Wave 4 firing handler maps this
@@ -3603,6 +3674,105 @@ mod tests {
                 prop_assert_eq!(empty, None);
                 Ok(())
             })?;
+        }
+    }
+
+    /// The failure body as releases that held metadata as text wrote it: the
+    /// derived form of the same fields, with each metadata value a string.
+    #[derive(Serialize)]
+    struct TextMetadataFailureBody {
+        message: String,
+        failure: TextMetadataPayload,
+    }
+
+    #[derive(Serialize)]
+    struct TextMetadataPayload {
+        data: Vec<u8>,
+        metadata: BTreeMap<String, String>,
+        external_payloads: Vec<ExternalPayloadDetail>,
+    }
+
+    #[test]
+    fn a_failure_body_is_written_as_earlier_releases_wrote_it() {
+        let body = NexusCompletionFailureBody {
+            message: "operation failed".to_owned(),
+            failure: Payload {
+                data: vec![10, 2, 104, 105],
+                metadata: BTreeMap::from([(
+                    "encoding".to_owned(),
+                    b"temporal/failure+proto".to_vec(),
+                )]),
+                external_payloads: vec![ExternalPayloadDetail { size_bytes: 7 }],
+            },
+        };
+        let written = r#"{"message":"operation failed","failure":{"data":[10,2,104,105],"metadata":{"encoding":"temporal/failure+proto"},"external_payloads":[{"size_bytes":7}]}}"#;
+        assert_eq!(String::from_utf8(body.encode()).expect("JSON"), written);
+        assert_eq!(
+            NexusCompletionFailureBody::decode(written.as_bytes()).expect("decode"),
+            body
+        );
+    }
+
+    #[test]
+    fn a_failure_body_keeps_metadata_that_is_not_utf8() {
+        let body = NexusCompletionFailureBody {
+            message: "operation canceled".to_owned(),
+            failure: Payload {
+                data: Vec::new(),
+                metadata: BTreeMap::from([
+                    ("encoding".to_owned(), b"temporal/failure+proto".to_vec()),
+                    ("key-id".to_owned(), vec![0xff, 0x00]),
+                ]),
+                external_payloads: Vec::new(),
+            },
+        };
+        let written = body.encode();
+        assert_eq!(
+            String::from_utf8(written.clone()).expect("JSON"),
+            r#"{"message":"operation canceled","failure":{"data":[],"metadata":{"encoding":"temporal/failure+proto","key-id":[255,0]},"external_payloads":[]}}"#
+        );
+        assert_eq!(
+            NexusCompletionFailureBody::decode(&written).expect("decode"),
+            body
+        );
+    }
+
+    proptest! {
+        // A body whose metadata is all UTF-8 is written byte for byte as
+        // releases that held metadata as text wrote it, and reads back as it was.
+        #[test]
+        fn a_failure_body_with_text_metadata_is_written_as_before(
+            message in ".{0,12}",
+            data in proptest::collection::vec(any::<u8>(), 0..8),
+            metadata in proptest::collection::btree_map(".{0,6}", ".{0,6}", 0..4),
+            sizes in proptest::collection::vec(any::<i64>(), 0..3),
+        ) {
+            let external_payloads: Vec<_> = sizes
+                .into_iter()
+                .map(|size_bytes| ExternalPayloadDetail { size_bytes })
+                .collect();
+            let earlier = TextMetadataFailureBody {
+                message: message.clone(),
+                failure: TextMetadataPayload {
+                    data: data.clone(),
+                    metadata: metadata.clone(),
+                    external_payloads: external_payloads.clone(),
+                },
+            };
+            let body = NexusCompletionFailureBody {
+                message,
+                failure: Payload {
+                    data,
+                    metadata: metadata
+                        .into_iter()
+                        .map(|(key, value)| (key, value.into_bytes()))
+                        .collect(),
+                    external_payloads,
+                },
+            };
+            let written = body.encode();
+            prop_assert_eq!(&written, &serde_json::to_vec(&earlier).expect("JSON"));
+            prop_assert_eq!(NexusCompletionFailureBody::decode(&written).expect("decode"), body);
         }
     }
 }

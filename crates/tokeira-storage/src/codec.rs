@@ -919,8 +919,63 @@ mod tests {
     fn payload(data: &str) -> Payload {
         Payload {
             data: data.as_bytes().to_vec(),
-            metadata: BTreeMap::from([("encoding".to_owned(), "json/plain".to_owned())]),
+            metadata: BTreeMap::from([("encoding".to_owned(), b"json/plain".to_vec())]),
             external_payloads: Vec::new(),
+        }
+    }
+
+    /// A payload whose metadata values are text: the same fields in the same
+    /// order as [`Payload`], which is how payloads in existing blobs were
+    /// written.
+    #[derive(Debug, serde::Serialize)]
+    struct TextMetadataPayload {
+        data: Vec<u8>,
+        metadata: BTreeMap<String, String>,
+        external_payloads: Vec<tokeira_types::ExternalPayloadDetail>,
+    }
+
+    #[test]
+    fn a_payload_stored_with_text_metadata_decodes() {
+        // `{data: "1", metadata: {"encoding": "json/plain"}}` as postcard wrote
+        // it with text metadata values: each value is a length, then its bytes.
+        let stored = unhex("01310108656e636f64696e670a6a736f6e2f706c61696e00");
+        assert_eq!(decode::<Payload>(&stored).expect("decodes"), payload("1"));
+        assert_eq!(encode(&payload("1")).expect("encodes"), stored);
+    }
+
+    proptest! {
+        // A payload's metadata values are stored byte for byte, UTF-8 or not,
+        // and a text value is stored as the bytes text metadata was stored as.
+        #[test]
+        fn payload_metadata_is_stored_byte_for_byte(
+            metadata in proptest::collection::btree_map(
+                "[a-z]{1,8}",
+                proptest::collection::vec(any::<u8>(), 0..16),
+                0..4,
+            ),
+            text in proptest::collection::btree_map("[a-z]{1,8}", "\\PC{0,8}", 0..4),
+            data in proptest::collection::vec(any::<u8>(), 0..16),
+        ) {
+            let stored = Payload {
+                data: data.clone(),
+                metadata,
+                external_payloads: vec![tokeira_types::ExternalPayloadDetail { size_bytes: 3 }],
+            };
+            prop_assert_eq!(decode::<Payload>(&encode(&stored).unwrap()).unwrap(), stored);
+
+            let as_text = TextMetadataPayload {
+                data: data.clone(),
+                metadata: text.clone(),
+                external_payloads: Vec::new(),
+            };
+            let as_bytes = Payload {
+                data,
+                metadata: text.into_iter().map(|(key, value)| (key, value.into_bytes())).collect(),
+                external_payloads: Vec::new(),
+            };
+            let written = encode(&as_text).unwrap();
+            prop_assert_eq!(&encode(&as_bytes).unwrap(), &written);
+            prop_assert_eq!(decode::<Payload>(&written).unwrap(), as_bytes);
         }
     }
 

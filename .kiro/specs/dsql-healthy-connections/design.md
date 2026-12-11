@@ -127,8 +127,8 @@ There are three paths:
 - **The connection path** opens and retires connections:
   - The sizer decides how many connections the node should hold: its allocation from the ledger, capped by
     the process's limits.
-  - The refiller books each new connection from the ledger at a priority, then connects. It reports any
-    refusal from DSQL to the ledger.
+  - The refiller books each new connection from the ledger at a priority, then connects. It reports how
+    the connect ended, a refusal from DSQL included, through the booking.
   - The rotator replaces old connections at an even pace.
   - The idle check retires idle connections that DSQL or the network has closed.
   - The settler recovers connections whose callers gave up.
@@ -168,7 +168,7 @@ pub(crate) struct LedgerView {
     pub ceiling: u32,               // the fleet ceiling
     pub fleet_held: u32,            // the connections the fleet holds, summed over the entries
     pub nodes: u32,                 // live entries, this node's included
-    pub fair_share: u32,            // ceiling / nodes
+    pub fair_share: u32,            // the ceiling shared among the nodes; see Allocations
     pub allocation: u32,            // what this node may hold
     pub learned_rate: f64,          // new connections a second, fleet-wide
     pub learned_burst: u32,
@@ -182,25 +182,60 @@ pub(crate) trait LedgerStore: fmt::Debug + Send + Sync { /* see Data Models */ }
 pub(crate) struct Ledger { /* store, clock, node id, view sender, out-of-reach limiter */ }
 
 impl Ledger {
-    pub(crate) async fn start(store: Arc<dyn LedgerStore>, clock: Arc<dyn WallClock>,
-                              quota: Arc<dyn QuotaReader>) -> Result<Self>;
+    /// `tokeirad`'s ledger: its items in the DynamoDB `table`, its quota read through Service Quotas.
+    pub(crate) async fn in_dynamodb(dynamodb: aws_sdk_dynamodb::Client, table: &str, endpoint: &str,
+                                    region: &str) -> Self;
+    /// A sole-owner embedded engine's ledger, in memory.
+    pub(crate) async fn in_memory(endpoint: &str, region: &str) -> Self;
+    /// Both build on this. It never fails (see *Starting*).
+    pub(crate) async fn start(endpoint: &str, store: Arc<dyn LedgerStore>, clock: Arc<dyn WallClock>,
+                              quota: Arc<dyn QuotaReader>) -> Self;
     pub(crate) fn view(&self) -> watch::Receiver<LedgerView>;
     /// Book one new connection, waiting at most the priority's lead (1 s for `Needed`, 100 ms otherwise).
     pub(crate) async fn admit(&self, priority: Priority) -> Result<Admission, NotAdmitted>;
-    /// Report a connect DSQL refused. An admission that was the probe reports through its `Admission`.
-    pub(crate) async fn refused(&self, refusal: Refusal, held_now: u32);
     /// Take room for `wanted` more connections, up to what the policy allows now.
     pub(crate) async fn grow(&self, wanted: u32, waiting: bool) -> u32;
-    /// Give back room for `count` connections this node no longer holds.
-    pub(crate) async fn give_back(&self, count: u32);
     /// Report this node's use, for its entry: held, in use, callers waiting, recent peak.
     pub(crate) fn report_use(&self, use_: NodeUse);
+    /// Remove this node's entry and return its room, when the process stops.
+    pub(crate) async fn leave(&self);
 }
+
+impl Admission {
+    pub(crate) fn is_probe(&self) -> bool;
+    /// The connect succeeded.
+    pub(crate) async fn succeeded(self);
+    /// DSQL refused the connect; `held_now` is what the node holds.
+    pub(crate) async fn refused(self, refusal: Refusal, held_now: u32);
+}
+
+/// Nothing was booked: why, and when to ask again.
+pub(crate) struct NotAdmitted { pub reason: Withheld, pub retry_in: Duration }
 ```
 
-`Admission` says whether the booking is the probe. A probe's result goes back through
-`Admission::succeeded()` or `Admission::refused(Refusal)`. That lets the ledger end the pause or lengthen it
-(Requirements 7.4–7.5).
+Every connect reports how it ended through its `Admission`, so a refusal always arrives with the booking it
+answers. A probe's result ends the pause or lengthens it (Requirements 7.4–7.5). Any other connect's
+refusal starts a pause when none is under way (7.1–7.2). A probe whose `Admission` is dropped before it
+reports counts as unanswered.
+
+`NotAdmitted` says why nothing was booked:
+
+| `Withheld` | Meaning |
+| --- | --- |
+| `Paused` | A pause is under way |
+| `Probing` | Another node's probe is in flight |
+| `Spent` | The open burst is spent past the priority's lead |
+| `Turn` | This node's last booking at the priority has not yet come due |
+| `Contended` | Every attempt, `ADMISSION_ATTEMPTS` of them, met an item another node had just changed |
+| `Full` | Out of reach, the node holds its whole last allocation |
+| `Unread` | The store has never answered this node |
+
+The ledger has no call to give room back. The refresh loop moves all room (see *Allocations*). A give-back
+on each retirement would undo what the refresh decides: a node below its fair share takes room up to it at
+the next refresh.
+
+When the process stops, `leave()` removes the node's entry and returns its allocation in one transaction,
+as a lapse sweep does, so the fleet need not wait for the entry to lapse.
 
 **Which store an engine uses** (Requirements 5.2, 5.3):
 
@@ -210,6 +245,11 @@ impl Ledger {
 - An embedded engine uses `InProcessLedgerStore`. Its `embedded-owner` claim makes it the only engine using
   the cluster.
 - The tests' database-URL path uses `InProcessLedgerStore` too, so tests need no DynamoDB.
+
+**Starting.** `start` reads the store once before it returns, and never fails. If the store does not answer,
+the node starts anyway and opens no connection until a read succeeds (6.2). It warns once, naming the table,
+and its warmup warning says how many connections it holds. A node whose table is missing or denied therefore
+comes up, says why it holds no connections, and fills once the table answers.
 
 **Admission.** The ledger keeps the existing generic cell rate algorithm and its arrival time, `tat_us`. An
 admission costs one interval of the learned rate. Each priority may run ahead of payment by its own
@@ -222,9 +262,17 @@ tolerance, a fraction of the burst that is currently open:
 | `Rotation` | half of it | 100 ms | leaves half (8.3) |
 
 When the burst is spent, a refill would have to book about a tenth of the burst ahead, roughly a second, so it
-waits. Only callers' needs can then book ahead. A node books at most one admission per priority at a time.
-It books the next only once the last one's time has come. Bookings are served in the order DynamoDB applies
-them, so nodes waiting at one priority take turns (8.4).
+waits. Only callers' needs can then book ahead.
+
+**Turns** (8.4). A node books at most one admission per priority at a time:
+
+- A booking that did not wait leaves the node free to ask again at once, so a node alone may spend the open
+  burst.
+- After a booking that had to wait, the node asks again one interval after the booked time.
+- A node told to wait is told to ask again one lead before the next free slot, so it asks before the node
+  that took the last one.
+
+So nodes waiting at one priority take turns, whatever order DynamoDB applies their updates in.
 
 The busy and idle updates stay as today: one conditional update with no read first, and a stale guess costs
 one failed condition. Two conditions are added:
@@ -234,20 +282,42 @@ one failed condition. Two conditions are added:
 
 Both attributes change rarely, so the extra conditions seldom fail.
 
+A plan to wait writes nothing, so it checks nothing against the stored item. A node therefore waits only on
+a rate item it has just read: when its copy says wait, it reads the item and plans again. A stale copy can
+make a wait too long as well as too short. An old last admission reads as a quiet second, and the smaller
+first step then reads as spent.
+
 **Pause and probe** (Requirement 7) are attributes of the rate item:
 
 ```text
 open ──refusal──▶ paused(until = now + 1 s × 2^n) ──until passes──▶ probe due
   ▲                                                                    │ one node takes the probe
   │                                                                    ▼
-  └──probe connects: tat = now + whole burst (empty), step = 0◀── probing(until = now + 5 s)
-                                       refused probe: n = n + 1 (at most 30 s) ──▶ paused
+  └──probe connects: bucket empty at the first step, step = 0 ◀── probing(until = now + 5 s)
+                                  refused probe: n = n + 1 (at most 30 s), from now ──▶ paused
 ```
 
-- A refusal from any node starts a pause, or extends one already under way. A refusal never shortens a pause.
-- Only a refusal, SQLSTATE `53400` or `53300`, starts or extends a pause. A DNS lookup failure, a transport
-  error or a timeout is not a refusal, because DSQL never answered.
-- Only a refused probe doubles the next pause.
+- A refusal from any node starts a pause when none is under way. A pause lasts from that refusal until a
+  probe connects.
+- Within a pause, a refusal that is not the probe's changes nothing. It answers a connect booked before the
+  pause began, and the probe will say when DSQL accepts again. A storm's hundreds of refusals must not each
+  write the rate item, which takes at most 1,000 writes a second.
+- Nothing shortens a pause.
+- Only a refusal, SQLSTATE `53400` or `53300`, starts a pause. A DNS lookup failure, a transport error or a
+  timeout is not a refusal, because DSQL never answered.
+- Only a refused probe doubles the next pause. That pause starts when the probe is refused.
+- A probe is due whenever `pause_until_us` has passed and no probe is in flight, or the one in flight has
+  passed `probe_until_us`. No flag records it. The node that takes the probe checks both times, so exactly one
+  of the nodes asking takes it.
+- The probe is not paced: it books no interval and ignores the arrival time. Bookings made before the pause
+  may have spent the bucket further ahead than any priority's lead, and a paced probe would then wait while
+  no node may connect. Each pause therefore admits one connection beyond the learned rate (Property 6).
+- A probe that connects empties the bucket at the first step: the arrival time moves to `FIRST_STEP`
+  intervals from now, or stays where it is if bookings made before the pause reach further. It never falls.
+  The update checks the arrival time it read, and a node that finds it moved reads the item and applies the
+  result again.
+- A probe's result applies only while its node still holds the probe. A probe that passed its deadline has
+  passed to another node, whose result counts instead.
 - The probe's connect is bounded by `PROBE_TIMEOUT` (5 s). One hung connect must not hold every node's
   refills, and a connect takes well under a second.
 - A probe that times out, or fails before DSQL answers, frees the probe at once. The next node that asks takes
@@ -255,9 +325,19 @@ open ──refusal──▶ paused(until = now + 1 s × 2^n) ──until passes�
 - A node that dies while probing leaves the probe to the first node that asks after `PROBE_TIMEOUT`.
 - While paused, every node keeps its connections (7.7). The pause stops only new connections.
 
-**Stepped burst** (7.6). After a quiet second, the open burst is 10 connections. It doubles each time a whole
-step is admitted without a refusal, up to the learned burst. The node whose admission completes a step
-advances it, conditional on the step it saw. A refusal or a quiet second sets it back to 10.
+**Stepped burst** (7.6). A second with no admission is quiet; a gap of exactly one second counts. After a
+quiet second the open burst is `FIRST_STEP`, 10 connections. The next step, twice the size, opens up to the
+learned burst once all of these hold:
+
+- the whole step has been admitted;
+- the step has stood for `STEP_SETTLE` (1 s) since it opened;
+- no refusal came in that time, since a refusal sets the step back to the first.
+
+The wait gives the step's refusals time to arrive. At 90 a second, steps of 10, 20 and 40 could otherwise
+all be admitted within milliseconds, and nearly the whole burst would open before DSQL had answered the first
+step. The admission that opens the next step checks `step_at_us`, when the step it saw opened, so the step
+advances once however many nodes see it complete. A refusal or a quiet second sets the step back to the
+first.
 
 A missing rate item counts as a quiet second: the node that creates it starts at the first step. The item
 expires after an idle hour, and a first use finds none. In both cases DSQL's own bucket may already be spent
@@ -267,7 +347,8 @@ right after a storm outside the ledger, met 179 refusals.
 **Learned rate and burst** (2.10–2.12). The rate item's `level` starts at 0, which is 90 a second and a burst
 of 900.
 
-- Each 53400 refusal raises the level by one, at most once a second, so a single storm counts once. Each level
+- A 53400 is recorded on the rate item at most once a second, and each record raises the level by one. A
+  single storm therefore counts once, and its refusals write the item at most once a second. Each level
   halves the rate and the burst, down to a floor of one a second and 10 connections.
 - After `LEVEL_RECOVERY` (60 s) with no 53400, the level falls by one.
 
@@ -292,11 +373,16 @@ less the sum of every node's allocation.
 - So while `unallocated` is not negative, the connections the fleet holds never exceed the ceiling (5.7).
 - A node changes its allocation at most once per refresh interval, in whole steps rather than per connection.
 
+**The fair share** divides the ceiling evenly among the live entries, except that a node never counts for
+more than its process maximum. Each entry carries that maximum, `m`. What a capped node cannot hold is shared
+among the others, so the fleet still holds a healthy number of connections when one host is small.
+
 The refresh loop applies the policy:
 
 | The node's state | What it does |
 | --- | --- |
 | Allocation below its fair share | Takes room up to its fair share. If there is too little, it marks the count item `short_until_us = now + 2 refreshes` (3.1, 3.3). |
+| Allocation above its process maximum | Gives back what it holds above that maximum and is not using (4.2, 4.4). |
 | Every connection in use, callers waiting, room unallocated | Takes room for the callers waiting, at most its fair share at a time (3.2). |
 | Every connection in use, callers waiting, no room | Marks the count item `want_until_us = now + 2 refreshes` (3.4). |
 | Above its fair share, and `short_until_us` is in the future | Gives back what it holds above its fair share and is not using (3.3, 3.6). |
@@ -304,8 +390,9 @@ The refresh loop applies the policy:
 | `unallocated` negative (the ceiling fell) | Gives back unused connections above its fair share until its share of the shortfall is covered (3.5). |
 | Anything else | Keeps its allocation. Idle connections are never given back for being idle (3.7). |
 
-To give room back, the node first retires that many idle connections, then returns the room. It never
-retires a connection that is in use (3.6).
+To give room back, the node first lowers the allocation in its view. The reservoir retires idle connections
+to meet it, and a later refresh returns the room the node no longer holds. It never retires a connection
+that is in use (3.6).
 
 **Node entries and lapse** (5.6). Each process takes a random node id when it starts. Its entry lives in one
 of 64 shard items, `dsql_connect_nodes#{endpoint}#{shard}`, chosen by hashing the node id. The entry is a map
@@ -313,6 +400,7 @@ value `n.{node_id}` holding:
 
 - allocation and held;
 - in use, callers waiting and recent peak;
+- its process maximum;
 - the time it expires.
 
 The node renews its entry every refresh interval, conditional on the entry existing.
@@ -326,6 +414,9 @@ allocation in one `TransactWriteItems`:
 That happens once per lapse, so transactions stay off the hot item's busy path. A node whose entry lapsed
 while it was stalled finds its renewal refused. It re-registers by taking room for the connections it holds,
 which may push `unallocated` negative, and the table above then evens the fleet out.
+
+A node takes room before it writes its entry, when it registers and when it grows. A process that stops in
+between leaves room unused until the ceiling's recovery covers it, never room counted twice (Decision 6).
 
 **When the store is out of reach** (Requirement 6). After a store failure, past the SDK's retries:
 
@@ -349,6 +440,11 @@ pub(crate) trait QuotaReader: fmt::Debug + Send + Sync {
 pub(crate) struct ServiceQuotasReader { client: aws_sdk_servicequotas::Client }
 ```
 
+The reader signs with the default AWS credentials chain, in the cluster's Region. That is the chain the
+engine's connections sign their IAM tokens with, and the one `tokeirad` builds its DynamoDB client from. It
+cannot borrow the DynamoDB client's credentials: the SDK's accessor for a client's credentials provider is
+deprecated and always returns nothing.
+
 `ServiceQuotasReader::read` makes up to two `GetServiceQuota` calls for service `dsql` and quota
 `L-AA07A0EE` (2.1):
 
@@ -361,7 +457,10 @@ pub(crate) struct ServiceQuotasReader { client: aws_sdk_servicequotas::Client }
      (`LimitSource::Account`).
 
 Before any read succeeds, the ledger uses 10,000 (`LimitSource::Default`) (2.2). After a read fails, it keeps
-the last value read (2.3). It warns once per run of failures (2.4).
+the last value read (2.3), and tries again at the next read. It warns once per run of failures (2.4).
+
+Each read, both calls together, must answer within `QUOTA_CALL_TIMEOUT` (2 s), or it fails. A Service Quotas
+endpoint out of reach therefore adds at most 2 s to a node's start.
 
 Every node reads the quota every `QUOTA_READ_INTERVAL` (10 minutes, with jitter) (2.5). A node whose read
 differs from the count item's limit updates the item:
@@ -442,9 +541,11 @@ impl Reservoir {
     connects (5.8).
   - Its exponential backoff goes. After a refusal the ledger's pause decides when connects resume, for every
     node at once (7.2).
-  - A 53400 or 53300 is reported to the ledger with the node's held count. Nothing else is: a DNS lookup
-    failure, a transport error or a timeout frees the attempt's place in the live count, and the next
-    admission tries again.
+  - A 53400 or 53300 is reported through the connect's `Admission`, with the node's held count. Nothing else
+    is: a DNS lookup failure, a transport error or a timeout frees the attempt's place in the live count, and
+    the next admission tries again.
+  - The connection factory's refusal error carries the SQLSTATE as a field, so the refiller tells a 53400
+    from a 53300 by its code, never by the message text.
   - Every connect mints its IAM token from the one shared credential cache, as today. The connector's own
     credential chain, which would fetch credentials on every connect, stays bypassed.
 - **Rotator** (Requirement 9).
@@ -576,25 +677,29 @@ connection-management architecture document and the configuration guide's entry 
 
 ### 10. Observability
 
-New gauges, all labelled by DSQL endpoint:
+Every name carries the `tokeira_` prefix that all of the engine's storage metrics carry, and every metric
+has an `endpoint` label naming the DSQL endpoint.
 
-- `dsql_connections_fair_share`
-- `dsql_connections_allocation`
-- `dsql_connections_held`, with label `limited_by` = `open_files` / `memory` / none (13.1, 13.2)
-- `dsql_connections_in_use`
-- `dsql_cluster_connection_limit`, with label `source` = `cluster` / `account` / `default` (13.3, 13.4)
-- `dsql_fleet_connection_ceiling`
-- `dsql_fleet_connections_held`
-- `dsql_connection_learned_rate`
-- `dsql_connection_learned_burst`
-- `dsql_connection_ledger_unreachable`
+New gauges:
+
+- `tokeira_dsql_connections_fair_share`
+- `tokeira_dsql_connections_allocation`
+- `tokeira_dsql_connections_held`, with label `limited_by` = `open_files` / `memory` / none (13.1, 13.2)
+- `tokeira_dsql_connections_in_use`
+- `tokeira_dsql_cluster_connection_limit`, with label `source` = `cluster` / `account` / `default` (13.3,
+  13.4)
+- `tokeira_dsql_fleet_connection_ceiling`
+- `tokeira_dsql_fleet_connections_held`
+- `tokeira_dsql_connection_learned_rate`
+- `tokeira_dsql_connection_learned_burst`
+- `tokeira_dsql_connection_ledger_unreachable`
 
 New counters:
 
-- `dsql_connection_admissions_total{priority}`
-- `dsql_connection_refusals_total{sqlstate}`
-- `dsql_connection_pauses_total`
-- `dsql_connection_probes_total{outcome}`
+- `tokeira_dsql_connection_admissions_total{priority}`
+- `tokeira_dsql_connection_refusals_total{sqlstate}`
+- `tokeira_dsql_connection_pauses_total`
+- `tokeira_dsql_connection_probes_total{outcome}`
 
 Changes to the ceiling, the learned rate or the fair share each log one line naming the new value and what
 changed it (13.6). The existing reservoir gauges stay, so dashboards keep working.
@@ -611,15 +716,15 @@ arrival time during a rolling upgrade.
 | `tat_us` | N | Arrival time, as today |
 | `ttl_epoch` | N | Expiry after an idle hour, as today. A missing item has no pause, level 0, and counts as a quiet second |
 | `level` | N | Learned-rate level; 0 is 90 a second and a burst of 900 |
-| `level_at_us` | N | When the level last changed, for the one-a-second rule and recovery |
+| `level_at_us` | N | When the level last changed, for recovery |
 | `step` | N | Burst step; the open burst is `min(10 × 2^step, learned burst)` |
 | `step_admitted` | N | Admissions in the current step |
+| `step_at_us` | N | When the current step opened, for `STEP_SETTLE`, and the condition that advances it once |
 | `last_admit_us` | N | The latest admission, for the quiet-second rule |
-| `pause_until_us` | N | End of the current pause |
+| `pause_until_us` | N | End of the current pause; 0 when none. It stays set after the pause ends, until a probe connects |
 | `pause_n` | N | Refused probes in a row |
-| `probe_due` | BOOL | A pause ended, and the next admission is the probe |
-| `probe_node`, `probe_until_us` | S, N | The probe in flight and its deadline |
-| `last_53400_us` | N | The latest rate refusal, for recovery |
+| `probe_node`, `probe_until_us` | N, N | The node holding the probe (0 when none), and when the probe passes to another node |
+| `last_53400_us` | N | The latest recorded rate refusal, at most one a second, for the level's rise and recovery |
 
 **Count item**, `dsql_connect_room#{endpoint}`. It has no TTL: losing it would forget the allocations. A
 node that finds it missing creates it with `unallocated = ceiling − Σ allocations`, from the entries it read.
@@ -636,7 +741,8 @@ node that finds it missing creates it with `unallocated = ceiling − Σ allocat
 | `want_until_us` | N | A node with callers waiting wants room until then |
 
 **Shard items**, `dsql_connect_nodes#{endpoint}#{0..63}`. Each holds one map attribute `n`, with one entry
-per node: `{a: allocation, h: held, u: in use, w: callers waiting, p: recent peak, x: expires_us}`.
+per node: `{a: allocation, h: held, u: in use, w: callers waiting, p: recent peak, m: process maximum,
+x: expires_us}`.
 
 **Sizes and write rates** (5.9). Every item stays under 1 KB except the shard items. At 64 shards, a fleet
 of 1,000 nodes puts about 16 entries in each, about 1 KB.
@@ -664,11 +770,15 @@ large the fleet. Each node reads all 66 items in one `BatchGetItem` per refresh.
 | `BUDGET_FRACTION` | 9/10 | The reserve (requirements, *Notes*) |
 | `PUBLISHED_LIMIT`, `PUBLISHED_RATE`, `PUBLISHED_BURST` | 10,000; 100/s; 1,000 | DSQL's quotas page |
 | `QUOTA_READ_INTERVAL` | 10 min ± 10% | A raised quota takes effect within minutes; the API's rate is never approached |
+| `QUOTA_CALL_TIMEOUT` | 2 s | A read answers in a few hundred milliseconds; bounds what an endpoint out of reach adds to a start |
 | `CEILING_RECOVERY`, `LEVEL_RECOVERY` | 60 s | Long enough that a recurring cause shows again before the next step |
+| `LEVEL_RAISE_SPACING` | 1 s | The refusals of one storm arrive together and count once |
 | `CEILING_STEP` | 1/20 of the limit | Back to nine tenths in ten minutes after a drop to half |
 | `PAUSE_FIRST`, `PAUSE_LONGEST` | 1 s, 30 s | Requirement 7.3 |
 | `PROBE_TIMEOUT` | 5 s | A connect took 0.2–0.3 s even from outside the cluster's Region; a hung probe must not hold the fleet |
 | `QUIET`, `FIRST_STEP` | 1 s, 10 connections | Requirement 7.6 |
+| `STEP_SETTLE` | 1 s | A step stands until its refusals could have arrived before the next opens |
+| `ADMISSION_ATTEMPTS` | 4 | Two suffice unless other nodes keep changing the item; keeps the rate item's writes bounded |
 | `REFILL_HEADROOM`, `ROTATION_HEADROOM` | 1/10, 1/2 of the open burst | Requirement 8.3 |
 | `NEEDED_LEAD`, `OTHER_LEAD` | 1 s, 100 ms | `CHECKOUT_WAIT`; short enough that callers' needs are not queued behind refills |
 | `NODE_SHARDS` | 64 | Shard items stay about 1 KB up to 1,000 nodes |
@@ -735,7 +845,8 @@ failure:
 ### Property 6: The fleet stays within the learned rate
 
 *For any* number of nodes with clocks that agree, any interleaving of admission requests at any priority, and
-any window of length W, the admissions SHALL number at most `learned rate × W + open burst`.
+any window of length W, the admissions SHALL number at most `learned rate × W + open burst`, not counting
+the one probe each pause admits.
 
 **Validates: Requirements 5.1, 5.4, 5.5**
 
@@ -749,8 +860,12 @@ one.
 
 ### Property 8: Nodes waiting at one priority take turns
 
-*For any* two nodes that wait continuously at the same priority, over any window, the numbers of admissions
-they receive SHALL differ by at most two.
+*For any* two nodes that ask continuously at the same priority, and any order in which the store applies
+their updates, neither node SHALL receive three admissions in a row that had to wait while the other waits.
+
+Admissions that did not wait are bounded by Property 6, not by turns: a node alone may spend the open burst.
+A count of admissions over a window is not the measure, because nodes that begin waiting at different times
+differ by however many the first received alone.
 
 **Validates: Requirement 8.4**
 
@@ -808,21 +923,24 @@ exactly once.
 
 *For any* sequence of refusals, probe outcomes and elapsed times:
 
-- only a refusal with SQLSTATE `53400` or `53300` SHALL start or extend a pause;
+- only a refusal with SQLSTATE `53400` or `53300` SHALL start a pause, and a refusal within a pause that is
+  not the probe's SHALL leave the pause as it is;
 - no admission SHALL be granted to any node during a pause;
 - at most one probe SHALL be in flight;
 - each pause after a refused probe SHALL be twice the last, up to 30 s;
 - a probe that times out, or fails before DSQL answers, SHALL pass to another node without doubling the
   pause;
-- after a successful probe, the bucket SHALL be empty.
+- after a successful probe, the bucket SHALL be empty at the first step, and the arrival time SHALL NOT
+  have fallen.
 
 **Validates: Requirements 7.1, 7.2, 7.3, 7.4, 7.5**
 
 ### Property 15: After a quiet second, the burst reopens in steps
 
-*For any* admission history that includes a second with no admissions, or that starts with no rate item, the
-admissions granted immediately after it SHALL number at most `FIRST_STEP`. Each later step SHALL open only after the step before was
-admitted without a refusal.
+*For any* admission history that includes a second with no admissions, a gap of exactly one second
+included, or that starts with no rate item, the admissions granted immediately after it SHALL number at most
+`FIRST_STEP`. Each later step SHALL open only after the step before was admitted whole, without a refusal,
+and has stood for `STEP_SETTLE`.
 
 **Validates: Requirement 7.6**
 
@@ -908,14 +1026,14 @@ under 1,000 a second.
 | Condition | What happens | Operator sees |
 | --- | --- | --- |
 | A retired setting is set | Accepted and ignored | One warning naming the key |
-| `GetServiceQuota` denied, throttled or failing | Last value kept, or 10,000 before any read | One warning per run of failures; gauge label `source` |
+| `GetServiceQuota` denied, throttled, failing or not answering within `QUOTA_CALL_TIMEOUT` | Last value kept, or 10,000 before any read | One warning per run of failures; gauge label `source` |
 | Per-cluster read: `NoSuchResourceException` | The account's value applies | Label `source=account` |
-| Store failure, after SDK retries | Out-of-reach mode (Requirement 6) | One warning; `dsql_connection_ledger_unreachable` = 1 |
-| Store never read at startup | Opens nothing; keeps trying | One warning naming the table |
+| Store failure, after SDK retries | Out-of-reach mode (Requirement 6) | One warning; `tokeira_dsql_connection_ledger_unreachable` = 1 |
+| Store never read at startup | The node starts, opens nothing and keeps trying | One warning naming the table; the warmup warning gives the connections held |
 | Failed condition on a ledger item | The returned item corrects the node's view; retried up to 4 times | Nothing, unless contention persists (debug log) |
 | `TransactionCanceledException` while sweeping a lapse | Left to the next refresh | Nothing |
-| DSQL `53400` | Fleet pause; level may fall | Refusal counter; pause counter; one log line on a level change |
-| DSQL `53300` | Fleet pause; ceiling may fall | Refusal counter; one log line on a ceiling change |
+| DSQL `53400` | Fleet pause, unless one is under way; the level may rise, at most once a second | Refusal counter; pause counter; one log line on a level change |
+| DSQL `53300` | Fleet pause, unless one is under way; the ceiling may fall | Refusal counter; one log line on a ceiling change |
 | Connect timeout, DNS lookup failure or other error before DSQL answers | The attempt fails; its place in the live count is freed. Never reported as a refusal | Existing refill error metrics |
 | Probe refused | Next pause doubles, up to 30 s | Probe counter, outcome `refused` |
 | Probe times out or fails before DSQL answers | The probe passes to the next node that asks; the pause does not double | Probe counter, outcome `unanswered` |

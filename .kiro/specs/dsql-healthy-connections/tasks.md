@@ -85,25 +85,28 @@ the engine's `WallClock` and run on Tokio's paused time.
     - _Requirements: 8.1, 8.2, 8.3_
   - [ ] 3.4 Property test: Property 8 — nodes waiting at one priority take turns
     - Generate two nodes that ask continuously at one priority, each with at most one booking at a time, and
-      the order in which the store applies their updates. Assert that over any window their admissions
-      differ by at most two.
+      the order in which the store applies their updates. Assert that neither node receives three admissions
+      in a row that had to wait while the other waits.
     - Tag: `// Feature: dsql-healthy-connections, Property 8: Nodes waiting at one priority take turns`
     - _Requirements: 8.4_
   - [ ] 3.5 Property test: Property 14 — a refusal pauses the fleet, and one probe ends the pause
     - Generate refusals (`53400`, `53300`, and failures before DSQL answers), probe outcomes (connected,
       refused, timed out, failed before DSQL answered, the probing node gone) and elapsed times. Assert that:
-      - only a `53400` or `53300` starts or extends a pause, and nothing shortens one;
+      - only a `53400` or `53300` starts a pause, a refusal within a pause that is not the probe's leaves the
+        pause as it is, and nothing shortens one;
       - no admission is granted during a pause, and at most one probe is in flight;
       - each pause after a refused probe is twice the last, up to 30 s;
       - a probe that times out or fails before DSQL answers passes to the next node that asks, without
         doubling the pause, and a probe whose node is gone passes after `PROBE_TIMEOUT`;
-      - after a probe connects, the bucket is empty and the burst is at its first step.
+      - after a probe connects, the bucket is empty at the first step and the arrival time has not fallen.
     - Tag: `// Feature: dsql-healthy-connections, Property 14: A refusal pauses the fleet, and one probe ends the pause`
     - _Requirements: 7.1, 7.2, 7.3, 7.4, 7.5_
   - [ ] 3.6 Property test: Property 15 — after a quiet second, the burst reopens in steps
-    - Generate admission histories that include a quiet second, or that start with no rate item. Assert that:
+    - Generate admission histories that include a quiet second, a gap of exactly one second included, or
+      that start with no rate item. Assert that:
       - at most `FIRST_STEP` admissions follow at once;
-      - each later step opens only after the step before was admitted without a refusal;
+      - each later step opens only after the step before was admitted whole, without a refusal, and has stood
+        for `STEP_SETTLE`;
       - a refusal or a quiet second sets the step back to the first.
     - Tag: `// Feature: dsql-healthy-connections, Property 15: After a quiet second, the burst reopens in steps`
     - _Requirements: 7.6_
@@ -218,6 +221,8 @@ the engine's `WallClock` and run on Tokio's paused time.
       dependency is added. The live test in task 18 covers the calls themselves.
     - _Requirements: 2.1, 2.2, 2.3, 2.4, 2.5_
   - [ ] 6.2 Implement `QuotaReader` and `ServiceQuotasReader` in `crates/tokeira-storage/src/dsql/quota.rs`
+    - The reader signs with the default credentials chain in the cluster's Region. Each read must answer
+      within `QUOTA_CALL_TIMEOUT`.
     - _Requirements: 2.1, 2.2, 2.3, 2.4, 2.5_
 
 - [ ] 7. `Ledger`
@@ -227,15 +232,16 @@ the engine's `WallClock` and run on Tokio's paused time.
     - A failed condition is retried up to four times, and the item it returns corrects the node's view.
     - A probe's result reaches the ledger through `Admission::succeeded` and `Admission::refused`.
     - A store failure past the SDK's retries enters out-of-reach mode, and the store's return leaves it.
-    - A node that never read the store opens nothing and warns once, naming the table.
+    - A node that never read the store starts, opens nothing and warns once, naming the table.
     - The view is published on every refresh and every change.
     - _Requirements: 5.1, 6.2, 6.4, 6.5, 7.4, 7.5_
   - [ ] 7.2 Implement `Ledger` in `ledger/mod.rs`
-    - `start`, `view`, `admit`, `refused`, `grow`, `give_back` and `report_use`.
+    - `in_dynamodb`, `in_memory`, `start`, `view`, `admit`, `grow`, `report_use` and `leave`, and
+      `Admission`'s `succeeded` and `refused`.
     - The refresh loop: one batch read, the lapse sweeps, the entry's renewal and the refresh table's
       decisions. The quota reads. Out-of-reach mode.
     - The ledger's gauges: the limit (label `source`), the fleet ceiling, the connections the fleet holds,
-      the learned rate, the learned burst and `dsql_connection_ledger_unreachable`.
+      the learned rate, the learned burst and `tokeira_dsql_connection_ledger_unreachable`.
     - The counters: admissions by priority, refusals by SQLSTATE, pauses, and probes by outcome.
     - One log line for each change of the ceiling or the learned rate, naming the new value and what changed
       it.
@@ -257,16 +263,21 @@ the engine's `WallClock` and run on Tokio's paused time.
   - [ ] 8.2 Wire the ledger into both reservoirs
     - The refiller asks at `Needed` while callers wait or while the node holds fewer than its starting
       connections, and at `Refill` otherwise.
-    - It reports a `53400` or `53300` to the ledger with the node's held count. Nothing else is a refusal: a
-      DNS failure, a transport error or a timeout frees the attempt's place, and the next admission tries
-      again. Its exponential backoff goes.
+    - It reports a `53400` or `53300` through the connect's `Admission`, with the node's held count. The
+      connection factory's refusal error carries the SQLSTATE as a field. Nothing else is a refusal: a DNS
+      failure, a transport error or a timeout frees the attempt's place, and the next admission tries again.
+      Its exponential backoff goes.
     - The fixed in-flight limit of 8 becomes a semaphore the size of the learned burst. A probe's connect is
       bounded by `PROBE_TIMEOUT`.
-    - Each reservoir takes room for its target through `grow`, and gives room back through `give_back` as it
-      retires connections.
-    - `EmbeddedReservoir` books from a `Ledger` over `InProcessLedgerStore`.
-    - `DsqlStore::connect` builds the `Ledger` from `config.coordination`. The tests' database-URL path uses
-      `InProcessLedgerStore`.
+    - Each reservoir follows the view's allocation, and asks `grow` for room only while callers wait with
+      every place taken. The refresh loop moves all other room.
+    - `EmbeddedReservoir` books from a `Ledger` over `InProcessLedgerStore`. It keeps its fixed refill lanes
+      until it retires in task 11.
+    - A directive still lowers a node's target until task 15 retires it. Its rate share is ignored, because
+      the fallback limiter it fed is gone.
+    - `DsqlStore::connect` builds the `Ledger` from `config.coordination`, and starts even when the table does
+      not answer. The tests' database-URL path uses `InProcessLedgerStore`. A reservoir that shuts down
+      calls `leave`.
     - Remove `distributed_bucket.rs`, its tests and `connection_coordinator.rs`. Update `scenario_tests.rs`
       and `tests/dsql_reservoir_live.rs`.
     - Every connect still mints its token from the one shared credential cache.
@@ -367,11 +378,15 @@ the engine's `WallClock` and run on Tokio's paused time.
     - The reservoir reports its use to the ledger: held, in use, callers waiting at each priority, and the
       recent peak over `PEAK_WINDOW`.
     - The refresh loop's decisions reach the sizer as the node's allocation.
-    - To give room back, the reservoir retires that many idle connections first, then returns the room. It
-      never retires a connection in use, and never gives one back for being idle.
-    - The node's gauges: `dsql_connections_fair_share`, `dsql_connections_allocation`,
-      `dsql_connections_held` with label `limited_by`, and `dsql_connections_in_use`. One log line for each
-      change of the fair share.
+    - The node's entry carries its process maximum. The fair share counts a capped node for at most that
+      maximum and shares the rest among the others; a node above its maximum gives back what it does not
+      use.
+    - To give room back, the refresh lowers the allocation in the view first; the reservoir retires idle
+      connections to meet it, and a later refresh returns the room. It never retires a connection in use,
+      and never gives one back for being idle.
+    - The node's gauges: `tokeira_dsql_connections_fair_share`, `tokeira_dsql_connections_allocation`,
+      `tokeira_dsql_connections_held` with label `limited_by`, and `tokeira_dsql_connections_in_use`. One log
+      line for each change of the fair share.
     - _Requirements: 3.1, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 13.1, 13.2, 13.6_
 
 - [ ] 13. Class admission

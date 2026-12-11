@@ -30,10 +30,9 @@ use crate::{ConnectionDirector, DbClass, PersistenceCapacityExhausted, StorageSi
 use super::{
     DsqlPoolConfig, MIN_TARGET, Reservoir, ReservoirEntry, ReservoirError, ReturnedConnection,
     config::ReservoirConfig,
-    connection_coordinator::EmbeddedConnectionCoordinator,
     control_lease::{OwnershipAdmissionGate, OwnershipAdmissionPermit, OwnershipAdmissionState},
     embedded_reservoir,
-    embedded_reservoir::EmbeddedReservoir,
+    embedded_reservoir::{EmbeddedReservoir, EmbeddedSlots},
     operation::{BrokenFlag, note_checkout},
     reservoir::LiveCharge,
 };
@@ -375,8 +374,9 @@ impl ReservoirController {
 /// A connection budget directive as the reservoir applies it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ConnectionBudget {
-    /// This node's share of the cluster's connection rate, which its fallback
-    /// limiter admits at while DynamoDB fails.
+    /// This node's share of the cluster's connection rate. The reservoir no
+    /// longer uses it: every connect is booked from the fleet's ledger, which
+    /// keeps the node to its share of the learned rate while DynamoDB fails.
     pub rate_per_second: f64,
     /// This node's share of the cluster's connections.
     pub capacity: u64,
@@ -485,8 +485,9 @@ impl DsqlConnectionDirector {
     ///
     /// Idle connections above the target retire now and checked-out ones as
     /// they come back; the class budgets are recomputed from the target, so
-    /// admitted callers never outnumber the connections the node may hold;
-    /// and the directive's rate share becomes the fallback limiter's rate.
+    /// admitted callers never outnumber the connections the node may hold.
+    /// The directive's rate share is not applied: the fleet's ledger paces
+    /// every connect.
     ///
     /// A directive can only lower the target, never raise it above the
     /// operator's configuration; the cluster-wide share is a ceiling on this
@@ -506,9 +507,6 @@ impl DsqlConnectionDirector {
         self.class_budgets
             .reconfigure(&default_allocations(target))
             .await?;
-        reservoir
-            .limiter()
-            .set_fallback_rate(budget.rate_per_second);
         tracing::debug!(
             rate_per_second = budget.rate_per_second,
             capacity = budget.capacity,
@@ -760,12 +758,12 @@ impl DsqlConnectionDirector {
                 .as_ref()
                 .is_some_and(|gate| gate.state() != OwnershipAdmissionState::Open)
         {
-            reservoir.coordinator().release_slot();
+            reservoir.slots().release_slot();
             drop(entry);
             bail!("embedded DSQL connection admission is closed");
         }
         let Some(return_sender) = reservoir.return_sender() else {
-            reservoir.coordinator().release_slot();
+            reservoir.slots().release_slot();
             drop(entry);
             bail!("embedded DSQL return path is closed");
         };
@@ -780,7 +778,7 @@ impl DsqlConnectionDirector {
             entry,
             class_guard,
             return_sender,
-            reservoir.coordinator(),
+            reservoir.slots(),
             Arc::clone(&self.in_flight),
             Arc::clone(&self.in_flight_changed),
             Arc::clone(&self.leak_tracker),
@@ -925,7 +923,7 @@ pub struct DsqlPermit {
     reservoir_return: PermitReturn,
     /// The distributed connection's place in its reservoir's live count. It
     /// travels back with the connection, or drops with the permit and gives
-    /// the place back; the embedded pool counts through its coordinator.
+    /// the place back; the embedded pool counts through its slot budget.
     live: Option<LiveCharge>,
     /// Shared in-flight counter owned by the director.
     director_in_flight: Arc<AtomicUsize>,
@@ -945,7 +943,7 @@ enum PermitReturn {
     },
     Embedded {
         sender: tokio::sync::mpsc::UnboundedSender<embedded_reservoir::ReturnedConnection>,
-        coordinator: Arc<dyn EmbeddedConnectionCoordinator>,
+        slots: Arc<dyn EmbeddedSlots>,
     },
 }
 
@@ -954,8 +952,8 @@ impl PermitReturn {
     /// returned. A distributed connection's place goes back when its
     /// [`LiveCharge`] drops, so there is nothing to release here.
     fn release_slot(&self) {
-        if let Self::Embedded { coordinator, .. } = self {
-            coordinator.release_slot();
+        if let Self::Embedded { slots, .. } = self {
+            slots.release_slot();
         }
     }
 }
@@ -999,7 +997,7 @@ impl DsqlPermit {
         reservoir_return: tokio::sync::mpsc::UnboundedSender<
             embedded_reservoir::ReturnedConnection,
         >,
-        coordinator: Arc<dyn EmbeddedConnectionCoordinator>,
+        slots: Arc<dyn EmbeddedSlots>,
         director_in_flight: Arc<AtomicUsize>,
         in_flight_changed: Arc<Notify>,
         leak_tracker: Arc<CheckoutLeakTracker>,
@@ -1016,7 +1014,7 @@ impl DsqlPermit {
             class_guard: Some(class_guard),
             reservoir_return: PermitReturn::Embedded {
                 sender: reservoir_return,
-                coordinator,
+                slots,
             },
             live: None,
             director_in_flight,

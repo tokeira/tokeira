@@ -641,10 +641,14 @@ where
     ///
     /// The call keeps the place it took across the retry after a closing
     /// workflow aborts its update, as across an attempt's resolution loop, so
-    /// it takes at most one: v1.32.0 retries the call inside the frontend's
-    /// rate limits, which admitted it once
-    /// (`service/history/api/multioperation/api.go:125-160`;
-    /// `service/frontend/fx.go:307-308, 320 @ v1.32.0`).
+    /// it takes at most one. v1.32.0's frontend rate limits also see the call
+    /// once, but its retry runs in history with a fresh starter, whose cache
+    /// entry can be refused again (`service/frontend/fx.go:307-308`;
+    /// `service/history/api/multioperation/api.go:136-144`;
+    /// `service/history/api/startworkflow/api.go:198-201, 235-250 @ v1.32.0`).
+    /// So the limit refuses such a call less often than v1.32.0 does, within
+    /// the admission design's recorded departure on where a start is refused
+    /// (`load-driven-admission`).
     #[allow(clippy::too_many_arguments)]
     async fn execute_multi_operation_body(
         &self,

@@ -3,11 +3,20 @@
 //! Each case seeds one workflow-id state, then copies the store twice: one
 //! copy serves a runtime whose start limit refuses every start, the other a
 //! runtime with admission off. The same call goes to both.
+//!
+//! The Update-with-Start retry cases hold the call at its commits instead, so
+//! the workflow its update attached to can close before the update is
+//! accepted, which aborts the update and retries the call.
 
 use proptest::prelude::*;
+use tokeira_kernel::Kernel;
 use tokeira_storage::{InMemoryStore, WriteFence};
 
-use super::{repair_tests::signal_start, timer_deadline_tests::fixture_on, *};
+use super::{
+    repair_tests::{Point, Repo, signal_start},
+    timer_deadline_tests::fixture_on,
+    *,
+};
 use crate::{
     admission::{StartLimit, StartRefusedForLoad},
     test_clock::TestClock,
@@ -335,4 +344,185 @@ async fn terminate_existing_is_refused_before_the_running_workflow_is_terminated
     .await
     .expect("the property holds");
     assert!(refused);
+}
+
+/// A runtime with `limit` over the repair fixture's store, whose commits a
+/// case can hold, and the template its requests are built from.
+async fn held_fixture(limit: &Arc<StartLimit>) -> (Arc<Repo>, TokeiraRuntime<Repo>, StartRequest) {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let repo = Arc::new(Repo::with_inner(
+        InMemoryStore::default().with_clock(clock.clone()),
+    ));
+    let runtime = fixture_on(repo.clone(), clock.clone())
+        .await
+        .with_start_limit(Some(limit.clone()));
+    let mut template = tests::sample_start_request(None, None);
+    template.now = clock.now();
+    template.request.received_at = template.now;
+    (repo, runtime, template)
+}
+
+/// A client's Update-with-Start whose update waits to be accepted, so the
+/// close of a workflow it attached to aborts it.
+async fn update_with_start_waiting(
+    runtime: &TokeiraRuntime<Repo>,
+    request: StartRequest,
+) -> Result<MultiOperationResult> {
+    let update_request = request.request.clone();
+    runtime
+        .execute_multi_operation_refusing_new_run(
+            request,
+            tokeira_kernel::AdmittedUpdateRequest::new("update", "handler", Payloads::default()),
+            update_request,
+            Duration::minutes(1),
+            UpdateWaitPolicy::Accepted,
+            0,
+            false,
+            NewRunRefusals::default(),
+        )
+        .await
+}
+
+/// Commit `request`'s run straight to the store, as a concurrent start that
+/// wins the race against the call's own start.
+async fn commit_start(store: &InMemoryStore, request: &StartRequest) {
+    let transition = BasicKernel
+        .apply(LoadedRun::Absent, Command::Start(request.clone()))
+        .expect("start transition");
+    let committed = store
+        .commit_transition(request.run_key, transition, WriteFence::Unfenced)
+        .await
+        .expect("commit the concurrent start");
+    assert!(matches!(committed, CommitResult::Applied { .. }));
+}
+
+/// Close `run` through the runtime, which aborts the updates it has admitted
+/// and not yet accepted.
+async fn terminate(runtime: &TokeiraRuntime<Repo>, run: &StartRequest) {
+    let terminated = runtime
+        .terminate_workflow(
+            ExecutionRef {
+                namespace_id: run.namespace_id,
+                workflow_id: run.workflow_id.clone(),
+                run_id: Some(run.run_id),
+            },
+            TerminateRequest {
+                reason: "closed".into(),
+                details: None,
+                identity: "test".into(),
+                links: Vec::new(),
+                request: RequestContext {
+                    request_id: RequestId("terminate".into()),
+                    ..RequestContext::unattributed(run.now)
+                },
+                now: run.now,
+            },
+        )
+        .await
+        .expect("terminate");
+    assert!(matches!(terminated, CommitResult::Applied { .. }));
+}
+
+/// The closing workflow's abort retries the call once
+/// (`service/history/api/multioperation/api.go:125-160 @ v1.32.0`). A first
+/// attempt that attached its update under USE_EXISTING took no place, so the
+/// retry asks the limit when it is about to start a run, and its refusal
+/// writes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_retry_after_an_attach_asks_the_limit_for_its_new_run() {
+    let limit = Arc::new(StartLimit::new(true));
+    limit.refuse_every_start_for_test();
+    let (repo, runtime, template) = held_fixture(&limit).await;
+    let running = request(&template, EXISTING_REQUEST);
+    let started = runtime
+        .start_workflow(running.clone())
+        .await
+        .expect("seed start");
+    assert!(matches!(started, CommitResult::Applied { .. }));
+    let mut call = request(&template, CALL_REQUEST);
+    call.conflict_policy = WorkflowIdConflictPolicy::UseExisting;
+    call.reuse_policy = WorkflowIdReusePolicy::AllowDuplicate;
+
+    let (admitting, admit) = repo.pause(Point::Commit);
+    let (answer, ()) = tokio::join!(update_with_start_waiting(&runtime, call.clone()), async {
+        admitting
+            .await
+            .expect("the first attempt admits its update");
+        assert!(
+            runtime
+                .update_registry
+                .contains_registered_update(running.run_key, "update")
+        );
+        admit.send(()).expect("the admission is held");
+        terminate(&runtime, &running).await;
+    });
+
+    let error = answer.expect_err("the retry is refused");
+    assert!(
+        matches!(
+            error.downcast_ref::<MultiOperationError>(),
+            Some(MultiOperationError::StartRefusedForLoad(_))
+        ),
+        "{error:#}"
+    );
+    assert!(
+        !runtime
+            .update_registry
+            .contains_registered_update(running.run_key, "update")
+    );
+    assert_eq!(limit.counts_since_tick_for_test(), (0, 1));
+    assert!(matches!(
+        repo.inner.load_run(call.run_key).await.expect("load"),
+        LoadedRun::Absent
+    ));
+}
+
+/// A first attempt takes its place, loses its start to a concurrent one,
+/// attaches its update to that workflow under USE_EXISTING, and the
+/// workflow's close aborts the update. The retry starts the call's run on the
+/// place already taken: it is neither charged a second one nor refused by a
+/// limit that has none left.
+#[tokio::test(start_paused = true)]
+async fn a_retry_keeps_the_place_its_first_attempt_took() {
+    let limit = Arc::new(StartLimit::new(true));
+    let (repo, runtime, template) = held_fixture(&limit).await;
+    let rival = request(&template, EXISTING_REQUEST);
+    let mut call = request(&template, CALL_REQUEST);
+    call.conflict_policy = WorkflowIdConflictPolicy::UseExisting;
+    call.reuse_policy = WorkflowIdReusePolicy::AllowDuplicate;
+
+    let (starting, start) = repo.pause(Point::Commit);
+    let (answer, ()) = tokio::join!(update_with_start_waiting(&runtime, call.clone()), async {
+        starting.await.expect("the first attempt starts its run");
+        assert!(
+            runtime
+                .update_registry
+                .contains_registered_update(call.run_key, "update")
+        );
+        assert_eq!(limit.counts_since_tick_for_test(), (1, 0));
+        commit_start(&repo.inner, &rival).await;
+        limit.refuse_every_start_for_test();
+        let (admitting, admit) = repo.pause(Point::Commit);
+        start.send(()).expect("the start is held");
+        admitting
+            .await
+            .expect("the first attempt admits its update into the rival");
+        assert!(
+            runtime
+                .update_registry
+                .contains_registered_update(rival.run_key, "update")
+        );
+        admit.send(()).expect("the admission is held");
+        terminate(&runtime, &rival).await;
+    });
+
+    let retried = answer.expect("the retry starts the call's run");
+    assert!(retried.started);
+    assert_eq!(retried.run_id, call.run_id);
+    assert!(
+        !runtime
+            .update_registry
+            .contains_registered_update(rival.run_key, "update")
+    );
+    assert_eq!(limit.counts_since_tick_for_test(), (1, 0));
 }

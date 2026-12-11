@@ -121,7 +121,8 @@ pub(crate) const MIN_TASK_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 /// (`service/frontend/workflow_handler.go:1017,1287,5943 @ v1.31.0`), once interceptors
 /// such as namespace validation, authorization and the concurrent-poll limit have run.
 /// Callers therefore make it straight after the poll takes its place under
-/// [`LongPollGate`], before the poll records its worker, heartbeats or poller. The refusal is an error rather than [`task_poll_deadline`]'s empty answer,
+/// [`LongPollGate`], before the poll records its worker, heartbeats or poller. The
+/// refusal is an error rather than [`task_poll_deadline`]'s empty answer,
 /// so a worker whose timeout is missing or set too short hears about it.
 ///
 /// A gRPC caller sets the deadline with its call timeout, which arrives as the

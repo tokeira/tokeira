@@ -317,8 +317,12 @@ impl LongPollGate {
 
 - `LongPollConfig`, the 250 ms `acquire_timeout` and `EdgeError::LongPollAdmissionTimeout` are removed
   (Requirements 6.1, 6.2).
-- The three poll handlers call `try_acquire()` where they now await `acquire()`. One gate serves all three
-  kinds and every namespace (Requirement 6.4).
+- Each of the three poll handlers calls `try_acquire()` straight after namespace validation and
+  authorization, before its deadline and task-queue checks, where v1.32.0's limiter interceptor counts a
+  poll (`service/frontend/fx.go:294-306 @ v1.32.0`). A refused poll has recorded nothing and claimed nothing
+  (Requirement 6.3). The activity poll takes its place when it is admitted and holds it across both the
+  standalone-activity pickup and the workflow-activity wait. One gate serves all three kinds and every
+  namespace (Requirement 6.4).
 - The permit lives in the handler's future. A task, an empty response or an error ends the future, and a
   client disconnect drops it. Each of these releases the place (Requirement 6.5).
 - `EdgeError::TooManyLongPolls` keeps its message and maps to

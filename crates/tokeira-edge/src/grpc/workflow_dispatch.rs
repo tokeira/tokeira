@@ -1304,7 +1304,10 @@ mod tests {
                 "response",
                 "Response",
                 UpdateResponse {
-                    meta: None,
+                    meta: Some(tokeira_proto::public::temporal::api::update::v1::Meta {
+                        update_id: "owner-update".into(),
+                        identity: String::new(),
+                    }),
                     outcome: Some(Outcome {
                         value: Some(outcome::Value::Success(Default::default())),
                     }),

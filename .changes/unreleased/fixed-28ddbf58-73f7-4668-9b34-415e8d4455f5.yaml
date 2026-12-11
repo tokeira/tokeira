@@ -1,0 +1,5 @@
+kind: fixed
+body: An update acceptance without a request, on a run at its total update limit, answers the limit's error before not-found.
+time: 2026-12-10T12:00:00+00:00
+custom:
+    Slice: 28ddbf58-73f7-4668-9b34-415e8d4455f5

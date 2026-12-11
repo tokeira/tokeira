@@ -36,11 +36,6 @@ use tonic::Status;
 /// ten entries (`service/worker/scheduler/workflow.go:1151-1161 @ v1.31.0`).
 const SCHEDULE_LIST_SPEC_FIELD_LIMIT: usize = 10;
 
-/// Temporal reserves this queue for its per-namespace system worker and
-/// rejects a user Schedule action targeting it
-/// (`common/primitives/task_queues.go:24-44 @ v1.31.0`).
-const PER_NS_WORKER_TASK_QUEUE: &str = "temporal-sys-per-ns-tq";
-
 pub fn create_schedule_request_to_edge(
     request: workflowservice::CreateScheduleRequest,
     namespace_id: NamespaceId,
@@ -385,7 +380,11 @@ pub fn schedule_action_to_domain(
     let task_queue = start
         .task_queue
         .ok_or_else(|| Status::invalid_argument("task_queue is required"))?;
-    if task_queue.name == PER_NS_WORKER_TASK_QUEUE {
+    // Temporal reserves these queues for its per-namespace system workers and
+    // rejects a user Schedule action targeting one
+    // (`service/frontend/workflow_handler.go:3950`;
+    // `common/primitives/task_queues.go:45-49, 57-72 @ v1.32.0`).
+    if tokeira_kernel::is_internal_per_ns_task_queue(&task_queue.name) {
         return Err(Status::invalid_argument(format!(
             "cannot use internal per-namespace task queue:{}",
             task_queue.name
@@ -899,6 +898,40 @@ mod tests {
             }),
             action: Some(minimal_action()),
             ..Default::default()
+        }
+    }
+
+    // A schedule's action may not start a workflow on a queue reserved for a
+    // per-namespace system worker (`service/frontend/workflow_handler.go:3950`;
+    // `common/primitives/task_queues.go:45-49, 57-72 @ v1.32.0`).
+    #[test]
+    fn an_action_on_a_reserved_per_namespace_queue_is_refused() {
+        let action_on = |queue: &str| {
+            let mut action = minimal_action();
+            let Some(schedule_action::Action::StartWorkflow(start)) = &mut action.action else {
+                panic!("the minimal action starts a workflow");
+            };
+            start.task_queue = Some(taskqueue::TaskQueue {
+                name: queue.to_string(),
+                ..Default::default()
+            });
+            action
+        };
+        for queue in [
+            "temporal-sys-per-ns-tq",
+            "temporal-sys-per-ns-anything",
+            "temporal-sys-worker-controller-per-ns-tq",
+        ] {
+            let error = schedule_action_to_domain(action_on(queue))
+                .expect_err("a reserved queue is refused");
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert_eq!(
+                error.message(),
+                format!("cannot use internal per-namespace task queue:{queue}")
+            );
+        }
+        for queue in ["temporal-sys-per-ns", "temporal-sys-worker-controller"] {
+            schedule_action_to_domain(action_on(queue)).expect("an ordinary queue is accepted");
         }
     }
 

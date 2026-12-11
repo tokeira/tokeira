@@ -505,16 +505,22 @@ pub enum StartWorkflowResult {
         /// Chain head of the resolved run, retained across every successor.
         first_execution_run_id: RunId,
     },
-    /// A retried start whose RequestId already authored the open incumbent's
-    /// `WorkflowExecutionStarted` is deduped to that run. v1.31.0 returns this as
-    /// `Started: true` with the incumbent's status (startworkflow/api.go:332-336,
-    /// respondToRetriedRequest). No new run is created.
+    /// A start whose request ID the workflow's current run already records,
+    /// open or closed, is answered from that run and starts nothing
+    /// (`service/history/api/startworkflow/api.go:338-359 @ v1.32.0`).
     Deduped {
         run_key: RunKey,
         run_id: RunId,
         /// Chain head of the resolved run, retained across every successor.
         first_execution_run_id: RunId,
         execution_status: ExecutionStatus,
+        /// Whether the request ID authored the run's
+        /// `WorkflowExecutionStarted` event. Such a call is a retry of the
+        /// start and is answered as started. An ID the run records against
+        /// another event, one that an earlier start attached to it or an
+        /// update's, is answered as not started, with a link to the request
+        /// ID in place of the start event's.
+        started_by_request: bool,
         /// Still-live first WFT reconstructed for an eager request-id retry.
         eager_workflow_task: Option<StartedWorkflowTask>,
     },
@@ -720,16 +726,20 @@ enum ConflictResolution {
         start_request_id: String,
         reason: StartRejectReason,
     },
-    /// The incoming RequestId already authored the open incumbent's
-    /// `WorkflowExecutionStarted`: this is a retry of the original start and is
-    /// deduped to the incumbent before any conflict policy applies (v1.31.0
-    /// handleConflict, startworkflow/api.go:329-338).
+    /// The current run, open or closed, records the incoming request ID: the
+    /// start is deduplicated against that run before any conflict or reuse
+    /// policy applies (`handleConflict`,
+    /// `service/history/api/startworkflow/api.go:338-359 @ v1.32.0`).
     DedupRetried {
         run_key: RunKey,
         run_id: RunId,
         /// Chain head of the resolved run, retained across every successor.
         first_execution_run_id: RunId,
         execution_status: ExecutionStatus,
+        /// Whether the ID authored the run's start event, which makes the call
+        /// a retry of that start; otherwise the run records it against
+        /// another event.
+        started_by_request: bool,
     },
 }
 

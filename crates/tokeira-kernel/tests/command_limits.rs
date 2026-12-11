@@ -18,6 +18,7 @@ use tokeira_kernel::{
     WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest,
     WorkflowTaskCompletionLimits, WorkflowTaskFailedCause, WorkflowTaskFailedRequest,
     event::HistoryEventKind,
+    is_internal_per_ns_task_queue,
     kernel::Kernel,
     payload_size::{
         memo_encoded_len, merged_memo_encoded_len, merged_search_attribute_sizes,
@@ -798,6 +799,117 @@ fn pending_nexus_operation(index: usize) -> PendingNexusOperation {
         operation_token: String::new(),
         input: Default::default(),
         cancellation: None,
+    }
+}
+
+// A child workflow or continue-as-new from a run on an ordinary queue that
+// names a queue reserved for a per-namespace system worker fails the task: any
+// name beginning `temporal-sys-per-ns-`, and
+// `temporal-sys-worker-controller-per-ns-tq`
+// (common/primitives/task_queues.go:45-49, 57-72;
+// service/history/api/command_attr_validator.go:418-421, 543-546 @ v1.32.0).
+#[test]
+fn a_child_or_continue_as_new_on_a_reserved_per_namespace_queue_fails_the_task() {
+    let state = started(open_state());
+    let child_on = |queue: &str| {
+        let mut command = start_child(1);
+        if let WorkflowCommand::StartChildWorkflow { task_queue, .. } = &mut command {
+            *task_queue = TaskQueueName(queue.into());
+        }
+        command
+    };
+    let continue_on = |queue: &str| {
+        let mut command = continue_as_new();
+        if let WorkflowCommand::ContinueAsNew { task_queue, .. } = &mut command {
+            *task_queue = TaskQueueName(queue.into());
+        }
+        command
+    };
+    for queue in [
+        "temporal-sys-per-ns-tq",
+        "temporal-sys-per-ns-",
+        "temporal-sys-per-ns-anything",
+        "temporal-sys-worker-controller-per-ns-tq",
+    ] {
+        assert!(is_internal_per_ns_task_queue(queue), "{queue}");
+        assert_eq!(
+            apply(&state, vec![child_on(queue)], Vec::new()).unwrap_err(),
+            Reject::InvalidCommandAttributes {
+                cause: WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
+                message: Some(format!(
+                    "invalid TaskQueue on StartChildWorkflowExecutionCommand: cannot use \
+                     internal per-namespace task queue:{queue} (in parent component task \
+                     queue: queue). WorkflowId=child-1 WorkflowType=child-type \
+                     Namespace=default TaskQueue=name:\"{queue}\" kind:TASK_QUEUE_KIND_NORMAL"
+                )),
+            },
+            "{queue}"
+        );
+        assert_eq!(
+            apply(&state, vec![continue_on(queue)], Vec::new()).unwrap_err(),
+            Reject::InvalidCommandAttributes {
+                cause: WorkflowTaskFailedCause::BadContinueAsNewAttributes,
+                message: Some(format!(
+                    "error validating ContinueAsNewWorkflowExecutionCommand TaskQueue: cannot \
+                     use internal per-namespace task queue:{queue} (in parent component task \
+                     queue: queue). WorkflowType=wf TaskQueue=name:\"{queue}\" \
+                     kind:TASK_QUEUE_KIND_NORMAL"
+                )),
+            },
+            "{queue}"
+        );
+    }
+    // Names that only resemble the reserved ones are ordinary queues.
+    for queue in [
+        "temporal-sys-per-ns",
+        "Temporal-Sys-Per-Ns-tq",
+        "x-temporal-sys-per-ns-tq",
+        "temporal-sys-worker-controller-per-ns-tq-2",
+        "temporal-sys-worker-controller",
+    ] {
+        assert!(!is_internal_per_ns_task_queue(queue), "{queue}");
+        assert!(
+            apply(&state, vec![child_on(queue)], Vec::new()).is_ok(),
+            "{queue}"
+        );
+        assert!(
+            apply(&state, vec![continue_on(queue)], Vec::new()).is_ok(),
+            "{queue}"
+        );
+    }
+}
+
+// A run whose own queue is reserved may continue, and start a child, on a
+// reserved queue: the one it inherits when the command names none, or another
+// reserved name (common/primitives/task_queues.go:57-72 @ v1.32.0).
+#[test]
+fn a_run_on_a_reserved_queue_may_continue_and_start_a_child_on_one() {
+    for own in [
+        "temporal-sys-per-ns-tq",
+        "temporal-sys-per-ns-anything",
+        "temporal-sys-worker-controller-per-ns-tq",
+    ] {
+        let mut state = open_state();
+        state.task_queue = TaskQueueName(own.into());
+        let state = started(state);
+        for target in ["", own, "temporal-sys-per-ns-other"] {
+            let mut child = start_child(1);
+            if let WorkflowCommand::StartChildWorkflow { task_queue, .. } = &mut child {
+                *task_queue = TaskQueueName(target.into());
+            }
+            assert!(
+                apply(&state, vec![child], Vec::new()).is_ok(),
+                "child from {own} onto {target:?}"
+            );
+            let mut successor = continue_as_new();
+            if let WorkflowCommand::ContinueAsNew { task_queue, .. } = &mut successor {
+                *task_queue = TaskQueueName(target.into());
+            }
+            assert!(
+                apply(&state, vec![successor], Vec::new()).is_ok(),
+                "continue-as-new from {own} onto {target:?}"
+            );
+        }
     }
 }
 

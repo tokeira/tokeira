@@ -931,7 +931,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
     /// The classification preserves only the outer failure's retry fields,
     /// including its requested delay (service/history/workflow/retry.go:56-68,115-151 @ v1.31.0).
     /// `last_heartbeat_details` is the progress reported with the failure,
-    /// which a retry records as a heartbeat; the by-id path passes `None`.
+    /// which a retry records as a heartbeat.
     async fn fail_activity_task(
         &self,
         token: ActivityTaskToken,
@@ -977,12 +977,16 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         Err(ActivityTokenResolutionError::RunNotFound { run_key }.into())
     }
 
+    /// `last_heartbeat_details` is recorded as [`Self::fail_activity_task`]
+    /// records it (`service/frontend/workflow_handler.go:2028-2033 @ v1.32.0`).
+    #[allow(clippy::too_many_arguments)]
     async fn fail_activity_task_by_id(
         &self,
         run_key: RunKey,
         activity_id: &str,
         failure: Payload,
         failure_classification: tokeira_runtime::retry::ActivityFailure,
+        last_heartbeat_details: Option<Payloads>,
         identity: Option<tokeira_types::WorkerIdentity>,
         request: RequestContext,
     ) -> Result<()> {
@@ -990,6 +994,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
             activity_id,
             failure,
             failure_classification,
+            last_heartbeat_details,
             identity,
             request,
         );
@@ -2908,14 +2913,16 @@ impl WorkflowService {
 
                 // Answer empty at once when the caller's deadline leaves no more than the
                 // tail room, before the poll registers anywhere; otherwise wait until a
-                // second before that deadline, capped at the minute. v1.31.0's frontend
-                // checks here (`contextNearDeadline`, `service/frontend/workflow_handler.go:
-                // 5989 @ v1.31.0`) and matching buffers the Nexus wait like every task
-                // poll's (`pollTask`, `service/matching/matching_engine.go:2833 @ v1.31.0`).
+                // second before that deadline, capped at the minute less this poll's
+                // jitter. v1.31.0's frontend checks here (`contextNearDeadline`,
+                // `service/frontend/workflow_handler.go:5989 @ v1.31.0`) and matching
+                // jitters and buffers the Nexus wait like every task poll's (`pollTask`,
+                // `service/matching/matching_engine.go:2755, 3036-3050 @ v1.32.0`).
                 let Some(poll_deadline) = crate::long_poll::task_poll_deadline(
                     req.caller_deadline,
                     tokio::time::Instant::now(),
-                    crate::long_poll::TASK_POLL_TIMEOUT,
+                    self.long_polls
+                        .task_poll_timeout(crate::long_poll::TASK_POLL_TIMEOUT),
                 ) else {
                     return Ok(None);
                 };
@@ -4492,6 +4499,12 @@ impl WorkflowService {
         self.broker.clone()
     }
 
+    /// The task-poll gate, for a handler that builds a poll's deadline before it calls
+    /// into this service and so draws that poll's jitter itself.
+    pub(crate) fn long_polls(&self) -> &LongPollGate {
+        &self.long_polls
+    }
+
     /// Cancel and suppress a worker's task-queue polls when the release-pinned
     /// shutdown policy is enabled, and eagerly remove its Describe poller row.
     pub async fn cancel_outstanding_worker_polls(
@@ -4942,13 +4955,18 @@ impl WorkflowService {
                         run_id,
                         first_execution_run_id,
                         execution_status,
+                        started_by_request,
                         eager_workflow_task,
                     } => {
-                        // A retried start whose RequestId already authored this run's
-                        // WorkflowExecutionStarted: v1.31.0 respondToRetriedRequest returns the
-                        // existing run with Started=true and the incumbent's Status
-                        // (startworkflow/api.go:332-336, 563/567). The EventRef self-link to
-                        // event 1 is synthesised by the proto layer from run_id.
+                        // A retried start whose request ID authored this run's
+                        // WorkflowExecutionStarted gets the existing run with
+                        // Started=true and the run's status; the EventRef
+                        // self-link to event 1 is synthesised by the proto layer
+                        // from run_id. A request ID the run records against
+                        // another event, one an earlier start attached or an
+                        // update's, gets Started=false, the run's status and a
+                        // RequestIdRef link to that ID
+                        // (startworkflow/api.go:338-359, 877-885 @ v1.32.0).
                         let eager_workflow_task = match eager_workflow_task {
                             Some(started) => Some(
                                 from_internal::poll_response(
@@ -4967,9 +4985,10 @@ impl WorkflowService {
                             first_execution_run_id,
                             transition_seq: 0,
                             last_event_id: 0,
-                            started: true,
+                            started: started_by_request,
                             status: execution_status,
-                            attached_request_id: None,
+                            attached_request_id: (!started_by_request)
+                                .then(|| internal.request.request_id.0.clone()),
                             eager_workflow_task,
                         })
                     }
@@ -5215,11 +5234,12 @@ impl WorkflowService {
                 // tail room: an empty response is a success the SDK re-polls at once, a
                 // deadline error one it backs off from. v1.31.0 checks after admission and
                 // before registering the poller (`service/frontend/workflow_handler.go`,
-                // `contextNearDeadline` @ v1.31.0).
+                // `contextNearDeadline` @ v1.31.0). The wait cap takes this poll's jitter
+                // (`pollTask`, `service/matching/matching_engine.go:3036-3050 @ v1.32.0`).
                 let Some(poll_deadline) = crate::long_poll::task_poll_deadline(
                     req.caller_deadline,
                     tokio::time::Instant::now(),
-                    req.timeout,
+                    self.long_polls.task_poll_timeout(req.timeout),
                 ) else {
                     return Ok(None);
                 };
@@ -7678,12 +7698,14 @@ impl WorkflowService {
                 // tail room: an empty response is a success the SDK re-polls at once, a
                 // deadline error one it backs off from. v1.31.0 checks after admission and
                 // before registering the poller (`service/frontend/workflow_handler.go`,
-                // `contextNearDeadline` @ v1.31.0).
+                // `contextNearDeadline` @ v1.31.0). A caller that built the deadline
+                // already drew this poll's jitter; otherwise it is drawn here (`pollTask`,
+                // `service/matching/matching_engine.go:3036-3050 @ v1.32.0`).
                 let Some(deadline) = poll_deadline.or_else(|| {
                     crate::long_poll::task_poll_deadline(
                         req.caller_deadline,
                         tokio::time::Instant::now(),
-                        req.timeout,
+                        self.long_polls.task_poll_timeout(req.timeout),
                     )
                 }) else {
                     return Ok(ActivityPollResult::Workflow(None));
@@ -8332,6 +8354,7 @@ impl WorkflowService {
                         &req.activity_id,
                         req.failure,
                         req.failure_classification,
+                        req.last_heartbeat_details,
                         worker_identity_from_request(req.identity),
                         request,
                     )
@@ -12918,12 +12941,14 @@ mod tests {
     /// its history handlers return before resolving the activity id: for a pending activity the
     /// closed run keeps, and for one it never had.
     #[tokio::test]
-    async fn failed_by_id_drops_the_heartbeat_details_it_carries() -> Result<()> {
-        // v1.31.0's frontend builds the history request for
-        // RespondActivityTaskFailedById without `last_heartbeat_details`
-        // (frontend/workflow_handler.go:1965-1969), so the retry keeps the
-        // progress the last heartbeat recorded (activity-heartbeat-time,
-        // Requirement 4.4).
+    async fn failed_by_id_records_the_heartbeat_details_it_carries() -> Result<()> {
+        // v1.32.0's frontend forwards `last_heartbeat_details` on
+        // RespondActivityTaskFailedById
+        // (`service/frontend/workflow_handler.go:2028-2033 @ v1.32.0`) and history
+        // saves it as the activity's progress
+        // (`service/history/api/respondactivitytaskfailed/api.go:87-95 @ v1.32.0`),
+        // so the retry carries the progress reported with the failure, not the
+        // last heartbeat's.
         let (service, runtime, namespace_id, workflow_id, run_id) = update_test_service().await?;
         let payload = |data: &[u8]| Payload {
             metadata: Default::default(),
@@ -13029,7 +13054,7 @@ mod tests {
         let heartbeated = heartbeated.activities["activity-1"].clone();
         assert!(heartbeated.last_heartbeat_at.is_some());
 
-        // The proto request carries details; its translation drops them.
+        // The proto request carries details; its translation keeps them.
         let request = crate::grpc::translate::respond_activity_failed_by_id_to_edge(
             tokeira_proto::workflowservice::RespondActivityTaskFailedByIdRequest {
                 namespace: "default".to_string(),
@@ -13060,8 +13085,15 @@ mod tests {
         };
         let retried = &after.activities["activity-1"];
         assert_eq!(retried.attempt, 2);
-        assert_eq!(retried.heartbeat_details, heartbeated.heartbeat_details);
-        assert_eq!(retried.last_heartbeat_at, heartbeated.last_heartbeat_at);
+        assert_eq!(
+            heartbeated.heartbeat_details,
+            Some(Payloads(vec![payload(b"heartbeat")]))
+        );
+        assert_eq!(
+            retried.heartbeat_details,
+            Some(Payloads(vec![payload(b"reported-with-failure")]))
+        );
+        assert!(retried.last_heartbeat_at >= heartbeated.last_heartbeat_at);
         Ok(())
     }
 
@@ -13179,6 +13211,7 @@ mod tests {
                             activity_id: activity_id.to_string(),
                             failure: payload(b"failure"),
                             failure_classification: tokeira_runtime::retry::ActivityFailure::Other,
+                            last_heartbeat_details: None,
                             identity: "worker-b".to_string(),
                         },
                     )
@@ -13303,6 +13336,7 @@ mod tests {
                     activity_id: "activity-1".to_string(),
                     failure: payload(b"failure"),
                     failure_classification: classification,
+                    last_heartbeat_details: None,
                     identity: "worker-b".to_string(),
                 },
             )
@@ -14002,6 +14036,50 @@ mod tests {
             message,
             "cannot attach more than 1 callbacks to a workflow (1 callbacks already attached)"
         );
+        Ok(())
+    }
+
+    /// A start that reuses a request ID an earlier start attached to the
+    /// running workflow is answered from that run: not started, the run's
+    /// status, and the request ID for the response's link, whatever the
+    /// conflict policy
+    /// (`service/history/api/startworkflow/api.go:338-359, 877-885 @ v1.32.0`).
+    #[tokio::test]
+    async fn start_reusing_an_attached_request_id_is_answered_from_the_run() -> Result<()> {
+        let (service, _runtime, _namespace_id, workflow_id, existing_run_id) =
+            update_test_service().await?;
+        let mut attach = start_request_for(
+            &workflow_id,
+            tokeira_kernel::WorkflowIdConflictPolicy::UseExisting,
+            "attached-request",
+        );
+        attach.on_conflict_options = Some(crate::translate::OnConflictOptions {
+            attach_request_id: true,
+            attach_completion_callbacks: false,
+            attach_links: false,
+        });
+        service
+            .start_workflow_execution(&HeaderMap::new(), attach)
+            .await?;
+
+        let response = service
+            .start_workflow_execution(
+                &HeaderMap::new(),
+                start_request_for(
+                    &workflow_id,
+                    tokeira_kernel::WorkflowIdConflictPolicy::Fail,
+                    "attached-request",
+                ),
+            )
+            .await?;
+        assert_eq!(response.run_id, existing_run_id);
+        assert!(!response.started);
+        assert_eq!(response.status, tokeira_types::ExecutionStatus::Running);
+        assert_eq!(
+            response.attached_request_id.as_deref(),
+            Some("attached-request")
+        );
+        assert!(response.eager_workflow_task.is_none());
         Ok(())
     }
 

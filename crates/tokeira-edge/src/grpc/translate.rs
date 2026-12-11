@@ -595,10 +595,13 @@ fn collect_admission_links(
 }
 
 fn validate_links(links: &[proto_common::Link]) -> Result<(), ProtoConversionError> {
-    // Mirror `WorkflowHandler.validateLinks` (`service/frontend/workflow_handler.go:6260 @ v1.31.0`):
-    // bound the combined link set by count and per-link serialized size, admit
-    // only WorkflowEvent and BatchJob variants, and require their identity
-    // fields. Messages match v1.31.0 verbatim (the corpus asserts on err text).
+    // Mirror `links.Validate` (`common/links/validator.go:14-65 @ v1.32.0`), which
+    // Start, signal-with-start, Signal, RequestCancel and Terminate all call
+    // (`service/frontend/workflow_handler.go:695, 2250, 2295, 2359, 2454 @ v1.32.0`):
+    // bound the link set by count and per-link serialized size, admit the
+    // WorkflowEvent, BatchJob, NexusOperation and Activity variants, and require
+    // their identity fields. Messages match v1.32.0 verbatim (the corpus asserts
+    // on err text).
     if links.len() > MAX_LINKS_PER_REQUEST {
         return Err(ProtoConversionError::InvalidArgument(format!(
             "cannot attach more than {MAX_LINKS_PER_REQUEST} links per request, got {}",
@@ -649,9 +652,44 @@ fn validate_links(links: &[proto_common::Link]) -> Result<(), ProtoConversionErr
                     ));
                 }
             }
-            // v1.31.0 admits only WorkflowEvent and BatchJob on these paths;
-            // Activity / NexusOperation / unset variants are rejected.
-            _ => {
+            Some(proto_common::link::Variant::NexusOperation(operation)) => {
+                if operation.namespace.is_empty() {
+                    return Err(ProtoConversionError::InvalidArgument(
+                        "nexus operation link must not have an empty namespace field".to_string(),
+                    ));
+                }
+                if operation.operation_id.is_empty() {
+                    return Err(ProtoConversionError::InvalidArgument(
+                        "nexus operation link must not have an empty operation ID field"
+                            .to_string(),
+                    ));
+                }
+                if operation.run_id.is_empty() {
+                    return Err(ProtoConversionError::InvalidArgument(
+                        "nexus operation link must not have an empty run ID field".to_string(),
+                    ));
+                }
+            }
+            Some(proto_common::link::Variant::Activity(activity)) => {
+                if activity.namespace.is_empty() {
+                    return Err(ProtoConversionError::InvalidArgument(
+                        "activity link must not have an empty namespace field".to_string(),
+                    ));
+                }
+                if activity.activity_id.is_empty() {
+                    return Err(ProtoConversionError::InvalidArgument(
+                        "activity link must not have an empty activity ID field".to_string(),
+                    ));
+                }
+                if activity.run_id.is_empty() {
+                    return Err(ProtoConversionError::InvalidArgument(
+                        "activity link must not have an empty run ID field".to_string(),
+                    ));
+                }
+            }
+            // v1.32.0 admits no other variant on these paths: a Workflow link and
+            // a link without a variant are refused (`validator.go:60-61 @ v1.32.0`).
+            Some(proto_common::link::Variant::Workflow(_)) | None => {
                 return Err(ProtoConversionError::InvalidArgument(
                     "unsupported link variant".to_string(),
                 ));
@@ -1772,17 +1810,16 @@ pub fn wft_failed_cause_from_proto(value: i32) -> tokeira_kernel::WorkflowTaskFa
     }
 }
 
-/// The engine's reserved internal per-namespace worker task queue
-/// (`primitives.PerNSWorkerTaskQueue @ v1.31.0 common/primitives/task_queues.go:12`).
-const PER_NS_WORKER_TASK_QUEUE: &str = "temporal-sys-per-ns-tq";
-
-/// Reject a user-issued Start / SignalWithStart targeting the reserved internal
-/// per-namespace worker task queue. Mirrors `CheckInternalPerNsTaskQueueAllowed`
-/// (task_queues.go:24-43 @ v1.31.0): with no internal parent component, scheduling
-/// onto the per-ns task queue is illegal and surfaces as InvalidArgument with the
-/// verbatim message the SDK conformance suite asserts on.
+/// Reject a user-issued Start / SignalWithStart targeting a task queue reserved
+/// for a per-namespace system worker: a name beginning `temporal-sys-per-ns-`,
+/// or `temporal-sys-worker-controller-per-ns-tq`
+/// ([`tokeira_kernel::is_internal_per_ns_task_queue`]). Mirrors
+/// `CheckInternalPerNsTaskQueueAllowed`
+/// (common/primitives/task_queues.go:57-72 @ v1.32.0): with no internal parent
+/// component, scheduling onto such a queue is illegal and surfaces as
+/// InvalidArgument with the verbatim message the SDK conformance suite asserts on.
 fn reject_internal_per_ns_task_queue(task_queue: &str) -> Result<(), ProtoConversionError> {
-    if task_queue == PER_NS_WORKER_TASK_QUEUE {
+    if tokeira_kernel::is_internal_per_ns_task_queue(task_queue) {
         return Err(ProtoConversionError::InvalidArgument(format!(
             "cannot use internal per-namespace task queue:{task_queue}"
         )));
@@ -2817,17 +2854,67 @@ fn exceeds_id_length_limit(value: &str) -> bool {
     value.len() > MAX_ID_LENGTH_LIMIT
 }
 
-/// A start's workflow ID: set, and within the ID length limit
-/// (`validateWorkflowID`, service/frontend/workflow_handler.go:6687-6697;
-/// errors.go:13,35 @ v1.31.0).
+/// A start's workflow ID: set, and within the ID length limit. An over-long ID
+/// is refused with its length and the limit, for example
+/// `WorkflowId exceeds maximum allowed length (1001/1000)`
+/// (`ValidateWorkflowID`, `chasm/lib/workflow/validator.go:51-61 @ v1.32.0`).
+/// Start, update-with-start's start and signal-with-start all make this check
+/// (`service/frontend/workflow_handler.go:620`;
+/// `chasm/lib/workflow/validator.go:153 @ v1.32.0`).
 fn validate_workflow_id(workflow_id: &str) -> Result<(), ProtoConversionError> {
     if workflow_id.is_empty() {
         return Err(invalid_argument("WorkflowId is not set on request."));
     }
     if exceeds_id_length_limit(workflow_id) {
-        return Err(invalid_argument("WorkflowId length exceeds limit."));
+        return Err(exceeds_maximum_allowed_length("WorkflowId", workflow_id));
     }
     Ok(())
+}
+
+/// The refusal of an over-long `value`, in the form v1.32.0's request validator
+/// uses: what is too long, then its length in bytes and the limit
+/// (`chasm/lib/workflow/validator.go:58, 162, 170, 182 @ v1.32.0`).
+fn exceeds_maximum_allowed_length(what: &str, value: &str) -> ProtoConversionError {
+    ProtoConversionError::InvalidArgument(format!(
+        "{what} exceeds maximum allowed length ({}/{MAX_ID_LENGTH_LIMIT})",
+        value.len()
+    ))
+}
+
+/// Signal-with-start's signal name, workflow type and request ID, in that
+/// order with the task queue between the last two, each with the text
+/// v1.32.0's `ValidateSignalWithStartRequest` gives it
+/// (`chasm/lib/workflow/validator.go:157-183 @ v1.32.0`). Signal and Start word
+/// the same faults differently ([`validate_signal_name`],
+/// [`validate_workflow_type`], [`validate_request_id_length`]), so
+/// signal-with-start has its own checks.
+fn validate_signal_with_start_names<'a>(
+    signal_name: &str,
+    workflow_type: Option<&proto_common::WorkflowType>,
+    task_queue: Option<&'a taskqueue_proto::TaskQueue>,
+    request_id: &str,
+) -> Result<&'a taskqueue_proto::TaskQueue, ProtoConversionError> {
+    if signal_name.is_empty() {
+        return Err(invalid_argument("signal not set"));
+    }
+    if exceeds_id_length_limit(signal_name) {
+        return Err(exceeds_maximum_allowed_length("signal name", signal_name));
+    }
+    let workflow_type = workflow_type.map_or("", |workflow_type| workflow_type.name.as_str());
+    if workflow_type.is_empty() {
+        return Err(invalid_argument("workflow type not set"));
+    }
+    if exceeds_id_length_limit(workflow_type) {
+        return Err(exceeds_maximum_allowed_length(
+            "workflow type name",
+            workflow_type,
+        ));
+    }
+    let task_queue = validate_user_task_queue(task_queue)?;
+    if exceeds_id_length_limit(request_id) {
+        return Err(exceeds_maximum_allowed_length("Request ID", request_id));
+    }
+    Ok(task_queue)
 }
 
 /// The execution a call names: present, with a workflow ID, and with a run ID
@@ -3778,6 +3865,10 @@ fn resolve_protocol_message_body(
             .map_err(|_| ProtoConversionError::MissingField("update.v1.Response decode failed"))?;
             // The completed event records the response's own meta, so the
             // identity is the worker's (`update/update.go:775-785 @ v1.32.0`).
+            // The kernel checks that the response names the update, so the
+            // meta's own update ID travels with it; no `meta` is `None`
+            // (`validateResponseMsg`, `update/validation.go:80-88 @ v1.32.0`).
+            let meta_update_id = response.meta.as_ref().map(|meta| meta.update_id.clone());
             let identity = response.meta.map(|meta| meta.identity).unwrap_or_default();
             match response.outcome.and_then(|o| o.value) {
                 Some(
@@ -3789,6 +3880,7 @@ fn resolve_protocol_message_body(
                     result: payloads_to_domain(&payloads),
                     failure: None,
                     identity,
+                    meta_update_id,
                 }),
                 Some(
                     tokeira_proto::public::temporal::api::update::v1::outcome::Value::Failure(
@@ -3799,6 +3891,7 @@ fn resolve_protocol_message_body(
                     result: Payloads::default(),
                     failure: Some(failure_to_payload(&failure)),
                     identity,
+                    meta_update_id,
                 }),
                 None => Err(ProtoConversionError::MissingField(
                     "update.v1.Response missing outcome",
@@ -5762,11 +5855,18 @@ pub fn reset_response_to_proto(
 pub fn signal_with_start_request_to_edge(
     mut req: workflowservice::SignalWithStartWorkflowExecutionRequest,
 ) -> Result<EdgeSignalWithStartWorkflowExecutionRequest, ProtoConversionError> {
+    // The cron schedule is the call's first check, before the workflow ID
+    // (`service/frontend/workflow_handler.go:2345 @ v1.32.0`); the request
+    // validator's checks follow in its order
+    // (`chasm/lib/workflow/validator.go:148-221 @ v1.32.0`).
+    validate_client_cron_schedule(non_empty(req.cron_schedule.clone()).as_deref())?;
     validate_workflow_id(&req.workflow_id)?;
-    validate_signal_name(&req.signal_name)?;
-    validate_workflow_type(req.workflow_type.as_ref())?;
-    let task_queue = validate_user_task_queue(req.task_queue.as_ref())?;
-    validate_request_id_length(&req.request_id)?;
+    let task_queue = validate_signal_with_start_names(
+        &req.signal_name,
+        req.workflow_type.as_ref(),
+        req.task_queue.as_ref(),
+        &req.request_id,
+    )?;
     validate_start_timeouts(
         req.workflow_execution_timeout.as_ref(),
         req.workflow_run_timeout.as_ref(),
@@ -5808,7 +5908,6 @@ pub fn signal_with_start_request_to_edge(
     );
 
     let cron_schedule = non_empty(std::mem::take(&mut req.cron_schedule));
-    validate_client_cron_schedule(cron_schedule.as_deref())?;
     // v1.31.0 checks the search attributes here. What follows them is checked
     // now, and its first fault waits behind theirs.
     let after_search_attributes = (|| {
@@ -7569,6 +7668,10 @@ pub fn respond_activity_failed_by_id_to_edge(
         activity_id: req.activity_id,
         failure,
         failure_classification,
+        // v1.32.0's frontend forwards the worker's progress on the call by ID
+        // as on the call by task token
+        // (`service/frontend/workflow_handler.go:2028-2033 @ v1.32.0`).
+        last_heartbeat_details: req.last_heartbeat_details.as_ref().map(payloads_to_domain),
         identity: req.identity,
     })
 }
@@ -9595,17 +9698,25 @@ mod tests {
             "batch job link must not have an empty job ID"
         );
 
-        // Activity links are an unsupported variant on the start path (v1.31.0
-        // admits only WorkflowEvent and BatchJob).
-        let mut req = minimal_start_proto();
-        req.links = vec![proto_common::Link {
-            variant: Some(proto_common::link::Variant::Activity(
-                proto_common::link::Activity::default(),
+        // A Workflow link and a link without a variant are the unsupported
+        // variants (`common/links/validator.go:60-61 @ v1.32.0`).
+        for variant in [
+            Some(proto_common::link::Variant::Workflow(
+                proto_common::link::Workflow {
+                    namespace: "ns".to_string(),
+                    workflow_id: "wid".to_string(),
+                    run_id: "rid".to_string(),
+                    ..Default::default()
+                },
             )),
-            ..Default::default()
-        }];
-        let status = proto_conversion_status(start_request_to_edge(req).unwrap_err());
-        assert_eq!(status.message(), "unsupported link variant");
+            None,
+        ] {
+            let mut req = minimal_start_proto();
+            req.links = vec![proto_common::Link { variant }];
+            let status = proto_conversion_status(start_request_to_edge(req).unwrap_err());
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert_eq!(status.message(), "unsupported link variant");
+        }
 
         // An event ref that names an id but not a type is rejected.
         let mut req = minimal_start_proto();
@@ -9633,16 +9744,211 @@ mod tests {
         );
     }
 
+    fn nexus_operation_link(
+        namespace: &str,
+        operation_id: &str,
+        run_id: &str,
+    ) -> proto_common::Link {
+        proto_common::Link {
+            variant: Some(proto_common::link::Variant::NexusOperation(
+                proto_common::link::NexusOperation {
+                    namespace: namespace.to_string(),
+                    operation_id: operation_id.to_string(),
+                    run_id: run_id.to_string(),
+                },
+            )),
+        }
+    }
+
+    fn activity_link(namespace: &str, activity_id: &str, run_id: &str) -> proto_common::Link {
+        proto_common::Link {
+            variant: Some(proto_common::link::Variant::Activity(
+                proto_common::link::Activity {
+                    namespace: namespace.to_string(),
+                    activity_id: activity_id.to_string(),
+                    run_id: run_id.to_string(),
+                },
+            )),
+        }
+    }
+
+    /// The five requests that carry links, each with `links` and nothing else
+    /// that could be refused, translated to its first refusal.
+    fn link_refusals(links: &[proto_common::Link]) -> Vec<(&'static str, Option<String>)> {
+        let execution = || {
+            Some(tokeira_proto::common::WorkflowExecution {
+                workflow_id: "wid".to_string(),
+                run_id: String::new(),
+            })
+        };
+        let refusal = |error: Option<ProtoConversionError>| {
+            error.map(|error| {
+                let status = proto_conversion_status(error);
+                assert_eq!(status.code(), tonic::Code::InvalidArgument);
+                status.message().to_owned()
+            })
+        };
+        let mut start = minimal_start_proto();
+        start.links = links.to_vec();
+        vec![
+            ("start", refusal(start_request_to_edge(start).err())),
+            (
+                "signal",
+                refusal(
+                    signal_request_to_edge(workflowservice::SignalWorkflowExecutionRequest {
+                        namespace: "default".to_string(),
+                        workflow_execution: execution(),
+                        signal_name: "sig".to_string(),
+                        links: links.to_vec(),
+                        ..Default::default()
+                    })
+                    .err(),
+                ),
+            ),
+            (
+                "cancel",
+                refusal(
+                    cancel_request_to_edge(
+                        workflowservice::RequestCancelWorkflowExecutionRequest {
+                            namespace: "default".to_string(),
+                            workflow_execution: execution(),
+                            links: links.to_vec(),
+                            ..Default::default()
+                        },
+                    )
+                    .err(),
+                ),
+            ),
+            (
+                "terminate",
+                refusal(
+                    terminate_request_to_edge(workflowservice::TerminateWorkflowExecutionRequest {
+                        namespace: "default".to_string(),
+                        workflow_execution: execution(),
+                        links: links.to_vec(),
+                        ..Default::default()
+                    })
+                    .err(),
+                ),
+            ),
+            (
+                "signal-with-start",
+                refusal(
+                    signal_with_start_request_to_edge(
+                        workflowservice::SignalWithStartWorkflowExecutionRequest {
+                            namespace: "default".to_string(),
+                            workflow_id: "wid".to_string(),
+                            workflow_type: Some(tokeira_proto::common::WorkflowType {
+                                name: "wt".to_string(),
+                            }),
+                            task_queue: Some(taskqueue::TaskQueue {
+                                name: "q".to_string(),
+                                ..Default::default()
+                            }),
+                            signal_name: "sig".to_string(),
+                            links: links.to_vec(),
+                            ..Default::default()
+                        },
+                    )
+                    .err(),
+                ),
+            ),
+        ]
+    }
+
+    // Start, Signal, RequestCancel, Terminate and signal-with-start accept a
+    // NexusOperation or Activity link whose three fields are set, and refuse one
+    // with an empty field, naming the first that is empty
+    // (`common/links/validator.go:40-59`;
+    // `service/frontend/workflow_handler.go:695, 2250, 2295, 2359, 2454 @ v1.32.0`).
+    #[test]
+    fn nexus_operation_and_activity_links_are_accepted_when_their_fields_are_set() {
+        for link in [
+            nexus_operation_link("ns", "op", "rid"),
+            activity_link("ns", "act", "rid"),
+        ] {
+            for (path, refusal) in link_refusals(std::slice::from_ref(&link)) {
+                assert_eq!(refusal, None, "{path} {link:?}");
+            }
+        }
+        let cases = [
+            (
+                nexus_operation_link("", "op", "rid"),
+                "nexus operation link must not have an empty namespace field",
+            ),
+            (
+                nexus_operation_link("ns", "", "rid"),
+                "nexus operation link must not have an empty operation ID field",
+            ),
+            (
+                nexus_operation_link("ns", "op", ""),
+                "nexus operation link must not have an empty run ID field",
+            ),
+            (
+                nexus_operation_link("", "", ""),
+                "nexus operation link must not have an empty namespace field",
+            ),
+            (
+                activity_link("", "act", "rid"),
+                "activity link must not have an empty namespace field",
+            ),
+            (
+                activity_link("ns", "", "rid"),
+                "activity link must not have an empty activity ID field",
+            ),
+            (
+                activity_link("ns", "act", ""),
+                "activity link must not have an empty run ID field",
+            ),
+            (
+                activity_link("", "", ""),
+                "activity link must not have an empty namespace field",
+            ),
+        ];
+        for (link, expected) in cases {
+            for (path, refusal) in link_refusals(std::slice::from_ref(&link)) {
+                assert_eq!(refusal.as_deref(), Some(expected), "{path} {link:?}");
+            }
+        }
+    }
+
+    // An accepted NexusOperation or Activity link reaches the edge request as
+    // the link the caller sent.
+    #[test]
+    fn nexus_operation_and_activity_links_are_carried_on_the_start() {
+        let mut req = minimal_start_proto();
+        req.links = vec![
+            nexus_operation_link("ns", "op", "rid"),
+            activity_link("ns", "act", "rid"),
+        ];
+        let edge = start_request_to_edge(req).expect("both links are accepted");
+        assert_eq!(
+            edge.links,
+            vec![
+                EdgeLink::NexusOperation {
+                    namespace: "ns".to_string(),
+                    operation_id: "op".to_string(),
+                    run_id: "rid".to_string(),
+                },
+                EdgeLink::Activity {
+                    namespace: "ns".to_string(),
+                    activity_id: "act".to_string(),
+                    run_id: "rid".to_string(),
+                },
+            ]
+        );
+    }
+
     #[test]
     fn signal_cancel_terminate_paths_validate_links() {
-        // The same v1.31.0 link admission runs on Signal / RequestCancel /
-        // Terminate / SignalWithStart (`workflow_handler.go:2183,2228,2356,2433 @
-        // v1.31.0`), each over the request's own links (no callback combination).
+        // The same link admission runs on Signal / RequestCancel / Terminate /
+        // SignalWithStart (`service/frontend/workflow_handler.go:2250, 2295, 2359,
+        // 2454 @ v1.32.0`), each over the request's own links (no callback
+        // combination).
         let unsupported = || proto_common::Link {
-            variant: Some(proto_common::link::Variant::Activity(
-                proto_common::link::Activity::default(),
+            variant: Some(proto_common::link::Variant::Workflow(
+                proto_common::link::Workflow::default(),
             )),
-            ..Default::default()
         };
         let execution = || {
             Some(tokeira_proto::common::WorkflowExecution {

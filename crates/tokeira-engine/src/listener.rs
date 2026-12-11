@@ -308,6 +308,8 @@ impl Engine {
         // futures must share the executor lifetime of the in-process path.
         let task = service.handler_runtime().spawn(async move {
             connection::apply_client_limits(Server::builder(), connection::FRONTEND_HTTP2_LIMITS)
+                // Outermost, so its deadline is never later than tonic's own.
+                .layer(tokeira_edge::grpc::deadline::CallDeadlineLayer)
                 .layer(ResetOnStopLayer { stop: reset })
                 .add_routes(routes)
                 .add_service(reflection_v1)

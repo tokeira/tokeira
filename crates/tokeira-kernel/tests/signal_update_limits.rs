@@ -541,7 +541,7 @@ proptest! {
                 // both count as completed.
                 0 | 1 => vec![
                     message(2 * index, accepted(&update_id, "handler")),
-                    message(2 * index + 1, UpdateProtocolBody::Completed { update_id: update_id.clone(), result: payloads("result"), failure: (outcome == 1).then(|| Payload::new(b"failed".to_vec())), identity: String::new() }),
+                    message(2 * index + 1, UpdateProtocolBody::Completed { update_id: update_id.clone(), result: payloads("result"), failure: (outcome == 1).then(|| Payload::new(b"failed".to_vec())), identity: String::new(), meta_update_id: Some(update_id.clone()) }),
                 ],
                 // Rejected: never counts.
                 _ => vec![message(2 * index, UpdateProtocolBody::Rejected {
@@ -593,7 +593,7 @@ proptest! {
                 update_id: "ghost".into(),
                 failure: Payload::new(b"rejected".to_vec()),
             },
-            _ => UpdateProtocolBody::Completed { update_id: "ghost".into(), result: payloads("result"), failure: None, identity: String::new() },
+            _ => UpdateProtocolBody::Completed { update_id: "ghost".into(), result: payloads("result"), failure: None, identity: String::new(), meta_update_id: Some("ghost".into()) },
         };
         for index in 0..admitted_updates {
             state.admitted_updates.insert(format!("admitted-{index}"));

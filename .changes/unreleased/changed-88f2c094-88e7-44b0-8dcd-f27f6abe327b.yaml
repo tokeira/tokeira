@@ -1,0 +1,5 @@
+kind: changed
+body: Starts, schedule actions, continue-as-new and child workflows refuse temporal-sys-per-ns- queues and temporal-sys-worker-controller-per-ns-tq.
+time: 2026-12-10T12:00:00+00:00
+custom:
+    Slice: 88f2c094-88e7-44b0-8dcd-f27f6abe327b

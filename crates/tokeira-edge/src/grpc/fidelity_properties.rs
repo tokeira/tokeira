@@ -325,6 +325,24 @@ proptest! {
             update_id: "update".into(), accepted_request: Some(admitted.clone()), sequencing_event_id: event_id,
         });
 
+        // A worker's response carries its meta's update ID to the kernel's
+        // check, and no meta as none (update/validation.go:80-88 @ v1.32.0).
+        for meta in [None, Some(update::Meta { update_id: message.id.clone(), identity: "worker".into() })] {
+            let response = update::Response {
+                meta: meta.clone(),
+                outcome: Some(update::Outcome { value: Some(update::outcome::Value::Success(Default::default())) }),
+            };
+            let body = crate::grpc::translate::protocol_message_body_for_test(
+                &prost_types::Any { type_url: "type.googleapis.com/temporal.api.update.v1.Response".into(), value: response.encode_to_vec() }.encode_to_vec(),
+                "update".into(),
+            ).unwrap();
+            prop_assert_eq!(body, tokeira_kernel::UpdateProtocolBody::Completed {
+                update_id: "update".into(), result: Default::default(), failure: None,
+                identity: meta.as_ref().map(|meta| meta.identity.clone()).unwrap_or_default(),
+                meta_update_id: meta.map(|meta| meta.update_id),
+            });
+        }
+
         // A reset's admitted event carries the request, and the accepted event
         // after it carries none.
         let reapplied = serialized(tokeira_kernel::HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 {

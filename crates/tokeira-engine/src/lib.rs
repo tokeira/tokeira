@@ -121,8 +121,9 @@ use tokeira_edge::{
     WorkerComputeNamespaceCatalogAdapter, WorkflowExecutionDescription, WorkflowService,
     conformance::{WireCoverageLayer, WireCoverageRecorder},
     grpc::{
-        admin_service::AdminServiceGrpc, operator_service::OperatorServiceGrpc,
-        runtime_adapter::RuntimeAdapter, workflow_service::WorkflowServiceGrpc,
+        admin_service::AdminServiceGrpc, deadline::CallDeadlineLayer,
+        operator_service::OperatorServiceGrpc, runtime_adapter::RuntimeAdapter,
+        workflow_service::WorkflowServiceGrpc,
     },
     handle_nexus_callback,
     nexus_http::MAX_NEXUS_PAYLOAD_BYTES,
@@ -5040,6 +5041,8 @@ where
             Some(recorder) => {
                 server
                     .accept_http1(true)
+                    // Outermost, so its deadline is never later than tonic's own.
+                    .layer(CallDeadlineLayer)
                     .layer(nexus_http_layer.clone())
                     .layer(http_api_layer.clone())
                     .layer(CorsLayer::permissive())
@@ -5059,6 +5062,8 @@ where
             None => {
                 server
                     .accept_http1(true)
+                    // Outermost, so its deadline is never later than tonic's own.
+                    .layer(CallDeadlineLayer)
                     .layer(nexus_http_layer)
                     .layer(http_api_layer)
                     .layer(CorsLayer::permissive())

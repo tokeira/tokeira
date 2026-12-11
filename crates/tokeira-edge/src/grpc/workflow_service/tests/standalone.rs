@@ -93,7 +93,8 @@ impl Harness {
             crate::PendingQueryStore::default(),
             tokeira_runtime::BufferedQueryRegistry::default(),
             tokeira_runtime::InMemoryBroker::default(),
-            LongPollGate::new(None),
+            // No jitter, so a test that waits a poll out knows when it ends.
+            LongPollGate::new(None).with_pinned_poll_jitter(0.0),
             Arc::new(LocalOnlyRouter),
             HistoryWaitRegistry::default(),
         );

@@ -96,15 +96,22 @@ events with the authored changed fields.
    quotes it (exactly for control characters, quotes and backslashes; other code points Go
    escapes are written as they are). protobuf-go writes U+0020 or U+00A0 after `proto:`, chosen
    by a hash of the server's binary; Tokeira always writes U+0020. Then the options' priority
-   SHALL be checked, whatever the mask names. A path of the message that the merge does not use
-   (for example `versioning_override.pinned`, `versioning_override.auto_upgrade`,
-   `versioning_override.pinned_version` and `time_skipping_config`) SHALL be accepted and SHALL
+   SHALL be checked, whatever the mask names. The message is go.temporal.io/api v1.63.5's, the
+   one v1.32.0's frontend checks the mask against, so the paths under
+   `versioning_override.one_time` and `time_skipping_config` are paths of it
+   (`service/frontend/workflow_handler.go:7089 @ v1.32.0`). A path of the message that the
+   merge does not use (for example `versioning_override.pinned`,
+   `versioning_override.auto_upgrade`, `versioning_override.pinned_version`,
+   `versioning_override.one_time` and `time_skipping_config`) SHALL be accepted and SHALL
    change nothing; the merge uses `versioning_override`, `versioning_override.behavior` with
    `versioning_override.deployment`, `priority`, `priority.priority_key`,
    `priority.fairness_key` and `priority.fairness_weight`
-   (`service/frontend/workflow_handler.go:6818-6824`;
-   `service/history/api/updateworkflowoptions/api.go:179-234`; `common/util/proto.go:38-48
-   @ v1.31.0`; `google.golang.org/protobuf v1.36.10 types/known/fieldmaskpb`). The HTTP API
+   (`service/history/api/updateworkflowoptions/api.go:198-262 @ v1.32.0`). v1.32.0 itself
+   refuses a path under `versioning_override` other than `behavior` and `deployment`, and a
+   path under `time_skipping_config`
+   (`service/history/api/updateworkflowoptions/api.go:226-235, 282-287 @ v1.32.0`); those
+   refusals belong to `v132-worker-deployments` and `v132-gated-surfaces`
+   (`temporal-v1.32-compatibility/reference/FINDINGS-v1.32.0.md`). The HTTP API
    reads a JSON mask's lowerCamel paths into proto names and refuses a JSON path holding `_`,
    as protojson does.
    Once the request's own checks and the namespace's admission have passed, the checks SHALL

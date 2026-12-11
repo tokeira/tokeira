@@ -1030,13 +1030,10 @@ pub enum HistoryEventKind {
     /// `service/history/historybuilder/event_factory.go:450-463 @ v1.32.0`).
     WorkflowExecutionUpdateCompletedV3 {
         /// The update's own id, which the event renders as `meta.update_id`.
-        ///
-        /// Deviation: v1.32.0 refuses a response that has no `meta` or whose
-        /// `meta.update_id` differs from the update's
-        /// (`service/history/workflow/update/validation.go:80-88 @ v1.32.0`),
-        /// so there the response's id and the update's are one value. Tokeira
-        /// reads neither the response's `meta.update_id` nor whether `meta`
-        /// is present: it takes such a response and records this id.
+        /// It is also the id the worker's response named: a response without
+        /// `meta`, or whose `meta.update_id` differs from the update's, is
+        /// refused before this event is written
+        /// (`service/history/workflow/update/validation.go:80-88 @ v1.32.0`).
         update_id: String,
         /// The response's `meta.identity`, as the worker sent it.
         identity: String,

@@ -201,11 +201,17 @@ fn start_faults() -> Vec<Fault<Start>> {
     ]
 }
 
-/// SignalWithStartWorkflowExecution's checks in v1.31.0's order, the search
-/// attributes left out as for a start
-/// (service/frontend/workflow_handler.go:2269-2360 @ v1.31.0).
+/// SignalWithStartWorkflowExecution's checks in v1.32.0's order, the search
+/// attributes left out as for a start: the cron schedule, then the request
+/// validator's checks (service/frontend/workflow_handler.go:2345;
+/// chasm/lib/workflow/validator.go:148-221 @ v1.32.0).
 fn signal_with_start_faults() -> Vec<Fault<SignalWithStart>> {
     vec![
+        Fault {
+            name: "cron schedule",
+            apply: |request| request.cron_schedule = "not a schedule".into(),
+            text: "invalid CronSchedule.",
+        },
         Fault {
             name: "workflow ID",
             apply: |request| request.workflow_id.clear(),
@@ -214,12 +220,12 @@ fn signal_with_start_faults() -> Vec<Fault<SignalWithStart>> {
         Fault {
             name: "signal name",
             apply: |request| request.signal_name.clear(),
-            text: "SignalName is not set on request.",
+            text: "signal not set",
         },
         Fault {
             name: "workflow type",
             apply: |request| request.workflow_type = None,
-            text: "WorkflowType is not set on request.",
+            text: "workflow type not set",
         },
         Fault {
             name: "task queue",
@@ -229,7 +235,7 @@ fn signal_with_start_faults() -> Vec<Fault<SignalWithStart>> {
         Fault {
             name: "request ID",
             apply: |request| request.request_id = "r".repeat(OVER_LIMIT),
-            text: "RequestId length exceeds limit.",
+            text: "Request ID exceeds maximum allowed length (1001/1000)",
         },
         Fault {
             name: "timeouts",
@@ -260,11 +266,6 @@ fn signal_with_start_faults() -> Vec<Fault<SignalWithStart>> {
                     enums::WorkflowIdConflictPolicy::TerminateExisting as i32;
             },
             text: REJECT_DUPLICATE_WITH_TERMINATE_EXISTING,
-        },
-        Fault {
-            name: "cron schedule",
-            apply: |request| request.cron_schedule = "not a schedule".into(),
-            text: "invalid CronSchedule.",
         },
         Fault {
             name: "priority",
@@ -330,7 +331,7 @@ fn start_reports_the_first_fault_in_v1_31_0_order() {
 }
 
 #[test]
-fn signal_with_start_reports_the_first_fault_in_v1_31_0_order() {
+fn signal_with_start_reports_the_first_fault_in_v1_32_0_order() {
     assert_first_error_table(
         signal_with_start,
         &signal_with_start_faults(),
@@ -339,8 +340,10 @@ fn signal_with_start_reports_the_first_fault_in_v1_31_0_order() {
 }
 
 /// Signal-with-start has no FAIL conflict policy: the refusal names it and
-/// comes after the ID policies' own check and before the cron schedule
-/// (service/frontend/workflow_handler.go:2332-2336; errors.go:113 @ v1.31.0).
+/// comes after the ID policies' own check, which follows the start delay's;
+/// the cron schedule is checked before all of them
+/// (service/frontend/workflow_handler.go:2345;
+/// chasm/lib/workflow/validator.go:193-206 @ v1.32.0).
 #[test]
 fn signal_with_start_refuses_the_fail_conflict_policy() {
     const TEXT: &str = "Invalid WorkflowIDConflictPolicy: WORKFLOW_ID_CONFLICT_POLICY_FAIL is not \
@@ -354,7 +357,14 @@ fn signal_with_start_refuses_the_fail_conflict_policy() {
     request.cron_schedule = "not a schedule".into();
     assert_eq!(
         refusal(signal_with_start_request_to_edge(request.clone())),
-        TEXT
+        "invalid CronSchedule."
+    );
+    // The cron schedule answers before an absent workflow ID too.
+    let mut first = request.clone();
+    first.workflow_id.clear();
+    assert_eq!(
+        refusal(signal_with_start_request_to_edge(first)),
+        "invalid CronSchedule."
     );
     request.cron_schedule = "* * * * *".into();
     request.workflow_start_delay = Some(seconds(1));
@@ -374,72 +384,107 @@ fn id_lengths_are_measured_in_bytes_and_refused_only_over_the_limit() {
     assert_eq!(multi_byte.len(), 1002);
     assert_eq!(multi_byte.chars().count(), 334);
 
-    type Set<R> = fn(&mut R, &str);
-    let start_fields: [(Set<Start>, &str); 4] = [
-        (
-            |request, value| request.workflow_id = value.into(),
-            "WorkflowId length exceeds limit.",
-        ),
-        (
-            |request, value| {
-                request.workflow_type = Some(proto_common::WorkflowType { name: value.into() });
-            },
-            "WorkflowType length exceeds limit.",
-        ),
-        (
-            |request, value| request.task_queue = Some(normal_queue(value)),
-            "taskQueue length exceeds limit",
-        ),
-        (
-            |request, value| request.request_id = value.into(),
-            "RequestId length exceeds limit.",
-        ),
-    ];
-    for (set, text) in start_fields {
-        let mut request = start();
-        set(&mut request, &at);
-        assert!(start_request_to_edge(request).is_ok(), "{text}");
-        for value in [&over, &multi_byte] {
-            let mut request = start();
-            set(&mut request, value);
-            assert_eq!(refusal(start_request_to_edge(request)), text);
+    // An over-long value is refused with `text`, or with `what`, its length in
+    // bytes and the limit (chasm/lib/workflow/validator.go:58, 162, 170, 182
+    // @ v1.32.0).
+    #[derive(Clone, Copy)]
+    enum Refusal {
+        Text(&'static str),
+        Measured(&'static str),
+    }
+    impl Refusal {
+        fn of(self, value: &str) -> String {
+            match self {
+                Self::Text(text) => text.to_owned(),
+                Self::Measured(what) => format!(
+                    "{what} exceeds maximum allowed length ({}/{MAX_ID_LENGTH_LIMIT})",
+                    value.len()
+                ),
+            }
         }
     }
 
-    let signal_with_start_fields: [(Set<SignalWithStart>, &str); 5] = [
+    type Set<R> = fn(&mut R, &str);
+    let start_fields: [(Set<Start>, Refusal); 4] = [
         (
             |request, value| request.workflow_id = value.into(),
-            "WorkflowId length exceeds limit.",
-        ),
-        (
-            |request, value| request.signal_name = value.into(),
-            "SignalName length exceeds limit.",
+            Refusal::Measured("WorkflowId"),
         ),
         (
             |request, value| {
                 request.workflow_type = Some(proto_common::WorkflowType { name: value.into() });
             },
-            "WorkflowType length exceeds limit.",
+            Refusal::Text("WorkflowType length exceeds limit."),
         ),
         (
             |request, value| request.task_queue = Some(normal_queue(value)),
-            "taskQueue length exceeds limit",
+            Refusal::Text("taskQueue length exceeds limit"),
         ),
         (
             |request, value| request.request_id = value.into(),
-            "RequestId length exceeds limit.",
+            Refusal::Text("RequestId length exceeds limit."),
         ),
     ];
-    for (set, text) in signal_with_start_fields {
+    for (set, expected) in start_fields {
+        let mut request = start();
+        set(&mut request, &at);
+        assert!(start_request_to_edge(request).is_ok());
+        for value in [&over, &multi_byte] {
+            let mut request = start();
+            set(&mut request, value);
+            assert_eq!(refusal(start_request_to_edge(request)), expected.of(value));
+        }
+    }
+    let mut request = start();
+    request.workflow_id = over.clone();
+    assert_eq!(
+        refusal(start_request_to_edge(request)),
+        "WorkflowId exceeds maximum allowed length (1001/1000)"
+    );
+
+    let signal_with_start_fields: [(Set<SignalWithStart>, Refusal); 5] = [
+        (
+            |request, value| request.workflow_id = value.into(),
+            Refusal::Measured("WorkflowId"),
+        ),
+        (
+            |request, value| request.signal_name = value.into(),
+            Refusal::Measured("signal name"),
+        ),
+        (
+            |request, value| {
+                request.workflow_type = Some(proto_common::WorkflowType { name: value.into() });
+            },
+            Refusal::Measured("workflow type name"),
+        ),
+        (
+            |request, value| request.task_queue = Some(normal_queue(value)),
+            Refusal::Text("taskQueue length exceeds limit"),
+        ),
+        (
+            |request, value| request.request_id = value.into(),
+            Refusal::Measured("Request ID"),
+        ),
+    ];
+    for (set, expected) in signal_with_start_fields {
         let mut request = signal_with_start();
         set(&mut request, &at);
-        assert!(signal_with_start_request_to_edge(request).is_ok(), "{text}");
+        assert!(signal_with_start_request_to_edge(request).is_ok());
         for value in [&over, &multi_byte] {
             let mut request = signal_with_start();
             set(&mut request, value);
-            assert_eq!(refusal(signal_with_start_request_to_edge(request)), text);
+            assert_eq!(
+                refusal(signal_with_start_request_to_edge(request)),
+                expected.of(value)
+            );
         }
     }
+    let mut request = signal_with_start();
+    request.signal_name = multi_byte.clone();
+    assert_eq!(
+        refusal(signal_with_start_request_to_edge(request)),
+        "signal name exceeds maximum allowed length (1002/1000)"
+    );
 }
 
 /// `tqid.NormalizeAndValidateUserDefined`'s rules, in its order
@@ -494,12 +539,36 @@ fn a_starts_task_queue_is_checked_rule_by_rule() {
         ),
         // The internal per-namespace queue comes last.
         (
-            Some(sticky(PER_NS_WORKER_TASK_QUEUE, &long)),
+            Some(sticky("temporal-sys-per-ns-tq", &long)),
             Err("taskQueue length exceeds limit"),
         ),
         (
-            Some(normal_queue(PER_NS_WORKER_TASK_QUEUE)),
+            Some(normal_queue("temporal-sys-per-ns-tq")),
             Err("cannot use internal per-namespace task queue:temporal-sys-per-ns-tq"),
+        ),
+        // Every name with the per-namespace prefix is reserved, and so is the
+        // worker controller's queue, whose name lacks it
+        // (common/primitives/task_queues.go:14-17, 45-49 @ v1.32.0).
+        (
+            Some(normal_queue("temporal-sys-per-ns-")),
+            Err("cannot use internal per-namespace task queue:temporal-sys-per-ns-"),
+        ),
+        (
+            Some(normal_queue("temporal-sys-per-ns-anything")),
+            Err("cannot use internal per-namespace task queue:temporal-sys-per-ns-anything"),
+        ),
+        (
+            Some(normal_queue("temporal-sys-worker-controller-per-ns-tq")),
+            Err("cannot use internal per-namespace task queue:\
+                 temporal-sys-worker-controller-per-ns-tq"),
+        ),
+        // Names that only resemble the reserved ones pass.
+        (Some(normal_queue("temporal-sys-per-ns")), Ok(())),
+        (Some(normal_queue("Temporal-Sys-Per-Ns-tq")), Ok(())),
+        (Some(normal_queue("x-temporal-sys-per-ns-tq")), Ok(())),
+        (
+            Some(normal_queue("temporal-sys-worker-controller-per-ns-tq-2")),
+            Ok(()),
         ),
         (Some(normal_queue(&"q".repeat(MAX_ID_LENGTH_LIMIT))), Ok(())),
     ];

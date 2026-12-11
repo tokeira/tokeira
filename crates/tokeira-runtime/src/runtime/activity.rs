@@ -1395,12 +1395,21 @@ where
     /// (`service/history/api/activity_util.go:58-79`;
     /// `service/history/api/respondactivitytaskfailed/api.go:83-85 @ v1.31.0`).
     /// Each resolution decides the retry from the attempt it resolved.
+    ///
+    /// `last_heartbeat_details` is the progress the worker reports with the
+    /// failure. It is recorded exactly as on the call by task token: v1.32.0's
+    /// frontend forwards it on both calls
+    /// (`service/frontend/workflow_handler.go:2028-2033 @ v1.32.0`) and history
+    /// saves it as the activity's progress
+    /// (`service/history/api/respondactivitytaskfailed/api.go:87-95 @ v1.32.0`).
+    #[allow(clippy::too_many_arguments)]
     pub async fn fail_activity_task_by_id(
         &self,
         run_key: RunKey,
         activity_id: &str,
         failure: Payload,
         failure_classification: crate::retry::ActivityFailure,
+        last_heartbeat_details: Option<Payloads>,
         worker_identity: Option<WorkerIdentity>,
         request: RequestContext,
     ) -> Result<()> {
@@ -1410,6 +1419,7 @@ where
             activity_id,
             failure,
             failure_classification,
+            last_heartbeat_details,
             worker_identity,
             request,
         )
@@ -1424,20 +1434,19 @@ where
         activity_id: &str,
         failure: Payload,
         failure_classification: crate::retry::ActivityFailure,
+        last_heartbeat_details: Option<Payloads>,
         worker_identity: Option<WorkerIdentity>,
         request: RequestContext,
     ) -> Result<()> {
         let mut resolutions = 0u32;
         loop {
             let token = self.by_id_token(&mut held, run_key, activity_id).await?;
-            // v1.31.0's frontend drops `last_heartbeat_details` on the by-ID
-            // path (service/frontend/workflow_handler.go:1965-1969 @ v1.31.0).
             match self
                 .fail_activity_task(
                     token,
                     failure.clone(),
                     failure_classification.clone(),
-                    None,
+                    last_heartbeat_details.clone(),
                     worker_identity.clone(),
                     request.clone(),
                 )
@@ -4965,6 +4974,45 @@ mod tests {
         assert_eq!(tracked[0].last_heartbeat_at, persisted);
     }
 
+    // The failure by ID records the progress it carries, as the failure by task
+    // token does (`service/frontend/workflow_handler.go:2028-2033`;
+    // `service/history/api/respondactivitytaskfailed/api.go:87-95 @ v1.32.0`).
+    #[tokio::test]
+    async fn failure_by_id_with_heartbeat_details_records_progress_in_the_retry() {
+        let repo = Arc::new(InMemoryStore::default());
+        let runtime = TokeiraRuntime::new(
+            repo.clone(),
+            1,
+            LaneConfig::default(),
+            TimerScannerConfig::default(),
+            WorkflowTimeoutScannerConfig::default(),
+        );
+        let (_state, token, _queue) =
+            seed_started_activity(&runtime, &repo, Some(payloads(b"heartbeat"))).await;
+        let reported = payloads(b"throttled-progress");
+
+        runtime
+            .fail_activity_task_by_id(
+                token.run_key,
+                &token.activity_id,
+                payload(b"retryable"),
+                crate::retry::ActivityFailure::Other,
+                Some(reported.clone()),
+                None,
+                RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
+            )
+            .await
+            .expect("retryable failure should re-dispatch activity");
+
+        let retried = seeded_activity(&repo, &token).await;
+        assert_eq!(retried.attempt, 2);
+        assert_eq!(retried.heartbeat_details, Some(reported));
+        assert_eq!(
+            retried.last_heartbeat_at,
+            retried.last_attempt_complete_time
+        );
+    }
+
     #[tokio::test]
     async fn failure_with_heartbeat_details_records_progress_in_the_retry() {
         let repo = Arc::new(InMemoryStore::default());
@@ -6554,6 +6602,7 @@ mod tests {
                         payload(b"fatal"),
                         terminal_failure(),
                         None,
+                        None,
                         request,
                     )
                     .await
@@ -6687,6 +6736,7 @@ mod tests {
                         &activity_id,
                         payload(b"fatal"),
                         terminal_failure(),
+                        None,
                         None,
                         request,
                     )

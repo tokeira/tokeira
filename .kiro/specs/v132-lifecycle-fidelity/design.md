@@ -159,11 +159,16 @@ Every call that goes to the start makes the same checks, in Requirement 3.9's or
 before conflict resolution acts: `NewRunRefusals.history`, then
 `refuse_absent_pinned_version`, then the in-flight payload limit through
 `check_update_admission` with nothing else in flight, then the callbacks refusal.
-After them, `resolve_conflict`'s answer applies. A closed run started by the start's
+After them, `resolve_conflict`'s answer applies. A run that records the start's
 request id answers `MultiOperationError::StartDeduped`, which the edge returns as the
 start leg's `UNAVAILABLE` `"Workflow was not started: StartDeduped"` with the update
-aborted (Req 3.10); `resolve_conflict` compares only the request id that started the
-run, where `1.32.0` also compares the ones later starts attached.
+aborted (Req 3.10). `resolve_conflict` reads the run's recorded request ids through
+`recorded_request` (`crates/tokeira-runtime/src/runtime/lifecycle.rs`): the id that
+started the run, each id a later start attached and each update's, and not a
+signal's (Req 21.1). Its `ConflictResolution::DedupRetried` answer says whether the
+id started the run. A plain start turns it into `StartWorkflowResult::Deduped` with
+the same flag, which the edge renders as `started` and, when the id did not start
+the run, as the request-id link in place of the start event's (Req 21.2).
 `NewRunRefusals.own` applies last, only where a run is about to start
 (`startworkflow/api.go:119-160, 182-221, 254-271, 338-359`,
 `multioperation/api.go:235-283, 354-367 @ v1.32.0`).
@@ -293,16 +298,21 @@ callback header name in the caller's case. The kernel never reads inside them.
   when the update id is in `history_admitted_updates`, the set of updates a
   `WorkflowExecutionUpdateAdmitted` event of the run carries (Req 20.2), and refuses
   an acceptance without a request for any other update as not found (Req 20.11), so
-  an accepted event lacks a request only after an admitted event that has it. For an
-  update whose admission the run holds, that refusal makes no total-limit check, where
-  `1.32.0`'s `TryResurrect` checks the total limit first and, at the limit, answers
-  its error (`update/registry.go:243-247 @ v1.32.0`). The handler name is kept beside the request because the pending update and the
+  an accepted event lacks a request only after an admitted event that has it. The
+  total update limit is checked before that refusal, as `1.32.0`'s `TryResurrect`
+  checks it before it looks for the request; for an update whose admission the run
+  holds, the check leaves that update out of the count, since `1.32.0` holds no such
+  update (`update/registry.go:238-247, 438-453 @ v1.32.0`). An accepted event that
+  carries a request attaches the request's id to the run's request ids
+  (`attach_update_request_id`, Req 20.10). The handler name is kept beside the request because the pending update and the
   completed event name the handler when the request is absent.
 - *Completion.* `UpdateProtocolBody::Completed` carries the response's
-  `meta.identity`, which the completed event records (Req 20.5). The event's update id
-  is the update's own. Tokeira reads neither the response's `meta.update_id` nor
-  whether the response has a `meta`, and takes a response that names another id or
-  has no `meta`; `1.32.0` refuses both (`update/validation.go:80-88 @ v1.32.0`).
+  `meta.identity`, which the completed event records (Req 20.5), and its
+  `meta.update_id` as `meta_update_id`, `None` when the response has no `meta`. Once
+  the update's state allows a response, the kernel refuses one without `meta`, with
+  an empty id or with another update's id, failing the workflow task with `1.32.0`'s
+  texts (Req 20.12; `update/validation.go:80-88 @ v1.32.0`). The event's update id is
+  therefore both the update's own and the one the response named.
 - *Reset.* `collect_reset_reapply` (`crates/tokeira-runtime/src/lane.rs`) turns each
   accepted event that carries a request into an admitted event with origin `REAPPLY`,
   copies an admitted event, and skips an accepted event without a request (Req 20.6).
@@ -327,10 +337,7 @@ callback header name in the caller's case. The kernel never reads inside them.
   batch that holds one, with postcard's unknown-variant error (Req 20.9): a history
   written by this release cannot be read by an earlier one.
 - *Outside D6.* The request's callbacks are not registered, as in stock `1.32.0`,
-  where update callbacks are off (`mutable_state_impl.go:3355-3372 @ v1.32.0`). Its
-  `request_id` is not attached to the run, which differs from stock `1.32.0`: that
-  attaches a request id that is set on the update's admitted and accepted events
-  (`mutable_state_impl.go:5640-5643, 5717-5721 @ v1.32.0`) (Req 20.10). A request's
+  where update callbacks are off (`mutable_state_impl.go:3355-3372 @ v1.32.0`). A request's
   `meta` and `input` are always rendered: `1.32.0` admits no request without them
   (`update/validation.go:56-71 @ v1.32.0`), so only a worker's malformed echo can
   lack them.
@@ -708,7 +715,7 @@ arguments, origin `REAPPLY`, an empty completed identity.
 | Second closing abort | `MultiOperationAborted` | `ABORTED` |
 | Callbacks without request id | `UpdateCallbacksWithoutRequestId` (kernel `Reject::UpdateCallbacksWithoutRequestId`) | `INVALID_ARGUMENT` `"invalid *update.Request: request_id is required when completion_callbacks are set"`; on update-with-start, the update leg |
 | Update-with-start's update request at or over the in-flight payload limit, where the call goes to the start | `MultiOperationError::UpdateFailed` carrying `Reject::UpdateLimitExceeded` | update leg `RESOURCE_EXHAUSTED` `"limit on total payload size of in-flight updates has been reached (<limit> bytes)"`; start leg `"Operation was aborted."` |
-| Update-with-start whose closed latest run was started by the start's request id | `MultiOperationError::StartDeduped` | start leg `UNAVAILABLE` `"Workflow was not started: StartDeduped"`; update leg `"Operation was aborted."`; top level `UNAVAILABLE` `"Update-with-Start could not be executed."` |
+| Update-with-start that goes to the start while the latest run records the start's request id | `MultiOperationError::StartDeduped` | start leg `UNAVAILABLE` `"Workflow was not started: StartDeduped"`; update leg `"Operation was aborted."`; top level `UNAVAILABLE` `"Update-with-Start could not be executed."` |
 | Pause with gate off | `EdgeError::Unimplemented` | `UNIMPLEMENTED` `"workflow pause is not enabled for namespace: <ns>"` |
 | Pause/unpause field too long | `EdgeError::BadRequest` | `INVALID_ARGUMENT` `"reason is too long."` / `"request id is too long."` / `"identity is too long."` |
 | Pause/unpause without a workflow id | `EdgeError::BadRequest` | `INVALID_ARGUMENT` `"Can't load workflow execution.  WorkflowId not set."` |

@@ -23,7 +23,7 @@ use proptest::prelude::*;
 use prost::Message;
 use tokeira_engine::{Engine, EngineListenError, EngineListener};
 use tokeira_proto::{
-    common::{ActivityType, WorkflowType},
+    common::{ActivityType, Link, WorkflowType, link},
     enums::{
         CommandType, EventType, QueryResultType, WorkflowExecutionStatus, WorkflowIdConflictPolicy,
         WorkflowIdReusePolicy,
@@ -51,12 +51,14 @@ use tokeira_proto::{
         PollActivityTaskQueueResponse, PollWorkflowTaskQueueRequest, PollWorkflowTaskQueueResponse,
         QueryWorkflowRequest, QueryWorkflowResponse, RecordActivityTaskHeartbeatRequest,
         RecordActivityTaskHeartbeatResponse, RegisterNamespaceRequest, RegisterNamespaceResponse,
+        RequestCancelWorkflowExecutionRequest, RequestCancelWorkflowExecutionResponse,
         RespondActivityTaskCanceledRequest, RespondActivityTaskCanceledResponse,
         RespondActivityTaskCompletedRequest, RespondActivityTaskCompletedResponse,
         RespondQueryTaskCompletedRequest, RespondQueryTaskCompletedResponse,
         RespondWorkflowTaskCompletedRequest, RespondWorkflowTaskCompletedResponse,
         SignalWorkflowExecutionRequest, SignalWorkflowExecutionResponse,
         StartWorkflowExecutionRequest, StartWorkflowExecutionResponse,
+        TerminateWorkflowExecutionRequest, TerminateWorkflowExecutionResponse,
         UpdateWorkflowExecutionRequest, UpdateWorkflowExecutionResponse,
         execute_multi_operation_request, execute_multi_operation_response,
     },
@@ -230,7 +232,10 @@ async fn respond_update(
         accepted_request: None,
     };
     let response = UpdateResponse {
-        meta: None,
+        meta: Some(tokeira_proto::public::temporal::api::update::v1::Meta {
+            update_id: message.protocol_instance_id.clone(),
+            identity: String::new(),
+        }),
         outcome: Some(UpdateOutcome {
             value: Some(outcome::Value::Success(payloads(result))),
         }),
@@ -1050,6 +1055,251 @@ async fn statuses_and_details_match_across_transports() -> Result<()> {
     );
     assert_eq!(network_status.details(), in_process_status.details());
 
+    listener.shutdown().await?;
+    engine.shutdown().await?;
+    Ok(())
+}
+
+// A NexusOperation and an Activity link sent on a start, a signal, a cancel
+// request and a terminate are read back from the history event each call
+// wrote (common/links/validator.go:14-65;
+// service/frontend/workflow_handler.go:695, 2250, 2295, 2454 @ v1.32.0).
+#[tokio::test]
+async fn nexus_operation_and_activity_links_are_recorded_on_history_events() -> Result<()> {
+    let (engine, listener, _in_process, network) = start_engine_with_listener().await?;
+    let links_for = |call: &str| {
+        vec![
+            Link {
+                variant: Some(link::Variant::NexusOperation(link::NexusOperation {
+                    namespace: "default".to_owned(),
+                    operation_id: format!("{call}-operation"),
+                    run_id: "operation-run".to_owned(),
+                })),
+            },
+            Link {
+                variant: Some(link::Variant::Activity(link::Activity {
+                    namespace: "default".to_owned(),
+                    activity_id: format!("{call}-activity"),
+                    run_id: "activity-run".to_owned(),
+                })),
+            },
+        ]
+    };
+
+    let started: StartWorkflowExecutionResponse = network
+        .unary(
+            "StartWorkflowExecution",
+            StartWorkflowExecutionRequest {
+                namespace: "default".to_owned(),
+                workflow_id: "linked".to_owned(),
+                workflow_type: Some(WorkflowType {
+                    name: "listener-scenario".to_owned(),
+                }),
+                task_queue: Some(task_queue("linked-queue")),
+                request_id: "linked-start".to_owned(),
+                links: links_for("start"),
+                ..Default::default()
+            },
+            &[],
+        )
+        .await?;
+    let _: SignalWorkflowExecutionResponse = network
+        .unary(
+            "SignalWorkflowExecution",
+            SignalWorkflowExecutionRequest {
+                namespace: "default".to_owned(),
+                workflow_execution: Some(execution("linked", &started.run_id)),
+                signal_name: "linked-signal".to_owned(),
+                request_id: "linked-signal".to_owned(),
+                links: links_for("signal"),
+                ..Default::default()
+            },
+            &[],
+        )
+        .await?;
+    let _: RequestCancelWorkflowExecutionResponse = network
+        .unary(
+            "RequestCancelWorkflowExecution",
+            RequestCancelWorkflowExecutionRequest {
+                namespace: "default".to_owned(),
+                workflow_execution: Some(execution("linked", &started.run_id)),
+                request_id: "linked-cancel".to_owned(),
+                links: links_for("cancel"),
+                ..Default::default()
+            },
+            &[],
+        )
+        .await?;
+    let _: TerminateWorkflowExecutionResponse = network
+        .unary(
+            "TerminateWorkflowExecution",
+            TerminateWorkflowExecutionRequest {
+                namespace: "default".to_owned(),
+                workflow_execution: Some(execution("linked", &started.run_id)),
+                links: links_for("terminate"),
+                ..Default::default()
+            },
+            &[],
+        )
+        .await?;
+
+    let history: GetWorkflowExecutionHistoryResponse = network
+        .unary(
+            "GetWorkflowExecutionHistory",
+            GetWorkflowExecutionHistoryRequest {
+                namespace: "default".to_owned(),
+                execution: Some(execution("linked", &started.run_id)),
+                maximum_page_size: 1000,
+                ..Default::default()
+            },
+            &[],
+        )
+        .await?;
+    let events = history.history.context("history")?.events;
+    for (event_type, call) in [
+        (EventType::WorkflowExecutionStarted, "start"),
+        (EventType::WorkflowExecutionSignaled, "signal"),
+        (EventType::WorkflowExecutionCancelRequested, "cancel"),
+        (EventType::WorkflowExecutionTerminated, "terminate"),
+    ] {
+        let event = events
+            .iter()
+            .find(|event| event.event_type == event_type as i32)
+            .with_context(|| format!("history holds no {event_type:?} event"))?;
+        assert_eq!(event.links, links_for(call), "{event_type:?}");
+    }
+
+    listener.shutdown().await?;
+    engine.shutdown().await?;
+    Ok(())
+}
+
+// A call still unanswered when its grpc-timeout passes is answered by the
+// listener with DEADLINE_EXCEEDED "context deadline exceeded", the status a
+// v1.32.0 handler reports (google.golang.org/grpc@v1.83.2
+// status/status.go:151-157; common/util.go:324-328 @ v1.32.0). tonic's own
+// timeout for the same header answers CANCELLED "Timeout expired"; this test
+// fails if that answer ever wins. The call is sent over a bare HTTP/2
+// connection because a tonic client enforces the header itself and never
+// reads the server's status.
+#[tokio::test]
+async fn a_call_past_its_deadline_is_answered_deadline_exceeded_on_the_wire() -> Result<()> {
+    let (engine, listener, _in_process, network) = start_engine_with_listener().await?;
+    let started: StartWorkflowExecutionResponse = network
+        .unary(
+            "StartWorkflowExecution",
+            StartWorkflowExecutionRequest {
+                namespace: "default".to_owned(),
+                workflow_id: "unanswered".to_owned(),
+                workflow_type: Some(WorkflowType {
+                    name: "listener-scenario".to_owned(),
+                }),
+                task_queue: Some(task_queue("no-worker-queue")),
+                request_id: "unanswered-start".to_owned(),
+                ..Default::default()
+            },
+            &[],
+        )
+        .await?;
+
+    let stream = tokio::net::TcpStream::connect(listener.bound_addr()).await?;
+    let (mut sender, connection) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(stream),
+    )
+    .await?;
+    let connection = tokio::spawn(connection);
+    let mut call = |rpc: &str, message: Vec<u8>, timeout: &str| {
+        let mut frame = Vec::with_capacity(message.len() + 5);
+        frame.push(0);
+        frame.extend_from_slice(&u32::try_from(message.len()).expect("small").to_be_bytes());
+        frame.extend_from_slice(&message);
+        let request = http::Request::post(format!(
+            "http://{}/{WORKFLOW_SERVICE}/{rpc}",
+            listener.bound_addr()
+        ))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .header("grpc-timeout", timeout)
+        .body(http_body_util::Full::new(bytes::Bytes::from(frame)))
+        .expect("request");
+        let response = sender.send_request(request);
+        async move {
+            let response = tokio::time::timeout(STEP, response)
+                .await
+                .context("the listener never answered")??;
+            let headers = response.headers().clone();
+            let trailers = http_body_util::BodyExt::collect(response.into_body())
+                .await?
+                .trailers()
+                .cloned()
+                .unwrap_or_default();
+            // A status with no message is sent in the headers, otherwise in the trailers.
+            let read = |name: &str| {
+                trailers
+                    .get(name)
+                    .or_else(|| headers.get(name))
+                    .and_then(|value| value.to_str().ok())
+                    .map(|value| {
+                        percent_encoding::percent_decode_str(value)
+                            .decode_utf8_lossy()
+                            .into_owned()
+                    })
+                    .unwrap_or_default()
+            };
+            anyhow::Ok((read("grpc-status"), read("grpc-message")))
+        }
+    };
+
+    // A call answered within its deadline keeps its answer.
+    let described = call(
+        "DescribeWorkflowExecution",
+        DescribeWorkflowExecutionRequest {
+            namespace: "default".to_owned(),
+            execution: Some(execution("unanswered", &started.run_id)),
+        }
+        .encode_to_vec(),
+        "20S",
+    )
+    .await?;
+    assert_eq!(described, ("0".to_owned(), String::new()));
+
+    // No worker polls the queue, so the update is never accepted or completed.
+    let expired = call(
+        "UpdateWorkflowExecution",
+        UpdateWorkflowExecutionRequest {
+            namespace: "default".to_owned(),
+            workflow_execution: Some(execution("unanswered", &started.run_id)),
+            request: Some(UpdateRequest {
+                request_id: String::new(),
+                completion_callbacks: Vec::new(),
+                links: Vec::new(),
+                meta: Some(UpdateMeta {
+                    update_id: "unanswered-update".to_owned(),
+                    identity: "caller".to_owned(),
+                }),
+                input: Some(UpdateInput {
+                    header: None,
+                    name: "set".to_owned(),
+                    args: Some(payloads("10")),
+                }),
+            }),
+            wait_policy: Some(WaitPolicy { lifecycle_stage: 3 }),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        "300m",
+    )
+    .await?;
+    assert_eq!(
+        expired,
+        (
+            (Code::DeadlineExceeded as i32).to_string(),
+            "context deadline exceeded".to_owned()
+        )
+    );
+
+    connection.abort();
     listener.shutdown().await?;
     engine.shutdown().await?;
     Ok(())

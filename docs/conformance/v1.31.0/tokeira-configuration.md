@@ -409,7 +409,7 @@ All accepted production leaves are listed below. Fields are startup-static; chan
 | `infrastructure.dsql.conn_lease_table` | infrastructure | `<unset>` | no | yes | — | No longer used; still accepted so existing configurations load, ignored with a warning at startup. |
 | `infrastructure.dsql.endpoint` | infrastructure | `<unset>` | yes | yes | — | Required when storage is dsql; normally written by the provisioner. |
 | `infrastructure.dsql.migration_policy` | infrastructure | `<unset>` | no | yes | — | Distributed DSQL startup schema policy: unset or validate_only checks the schema; automatic is refused. |
-| `infrastructure.dsql.rate_limiter_table` | infrastructure | `<unset>` | no | yes | — | Provisioned DynamoDB table for distributed rate limiting. |
+| `infrastructure.dsql.rate_limiter_table` | infrastructure | `<unset>` | no | yes | — | DynamoDB table holding the fleet's DSQL connection ledger, in the cluster's Region; unset, {cluster_name}-dsql-rate-limiter. Key pk (string), time to live on ttl_epoch. The engine needs dynamodb:GetItem, dynamodb:UpdateItem and dynamodb:BatchGetItem on it; a node that has never read it starts but opens no DSQL connections. |
 | `infrastructure.dsql.readonly_role_arn` | infrastructure | `<unset>` | no | yes | — | Read-only identity for inspection tooling. |
 | `infrastructure.dsql.region` | infrastructure | `<unset>` | no | yes | — | Optional DSQL signing region; defaults to infrastructure.region. |
 | `infrastructure.dsql.runtime_role_arn` | infrastructure | `<unset>` | no | yes | — | Runtime identity for authoritative DSQL reads and writes. |

@@ -731,8 +731,8 @@ connection-management architecture document and the configuration guide's entry 
   and no sort key, on-demand billing, and time to live on `ttl_epoch`. The engine creates its items on first
   use. The configuration key names the table. Unset, it is `{cluster_name}-dsql-rate-limiter`, from
   `infrastructure.cluster_name`.
-- **Permissions on the table** (5.10): `dynamodb:GetItem`, `dynamodb:PutItem`, `dynamodb:UpdateItem` and
-  `dynamodb:BatchGetItem`.
+- **Permissions on the table** (5.10): `dynamodb:GetItem`, `dynamodb:UpdateItem` and `dynamodb:BatchGetItem`.
+  An `UpdateItem` creates an item that is missing, so the engine never needs `PutItem`.
   - Each refresh reads every item in one `BatchGetItem`, which is an IAM action of its own.
   - A lapse sweep is a `TransactWriteItems` of two updates. That operation has no IAM action of its own: IAM
     checks each operation inside it, here `UpdateItem`

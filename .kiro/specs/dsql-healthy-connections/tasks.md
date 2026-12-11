@@ -522,6 +522,9 @@ the engine's `WallClock` and run on Tokio's paused time.
       delivered design: the ledger in place of the rate limiter, fleet capacity, the admission path,
       startup, the embedded engine, lifetimes, liveness, settling, demand, process limits and metrics.
     - _Requirements: 13.1, 13.2, 13.3, 13.4, 13.5_
+    - IN THE LEDGER PR: the ledger in place of the rate limiter, fleet capacity, startup, the embedded engine,
+      lifetimes, shutdown and the ledger's metrics, as delivered there. Liveness, settling, demand, process
+      limits and the second PR's gauges remain.
   - [ ] 17.3 The sibling specs' texts
     - Take a §6 snapshot first. Each amended clause names the requirement of this spec that replaces it.
     - Amend every clause the requirements' Contract Policy lists, in
@@ -535,12 +538,15 @@ the engine's `WallClock` and run on Tokio's paused time.
       `infrastructure.dsql.rate_limiter_table`, state what the operator provides, as the design lists it:
       - the ledger's table: its key, on-demand billing, time to live on `ttl_epoch`, the cluster's Region,
         and its name when the key is unset;
-      - the permissions on it: `GetItem`, `PutItem`, `UpdateItem` and `BatchGetItem`;
+      - the permissions on it: `GetItem`, `UpdateItem` and `BatchGetItem`;
       - `servicequotas:GetServiceQuota` on the DSQL connection quota;
       - an open-file hard limit of at least 65,536, and how to raise it.
     - The warnings for a table the engine cannot read, a refused quota read and a process limit point to
       that section.
     - _Requirements: 2.6, 4.8, 5.10_
+    - IN THE LEDGER PR: the table, its three permissions and the quota permission, in 060's "What the Engine
+      Needs Where It Runs" and the configuration entry. The open-file limit and the warnings' pointers to the
+      section remain.
 
 - [ ] 18. Live tests of the new code
   - Under `dsql-integration`, on an ephemeral cluster and a scratch table:

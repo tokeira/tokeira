@@ -12,11 +12,14 @@
 //! (`service/history/api/respondworkflowtaskcompleted/api.go:645-674 @
 //! v1.31.0`). A retried activity's failure is stored cut to 4 KiB.
 
+#[path = "support/limits_engine.rs"]
+mod limits_engine;
+
 use std::collections::BTreeMap;
 
 use anyhow::{Context as _, Result, ensure};
 use http::{HeaderMap, HeaderValue};
-use tokeira_engine::{Engine, InProcessGrpcRequest, TemporalEndpoint};
+use tokeira_engine::{InProcessGrpcRequest, TemporalEndpoint};
 use tokeira_proto::{
     common::{ActivityType, Payload, Payloads, RetryPolicy, WorkflowExecution, WorkflowType},
     enums::{CommandType, EventType, WorkflowTaskFailedCause},
@@ -363,7 +366,7 @@ fn check_termination(event: &HistoryEvent, reason: &str) -> Result<Option<Payloa
 /// crosses it succeeds, and the next one terminates the run.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_history_size_limit_terminates_the_run_at_the_next_write() -> Result<()> {
-    let engine = Engine::start().await?;
+    let engine = limits_engine::start().await?;
     let endpoint = engine.endpoint();
     let name = "history-size";
     start(&endpoint, name).await?;
@@ -406,7 +409,7 @@ async fn the_history_size_limit_terminates_the_run_at_the_next_write() -> Result
 /// terminates the run.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_state_size_limit_force_closes_flushes_and_terminates() -> Result<()> {
-    let engine = Engine::start().await?;
+    let engine = limits_engine::start().await?;
     let endpoint = engine.endpoint();
     let name = "state-size";
     start(&endpoint, name).await?;
@@ -479,7 +482,7 @@ async fn the_state_size_limit_force_closes_flushes_and_terminates() -> Result<()
 /// a completion over the limit on its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_completion_over_the_batch_limit_terminates_the_run() -> Result<()> {
-    let engine = Engine::start().await?;
+    let engine = limits_engine::start().await?;
     let endpoint = engine.endpoint();
     let name = "batch";
     start(&endpoint, name).await?;
@@ -547,7 +550,7 @@ async fn a_completion_over_the_batch_limit_terminates_the_run() -> Result<()> {
 /// failure whose cause is the worker's failure cut to 4 KiB.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_retried_activity_s_failure_is_stored_cut_to_the_limit() -> Result<()> {
-    let engine = Engine::start().await?;
+    let engine = limits_engine::start().await?;
     let endpoint = engine.endpoint();
     let name = "activity-failure";
     start(&endpoint, name).await?;

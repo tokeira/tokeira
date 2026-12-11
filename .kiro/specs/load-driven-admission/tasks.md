@@ -420,11 +420,15 @@ an argument, and the tick-loop tests use Tokio's paused time.
     `tokeira_runtime_admission_*`, as its metric-name check requires. The table should follow.
   - The design says a signal's value gauge is not set while the signal has no measurement; it is set to NaN,
     so a dashboard shows a gap. The design should say so.
-  - Mode `on` is the default for every engine, test engines included, and `Engine::start()` runs it. On a
-    busy test host an in-memory engine's scheduling delay can pass twice its idle value, the 2 ms floor the
-    1 ms resolution gives. The engine then sets a limit near the test's own few starts a second and refuses
-    the next start over raw gRPC, where no SDK retries it. A cold workspace bar showed it once:
-    `payload_admission_limits::property_oversized_worker_responses_become_failures` got the overloaded
-    refusal while the trybuild compile test and the `tkr` compose-provisioner test ran beside it; the same
-    tree then passed every test twice. Whether a test engine runs `shadow`, or the shadow run raises the
-    resolution, is for a decision.
+  - Mode `on` is the default for every engine, test engines included, and `Engine::start()` runs it. An
+    in-memory engine's scheduling-delay target is 2 ms at its idle baseline, twice the 1 ms resolution.
+    Encoding or decoding a payload of megabytes holds a runtime worker for longer than that in a debug
+    build. The engine then sets a limit near a test's own few starts a second and refuses its next
+    raw-gRPC start, which no SDK is there to retry. `payload_admission_limits` hit this in a workspace bar
+    and in CI. The five engine test files that push payloads of a megabyte or more
+    (`payload_admission_limits`, `run_growth_limits`, `signal_update_limits`,
+    `workflow_task_command_limits` and `continue_as_new_advice`) now start their engine with admission
+    `off`, through `tests/support/limits_engine.rs`: they check payload, history and command limits, not
+    admission. Every other engine built from the default configuration still runs mode `on`, as does an
+    embedder's engine in its own CI. Whether that default holds on a busy test host is for the shadow run's
+    resolution and a decision.

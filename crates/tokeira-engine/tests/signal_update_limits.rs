@@ -15,10 +15,13 @@
 //! update-with-start carries that refusal as its update's error
 //! (`tests/update_workflow_test.go:5806-5858 @ v1.31.0`).
 
+#[path = "support/limits_engine.rs"]
+mod limits_engine;
+
 use anyhow::{Context as _, Result, bail, ensure};
 use http::{HeaderMap, HeaderValue};
 use prost::Message as _;
-use tokeira_engine::{Engine, InProcessGrpcRequest, TemporalEndpoint};
+use tokeira_engine::{InProcessGrpcRequest, TemporalEndpoint};
 use tokeira_proto::{
     common::{Payload, Payloads, WorkflowExecution, WorkflowType},
     enums::{
@@ -359,7 +362,7 @@ fn expect_signal_limit<T: std::fmt::Debug>(result: std::result::Result<T, Status
 /// duplicate, and fails the signal of another workflow on its sender.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_at_the_signal_limit_refuses_every_new_signal() -> Result<()> {
-    let engine = Engine::start().await?;
+    let engine = limits_engine::start().await?;
     let endpoint = engine.endpoint();
     let target = "signal-limit";
     start(&endpoint, target).await?;
@@ -405,7 +408,7 @@ async fn a_run_at_the_signal_limit_refuses_every_new_signal() -> Result<()> {
 /// and the worker's next task carries the ten.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_with_ten_updates_in_flight_refuses_the_eleventh() -> Result<()> {
-    let engine = Engine::start().await?;
+    let engine = limits_engine::start().await?;
     let endpoint = engine.endpoint();
     let name = "in-flight-limit";
     start(&endpoint, name).await?;
@@ -434,7 +437,7 @@ async fn a_run_holding_nearly_20_mib_of_update_requests_refuses_the_next() -> Re
         5 * request_size < IN_FLIGHT_PAYLOADS_LIMIT && 6 * request_size >= IN_FLIGHT_PAYLOADS_LIMIT,
         "requests of {request_size} bytes"
     );
-    let engine = Engine::start().await?;
+    let engine = limits_engine::start().await?;
     let endpoint = engine.endpoint();
     let name = "in-flight-payloads";
     start(&endpoint, name).await?;
@@ -449,7 +452,7 @@ async fn a_run_holding_nearly_20_mib_of_update_requests_refuses_the_next() -> Re
 /// with the update's error, the start's being aborted.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_update_with_start_at_the_in_flight_limit_carries_the_updates_refusal() -> Result<()> {
-    let engine = Engine::start().await?;
+    let engine = limits_engine::start().await?;
     let endpoint = engine.endpoint();
     let name = "update-with-start-limit";
     start(&endpoint, name).await?;

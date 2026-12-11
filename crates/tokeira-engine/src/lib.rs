@@ -90,6 +90,8 @@ pub mod observability;
 mod peer;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod single_node_claim_live_tests;
+#[cfg(test)]
+mod start_admission_tests;
 mod storage_maintenance;
 
 pub use listener::{EngineListenError, EngineListener, EngineListenerShutdownError};
@@ -108,7 +110,7 @@ use tokeira_clock::{Clock, system_clock};
 use tokeira_config::{Cli, CliCommand, ConfigStorageKind, PeerCredentialCommand};
 pub use tokeira_config::{
     DsqlMigrationPolicy, EmbeddedEngineConfig, EmbeddedStorageConfig, SnapshotPolicyConfig,
-    TokeiraConfig,
+    StartAdmission, TokeiraConfig,
 };
 pub use tokeira_storage::dsql::{SchemaIncompatibility, SchemaIncompatibilityCategory};
 
@@ -492,6 +494,8 @@ pub struct Engine {
     startup_report: EngineStartupReport,
     shutdown_coordinator: Option<EmbeddedShutdownCoordinator>,
     listeners: listener::ListenerRegistry,
+    #[cfg(any(test, feature = "test-support"))]
+    start_limit: Option<Arc<tokeira_runtime::StartLimit>>,
 }
 
 /// Storage mode selected by the explicit embedded startup boundary.
@@ -1088,6 +1092,8 @@ impl Engine {
             ownership: None,
         };
         let engine = Self {
+            #[cfg(any(test, feature = "test-support"))]
+            start_limit: stack.start_limit,
             component_visibility_store: stack.component_visibility_store,
             chasm_engine: stack.chasm_engine,
             registry: stack.registry,
@@ -1148,6 +1154,13 @@ impl Engine {
     /// Return the complete redacted report for the startup that produced this engine.
     pub fn startup_report(&self) -> &EngineStartupReport {
         &self.startup_report
+    }
+
+    /// The start limit this engine's client starts consult, or `None` in mode
+    /// `off`. A test drives it by hand through its `_at` methods.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn start_limit(&self) -> Option<&Arc<tokeira_runtime::StartLimit>> {
+        self.start_limit.as_ref()
     }
 
     /// Return a cloneable raw-protobuf endpoint for this engine.
@@ -1460,6 +1473,8 @@ async fn start_embedded_dsql(
         ownership: Some(ownership),
     };
     let engine = Engine {
+        #[cfg(any(test, feature = "test-support"))]
+        start_limit: stack.start_limit,
         component_visibility_store: stack.component_visibility_store,
         chasm_engine: stack.chasm_engine,
         registry: stack.registry,
@@ -3094,6 +3109,8 @@ enum ConstructedStack {
 struct EmbeddedStack {
     #[cfg(any(test, feature = "test-support"))]
     manual: Option<Box<manual::ManualStack>>,
+    #[cfg(any(test, feature = "test-support"))]
+    start_limit: Option<Arc<tokeira_runtime::StartLimit>>,
     component_visibility_store: chasm_extensions::VisibilityQueryStore,
     chasm_engine: Arc<tokeira_runtime::chasm::ChasmEngine>,
     registry: Arc<tokeira_chasm::Registry>,
@@ -3483,6 +3500,9 @@ async fn build_dsql_stack(
     let worker_task_provenance: Arc<dyn WorkerTaskProvenanceStore> = Arc::new(
         tokeira_storage::dsql::DsqlWorkerTaskProvenanceStore::new(director.clone()),
     );
+    // The tick loop reads the commit and permit measurements every DSQL
+    // surface records through this director (`load-driven-admission`).
+    let storage_signals = Some(director.signals());
     let visibility_store = DsqlVisibilityStore::new(director);
     // Before anything here can apply an image (the projectors, the CHASM visibility
     // adapter, the visibility repair scanner), copy an earlier release's attribute
@@ -3514,6 +3534,7 @@ async fn build_dsql_stack(
         chasm_node_repo,
         false,
         budget_applier,
+        storage_signals,
         extensions,
         peer,
         // DSQL stores judge their deadlines on the host's clock.
@@ -3621,6 +3642,9 @@ async fn build_in_memory_stack_with_construction(
                 recover_self_assigned_shard,
                 // The in-memory store has no connection reservoir to budget.
                 Arc::new(NoopConnectionBudgetApplier),
+                // It records no commit or permit measurements either: its
+                // engine judges load from its scheduling delay alone.
+                None,
                 extensions,
                 peer,
                 clock,
@@ -3882,6 +3906,7 @@ async fn build_service_stack_with_storage<R, L, S, V, F>(
     chasm_node_repo: Arc<dyn tokeira_storage::ChasmNodeRepository>,
     recover_self_assigned_shard: bool,
     budget_applier: Arc<dyn ConnectionBudgetApplier>,
+    storage_signals: Option<Arc<tokeira_storage::StorageSignals>>,
     extensions: ChasmExtensions,
     peer: Option<tokeira_edge::grpc::workflow_offer::PeerOfferEndpoint>,
     clock: Arc<dyn Clock>,
@@ -4165,6 +4190,20 @@ where
     let chasm_nexus_client = nexus_completion_deps.client.clone();
     let chasm_nexus_config = nexus_completion_deps.config.clone();
 
+    // Start admission that follows load (`load-driven-admission`). The mode is
+    // read here, once: `on` and `shadow` share one limit between the runtime's
+    // workflow starts and the activity bridge's starts, and `off` builds
+    // neither the limit nor its tick loop, so nothing is measured.
+    let start_limit = match effective_config.emergency.start_admission {
+        tokeira_config::StartAdmission::On => {
+            Some(Arc::new(tokeira_runtime::StartLimit::new(true)))
+        }
+        tokeira_config::StartAdmission::Shadow => {
+            Some(Arc::new(tokeira_runtime::StartLimit::new(false)))
+        }
+        tokeira_config::StartAdmission::Off => None,
+    };
+
     let worker_compute_deployment_repository = worker_deployment_repository.clone();
     let runtime = TokeiraRuntime::new_with_construction(
         repo.clone(),
@@ -4207,6 +4246,7 @@ where
     )
     .with_worker_deployment_repository(worker_deployment_repository)
     .with_task_queue_config_store(task_queue_config_store.clone())
+    .with_start_limit(start_limit.clone())
     .with_delivery_mode_provider(Arc::new(
         tokeira_runtime::ConfiguredDeliveryModeProvider::new(
             tokeira_runtime::StaticDeliveryPolicy {
@@ -4301,6 +4341,16 @@ where
             background_cancel.clone(),
             clock.clone(),
         );
+        // A manually driven stack runs no tick loop, so its limit stays open
+        // unless a test drives it by hand.
+        if let Some(limit) = &start_limit {
+            let ticks = tokeira_runtime::admission::spawn(
+                limit.clone(),
+                storage_signals.clone(),
+                background_cancel.clone(),
+            );
+            let _start_limit_ticks = engine_tasks.track_join(ticks);
+        }
     }
     let _worker_compute_service = if background && effective_config.policy.worker_compute.enabled {
         let controller_repository = worker_compute_repository
@@ -4788,7 +4838,8 @@ where
                 activity_config.clone(),
                 DEFAULT_MAX_ID_LENGTH,
             )
-            .with_dispatch_executor(dispatch_executor.clone()),
+            .with_dispatch_executor(dispatch_executor.clone())
+            .with_start_limit(start_limit.clone()),
         );
         // Weak engine handles break the ownership cycle. Register every role before
         // rebuild/serve; extension executors join the same multiplexer below.
@@ -4945,11 +4996,14 @@ where
                     operator: operator_grpc.clone(),
                     passes,
                     tasks: manual::TaskOwner::new(runtime_tasks.clone()),
+                    start_limit: start_limit.clone(),
                 })
             });
             return Ok(ConstructedStack::Embedded(EmbeddedStack {
                 #[cfg(any(test, feature = "test-support"))]
                 manual,
+                #[cfg(any(test, feature = "test-support"))]
+                start_limit,
                 component_visibility_store: chasm_extensions::VisibilityQueryStore(Arc::new(
                     visibility_query_store,
                 )),

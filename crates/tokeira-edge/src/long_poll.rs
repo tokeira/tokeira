@@ -119,9 +119,9 @@ pub(crate) const MIN_TASK_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 ///
 /// v1.31.0's workflow, activity and Nexus poll handlers make this check first
 /// (`service/frontend/workflow_handler.go:1017,1287,5943 @ v1.31.0`), once interceptors
-/// such as namespace validation and authorization have run. Callers therefore make it
-/// straight after authorization, before the poll records its worker, heartbeats or
-/// poller. The refusal is an error rather than [`task_poll_deadline`]'s empty answer,
+/// such as namespace validation, authorization and the concurrent-poll limit have run.
+/// Callers therefore make it straight after the poll takes its place under
+/// [`LongPollGate`], before the poll records its worker, heartbeats or poller. The refusal is an error rather than [`task_poll_deadline`]'s empty answer,
 /// so a worker whose timeout is missing or set too short hears about it.
 ///
 /// A gRPC caller sets the deadline with its call timeout, which arrives as the
@@ -197,6 +197,14 @@ pub(crate) fn task_poll_deadline(
 /// [`LongPollGate::try_acquire`] does the same. Unlike v1.32.0, which counts per
 /// namespace and per method, the cap counts every task poll together, because it bounds
 /// what the whole process holds open.
+///
+/// Each poll handler takes its place straight after namespace validation and
+/// authorization, before any check of the poll's own. That is where both releases count
+/// a poll: the limiter interceptor runs after the namespace-validation, authorization and
+/// namespace-state interceptors and before the handler
+/// (`service/frontend/fx.go:265-277 @ v1.31.0`, `:294-306 @ v1.32.0`). A poll over the cap
+/// is therefore refused whatever its deadline or task queue, and before it records a
+/// heartbeat, a polled deployment or a poller, or claims a task.
 #[derive(Clone, Debug)]
 pub struct LongPollGate {
     /// The places under the cap, or `None` when no cap is set.

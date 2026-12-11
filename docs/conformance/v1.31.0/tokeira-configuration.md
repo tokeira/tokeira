@@ -430,6 +430,7 @@ All accepted production leaves are listed below. Fields are startup-static; chan
 | `emergency.cap_poll_admission` | emergency | `<unset>` | no | yes | — | Emergency-only cap on concurrent poll admission. |
 | `emergency.disable_stickiness` | emergency | `false` | no | yes | — | Emergency-only restriction that disables sticky execution. |
 | `emergency.freeze_projection` | emergency | `false` | no | yes | — | Emergency-only restriction that freezes projection advancement. |
+| `emergency.start_admission` | emergency | `"on"` | no | yes | — | Start admission that follows load: `on` refuses new-run starts while the engine is overloaded, `shadow` only reports the limit it would apply, `off` reads no load signals. |
 | `infrastructure.cluster_name` | infrastructure | `"tokeira-local"` | no | yes | — | Stable cluster label used in operator output and telemetry. |
 | `infrastructure.dsql.admin_role_arn` | infrastructure | `<unset>` | no | yes | — | Provisioning identity for DSQL administrative operations. |
 | `infrastructure.dsql.conn_lease_table` | infrastructure | `<unset>` | no | yes | — | No longer used; still accepted so existing configurations load, ignored with a warning at startup. |

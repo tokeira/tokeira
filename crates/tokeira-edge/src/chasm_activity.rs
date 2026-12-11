@@ -36,7 +36,10 @@ use tokeira_storage::test_hooks::{Rediscovery, ResourceKey};
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use prost::Message as _;
@@ -50,8 +53,10 @@ use tokeira_chasm_activity::{
     next_callback_retry_deadline, next_timeout_deadline, retry_decision, timeout_event,
     validate_and_normalize,
 };
-use tokeira_runtime::chasm::{
-    ChasmEngine, Engine, PollOutcome, PollRequest, TimeoutEvaluator, TypedEngine,
+use tokeira_runtime::{
+    StartLimit, StartRefusedForLoad,
+    admission::StartCall,
+    chasm::{ChasmEngine, Engine, PollOutcome, PollRequest, TimeoutEvaluator, TypedEngine},
 };
 use tokeira_types::ArchetypeId;
 
@@ -702,6 +707,10 @@ pub struct ActivityBridge {
     max_id_length: usize,
     archetype_id: u32,
     dispatch_executor: Option<Arc<ActivityDispatchExecutor>>,
+    /// Start admission that follows load, asked by a client's
+    /// `StartActivityExecution` that is about to create an execution. `None`
+    /// when `emergency.start_admission` is `off`.
+    start_limit: Option<Arc<StartLimit>>,
 }
 
 impl std::fmt::Debug for ActivityBridge {
@@ -727,7 +736,15 @@ impl ActivityBridge {
             max_id_length,
             archetype_id,
             dispatch_executor: None,
+            start_limit: None,
         }
+    }
+
+    /// Attach the start limit that a client's start asks where it is about to
+    /// create an execution.
+    pub fn with_start_limit(mut self, limit: Option<Arc<StartLimit>>) -> Self {
+        self.start_limit = limit;
+        self
     }
 
     /// Attach the executor registered with this engine's multiplexer, so polls
@@ -800,9 +817,20 @@ impl ActivityBridge {
     /// the scheduled execution (Requirement 11.8). Validates and normalizes the
     /// request first (Requirement 11.9), then atomically creates the root, attaches
     /// callbacks and schedules dispatch/timers. An idempotent repeat reuses the run.
+    ///
+    /// Where the start would create an execution it first asks the start limit
+    /// for a place, and without one answers [`EdgeError::StartRefusedForLoad`]
+    /// having written nothing.
     pub async fn start(&self, req: StartActivity) -> EdgeResult<StartActivityOutcome> {
         self.ensure_enabled()?;
-        start_activity(&self.engine, &self.config, self.max_id_length, req).await
+        start_activity(
+            &self.engine,
+            &self.config,
+            self.max_id_length,
+            self.start_limit.as_deref(),
+            req,
+        )
+        .await
     }
 
     /// Describe an activity execution (Requirement 11.8).
@@ -1745,10 +1773,14 @@ pub(crate) fn retry_policy_fields(
 }
 
 /// Shared admission and creation path for public starts and staged activity tasks.
+///
+/// `start_limit` is set only for a client's `StartActivityExecution`; a staged
+/// task is the engine's own start and never asks it.
 pub(crate) async fn start_activity(
     engine: &Arc<ChasmEngine>,
     config: &ActivityConfig,
     max_id_length: usize,
+    start_limit: Option<&StartLimit>,
     req: StartActivity,
 ) -> EdgeResult<StartActivityOutcome> {
     let normalized = validate_and_normalize(&ActivityRequest {
@@ -1795,6 +1827,14 @@ pub(crate) async fn start_activity(
 
     let typed = TypedEngine::<ActivityExecution>::new(engine.clone());
     let request_id = req.request_id.clone().unwrap_or_default();
+    // The CHASM engine runs the initializer only once the business-id policy has
+    // decided to create the execution, and before anything is written, so the
+    // start limit is asked there. A fenced create re-runs the initializer, and
+    // the place the call already holds stays taken: it asks once. `refused`
+    // tells the abort the limit caused apart from the engine's own errors.
+    let admitted = AtomicBool::new(start_limit.is_none());
+    let refused = AtomicBool::new(false);
+    let (admitted, refused) = (&admitted, &refused);
     // Both pinned handlers schedule inside StartExecution, not in a later commit
     // (`chasm/lib/activity/handler.go @ v1.31.0` and `@ v1.32.0`). An attach
     // rejection aborts creation; idempotent starts never reapply this initializer.
@@ -1805,6 +1845,15 @@ pub(crate) async fn start_activity(
             req.request_id,
             req.policy,
             move |activity, ctx| {
+                if let Some(limit) = start_limit
+                    && !admitted.load(Ordering::Relaxed)
+                {
+                    if let Err(refusal) = limit.admit(StartCall::StartActivityExecution) {
+                        refused.store(true, Ordering::Relaxed);
+                        return Err(ChasmError::FailedPrecondition(refusal.to_string()));
+                    }
+                    admitted.store(true, Ordering::Relaxed);
+                }
                 if !req.callbacks.is_empty() {
                     activity.apply(
                         ActivityEvent::CallbacksAttached {
@@ -1819,7 +1868,13 @@ pub(crate) async fn start_activity(
             },
         )
         .await
-        .map_err(map_chasm_err)?;
+        .map_err(|error| {
+            if refused.load(Ordering::Relaxed) {
+                EdgeError::StartRefusedForLoad(StartRefusedForLoad.to_string())
+            } else {
+                map_chasm_err(error)
+            }
+        })?;
     Ok(StartActivityOutcome {
         reference: outcome.reference,
         started: outcome.created,
@@ -2278,6 +2333,109 @@ mod tests {
             .expect("UseExisting returns existing");
         assert!(!use_existing.started);
         assert_eq!(use_existing.reference.execution_key.run_id, first_run);
+    }
+
+    /// Fill `limit` so it refuses every start the clock reaches before its
+    /// tick: a limit set at a time far ahead of the clock earns no token
+    /// until then, so once its one token is taken it has none to give.
+    fn refuse_every_start(limit: &tokeira_runtime::StartLimit) {
+        let far = std::time::Duration::from_secs(1_000_000_000);
+        let overloaded = [tokeira_runtime::admission::SignalReading {
+            signal: "scheduling_delay",
+            value: Some(1.0),
+            target: 0.5,
+        }];
+        assert_eq!(
+            limit.tick_at(far, &overloaded),
+            tokeira_runtime::admission::Decision::Set
+        );
+        limit
+            .admit_at(far, StartCall::StartActivityExecution)
+            .expect("the bucket's one token");
+    }
+
+    // Feature: load-driven-admission: a start refused for load writes nothing
+    // and answers the overloaded refusal.
+    #[tokio::test]
+    async fn a_start_refused_for_load_creates_no_execution() {
+        let limit = Arc::new(tokeira_runtime::StartLimit::new(true));
+        refuse_every_start(&limit);
+        let bridge = bridge(true).with_start_limit(Some(limit));
+        let ns = uuid::Uuid::new_v4().to_string();
+        let request = start_with(&ns, "act-load", "req-load", BusinessIdPolicy::default());
+        let key = ExecutionKey::new(ns.clone(), "act-load".to_owned(), request.run_id.clone());
+        let error = bridge
+            .start(request)
+            .await
+            .expect_err("the start is refused");
+        assert!(
+            matches!(
+                &error,
+                EdgeError::StartRefusedForLoad(message)
+                    if message == "The server is at capacity; retry the start after a backoff."
+            ),
+            "got {error:?}"
+        );
+        assert!(matches!(
+            bridge.describe(key).await,
+            Err(EdgeError::NotFound(_))
+        ));
+    }
+
+    // Feature: load-driven-admission: a start that returns an existing
+    // execution creates nothing, so it never asks the limit.
+    #[tokio::test]
+    async fn a_start_that_returns_an_existing_execution_is_not_counted() {
+        use tokeira_chasm::{BusinessIdConflictPolicy, BusinessIdReusePolicy};
+        let limit = Arc::new(tokeira_runtime::StartLimit::new(true));
+        let bridge = bridge(true).with_start_limit(Some(Arc::clone(&limit)));
+        let ns = uuid::Uuid::new_v4().to_string();
+        let first = bridge
+            .start(start_with(
+                &ns,
+                "act-k",
+                "req-first",
+                BusinessIdPolicy::default(),
+            ))
+            .await
+            .expect("an open limit admits the first start");
+        assert!(first.started);
+        refuse_every_start(&limit);
+
+        let same = bridge
+            .start(start_with(
+                &ns,
+                "act-k",
+                "req-first",
+                BusinessIdPolicy::default(),
+            ))
+            .await
+            .expect("the same request id returns the execution");
+        assert!(!same.started);
+        let use_existing = bridge
+            .start(start_with(
+                &ns,
+                "act-k",
+                "req-use",
+                BusinessIdPolicy {
+                    reuse: BusinessIdReusePolicy::AllowDuplicate,
+                    conflict: BusinessIdConflictPolicy::UseExisting,
+                },
+            ))
+            .await
+            .expect("UseExisting returns the execution");
+        assert!(!use_existing.started);
+        assert!(matches!(
+            bridge
+                .start(start_with(
+                    &ns,
+                    "act-other",
+                    "req-new",
+                    BusinessIdPolicy::default()
+                ))
+                .await,
+            Err(EdgeError::StartRefusedForLoad(_))
+        ));
     }
 
     // Feature: activity-executions-first-class, task 1.3 (reuse policy, terminal run):

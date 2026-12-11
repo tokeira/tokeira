@@ -987,6 +987,39 @@ pub struct EmergencyConfig {
     pub freeze_projection: bool,
     #[serde(default)]
     pub cap_poll_admission: Option<u32>,
+    /// Start admission that follows load. Read once, at startup.
+    #[serde(default)]
+    pub start_admission: StartAdmission,
+}
+
+/// How the engine admits new-run starts under load (`load-driven-admission`).
+///
+/// The engine measures its own load and, in mode `on`, refuses a client's
+/// start that would create a run while it is overloaded. No setting gives a
+/// rate, a limit or a target: those follow the measurements. An unknown value
+/// fails the config's parse, naming the field and the allowed values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StartAdmission {
+    /// Refuse new-run starts above the start limit.
+    #[default]
+    On,
+    /// Work out and report the start limit as in mode `on`, and refuse
+    /// nothing.
+    Shadow,
+    /// Read no load signals and refuse nothing.
+    Off,
+}
+
+impl StartAdmission {
+    /// The value as the config file spells it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StartAdmission::On => "on",
+            StartAdmission::Shadow => "shadow",
+            StartAdmission::Off => "off",
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -1549,6 +1582,12 @@ impl TokeiraConfig {
         if let Some(cap) = self.emergency.cap_poll_admission {
             warnings.push(format!(
                 "emergency override active: cap_poll_admission = {cap}"
+            ));
+        }
+        if self.emergency.start_admission != StartAdmission::On {
+            warnings.push(format!(
+                "emergency override active: start_admission = {}",
+                self.emergency.start_admission.as_str()
             ));
         }
         warnings
@@ -2220,10 +2259,53 @@ mod tests {
         config.infrastructure.placement.bundle_count = 64;
         config.infrastructure.observability.log_format = LogFormatConfig::Json;
         config.emergency.cap_poll_admission = Some(10);
+        config.emergency.start_admission = StartAdmission::Shadow;
 
         let encoded = config.to_toml().unwrap();
         let decoded: TokeiraConfig = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded, config);
+    }
+
+    #[test]
+    fn start_admission_parses_its_three_values_and_defaults_to_on() {
+        assert_eq!(
+            TokeiraConfig::default().emergency.start_admission,
+            StartAdmission::On
+        );
+        let parsed: EmergencyConfig = toml::from_str("").unwrap();
+        assert_eq!(parsed.start_admission, StartAdmission::On);
+        for (text, mode) in [
+            ("on", StartAdmission::On),
+            ("shadow", StartAdmission::Shadow),
+            ("off", StartAdmission::Off),
+        ] {
+            let parsed: EmergencyConfig =
+                toml::from_str(&format!("start_admission = \"{text}\"")).unwrap();
+            assert_eq!(parsed.start_admission, mode);
+            assert_eq!(mode.as_str(), text);
+        }
+    }
+
+    #[test]
+    fn an_unknown_start_admission_is_refused_naming_the_field_and_values() {
+        let error = toml::from_str::<TokeiraConfig>("[emergency]\nstart_admission = \"auto\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("start_admission"), "{error}");
+        for value in ["on", "shadow", "off"] {
+            assert!(error.contains(value), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_start_admission_other_than_on_warns() {
+        let mut config = TokeiraConfig::default();
+        assert!(config.emergency_warnings().is_empty());
+        config.emergency.start_admission = StartAdmission::Off;
+        assert_eq!(
+            config.emergency_warnings(),
+            ["emergency override active: start_admission = off"]
+        );
     }
 
     #[test]
@@ -2715,13 +2797,18 @@ mod tests {
             disable_stickiness in any::<bool>(),
             freeze_projection in any::<bool>(),
             cap_poll_admission in proptest::option::of(1u32..1000),
+            start_admission in arb_start_admission(),
         ) {
             let mut config = TokeiraConfig::default();
             config.emergency.disable_stickiness = disable_stickiness;
             config.emergency.freeze_projection = freeze_projection;
             config.emergency.cap_poll_admission = cap_poll_admission;
+            config.emergency.start_admission = start_admission;
             let json = config.to_redacted_json();
-            let has_override = disable_stickiness || freeze_projection || cap_poll_admission.is_some();
+            let has_override = disable_stickiness
+                || freeze_projection
+                || cap_poll_admission.is_some()
+                || start_admission != StartAdmission::On;
 
             prop_assert_eq!(json.get("_warnings").is_some(), has_override);
         }
@@ -2745,35 +2832,49 @@ mod tests {
         }
     }
 
+    fn arb_start_admission() -> impl Strategy<Value = StartAdmission> {
+        prop_oneof![
+            Just(StartAdmission::On),
+            Just(StartAdmission::Shadow),
+            Just(StartAdmission::Off),
+        ]
+    }
+
     fn arb_valid_config() -> impl Strategy<Value = TokeiraConfig> {
         (
-            "[a-zA-Z0-9_-]{1,32}",
-            "[a-z]{2}-[a-z]+-[0-9]",
-            any::<bool>(),
-            any::<bool>(),
-            prop_oneof![Just(OtlpProtocol::Grpc), Just(OtlpProtocol::Http)],
-            0.0f64..=1.0,
-            prop_oneof![Just(LogFormatConfig::Text), Just(LogFormatConfig::Json)],
-            1u32..=36_500,
-            1u32..=100_000,
-            1u32..=10_000,
-            any::<bool>(),
-            any::<bool>(),
+            (
+                "[a-zA-Z0-9_-]{1,32}",
+                "[a-z]{2}-[a-z]+-[0-9]",
+                any::<bool>(),
+                any::<bool>(),
+                prop_oneof![Just(OtlpProtocol::Grpc), Just(OtlpProtocol::Http)],
+                0.0f64..=1.0,
+                prop_oneof![Just(LogFormatConfig::Text), Just(LogFormatConfig::Json)],
+                1u32..=36_500,
+                1u32..=100_000,
+                1u32..=10_000,
+                any::<bool>(),
+                any::<bool>(),
+            ),
+            (proptest::option::of(1u32..1000), arb_start_admission()),
         )
             .prop_map(
                 |(
-                    cluster_name,
-                    region,
-                    metrics_enabled,
-                    otlp_enabled,
-                    otlp_protocol,
-                    trace_sample_rate,
-                    log_format,
-                    default_retention_days,
-                    target_workflow_starts_per_second,
-                    target_p99_wft_latency_ms,
-                    enable_fairness,
-                    worker_compute_enabled,
+                    (
+                        cluster_name,
+                        region,
+                        metrics_enabled,
+                        otlp_enabled,
+                        otlp_protocol,
+                        trace_sample_rate,
+                        log_format,
+                        default_retention_days,
+                        target_workflow_starts_per_second,
+                        target_p99_wft_latency_ms,
+                        enable_fairness,
+                        worker_compute_enabled,
+                    ),
+                    (cap_poll_admission, start_admission),
                 )| TokeiraConfig {
                     infrastructure: InfrastructureConfig {
                         peer: None,
@@ -2816,7 +2917,11 @@ mod tests {
                         },
                         dsql: DsqlCapacityConfig::default(),
                     },
-                    emergency: EmergencyConfig::default(),
+                    emergency: EmergencyConfig {
+                        cap_poll_admission,
+                        start_admission,
+                        ..EmergencyConfig::default()
+                    },
                 },
             )
     }

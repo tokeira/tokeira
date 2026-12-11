@@ -110,6 +110,17 @@ pub enum EdgeError {
     #[error("{0}")]
     LaneOverloaded(String),
 
+    /// A client's start was about to create a run while the engine is
+    /// overloaded, and the start limit had no place for it; nothing was
+    /// written (`load-driven-admission`). The same shape as
+    /// [`EdgeError::LaneOverloaded`], v1.32.0's `ErrCacheFull`:
+    /// RESOURCE_EXHAUSTED, cause SYSTEM_OVERLOADED, scope SYSTEM
+    /// (`common/cache/lru.go @ v1.32.0`, unchanged from v1.31.0), with the
+    /// runtime's own message. A variant of its own keeps start refusals apart
+    /// from lane refusals in metrics.
+    #[error("{0}")]
+    StartRefusedForLoad(String),
+
     /// Storage had no free database connection for the request, which did not
     /// run. v1.31.0's `ErrPersistenceSystemLimitExceeded`: RESOURCE_EXHAUSTED
     /// with cause PERSISTENCE_LIMIT, scope SYSTEM and this exact message
@@ -295,6 +306,7 @@ impl EdgeError {
             EdgeError::WorkflowClosing => StatusCode::TOO_MANY_REQUESTS,
             EdgeError::WorkflowBusy => StatusCode::TOO_MANY_REQUESTS,
             EdgeError::LaneOverloaded(_) => StatusCode::TOO_MANY_REQUESTS,
+            EdgeError::StartRefusedForLoad(_) => StatusCode::TOO_MANY_REQUESTS,
             EdgeError::PersistenceLimitExceeded => StatusCode::TOO_MANY_REQUESTS,
             EdgeError::ConsistentQueryBufferExceeded => StatusCode::TOO_MANY_REQUESTS,
             EdgeError::WorkflowNotReady(_) => StatusCode::PRECONDITION_FAILED,
@@ -344,6 +356,7 @@ impl EdgeError {
             EdgeError::WorkflowClosing => "workflow_closing",
             EdgeError::WorkflowBusy => "workflow_busy",
             EdgeError::LaneOverloaded(_) => "lane_overloaded",
+            EdgeError::StartRefusedForLoad(_) => "start_refused_for_load",
             EdgeError::PersistenceLimitExceeded => "persistence_limit_exceeded",
             EdgeError::ConsistentQueryBufferExceeded => "consistent_query_buffer_exceeded",
             EdgeError::WorkflowNotReady(_) => "workflow_not_ready",
@@ -611,6 +624,9 @@ impl From<anyhow::Error> for EdgeError {
         }
         if let Some(overloaded) = value.downcast_ref::<tokeira_runtime::LaneOverloaded>() {
             return Self::LaneOverloaded(overloaded.to_string());
+        }
+        if let Some(refused) = value.downcast_ref::<tokeira_runtime::StartRefusedForLoad>() {
+            return Self::StartRefusedForLoad(refused.to_string());
         }
         // The close-attempted signal gate surfaces v1.31.0's
         // `ErrWorkflowClosing` (signal_workflow_util.go:63-70).

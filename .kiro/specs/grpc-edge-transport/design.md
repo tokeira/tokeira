@@ -94,7 +94,7 @@ The gRPC transport must preserve these invariants for poll traffic:
 4. **No refusal for load**: A parked poll holds a stream and a waiter, so the number open says little about load, and a refused poll leaves tasks unclaimed. The `LongPollGate` refuses only over the operator's emergency poll cap, at once, with `EdgeError::TooManyLongPolls` → `RESOURCE_EXHAUSTED` (`CONCURRENT_LIMIT`, `NAMESPACE`). Load is handled by refusing new starts ([load-driven-admission](../load-driven-admission/requirements.md)).
 5. **Blast-radius isolation**: A runtime/broker stall should not collapse the entire public API fleet. Because `api` and `poll` traffic have separate pressure profiles, the role separation (even within a single process) ensures that poll backpressure does not starve `api` request handling.
 
-These invariants inform how `WorkflowServiceGrpc` handles task polls differently from other RPCs — each takes a `LongPollPermit` from `LongPollGate::try_acquire` before entering the broker wait, and the permit is released on drop (timeout, task delivery, or client disconnect).
+These invariants inform how `WorkflowServiceGrpc` handles task polls differently from other RPCs — each takes a `LongPollPermit` from `LongPollGate::try_acquire` straight after authorization, before any check of the poll's own, and the permit is released on drop (timeout, task delivery, or client disconnect).
 
 ## Architecture
 
@@ -906,8 +906,8 @@ impl WorkflowService {
             headers, Some(&req.namespace),
             Action::PollActivityTaskQueue, true,
         ).await?;
-        ensure_local(self.router.route_task_queue(&req.namespace, &req.task_queue).await?)?;
         let _permit = self.long_polls.try_acquire()?;
+        ensure_local(self.router.route_task_queue(&req.namespace, &req.task_queue).await?)?;
         let internal = to_internal::poll_activity_request(req);
         let started = self.runtime
             .poll_activity_task(internal.queue, internal.worker_identity, internal.timeout)

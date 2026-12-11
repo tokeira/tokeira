@@ -602,6 +602,7 @@ fn expected_code(err: &EdgeError) -> Code {
         EdgeError::WorkflowClosing => Code::ResourceExhausted,
         EdgeError::WorkflowBusy => Code::ResourceExhausted,
         EdgeError::LaneOverloaded(_) => Code::ResourceExhausted,
+        EdgeError::StartRefusedForLoad(_) => Code::ResourceExhausted,
         EdgeError::PersistenceLimitExceeded => Code::ResourceExhausted,
         EdgeError::ConsistentQueryBufferExceeded => Code::ResourceExhausted,
         EdgeError::WorkflowNotReady(_) => Code::FailedPrecondition,
@@ -1496,6 +1497,7 @@ fn arb_edge_error() -> impl Strategy<Value = EdgeError> {
             }
         }),
         any::<bool>().prop_map(|_| EdgeError::TooManyLongPolls),
+        arb_small_string().prop_map(EdgeError::StartRefusedForLoad),
         arb_small_string().prop_map(|target| EdgeError::RemoteRouteUnsupported { target }),
         arb_small_string().prop_map(EdgeError::Internal),
     ]

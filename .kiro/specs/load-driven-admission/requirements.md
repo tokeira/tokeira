@@ -45,11 +45,12 @@ It builds on these specs and changes them only where it says so:
   start leg is reported the way that spec reports any failed start leg.
 
 **Behaviour authority:** Temporal server **v1.32.0**, for how a refusal looks on the wire. Every behaviour
-cited here is the same at v1.31.0. It is not the authority for when to refuse. v1.32.0 bounds load with
-configured limits: request rates per namespace, concurrent long polls per namespace and method
-(`frontend.namespaceCount`), and persistence rates. Tokeira configures none of them and measures its own load
-instead. Below overload, no reply changes. When Tokeira does refuse, the refusal has the shape v1.32.0 gives
-the matching condition.
+cited here is the same at v1.31.0, with one exception: v1.31.0 does not serve `StartNexusOperationExecution`,
+which v1.32.0 serves at `chasm/lib/nexusoperation/frontend.go:62 @ v1.32.0`. v1.32.0 is not the authority for
+when to refuse. It bounds load with configured limits: request rates per namespace, concurrent long polls per
+namespace and method (`frontend.namespaceCount`), and persistence rates. Tokeira configures none of them and
+measures its own load instead. Below overload, no reply changes. When Tokeira does refuse, the refusal has the
+shape v1.32.0 gives the matching condition.
 
 **How this maps onto Tokeira.** v1.32.0 refuses in its frontend interceptors and in history. Tokeira refuses
 a start in the runtime, at the point where the call is about to create a run. That point is after the
@@ -142,12 +143,17 @@ Code inspected at `e87dbcbc`. Function names are the stable anchors.
 **Behaviour in v1.32.0:**
 
 - A start can be refused with RESOURCE_EXHAUSTED, cause SYSTEM_OVERLOADED, scope SYSTEM, when the history
-  host's cache is full of executions in use (`ErrCacheFull`, `common/cache/lru.go @ v1.32.0`). The start path
-  takes a cache entry in `getMutableStateInfo` (`service/history/api/startworkflow/api.go @ v1.32.0`).
+  host's cache is full of executions in use (`ErrCacheFull`, `common/cache/lru.go @ v1.32.0`). Every start
+  takes a cache entry for its workflow id's current execution in `lockCurrentWorkflowExecution`, through
+  `GetOrCreateCurrentExecution` (`service/history/api/startworkflow/api.go:198-201, 235-251 @ v1.32.0`).
+  `getMutableStateInfo` takes another only when the workflow id is already in use or the start repeats an
+  earlier request.
 - A long poll over its namespace's concurrent limit is refused at once, without waiting, with
   RESOURCE_EXHAUSTED, cause CONCURRENT_LIMIT, scope NAMESPACE (`ErrNamespaceCountLimitServerBusy`,
   `common/rpc/interceptor/concurrent_request_limit.go @ v1.32.0`). The limit counts each method separately
-  per namespace (`ExecutionAPICountLimitOverride`, `service/frontend/configs/quotas.go @ v1.32.0`).
+  per namespace (`ExecutionAPICountLimitOverride`, `service/frontend/configs/quotas.go @ v1.32.0`). It counts
+  a poll after namespace validation and authorization and before the handler, so the poll's own checks,
+  such as its deadline and task queue, come after it (`service/frontend/fx.go:294-306 @ v1.32.0`).
 - A failed start leg of an Update-with-Start is returned as a multi-operation failure
   (`service/history/api/multioperation/api.go @ v1.32.0`).
 
@@ -309,7 +315,10 @@ claimed and admitted workflows finish.
 2. THE Edge SHALL NOT make a task poll wait for admission.
 3. WHERE the emergency poll cap is set, IF a task poll would take the open task polls past the cap, THEN THE
    Edge SHALL refuse it at once with the concurrent-limit refusal
-   (`ErrNamespaceCountLimitServerBusy`, `common/rpc/interceptor/concurrent_request_limit.go @ v1.32.0`).
+   (`ErrNamespaceCountLimitServerBusy`, `common/rpc/interceptor/concurrent_request_limit.go @ v1.32.0`),
+   straight after authorization and before the poll's own checks. For example, a poll with no deadline, or
+   with no task queue, gets the concurrent-limit refusal while the cap is full, and a refused poll records
+   no heartbeat or poller and claims no task.
 4. WHERE the emergency poll cap is set, THE Edge SHALL count workflow, activity and Nexus task polls in every
    namespace together.
 5. WHEN an open task poll ends, by a task, an empty response, an error or the caller's disconnect, THE Edge

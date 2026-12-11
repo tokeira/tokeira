@@ -78,7 +78,7 @@ use crate::{
     grpc::tracing_interceptor,
     history_wait::HistoryWaitRegistry,
     interceptors::{Action, EdgeContext, EdgeInterceptors, cross_namespace_commands_enabled},
-    long_poll::LongPollGate,
+    long_poll::{LongPollGate, LongPollPermit},
     metrics as edge_metrics,
     namespace_cache::{
         MIN_NAMESPACE_RETENTION_GLOBAL, MIN_NAMESPACE_RETENTION_LOCAL, NamespaceCache,
@@ -2793,6 +2793,11 @@ impl WorkflowService {
                         ),
                     )
                     .await?;
+                // Count the poll where v1.31.0 does: straight after authorization, before any
+                // check of the poll's own (see `LongPollGate`). The permit lives as long as this
+                // future, so every end of the poll, the caller's disconnect included, releases
+                // its place.
+                let _permit = self.long_polls.try_acquire()?;
                 crate::long_poll::validate_task_poll_timeout(
                     req.caller_deadline,
                     tokio::time::Instant::now(),
@@ -2946,10 +2951,6 @@ impl WorkflowService {
                         })
                         .await?;
                 }
-                // Never waits: over the emergency poll cap the poll is refused at once. The permit
-                // lives as long as this future, so every end of the poll, the caller's disconnect
-                // included, releases its place.
-                let _permit = self.long_polls.try_acquire()?;
                 let (_, task_queue) =
                     crate::translate::nexus::broker_queue(context.namespace_id()?, &req.task_queue);
                 let queue_key =
@@ -5195,6 +5196,11 @@ impl WorkflowService {
                         ),
                     )
                     .await?;
+                // Count the poll where v1.31.0 does: straight after authorization, before any
+                // check of the poll's own (see `LongPollGate`). The permit lives as long as this
+                // future, so every end of the poll, the caller's disconnect included, releases
+                // its place.
+                let _permit = self.long_polls.try_acquire()?;
                 crate::long_poll::validate_task_poll_timeout(
                     req.caller_deadline,
                     tokio::time::Instant::now(),
@@ -5243,10 +5249,6 @@ impl WorkflowService {
                 ) else {
                     return Ok(None);
                 };
-                // Never waits: over the emergency poll cap the poll is refused at once. The permit
-                // lives as long as this future, so every end of the poll, the caller's disconnect
-                // included, releases its place.
-                let _permit = self.long_polls.try_acquire()?;
                 let poller = self.poller_registry.register(
                     queue_key_for_poll(
                         namespace_id,
@@ -7507,6 +7509,17 @@ impl WorkflowService {
                                 EdgeError::ServiceUnavailable(error.to_string()),
                             )),
                         ),
+                        // The start would create a run while the engine is
+                        // overloaded: the start leg carries the overloaded
+                        // refusal and the update aborts as the sibling, as
+                        // any start-leg error does
+                        // (service/history/api/multioperation/api.go:344-353
+                        // @ v1.32.0).
+                        Ok(MultiOperationError::StartRefusedForLoad(refused)) => Ok(
+                            ExecuteMultiOperationOutcome::Failed(MultiOperationFailure::Start(
+                                EdgeError::StartRefusedForLoad(refused.to_string()),
+                            )),
+                        ),
                         // Update leg failed: run its source through the same
                         // anyhow→EdgeError pipeline standalone update uses so
                         // typed aborts (NotFound closing-abort,
@@ -7560,11 +7573,17 @@ impl WorkflowService {
         }
     }
 
+    /// Admit an activity task poll: authorize it, take its place under the emergency poll
+    /// cap, and run the poll's own checks.
+    ///
+    /// The caller keeps the returned permit for as long as the poll is open, across both
+    /// the standalone-activity pickup and the workflow-activity wait, so a poll over the
+    /// cap is refused before it can claim either kind of task.
     pub(crate) async fn admit_activity_task_queue_poll(
         &self,
         headers: &HeaderMap,
         req: &PollActivityTaskQueueRequest,
-    ) -> EdgeResult<EdgeContext> {
+    ) -> EdgeResult<(EdgeContext, LongPollPermit)> {
         let context = self
             .interceptors
             .begin_worker_preflight(
@@ -7589,6 +7608,9 @@ impl WorkflowService {
                 ),
             )
             .await?;
+        // Count the poll where v1.31.0 does: straight after authorization, before any check
+        // of the poll's own (see `LongPollGate`).
+        let permit = self.long_polls.try_acquire()?;
         crate::long_poll::validate_task_poll_timeout(
             req.caller_deadline,
             tokio::time::Instant::now(),
@@ -7617,9 +7639,13 @@ impl WorkflowService {
             req.is_sticky,
             Some(&req.worker_control_task_queue),
         )?;
-        Ok(context)
+        Ok((context, permit))
     }
 
+    /// Run an activity poll that `admit_activity_task_queue_poll` already admitted.
+    ///
+    /// The caller holds the admission's `LongPollPermit` until this future ends, so the
+    /// poll keeps its place under the emergency poll cap for as long as it is open.
     pub(crate) async fn poll_activity_task_queue_admitted(
         &self,
         headers: &HeaderMap,
@@ -7653,9 +7679,15 @@ impl WorkflowService {
             Some(namespace_label.as_str()),
             None,
             async move {
-                let ctx = match admitted {
-                    Some(context) => context,
-                    None => self.admit_activity_task_queue_poll(headers, &req).await?,
+                // An admitted poll's caller holds its permit; otherwise this future does, so
+                // every end of the poll, the caller's disconnect included, releases its place.
+                let (ctx, _permit) = match admitted {
+                    Some(context) => (context, None),
+                    None => {
+                        let (context, permit) =
+                            self.admit_activity_task_queue_poll(headers, &req).await?;
+                        (context, Some(permit))
+                    }
                 };
                 let target = ctx
                     .claims
@@ -7710,10 +7742,6 @@ impl WorkflowService {
                 }) else {
                     return Ok(ActivityPollResult::Workflow(None));
                 };
-                // Never waits: over the emergency poll cap the poll is refused at once. The permit
-                // lives as long as this future, so every end of the poll, the caller's disconnect
-                // included, releases its place.
-                let _permit = self.long_polls.try_acquire()?;
                 let poller = self.poller_registry.register(
                     queue_key_for_poll(
                         namespace_id,
@@ -10137,6 +10165,7 @@ fn grpc_error_code(error: &EdgeError) -> &'static str {
         EdgeError::WorkflowClosing => "resource_exhausted",
         EdgeError::WorkflowBusy => "resource_exhausted",
         EdgeError::LaneOverloaded(_) => "resource_exhausted",
+        EdgeError::StartRefusedForLoad(_) => "resource_exhausted",
         EdgeError::PersistenceLimitExceeded => "resource_exhausted",
         EdgeError::ConsistentQueryBufferExceeded => "resource_exhausted",
         EdgeError::WorkflowNotReady(_) => "failed_precondition",

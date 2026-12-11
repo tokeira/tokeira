@@ -35,6 +35,9 @@ pub struct ManualStack {
     pub passes: ManualPasses,
     /// Cancels on drop; explicit teardown or a retained observer joins tasks.
     pub tasks: TaskOwner,
+    /// The start limit client starts consult, or `None` in mode `off`. No
+    /// tick loop runs here, so it stays open unless the caller drives it.
+    pub start_limit: Option<Arc<tokeira_runtime::StartLimit>>,
 }
 
 /// Build an isolated in-memory stack without autonomous background work.
@@ -63,6 +66,9 @@ pub struct ManualOptions {
     pub store_hook: Option<Arc<dyn tokeira_storage::test_hooks::StoreHook>>,
     /// Observe, retain or drop disposable notifications within this stack only.
     pub hint_gate: Option<Arc<dyn tokeira_storage::test_hooks::HintGate>>,
+    /// `emergency.start_admission` for this stack; `on` by default, as in
+    /// production.
+    pub start_admission: super::StartAdmission,
 }
 
 /// Build through the production graph with explicit fixture feature selection.
@@ -74,6 +80,7 @@ pub async fn build_manual_stack_with_options(
     let mut config = super::TokeiraConfig::default();
     config.policy.compatibility.enable_activity_eager_execution = options.eager_activities;
     config.policy.compatibility.enable_standalone_activities = options.standalone_activities;
+    config.emergency.start_admission = options.start_admission;
     let owner = TaskOwner::new(RuntimeShutdownHandle::manual());
     let construction =
         tokeira_runtime::construction::RuntimeConstruction::manual(identities, owner.observer())

@@ -909,7 +909,7 @@ fn external_handler_failure(
                 data,
                 metadata: std::collections::BTreeMap::from([(
                     "encoding".to_string(),
-                    "json/plain".to_string(),
+                    b"json/plain".to_vec(),
                 )]),
                 external_payloads: Vec::new(),
             }])))

@@ -141,7 +141,7 @@ proptest! {
             let name = format!("key-{index}");
             let data = match kind { 0 => b"".as_slice(), 1 => b"null", 2 => b"[]", _ => b"kept" };
             let mut payload = Payload::new(data.to_vec());
-            payload.metadata.insert("encoding".into(), encoding);
+            payload.metadata.insert("encoding".into(), encoding.into_bytes());
             memo.0.insert(name.clone(), payload);
             search.0.insert(name.clone(), SearchAttrValue::KeywordList(if kind < 3 { Vec::new() } else { vec!["kept".into()] }));
             if kind >= 3 { kept.push(name); }

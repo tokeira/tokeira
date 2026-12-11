@@ -5226,7 +5226,15 @@ async fn nexus_callback_response(
     let token = header(TEMPORAL_CALLBACK_TOKEN_HEADER);
     let operation_token = header(NEXUS_OPERATION_TOKEN_HEADER);
     let state = header(NEXUS_OPERATION_STATE_HEADER);
-    let content_type = header(hyper::header::CONTENT_TYPE.as_str());
+    // A succeeded completion's content type becomes payload metadata, so a
+    // value that is UTF-8 but not ASCII is kept rather than read as absent
+    // (`to_str` takes visible ASCII only); v1.32.0 keeps any value's bytes
+    // (`common/nexus/payload_serializer.go:92-97 @ v1.32.0`).
+    let content_type = parts
+        .headers
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
+        .map(str::to_owned);
 
     // Bound the body before buffering it. This listener is network-exposed (default
     // bind is loopback, but operators may widen it) and reads the whole body *before*

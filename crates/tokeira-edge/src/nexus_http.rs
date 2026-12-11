@@ -36,7 +36,9 @@ use tokeira_proto::{
 use tokeira_runtime::{
     NexusHttpTaskRequest, NexusHttpTaskRequestVariant, NexusTaskBroker, NexusTaskLink,
     NexusTaskRequest,
+    go_quote::go_quote_bytes,
     nexus::{NexusEndpointSpecTarget, NexusEndpointStore, NexusEndpointStoreError},
+    read_quoted_media_parameter,
 };
 use tokeira_types::{NamespaceId, TaskQueueName};
 use tokio::sync::oneshot;
@@ -1214,11 +1216,21 @@ fn parse_media_type(value: &str) -> Option<(String, BTreeMap<String, String>)> {
     }
     let mut parameters = BTreeMap::new();
     for part in parts {
-        let (name, mut value) = part.trim().split_once('=')?;
+        let (name, value) = part.trim().split_once('=')?;
         let name = name.trim().to_ascii_lowercase();
-        value = value.trim();
-        value = strip_optional_quotes(value)?;
-        parameters.insert(name, value.to_owned());
+        let value = value.trim();
+        // A quoted value is read as Go reads it, so a message type quoted
+        // with `%q` comes back as it was written.
+        let value = if value.starts_with('"') {
+            let (value, rest) = read_quoted_media_parameter(value)?;
+            if !rest.is_empty() {
+                return None;
+            }
+            value
+        } else {
+            strip_optional_quotes(value)?.to_owned()
+        };
+        parameters.insert(name, value);
     }
     Some((media_type, parameters))
 }
@@ -1458,42 +1470,66 @@ fn serialize_payload_content(
     if payload.metadata.is_empty() {
         return x_temporal_payload(payload);
     }
+    // The encoding is compared byte for byte, as v1.32.0 switches on
+    // `string(payload.Metadata["encoding"])`
+    // (`common/nexus/payload_serializer.go:121 @ v1.32.0`).
     let encoding = payload
         .metadata
         .get("encoding")
-        .map(|value| String::from_utf8_lossy(value).into_owned())
+        .map(Vec::as_slice)
         .unwrap_or_default();
+    // A message type goes into the content-type header with Go's `%q`
+    // quoting, which writes a byte that isn't UTF-8 as `\x..`
+    // (`common/nexus/payload_serializer.go:122, 135, 140 @ v1.32.0`).
     let message_type = payload
         .metadata
         .get("messageType")
-        .map(|value| String::from_utf8_lossy(value).into_owned())
+        .map(Vec::as_slice)
         .unwrap_or_default();
     let mut header = BTreeMap::new();
-    match encoding.as_str() {
-        "unknown/nexus-content" => {
+    match encoding {
+        b"unknown/nexus-content" => {
             for (name, value) in &payload.metadata {
                 if name != "encoding" {
-                    header.insert(name.clone(), String::from_utf8_lossy(value).into_owned());
+                    // v1.32.0 writes each value's bytes into a header as they
+                    // are (`common/nexus/payload_serializer.go:125-130
+                    // @ v1.32.0`). Header values are text here, so a value
+                    // that isn't UTF-8 sends the payload proto-marshalled,
+                    // which keeps its bytes.
+                    let Ok(value) = std::str::from_utf8(value) else {
+                        return x_temporal_payload(payload);
+                    };
+                    header.insert(name.clone(), value.to_owned());
                 }
             }
         }
-        "json/protobuf" if payload.metadata.len() == 2 && !message_type.is_empty() => {
+        b"json/protobuf" if payload.metadata.len() == 2 && !message_type.is_empty() => {
             header.insert(
                 "type".to_owned(),
-                format!("application/json; format=protobuf; message-type=\"{message_type}\""),
+                format!(
+                    "application/json; format=protobuf; message-type={}",
+                    go_quote_bytes(message_type)
+                ),
             );
         }
-        "binary/protobuf" if payload.metadata.len() == 2 && !message_type.is_empty() => {
+        b"binary/protobuf" if payload.metadata.len() == 2 && !message_type.is_empty() => {
             header.insert(
                 "type".to_owned(),
-                format!("application/x-protobuf; message-type=\"{message_type}\""),
+                format!(
+                    "application/x-protobuf; message-type={}",
+                    go_quote_bytes(message_type)
+                ),
             );
         }
-        "json/plain" => {
+        // Metadata besides the encoding has no place in an `application/json`
+        // body, so such a payload goes proto-marshalled, which keeps it; this
+        // is new in v1.32.0 (`common/nexus/payload_serializer.go:141-145
+        // @ v1.32.0`).
+        b"json/plain" if payload.metadata.len() == 1 => {
             header.insert("type".to_owned(), "application/json".to_owned());
         }
-        "binary/null" if payload.metadata.len() == 1 => {}
-        "binary/plain" if payload.metadata.len() == 1 => {
+        b"binary/null" if payload.metadata.len() == 1 => {}
+        b"binary/plain" if payload.metadata.len() == 1 => {
             header.insert("type".to_owned(), "application/octet-stream".to_owned());
         }
         _ => return x_temporal_payload(payload),
@@ -2475,6 +2511,92 @@ mod tests {
         let response = handler.handle(oversized).await;
         assert_eq!(response.status, 400);
         assert_eq!(failure(&response)["message"], "invalid input");
+    }
+
+    #[test]
+    fn a_sync_result_keeps_metadata_the_header_form_cannot_carry() {
+        let content_type = |response: &NexusHttpResponse| {
+            response
+                .headers
+                .iter()
+                .find(|(name, _)| name == "Content-type")
+                .map(|(_, value)| value.clone())
+        };
+        let payload = |metadata: &[(&str, &[u8])]| common_proto::Payload {
+            metadata: metadata
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), value.to_vec()))
+                .collect(),
+            data: vec![0xc3, 0x28],
+            ..Default::default()
+        };
+        for sent in [
+            payload(&[
+                ("encoding", b"unknown/nexus-content"),
+                ("type", b"text/\xfe"),
+            ]),
+            payload(&[("encoding", b"json/plain\xff")]),
+            payload(&[("encoding", b"json/plain"), ("key-id", b"\xff\x00")]),
+        ] {
+            let response = payload_to_http(Some(&sent));
+            assert_eq!(
+                content_type(&response).as_deref(),
+                Some("application/x-temporal-payload")
+            );
+            assert_eq!(
+                common_proto::Payload::decode(response.body.as_slice()).expect("payload"),
+                sent
+            );
+        }
+    }
+
+    /// A message type is written with Go's `%q` quoting and read back as Go's
+    /// `mime.ParseMediaType` reads it, so one with a quote or a backslash
+    /// comes back as it was, and a byte that isn't UTF-8 arrives as the text
+    /// of its escape, as it does from v1.32.0.
+    #[test]
+    fn a_message_type_is_quoted_as_go_quotes_it() {
+        let payload = |encoding: &[u8], message_type: &[u8]| common_proto::Payload {
+            metadata: BTreeMap::from([
+                ("encoding".to_owned(), encoding.to_vec()),
+                ("messageType".to_owned(), message_type.to_vec()),
+            ]),
+            data: b"{}".to_vec(),
+            ..Default::default()
+        };
+        for (sent, content_type, received) in [
+            (
+                payload(b"binary/protobuf", b"pkg.Msg"),
+                r#"application/x-protobuf; message-type="pkg.Msg""#,
+                &b"pkg.Msg"[..],
+            ),
+            (
+                payload(b"json/protobuf", br#"a"b\c"#),
+                r#"application/json; format=protobuf; message-type="a\"b\\c""#,
+                br#"a"b\c"#,
+            ),
+            (
+                payload(b"json/protobuf", b"pkg.\xff"),
+                r#"application/json; format=protobuf; message-type="pkg.\xff""#,
+                br"pkg.\xff",
+            ),
+        ] {
+            let response = payload_to_http(Some(&sent));
+            assert_eq!(
+                response
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name == "Content-type")
+                    .map(|(_, value)| value.as_str()),
+                Some(content_type)
+            );
+            assert_eq!(response.body, sent.data);
+            let mut request = start_request(String::new(), response.body.clone());
+            request.headers = vec![("Content-Type".to_owned(), content_type.to_owned())];
+            let read = http_body_to_payload(&request).expect("payload");
+            assert_eq!(read.metadata["encoding"], sent.metadata["encoding"]);
+            assert_eq!(read.metadata["messageType"], received);
+        }
     }
 
     #[test]

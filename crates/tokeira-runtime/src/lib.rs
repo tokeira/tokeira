@@ -39,6 +39,7 @@ pub mod dispatch_rate_limit;
 pub mod drain;
 pub mod errors;
 pub mod fairness;
+pub mod go_quote;
 pub mod heartbeat;
 pub mod lane;
 pub mod membership;

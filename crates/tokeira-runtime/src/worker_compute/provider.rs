@@ -344,10 +344,12 @@ mod tests {
             }
             .encode_to_vec(),
             metadata: std::collections::BTreeMap::from([
-                ("encoding".to_owned(), "binary/protobuf".to_owned()),
+                ("encoding".to_owned(), b"binary/protobuf".to_vec()),
                 (
                     "messageType".to_owned(),
-                    tokeira_proto::compute::INVOKE_WORKER_RESPONSE_MESSAGE_TYPE.to_owned(),
+                    tokeira_proto::compute::INVOKE_WORKER_RESPONSE_MESSAGE_TYPE
+                        .as_bytes()
+                        .to_vec(),
                 ),
             ]),
             external_payloads: Vec::new(),

@@ -9506,7 +9506,7 @@ fn activity_finish_scheduled_event_id(kind: &HistoryEventKind) -> Option<i64> {
 /// workflow_task_completed_handler.go:48,659 @ v1.31.0).
 fn activity_id_not_started_details() -> Payloads {
     let mut metadata = std::collections::BTreeMap::new();
-    metadata.insert("encoding".to_string(), "json/plain".to_string());
+    metadata.insert("encoding".to_string(), b"json/plain".to_vec());
     Payloads(vec![tokeira_types::Payload {
         data: b"\"ACTIVITY_ID_NOT_STARTED\"".to_vec(),
         metadata,

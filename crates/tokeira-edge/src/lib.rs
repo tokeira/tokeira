@@ -139,7 +139,6 @@ pub mod chasm_activity;
 pub mod chasm_executors;
 pub mod conformance;
 pub mod errors;
-mod go_quote;
 pub mod grpc;
 pub mod health_service;
 pub mod history_wait;

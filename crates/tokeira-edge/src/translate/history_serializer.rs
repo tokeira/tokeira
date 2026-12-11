@@ -4177,6 +4177,64 @@ mod tests {
         assert!(decoded.failure_info.is_none());
     }
 
+    fn arb_wire_payload() -> impl Strategy<Value = proto_common::Payload> {
+        (
+            proptest::collection::vec(any::<u8>(), 0..8),
+            proptest::collection::btree_map(
+                "[a-zA-Z]{1,8}",
+                proptest::collection::vec(any::<u8>(), 0..8),
+                0..4,
+            ),
+            proptest::collection::vec(0i64..1_000, 0..2),
+        )
+            .prop_map(|(data, metadata, sizes)| proto_common::Payload {
+                data,
+                metadata,
+                external_payloads: sizes
+                    .into_iter()
+                    .map(|size_bytes| proto_common::payload::ExternalPayloadDetails { size_bytes })
+                    .collect(),
+            })
+    }
+
+    proptest! {
+        // A payload comes back from recorded history as it was sent, with
+        // every metadata value byte for byte, UTF-8 or not.
+        #[test]
+        fn payload_metadata_round_trips_through_recorded_history(
+            input in proptest::collection::vec(arb_wire_payload(), 0..3),
+            header in proptest::collection::btree_map("[a-z]{1,6}", arb_wire_payload(), 0..3),
+        ) {
+            let input = proto_common::Payloads { payloads: input };
+            let header = proto_common::Header { fields: header };
+            let event = HistoryEvent {
+                event_id: 5,
+                happened_at: OffsetDateTime::UNIX_EPOCH,
+                kind: HistoryEventKind::WorkflowExecutionSignaled {
+                    signal_name: "signal".into(),
+                    input: payloads_to_domain(&input),
+                    header: Some(headers_to_domain(&header)),
+                    links: Vec::new(),
+                    request_id: "request".into(),
+                    identity: None,
+                },
+            };
+            let run_key = RunKey(Uuid::from_u128(1));
+            let stored = tokeira_storage::codec::encode_history_events(&[event]).unwrap();
+            let recorded = tokeira_storage::codec::decode_history_events(run_key, &stored).unwrap();
+            let mut history =
+                tokeira_proto::history::History::decode(serialize_history(&recorded).as_slice())
+                    .unwrap();
+            let Some(Attributes::WorkflowExecutionSignaledEventAttributes(attributes)) =
+                history.events.remove(0).attributes
+            else {
+                panic!("expected WorkflowExecutionSignaled attributes");
+            };
+            prop_assert_eq!(attributes.input, Some(input));
+            prop_assert_eq!(attributes.header, Some(header));
+        }
+    }
+
     fn arb_namespace_id() -> impl Strategy<Value = NamespaceId> {
         any::<u128>().prop_map(|v| NamespaceId(Uuid::from_u128(v)))
     }

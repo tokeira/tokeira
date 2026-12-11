@@ -47,10 +47,13 @@ use tokeira_kernel::{Link, LinkWorkflowEventReference};
 use tokeira_types::{Payload, Payloads};
 use url::Url;
 
-use crate::nexus::{
-    CompletionDeliveryOutcome, NEXUS_OPERATION_STATE_HEADER, NEXUS_OPERATION_TOKEN_HEADER,
-    NexusCancelResult, NexusCompletion, NexusCompletionClient, NexusHttpClient,
-    NexusHttpFailureBody, NexusStartResult, TEMPORAL_CALLBACK_TOKEN_HEADER,
+use crate::{
+    go_quote::go_quote_bytes,
+    nexus::{
+        CompletionDeliveryOutcome, NEXUS_OPERATION_STATE_HEADER, NEXUS_OPERATION_TOKEN_HEADER,
+        NexusCancelResult, NexusCompletion, NexusCompletionClient, NexusHttpClient,
+        NexusHttpFailureBody, NexusStartResult, TEMPORAL_CALLBACK_TOKEN_HEADER,
+    },
 };
 
 // Header names and the operation-unsuccessful status are lower-cased wire
@@ -259,10 +262,15 @@ impl NexusHttpClient for HttpNexusClient {
         let links = parse_response_links(response.headers())?;
         // Capture the response content-type before the body is consumed; it drives
         // how the result bytes decode into a `Payload` (`payload_serializer.go`).
+        // The value becomes payload metadata, so one that is UTF-8 but not
+        // ASCII is kept (`to_str` takes visible ASCII only); v1.32.0 keeps any
+        // value's bytes (`setUnknownNexusContent`,
+        // `common/nexus/payload_serializer.go:92-97 @ v1.32.0`), and a value
+        // that isn't UTF-8 is read here as no content type.
         let response_content_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
+            .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
             .map(str::to_owned);
 
         if status.as_u16() == 200 {
@@ -702,29 +710,46 @@ pub fn nexus_payload_to_body(input: &Payloads) -> (Vec<u8>, Option<String>) {
         return (Vec::new(), None);
     };
 
-    let encoding = payload.metadata.get("encoding").map(String::as_str);
-    let message_type = payload.metadata.get("messageType").cloned();
+    // The encoding is compared byte for byte, as v1.32.0 switches on
+    // `string(payload.Metadata["encoding"])`
+    // (`common/nexus/payload_serializer.go:121 @ v1.32.0`).
+    let encoding = payload.metadata.get("encoding").map(Vec::as_slice);
+    // The message type goes into the content-type header with Go's `%q`
+    // quoting, which writes a byte that isn't UTF-8 as `\x..`, and an empty one
+    // sends the proto-marshalled payload, as in v1.32.0
+    // (`common/nexus/payload_serializer.go:122, 131-140 @ v1.32.0`).
+    let message_type = payload
+        .metadata
+        .get("messageType")
+        .map(Vec::as_slice)
+        .filter(|value| !value.is_empty());
 
     match encoding {
-        Some("json/plain") => (payload.data.clone(), Some("application/json".to_owned())),
-        Some("binary/plain") if payload.metadata.len() == 1 => (
+        // Metadata besides the encoding has no place in an `application/json`
+        // body, so such a payload goes proto-marshalled, which keeps it; this
+        // is new in v1.32.0 (`common/nexus/payload_serializer.go:141-145
+        // @ v1.32.0`).
+        Some(b"json/plain") if payload.metadata.len() == 1 => {
+            (payload.data.clone(), Some("application/json".to_owned()))
+        }
+        Some(b"binary/plain") if payload.metadata.len() == 1 => (
             payload.data.clone(),
             Some("application/octet-stream".to_owned()),
         ),
         // Unset type: a null payload carries no content-type and no body.
-        Some("binary/null") if payload.metadata.len() == 1 => (payload.data.clone(), None),
-        Some("json/protobuf") if payload.metadata.len() == 2 && message_type.is_some() => (
+        Some(b"binary/null") if payload.metadata.len() == 1 => (payload.data.clone(), None),
+        Some(b"json/protobuf") if payload.metadata.len() == 2 && message_type.is_some() => (
             payload.data.clone(),
             Some(format!(
-                "application/json; format=protobuf; message-type=\"{}\"",
-                message_type.expect("guarded by is_some in this match arm")
+                "application/json; format=protobuf; message-type={}",
+                go_quote_bytes(message_type.expect("guarded by is_some in this match arm"))
             )),
         ),
-        Some("binary/protobuf") if payload.metadata.len() == 2 && message_type.is_some() => (
+        Some(b"binary/protobuf") if payload.metadata.len() == 2 && message_type.is_some() => (
             payload.data.clone(),
             Some(format!(
-                "application/x-protobuf; message-type=\"{}\"",
-                message_type.expect("guarded by is_some in this match arm")
+                "application/x-protobuf; message-type={}",
+                go_quote_bytes(message_type.expect("guarded by is_some in this match arm"))
             )),
         ),
         _ => (
@@ -735,18 +760,11 @@ pub fn nexus_payload_to_body(input: &Payloads) -> (Vec<u8>, Option<String>) {
 }
 
 /// Proto-marshal a tokeira `Payload` as a `temporal.api.common.v1.Payload` — the
-/// `application/x-temporal-payload` fallback body (`xTemporalPayload @ v1.31.0`).
+/// `application/x-temporal-payload` fallback body, the whole payload as
+/// `payload.Marshal()` writes it (`xTemporalPayload`,
+/// `common/nexus/payload_serializer.go:163-172 @ v1.32.0`).
 fn x_temporal_payload_bytes(payload: &Payload) -> Vec<u8> {
-    let proto = tokeira_proto::common::Payload {
-        metadata: payload
-            .metadata
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone().into_bytes()))
-            .collect(),
-        data: payload.data.clone(),
-        ..Default::default()
-    };
-    proto.encode_to_vec()
+    tokeira_proto::conversions::common::payload_from_domain(payload).encode_to_vec()
 }
 
 /// Read a Nexus response without allowing a handler to make the runtime buffer an
@@ -800,9 +818,9 @@ pub fn body_to_payloads(body: &[u8], content_type: Option<&str>) -> Payloads {
         // No content-type: nil result iff body is also empty, else opaque bytes.
         let mut metadata = std::collections::BTreeMap::new();
         if body.is_empty() {
-            metadata.insert("encoding".to_owned(), "binary/null".to_owned());
+            metadata.insert("encoding".to_owned(), b"binary/null".to_vec());
         } else {
-            metadata.insert("encoding".to_owned(), "binary/plain".to_owned());
+            metadata.insert("encoding".to_owned(), b"binary/plain".to_vec());
         }
         return Payloads(vec![Payload {
             data: body.to_vec(),
@@ -818,34 +836,34 @@ pub fn body_to_payloads(body: &[u8], content_type: Option<&str>) -> Payloads {
             if let Some(p) = decode_x_temporal_payload(body) {
                 return Payloads(vec![p]);
             }
-            metadata.insert("encoding".to_owned(), "unknown/nexus-content".to_owned());
+            metadata.insert("encoding".to_owned(), b"unknown/nexus-content".to_vec());
         }
         "application/json" => {
             if let (Some(format), Some(mt)) = (params.get("format"), params.get("message-type"))
                 && format == "protobuf"
                 && !mt.is_empty()
             {
-                metadata.insert("encoding".to_owned(), "json/protobuf".to_owned());
-                metadata.insert("messageType".to_owned(), mt.clone());
+                metadata.insert("encoding".to_owned(), b"json/protobuf".to_vec());
+                metadata.insert("messageType".to_owned(), mt.as_bytes().to_vec());
             } else {
-                metadata.insert("encoding".to_owned(), "json/plain".to_owned());
+                metadata.insert("encoding".to_owned(), b"json/plain".to_vec());
             }
         }
         "application/x-protobuf" => match params.get("message-type") {
             Some(mt) if !mt.is_empty() => {
-                metadata.insert("encoding".to_owned(), "binary/protobuf".to_owned());
-                metadata.insert("messageType".to_owned(), mt.clone());
+                metadata.insert("encoding".to_owned(), b"binary/protobuf".to_vec());
+                metadata.insert("messageType".to_owned(), mt.as_bytes().to_vec());
             }
             _ => {
-                metadata.insert("encoding".to_owned(), "unknown/nexus-content".to_owned());
+                metadata.insert("encoding".to_owned(), b"unknown/nexus-content".to_vec());
             }
         },
         "application/octet-stream" => {
-            metadata.insert("encoding".to_owned(), "binary/plain".to_owned());
+            metadata.insert("encoding".to_owned(), b"binary/plain".to_vec());
         }
         _ => {
-            metadata.insert("encoding".to_owned(), "unknown/nexus-content".to_owned());
-            metadata.insert("type".to_owned(), content_type.to_owned());
+            metadata.insert("encoding".to_owned(), b"unknown/nexus-content".to_vec());
+            metadata.insert("type".to_owned(), content_type.as_bytes().to_vec());
         }
     }
     Payloads(vec![Payload {
@@ -855,18 +873,14 @@ pub fn body_to_payloads(body: &[u8], content_type: Option<&str>) -> Payloads {
     }])
 }
 
+/// The payload an `application/x-temporal-payload` body carries, exactly as it
+/// was marshalled (`payload.Unmarshal`, `common/nexus/payload_serializer.go:59-62
+/// @ v1.32.0`).
 fn decode_x_temporal_payload(body: &[u8]) -> Option<Payload> {
-    use prost::Message;
     let proto = tokeira_proto::common::Payload::decode(body).ok()?;
-    Some(Payload {
-        data: proto.data,
-        metadata: proto
-            .metadata
-            .into_iter()
-            .map(|(k, v)| (k, String::from_utf8_lossy(&v).into_owned()))
-            .collect(),
-        external_payloads: Vec::new(),
-    })
+    Some(tokeira_proto::conversions::common::payload_to_domain(
+        &proto,
+    ))
 }
 
 /// Split `type; key=value; key="value"` into a lower-cased media type and its
@@ -877,11 +891,54 @@ fn parse_media_type(content_type: &str) -> (String, std::collections::HashMap<St
     let mut params = std::collections::HashMap::new();
     for part in parts {
         if let Some((k, v)) = part.split_once('=') {
-            let v = v.trim().trim_matches('"').to_owned();
+            let v = v.trim();
+            let v = read_quoted_media_parameter(v)
+                .map(|(value, _)| value)
+                .unwrap_or_else(|| v.trim_matches('"').to_owned());
             params.insert(k.trim().to_ascii_lowercase(), v);
         }
     }
     (media_type, params)
+}
+
+/// Read a media-type parameter value that opens with a double quote as Go's
+/// `mime.ParseMediaType` reads it, returning the value and what follows its
+/// closing quote. A backslash escapes the character after it only when that
+/// character is one of MIME's special characters, so `\"` reads as `"` and
+/// `\\` as `\`, and a message type written with Go's `%q` comes back as it was.
+/// Any other backslash stays: the `\xff` that `%q` writes for a byte that isn't
+/// UTF-8 reads as those four characters, as it does in Go (`consumeValue`,
+/// `src/mime/mediatype.go:279-316`, and `isTSpecial`, `src/mime/grammar.go:9-36`,
+/// in Go 1.26.8, the toolchain v1.32.0 builds with, `go.mod:3 @ v1.32.0`).
+///
+/// `None` when the value doesn't open with a quote, or when a line break comes
+/// before the closing quote or there is none, which Go reports as a parse error.
+pub fn read_quoted_media_parameter(value: &str) -> Option<(String, &str)> {
+    let quoted = value.strip_prefix('"')?;
+    let mut read = String::with_capacity(quoted.len());
+    // Every character that ends, escapes or breaks the value is ASCII, so
+    // reading by character sees the same ones Go's byte loop does.
+    let mut characters = quoted.char_indices().peekable();
+    while let Some((index, character)) = characters.next() {
+        match character {
+            '"' => return Some((read, &quoted[index + 1..])),
+            '\\' => match characters.next_if(|&(_, next)| is_mime_special(next)) {
+                Some((_, escaped)) => read.push(escaped),
+                None => read.push('\\'),
+            },
+            '\r' | '\n' => return None,
+            character => read.push(character),
+        }
+    }
+    None
+}
+
+/// MIME's special characters, RFC 2045's `tspecials`.
+fn is_mime_special(character: char) -> bool {
+    matches!(
+        character,
+        '(' | ')' | '<' | '>' | '@' | ',' | ';' | ':' | '\\' | '"' | '/' | '[' | ']' | '?' | '='
+    )
 }
 
 /// Decode every `Nexus-Link` response header into kernel links. Header decoding
@@ -1011,6 +1068,7 @@ fn nexus_url_to_workflow_event_link(url_str: &str) -> Option<Link> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use tokeira_types::ExternalPayloadDetail;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -1085,12 +1143,106 @@ mod tests {
     fn json_plain_payload_maps_to_application_json() {
         let input = Payloads(vec![Payload {
             data: b"\"input\"".to_vec(),
-            metadata: BTreeMap::from([("encoding".to_owned(), "json/plain".to_owned())]),
+            metadata: BTreeMap::from([("encoding".to_owned(), b"json/plain".to_vec())]),
             external_payloads: Vec::new(),
         }]);
         let (body, content_type) = nexus_payload_to_body(&input);
         assert_eq!(body, b"\"input\"");
         assert_eq!(content_type.as_deref(), Some("application/json"));
+    }
+
+    #[test]
+    fn metadata_the_header_form_cannot_carry_travels_in_the_payload_body() {
+        let payload = |metadata: &[(&str, &[u8])]| Payload {
+            data: vec![0x80, 0x01],
+            metadata: metadata
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), value.to_vec()))
+                .collect(),
+            external_payloads: vec![ExternalPayloadDetail { size_bytes: 7 }],
+        };
+        for sent in [
+            // An encoding is matched byte for byte: one byte off is unknown.
+            payload(&[("encoding", b"json/plain\xff")]),
+            // JSON with other metadata goes whole, as from v1.32.0.
+            payload(&[("encoding", b"json/plain"), ("key-id", b"\xff\x00")]),
+            payload(&[("encoding", b"json/protobuf"), ("messageType", b"")]),
+            payload(&[
+                ("encoding", b"binary/encrypted"),
+                ("key", &[0xff, 0x00, 0xfe]),
+            ]),
+        ] {
+            let (body, content_type) = nexus_payload_to_body(&Payloads(vec![sent.clone()]));
+            assert_eq!(
+                content_type.as_deref(),
+                Some("application/x-temporal-payload")
+            );
+            assert_eq!(
+                body_to_payloads(&body, content_type.as_deref()),
+                Payloads(vec![sent])
+            );
+        }
+    }
+
+    /// A message type is written with Go's `%q` quoting and read back as Go's
+    /// `mime.ParseMediaType` reads it, so one with a quote or a backslash
+    /// comes back as it was, and a byte that isn't UTF-8 arrives as the text
+    /// of its escape, as it does from v1.32.0.
+    #[test]
+    fn a_message_type_is_quoted_as_go_quotes_it() {
+        let payload = |encoding: &[u8], message_type: &[u8]| Payload {
+            data: b"{}".to_vec(),
+            metadata: BTreeMap::from([
+                ("encoding".to_owned(), encoding.to_vec()),
+                ("messageType".to_owned(), message_type.to_vec()),
+            ]),
+            external_payloads: Vec::new(),
+        };
+        for (sent, content_type, received) in [
+            (
+                payload(b"binary/protobuf", b"pkg.Msg"),
+                r#"application/x-protobuf; message-type="pkg.Msg""#,
+                &b"pkg.Msg"[..],
+            ),
+            (
+                payload(b"json/protobuf", br#"a"b\c"#),
+                r#"application/json; format=protobuf; message-type="a\"b\\c""#,
+                br#"a"b\c"#,
+            ),
+            (
+                payload(b"binary/protobuf", b"pkg.\xc3\x28"),
+                r#"application/x-protobuf; message-type="pkg.\xc3(""#,
+                br"pkg.\xc3(",
+            ),
+        ] {
+            let (body, written) = nexus_payload_to_body(&Payloads(vec![sent.clone()]));
+            assert_eq!(written.as_deref(), Some(content_type));
+            assert_eq!(body, sent.data);
+            let read = body_to_payloads(&body, written.as_deref());
+            assert_eq!(read.0[0].metadata["encoding"], sent.metadata["encoding"]);
+            assert_eq!(read.0[0].metadata["messageType"], received);
+        }
+    }
+
+    #[test]
+    fn a_quoted_media_parameter_is_read_as_go_reads_it() {
+        for (value, read) in [
+            (r#""pkg.Msg""#, Some(("pkg.Msg", ""))),
+            (r#""a\"b\\c" rest"#, Some((r#"a"b\c"#, " rest"))),
+            (r#""a\;b\=c""#, Some(("a;b=c", ""))),
+            (r#""pkg.\xffé\n""#, Some((r"pkg.\xffé\n", ""))),
+            ("\"caf\u{e9}\"", Some(("caf\u{e9}", ""))),
+            (r#""unclosed"#, None),
+            (r#""escaped close\""#, None),
+            ("\"line\nbreak\"", None),
+            ("unquoted", None),
+        ] {
+            assert_eq!(
+                read_quoted_media_parameter(value),
+                read.map(|(text, rest)| (text.to_owned(), rest)),
+                "{value:?}"
+            );
+        }
     }
 
     #[test]
@@ -1106,8 +1258,8 @@ mod tests {
         assert_eq!(payloads.0.len(), 1);
         assert_eq!(payloads.0[0].data, b"\"result\"");
         assert_eq!(
-            payloads.0[0].metadata.get("encoding").map(String::as_str),
-            Some("json/plain")
+            payloads.0[0].metadata.get("encoding").map(Vec::as_slice),
+            Some(b"json/plain".as_slice())
         );
     }
 
@@ -1476,7 +1628,7 @@ mod tests {
                 "operation-token",
                 NexusCompletion::Succeeded(Payloads(vec![Payload {
                     data: b"\"r\"".to_vec(),
-                    metadata: BTreeMap::from([("encoding".to_owned(), "json/plain".to_owned())]),
+                    metadata: BTreeMap::from([("encoding".to_owned(), b"json/plain".to_vec())]),
                     external_payloads: Vec::new(),
                 }])),
                 &[],

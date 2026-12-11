@@ -1,0 +1,5 @@
+kind: fixed
+body: Payload metadata values keep their exact bytes, UTF-8 or not, through requests, history, storage and the HTTP API.
+time: 2026-12-11T00:00:00+00:00
+custom:
+    Slice: c7288829-a459-4d09-a4c7-5a329c8dcf01

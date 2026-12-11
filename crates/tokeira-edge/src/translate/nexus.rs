@@ -846,7 +846,7 @@ pub fn nexus_failure_to_kernel_payload(
         ))
     })?;
     let mut metadata = BTreeMap::new();
-    metadata.insert("encoding".to_string(), "json/plain".to_string());
+    metadata.insert("encoding".to_string(), b"json/plain".to_vec());
     Ok(Payload {
         data,
         metadata,

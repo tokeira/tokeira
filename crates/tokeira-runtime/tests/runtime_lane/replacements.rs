@@ -95,8 +95,8 @@ async fn assert_replaced(repo: &ExplorationRepo, old: &StartRequest, next: RunId
     let details = details.as_ref().expect("new run details");
     assert_eq!(details.0.len(), 1);
     assert_eq!(
-        details.0[0].metadata.get("encoding").map(String::as_str),
-        Some("json/plain")
+        details.0[0].metadata.get("encoding").map(Vec::as_slice),
+        Some(b"json/plain".as_slice())
     );
     assert_eq!(
         details.0[0].data,

@@ -271,7 +271,7 @@ JSON; it never guesses by Rust field/type names. On input it recognizes fields w
 `temporal.api.common.v1.Payload` or `Payloads` and expands eligible shorthand before dynamic-message
 deserialization. On output it first obtains canonical JSON, then contracts eligible payload values.
 
-The transform preserves v1.31.0's all-or-nothing `Payloads` rule:
+The transform applies these rules:
 
 - `null` becomes `binary/null` with empty data;
 - ordinary JSON becomes compact `json/plain` data;
@@ -279,7 +279,11 @@ The transform preserves v1.31.0's all-or-nothing `Payloads` rule:
   compact data and copied to `messageType` metadata;
 - a structurally valid canonical payload remains canonical on input;
 - `json/plain` is shorthand-eligible only with exactly its encoding metadata;
-- `json/protobuf` is shorthand-eligible only with exactly encoding plus non-empty message type;
+- `json/protobuf` is shorthand-eligible only with exactly encoding plus a non-empty message type
+  that is UTF-8; v1.32.0 writes a type that is not UTF-8 into a body that is not JSON, so Tokeira
+  keeps that payload canonical instead (Requirement 6.7);
+- a payload in any other encoding has no shorthand and is emitted canonically, as v1.32.0 emits
+  it, rather than failing the response (Requirement 6.9);
 - if one member is ineligible, the whole `Payloads` value remains canonical.
 
 The transform walks a message's fields by descriptor. For a list it visits each element. For a

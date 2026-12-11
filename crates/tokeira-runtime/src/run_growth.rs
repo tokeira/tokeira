@@ -151,7 +151,7 @@ fn json_string_payloads(text: &str) -> Payloads {
     let mut payload = Payload::new(serde_json::to_vec(text).unwrap_or_default());
     payload
         .metadata
-        .insert("encoding".to_owned(), "json/plain".to_owned());
+        .insert("encoding".to_owned(), b"json/plain".to_vec());
     Payloads(vec![payload])
 }
 
@@ -283,8 +283,8 @@ mod tests {
             br#""transaction size of 5 bytes exceeds limit of 4 bytes""#
         );
         assert_eq!(
-            details.0[0].metadata.get("encoding").map(String::as_str),
-            Some("json/plain")
+            details.0[0].metadata.get("encoding").map(Vec::as_slice),
+            Some(b"json/plain".as_slice())
         );
     }
 }

@@ -71,7 +71,7 @@ use tokeira_runtime::{
     NewManagerIdentity, ScheduleError, SetCurrent, SetCurrentOutcome, SetManager,
     SetManagerOutcome, SetRamping, SetRampingOutcome, UpdateComputeConfig, UpdateMetadata,
     ValidateComputeConfig, VersionMetadataView, VersionView, cron_initial_backoff,
-    retry::ActivityFailure,
+    go_quote::go_quote, retry::ActivityFailure,
 };
 use tokeira_storage::{
     BuildId as DeploymentBuildId, ComputeConfig, ComputeConfigScalingGroup, ComputeProvider,
@@ -1318,7 +1318,7 @@ fn versioning_override_to_edge(
                         ProtoConversionError::InvalidArgument(format!(
                             "invalid version string {}, expected format is \
                              \"<deployment_name>.<build_id>\"",
-                            go_quoted(&override_.pinned_version)
+                            go_quote(&override_.pinned_version)
                         ))
                     })?;
                 Ok(Some(VersioningOverride::Pinned {
@@ -1508,7 +1508,7 @@ const WORKFLOW_EXECUTION_OPTIONS_FIELDS: &[MaskField] = &[
 /// field of the message the segment before it named. An empty segment, a
 /// lowerCamel name and a segment after a scalar field are all invalid
 /// (`numValidPaths`, `rangeFields`,
-/// google.golang.org/protobuf v1.36.10 types/known/fieldmaskpb).
+/// google.golang.org/protobuf v1.36.11 types/known/fieldmaskpb).
 fn is_workflow_execution_options_path(path: &str) -> bool {
     let mut fields = WORKFLOW_EXECUTION_OPTIONS_FIELDS;
     path.split('.').all(
@@ -1522,44 +1522,9 @@ fn is_workflow_execution_options_path(path: &str) -> bool {
     )
 }
 
-/// `text` as Go's `%q` prints it. Control characters and white space other
-/// than U+0020 are escaped; Go also escapes the other code points its
-/// `unicode.IsPrint` rejects, which this does not know and prints as they
-/// are.
-fn go_quoted(text: &str) -> String {
-    let mut quoted = String::with_capacity(text.len() + 2);
-    quoted.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => quoted.push_str("\\\""),
-            '\\' => quoted.push_str("\\\\"),
-            '\u{07}' => quoted.push_str("\\a"),
-            '\u{08}' => quoted.push_str("\\b"),
-            '\u{0c}' => quoted.push_str("\\f"),
-            '\n' => quoted.push_str("\\n"),
-            '\r' => quoted.push_str("\\r"),
-            '\t' => quoted.push_str("\\t"),
-            '\u{0b}' => quoted.push_str("\\v"),
-            ch if (ch as u32) < 0x20 || ch as u32 == 0x7f => {
-                quoted.push_str(&format!("\\x{:02x}", ch as u32));
-            }
-            ch if ch.is_control() || (ch.is_whitespace() && ch != ' ') => {
-                if (ch as u32) < 0x1_0000 {
-                    quoted.push_str(&format!("\\u{:04x}", ch as u32));
-                } else {
-                    quoted.push_str(&format!("\\U{:08x}", ch as u32));
-                }
-            }
-            ch => quoted.push(ch),
-        }
-    }
-    quoted.push('"');
-    quoted
-}
-
 /// protobuf-go's error for the first path of `paths` that is not a path of
 /// `WorkflowExecutionOptions`
-/// (`FieldMask.Append`, google.golang.org/protobuf v1.36.10
+/// (`FieldMask.Append`, google.golang.org/protobuf v1.36.11
 /// types/known/fieldmaskpb). protobuf-go puts U+0020 or U+00A0 after
 /// `proto:`, chosen by a hash of the server's binary so that no caller
 /// compares the text (`internal/errors`, `internal/detrand`); Tokeira always
@@ -1570,7 +1535,7 @@ fn workflow_execution_options_mask_fault(paths: &[String]) -> Option<String> {
         .find(|path| !is_workflow_execution_options_path(path))?;
     Some(format!(
         "proto: invalid path {} for message \"temporal.api.workflow.v1.WorkflowExecutionOptions\"",
-        go_quoted(path)
+        go_quote(path)
     ))
 }
 
@@ -9191,14 +9156,14 @@ mod tests {
     fn execution_config_preserves_start_user_metadata() {
         let summary = tokeira_types::Payload {
             data: b"summary".to_vec(),
-            metadata: [("encoding".to_owned(), "binary/plain".to_owned())]
+            metadata: [("encoding".to_owned(), b"binary/plain".to_vec())]
                 .into_iter()
                 .collect(),
             external_payloads: Vec::new(),
         };
         let details = tokeira_types::Payload {
             data: b"details".to_vec(),
-            metadata: [("encoding".to_owned(), "binary/plain".to_owned())]
+            metadata: [("encoding".to_owned(), b"binary/plain".to_vec())]
                 .into_iter()
                 .collect(),
             external_payloads: Vec::new(),
@@ -12159,8 +12124,8 @@ mod tests {
         match edge {
             WorkflowCommand::FailWorkflow { failure } => {
                 assert_eq!(
-                    failure.metadata.get("encoding").map(|s| s.as_str()),
-                    Some("temporal/failure+proto")
+                    failure.metadata.get("encoding").map(Vec::as_slice),
+                    Some(b"temporal/failure+proto".as_slice())
                 );
                 let decoded = payload_to_failure(&failure);
                 assert_eq!(decoded.message, "app error");
@@ -12205,8 +12170,8 @@ mod tests {
         };
         let edge = respond_activity_failed_to_edge(req).unwrap();
         assert_eq!(
-            edge.failure.metadata.get("encoding").map(|s| s.as_str()),
-            Some("temporal/failure+proto")
+            edge.failure.metadata.get("encoding").map(Vec::as_slice),
+            Some(b"temporal/failure+proto".as_slice())
         );
         assert_eq!(
             edge.failure_classification,

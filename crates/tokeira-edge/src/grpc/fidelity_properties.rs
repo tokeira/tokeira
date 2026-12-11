@@ -234,27 +234,31 @@ proptest! {
     // service/history/ndc/workflow_resetter.go:970-1013 @ v1.32.0).
     #[test]
     fn the_workers_update_request_is_the_request_history_records(
-        fields in proptest::option::of(proptest::collection::btree_map("[a-z]{1,8}", proptest::collection::vec(any::<u8>(), 0..8), 0..3)),
+        // Header payloads, each with metadata values of any bytes, UTF-8 or not.
+        fields in proptest::option::of(proptest::collection::btree_map(
+            "[a-z]{1,8}",
+            (proptest::collection::vec(any::<u8>(), 0..8), proptest::collection::btree_map("[a-z]{1,6}", proptest::collection::vec(any::<u8>(), 0..8), 0..3)),
+            0..3,
+        )),
         identity in "[a-z]{0,12}",
         request_id in "[a-z]{0,12}",
         callback_urls in proptest::collection::vec("[A-Za-z]{1,12}", 0..3),
         link_ids in proptest::collection::vec("[a-z]{1,8}", 0..3),
         // No arguments field, an empty one, or payloads: three different
-        // requests on the wire. Payload metadata is generated as text, which
-        // is how a stored payload keeps it.
+        // requests on the wire. Metadata values are any bytes, UTF-8 or not.
         args in proptest::option::of(proptest::collection::vec(
-            (proptest::collection::vec(any::<u8>(), 0..8), proptest::collection::btree_map("[a-z]{1,6}", "[ -~]{0,8}", 0..3)),
+            (proptest::collection::vec(any::<u8>(), 0..8), proptest::collection::btree_map("[a-z]{1,6}", proptest::collection::vec(any::<u8>(), 0..8), 0..3)),
             0..3,
         )),
         event_id in 1i64..1_000,
     ) {
         let args = args.map(|payloads| proto_common::Payloads {
             payloads: payloads.into_iter().map(|(data, metadata)| proto_common::Payload {
-                data, metadata: metadata.into_iter().map(|(key, value)| (key, value.into_bytes())).collect(), ..Default::default()
+                data, metadata, ..Default::default()
             }).collect(),
         });
         let header = fields.map(|fields| proto_common::Header {
-            fields: fields.into_iter().map(|(key, data)| (key, proto_common::Payload { data, ..Default::default() })).collect(),
+            fields: fields.into_iter().map(|(key, (data, metadata))| (key, proto_common::Payload { data, metadata, ..Default::default() })).collect(),
         });
         let link = |id: &String| proto_common::Link {
             variant: Some(proto_common::link::Variant::Workflow(proto_common::link::Workflow {

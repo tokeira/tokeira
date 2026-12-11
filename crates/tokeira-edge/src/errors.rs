@@ -188,7 +188,7 @@ pub enum EdgeError {
     /// A registration named an existing namespace. The transport emits a typed
     /// `NamespaceAlreadyExistsFailure`
     /// (`service/frontend/namespace_handler.go:116-122 @ v1.31.0`).
-    #[error("Namespace {} already exists", crate::go_quote::go_quote(.0))]
+    #[error("Namespace {} already exists", tokeira_runtime::go_quote::go_quote(.0))]
     NamespaceAlreadyExists(String),
 
     #[error("workflow not found: {namespace}/{workflow_id}")]

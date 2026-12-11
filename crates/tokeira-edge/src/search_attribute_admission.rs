@@ -668,15 +668,15 @@ fn undecodable_payload_text(value: &proto_common::Payload) -> String {
         .map(|(key, bytes)| {
             format!(
                 "metadata:{{key:{} value:{}}}",
-                crate::go_quote::go_quote(key),
-                crate::go_quote::go_quote(&String::from_utf8_lossy(bytes))
+                tokeira_runtime::go_quote::go_quote(key),
+                tokeira_runtime::go_quote::go_quote(&String::from_utf8_lossy(bytes))
             )
         })
         .collect();
     if !value.data.is_empty() {
         fields.push(format!(
             "data:{}",
-            crate::go_quote::go_quote(&String::from_utf8_lossy(&value.data))
+            tokeira_runtime::go_quote::go_quote(&String::from_utf8_lossy(&value.data))
         ));
     }
     format!("value from <{}>", fields.join(" "))

@@ -25,7 +25,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::{ConnectionDirector, DbClass, PersistenceCapacityExhausted, metrics};
+use crate::{ConnectionDirector, DbClass, PersistenceCapacityExhausted, StorageSignals, metrics};
 
 use super::{
     DsqlPoolConfig, MIN_TARGET, Reservoir, ReservoirEntry, ReservoirError, ReturnedConnection,
@@ -157,6 +157,9 @@ pub struct ClassBudgets {
     pressure: HashMap<DbClass, Arc<Mutex<ClassPressure>>>,
     /// Fast aggregate used by tests and observability.
     total_budget: AtomicUsize,
+    /// Where every permit's wait is kept for the engine's start admission.
+    /// Created with the budgets so a director and its budgets share one.
+    signals: Arc<StorageSignals>,
 }
 
 impl ClassBudgets {
@@ -172,8 +175,14 @@ impl ClassBudgets {
                 .map(|class| (class, Arc::new(Mutex::new(ClassPressure::default()))))
                 .collect(),
             total_budget: AtomicUsize::new(total_budget),
+            signals: Arc::new(StorageSignals::default()),
         };
         Ok(class_budgets)
+    }
+
+    /// The measurements these budgets record into.
+    pub fn signals(&self) -> &Arc<StorageSignals> {
+        &self.signals
     }
 
     /// Wait for this class's permit without consuming another class's budget.
@@ -203,7 +212,12 @@ impl ClassBudgets {
             result
         };
         if result.is_ok() {
-            metrics::record_dsql_class_permit_wait_duration(label, started.elapsed());
+            let waited = started.elapsed();
+            metrics::record_dsql_class_permit_wait_duration(label, waited);
+            // The fast path records its near-zero wait too. A baseline learned
+            // only from slow acquisitions would be high, and the permit-wait
+            // target would excuse real queueing (`load-driven-admission`).
+            self.signals.permit_wait.record(waited);
         }
         result
     }
@@ -504,6 +518,12 @@ impl DsqlConnectionDirector {
             "applied a connection budget to the DSQL reservoir"
         );
         Ok(target)
+    }
+
+    /// The DSQL measurements this director's permits and its repository's
+    /// commits record into, for the engine's start admission to drain.
+    pub fn signals(&self) -> Arc<StorageSignals> {
+        Arc::clone(self.class_budgets.signals())
     }
 
     /// Warm connections available for immediate checkout, reported to the
@@ -1294,6 +1314,34 @@ mod tests {
         assert_eq!(budgets.class_available(DbClass::Commit).await, Some(0));
         drop(permit);
         assert_eq!(budgets.class_available(DbClass::Commit).await, Some(1));
+    }
+
+    fn permit_waits(budgets: &ClassBudgets) -> u64 {
+        let mut counts = [0; tokeira_observability::LatencyHistogram::BUCKETS];
+        budgets.signals().permit_wait.drain_into(&mut counts);
+        tokeira_observability::LatencyHistogram::samples(&counts)
+    }
+
+    #[tokio::test]
+    async fn a_permit_taken_at_once_still_records_a_wait() {
+        let budgets = ClassBudgets::new(&test_allocations(1)).unwrap();
+        let permit = budgets.acquire(DbClass::Commit).await.unwrap();
+        assert_eq!(permit_waits(&budgets), 1);
+        drop(permit);
+    }
+
+    #[tokio::test]
+    async fn a_permit_taken_after_a_wait_records_one_wait() {
+        let budgets = Arc::new(ClassBudgets::new(&test_allocations(1)).unwrap());
+        let held = budgets.acquire(DbClass::Commit).await.unwrap();
+        assert_eq!(permit_waits(&budgets), 1);
+        let waiter = tokio::spawn({
+            let budgets = Arc::clone(&budgets);
+            async move { budgets.acquire(DbClass::Commit).await.map(drop) }
+        });
+        drop(held);
+        waiter.await.unwrap().unwrap();
+        assert_eq!(permit_waits(&budgets), 1);
     }
 
     #[tokio::test]

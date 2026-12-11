@@ -248,7 +248,10 @@ burst_capacity = 1000
 # disable_stickiness = true
 # freeze_projection = true
 # cap_poll_admission = 500
+# start_admission = "shadow"   # "on" (default), "shadow" or "off"
 ```
+
+`start_admission` decides whether the engine refuses new-run starts while it is overloaded. In `on`, the default, it does. In `shadow` it works out the same limit and only reports what it would refuse. In `off` it reads no load signals and refuses nothing. It takes no rate or threshold: the limit follows the engine's own measurements ([055-admission-control](055-admission-control.md), *Start admission*). Any value other than `on` is logged as an emergency override at startup.
 
 What is intentionally **absent**:
 

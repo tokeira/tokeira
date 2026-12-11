@@ -59,6 +59,7 @@ mod projection_accumulator_oracle;
 pub mod read_probe;
 pub mod recovery_index;
 pub mod schema_contract;
+pub mod signals;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_hooks;
 
@@ -81,6 +82,7 @@ pub use namespace::*;
 pub use outbound::*;
 pub use placement_upgrade::*;
 pub use recovery_index::*;
+pub use signals::StorageSignals;
 pub use worker_compute::*;
 pub use workflow_dispatch::*;
 

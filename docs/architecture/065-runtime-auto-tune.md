@@ -154,6 +154,8 @@ Actions the edge should take automatically:
 
 The number of open polls is measured but is not a load signal. A parked poll holds a stream and a waiter, and refusing it leaves a task unclaimed ([055-admission-control](055-admission-control.md), *Poll overload policy*).
 
+The limit on new starts reads four signals once a second: `scheduling_delay`, `commit_time`, `permit_wait` and `commit_failures`. Their values and targets are the `tokeira_runtime_admission_signal_value` and `tokeira_runtime_admission_signal_target` gauges. The limit itself is `tokeira_runtime_admission_start_limit`, each tick's decision is counted in `tokeira_runtime_admission_decisions_total`, and refused starts in `tokeira_runtime_admission_starts_refused_total` ([055-admission-control](055-admission-control.md), *Start admission*).
+
 This directly addresses a common Temporal pain point: worker pollers can become a major operational variable, and Temporal’s own docs point operators toward schedule-to-start, poll success, and sync-match rate as the tuning signals.[^temporal-worker-health]
 
 ## 2. Delivery broker auto-tune

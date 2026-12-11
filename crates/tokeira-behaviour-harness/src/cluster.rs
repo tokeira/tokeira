@@ -257,6 +257,9 @@ impl TestCluster {
             standalone_activities: scenario.setup.mode.standalone_activities,
             store_hook: hook,
             hint_gate: gate,
+            // A manual stack runs no tick loop, so its limit stays open and
+            // admits every start, as the scenarios expect.
+            start_admission: tokeira_engine::StartAdmission::On,
         };
         let built = if options.eager_activities
             || options.standalone_activities
@@ -280,6 +283,7 @@ impl TestCluster {
             operator,
             passes,
             tasks,
+            start_limit: _,
         } = built.map_err(|e| fixture(e.to_string()))?;
         let observer = tasks.observer();
         if let Some(scheduler) = &scheduler {

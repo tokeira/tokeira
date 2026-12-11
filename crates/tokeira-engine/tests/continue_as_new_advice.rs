@@ -15,6 +15,8 @@
 //! engine crate has no override seam, so the mid-run threshold change is
 //! covered by the runtime's policy tests instead.
 
+#[path = "support/limits_engine.rs"]
+mod limits_engine;
 mod listener_support;
 
 use std::{
@@ -27,7 +29,6 @@ use listener_support::{
     POLL_DEADLINE, STEP, Transport, execution, runtime, start_engine_with_listener, task_queue,
 };
 use proptest::prelude::*;
-use tokeira_engine::Engine;
 use tokeira_proto::{
     common::{Payload, Payloads, WorkflowType},
     enums::{CommandType, SuggestContinueAsNewReason, WorkflowTaskFailedCause},
@@ -480,7 +481,7 @@ async fn ramp_to(
 // 4096 at, 4097 above (Requirements 2.1, 2.2, 2.8)
 #[tokio::test]
 async fn event_count_boundaries_through_real_commits() -> Result<()> {
-    let engine = Engine::start().await?;
+    let engine = limits_engine::start().await?;
     let worker = Transport::InProcess(engine.endpoint());
     let count_reason = vec![SuggestContinueAsNewReason::TooManyHistoryEvents as i32];
 
@@ -594,7 +595,7 @@ async fn size_boundary(worker: &Transport, target: i64) -> Result<()> {
 // below, at, and one byte above 4 MiB (Requirements 2.1, 2.8)
 #[tokio::test]
 async fn history_size_boundaries_through_real_commits() -> Result<()> {
-    let engine = Engine::start().await?;
+    let engine = limits_engine::start().await?;
     let worker = Transport::InProcess(engine.endpoint());
     size_boundary(&worker, SIZE_THRESHOLD - 1).await?;
     size_boundary(&worker, SIZE_THRESHOLD).await?;
@@ -608,7 +609,7 @@ async fn history_size_boundaries_through_real_commits() -> Result<()> {
 // ---------------------------------------------------------------------------
 
 async fn one_statistic(payload_lens: Vec<usize>) -> Result<()> {
-    let engine = Engine::start().await.context("engine starts")?;
+    let engine = limits_engine::start().await.context("engine starts")?;
     let worker = Transport::InProcess(engine.endpoint());
     let workflow_id = "one-statistic";
     let run_id = start(&worker, workflow_id).await?;

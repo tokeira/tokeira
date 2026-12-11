@@ -221,6 +221,40 @@ Under load, the first work refused is a new start: a call about to create a run.
 
 A runtime node should not accept unbounded ingress merely because Edge accepted it.
 
+### Start admission
+
+The engine builds this part today. It refuses only a client's start that is about to create a run: `StartWorkflowExecution`, `SignalWithStartWorkflowExecution`, the start leg of `ExecuteMultiOperation`, and `StartActivityExecution`. A start that returns or reaches a run already there is answered as before. The engine's own starts are never refused: a child, a continue-as-new run, a retry, a cron run, a scheduled run, or the run a reset creates.
+
+Once a second the engine reads four signals of its own load:
+
+| Signal | What it measures | Target |
+| --- | --- | --- |
+| `scheduling_delay` | How long a woken task waits for a worker thread, from a probe that yields every 5 ms. | Twice its lowest value in the last ten minutes, at most 50 ms. |
+| `commit_time` | How long one DSQL commit takes. | Twice its lowest value in the last ten minutes, at most 250 ms. |
+| `permit_wait` | How long a call waits for a DSQL connection permit. | Twice its lowest value in the last ten minutes, at most 100 ms. |
+| `commit_failures` | The share of DSQL commits that fail. | 1%. |
+
+A latency signal's value is the p99 of its last three seconds of samples, and never less than 1 ms. A signal with fewer than 100 samples in that window has no value and counts as within target. The in-memory store has no DSQL, so an in-memory engine reads its scheduling delay alone.
+
+While every signal is within target, the limit stays open and admits every start. When one goes over, the limit is set a little below the rate the engine has been admitting. While the overload lasts it is cut again, by at most half and no more than once every six seconds. Once the signals recover it rises step by step while starts are still being refused, and opens again after a minute in which none are.
+
+A refused start gets `RESOURCE_EXHAUSTED` with a `ResourceExhaustedFailure` of cause `SYSTEM_OVERLOADED` and scope `SYSTEM`, and the message *The server is at capacity; retry the start after a backoff.* That is the shape the targeted Temporal release gives an overloaded system, so SDK clients back off and retry it. Nothing is written for a refused start.
+
+`emergency.start_admission` sets the mode: `on` (the default) refuses, `shadow` works out the limit and only reports what it would refuse, and `off` reads no signals at all ([015-configuration](015-configuration.md)).
+
+The engine reports each step:
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `tokeira_runtime_admission_signal_value` | `signal` | Each signal's value: seconds, or a ratio for `commit_failures`. NaN while it has too few samples. |
+| `tokeira_runtime_admission_signal_target` | `signal` | Each signal's target, in the same unit. |
+| `tokeira_runtime_admission_start_limit` | — | The limit in starts a second; 0 while it is open. |
+| `tokeira_runtime_admission_decisions_total` | `decision` | One per tick: `open`, `set`, `cut`, `hold`, `raise` or `reopen`. |
+| `tokeira_runtime_admission_starts_refused_total` | `call` | Starts refused for load. |
+| `tokeira_runtime_admission_starts_would_refuse_total` | `call` | Starts a `shadow` limit would have refused. |
+
+A set or a cut also logs a warning that names the signals over target, and a reopen logs at info level.
+
 ## Lane and actor admission
 
 The lane is the first place where admission becomes extremely mechanical.

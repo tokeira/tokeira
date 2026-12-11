@@ -862,6 +862,15 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         None,
         "Emergency-only cap on concurrent poll admission."
     ),
+    field!(
+        "emergency.start_admission",
+        Emergency,
+        "\"on\"",
+        false,
+        None,
+        "Start admission that follows load: `on` refuses new-run starts while the engine is \
+         overloaded, `shadow` only reports the limit it would apply, `off` reads no load signals."
+    ),
 ];
 
 #[cfg(test)]
@@ -1021,6 +1030,7 @@ burst_capacity = 1000
 disable_stickiness = false
 freeze_projection = false
 cap_poll_admission = 100
+start_admission = "on"
 "#;
 
 #[cfg(test)]

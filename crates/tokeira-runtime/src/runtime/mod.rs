@@ -152,6 +152,8 @@ mod reset;
 #[cfg(test)]
 mod signal_admission_tests;
 #[cfg(test)]
+mod start_admission_tests;
+#[cfg(test)]
 mod successor_semantics_tests;
 #[cfg(test)]
 mod timer_deadline_tests;
@@ -340,6 +342,10 @@ pub struct TokeiraRuntime<R> {
     /// Lane configuration shared across all lanes.
     config: LaneConfig,
     enable_activity_eager_execution: bool,
+    /// Start admission that follows load: asked by a client's start where it
+    /// is about to create a run. `None` when `emergency.start_admission` is
+    /// `off`, and for runtimes the engine did not build.
+    start_limit: Option<Arc<crate::admission::StartLimit>>,
     /// Background timer scanner task.
     timer_scanner_handle: Option<tokio::task::JoinHandle<()>>,
     /// Cancellation token for the timer scanner loop.
@@ -607,6 +613,10 @@ pub enum MultiOperationError {
     /// as the sibling.
     #[error("update-with-start start leg refused: {0}")]
     StartVersionRefused(#[source] crate::deployment_registry::RegistryError),
+    /// The START leg would have created a run while the engine is
+    /// overloaded; the update leg aborts as the sibling. Nothing was written.
+    #[error("update-with-start start leg refused: {0}")]
+    StartRefusedForLoad(#[from] crate::admission::StartRefusedForLoad),
     /// The UPDATE leg failed. `started` records whether the start leg
     /// created a run (its op serializes OK) or aborts as the sibling.
     #[error("update-with-start update leg failed: {source}")]
@@ -1373,6 +1383,7 @@ where
             #[cfg(feature = "test-support")]
             manual_passes_taken: std::sync::atomic::AtomicBool::new(false),
             enable_activity_eager_execution: false,
+            start_limit: None,
             activity_discovery,
             repo,
             outbound_publisher: completion_scanner_publisher,
@@ -1468,6 +1479,19 @@ where
     pub fn with_activity_eager_execution(mut self, enabled: bool) -> Self {
         self.enable_activity_eager_execution = enabled;
         self
+    }
+
+    /// Attach the start limit before admitting traffic. The client entry points
+    /// ask it for a place where a start is about to create a run; nothing else
+    /// in the runtime consults it.
+    pub fn with_start_limit(mut self, limit: Option<Arc<crate::admission::StartLimit>>) -> Self {
+        self.start_limit = limit;
+        self
+    }
+
+    /// The start limit, when start admission is `on` or `shadow`.
+    pub fn start_limit(&self) -> Option<&Arc<crate::admission::StartLimit>> {
+        self.start_limit.as_ref()
     }
 
     /// Set queue placement before admitting traffic. Edge routing uses these hashes.

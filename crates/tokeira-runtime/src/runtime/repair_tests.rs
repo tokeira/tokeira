@@ -1556,7 +1556,7 @@ async fn dispatch_batch_uses_committed_home_without_loading_run() {
     stop(&runtime).await;
 }
 
-fn signal_start(start: StartRequest) -> SignalWithStartRequest {
+pub(super) fn signal_start(start: StartRequest) -> SignalWithStartRequest {
     SignalWithStartRequest {
         run_key: start.run_key,
         advice_policy: start.advice_policy,

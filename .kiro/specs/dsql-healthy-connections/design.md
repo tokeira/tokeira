@@ -135,7 +135,7 @@ There are three paths:
 - **The fleet path** is the refresh loop. Once each refresh interval it:
   - renews this node's entry in the ledger;
   - reads the whole fleet's entries;
-  - grows or gives back the node's allocation;
+  - grows or releases the node's allocation;
   - sweeps entries that have lapsed;
   - reads the cluster's connection quota when that is due.
 
@@ -193,11 +193,11 @@ impl Ledger {
     pub(crate) fn view(&self) -> watch::Receiver<LedgerView>;
     /// Book one new connection, waiting at most the priority's lead (1 s for `Needed`, 100 ms otherwise).
     pub(crate) async fn admit(&self, priority: Priority) -> Result<Admission, NotAdmitted>;
-    /// Take room for `wanted` more connections, up to what the policy allows now.
+    /// Allocate `wanted` more connections, up to what the policy allows now.
     pub(crate) async fn grow(&self, wanted: u32, waiting: bool) -> u32;
     /// Report this node's use, for its entry: held, in use, callers waiting, recent peak.
     pub(crate) fn report_use(&self, use_: NodeUse);
-    /// Remove this node's entry and return its room, when the process stops.
+    /// Remove this node's entry and release its allocation, when the process stops.
     pub(crate) async fn leave(&self);
 }
 
@@ -225,16 +225,17 @@ reports counts as unanswered.
 | `Paused` | A pause is under way |
 | `Probing` | Another node's probe is in flight |
 | `Spent` | The open burst is spent past the priority's lead |
+| `Behind` | The node holds a place behind the front of its priority's line |
 | `Turn` | This node's last booking at the priority has not yet come due |
 | `Contended` | Every attempt, `ADMISSION_ATTEMPTS` of them, met an item another node had just changed |
 | `Full` | Out of reach, the node holds its whole last allocation |
 | `Unread` | The store has never answered this node |
 
-The ledger has no call to give room back. The refresh loop moves all room (see *Allocations*). A give-back
-on each retirement would undo what the refresh decides: a node below its fair share takes room up to it at
-the next refresh.
+The ledger has no call to release an allocation. The refresh loop moves all allocations (see *Allocations*).
+A release on each retirement would undo what the refresh decides: a node below its fair share allocates up
+to it at the next refresh.
 
-When the process stops, `leave()` removes the node's entry and returns its allocation in one transaction,
+When the process stops, `leave()` removes the node's entry and releases its allocation in one transaction,
 as a lapse sweep does, so the fleet need not wait for the entry to lapse.
 
 **Which store an engine uses** (Requirements 5.2, 5.3):
@@ -264,23 +265,73 @@ tolerance, a fraction of the burst that is currently open:
 When the burst is spent, a refill would have to book about a tenth of the burst ahead, roughly a second, so it
 waits. Only callers' needs can then book ahead.
 
-**Turns** (8.4). A node books at most one admission per priority at a time:
+**The line** (8.4). Each priority has a line on the rate item, and while it is not empty only the place at
+its front may book. Telling every waiting node to ask again one lead before the next free slot does not make
+nodes take turns: they all ask for the same slot, the store picks which write wins, and at a hundred nodes
+each slot draws a hundred conditional writes, all but one of them failing. With a line, a wait costs one
+write to join, the booking costs one as it would anyway, and a node behind the front only reads.
 
-- A booking that did not wait leaves the node free to ask again at once, so a node alone may spend the open
-  burst.
-- After a booking that had to wait, the node asks again one interval after the booked time.
-- A node told to wait is told to ask again one lead before the next free slot, so it asks before the node
-  that took the last one.
+- A node with no place books at once when the line is empty and the next slot is within its lead. The booking
+  checks that no node has joined the line since the node read it.
+- Otherwise the node takes a place at the end of the line. One write adds one to the line's end count, and
+  the count it returns is the node's place. The write checks only that no pause is under way.
+- A node behind the front asks again when its place should come up: one interval after the next free slot
+  for each place ahead of it, less its lead, but no sooner than `PLACE_TIME` (5 ms) for each place ahead. If
+  the front lapses sooner, it asks then. It never waits more than half of `FRONT_GRACE`.
+- The front books when its slot is within its lead. The booking checks that the place is still the front,
+  and moves the front on. It also sets the new front's deadline: the moment the next slot comes within the
+  priority's lead, or now if that is later, plus `FRONT_GRACE` (1 s). A busy booking checks only that the
+  arrival time lies within its reach, so the next slot it leaves may be later than the one it read. The
+  deadline is taken from the latest that slot can be, which at most lapses the front one interval late.
+- A node that crashes, or stops asking because it no longer wants a connection, keeps its place, and the line
+  stops behind it.
+- The front lapses once two things hold: its deadline has passed, and by the slot as it now stands, it could
+  have booked for `FRONT_GRACE`. Any node in the line may then skip it. The skip checks:
+  - the front it read;
+  - the arrival time, level and step it computed the slot from;
+  - that no pause is under way.
 
-So nodes waiting at one priority take turns, whatever order DynamoDB applies their updates in.
+  The skip sets the next front's deadline as a booking does.
+- A node whose place was skipped takes a new place at the end. So does a node whose place a probe emptied
+  (see *Pause and probe*).
+- After a booking, the node asks again once that booking comes due. If the booking had to wait, it asks one
+  interval later than that. So a node holds at most one booking per priority, and a node alone may spend the
+  open burst.
+
+The front lapses only when both hold, because each condition alone skips nodes that are still asking:
+
+- The deadline alone would skip a front whose slot bookings at a higher priority pushed back.
+- The slot alone would skip the front a skip has just made. A node skips a stopped front while the slot is
+  well within reach, then at once skips the node behind it too, before that node has had a chance to ask.
+
+`FRONT_GRACE` must be longer than a front that keeps asking takes to ask after it becomes the front. That
+time is its timer, a store round trip, and the difference between the nodes' clocks. At 1 s, a stopped front
+holds up its line about as long as a caller waits for a connection.
+
+A node behind waits at most half of `FRONT_GRACE` because the line may move on while it waits. The write that
+makes it the front lands after the read it planned from, and gives it a deadline at least `FRONT_GRACE` after
+that write. So it asks again at least half of `FRONT_GRACE` before its deadline, with time for its booking to
+land. A wait bounded only by the turn or the lapse it read is not enough. The slot moves earlier when a burst
+step opens, and should every place ahead book at once, a node told to ask at the lapse it read becomes the
+front with its deadline at that very moment. Another node may skip it first.
+
+`PLACE_TIME` keeps the nodes behind from asking again at once whenever the slot lies within reach: the
+`Needed` lead covers about ninety slots at the learned rate. A line therefore moves on at a store round trip
+or a few milliseconds per place, a hundred or more places a second. That is faster than the learned rate, but
+slower than the open burst, which a long line takes some seconds to spend.
+
+`spec/tla/50_connection_turns.tla` checks that the line makes nodes take turns where asking one lead before
+the next slot does not. `spec/tla/52_connection_line.tla` checks the lapse, the skip, the pause and the wait
+behind the front, and keeps a counterexample for each rule dropped.
 
 The busy and idle updates stay as today: one conditional update with no read first, and a stale guess costs
-one failed condition. Two conditions are added:
+one failed condition. Three conditions are added:
 
 - No pause or probe may be under way.
 - The stored `level` and `step` must equal the ones the node used to compute its tolerance.
+- The node's place is the front, or the node has no place and the line is as empty as when it read it.
 
-Both attributes change rarely, so the extra conditions seldom fail.
+The first two change rarely. The third fails only when a node joins or books between the read and the write.
 
 A plan to wait writes nothing, so it checks nothing against the stored item. A node therefore waits only on
 a rate item it has just read: when its copy says wait, it reads the item and plans again. A stale copy can
@@ -316,6 +367,12 @@ open ──refusal──▶ paused(until = now + 1 s × 2^n) ──until passes�
   intervals from now, or stays where it is if bookings made before the pause reach further. It never falls.
   The update checks the arrival time it read, and a node that finds it moved reads the item and applies the
   result again.
+- A probe that connects also starts every line afresh: it sets each line's done count to its end count, and
+  every node then holding a place takes a new one. A node told to wait for a probe learns that it connected
+  only at its next ask, up to `PROBE_TIMEOUT` later. Kept, its place would lapse first and be skipped while
+  the node still asks. No line changes during a pause, because bookings, joins and skips all check that none
+  is under way. The update checks each line's end count it read, so it empties exactly the places handed
+  out.
 - A probe's result applies only while its node still holds the probe. A probe that passed its deadline has
   passed to another node, whose result counts instead.
 - The probe's connect is bounded by `PROBE_TIMEOUT` (5 s). One hung connect must not hold every node's
@@ -368,8 +425,8 @@ less the sum of every node's allocation.
 
 - A node holds no more connections than its allocation. The reservoir's existing live count enforces that
   inside the process.
-- A node takes room with one conditional update, `ADD unallocated -c` when `unallocated >= c`. It gives room
-  back with `ADD unallocated c`.
+- A node allocates with one conditional update, `ADD unallocated -c` when `unallocated >= c`. It releases
+  with `ADD unallocated c`.
 - So while `unallocated` is not negative, the connections the fleet holds never exceed the ceiling (5.7).
 - A node changes its allocation at most once per refresh interval, in whole steps rather than per connection.
 
@@ -381,18 +438,18 @@ The refresh loop applies the policy:
 
 | The node's state | What it does |
 | --- | --- |
-| Allocation below its fair share | Takes room up to its fair share. If there is too little, it marks the count item `short_until_us = now + 2 refreshes` (3.1, 3.3). |
-| Allocation above its process maximum | Gives back what it holds above that maximum and is not using (4.2, 4.4). |
-| Every connection in use, callers waiting, room unallocated | Takes room for the callers waiting, at most its fair share at a time (3.2). |
-| Every connection in use, callers waiting, no room | Marks the count item `want_until_us = now + 2 refreshes` (3.4). |
-| Above its fair share, and `short_until_us` is in the future | Gives back what it holds above its fair share and is not using (3.3, 3.6). |
-| Above its fair share and its recent peak use, and `want_until_us` is in the future | Gives back what it holds above both (3.4, 3.6). |
-| `unallocated` negative (the ceiling fell) | Gives back unused connections above its fair share until its share of the shortfall is covered (3.5). |
-| Anything else | Keeps its allocation. Idle connections are never given back for being idle (3.7). |
+| Allocation below its fair share | Allocates up to its fair share. If too few are unallocated, it marks the count item `short_until_us = now + 2 refreshes` (3.1, 3.3). |
+| Allocation above its process maximum | Releases what it holds above that maximum and is not using (4.2, 4.4). |
+| Every connection in use, callers waiting, connections unallocated | Allocates for the callers waiting, at most its fair share at a time (3.2). |
+| Every connection in use, callers waiting, nothing unallocated | Marks the count item `want_until_us = now + 2 refreshes` (3.4). |
+| Above its fair share, and `short_until_us` is in the future | Releases what it holds above its fair share and is not using (3.3, 3.6). |
+| Above its fair share and its recent peak use, and `want_until_us` is in the future | Releases what it holds above both (3.4, 3.6). |
+| `unallocated` negative (the ceiling fell) | Releases unused connections above its fair share until its share of the shortfall is covered (3.5). |
+| Anything else | Keeps its allocation. Idle connections are never released for being idle (3.7). |
 
-To give room back, the node first lowers the allocation in its view. The reservoir retires idle connections
-to meet it, and a later refresh returns the room the node no longer holds. It never retires a connection
-that is in use (3.6).
+To release part of its allocation, the node first lowers the allocation in its view. The reservoir retires
+idle connections to meet it, and a later refresh releases what the node no longer holds. It never retires a
+connection that is in use (3.6).
 
 **Node entries and lapse** (5.6). Each process takes a random node id when it starts. Its entry lives in one
 of 64 shard items, `dsql_connect_nodes#{endpoint}#{shard}`, chosen by hashing the node id. The entry is a map
@@ -405,18 +462,25 @@ value `n.{node_id}` holding:
 
 The node renews its entry every refresh interval, conditional on the entry existing.
 
-An entry that has not been renewed by the time it expires has lapsed. Any node that reads it returns its
+An entry that has not been renewed by the time it expires has lapsed. Any node that reads it releases its
 allocation in one `TransactWriteItems`:
 
 - remove the entry, if its expiry is unchanged;
 - `ADD unallocated` the lapsed allocation.
 
 That happens once per lapse, so transactions stay off the hot item's busy path. A node whose entry lapsed
-while it was stalled finds its renewal refused. It re-registers by taking room for the connections it holds,
+while it was stalled finds its renewal refused. It re-registers by allocating the connections it holds,
 which may push `unallocated` negative, and the table above then evens the fleet out.
 
-A node takes room before it writes its entry, when it registers and when it grows. A process that stops in
-between leaves room unused until the ceiling's recovery covers it, never room counted twice (Decision 6).
+The expiry check makes the release happen once only if every write of an entry sets a new expiry, a release
+included. A refresh releases before it renews, so a node resuming from a stall may lower an entry that has
+just lapsed. Should that write keep the expiry, a sweep planned from an earlier read would still apply, and
+the same connections would be released twice. `spec/tla/51_connection_allocation.tla` checks this and keeps
+the counterexample.
+
+A node allocates before it writes its entry, when it registers and when it grows. A process that stops in
+between leaves connections allocated but unused until the ceiling's recovery covers them, never counted twice
+(Decision 6).
 
 **When the store is out of reach** (Requirement 6). After a store failure, past the SDK's retries:
 
@@ -725,8 +789,11 @@ arrival time during a rolling upgrade.
 | `pause_n` | N | Refused probes in a row |
 | `probe_node`, `probe_until_us` | N, N | The node holding the probe (0 when none), and when the probe passes to another node |
 | `last_53400_us` | N | The latest recorded rate refusal, at most one a second, for the level's rise and recovery |
+| `{p}_line_end` | N | Places handed out in priority `p`'s line, `p` being `needed`, `refill` or `rotation` |
+| `{p}_line_done` | N | Places done: booked, skipped, or emptied by a probe. The front is the next place, and the line is empty when this equals `{p}_line_end` |
+| `{p}_front_until_us` | N | The front's deadline. Missing, it has passed |
 
-**Count item**, `dsql_connect_room#{endpoint}`. It has no TTL: losing it would forget the allocations. A
+**Count item**, `dsql_connect_count#{endpoint}`. It has no TTL: losing it would forget the allocations. A
 node that finds it missing creates it with `unallocated = ceiling − Σ allocations`, from the entries it read.
 
 | Attribute | Type | Meaning |
@@ -737,8 +804,8 @@ node that finds it missing creates it with `unallocated = ceiling − Σ allocat
 | `ceiling_at_us` | N | When the ceiling last changed |
 | `last_53300_us` | N | The latest count refusal, for recovery |
 | `unallocated` | N | The ceiling less every node's allocation; negative only after the ceiling fell |
-| `short_until_us` | N | A node below its fair share wants room until then |
-| `want_until_us` | N | A node with callers waiting wants room until then |
+| `short_until_us` | N | A node below its fair share wants connections allocated until then |
+| `want_until_us` | N | A node with callers waiting wants connections allocated until then |
 
 **Shard items**, `dsql_connect_nodes#{endpoint}#{0..63}`. Each holds one map attribute `n`, with one entry
 per node: `{a: allocation, h: held, u: in use, w: callers waiting, p: recent peak, m: process maximum,
@@ -860,8 +927,19 @@ one.
 
 ### Property 8: Nodes waiting at one priority take turns
 
-*For any* two nodes that ask continuously at the same priority, and any order in which the store applies
-their updates, neither node SHALL receive three admissions in a row that had to wait while the other waits.
+*For any* nodes asking at one priority, and any of these:
+
+- nodes that stop asking, crash or ask again;
+- bookings at other priorities;
+- pauses;
+- the order in which the store applies their updates.
+
+Then:
+
+- of two nodes that keep asking, neither SHALL receive three admissions in a row that had to wait while the
+  other waits;
+- no node that has kept asking since it took its place SHALL have that place skipped;
+- every node that waits while it keeps asking SHALL book in the end.
 
 Admissions that did not wait are bounded by Property 6, not by turns: a node alone may spend the open burst.
 A count of admissions over a window is not the measure, because nodes that begin waiting at different times
@@ -871,10 +949,10 @@ differ by however many the first received alone.
 
 ### Property 9: The fleet stays within the ceiling
 
-*For any* sequence of growths, give-backs, lapses and ceiling changes:
+*For any* sequence of growths, releases, lapses and ceiling changes:
 
-- `unallocated` SHALL equal the ceiling less the sum of the live allocations, less any room lost to a
-  process that stopped between taking room and recording it;
+- `unallocated` SHALL equal the ceiling less the sum of the live allocations, less any allocation lost to a
+  process that stopped between allocating and recording its allocation;
 - no node SHALL hold more than its allocation;
 - while `unallocated ≥ 0`, the sum of held connections SHALL NOT exceed the ceiling.
 
@@ -883,7 +961,7 @@ differ by however many the first received alone.
 ### Property 10: Every node reaches its fair share
 
 *For any* fleet, and any node holding less than its fair share, within three refresh intervals after the
-other nodes have connections above their fair share that are not in use, the node SHALL be able to take room
+other nodes have connections above their fair share that are not in use, the node SHALL be able to allocate
 up to its fair share.
 
 **Validates: Requirements 3.1, 3.3**
@@ -892,15 +970,15 @@ up to its fair share.
 
 *For any* fleet state:
 
-- a node SHALL give back room only when `short_until_us` or `want_until_us` is in the future, or when
+- a node SHALL release connections only when `short_until_us` or `want_until_us` is in the future, or when
   `unallocated` is negative;
-- it SHALL give back only connections not in use, and only above its fair share;
+- it SHALL release only connections not in use, and only above its fair share;
 - for a waiting node, it SHALL also stay above its own recent peak use;
-- a node whose callers wait SHALL take unallocated room before any signal is raised.
+- a node whose callers wait SHALL allocate from `unallocated` before any signal is raised.
 
 **Validates: Requirements 3.2, 3.4, 3.6, 3.7**
 
-### Property 12: A lapsed entry's room returns once
+### Property 12: A lapsed entry's allocation is released once
 
 *For any* interleaving of nodes sweeping the same lapsed entry, its allocation SHALL be added to `unallocated`
 exactly once.
@@ -947,7 +1025,7 @@ and has stood for `STEP_SETTLE`.
 ### Property 16: Connections survive pauses and refusals
 
 *For any* pause or refusal, the connections a node holds SHALL be unchanged except by retirement for age,
-death or a give-back.
+death or a release.
 
 **Validates: Requirement 7.7**
 
@@ -1047,6 +1125,8 @@ under 1,000 a second.
 
 - **The rate item keeps its key and its `tat_us`**, so during a rolling upgrade old and new nodes pace from
   one arrival time. The fleet's rate never passes about 100 a second.
+- **Old nodes ignore the lines**, and book whenever their slot is within reach. Their bookings move the
+  arrival time as a higher priority's do, so the lines' deadlines keep to the slot as it stands.
 - **Old nodes ignore pauses, allocations and the count item.** Each holds its configured 50 connections
   outside the ceiling. A fleet of many old nodes during a long rollout could therefore pass the ceiling. The
   reserve and DSQL's own 53300 bound that, and every 53300 pauses the new nodes.
@@ -1112,9 +1192,10 @@ under 1,000 a second.
    or another dependency. The proposal is to amend 4.5 to "where the engine can read it".
 5. **One reservoir replaces two.** This is a larger change than the requirements force. It is proposed
    because every new behaviour (rotation, liveness, settling, demand) is needed on both paths.
-6. **Allocations count room, not connections.** They are exact while `unallocated` is not negative. A process
-   that dies between taking room and recording it loses that room until the ceiling's own recovery covers it.
-   The loss is at most one growth step per such crash, and it errs safe.
+6. **Allocations count what was allocated, not the connections held.** They are exact while `unallocated` is
+   not negative. A process that dies between allocating and recording its allocation loses that allocation
+   until the ceiling's own recovery covers it. The loss is at most one growth step per such crash, and it errs
+   safe.
 7. **sqlx's statement cache stays at its default of 100 per connection.** The engine has about 320 distinct
    statements, so even a busy connection prepares some again. A cache that holds all of them costs memory
    on every connection, which the process limits then trade against the connection count. The live tests

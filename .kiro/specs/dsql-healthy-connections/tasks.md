@@ -84,9 +84,13 @@ the engine's `WallClock` and run on Tokio's paused time.
     - Tag: `// Feature: dsql-healthy-connections, Property 7: Lower priorities leave headroom`
     - _Requirements: 8.1, 8.2, 8.3_
   - [ ] 3.4 Property test: Property 8 — nodes waiting at one priority take turns
-    - Generate two nodes that ask continuously at one priority, each with at most one booking at a time, and
-      the order in which the store applies their updates. Assert that neither node receives three admissions
-      in a row that had to wait while the other waits.
+    - Generate two to five nodes asking at one priority, each with at most one booking at a time, and any of
+      these: nodes that stop asking, crash or ask again; bookings at another priority; a pause; and the order
+      in which the store applies their updates. Assert that:
+      - of two nodes that keep asking, neither receives three admissions in a row that had to wait while the
+        other waits;
+      - no node that has kept asking since it took its place has that place skipped;
+      - every node that waits while it keeps asking books in the end.
     - Tag: `// Feature: dsql-healthy-connections, Property 8: Nodes waiting at one priority take turns`
     - _Requirements: 8.4_
   - [ ] 3.5 Property test: Property 14 — a refusal pauses the fleet, and one probe ends the pause
@@ -114,8 +118,12 @@ the engine's `WallClock` and run on Tokio's paused time.
     - `Priority`, `Refusal`, the rate item's state as the design's data model lists it, and the rate
       constants.
     - Admission: the generic cell rate algorithm on `tat_us`, at one interval of the learned rate per
-      admission. Each priority has its own tolerance and lead. The update carries two more conditions: no
-      pause or probe is under way, and `level` and `step` are those the node computed with.
+      admission. Each priority has its own tolerance and lead. The update carries three more conditions: no
+      pause or probe is under way, `level` and `step` are those the node computed with, and the node's place
+      is the front of its line or the line is still empty.
+    - The line: joining it, booking from its front, the front's deadline from the latest slot a booking can
+      leave, the wait behind the front within half of `FRONT_GRACE`, the skip of a lapsed front, and the
+      probe's success starting every line afresh.
     - Refusals, the pause and probe, the stepped burst and the learned level.
     - _Requirements: 2.10, 2.11, 2.12, 5.4, 5.5, 7.1, 7.2, 7.3, 7.4, 7.5, 7.6, 8.1, 8.2, 8.3, 8.4_
 
@@ -137,14 +145,14 @@ the engine's `WallClock` and run on Tokio's paused time.
     - Tag: `// Feature: dsql-healthy-connections, Property 4: The ceiling stays within nine tenths and moves as refusals say`
     - _Requirements: 2.7, 2.8, 2.9_
   - [ ] 4.3 Property test: Property 9 — the fleet stays within the ceiling
-    - Generate growths, give-backs, lapses and ceiling changes. Include processes that stop between taking
-      room and recording it. Assert the property's three clauses after every step.
+    - Generate growths, releases, lapses and ceiling changes. Include processes that stop between allocating
+      and recording their allocation. Assert the property's three clauses after every step.
     - Tag: `// Feature: dsql-healthy-connections, Property 9: The fleet stays within the ceiling`
     - _Requirements: 3.5, 5.6, 5.7_
   - [ ] 4.4 Property test: Property 10 — every node reaches its fair share
     - Generate fleets in which one node holds less than its fair share. Assert that within three refresh
       intervals after other nodes hold unused connections above their fair share, the refresh decisions
-      let the node take room up to its fair share.
+      let the node allocate up to its fair share.
     - Tag: `// Feature: dsql-healthy-connections, Property 10: Every node reaches its fair share`
     - _Requirements: 3.1, 3.3_
   - [ ] 4.5 Property test: Property 11 — demand moves only spare connections
@@ -153,10 +161,10 @@ the engine's `WallClock` and run on Tokio's paused time.
       decision.
     - Tag: `// Feature: dsql-healthy-connections, Property 11: Demand moves only spare connections`
     - _Requirements: 3.2, 3.4, 3.6, 3.7_
-  - [ ] 4.6 Property test: Property 12 — a lapsed entry's room returns once
+  - [ ] 4.6 Property test: Property 12 — a lapsed entry's allocation is released once
     - Generate interleavings of several nodes sweeping the same lapsed entry, each sweep conditional on the
       entry's expiry. Assert that its allocation is added to `unallocated` exactly once.
-    - Tag: `// Feature: dsql-healthy-connections, Property 12: A lapsed entry's room returns once`
+    - Tag: `// Feature: dsql-healthy-connections, Property 12: A lapsed entry's allocation is released once`
     - _Requirements: 5.6_
   - [ ] 4.7 Property test: Property 13 — out of reach, a node keeps to its share
     - Generate store outages, with and without an earlier read, and the connections opened during them.
@@ -175,7 +183,7 @@ the engine's `WallClock` and run on Tokio's paused time.
   - [ ] 4.9 Implement the count policy
     - The count and shard items' state, `LimitSource`, `LedgerView`, `NodeUse` and the remaining constants.
     - The limit in use and its warning; the ceiling's fall on `53300` and its stepped rise.
-    - The fair share, and the refresh table's decisions: take room, mark short or wanting, give back.
+    - The fair share, and the refresh table's decisions: allocate, mark short or wanting, release.
     - The refresh interval, the lapse and lapse detection.
     - The out-of-reach limiter, at the node's fair share of the learned rate and burst and within its last
       allocation, and the charge when the store answers again.
@@ -188,9 +196,9 @@ the engine's `WallClock` and run on Tokio's paused time.
       default suite, and against `DynamoDbLedgerStore` on a scratch table under `dsql-integration`. The
       cases:
       - a failed condition changes nothing and returns the item as it was;
-      - room is taken only while `unallocated` covers it;
+      - connections are allocated only while `unallocated` covers them;
       - only an existing entry is renewed;
-      - a lapse sweep removes the entry and returns its allocation in one transaction, and is refused when
+      - a lapse sweep removes the entry and releases its allocation in one transaction, and is refused when
         the expiry has changed;
       - a missing rate item reads as level 0, no pause and a quiet second;
       - a missing count item is created as the ceiling less the entries' allocations;
@@ -269,8 +277,8 @@ the engine's `WallClock` and run on Tokio's paused time.
       Its exponential backoff goes.
     - The fixed in-flight limit of 8 becomes a semaphore the size of the learned burst. A probe's connect is
       bounded by `PROBE_TIMEOUT`.
-    - Each reservoir follows the view's allocation, and asks `grow` for room only while callers wait with
-      every place taken. The refresh loop moves all other room.
+    - Each reservoir follows the view's allocation, and asks `grow` for more only while callers wait with
+      every place taken. The refresh loop moves all other allocations.
     - `EmbeddedReservoir` books from a `Ledger` over `InProcessLedgerStore`. It keeps its fixed refill lanes
       until it retires in task 11.
     - A directive still lowers a node's target until task 15 retires it. Its rate share is ignored, because
@@ -379,11 +387,11 @@ the engine's `WallClock` and run on Tokio's paused time.
       recent peak over `PEAK_WINDOW`.
     - The refresh loop's decisions reach the sizer as the node's allocation.
     - The node's entry carries its process maximum. The fair share counts a capped node for at most that
-      maximum and shares the rest among the others; a node above its maximum gives back what it does not
+      maximum and shares the rest among the others; a node above its maximum releases what it does not
       use.
-    - To give room back, the refresh lowers the allocation in the view first; the reservoir retires idle
-      connections to meet it, and a later refresh returns the room. It never retires a connection in use,
-      and never gives one back for being idle.
+    - To release part of an allocation, the refresh lowers the allocation in the view first; the reservoir
+      retires idle connections to meet it, and a later refresh releases it. It never retires a connection in
+      use, and never releases one for being idle.
     - The node's gauges: `tokeira_dsql_connections_fair_share`, `tokeira_dsql_connections_allocation`,
       `tokeira_dsql_connections_held` with label `limited_by`, and `tokeira_dsql_connections_in_use`. One log
       line for each change of the fair share.

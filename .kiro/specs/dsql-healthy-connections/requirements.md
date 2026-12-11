@@ -308,15 +308,15 @@ cluster would give it for nothing.
 2. WHEN all of a node's connections are in use and callers are waiting, and the fleet holds fewer connections
    than the fleet ceiling, THE Ledger SHALL let the node open connections past its fair share.
 3. WHEN a node that holds fewer connections than its fair share needs more, and the fleet holds the fleet
-   ceiling, THE Engine SHALL have nodes that hold more than their fair share give back connections they are
+   ceiling, THE Engine SHALL have nodes that hold more than their fair share release connections they are
    not using.
 4. WHEN the fleet holds the fleet ceiling and a node's callers are waiting, while another node holds more
    connections than its recent peak use and more than its own fair share, THE Engine SHALL move connections
    from the second node to the first.
 5. WHEN the fleet ceiling or a node's fair share falls below what the fleet or the node holds, THE Engine SHALL
-   give back connections that are not in use until the fleet and the node are within them.
-6. THE Engine SHALL give a connection back only when it is not in use.
-7. THE Engine SHALL NOT give a connection back because it is idle, except as Requirements 3.3–3.5 require.
+   release connections that are not in use until the fleet and the node are within them.
+6. THE Engine SHALL release a connection only when it is not in use.
+7. THE Engine SHALL NOT release a connection because it is idle, except as Requirements 3.3–3.5 require.
 
 ### Requirement 4: The process's own limits
 

@@ -6,7 +6,7 @@ has a required property-based test task. Corpus checkpoints run the named suites
 `tokeira/conformance-v1.32.0` three times against `tokeirad` built with
 `--features conformance`.
 
-- [ ] 1. Group 1 — the parser and the converter rules
+- [x] 1. Group 1 — the parser and the converter rules
   - [x] 1.1 Confirm the division is stored
     - Show, with a projection test, that a start request's `TemporalNamespaceDivision`
       lands as a predefined `Keyword` attribute row readable by `resolve_attr`. If it
@@ -133,10 +133,18 @@ has a required property-based test task. Corpus checkpoints run the named suites
     - Tag: `// Feature: v132-visibility-query-converter, Property 7: refusal precedence`
     - DONE. `prop_refusal_precedence`.
     - _Requirements: 1.5, 7.1–7.3_
-  - [ ] 1.15 Checkpoint: crate tests and clippy green for `tokeira-projection` and
+  - [x] 1.15 Checkpoint: crate tests and clippy green for `tokeira-projection` and
     `tokeira-edge`; `TestWorkflowVisibilityTestSuite` and
     `TestWorkflowAliasSearchAttributeTestSuite` clean three times; Ledger rows 4.23 and
     4.26 updated.
+    - DONE. The bar passed on Linux (rustfmt check; all `--locked`: `cargo lint` with
+      no warnings, which covers clippy for `tokeira-projection` and `tokeira-edge`,
+      `cargo check --workspace`, nextest 5,680 passed and 11 skipped, doctests, rustdoc
+      with `-D warnings`). Three fresh-process runs each against `tokeirad` built with
+      `--features conformance`: `TestWorkflowVisibilityTestSuite` 1 / 0 / 0 and
+      `TestWorkflowAliasSearchAttributeTestSuite` 2 / 0 / 0, both clean and unchanged
+      from the recorded `1.32.0` run. Ledger rows under "Query converter checkpoint" in
+      `docs/readiness/conformance.md`; rows 4.23 and 4.26 link to it.
     - _Requirements: 12.1_
 
 - [ ] 2. Group 2 — `GROUP BY`, `ORDER BY` and the division

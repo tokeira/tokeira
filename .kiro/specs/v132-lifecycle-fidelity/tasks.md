@@ -395,9 +395,21 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       in `docs/readiness/conformance.md`.
 
 - [ ] 5. Phase E — registry, ledger, kept-clean suites
-  - [ ] 5.1 Registry skips, each with its cited reason: the in-process metric leaf,
+  - [x] 5.1 Registry skips, each with its cited reason: the in-process metric leaf,
     and the pause tests outside this campaign
     - _Requirements: 18.1, 11.3_
+    - DONE: `tests/testcore/tokeira_conformance_skip.go` on the fork branch
+      `tokeira/conformance-v1.32.0` names each test Requirement 11.2 lists — the 17
+      `TestPauseWorkflowExecutionSuite` tests new in `1.32.0`,
+      `TestScheduleV1WorkflowPauseInteraction` and
+      `TestScheduleCHASMWorkflowPauseInteraction` — each citing Requirement 11 with its
+      `1.32.0` test line, and `TestWorkflowResetTestSuite/
+      TestRepeatedResets_FailedWorkflowDoesNotDoubleCountFailedMetric`, citing the
+      in-process metric capture (`tests/workflow_reset_test.go:181-199`) and
+      Requirement 18.1. One run of `TestWorkflowResetTestSuite` against the query
+      converter checkpoint's server: 11 pass, none fails, and the metric leaf never
+      starts. Recorded under "Query converter checkpoint" in
+      `docs/readiness/conformance.md`.
   - [x] 5.2 Ledger amendments: `frontend.WorkflowPauseEnabled` and
     `history.enableCHASMSignalBacklinks` to conformance-only overrides, `Wired`,
     D6 owner, `v1.32.0` evidence; `check-temporal` clean.

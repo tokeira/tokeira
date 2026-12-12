@@ -60,11 +60,13 @@ pub struct GroupCount {
     pub count: i64,
 }
 
+/// The workflow query includes any grouping clause, just as on the wire.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CountWorkflowExecutionsRequest {
+    /// Namespace whose registry resolves the query.
     pub namespace: String,
+    /// An absent query still selects the default division.
     pub query: Option<String>,
-    pub group_by: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -111,11 +113,13 @@ pub struct ListActivityExecutionsResponse {
     pub next_page_token: Option<String>,
 }
 
+/// The activity query includes any grouping clause, just as on the wire.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CountActivityExecutionsRequest {
+    /// Namespace whose registry resolves the query.
     pub namespace: String,
+    /// An absent query counts all activities in the forced archetype.
     pub query: Option<String>,
-    pub group_by: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

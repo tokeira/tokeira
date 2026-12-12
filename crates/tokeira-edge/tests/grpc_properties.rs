@@ -38,6 +38,10 @@ use tokeira_kernel::{
     FieldChange, MemoPatch, SearchAttributesPatch, WorkflowCommand, WorkflowIdConflictPolicy,
     WorkflowIdReusePolicy, state::ParentClosePolicy,
 };
+use tokeira_projection::{
+    InMemoryVisibilityStore, VisibilityApi, VisibilityQueryService, VisibilitySnapshot,
+    VisibilityStore,
+};
 use tokeira_proto::{
     conversions::common::{
         failure_to_payload, headers_from_domain, memo_from_domain, payload_to_failure,
@@ -48,8 +52,8 @@ use tokeira_proto::{
     workflowservice,
 };
 use tokeira_types::{
-    ExecutionStatus, Headers, Memo, Payload, Payloads, RunId, RunKey, SearchAttrValue,
-    SearchAttributes, WorkflowId,
+    ArchetypeId, DEFAULT_NAMESPACE_ID, ExecutionStatus, Headers, Memo, Payload, Payloads, RunId,
+    RunKey, SearchAttrValue, SearchAttributes, TransitionSeq, VisibilityLifecycleState, WorkflowId,
 };
 use tonic::{Code, metadata::MetadataMap};
 use uuid::Uuid;
@@ -473,6 +477,52 @@ proptest! {
     }
 }
 
+#[tokio::test]
+async fn workflow_list_without_page_size_returns_three_runs_and_no_token() {
+    let store = InMemoryVisibilityStore::default();
+    for id in 1..=3 {
+        let run_id = RunId(Uuid::from_u128(id));
+        store
+            .upsert_snapshot(&VisibilitySnapshot {
+                namespace_id: DEFAULT_NAMESPACE_ID,
+                archetype_id: ArchetypeId::WORKFLOW,
+                run_key: RunKey(run_id.0),
+                business_id: format!("wf-{id}"),
+                run_id,
+                authority_epoch: 0,
+                source_transition_seq: TransitionSeq(1),
+                status_keyword: "Running".into(),
+                lifecycle_state: VisibilityLifecycleState::Open,
+                start_time: OffsetDateTime::UNIX_EPOCH,
+                update_time: OffsetDateTime::UNIX_EPOCH,
+                close_time: None,
+                execution_type: Some("Workflow".into()),
+                task_queue: None,
+                transition_count: 1,
+                history_size_bytes: 0,
+                memo: Memo::default(),
+                search_attributes: SearchAttributes::default(),
+                search_attr_generation: 0,
+            })
+            .await
+            .unwrap();
+    }
+    let request = list_request_to_edge(workflowservice::ListWorkflowExecutionsRequest {
+        namespace: DEFAULT_NAMESPACE_ID.0.to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+    let service = VisibilityQueryService::new(store);
+    let response = list_response_to_proto(service.list_workflows(request).await.unwrap());
+    let ids: Vec<_> = response
+        .executions
+        .iter()
+        .map(|info| info.execution.as_ref().unwrap().workflow_id.as_str())
+        .collect();
+    assert_eq!(ids, ["wf-1", "wf-2", "wf-3"]);
+    assert!(response.next_page_token.is_empty());
+}
+
 #[test]
 fn property_proto_conversion_status_maps_to_invalid_argument() {
     let status = proto_conversion_status(
@@ -868,7 +918,9 @@ fn arb_list_request() -> impl Strategy<Value = ListWorkflowExecutionsRequest> {
     (
         arb_small_string(),
         prop::option::of(arb_small_string()),
-        0usize..32usize,
+        // Only explicit, in-range sizes round-trip unchanged. Zero requests
+        // the frontend default (service/frontend/workflow_handler.go:2736-2739 @ v1.32.0).
+        1usize..32usize,
         prop::option::of(arb_small_string()),
     )
         .prop_map(|(namespace, query, page_size, next_page_token)| {
@@ -882,13 +934,8 @@ fn arb_list_request() -> impl Strategy<Value = ListWorkflowExecutionsRequest> {
 }
 
 fn arb_count_request() -> impl Strategy<Value = CountWorkflowExecutionsRequest> {
-    (arb_small_string(), prop::option::of(arb_small_string())).prop_map(|(namespace, query)| {
-        CountWorkflowExecutionsRequest {
-            namespace,
-            query,
-            group_by: None,
-        }
-    })
+    (arb_small_string(), prop::option::of(arb_small_string()))
+        .prop_map(|(namespace, query)| CountWorkflowExecutionsRequest { namespace, query })
 }
 
 fn arb_start_response() -> impl Strategy<Value = StartWorkflowExecutionResponse> {

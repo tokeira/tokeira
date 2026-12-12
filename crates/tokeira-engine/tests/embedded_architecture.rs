@@ -269,8 +269,10 @@ fn dynamic_sql_attestations_are_counted_and_explained() {
             );
         }
     }
+    // The two additional visibility sites are the default status count in
+    // dsql_store.rs and the shared EXPLAIN helper in dsql_division_tests.rs.
     assert_eq!(
-        attestations, 10,
+        attestations, 12,
         "new dynamic SQL requires an explicit audit"
     );
 }

@@ -29,7 +29,8 @@ and the conformance harness runs the corpus with SQL visibility: the two
 Elasticsearch-only leaves of `TestAdvancedVisibilitySuite` skip themselves
 (`tests/advanced_visibility_test.go:641-643 @ v1.32.0`; `docs/readiness/conformance.md`
 row 4.24). Where the SQL and Elasticsearch stores answer differently, Tokeira answers as
-the SQL store does. Requirement 7 states the one place this shows: `ORDER BY`.
+the SQL store does. Two places show it: grouping by the division (Requirement 6.6) and
+`ORDER BY` (Requirement 7).
 
 Baseline evidence: `../temporal-v1.32-compatibility/reference/FINDINGS-v1.32.0.md`
 ("Visibility" paragraph and the per-suite table). This spec owns these suites:
@@ -67,7 +68,9 @@ consume the converter this spec defines.
   the embedder component query keeps it (Requirement 9).
 - `.kiro/specs/api-conformance-visibility-legacy/` owns `ListOpenWorkflowExecutions`,
   `ListClosedWorkflowExecutions` and `ScanWorkflowExecutions`. Their translated query
-  strings go through this converter.
+  strings go through this converter, so a closed-list status filter is written by its
+  status name, as `1.32.0` writes it (`ExecutionStatus = 'Canceled'`,
+  `service/frontend/workflow_handler.go:2697-2701 @ v1.32.0`).
 - `.kiro/specs/bounded-visibility-apply/` owns how projection rows are written; this
   spec writes nothing.
 - `v132-lifecycle-fidelity` owns the schedule list filter
@@ -428,14 +431,23 @@ the same fields, with the same group values, so that dashboards built on Tempora
      `["Running"] → 6` and `["Terminated"] → 4`
      (`tests/advanced_visibility_test.go:943-1010 @ v1.32.0`).
 6. WHEN the count is grouped by `TemporalNamespaceDivision`, THE response SHALL place
-   executions with no division in a group whose value is the empty string
-   (`common/persistence/sql/sqlplugin/visibility.go:216-224 @ v1.32.0`).
+   executions with no division in a group whose value is the empty string, apart from
+   executions started with the empty string as their division. `1.32.0`'s SQL store
+   groups the stored column, where a missing division is `NULL` and an empty one is
+   `''`, and prints `NULL` as the empty string only afterwards
+   (`schema/postgresql/v12/visibility/schema.sql:51`,
+   `common/persistence/sql/sqlplugin/visibility.go:216-224 @ v1.32.0`).
    - Example: 6 runs with no division and 4 with division `d`,
      `WorkflowType = 'T' GROUP BY TemporalNamespaceDivision` → `count = 10`, groups
      `[""] → 6` and `["d"] → 4` (`tests/advanced_visibility_test.go:1025-1095 @
      v1.32.0`).
+   - Example: 1 run with no division and 2 started with division `""` → `count = 3`,
+     groups `[""] → 2`, then `[""] → 1`. The Elasticsearch store answers one group,
+     `[""] → 3` (`elasticsearch/visibility_store.go:507-513 @ v1.32.0`).
 7. THE response SHALL order `ExecutionStatus` groups by status number and other groups
-   by value in byte order. `1.32.0`'s SQL store leaves group order to the database
+   by value in byte order, with the group of executions with no division last, where an
+   ascending PostgreSQL order puts `NULL`. `1.32.0`'s SQL store leaves group order to the
+   database
    (`common/persistence/sql/sqlplugin/postgresql/query_converter.go:183-209 @ v1.32.0`);
    this order is one it can return, and the corpus's index-based assertion for
    `ExecutionStatus` holds under it.
@@ -446,10 +458,12 @@ the same fields, with the same group values, so that dashboards built on Tempora
 9. THE edge SHALL pass the whole query string to the converter and SHALL NOT parse
    `GROUP BY` itself.
 
-### Requirement 7: `ORDER BY`
+### Requirement 7: `ORDER BY`, list order and pages
 
 **User Story:** As a user, I want `ORDER BY` refused as Temporal's SQL visibility refuses
-it, so that I learn at once that results come in the default order.
+it, and lists ordered and paged as it orders and pages them, so that I learn at once that
+results come in the default order and a client reading page after page sees every
+execution once.
 
 #### Acceptance Criteria
 
@@ -465,6 +479,19 @@ it, so that I learn at once that results come in the default order.
 4. THE Workflow_Endpoints SHALL keep listing in the default order: close time
    descending with open runs first, then start time descending, then run id
    (`postgresql/query_converter.go:170-178 @ v1.32.0`).
+5. WHEN a page holds as many executions as the page size, THE Workflow_Endpoints and
+   Activity_Endpoints SHALL return a next-page token, even when no execution remains;
+   the call with that token returns an empty page and no token
+   (`common/persistence/visibility/store/sql/visibility_store.go:437-447 @ v1.32.0`;
+   activities reach the same code through `ListChasmExecutions`, `:206-232`).
+   - Example: 10 running runs of type `T` listed with page size 10 → 10 runs and a
+     token; the call with that token → no runs and no token
+     (`tests/advanced_visibility_test.go:591-636 @ v1.32.0`).
+6. WHEN a `ListWorkflowExecutions` request's page size is zero, negative or larger than
+   the visibility maximum page size, THE Workflow_Endpoints SHALL list with the maximum
+   page size (`service/frontend/workflow_handler.go:2736-2739 @ v1.32.0`), as the
+   Activity_Endpoints already do.
+   - Example: 3 runs listed with no page size → all 3 runs in one page and no token.
 
 ### Requirement 8: The namespace division
 

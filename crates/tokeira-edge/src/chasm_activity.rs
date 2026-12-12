@@ -2630,7 +2630,6 @@ mod tests {
                 CountActivityExecutionsRequest {
                     namespace: namespace_id,
                     query: Some("ActivityId = 'count-act'".to_owned()),
-                    group_by: None,
                 },
             )
             .await

@@ -1,6 +1,6 @@
 //! Fault boundaries are tested against real memory state and counted delegation.
 use super::*;
-use crate::{InMemoryVisibilityStore, VisibilitySink};
+use crate::{InMemoryVisibilityStore, QuerySurface, VisibilitySink, compile_query};
 use std::{
     future::Future,
     io::ErrorKind,
@@ -148,6 +148,9 @@ impl VisibilityStore for Probe {
             .count_from_rollup(namespace_id, archetype_id, dimension)
             .await
     }
+    fn division_attr_id(&self, namespace_id: NamespaceId) -> AttrId {
+        self.inner.division_attr_id(namespace_id)
+    }
     async fn resolve_attr(
         &self,
         namespace_id: tokeira_types::NamespaceId,
@@ -172,6 +175,41 @@ impl VisibilityStore for Probe {
         self.inner.get_row(run_key).await
     }
 }
+#[tokio::test]
+async fn workflow_defaults_compile_without_registry_reads() {
+    let ns = NamespaceId(Uuid::from_u128(1));
+    let store = Probe::default();
+    let id = store.division_attr_id(ns);
+    for registered in [false, true] {
+        if registered {
+            let assigned = store
+                .inner
+                .register_attr(ns, NAMESPACE_DIVISION.into(), SearchAttrType::Keyword)
+                .await
+                .unwrap();
+            assert_eq!(assigned, id);
+        }
+        for query in [None, Some(""), Some("GROUP BY ExecutionStatus")] {
+            let mut compiled = compile_query(query, ns, &store, QuerySurface::Workflow)
+                .await
+                .unwrap();
+            compiled.filter.archetype = Some(ArchetypeId::WORKFLOW);
+            assert_eq!(compiled.filter.default_division_id(), Some(id));
+            assert_eq!(store.calls.load(Ordering::SeqCst), 0);
+        }
+    }
+    // An explicitly named attribute still goes through the registry.
+    compile_query(
+        Some("TemporalNamespaceDivision = 'd'"),
+        ns,
+        &store,
+        QuerySurface::Workflow,
+    )
+    .await
+    .unwrap();
+    assert_eq!(store.calls.load(Ordering::SeqCst), 1);
+}
+
 fn context(namespace_id: NamespaceId) -> ProjectionContext {
     ProjectionContext {
         archetype_id: ArchetypeId::WORKFLOW,

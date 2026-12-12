@@ -79,6 +79,12 @@ pub trait VisibilityStore: Send + Sync {
         dimension: RollupDimension,
     ) -> Result<CountResult>;
 
+    /// The ID registration assigns to the predefined division keyword, even
+    /// before registration. The implicit filter on every ordinary workflow
+    /// query needs this ID without a registry read. No other attribute in
+    /// the namespace may use it.
+    fn division_attr_id(&self, namespace_id: NamespaceId) -> AttrId;
+
     async fn resolve_attr(
         &self,
         namespace_id: NamespaceId,

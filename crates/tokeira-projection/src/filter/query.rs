@@ -36,8 +36,8 @@ use crate::{
     store::VisibilityStore,
     system_attrs::{STANDARD_SEARCH_ATTRIBUTES, StandardSearchAttrCategory},
     types::{
-        CompareOp, CompiledFilter, FieldRef, FilterExpr, FilterValue, GroupByField, SearchAttrType,
-        SystemField, text_search_tokens,
+        CompareOp, CompiledFilter, FieldRef, FilterExpr, FilterValue, GroupByField,
+        NAMESPACE_DIVISION, STATUS_NAMES, SearchAttrType, SystemField, text_search_tokens,
     },
 };
 
@@ -59,7 +59,9 @@ pub enum QuerySurface {
 /// A compiled query: the filter and the validated `GROUP BY` field, if any.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CompiledQuery {
+    /// Includes the workflow division default. Callers still force the archetype.
     pub filter: CompiledFilter,
+    /// Only counts aggregate. Lists validate the clause and use just the filter.
     pub group_by: Option<GroupByField>,
 }
 
@@ -70,7 +72,7 @@ pub struct QueryRefusal(pub String);
 
 /// Compile a visibility query for `surface`.
 ///
-/// An absent, empty or whitespace-only query compiles to no predicate. Errors are
+/// An empty workflow query still selects the default division. Errors are
 /// either a [`QueryRefusal`] (the caller's query is wrong) or an
 /// `AttributeLookupError` (the registry could not be
 /// read); callers tell them apart with `anyhow::Error::is`.
@@ -90,10 +92,33 @@ pub async fn compile_query<S: VisibilityStore + ?Sized>(
             resolved.insert(name.to_owned(), field);
         }
     }
-    Ok(Compiler {
+    let mut compiled = Compiler {
         resolved: &resolved,
     }
-    .compile(&parsed)?)
+    .compile(&parsed)?;
+    // Even a grouping alias suppresses the default, but a custom field shadowing
+    // that alias does not (common/persistence/visibility/store/query/converter.go:196-232,507-509 @ v1.32.0).
+    // Only explicit names need resolution. The predefined keyword's ID is
+    // known before registration, when IS NULL matches every workflow.
+    if surface == QuerySurface::Workflow
+        && !resolved
+            .values()
+            .flatten()
+            .any(|field| field.name == NAMESPACE_DIVISION)
+    {
+        let default = FilterExpr::IsNull {
+            field: FieldRef::Custom {
+                name: NAMESPACE_DIVISION.to_owned(),
+                attr_id: store.division_attr_id(namespace_id),
+                attr_type: SearchAttrType::Keyword,
+            },
+        };
+        compiled.filter.expr = Some(match compiled.filter.expr {
+            Some(user) => FilterExpr::And(Box::new(default), Box::new(user)),
+            None => default,
+        });
+    }
+    Ok(compiled)
 }
 
 /// What a resolved field name stands for.
@@ -199,9 +224,7 @@ async fn resolve_field<S: VisibilityStore + ?Sized>(
     store: &S,
     surface: QuerySurface,
 ) -> Result<Option<Resolved>> {
-    if surface == QuerySurface::Component
-        && matches!(name, "TemporalNamespaceDivision" | "archetype")
-    {
+    if surface == QuerySurface::Component && matches!(name, NAMESPACE_DIVISION | "archetype") {
         // The embedder contract: both names are the archetype-id column, compared as
         // a division name or id (`archetype_division_to_id`).
         return Ok(Some(Resolved {
@@ -235,7 +258,7 @@ async fn resolve_field<S: VisibilityStore + ?Sized>(
     {
         return Ok(Some(found));
     }
-    if let Some(found) = standard_attr(name, namespace_id, store).await? {
+    if let Some(found) = standard_attr(name, namespace_id, store, surface).await? {
         return Ok(Some(found));
     }
     let candidate = if name.strip_prefix("Temporal").unwrap_or(name) == "ScheduleId" {
@@ -248,7 +271,7 @@ async fn resolve_field<S: VisibilityStore + ?Sized>(
     } else {
         format!("Temporal{name}")
     };
-    standard_attr(&candidate, namespace_id, store).await
+    standard_attr(&candidate, namespace_id, store, surface).await
 }
 
 /// The aliases the standalone-activity archetype registers
@@ -280,7 +303,14 @@ async fn standard_attr<S: VisibilityStore + ?Sized>(
     name: &str,
     namespace_id: NamespaceId,
     store: &S,
+    surface: QuerySurface,
 ) -> Result<Option<Resolved>> {
+    // CHASM writes the decimal text of the archetype id
+    // (service/history/visibility_queue_task_executor.go:482-486 @ v1.32.0).
+    // Preserve keyword semantics for '007', IN, ranges and STARTS_WITH.
+    if matches!(surface, QuerySurface::Activity(_)) && name == NAMESPACE_DIVISION {
+        return Ok(Some(system_resolved(name, SystemField::ActivityDivision)));
+    }
     let Some(attr) = STANDARD_SEARCH_ATTRIBUTES
         .iter()
         .find(|attr| attr.name == name)
@@ -349,7 +379,7 @@ fn operator_allowed(attr_type: SearchAttrType, op: ComparisonOp) -> bool {
 
 /// The `GROUP BY` allowlist (`converter.go:84-91,723-733 @ v1.32.0`).
 fn group_by_allowed(field_name: &str) -> bool {
-    matches!(field_name, "ExecutionStatus" | "TemporalNamespaceDivision")
+    matches!(field_name, "ExecutionStatus" | NAMESPACE_DIVISION)
         || field_name.starts_with("TemporalLowCardinalityKeyword")
 }
 
@@ -413,6 +443,9 @@ enum Read {
 impl Read {
     fn into_filter_value(self, attr_type: SearchAttrType) -> FilterValue {
         match self {
+            // Storage keys rollups and rows by Rust's ExecutionStatus spelling.
+            // The public keyword uses the API spelling in both directions.
+            Self::Status(text) if text == "Canceled" => FilterValue::String("Cancelled".into()),
             Self::Go(GoValue::Str(text)) | Self::Status(text) => FilterValue::String(text),
             // An integer compared with a `Double` field is that number as a double;
             // `validateValueType` accepts either kind for `Int` and `Double`
@@ -502,7 +535,7 @@ impl Compiler<'_> {
             }
         }
         // `1.32.0`'s SQL store sorts only in its default order and refuses the
-        // clause once every field resolved (`store/sql/visibility_store.go:970-973`).
+        // clause once every field resolved (common/persistence/visibility/store/sql/visibility_store.go:970-973 @ v1.32.0).
         if !query.order_by.is_empty() {
             return refuse("operation is not supported: 'ORDER BY' clause".to_owned());
         }
@@ -824,25 +857,8 @@ fn validate_value_type(alias: &str, attr_type: SearchAttrType, value: GoValue) -
     }
 }
 
-/// The workflow status names, by enum number (`enums/v1/workflow.pb.go:338-360`,
-/// `go.temporal.io/api@v1.63.5`).
-const STATUS_NAMES: [(&str, &str); 9] = [
-    ("Unspecified", "WORKFLOW_EXECUTION_STATUS_UNSPECIFIED"),
-    ("Running", "WORKFLOW_EXECUTION_STATUS_RUNNING"),
-    ("Completed", "WORKFLOW_EXECUTION_STATUS_COMPLETED"),
-    ("Failed", "WORKFLOW_EXECUTION_STATUS_FAILED"),
-    ("Canceled", "WORKFLOW_EXECUTION_STATUS_CANCELED"),
-    ("Terminated", "WORKFLOW_EXECUTION_STATUS_TERMINATED"),
-    (
-        "ContinuedAsNew",
-        "WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW",
-    ),
-    ("TimedOut", "WORKFLOW_EXECUTION_STATUS_TIMED_OUT"),
-    ("Paused", "WORKFLOW_EXECUTION_STATUS_PAUSED"),
-];
-
-/// `parseExecutionStatusValue` (`converter.go:735-765 @ v1.32.0`). Every accepted
-/// form compiles to the short name, the form the status keyword column stores.
+/// `parseExecutionStatusValue` (`common/persistence/visibility/store/query/converter.go:735-765 @ v1.32.0`).
+/// Resolve the API spelling before translating to the stored keyword.
 fn read_status(value: GoValue) -> Refused<Read> {
     match value {
         GoValue::Int(number) => {

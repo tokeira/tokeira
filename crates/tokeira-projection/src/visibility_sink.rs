@@ -118,6 +118,9 @@ where
             .count_from_rollup(namespace_id, archetype_id, dimension)
             .await
     }
+    fn division_attr_id(&self, namespace_id: tokeira_types::NamespaceId) -> AttrId {
+        self.store.division_attr_id(namespace_id)
+    }
     async fn resolve_attr(
         &self,
         namespace_id: tokeira_types::NamespaceId,

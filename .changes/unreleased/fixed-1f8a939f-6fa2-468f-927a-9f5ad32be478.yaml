@@ -1,0 +1,5 @@
+kind: fixed
+body: Workflow visibility queries exclude runs with a division unless the query names it. Activity queries read the division as a decimal archetype ID.
+time: 2026-12-12T17:53:40+00:00
+custom:
+    Slice: 1f8a939f-6fa2-468f-927a-9f5ad32be478

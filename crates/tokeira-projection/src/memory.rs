@@ -6,6 +6,7 @@
 //! by status, workflow type, and task queue for fast count queries.
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
@@ -21,9 +22,9 @@ use crate::{
     store::VisibilityStore,
     types::{
         AttrDescriptor, AttrId, CompareOp, CompiledFilter, CountResult, ExecutionRow, FieldRef,
-        FilterExpr, FilterValue, GroupByField, ListResult, PageBounds, PageToken, RollupCounter,
-        RollupDelta, RollupDimension, SearchAttrType, SortOrder, SystemField, VisibilitySnapshot,
-        text_search_tokens, visibility_version_is_newer,
+        FilterExpr, FilterValue, GroupByField, ListResult, NAMESPACE_DIVISION, PageBounds,
+        PageToken, RollupCounter, RollupDelta, RollupDimension, SearchAttrType, SortOrder,
+        SystemField, VisibilitySnapshot, text_search_tokens, visibility_version_is_newer,
     },
 };
 
@@ -293,21 +294,12 @@ impl VisibilityStore for InMemoryVisibilityStore {
         }
         sort_rows(&mut rows, sort);
         if let Some(after) = &page.after {
+            after.check_order(sort)?;
             rows.retain(|row| row_after(row, after));
         }
         let limit = page.limit.min(crate::types::MAX_PAGE_SIZE);
-        let next_page_token = if rows.len() >= limit {
-            let last = rows[limit - 1].clone();
-            Some(PageToken {
-                close_time: last.close_time,
-                start_time: last.start_time,
-                run_key: last.run_key,
-                sort_order: sort,
-            })
-        } else {
-            None
-        };
         rows.truncate(limit);
+        let next_page_token = PageToken::for_page(&rows, limit, sort);
         Ok(ListResult {
             rows,
             next_page_token,
@@ -321,29 +313,44 @@ impl VisibilityStore for InMemoryVisibilityStore {
         group_by: Option<GroupByField>,
     ) -> Result<CountResult> {
         let inner = self.inner.lock().await;
-        let mut rows = Vec::new();
+        let status = group_by == Some(GroupByField::System(SystemField::ExecutionStatus));
+        if status && let Some(division) = filter.default_division_id() {
+            return Ok(rollup_counts(
+                &inner,
+                namespace_id,
+                ArchetypeId::WORKFLOW,
+                RollupDimension::ExecutionStatus,
+                Some(division),
+            ));
+        }
+        let mut counts = BTreeMap::<Option<String>, i64>::new();
+        let mut total_count = 0;
         for row in inner.rows.values() {
             if row.namespace_id == namespace_id && matches_filter(&inner, row, filter)? {
-                rows.push(row);
+                total_count += 1;
+                if let Some(field) = &group_by {
+                    let value = group_value(&inner, row, field);
+                    *counts.entry(value).or_default() += 1;
+                }
             }
         }
-        let total_count = rows.len() as i64;
-        let mut groups = Vec::new();
-        if let Some(group_by) = group_by {
-            let mut counts: BTreeMap<String, i64> = BTreeMap::new();
-            for row in rows {
-                let value = group_value(&inner, row, &group_by).unwrap_or_default();
-                *counts.entry(value).or_insert(0) += 1;
-            }
-            groups = counts
-                .into_iter()
-                .map(|(value, count)| RollupCounter { value, count })
-                .collect();
+        let Some(group_by) = group_by else {
+            return Ok(CountResult {
+                total_count,
+                groups: Vec::new(),
+            });
+        };
+        if let GroupByField::Custom { name, .. } = group_by {
+            return Ok(CountResult::grouped_attributes(&name, counts));
         }
-        Ok(CountResult {
-            total_count,
-            groups,
-        })
+        let groups = counts
+            .into_iter()
+            .map(|(value, count)| RollupCounter {
+                value: value.unwrap_or_default(),
+                count,
+            })
+            .collect();
+        Ok(CountResult::grouped(groups, status))
     }
 
     async fn count_from_rollup(
@@ -353,21 +360,19 @@ impl VisibilityStore for InMemoryVisibilityStore {
         dimension: RollupDimension,
     ) -> Result<CountResult> {
         let inner = self.inner.lock().await;
-        let mut groups = Vec::new();
-        let mut total_count = 0;
-        for ((ns, arch, dim, value), count) in &inner.rollups {
-            if *ns == namespace_id && *arch == archetype_id && *dim == dimension {
-                total_count += *count;
-                groups.push(RollupCounter {
-                    value: value.clone(),
-                    count: *count,
-                });
-            }
-        }
-        Ok(CountResult {
-            total_count,
-            groups,
-        })
+        Ok(rollup_counts(
+            &inner,
+            namespace_id,
+            archetype_id,
+            dimension,
+            None,
+        ))
+    }
+
+    fn division_attr_id(&self, _namespace_id: NamespaceId) -> AttrId {
+        // Sequential IDs start at one. Reserve zero in every namespace so
+        // the implicit filter is stable regardless of registration order.
+        AttrId(0)
     }
 
     async fn resolve_attr(
@@ -394,8 +399,12 @@ impl VisibilityStore for InMemoryVisibilityStore {
         if let Some(existing) = inner.registry.get(&(namespace_id, name.clone())) {
             return Ok(existing.attr_id);
         }
-        inner.next_attr_id += 1;
-        let attr_id = AttrId(inner.next_attr_id);
+        let attr_id = if name == NAMESPACE_DIVISION {
+            self.division_attr_id(namespace_id)
+        } else {
+            inner.next_attr_id += 1;
+            AttrId(inner.next_attr_id)
+        };
         inner
             .registry
             .insert((namespace_id, name), AttrDescriptor { attr_id, attr_type });
@@ -509,8 +518,53 @@ fn apply_rollup_deltas(inner: &mut VisibilityState, entries: &[RollupDelta]) {
     }
 }
 
+fn rollup_counts(
+    inner: &VisibilityState,
+    namespace: NamespaceId,
+    archetype: ArchetypeId,
+    dimension: RollupDimension,
+    excluded_division: Option<AttrId>,
+) -> CountResult {
+    let mut counts = BTreeMap::new();
+    for ((ns, arch, dim, value), count) in &inner.rollups {
+        if *ns == namespace && *arch == archetype && *dim == dimension {
+            counts.insert(value, *count);
+        }
+    }
+    if let Some(division) = excluded_division {
+        // Hold one lock across the subtraction. A keyword indexes each run once,
+        // including when its value is the empty string.
+        for ((ns, id, _), runs) in &inner.sa_keyword_idx {
+            if *ns == namespace && *id == division {
+                for run in runs {
+                    if let Some(row) = inner.rows.get(run)
+                        && row.archetype_id == archetype
+                        && row.lifecycle_state != VisibilityLifecycleState::Deleted
+                        && let Some(count) = counts.get_mut(&row.status_keyword)
+                    {
+                        *count -= 1;
+                    }
+                }
+            }
+        }
+    }
+    let groups = counts
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(value, count)| RollupCounter {
+            value: value.clone(),
+            count,
+        })
+        .collect();
+    CountResult::grouped(groups, dimension == RollupDimension::ExecutionStatus)
+}
+
 fn sort_rows(rows: &mut [ExecutionRow], sort: SortOrder) {
     rows.sort_by(|a, b| match sort {
+        // None precedes every Some, and only the two times descend
+        // (common/persistence/sql/sqlplugin/postgresql/query_converter.go:170-178 @ v1.32.0).
+        SortOrder::Workflow => (a.close_time.map(Reverse), Reverse(a.start_time), a.run_id.0)
+            .cmp(&(b.close_time.map(Reverse), Reverse(b.start_time), b.run_id.0)),
         SortOrder::Default => b
             .close_time
             .cmp(&a.close_time)
@@ -536,6 +590,17 @@ fn sort_rows(rows: &mut [ExecutionRow], sort: SortOrder) {
 }
 
 fn row_after(row: &ExecutionRow, token: &PageToken) -> bool {
+    if token.sort_order == SortOrder::Workflow {
+        return (
+            row.close_time.map(Reverse),
+            Reverse(row.start_time),
+            row.run_id.0,
+        ) > (
+            token.close_time.map(Reverse),
+            Reverse(token.start_time),
+            token.run_key.0,
+        );
+    }
     (row.close_time, row.start_time, row.run_key.0)
         < (token.close_time, token.start_time, token.run_key.0)
 }
@@ -770,6 +835,9 @@ fn field_value(
         FieldRef::System(SystemField::Archetype) => {
             Some(FilterValue::Int(i64::from(row.archetype_id.0)))
         }
+        FieldRef::System(SystemField::ActivityDivision) => {
+            Some(FilterValue::String(row.archetype_id.0.to_string()))
+        }
         FieldRef::System(SystemField::WorkflowId) => {
             Some(FilterValue::String(row.workflow_id.0.clone()))
         }
@@ -884,7 +952,9 @@ fn group_value(
     field: &GroupByField,
 ) -> Option<String> {
     match field {
-        GroupByField::System(SystemField::Archetype) => Some(row.archetype_id.0.to_string()),
+        GroupByField::System(SystemField::Archetype | SystemField::ActivityDivision) => {
+            Some(row.archetype_id.0.to_string())
+        }
         GroupByField::System(SystemField::ExecutionStatus) => Some(row.status_keyword.clone()),
         GroupByField::System(SystemField::WorkflowType) => Some(row.workflow_type.0.clone()),
         GroupByField::System(SystemField::TaskQueue) => Some(row.task_queue.0.clone()),

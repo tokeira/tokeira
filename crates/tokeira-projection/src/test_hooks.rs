@@ -22,7 +22,8 @@ use tokeira_storage::{
 };
 
 /// A fixture-owned visibility query store or sink; the raw inner store is never
-/// instrumented again during a sink apply. Synchronous methods: none.
+/// instrumented again during a sink apply. Deriving the division ID accesses
+/// no stored state, so it has no fault boundary.
 #[derive(Clone, Debug)]
 pub struct HookedVisibility<S> {
     inner: S,
@@ -285,6 +286,9 @@ impl<S: VisibilityStore> VisibilityStore for HookedVisibility<S> {
                 backend_fault,
             )
             .await
+    }
+    fn division_attr_id(&self, namespace_id: tokeira_types::NamespaceId) -> AttrId {
+        self.inner.division_attr_id(namespace_id)
     }
     async fn resolve_attr(
         &self,

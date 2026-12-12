@@ -148,48 +148,104 @@ has a required property-based test task. Corpus checkpoints run the named suites
     - _Requirements: 12.1_
 
 - [ ] 2. Group 2 — `GROUP BY`, `ORDER BY` and the division
-  - [ ] 2.1 `GROUP BY` and `ORDER BY` in the converter
+  - [x] 2.1 `GROUP BY` and `ORDER BY` in the converter
     - Single-field check; allowlist `ExecutionStatus`, `TemporalNamespaceDivision`,
       `TemporalLowCardinalityKeyword*`; refusal naming the field as written; `ORDER BY`
       resolved, `Text` refused, then the clause refused; List and Scan validate and
       ignore the group.
+    - DONE. `refusal_texts_match_the_v1_32_0_examples` and `prop_refusal_precedence`
+      pin clause validation. `workflow_pages_put_open_runs_first_and_break_ties_by_run_id`
+      and `workflow_cursor_seeks_past_tied_open_and_closed_runs` pin listing and pagination.
     - _Requirements: 6.1–6.4, 6.8, 7.1–7.4_
-  - [ ] 2.2 Remove the edge's `GROUP BY` parsing
+  - [x] 2.2 Remove the edge's `GROUP BY` parsing
     - Delete `split_count_group_by`; pass the query unchanged from
       `count_request_to_edge` and `count_activity_request_to_edge`; drop `group_by` from
       the projection count requests; delete `parse_group_by`.
+    - DONE. `count_requests_preserve_the_whole_query` covers both translations,
+      including a quoted `GROUP BY`. `count_workflows_supports_total_and_grouping`
+      exercises the converter's field through the query service.
     - _Requirements: 6.9_
-  - [ ] 2.3 The default division condition
+  - [x] 2.3 The default division condition
     - Conjoin `TemporalNamespaceDivision IS NULL` on the workflow surface when the
       query names no division; the activity surface compares a division against the
       archetype id written in decimal; forced scopes unchanged. Answer the unfiltered
       workflow `GROUP BY ExecutionStatus` count as the rollup minus the grouped count
       of runs with a division (design, "Query service"); measure on DSQL the list and
       count paths with the condition present, and report the numbers in the PR.
-    - Fallback, decided by the owner at review of this group's PR from the measured
-      numbers: if the absence test's cost on the DSQL list path is material, take the
-      narrower reading instead. Keep the stored division attribute and `GROUP BY
-      TemporalNamespaceDivision`, drop the `IS NULL` default and the rollup
-      subtraction, amend Requirement 8 and Property 5 to match, and record as a
-      difference that remains that a run started with a caller-set division appears
-      in queries that do not name the division. The corpus passes either way.
+    - The full rule stands. With the division's attribute id derived (task 2.11),
+      the condition costs a few percent on the DSQL list and count statements.
+    - DONE. `workflow_division_sql_uses_only_the_current_version`,
+      `status_counts_subtract_divided_runs_and_use_api_names` and
+      `activity_division_is_the_decimal_archetype_keyword` pin the full rule.
+      The ignored `measure_workflow_division_queries` reports DSQL timings and plans
+      with and without the condition.
     - _Requirements: 1.3, 8.1–8.6_
-  - [ ] 2.4 Property test: Property 5 — the default division condition
+  - [x] 2.4 Property test: Property 5 — the default division condition
     - Tag: `// Feature: v132-visibility-query-converter, Property 5: the default division condition`
+    - DONE. `prop_default_division_condition` compares lists and counts against
+      the expected workflow set in a namespace shared with an activity.
     - _Requirements: 8.1–8.4, 1.3_
-  - [ ] 2.5 Grouped counts
-    - Division groups bucket absent values under `""`; status groups ordered by number,
-      other groups by value in byte order; `count` is the sum of the groups.
+  - [x] 2.5 Grouped counts
+    - Division groups keep a missing division apart from `""`, print it as `""` and put
+      it last; status groups ordered by number, other groups by value in byte order;
+      `count` is the sum of the groups.
+    - DONE. `status_counts_subtract_divided_runs_and_use_api_names` and
+      `dsql_status_counts_exclude_divided_and_deleted_runs` keep the missing division
+      last and separate from `""`. `workflow_count_preserves_the_empty_division_keyword`
+      pins the Keyword payload.
     - _Requirements: 6.5–6.7_
-  - [ ] 2.6 Property test: Property 6 — grouped counts
+  - [x] 2.6 Property test: Property 6 — grouped counts
     - Tag: `// Feature: v132-visibility-query-converter, Property 6: grouped counts`
+    - DONE. `prop_grouped_counts` partitions runs by the optional division, including
+      a stored `""`, and checks order, counts, totals and exact refusals.
     - _Requirements: 6.1–6.7_
-  - [ ] 2.7 Configuration record
+  - [x] 2.7 Configuration record
     - Record the switch's flip to `true` in
       `docs/conformance/v1.32.0/tokeira-configuration.md` with its `1.32.0` citation;
       the classification row stays a pinned behavioural constant with no override.
+    - DONE. The configuration record cites `common/dynamicconfig/constants.go:96-101
+      @ v1.32.0`. The ledger covered by `classification_ledger_exactness` pins
+      `true` with no override.
     - _Requirements: 10.1, 10.2, 12.3_
-  - [ ] 2.8 Checkpoint: crate tests and clippy green; `TestAdvancedVisibilitySuite` and
+  - [x] 2.8 Page tokens
+    - Every list the stores answer, workflow and activity, in DSQL and in memory,
+      returns a next-page token when the page holds page-size executions; the call with
+      that token returns an empty page and no token.
+    - A token that does not decode, or that was issued for another list order, is
+      refused with `INVALID_ARGUMENT` (design, "Data Models"); a changelog fragment
+      tells operators that a listing paged across the upgrade restarts from its first
+      page.
+    - The closed-list status filter writes the status name the converter reads
+      (`Canceled`).
+    - DONE. `dsql_workflow_pages_cover_tied_open_and_closed_runs` covers full pages
+      and the empty last read. `lists_reject_malformed_and_wrong_order_tokens` and
+      `visibility_page_token_refusal_tells_the_client_to_restart` pin the refusal.
+      `legacy_closed_visibility_maps_status_filter_to_closed_query` pins `Canceled`.
+    - _Requirements: 5.8, 7.5_
+  - [x] 2.9 Property test: Property 9 — pages cover the list once
+    - Tag: `// Feature: v132-visibility-query-converter, Property 9: pages cover the list once`
+    - DONE. `prop_pages_cover_the_list_once` follows workflow and activity pages
+      in memory, checking every row in order and a token exactly on full pages.
+    - _Requirements: 7.4, 7.5_
+  - [x] 2.10 Default page size
+    - `ListWorkflowExecutions` with a page size of zero, below zero or above the
+      maximum lists with the maximum page size, read from the same setting the
+      activity list uses; a test lists 3 runs with no page size and gets all 3 in
+      one page with no token.
+    - DONE. `workflow_list_without_page_size_returns_three_runs_and_no_token` checks
+      the response. `visibility_list_page_size_defaults_and_caps_at_the_maximum` and
+      `visibility_list_page_size_reads_conformance_override_live` check both endpoints.
+    - _Requirements: 7.6_
+  - [x] 2.11 Derive the division's attribute id
+    - Workflow-surface queries add the default division condition and the
+      status-count subtraction from the derived id, with no registry read; a test
+      pins that compiling a query that names no attribute reads no registry.
+    - DONE. `workflow_defaults_compile_without_registry_reads` counts store calls.
+      `default_lists_and_counts_agree_before_and_after_division_registration`
+      checks lists, totals and status counts with and without a registered division.
+    - _Requirements: 8.1_
+  - [ ] 2.12 Checkpoint: crate tests and clippy green; the `dsql-integration` tests of
+    `tokeira-projection` green against an ephemeral DSQL cluster; `TestAdvancedVisibilitySuite` and
     `TestAdvancedVisibilitySuiteLegacy` clean three times, the legacy entrypoint
     running with its converter override labelled as not honoured;
     `TestWorkflowVisibilityTestSuite` and `TestWorkflowAliasSearchAttributeTestSuite`

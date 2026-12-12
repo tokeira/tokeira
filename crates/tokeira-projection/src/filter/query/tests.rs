@@ -85,12 +85,26 @@ async fn refused(query: &str) -> String {
 }
 
 async fn compiled_expr(query: &str) -> FilterExpr {
-    workflow(query)
-        .await
-        .expect(query)
-        .filter
-        .expr
-        .expect("a filter")
+    user_predicate(
+        workflow(query)
+            .await
+            .expect(query)
+            .filter
+            .expr
+            .expect("a filter"),
+    )
+}
+
+fn user_predicate(expr: FilterExpr) -> FilterExpr {
+    match expr {
+        FilterExpr::And(default, user) => {
+            assert!(matches!(*default, FilterExpr::IsNull {
+                field: FieldRef::Custom { ref name, .. }
+            } if name == "TemporalNamespaceDivision"));
+            *user
+        }
+        other => other,
+    }
 }
 
 #[tokio::test]
@@ -217,6 +231,18 @@ async fn refusal_texts_match_the_v1_32_0_examples() {
             "operation is not supported: unable to sort by search attribute type Text",
         ),
         ("ORDER BY Bogus", "invalid search attribute: Bogus"),
+        (
+            "ORDER BY StartTime, Bogus",
+            "invalid search attribute: Bogus",
+        ),
+        (
+            "ORDER BY StartTime, CustomTextField, Bogus",
+            "operation is not supported: unable to sort by search attribute type Text",
+        ),
+        (
+            "GROUP BY TemporalWorkflowType ORDER BY Bogus",
+            "operation is not supported: 'GROUP BY' clause is not supported for search attribute TemporalWorkflowType",
+        ),
     ] {
         assert_eq!(refused(query).await, expected, "{query}");
     }
@@ -307,8 +333,20 @@ async fn accepted_forms_compile_to_the_stored_meaning() {
         grouped.group_by,
         Some(GroupByField::System(SystemField::ExecutionStatus))
     );
-    assert!(workflow("").await.unwrap().filter.expr.is_none());
-    assert!(workflow("   ").await.unwrap().filter.expr.is_none());
+    for query in ["", "   ", "GROUP BY ExecutionStatus"] {
+        assert!(matches!(workflow(query).await.unwrap().filter.expr,
+            Some(FilterExpr::IsNull {field: FieldRef::Custom {name, ..}}) if name == "TemporalNamespaceDivision"));
+    }
+    for query in [
+        "GROUP BY TemporalNamespaceDivision",
+        "group by `NamespaceDivision`",
+    ] {
+        let compiled = workflow(query).await.unwrap();
+        assert!(
+            matches!(compiled.group_by, Some(GroupByField::Custom { name, .. }) if name == "TemporalNamespaceDivision")
+        );
+        assert!(compiled.filter.expr.is_none());
+    }
 }
 
 #[tokio::test]
@@ -762,6 +800,9 @@ fn reference_resolution(
         return Some("system:Archetype".into());
     }
     let lookup = |name: &str| -> Option<String> {
+        if matches!(surface, QuerySurface::Activity(_)) && name == "TemporalNamespaceDivision" {
+            return Some("system:ActivityDivision".into());
+        }
         let attr = STANDARD_SEARCH_ATTRIBUTES
             .iter()
             .find(|attr| attr.name == name)?;
@@ -825,7 +866,7 @@ proptest! {
         match reference_resolution(name, &custom, surface) {
             Some(expected) => {
                 let compiled = outcome.expect("resolves");
-                let Some(FilterExpr::IsNull { field }) = compiled.filter.expr else {
+                let Some(FilterExpr::IsNull { field }) = compiled.filter.expr.map(user_predicate) else {
                     panic!("IS NULL compiles to IsNull");
                 };
                 prop_assert_eq!(describe(&field), expected);

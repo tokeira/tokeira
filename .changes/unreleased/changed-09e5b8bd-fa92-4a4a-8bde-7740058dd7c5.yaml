@@ -1,0 +1,5 @@
+kind: changed
+body: CountWorkflowExecutions accepts GROUP BY TemporalNamespaceDivision. Missing and empty divisions have separate counts, both labeled with the empty string.
+time: 2026-12-12T17:50:57+00:00
+custom:
+    Slice: 09e5b8bd-fa92-4a4a-8bde-7740058dd7c5

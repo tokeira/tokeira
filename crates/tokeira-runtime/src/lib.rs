@@ -61,6 +61,7 @@ pub mod query_consistency_model;
 pub mod recovery;
 pub mod retry;
 mod run_growth;
+pub use run_growth::retained_activity_failure;
 pub mod runtime;
 pub use runtime::continue_as_new_advice_policy;
 mod activity_delivery;

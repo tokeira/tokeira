@@ -101,16 +101,16 @@ const TEMPORAL_EXPERIMENTAL_EXCLUDED_AVAILABLE: FeatureCatalogMetadata = Feature
 const STANDALONE_ACTIVITIES_CATALOG: FeatureCatalogMetadata = FeatureCatalogMetadata {
     origin: FeatureOrigin::TemporalV1_31,
     conformance: ConformanceDisposition::InSurface,
-    temporal_maturity: TemporalMaturity::PublicPreview,
-    temporal_default: DefaultPosture::Disabled,
-    tokeira_default: DefaultPosture::Disabled,
+    temporal_maturity: TemporalMaturity::GeneralAvailability,
+    temporal_default: DefaultPosture::Enabled,
+    tokeira_default: DefaultPosture::Enabled,
     enablement: FeatureEnablement {
         kind: EnablementKind::Toml,
         reference: Some("policy.compatibility.enable_standalone_activities = true"),
     },
     scopes: NAMESPACE_SCOPE,
     mutability: PolicyMutability::StartupStatic,
-    guidance: "Set [policy.compatibility].enable_standalone_activities = true and restart tokeirad.",
+    guidance: "Standalone activities are enabled by default. To disable them, set [policy.compatibility].enable_standalone_activities = false and restart tokeirad.",
     prerequisites: NO_PREREQUISITES,
 };
 
@@ -894,15 +894,15 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         catalog: STANDALONE_ACTIVITIES_CATALOG,
         id: "activity-executions",
         name: "Activity execution management",
-        state: FeatureState::Experimental,
+        state: FeatureState::Implemented,
         surfaces: ACTIVITY_EXECUTION_SURFACES,
         capability_field: None,
         dynamic_config_key: Some("activity.enableStandalone"),
         rpcs: ACTIVITY_EXECUTION_RPCS,
-        notes: "Standalone (CHASM) activity execution — the first CHASM component. A v1.31.0 feature gated per-namespace by `activity.enableStandalone` (default off); disabled it answers UNIMPLEMENTED (`chasm/lib/activity/frontend.go:36 @ v1.31.0`), enabled it is served, so default conformance is preserved. Tokeira's enable is a server-start config (`policy.compatibility.enable_standalone_activities`), server-uniform and not runtime-injectable: the functional harness's dynamic-config override path is unsupported, so SA functional tests run under the server's start-time setting.",
+        notes: "Standalone activities and delayed starts are enabled by default (chasm/lib/activity/config.go:11-15,31-35 @ v1.32.0). The server-wide policy accepts an explicit opt-out. Disabled requests return UNIMPLEMENTED (chasm/lib/activity/frontend.go:41,97-100 @ v1.32.0).",
         evidence: &[CompatibilityEvidence {
             kind: crate::CompatibilityEvidenceKind::ManualReview,
-            reference: "chasm-foundation spec; ground-truthed to chasm/lib/activity/{frontend.go,statemachine.go,config.go} @ v1.31.0",
+            reference: "chasm/lib/activity/config.go:11-15,31-35 @ v1.32.0",
         }],
     },
     FeatureEntry {

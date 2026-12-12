@@ -107,7 +107,10 @@ mod tests {
     #[test]
     fn feature_digest_changes_when_state_changes() {
         let mut entries = FEATURE_MATRIX.to_vec();
-        entries[0].state = crate::FeatureState::Implemented;
+        entries[0].state = match entries[0].state {
+            crate::FeatureState::Implemented => crate::FeatureState::Partial,
+            _ => crate::FeatureState::Implemented,
+        };
 
         assert_ne!(feature_matrix_digest(), feature_matrix_digest_for(&entries));
     }
@@ -137,7 +140,10 @@ mod tests {
     #[test]
     fn feature_digest_changes_when_catalog_metadata_changes() {
         let mut entries = FEATURE_MATRIX.to_vec();
-        entries[0].catalog.tokeira_default = crate::DefaultPosture::Enabled;
+        entries[0].catalog.tokeira_default = match entries[0].catalog.tokeira_default {
+            crate::DefaultPosture::Enabled => crate::DefaultPosture::Disabled,
+            _ => crate::DefaultPosture::Enabled,
+        };
 
         assert_ne!(feature_matrix_digest(), feature_matrix_digest_for(&entries));
     }

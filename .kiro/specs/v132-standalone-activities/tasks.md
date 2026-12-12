@@ -1,13 +1,12 @@
 # Implementation Plan
 
-Three groups, each one reviewable PR on `compat/temporal-1.32`, dispatched in order
-after this spec is approved. Every task cites the requirement it implements; every
-design property has a required property-based test task. Corpus checkpoints run the
+The work is ordered in four groups. Every task cites its requirements and
+every design property has a required property-based test task. Corpus checkpoints run the
 named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built with
 `--features conformance`.
 
 - [ ] 1. Group 1 — standalone activities on, start delay, start admission
-  - [ ] 1.1 Flip the Standalone_Switch default
+  - [x] 1.1 Flip the Standalone_Switch default
     - `CompatibilityConfig` default and serde default, `ActivityConfig::default`; doc
       comments cite `chasm/lib/activity/config.go:11-15 @ v1.32.0`; update the
       edge module docs that describe the switch as off by default; Denominator row for
@@ -16,18 +15,23 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
       start handler's bridge-absent `UNIMPLEMENTED` text stops naming the absorbed spec
       (`crates/tokeira-edge/src/grpc/workflow_service.rs:3789-3791`).
     - _Requirements: 1.1, 1.2, 1.4, 1.5, 1.6, 2.1_
-  - [ ] 1.2 Property test: Property 10 — the switch under overrides
+    - DONE. The empty configuration enables standalone starts. `standalone_activity_policy_defaults_on_and_round_trips`,
+      `defaults_match_v1_32_0` and `standalone_disabled_refuses_visibility_queries` cover both settings.
+  - [x] 1.2 Property test: Property 10 — the switch under overrides
     - Generated set/clear/read sequences against the live consult site with a
       configured value of `true` and of `false`.
     - Tag: `// Feature: v132-standalone-activities, Property 10: the switch under overrides`
     - _Requirements: 2.1, 2.2, 2.3, 2.4_
-  - [ ] 1.3 Store and apply the start delay
+    - DONE. `standalone_switch_under_overrides` exercises live sets, clears and reads against both configured values.
+  - [x] 1.3 Store and apply the start delay
     - Edge admission check and text; `StartActivity.start_delay_nanos`;
       `ActivityState.start_delay_nanos` (tag 41); first-attempt dispatch due at
       First_Dispatch_Time; schedule-to-start and schedule-to-close deadlines from
       First_Dispatch_Time; retries unchanged.
     - _Requirements: 3.1, 3.2, 3.3, 3.4, 3.5, 3.6, 3.9_
-  - [ ] 1.4 Report the start delay
+    - DONE. `start_delay_deadlines` covers dispatch, timeout anchors and retry budget.
+      `standalone_cancel_and_terminate_during_delay_prevent_pickup` covers closure before dispatch.
+  - [x] 1.4 Report the start delay
     - Describe: `start_delay`, `execution_time`, `expiration_time`,
       `next_attempt_schedule_time`. List: visibility `execution_time`,
       `ActivityExecutionSummary.execution_time`, list info. Capability
@@ -39,17 +43,25 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
       return the worker's SDK name and version; record and return the closing retry
       state (`ActivityState` tags 42–44).
     - _Requirements: 3.7, 3.8, 3.10, 15.1, 15.2, 15.3_
-  - [ ] 1.5 Property tests: Property 1, Property 2, Property 13
+    - DONE. `standalone_delayed_dispatch_and_visibility` joins Describe, List and pickup.
+      `standalone_pickup_replaces_sdk_and_preserves_closing_retry_state`, `closing_timeouts_record_why_retries_stopped`
+      and `standalone_activities_capability_reflects_flag` cover worker headers, outcomes and capabilities.
+  - [x] 1.5 Property tests: Property 1, Property 2, Property 13
     - Tags: `// Feature: v132-standalone-activities, Property 1: start-delay deadlines`,
       `… Property 2: start-delay admission`,
       `… Property 13: describe returns what was asked for`
     - _Requirements: 3.1–3.8, 15.1_
-  - [ ] 1.6 Start admission text and order
+    - DONE. `start_delay_deadlines`, `standalone_delayed_dispatch_and_visibility`,
+      `standalone_start_delay_admission` and `standalone_describe_opt_ins` generate timing, duration and disclosure cases.
+  - [x] 1.6 Start admission text and order
     - `1.32.0` timeout text in the activity validator and the kernel's
       schedule-activity check (update the kernel property test's expected text);
       user-metadata limits after the input-size check; callbacks refused when off.
     - _Requirements: 4.1, 4.2, 4.3, 4.4, 4.5_
-  - [ ] 1.7 Standalone start task-queue checks
+    - DONE. `standalone_start_checks_options_before_request_metadata`, `property_3_schedule_activity_timeout_normalization`,
+      `standalone_start_checks_encoded_metadata_between_input_and_search_attributes` and
+      `disabled_callbacks_refuse_starts` pin ordering and exact messages.
+  - [x] 1.7 Standalone start task-queue checks
     - `crates/tokeira-edge/src/grpc/translate.rs`: make `validate_user_task_queue`
       `pub(crate)`; its doc cites `common/tqid/task_queue_validator.go:74-149` and
       `common/primitives/task_queues.go:45-72 @ v1.32.0`.
@@ -83,7 +95,10 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
       with "missing task queue name" and the admission of `"  "` (it asserts today
       that `"  "` is refused).
     - _Requirements: 16.1, 16.2, 16.3, 16.4, 16.5, 16.6, 16.7, 16.8_
-  - [ ] 1.8 Property test: Property 15 — standalone task-queue check order
+    - DONE. `standalone_start_requires_a_queue`, `standalone_start_preserves_spaces`,
+      `standalone_start_checks_length_before_reserved_queue` and the other queue examples cover the wire cases.
+      `missing_task_queue_is_rejected` checks the staged start guard.
+  - [x] 1.8 Property test: Property 15 — standalone task-queue check order
     - Generated `task_queue` values (absent, empty, spaces, lengths around 1000
       bytes, the `/_sys/` and `temporal-sys-per-ns-` prefixes, normal and sticky
       kinds with any normal name) crossed with valid or faulty request id, activity
@@ -91,11 +106,83 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
       first fault in Requirement 16's order with its exact text.
     - Tag: `// Feature: v132-standalone-activities, Property 15: standalone task-queue check order`
     - _Requirements: 16.1, 16.2, 16.3, 16.4, 16.5, 16.6, 16.7_
-  - [ ] 1.9 Paused status keyword
+    - DONE. `standalone_task_queue_check_order` combines queue names and kinds with invalid ids and oversized inputs.
+  - [x] 1.9 Paused status keyword
     - `activity_status_to_proto` maps `Paused`; a query on `ExecutionStatus =
       'Paused'` is accepted.
     - _Requirements: 11.1, 11.2, 11.3_
-  - [ ] 1.10 Checkpoint: `TestStandaloneActivityTestSuite` and
+    - DONE. `activity_status_keyword_maps_to_wire_enum` checks the wire value.
+      `activity_endpoints_are_archetype_scoped_and_mapped` accepts a Paused filter and returns an empty page.
+  - [x] 1.10 The switch after admission
+    - The standalone List and Count RPCs check the switch after the interceptors, as
+      Start, Describe and Poll already do; `RecordActivityTaskHeartbeat` with a
+      standalone task token answers `UNIMPLEMENTED` while the switch is off.
+    - _Requirements: 1.7, 1.8_
+    - DONE. `standalone_visibility_admission_precedes_disabled_switch` checks namespace and authorization errors.
+      `standalone_heartbeat_checks_authorization_before_disabled_switch` covers scoped and admitted tokens.
+    - [x] 1.10.1 Route heartbeats by token kind and cover Property 18.
+      - Tag: `// Feature: v132-standalone-activities, Property 18: heartbeat routing`
+      - _Requirements: 1.8, 1.9, 14.4_
+      - DONE. `heartbeat_token_routing` covers both switch states.
+        `workflow_heartbeat_reaches_retry_with_either_standalone_setting`
+        checks progress by token and by ID on the next attempt.
+    - [x] 1.10.2 Match both worker task token errors with either switch value.
+      If `namespace` is empty, reject the token before authorization.
+      Cover `TestStandaloneActivityTestSuite/TestHeartbeat/InvalidArgument`.
+      - _Requirements: 1.10, 1.11_
+      - DONE. `worker_task_token_errors_with_either_standalone_setting` checks
+        both messages on all nine worker RPCs with a task token, including
+        requests from a scoped worker that omits `namespace`.
+  - [x] 1.11 Dispatch entries survive a restart
+    - Rebuild queues pending dispatch entries whose due time is still ahead, so a
+      delayed first attempt or a retry in backoff is offered on time after a restart;
+      a test restarts during a start delay.
+    - _Requirements: 3.11_
+    - DONE. `standalone_rebuild_offers_pending_attempt_at_its_deadline` checks first pickup and backoff after one rebuild.
+      `dispatch_rebuild_matches_committed_model` verifies deadlines and repeat delivery.
+  - [x] 1.12 Timeout outcomes
+    - Add `attempt_failure_payload` (optional tag 45) and write it on every failed
+      attempt. Start-to-close and heartbeat timeouts write the bare timeout failure
+      when a retry follows, and add heartbeat details and cause when none does;
+      schedule-to-start, schedule-to-close and the no-room-to-retry case write the
+      outcome failure; describe's `last_failure` reads the attempt failure. A test
+      decodes a record written without tag 45 and reads its last failure as before.
+    - _Requirements: 15.4, 15.5, 15.6_
+    - DONE. `heartbeat_timeout_reports_schedule_to_close_when_retry_cannot_fit` and `heartbeat_details_surfaced_on_timeout`
+      cover terminal outcomes. `heartbeat_timeout_before_retry_omits_details_and_prior_failure` covers a pending retry.
+      `legacy_record_without_attempt_field_describes_its_stored_failure` verifies the fallback to tag 24.
+  - [x] 1.13 Property test: Property 16 — timeout outcomes
+    - Tag: `// Feature: v132-standalone-activities, Property 16: timeout outcomes`
+    - _Requirements: 15.4, 15.5, 15.6_
+    - DONE. `timeout_outcomes` checks all four timeout types, prior failures, heartbeat details and retry decisions through Describe and Poll.
+  - [x] 1.14 Admission order and in-flight records
+    - `CountActivityExecutions` reads its query only after admission and the switch.
+      A heartbeat token from another namespace is refused before the switch is
+      checked.
+    - An activity waiting to retry when the server was upgraded keeps its last
+      failure: describe's `last_failure` is the stored message as before, and a later
+      timeout carries it as cause. Tests cover both examples of Requirement 1.7 and
+      1.8, and a record of that shape built from fixed bytes.
+    - _Requirements: 1.7, 1.8, 15.4, 15.6_
+    - DONE. `standalone_count_admits_and_checks_switch_before_query` and
+      `standalone_heartbeat_checks_authorization_before_disabled_switch` cover admission order.
+      `legacy_retry_message_survives_schedule_timeout` and `timeout_outcomes` cover both stored forms.
+  - [x] 1.15 Failure-less responses and the retry size cap
+    - A failed response without a failure is retryable; when no retry follows, the
+      attempt and the outcome carry the synthesized failure. A kept failure over 4
+      KiB is replaced while the activity retries, reusing the rule workflow
+      activities apply. Tests pin both examples of Requirement 15.7 and 15.8.
+    - _Requirements: 15.7, 15.8_
+    - DONE. `missing_worker_failure_uses_retry_budget` and `missing_worker_failure_reaches_nexus_completion`
+      cover absent failures. `retry_failure_cap_applies_only_above_limit_and_before_close` checks the
+      boundary, the closing failure and the cause of a later timeout.
+    - [x] 1.15.1 Classify admitted worker failures and cover Property 17.
+      - Tag: `// Feature: v132-standalone-activities, Property 17: worker failure retryability`
+      - _Requirements: 15.7_
+      - DONE. `standalone_by_id_failure_uses_outer_kind_and_exclusions` covers
+        the wire examples. `worker_failure_retryability` compares the classifier
+        with the reference over failure kinds, flags, timeouts and policy exclusions.
+  - [ ] 1.16 Checkpoint: `TestStandaloneActivityTestSuite` and
     `TestActivityParityTestSuite` give identical counts three runs in a row, with the
     operator-command, batch and callback tests skipped by name (task 3.4); the Ledger
     row for Tier 6.33 and a new row for `TestActivityParityTestSuite` record the
@@ -142,7 +229,14 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
       neither running nor paused; verify and test that a timeout due during a pause
       fires at unpause; verify `NOT_FOUND` "workflow execution already completed" on
       all four operations.
-    - _Requirements: 9.1, 9.2, 9.3, 9.4_
+    - Verify forwarding `reset_heartbeat` to the workflow activity in
+      `TestActivityParityTestSuite/TestResetHeartbeatDetails`
+      (`chasm/lib/activity/handler.go:449-464 @ v1.32.0`).
+      - `Keep/WhileScheduled/WorkflowActivity`
+      - `Keep/WhileStarted/WorkflowActivity`
+      - `Clear/WhileScheduled/WorkflowActivity`
+      - `Clear/WhileStarted/WorkflowActivity`
+    - _Requirements: 6.3, 9.1, 9.2, 9.3, 9.4_
   - [ ] 2.8 Options update retry policy and pending-activity fields
     - Validate the merged retry policy when the mask touches it; paused scheduled
       activities leave the two retry fields unset.
@@ -208,27 +302,111 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
     Ledger and `docs/readiness/functional-test-order.md` updated.
     - _Requirements: 14.2, 14.3, 14.4, 14.5_
 
+- [ ] 4. Remaining standalone surface
+
+  `SA/` denotes `TestStandaloneActivityTestSuite/` and `AP/` denotes
+  `TestActivityParityTestSuite/`. Each path names a corpus case.
+
+  - [ ] 4.1 Return the approximate size of the persisted execution on describe,
+    including after close and during a wait for a state change.
+    - `SA/TestDescribeActivityExecution/Completed/successful_completion`
+    - `SA/TestDescribeActivityExecution/Completed/failure_completion`
+    - `SA/TestDescribeActivityExecution/Completed/termination`
+    - `SA/TestDescribeActivityExecution/NoWait/FullResponse`
+    - `SA/TestDescribeActivityExecution/WaitAnyStateChange`
+    - `SA/TestStartToCloseTimeout`
+    - _Requirements: 15.9_
+  - [ ] 4.2 Count heartbeats across attempts, including details on failed
+    responses. Return the total even when the caller omits the details flag.
+    - `SA/TestHeartbeat/HeartbeatCountIncrementsPerHeartbeat`
+    - `SA/TestHeartbeat/HeartbeatDetailsAvailableOnRetry`
+    - `SA/TestHeartbeat/HeartbeatKeepsActivityAlive`
+    - `SA/TestHeartbeat/HeartbeatWithNoTimeoutDoesNotKillActivity`
+    - `SA/TestHeartbeat/RecordHeartbeatByIDStaysAlive`
+    - `SA/TestRequestCancel/ByToken`
+    - `SA/TestRequestCancel/DuplicateRequestIDSucceeds`
+    - `SA/TestRequestCancel/with_run_ID`
+    - `SA/TestRequestCancel/without_run_ID`
+    - _Requirements: 15.10_
+  - [ ] 4.3 Return the start response link for both a new and a reused run.
+    - `SA/TestStart/ResponseFields`
+    - `SA/TestIDConflictPolicy/UseExisting/SecondStartReturnsExistingRun`
+    - _Requirements: 17.1_
+  - [ ] 4.4 Validate, retain and describe the links for each request. Apply
+    `attach_links` on conflict and enforce the per-execution cap on creation
+    and attachment. Honor the conformance override of `chasm.maxLinksPerComponent`.
+    - `SA/TestStart/RequestLinksSurfacedOnDescribe`
+    - `SA/TestStart/AttachLinksOnConflictUnionsLinks`
+    - `SA/TestStart/AttachLinksOnConflictStoresRawInput`
+    - `SA/TestStart/PerExecutionCapEnforcedOnCreate`
+    - _Requirements: 17.2, 17.3, 17.4_
+  - [ ] 4.5 Use the current attempt for by-ID replies, allow completion before
+    pickup and keep the stale worker token checks.
+    - `SA/TestComplete/ByIDAfterRetry`
+    - `SA/TestFail/ByIDAfterRetry`
+    - `SA/TestRequestCancel/ByIDAfterRetry`
+    - `SA/TestHeartbeat/ByIDAfterRetry`
+    - `AP/TestCompleteByID/BeforeStarted/StandaloneActivity`
+    - _Requirements: 13.3, 18.1, 18.2_
+  - [ ] 4.6 Refuse worker cancellation without an outstanding cancel request.
+    - `AP/TestRespondCanceledWithoutRequest/StandaloneActivity`
+    - `AP/TestRespondCanceledByIDWithoutRequest/StandaloneActivity`
+    - _Requirements: 18.3_
+  - [ ] 4.7 Include the normalized retry policy on the worker poll response.
+    - `SA/TestUpdateActivityExecutionOptions/NilRetryPolicyOnStartUsesDefaultRetryPolicy`
+    - _Requirements: 15.11_
+  - [ ] 4.8 Emit the activity counters and timers in Tokeira, including queue
+    breakdown with `metrics.breakdownByTaskQueue` both enabled and disabled.
+    Verify the same series for the workflow and standalone legs where compared.
+    - `AP/TestMetrics/Terminate`
+    - `AP/TestMetrics/TerminalTimeout`
+    - `AP/TestMetrics/RetryableTimeout`
+    - `AP/TestScheduleToStartMetric/TaskQueueBreakdownEnabled/FirstAttempt`
+    - `AP/TestScheduleToStartMetric/TaskQueueBreakdownEnabled/RetryAttempt`
+    - `AP/TestScheduleToStartMetric/TaskQueueBreakdownDisabled/FirstAttempt`
+    - `AP/TestScheduleToStartMetric/TaskQueueBreakdownDisabled/RetryAttempt`
+    - _Requirements: 19.1, 19.2, 19.3, 19.4_
+  - [ ] 4.9 In a separate change to the conformance fork, map the emitted
+    metrics and their tags in `tests/testcore/tokeira_metrics_bridge.go`.
+    Verify the seven `AP/TestMetrics` and `AP/TestScheduleToStartMetric`
+    cases named in 4.8 against the server recordings.
+    - _Requirements: 19.5_
+  - [ ] 4.10 Checkpoint. Run `TestStandaloneActivityTestSuite` and
+    `TestActivityParityTestSuite` three times with the separate fork mapping.
+    Confirm all 36 cases above pass on every run, reconcile any remaining failures
+    with their owners, and update the Ledger. Verify `TestActivityTestSuite`
+    and `TestActivityClientTestSuite` remain clean.
+    - _Requirements: 14.1, 14.3, 14.4, 15.9–15.11, 17.1–17.4, 18.1–18.3, 19.1–19.5_
+
 ## Task Dependency Graph
 
 ```json
 {
   "1.1": [], "1.2": ["1.1"], "1.3": [], "1.4": ["1.3"], "1.5": ["1.4"],
   "1.6": [], "1.7": [], "1.8": ["1.7"], "1.9": [],
-  "1.10": ["1.2", "1.5", "1.6", "1.8", "1.9", "3.4"],
+  "1.10": ["1.1"], "1.11": ["1.3"], "1.12": [], "1.13": ["1.12"],
+  "1.10.1": ["1.10"], "1.10.2": ["1.10.1"], "1.15.1": ["1.15"],
+  "1.14": ["1.10", "1.12"], "1.15": ["1.12"],
+  "1.16": ["1.2", "1.5", "1.6", "1.8", "1.9", "1.10", "1.11", "1.13", "1.14", "1.15",
+           "1.10.2", "1.15.1", "3.4"],
   "2.1": ["1.1"], "2.2": ["2.1"], "2.3": ["2.2"], "2.4": [], "2.5": ["2.4"],
   "2.6": [], "2.7": ["2.4"], "2.8": [], "2.9": ["2.6", "2.7", "2.8"],
   "2.10": ["2.3", "2.5", "2.9"],
   "3.1": [], "3.2": ["3.1"], "3.3.1": [], "3.3.2": ["1.1"], "3.3.3": ["1.1"],
   "3.3.4": ["3.3.1", "3.3.2", "3.3.3"], "3.4": [],
-  "3.5": ["1.10", "2.10", "3.2", "3.3.4", "3.4"]
+  "3.5": ["1.16", "2.10", "3.2", "3.3.4", "3.4"],
+  "4.1": ["3.5"], "4.2": ["3.5"], "4.3": ["3.5"], "4.4": ["4.3"],
+  "4.5": ["3.5"], "4.6": ["4.5"], "4.7": ["3.5"], "4.8": ["4.2"],
+  "4.9": ["4.8"],
+  "4.10": ["4.1", "4.2", "4.4", "4.6", "4.7", "4.9"]
 }
 ```
 
 ## Notes
 
-- Groups: Group 1 = tasks 1.x; Group 2 = 2.x; Group 3 = 3.x. Task 3.4 is a fork
-  change on Conformance_Branch and lands with Group 1's checkpoint.
+- Tasks 3.4 and 4.9 are separate changes on Conformance_Branch. The registry
+  change applies at checkpoint 1.16 and the metrics mapping at checkpoint 4.10.
 - The kernel changes only in tasks 1.6 (message text) and 2.4 and 2.7 (the pause
   request id and the reset unpause).
-- Storage: four additive prost fields on `ActivityState` and one new state-extension
-  section for the pause request id; no migration and no envelope version.
+- Storage uses optional fields on `ActivityState` and a state-extension section
+  for the pause request id. There is no migration or new envelope version.

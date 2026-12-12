@@ -103,6 +103,7 @@ impl VisibilityContributor for Root {
             execution_type: Some(Self::FQN.into()),
             task_queue: None,
             start_time_unix_nanos: Some(0),
+            execution_time_unix_nanos: None,
             close_time_unix_nanos: None,
             search_attributes: Default::default(),
             memo: Default::default(),

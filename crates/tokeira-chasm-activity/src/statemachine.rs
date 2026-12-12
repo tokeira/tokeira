@@ -29,7 +29,10 @@
 
 use prost::Message as _;
 use tokeira_chasm::{ChasmError, MutableContext, Task, TaskKind, TaskOutcome};
-use tokeira_proto::failure::{Failure, failure::FailureInfo};
+use tokeira_proto::{
+    enums::RetryState,
+    failure::{Failure, failure::FailureInfo},
+};
 
 use crate::{
     callbacks::{self, CallbackAttemptOutcome, CallbackSpec},
@@ -50,14 +53,14 @@ pub fn terminal_outcome(state: &ActivityState) -> Option<TaskOutcome> {
             payload: state.result.clone(),
         }),
         ActivityStatus::Failed => Some(TaskOutcome::Failed {
-            failure: if state.failure_payload.is_empty() {
+            failure: if state.outcome_failure().is_empty() {
                 Failure {
                     message: state.failure.clone(),
                     ..Default::default()
                 }
                 .encode_to_vec()
             } else {
-                state.failure_payload.clone()
+                state.outcome_failure().to_vec()
             },
             retryable: false,
         }),
@@ -66,7 +69,7 @@ pub fn terminal_outcome(state: &ActivityState) -> Option<TaskOutcome> {
         }),
         ActivityStatus::Terminated => Some(TaskOutcome::Terminated),
         ActivityStatus::TimedOut => {
-            let timeout_type = Failure::decode(state.failure_payload.as_slice())
+            let timeout_type = Failure::decode(state.outcome_failure())
                 .ok()
                 .and_then(|failure| match failure.failure_info {
                     Some(FailureInfo::TimeoutFailureInfo(info)) => Some(info.timeout_type),
@@ -136,6 +139,8 @@ pub enum ActivityEvent {
     Scheduled,
     /// Retry after a failed attempt (begins the next attempt).
     Rescheduled {
+        /// Preserve the structured failure for opt-in Describe during backoff.
+        failure_payload: Vec<u8>,
         /// Recorded failure message from the prior attempt.
         failure: String,
         /// Identity reported with the failed attempt. This can differ from the
@@ -154,6 +159,10 @@ pub enum ActivityEvent {
     },
     /// A worker picked up the activity.
     Started {
+        /// Client headers belong to this pickup, including an absent value on retry.
+        sdk_name: Option<String>,
+        /// Version reported by the polling worker.
+        sdk_version: Option<String>,
         /// Worker pickup time, Unix nanoseconds.
         started_time_nanos: i64,
         /// Identity of the worker that picked up the attempt (recorded as the
@@ -169,6 +178,8 @@ pub enum ActivityEvent {
     },
     /// The activity failed terminally.
     Failed {
+        /// Decision made against the live attempt inside the update fence.
+        retry_state: RetryState,
         /// Failure message (surfaced as `info.last_failure.message` and the quick
         /// outcome message).
         failure: String,
@@ -219,15 +230,14 @@ pub enum ActivityEvent {
     },
     /// A timeout fired; carries the firing timer's attempt `stamp` for fencing.
     TimedOut {
+        /// Reason no further attempt is scheduled.
+        retry_state: RetryState,
         /// The attempt stamp the firing timer was scheduled for.
         stamp: i64,
         /// Which timeout fired.
         timeout_type: TimeoutType,
-        /// Encoded `temporal.api.failure.v1.Failure` carrying the matching
-        /// `TimeoutFailureInfo`, built at the edge (the pure crate is proto-free) so
-        /// the describe/poll outcome surfaces the structured timeout type, not just a
-        /// message (`standalone_activity_test.go:4509` asserts `timeout type=
-        /// Heartbeat`). Empty falls back to a message-only failure.
+        /// The fired timeout with heartbeat details and the prior attempt's
+        /// failure. A retry prevented by expiration has a separate outcome.
         failure_payload: Vec<u8>,
     },
 }
@@ -346,13 +356,13 @@ pub fn apply(
             state.attempt += 1;
             state.stamp += 1;
             state.scheduled_time_nanos = now;
-            // First attempt: the per-attempt anchor equals the original schedule
-            // time. schedule-to-start, schedule-to-close, and dispatch all key off
-            // `now` (`statemachine.go:42-74 @ v1.31.0`).
-            state.attempt_scheduled_time_nanos = now;
-            schedule_attempt_timers(state, ctx, now, true)?;
+            // Both the timer outbox and the timeout evaluator use the same dispatch
+            // anchor (chasm/lib/activity/statemachine.go:50-83 @ v1.32.0).
+            state.attempt_scheduled_time_nanos = state.first_dispatch_nanos();
+            schedule_attempt_timers(state, ctx, state.attempt_scheduled_time_nanos, true)?;
         }
         ActivityEvent::Rescheduled {
+            failure_payload,
             failure,
             identity,
             last_heartbeat_details,
@@ -360,16 +370,15 @@ pub fn apply(
         } => {
             state.attempt += 1;
             state.stamp += 1;
-            // `scheduled_time_nanos` is the activity's ORIGINAL schedule time and is
-            // NOT advanced on retry: the schedule-to-close budget and `ScheduleTime`
-            // echo stay pinned to it (`activity.go:537,686 @ v1.31.0`;
-            // `TransitionRescheduled` does not re-add the schedule-to-close timer).
-            // The per-attempt anchor is the retry's start time.
+            // A retry waits only for backoff. Moving the original schedule would
+            // also move the expiration deadline (chasm/lib/activity/activity.go:1606-1614 @ v1.32.0).
             let retry_scheduled = crate::timeouts::deadline_after_nanos(now, *interval_nanos);
             state.attempt_scheduled_time_nanos = retry_scheduled;
             state.last_attempt_complete_time_nanos = now;
             state.current_retry_interval_nanos = *interval_nanos;
             state.failure = failure.clone();
+            state.failure_payload.clear();
+            state.attempt_failure_payload = Some(failure_payload.clone());
             // Completion/failure request identity is authoritative for the last
             // worker, even when it differs from the poll identity
             // (`chasm/lib/activity/statemachine.go @ v1.31.0`).
@@ -386,6 +395,8 @@ pub fn apply(
             schedule_attempt_timers(state, ctx, retry_scheduled, false)?;
         }
         ActivityEvent::Started {
+            sdk_name,
+            sdk_version,
             started_time_nanos,
             identity,
         } => {
@@ -394,6 +405,10 @@ pub fn apply(
             } else {
                 now
             };
+            // Overwrite both fields even on a headerless poll so a retry cannot
+            // inherit a previous worker's SDK (chasm/lib/activity/statemachine.go:149-151 @ v1.32.0).
+            state.sdk_name.clone_from(sdk_name);
+            state.sdk_version.clone_from(sdk_version);
             state.started_time_nanos = started;
             state.last_worker_identity = identity.clone();
             if state.start_to_close_nanos > 0 {
@@ -428,13 +443,30 @@ pub fn apply(
             state.last_worker_identity = identity.clone();
         }
         ActivityEvent::Failed {
+            retry_state,
             failure,
             failure_payload,
             identity,
             last_heartbeat_details,
         } => {
+            // Only a closing failure needs a substitute. Synthesizing one before
+            // retry admission would change the decision and expose it on retry
+            // (chasm/lib/activity/statemachine.go:250-267 @ v1.32.0).
             state.failure = failure.clone();
-            state.failure_payload = failure_payload.clone();
+            state.retry_state = Some(*retry_state as i32);
+            state.failure_payload.clear();
+            state.attempt_failure_payload = Some(if failure_payload.is_empty() {
+                if state.failure.is_empty() {
+                    state.failure = "activity task failed without failure details".into();
+                }
+                Failure {
+                    message: state.failure.clone(),
+                    ..Default::default()
+                }
+                .encode_to_vec()
+            } else {
+                failure_payload.clone()
+            });
             state.last_worker_identity = identity.clone();
             // Only overwrite when the worker supplied details, mirroring v1.31.0's
             // `if details := req.GetLastHeartbeatDetails(); details != nil` guard
@@ -491,18 +523,45 @@ pub fn apply(
             }
         }
         ActivityEvent::TimedOut {
+            retry_state,
             timeout_type,
             failure_payload,
             ..
         } => {
-            // `FailureReasonActivityTimeout = "activity %v timeout"`
-            // (`common/util.go:95 @ v1.31.0`) with the timeout type's enum name.
-            state.failure = format!("activity {} timeout", timeout_type.as_str());
-            // The timeout event supplies the structured `Failure` (with `TimeoutFailureInfo`);
-            // store it so the describe/poll outcome round-trips the timeout type.
-            if !failure_payload.is_empty() {
-                state.failure_payload = failure_payload.clone();
+            state.retry_state = Some(*retry_state as i32);
+            // Both timeout failures need the prior message until their causes
+            // have been captured, including on a retry begun before tag 45.
+            let mut message = format!("activity {} timeout", timeout_type.as_str());
+            match timeout_type {
+                TimeoutType::ScheduleToStart | TimeoutType::ScheduleToClose => {
+                    // A schedule deadline does not fail an attempt. Preserve any
+                    // legacy failure before reusing its slot for the outcome
+                    // (chasm/lib/activity/statemachine.go:407-417 @ v1.32.0).
+                    if state.attempt_failure_payload.is_none() {
+                        state.attempt_failure_payload = Some(state.attempt_failure().into_owned());
+                    }
+                    state.failure_payload.clone_from(failure_payload);
+                }
+                TimeoutType::Heartbeat | TimeoutType::StartToClose => {
+                    // Both failures must refer to the *previous* attempt. Build
+                    // the distinct outcome before replacing the attempt failure
+                    // (chasm/lib/activity/statemachine.go:418-447 @ v1.32.0).
+                    if *retry_state == RetryState::Timeout {
+                        message = crate::timeouts::RETRY_EXPIRED_MESSAGE.into();
+                        state.failure_payload = crate::timeouts::closing_timeout_failure(
+                            state,
+                            TimeoutType::ScheduleToClose,
+                            message.clone(),
+                        );
+                    } else {
+                        state.failure_payload.clear();
+                    }
+                    state.attempt_failure_payload = Some(failure_payload.clone());
+                    state.last_attempt_complete_time_nanos = now;
+                    state.current_retry_interval_nanos = 0;
+                }
             }
+            state.failure = message;
         }
     }
 
@@ -522,16 +581,9 @@ pub fn apply(
     Ok(())
 }
 
-/// Schedule the schedule-to-start timer and the dispatch task for a freshly
-/// scheduled attempt; on the first attempt (`initial`) also arm the schedule-to-close
-/// timer. Shared by `Scheduled` (initial) and `Rescheduled` (retry).
-///
-/// `anchor` is the attempt's scheduled-to-start anchor (`now` for the first attempt,
-/// the retry time for a reschedule). The dispatch fires immediately on the first
-/// attempt and is delayed to `anchor` on a retry, so a worker cannot poll the new
-/// attempt before its backoff elapses (`statemachine.go:103-122 @ v1.31.0`).
-/// Schedule-to-close spans attempts and is armed once on the first schedule, so it
-/// is NOT re-armed here on a retry (`TransitionRescheduled` does not re-add it).
+/// The same anchor releases dispatch and starts schedule-to-start. Only the
+/// first dispatch arms schedule-to-close because that deadline spans retries
+/// (chasm/lib/activity/statemachine.go:50-83,108-121 @ v1.32.0).
 fn schedule_attempt_timers(
     state: &ActivityState,
     ctx: &mut dyn MutableContext,
@@ -558,21 +610,19 @@ fn schedule_attempt_timers(
             &ScheduleToCloseTimer {
                 stamp: state.stamp,
                 fire_at_nanos: crate::timeouts::deadline_after_nanos(
-                    state.scheduled_time_nanos,
+                    state.first_dispatch_nanos(),
                     state.schedule_to_close_nanos,
                 ),
             },
         )?;
     }
-    // The dispatch side-effect task enqueues the attempt to matching post-commit.
-    // On a retry it carries the retry anchor as its `fire_at` so the dispatch sink /
-    // poll treats it as not pollable until the backoff elapses; the first attempt
-    // dispatches immediately (`fire_at = None`).
+    // Preserve immediate delivery for an undelayed first attempt. Both a
+    // delayed start and a retry carry their due time through crash recovery.
     let dispatch = DispatchTask {
         stamp: state.stamp,
         task_queue: state.task_queue.clone(),
     };
-    let fire_at = (!initial).then_some(anchor);
+    let fire_at = (!initial || anchor > state.scheduled_time_nanos).then_some(anchor);
     ctx.add_task(
         TaskKind::SideEffect,
         DISPATCH_TASK_ID,
@@ -764,6 +814,60 @@ mod tests {
         s
     }
 
+    proptest::proptest! {
+        // Feature: v132-standalone-activities, Property 1: start-delay deadlines
+        // Timer tasks and recovered deadlines agree, and retries wait only for backoff.
+        #[test]
+        fn start_delay_deadlines(
+            schedule in 1i64..2_000_000_000_000_000_000,
+            delay in 0i64..=3_153_600_000_000_000_000,
+            queue in 1i64..100_000, close in 1i64..100_000,
+            run in 1i64..10_000, heartbeat in 1i64..10_000,
+            intervals in proptest::collection::vec(1i64..1_000, 1..5),
+        ) {
+            let mut state = ActivityState {
+                start_delay_nanos: Some(delay),
+                schedule_to_start_nanos: queue,
+                schedule_to_close_nanos: close,
+                start_to_close_nanos: run,
+                heartbeat_nanos: heartbeat,
+                ..Default::default()
+            };
+            let mut ctx = TestCtx::new(schedule);
+            apply(&mut state, ActivityEvent::Scheduled, &mut ctx).unwrap();
+            let first = schedule + delay;
+            let deadline = first + close;
+            let mut dispatch = first;
+            for interval in intervals {
+                let due = |id| ctx.tasks.iter().find(|task| task.1 == id).and_then(|task| task.3);
+                assert_eq!(due(DISPATCH_TASK_ID).unwrap_or(schedule), dispatch);
+                assert_eq!(due(SCHEDULE_TO_START_TASK_ID), Some(dispatch + queue));
+                assert_eq!(due(SCHEDULE_TO_CLOSE_TASK_ID), (state.attempt == 1).then_some(deadline));
+                assert_eq!(crate::next_timeout_deadline(&state), Some((dispatch + queue).min(deadline)));
+                assert_eq!(state.first_dispatch_nanos(), first);
+                assert_eq!(state.attempt_scheduled_time_nanos, dispatch);
+                ctx.now = dispatch;
+                ctx.tasks.clear();
+                apply(&mut state, ActivityEvent::Started {
+                    started_time_nanos: dispatch, identity: "worker".into(), sdk_name: None, sdk_version: None,
+                }, &mut ctx).unwrap();
+                assert_eq!(crate::next_timeout_deadline(&state), Some(deadline.min(dispatch + run.min(heartbeat))));
+                let decision = crate::retry_decision(&state, dispatch, interval);
+                if dispatch + interval >= deadline {
+                    assert_eq!(decision, crate::RetryOutcome::Terminal(RetryState::Timeout));
+                    break;
+                }
+                assert_eq!(decision, crate::RetryOutcome::Reschedule(interval));
+                ctx.tasks.clear();
+                apply(&mut state, ActivityEvent::Rescheduled {
+                    failure: "retry".into(), failure_payload: vec![], identity: "worker".into(),
+                    last_heartbeat_details: vec![], interval_nanos: interval,
+                }, &mut ctx).unwrap();
+                dispatch += interval;
+            }
+        }
+    }
+
     #[test]
     fn scheduled_from_unspecified_bumps_attempt_and_schedules_dispatch() {
         let mut state = ActivityState {
@@ -803,6 +907,8 @@ mod tests {
         apply(
             &mut state,
             ActivityEvent::Started {
+                sdk_name: None,
+                sdk_version: None,
                 started_time_nanos: 5_000,
                 identity: "worker-1".to_owned(),
             },
@@ -852,6 +958,7 @@ mod tests {
         apply(
             &mut state,
             ActivityEvent::TimedOut {
+                retry_state: tokeira_proto::enums::RetryState::Timeout,
                 stamp: 0, // stale
                 timeout_type: TimeoutType::ScheduleToStart,
                 failure_payload: Vec::new(),
@@ -869,6 +976,7 @@ mod tests {
         apply(
             &mut state,
             ActivityEvent::TimedOut {
+                retry_state: tokeira_proto::enums::RetryState::Timeout,
                 stamp: 1,
                 timeout_type: TimeoutType::ScheduleToStart,
                 failure_payload: Vec::new(),
@@ -900,6 +1008,8 @@ mod tests {
         apply(
             &mut state,
             ActivityEvent::Started {
+                sdk_name: None,
+                sdk_version: None,
                 started_time_nanos: 1,
                 identity: "worker-1".to_owned(),
             },
@@ -930,6 +1040,8 @@ mod tests {
         apply(
             &mut state,
             ActivityEvent::Started {
+                sdk_name: None,
+                sdk_version: None,
                 started_time_nanos: 1,
                 identity: "worker-1".to_owned(),
             },

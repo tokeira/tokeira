@@ -65,9 +65,9 @@ use tokeira_storage::{
     worker_task_token_digest,
 };
 use tokeira_types::{
-    ActivityTaskToken, ArchetypeId, BuildId, DeploymentId, ExecutionRef, ExecutionStatus,
-    HeartbeatStore, Payload, Payloads, QueueKey, RequestContext, RequestId, RunId, RunKey,
-    TaskKind, TaskQueueName, WorkerIdentity, WorkerInstanceKey, WorkflowId,
+    ActivityTaskToken, BuildId, DeploymentId, ExecutionRef, ExecutionStatus, HeartbeatStore,
+    Payload, Payloads, QueueKey, RequestContext, RequestId, RunId, RunKey, TaskKind, TaskQueueName,
+    WorkerIdentity, WorkerInstanceKey, WorkflowId,
 };
 use uuid::Uuid;
 
@@ -93,10 +93,9 @@ use crate::{
         ScopedWorkerPollSession, ScopedWorkerSessionKey, ScopedWorkerSessionRegistry,
     },
     translate::{
-        ActivityTarget, CountActivityExecutionsRequest, CountActivityExecutionsResponse,
-        CountWorkflowExecutionsRequest, CountWorkflowExecutionsResponse,
-        DeleteWorkflowExecutionRequest, DescribeTaskQueueRequest, DescribeTaskQueueResponse,
-        DescribeWorkflowExecutionRequest, ExecuteMultiOperationOutcome,
+        ActivityTarget, CountActivityExecutionsResponse, CountWorkflowExecutionsRequest,
+        CountWorkflowExecutionsResponse, DeleteWorkflowExecutionRequest, DescribeTaskQueueRequest,
+        DescribeTaskQueueResponse, DescribeWorkflowExecutionRequest, ExecuteMultiOperationOutcome,
         ExecuteMultiOperationRequest, ExecuteMultiOperationResponse, ListActivityExecutionsRequest,
         ListActivityExecutionsResponse, ListNamespacesResponse as EdgeListNamespacesResponse,
         ListTaskQueuePartitionsRequest, ListTaskQueuePartitionsResponse,
@@ -1545,26 +1544,49 @@ fn validate_nexus_task_token(context: &EdgeContext, token: &NexusTaskToken) -> E
     crate::interceptors::validate_task_token_namespace(context, Some(namespace_id))
 }
 
-fn decode_nexus_task_token(task_token: &[u8]) -> EdgeResult<NexusTaskToken> {
+// The namespace interceptor distinguishes missing bytes from unreadable ones
+// independently of the codec, including the separate query token format
+// (common/rpc/interceptor/namespace_validator.go:38-40,324-353 @ v1.32.0).
+// Temporal authorizes a request that names its namespace before reading the
+// token (service/frontend/fx.go:294-305 and common/rpc/interceptor/namespace_validator.go:202-257
+// @ v1.32.0), and only the Nexus replies follow that order here.
+fn decode_worker_task_token<T>(
+    task_token: &[u8],
+    decode: impl FnOnce(&[u8]) -> Option<T>,
+) -> EdgeResult<T> {
     if task_token.is_empty() {
         return Err(EdgeError::BadRequest(
             "Task token not set on request.".to_owned(),
         ));
     }
-    NexusTaskToken::decode(task_token)
-        .map_err(|_| EdgeError::BadRequest("Error deserializing task token.".to_owned()))
+    decode(task_token)
+        .ok_or_else(|| EdgeError::BadRequest("Error deserializing task token.".to_owned()))
 }
 
-fn query_task_namespace_id(task_token: &[u8]) -> EdgeResult<tokeira_types::NamespaceId> {
-    let token = std::str::from_utf8(task_token)
-        .map_err(|_| EdgeError::BadRequest("invalid task token".to_owned()))?;
-    let namespace_id = token
-        .strip_prefix("query-task:")
-        .and_then(|remainder| remainder.split(':').next())
-        .ok_or_else(|| EdgeError::BadRequest("invalid task token".to_owned()))?;
-    Uuid::parse_str(namespace_id)
-        .map(tokeira_types::NamespaceId)
-        .map_err(|_| EdgeError::BadRequest("invalid task token".to_owned()))
+fn decode_nexus_task_token(task_token: &[u8]) -> EdgeResult<NexusTaskToken> {
+    decode_worker_task_token(task_token, |bytes| NexusTaskToken::decode(bytes).ok())
+}
+
+/// Accept both legacy and namespaced tokens. Namespace authorization still
+/// needs the original bytes for scoped worker provenance.
+pub(crate) fn decode_json_task_token<T: DeserializeOwned>(
+    task_token: &[u8],
+) -> EdgeResult<(T, Option<tokeira_types::NamespaceId>)> {
+    decode_worker_task_token(task_token, |bytes| crate::task_token::decode(bytes).ok())
+}
+
+/// A legacy query reply names its namespace in the pending waiter's key.
+pub(crate) fn query_task_namespace_id(task_token: &[u8]) -> EdgeResult<tokeira_types::NamespaceId> {
+    decode_worker_task_token(task_token, |bytes| {
+        let namespace = std::str::from_utf8(bytes)
+            .ok()?
+            .strip_prefix("query-task:")?
+            .split(':')
+            .next()?;
+        Uuid::parse_str(namespace)
+            .ok()
+            .map(tokeira_types::NamespaceId)
+    })
 }
 
 fn validate_nexus_failure_details(details: &[u8]) -> EdgeResult<()> {
@@ -2651,12 +2673,8 @@ impl WorkflowService {
         String,
         Option<[u8; 32]>,
     )> {
+        let (token, token_namespace_id) = decode_json_task_token(task_token)?;
         if request_namespace.is_empty() {
-            // The namespace validator back-fills before authentication in
-            // v1.31.0, so malformed bytes on this branch are intentionally
-            // observable before any authorization decision.
-            let (token, token_namespace_id) = crate::task_token::decode(task_token)
-                .map_err(|error| EdgeError::BadRequest(format!("invalid task token: {error}")))?;
             let (context, namespace) = self
                 .interceptors
                 .begin_worker_with_task_token_backfill(headers, token_namespace_id, action)
@@ -2666,15 +2684,12 @@ impl WorkflowService {
                 .await?;
             Ok((token, token_namespace_id, context, namespace, provenance))
         } else {
-            // The explicit request namespace is the authorization target. Only
-            // an allowed caller may learn that its token is malformed or names
-            // a different namespace (`fx.go:256-290 @ v1.31.0`).
+            // Only an authorized caller may learn that the token names a
+            // different namespace (service/frontend/fx.go:294-305 @ v1.32.0).
             let context = self
                 .interceptors
                 .begin_worker_preflight(headers, Some(request_namespace), action, false)
                 .await?;
-            let (token, token_namespace_id) = crate::task_token::decode(task_token)
-                .map_err(|error| EdgeError::BadRequest(format!("invalid task token: {error}")))?;
             crate::interceptors::validate_task_token_namespace(&context, token_namespace_id)?;
             let provenance = self
                 .authorize_scoped_task_token(&context, action, task_token)
@@ -3065,9 +3080,8 @@ impl WorkflowService {
                             false,
                         )
                         .await?;
-                    // v1.31.0's handler checks the async operation token before
-                    // deserializing the worker task token
-                    // (`workflow_handler.go:6035-6058 @ v1.31.0`).
+                    // Preserve the Nexus handler's operation-token check before
+                    // its task-token decode (service/frontend/workflow_handler.go:6388-6413 @ v1.32.0).
                     validate_nexus_completed_response_token(&response)?;
                     let token = decode_nexus_task_token(&req.task_token)?;
                     validate_nexus_task_token(&context, &token)?;
@@ -6122,8 +6136,8 @@ impl WorkflowService {
             None,
             None,
             async move {
+                let token_namespace_id = query_task_namespace_id(&task_token)?;
                 let context = if namespace.is_empty() {
-                    let token_namespace_id = query_task_namespace_id(&task_token)?;
                     self.interceptors
                         .begin_worker_with_task_token_backfill(
                             headers,
@@ -6142,7 +6156,6 @@ impl WorkflowService {
                             false,
                         )
                         .await?;
-                    let token_namespace_id = query_task_namespace_id(&task_token)?;
                     crate::interceptors::validate_task_token_namespace(
                         &context,
                         Some(token_namespace_id),
@@ -6308,13 +6321,14 @@ impl WorkflowService {
         .await
     }
 
-    /// List standalone-activity executions, scoped to the `archetype_id` the gRPC
-    /// layer resolved from the activity bridge (the visibility plane is
-    /// archetype-neutral; Requirement 13.1).
+    /// Admit the caller before consulting the standalone switch. Visibility
+    /// queries bypass the engine and must enforce the opt-out themselves
+    /// (common/rpc/interceptor/namespace_validator.go:315-320 and
+    /// chasm/lib/activity/frontend.go:178-184,238-244 @ v1.32.0).
     pub async fn list_activity_executions(
         &self,
         headers: &HeaderMap,
-        archetype_id: ArchetypeId,
+        bridge: &ActivityBridge,
         mut req: ListActivityExecutionsRequest,
     ) -> EdgeResult<ListActivityExecutionsResponse> {
         let namespace_label = req.namespace.clone();
@@ -6335,8 +6349,9 @@ impl WorkflowService {
                     .await?;
 
                 req.namespace = ctx.namespace_id()?.0.to_string();
+                bridge.ensure_enabled()?;
                 self.visibility
-                    .list_activities(archetype_id, req)
+                    .list_activities(bridge.archetype_id(), req)
                     .await
                     .map_err(EdgeError::from)
             },
@@ -6348,8 +6363,8 @@ impl WorkflowService {
     pub async fn count_activity_executions(
         &self,
         headers: &HeaderMap,
-        archetype_id: ArchetypeId,
-        mut req: CountActivityExecutionsRequest,
+        bridge: &ActivityBridge,
+        req: tokeira_proto::workflowservice::CountActivityExecutionsRequest,
     ) -> EdgeResult<CountActivityExecutionsResponse> {
         let namespace_label = req.namespace.clone();
         self.observe_edge_call(
@@ -6368,9 +6383,15 @@ impl WorkflowService {
                     )
                     .await?;
 
-                req.namespace = ctx.namespace_id()?.0.to_string();
+                let namespace = ctx.namespace_id()?.0.to_string();
+                bridge.ensure_enabled()?;
+                // Even an invalid GROUP BY must not mask an admission or switch
+                // error (chasm/lib/activity/frontend.go:238-250 @ v1.32.0).
+                let mut req = crate::grpc::translate::count_activity_request_to_edge(req)
+                    .map_err(|error| EdgeError::BadRequest(error.to_string()))?;
+                req.namespace = namespace;
                 self.visibility
-                    .count_activities(archetype_id, req)
+                    .count_activities(bridge.archetype_id(), req)
                     .await
                     .map_err(EdgeError::from)
             },
@@ -7918,7 +7939,12 @@ impl WorkflowService {
                 // completes its durable start before any other claim is attempted.
                 if let Some(bridge) = standalone
                     && let Some(task) = bridge
-                        .poll_activity_task(&req.task_queue, &req.worker_identity, target.as_ref())
+                        .poll_activity_task_with_headers(
+                            &req.task_queue,
+                            &req.worker_identity,
+                            target.as_ref(),
+                            headers,
+                        )
                         .await?
                 {
                     return Ok(ActivityPollResult::Standalone(task));
@@ -8126,10 +8152,11 @@ impl WorkflowService {
                     }
                     if let Some(bridge) = standalone
                         && let Some(task) = bridge
-                            .poll_activity_task(
+                            .poll_activity_task_with_headers(
                                 &internal.queue.task_queue.0,
                                 &internal.worker_identity.0,
                                 target.as_ref(),
+                                headers,
                             )
                             .await?
                     {
@@ -11263,6 +11290,9 @@ pub fn not_wired_runtime() -> anyhow::Error {
 }
 
 #[cfg(test)]
+pub(crate) use tests::started_heartbeat_activity;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn describe_drops_a_scheduled_run_once_its_chain_has_closed() {
@@ -13224,24 +13254,14 @@ mod tests {
         Ok(())
     }
 
-    /// Every by-id activity verb on a closed run answers v1.31.0's `ErrWorkflowCompleted`, which
-    /// its history handlers return before resolving the activity id: for a pending activity the
-    /// closed run keeps, and for one it never had.
-    #[tokio::test]
-    async fn failed_by_id_records_the_heartbeat_details_it_carries() -> Result<()> {
-        // v1.32.0's frontend forwards `last_heartbeat_details` on
-        // RespondActivityTaskFailedById
-        // (`service/frontend/workflow_handler.go:2028-2033 @ v1.32.0`) and history
-        // saves it as the activity's progress
-        // (`service/history/api/respondactivitytaskfailed/api.go:87-95 @ v1.32.0`),
-        // so the retry carries the progress reported with the failure, not the
-        // last heartbeat's.
+    pub(crate) async fn started_heartbeat_activity() -> Result<(
+        WorkflowService,
+        Arc<TokeiraRuntime<InMemoryStore>>,
+        WorkflowId,
+        RunId,
+        tokeira_types::ActivityTaskToken,
+    )> {
         let (service, runtime, namespace_id, workflow_id, run_id) = update_test_service().await?;
-        let payload = |data: &[u8]| Payload {
-            metadata: Default::default(),
-            data: data.to_vec(),
-            external_payloads: Vec::new(),
-        };
         let task = runtime
             .poll_workflow_task(
                 tokeira_types::QueueKey {
@@ -13256,7 +13276,6 @@ mod tests {
             )
             .await?
             .expect("workflow task");
-        let run_key = task.token.run_key;
         runtime
             .complete_workflow_task(tokeira_kernel::WorkflowTaskCompletedRequest {
                 client_discards_speculative_with_events: false,
@@ -13273,7 +13292,7 @@ mod tests {
                     activity_id: "activity-1".to_string(),
                     activity_type: "activity-type".to_string(),
                     task_queue: TaskQueueName("activity-q".to_string()),
-                    input: Payloads(vec![payload(b"input")]),
+                    input: Payloads(vec![Payload::new(b"input")]),
                     header: None,
                     request_eager_execution: false,
                     use_workflow_build_id: false,
@@ -13303,7 +13322,7 @@ mod tests {
                 command_sizes: Vec::new(),
             })
             .await?;
-        runtime
+        let task = runtime
             .poll_activity_task(
                 tokeira_types::QueueKey {
                     namespace_id,
@@ -13318,6 +13337,25 @@ mod tests {
             .await?
             .expect("activity task");
 
+        Ok((service, runtime, workflow_id, run_id, task.token))
+    }
+
+    #[tokio::test]
+    async fn failed_by_id_records_the_heartbeat_details_it_carries() -> Result<()> {
+        // v1.32.0's frontend forwards `last_heartbeat_details` on
+        // RespondActivityTaskFailedById
+        // (`service/frontend/workflow_handler.go:2028-2033 @ v1.32.0`) and history
+        // saves it as the activity's progress
+        // (`service/history/api/respondactivitytaskfailed/api.go:87-95 @ v1.32.0`),
+        // so the retry carries the progress reported with the failure, not the
+        // last heartbeat's.
+        let (service, runtime, workflow_id, run_id, token) = started_heartbeat_activity().await?;
+        let run_key = token.run_key;
+        let payload = |data: &[u8]| Payload {
+            metadata: Default::default(),
+            data: data.to_vec(),
+            external_payloads: Vec::new(),
+        };
         let headers = HeaderMap::new();
         let run_id = Some(run_id.0.to_string());
         service

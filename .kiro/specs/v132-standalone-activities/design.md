@@ -43,8 +43,12 @@ differs, the observable answer is the same:
 4. **No operator-command or batch gate exists in Tokeira.** `1.32.0` reads two
    namespace settings that default off. Tokeira adopts no dynamic configuration, so
    the refusals are constant code paths and the matching capabilities are constant
-   `false`. Start delay has no switch either: `1.32.0` defaults it on, and Tokeira
-   serves it whenever standalone activities are on.
+   `false`. For the same reason, one server-wide setting,
+   `policy.compatibility.enable_standalone_activities`, controls standalone
+   activities and delayed starts in every namespace. `1.32.0` reads
+   `activity.enableStandalone` and `activity.startDelayEnabled` per namespace
+   and defaults both to `true` (`chasm/lib/activity/config.go:11-15,31-35` and
+   `chasm/lib/activity/frontend.go:97-100,383-388 @ v1.32.0`).
 
 ### Where this touches the three guarded areas
 
@@ -56,8 +60,10 @@ differs, the observable answer is the same:
 - **History is authority (`AGENTS.md` §3).** Every state change still commits through
   the run's or the execution's transition; dispatch and visibility stay derived.
 - **Storage (`crates/tokeira-storage/AGENTS.md`).** No migration. `ActivityState` is
-  prost-encoded and gains fields 41–44 (`start_delay_nanos`, `sdk_name`,
-  `sdk_version`, `retry_state`), which old rows decode as `0` or empty. The run's
+  prost-encoded and gains optional fields 41–45 (`start_delay_nanos`, `sdk_name`,
+  `sdk_version`, `retry_state`, `attempt_failure_payload`), which old rows decode as
+  absent. An explicit zero
+  delay is stored and described as `0s`; an absent one is described as unset. The run's
   state is positional postcard, where a new field on the kernel activity record would
   leave every stored run unreadable, whatever its serde attributes
   (`crates/tokeira-storage/src/codec.rs:3-40`). So `pause_request_id` is
@@ -84,6 +90,17 @@ differs, the observable answer is the same:
   `true`.
 - `KEY_CLASSIFICATION` is unchanged. The four other activity keys stay unknown, so
   their bridge sets are refused and their cleanups are no-ops.
+- The standalone RPCs check the switch after the interceptors admit the call, so an
+  unknown namespace or a denied caller gets the same answer whatever the switch says.
+  `RecordActivityTaskHeartbeat` checks it for a standalone task token, as the other
+  worker calls do. The edge distinguishes empty task tokens from unreadable ones
+  with either switch value. If the worker omits `namespace`, the token must
+  supply the namespace for authorization, so both errors precede authorization
+  (`common/rpc/interceptor/namespace_validator.go:38-40,111-155,324-353` and
+  `service/frontend/fx.go:294-305 @ v1.32.0`).
+  Workflow tokens use workflow admission regardless of the switch. The by-ID
+  route uses the workflow id to distinguish the two paths
+  (`service/frontend/workflow_handler.go:1445-1458,1517-1549 @ v1.32.0`).
 - The Denominator row for `activity.enableStandalone` records the `1.32.0` default;
   the row for `frontend.enableBatchOperationsForStandaloneActivities` names this spec
   as owner.
@@ -94,11 +111,16 @@ differs, the observable answer is the same:
   the shared duration check (negative, mismatched signs, 100-year cap) and the text
   "invalid StartDelay: <reason>", then the existing option validation. It passes
   `start_delay_nanos` on `StartActivity`.
-- **State.** `ActivityState.start_delay_nanos` (tag 41). `first_dispatch_nanos()` =
+- **State.** `ActivityState.start_delay_nanos` (optional tag 41). `first_dispatch_nanos()` =
   `scheduled_time_nanos + start_delay_nanos`.
 - **Dispatch.** The first attempt's dispatch entry is due at First_Dispatch_Time while
   `started_time_nanos == 0` and `attempt == 1`; retries keep their retry time. The
   dispatch queue already orders by due time (`dequeue_due`, `next_due_at`).
+- **Restart.** The dispatch queue lives in memory, so a restart rebuilds it from
+  state. Rebuild queues every pending dispatch entry at its due time, including those
+  still ahead, rather than leaving a future entry to the periodic pass; a first
+  attempt waiting for its delay, or a retry waiting for its backoff, is offered on time
+  after a restart (requirements Requirement 3.11).
 - **Timeouts.** `timeouts.rs` computes the first attempt's schedule-to-start deadline
   from First_Dispatch_Time and the schedule-to-close deadline from First_Dispatch_Time
   for every attempt; start-to-close and heartbeat are unchanged.
@@ -223,6 +245,34 @@ when the standalone bridge is absent.
   headers on `ActivityState`; describe returns them.
 - Each transition that closes the activity with a failure records its retry state on
   `ActivityState`; `ActivityExecutionOutcome.retry_state` reads it.
+- The activity keeps two failures, as `1.32.0` keeps its outcome and its last attempt.
+  `failure_payload` (tag 24) stays the outcome failure. The new optional
+  `attempt_failure_payload` (tag 45) holds the last failed attempt's failure, written
+  on every failed attempt. A start-to-close or heartbeat timeout followed by a retry
+  writes the bare timeout failure there; one that ends the activity writes it with the
+  last heartbeat's details and the prior attempt's failure as cause. A
+  schedule-to-start or schedule-to-close timeout, and a timeout whose retry cannot fit
+  before the schedule-to-close deadline, write their own outcome failure and leave the
+  attempt failure as it was. Describe's `last_failure` reads the attempt failure; the
+  outcome reads `failure_payload` and falls back to the attempt failure
+  (`activity.go:2011-2022 @ v1.32.0`). A record written before tag 45 existed has none,
+  and its `last_failure` reads `failure_payload` as before. An activity that was
+  waiting to retry when the server was upgraded has no `failure_payload` either; it
+  kept only the failure's message, and its attempt failure is a failure with that
+  message, as describe returned it before. The first write of tag 45 to such a record
+  starts from that failure (requirements Requirement 15.4–15.6).
+- The bridge classifies the outer failure inside the fenced retry decision.
+  It reads the exact application type or the canonical timeout type from the
+  failure and checks the policy exclusions. A wrapper never inherits its cause's
+  retry decision. The token RPC still requires application information for a
+  supplied failure, while the by-ID RPC can report synthetic failures
+  (`common/retrypolicy/retry_policy.go:21-63`,
+  `chasm/lib/activity/activity.go:626-643` and
+  `service/frontend/workflow_handler.go:1847-1853,2028-2033 @ v1.32.0`).
+- A kept attempt failure larger than 4 KiB is replaced while the activity retries, by
+  the rule workflow activities already apply (`tokeira-runtime`'s run-growth limits);
+  the failure of an attempt that closes the activity is kept whole (requirements
+  Requirement 15.8).
 
 ### Paused status (Requirement 11)
 
@@ -244,11 +294,30 @@ other batch validation, gives the same order.
 The property test and the three verification tasks of
 `activity-executions-first-class` move here unchanged in substance (tasks 3.x).
 
+### Remaining standalone surface
+
+- Describe reads the approximate persisted execution size and total heartbeat
+  count independently of payload disclosure. Count accepted heartbeat updates
+  in the same transition as the details, including a failed response with
+  details. Worker polls use the effective policy stored at start. See
+  Requirements 15.9–15.11.
+- Keep each request's links together under its request id. Check the execution
+  limit against all stored entries and the entire incoming list inside the
+  fenced update. Render the start response link from the resolved execution
+  key and the request namespace. See Requirement 17.
+- For by-ID replies use the current attempt. Preserve the attempt fence on
+  polled tokens and allow completion before pickup only by ID. Validate the
+  cancel request before accepting a cancellation. See Requirement 18.
+- Emit metrics once for the committed transition. A separate change to the
+  conformance fork maps the real counter deltas and timer observations with
+  their tags. The test overrides for link count and queue breakdown do not
+  add production settings. See Requirements 17.4 and 19.
+
 ## Data Models
 
 | Item | Change | Compatibility |
 |---|---|---|
-| `tokeira_chasm_activity::ActivityState` | `#[prost(int64, tag = "41")] start_delay_nanos`; tags 42–44 `sdk_name`, `sdk_version`, `retry_state` | Additive prost fields; old rows decode `0` or empty |
+| `tokeira_chasm_activity::ActivityState` | `#[prost(int64, optional, tag = "41")] start_delay_nanos`; optional tags 42–44 `sdk_name`, `sdk_version`, `retry_state`; `#[prost(bytes = "vec", optional, tag = "45")] attempt_failure_payload` | Additive prost fields; old rows decode as absent, and a record with no attempt failure reads its last failure from `failure_payload` as before |
 | Kernel activity record (`ActivityPauseInfo`) | `pause_request_id: String`, `#[serde(skip)]` | Positional layout unchanged; stored in a new state-extension section with a frozen payload layout; a run without the section reads `""` |
 | Edge and kernel `PauseActivityRequest` | `pause_request_id: String` | In-memory types only |
 | `ActivityExecutionSummary` | `execution_time: Option<OffsetDateTime>` | In-memory type only |
@@ -390,10 +459,41 @@ Requirement 16's order with its exact text, and a start with no fault is admitte
 
 **Validates: Requirements 16.1, 16.2, 16.3, 16.4, 16.5, 16.6, 16.7**
 
+### Property 16: Timeout outcomes
+
+*For any* timeout type, prior attempt failure (present or absent), last heartbeat
+details (present or absent) and retry decision (a retry follows; no retry; a retry that
+cannot fit before the schedule-to-close deadline), describe's `last_failure` and the
+outcome failure, or the absence of an outcome while a retry is pending, are the ones
+requirements Requirement 15.4–15.6 state: type, message, heartbeat details and cause.
+
+**Validates: Requirements 15.4, 15.5, 15.6**
+
+### Property 17: Worker failure retryability
+
+*For any* admitted failure kind, timeout type, retry flag, application delay
+and list of excluded types, the encoded failure and policy give the decision
+of `IsRetryableFailure`. Only a retryable application failure can supply a
+delay override (`common/retrypolicy/retry_policy.go:27-63` and
+`chasm/lib/activity/activity.go:637-643 @ v1.32.0`).
+
+**Validates: Requirements 15.7**
+
+### Property 18: Heartbeat routing
+
+*For any* workflow, standalone or malformed heartbeat token, only a standalone
+token can make the switch change the result. Workflow tokens are accepted for
+a live attempt. Empty and unreadable tokens receive the corresponding
+`INVALID_ARGUMENT` message from the namespace validator
+(`common/rpc/interceptor/namespace_validator.go:38-40,324-353` and
+`service/frontend/workflow_handler.go:1445-1458 @ v1.32.0`).
+
+**Validates: Requirements 1.8, 1.9, 1.10**
+
 ## Testing Strategy
 
 - Property tests use `proptest` beside the code they exercise: Properties 1, 2 and
-  11 in `tokeira-chasm-activity` and `tokeira-edge`; 3, 4, 5, 9, 10, 13 and 15 in
+  11 in `tokeira-chasm-activity` and `tokeira-edge`; 3, 4, 5, 9, 10, 13 and 15–18 in
   `tokeira-edge`; 6, 7, 8 and 12 in `tokeira-kernel` (pure models, no I/O); 14 in
   `tokeira-storage`. Each
   carries `// Feature: v132-standalone-activities, Property N: <title>`.

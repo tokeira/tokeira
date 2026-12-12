@@ -162,6 +162,9 @@ impl VisibilityContributor for ActivityExecution {
             task_queue: (!state.task_queue.is_empty()).then(|| state.task_queue.clone()),
             start_time_unix_nanos: (state.scheduled_time_nanos != 0)
                 .then_some(state.scheduled_time_nanos),
+            // List and repair must agree even after a retry moves the attempt time
+            // (chasm/lib/activity/activity.go:2249-2255 @ v1.32.0).
+            execution_time_unix_nanos: Some(state.first_dispatch_nanos()),
             // Sourced from persisted state (recorded on the terminal transition) so
             // the snapshot is fully recomputable from node state — the repair
             // scanner's precondition (Req 10.11).
@@ -354,6 +357,7 @@ mod tests {
             activity_type: "PaymentActivity".to_owned(),
             task_queue: "payments".to_owned(),
             scheduled_time_nanos: 42,
+            start_delay_nanos: Some(8),
             ..ActivityState::default()
         };
         state.set_status(ActivityStatus::Completed);
@@ -366,6 +370,7 @@ mod tests {
         assert_eq!(snap.execution_type.as_deref(), Some("PaymentActivity"));
         assert_eq!(snap.task_queue.as_deref(), Some("payments"));
         assert_eq!(snap.start_time_unix_nanos, Some(42));
+        assert_eq!(snap.execution_time_unix_nanos, Some(50));
         assert_eq!(snap.close_time_unix_nanos, None);
         assert!(snap.search_attributes.0.is_empty());
     }

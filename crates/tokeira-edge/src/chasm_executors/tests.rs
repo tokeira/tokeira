@@ -287,6 +287,27 @@ impl Fixture {
             .clone();
         (key, task)
     }
+    async fn schedule_attempt(&self, start_delay_nanos: Option<i64>) -> ExecutionKey {
+        let key = ExecutionKey::new(NAMESPACE, "activity", "run");
+        TypedEngine::<ActivityExecution>::new(self.engine.clone())
+            .start_with(
+                key.clone(),
+                ActivityState {
+                    activity_id: "activity".into(),
+                    task_queue: "queue".into(),
+                    start_delay_nanos,
+                    maximum_attempts: 1,
+                    ..Default::default()
+                },
+                None,
+                BusinessIdPolicy::default(),
+                |component, ctx| component.apply(ActivityEvent::Scheduled, ctx),
+            )
+            .await
+            .unwrap();
+        key
+    }
+
     async fn state(&self, key: &ExecutionKey) -> ActivityState {
         ActivityState::decode(
             self.engine
@@ -383,6 +404,66 @@ impl Fixture {
             .unwrap();
         (key, task)
     }
+}
+
+#[tokio::test]
+async fn repeated_dispatch_skips_component_read_until_forgotten() {
+    let fixture = Fixture::new(None, false, Default::default());
+    let key = fixture.schedule_attempt(Some(60 * SEC)).await;
+    let executor = ActivityDispatchExecutor::new(
+        Arc::downgrade(&fixture.engine),
+        Arc::new(ActivityDispatchQueue::new()),
+    );
+    let root = fixture.engine.root_node(&key).await.unwrap().unwrap();
+    let mut task = root.metadata.outbox.side_effect_tasks[0].clone();
+    executor.execute(&key, &task).await.unwrap();
+    executor.execute(&key, &task).await.unwrap();
+    assert_eq!(executor.component_reads.load(Ordering::Relaxed), 1);
+    assert_eq!(executor.queue().snapshot().len(), 1);
+
+    let mut next = DispatchTask::decode(&task.payload).unwrap();
+    next.stamp += 1;
+    task.payload = next.encode().unwrap();
+    executor.execute(&key, &task).await.unwrap();
+    assert_eq!(executor.component_reads.load(Ordering::Relaxed), 2);
+    executor.queue().forget(&key);
+    executor.execute(&key, &task).await.unwrap();
+    assert_eq!(executor.component_reads.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
+async fn missing_worker_failure_reaches_nexus_completion() {
+    let fixture = Fixture::new(None, false, Default::default());
+    let key = fixture.schedule_attempt(None).await;
+    fixture
+        .bridge
+        .record_started(key.clone(), 100 * SEC, "worker".into())
+        .await
+        .unwrap();
+    fixture
+        .bridge
+        .record_failed(
+            key.clone(),
+            String::new(),
+            Vec::new(),
+            Vec::new(),
+            "worker".into(),
+        )
+        .await
+        .unwrap();
+    let state = fixture.state(&key).await;
+    let NexusCompletion::Failed(body) = activity_completion(&state).unwrap() else {
+        panic!("expected failed Nexus completion");
+    };
+    let body = NexusCompletionFailureBody::decode(&body).unwrap();
+    assert_eq!(
+        body.failure.data,
+        Failure {
+            message: "activity task failed without failure details".into(),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    );
 }
 
 #[tokio::test]
@@ -978,8 +1059,10 @@ async fn assert_metadata_rejection_with(
     let fixture = Fixture::new(None, false, Default::default());
     let (parent, task) = fixture.parent_in(namespace, request, false).await;
     let registry = RegistryFixture::new().await;
-    let config = ActivityConfig::default();
-    assert!(!config.enable_standalone);
+    let config = ActivityConfig {
+        enable_standalone: false,
+        ..Default::default()
+    };
     let mut executor = StartActivityExecutor::new(Arc::downgrade(&fixture.engine), config, 1000)
         .with_visibility(registry);
     if let Some(namespaces) = namespaces {

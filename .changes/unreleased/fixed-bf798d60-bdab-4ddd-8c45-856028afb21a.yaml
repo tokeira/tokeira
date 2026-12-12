@@ -1,0 +1,5 @@
+kind: fixed
+body: Standalone activities retry eligible worker failures, including server failures, heartbeat and start-to-close timeouts, and failures of unknown type.
+time: 2026-12-12T20:19:57+00:00
+custom:
+    Slice: bf798d60-bdab-4ddd-8c45-856028afb21a

@@ -364,6 +364,7 @@ mod tests {
                 execution_type: Some(Counter::FQN.to_owned()),
                 task_queue: None,
                 start_time_unix_nanos: None,
+                execution_time_unix_nanos: None,
                 close_time_unix_nanos: None,
                 search_attributes: Default::default(),
                 memo: Default::default(),

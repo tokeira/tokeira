@@ -1,0 +1,5 @@
+kind: fixed
+body: Standalone activity descriptions return requested heartbeat and failure details and the polling SDK, and failed outcomes report why retries stopped.
+time: 2026-12-12T17:52:20+00:00
+custom:
+    Slice: 6e625e73-1386-4e12-89b5-3ade2f3928ce

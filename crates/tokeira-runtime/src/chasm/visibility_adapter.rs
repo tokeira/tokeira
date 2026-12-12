@@ -130,7 +130,7 @@ pub(crate) fn build_record(
         execution_status: ExecutionStatus::Running,
         start_time,
         update_time,
-        execution_time: None,
+        execution_time: snapshot.execution_time_unix_nanos.and_then(to_offset),
         close_time,
         history_length: transition_count,
         execution_duration: None,
@@ -182,6 +182,7 @@ mod tests {
             execution_type: Some("MyActivity".to_owned()),
             task_queue: Some("tq-1".to_owned()),
             start_time_unix_nanos: Some(100),
+            execution_time_unix_nanos: Some(150),
             close_time_unix_nanos: None,
             search_attributes: SearchAttributes::default(),
             memo: Default::default(),
@@ -224,6 +225,7 @@ mod tests {
         );
         // status_keyword is authoritative; the typed enum is a placeholder (23.7).
         assert_eq!(record.context.status_keyword, "Running");
+        assert_eq!(record.context.execution_time, to_offset(150));
         assert_eq!(record.context.execution_status, ExecutionStatus::Running);
         assert_eq!(
             record.context.lifecycle_state,

@@ -1,0 +1,5 @@
+kind: changed
+body: Standalone activities are enabled by default and support delayed first dispatch, with the execution time available in Describe and List.
+time: 2026-12-12T17:52:20+00:00
+custom:
+    Slice: bbc581a8-beb7-4fc1-a8dc-3f24ca1be84d

@@ -907,11 +907,9 @@ pub struct CompatibilityConfig {
     /// eager activity execution off.
     #[serde(default = "default_true")]
     pub enable_activity_eager_execution: bool,
-    /// Enable standalone (CHASM) activities — the public `*ActivityExecution`
-    /// RPCs. Off by default: the baseline (`v1.31.0`) gates them off and answers
-    /// `UNIMPLEMENTED` (`chasm/lib/activity/frontend.go @ v1.31.0`). When `true`,
-    /// tokeira serves them — a deliberate deviation ahead of the baseline.
-    #[serde(default)]
+    /// Enable standalone activities for every namespace. On by default
+    /// (`chasm/lib/activity/config.go:11-15 @ v1.32.0`).
+    #[serde(default = "default_true")]
     pub enable_standalone_activities: bool,
     /// Allow standalone-activity completion callbacks, matching
     /// `activity.enableCallbacks` (default false) in
@@ -926,7 +924,7 @@ impl Default for CompatibilityConfig {
     fn default() -> Self {
         Self {
             enable_activity_eager_execution: true,
-            enable_standalone_activities: false,
+            enable_standalone_activities: true,
             enable_standalone_activity_callbacks: false,
         }
     }
@@ -1786,6 +1784,25 @@ mod tests {
     use std::{path::PathBuf, sync::Mutex};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn standalone_activity_policy_defaults_on_and_round_trips() {
+        assert!(
+            TokeiraConfig::default()
+                .policy
+                .compatibility
+                .enable_standalone_activities
+        );
+        let omitted: CompatibilityConfig = toml::from_str("").unwrap();
+        assert_eq!(omitted, CompatibilityConfig::default());
+        let disabled: CompatibilityConfig =
+            toml::from_str("enable_standalone_activities = false").unwrap();
+        assert!(!disabled.enable_standalone_activities);
+        assert_eq!(
+            toml::from_str::<CompatibilityConfig>(&toml::to_string(&disabled).unwrap()).unwrap(),
+            disabled
+        );
+    }
 
     #[test]
     fn eager_activity_policy_defaults_on_and_round_trips() {

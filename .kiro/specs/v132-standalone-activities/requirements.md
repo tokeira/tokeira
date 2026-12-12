@@ -18,6 +18,7 @@ differences between Temporal server `1.31.0` and `1.32.0` that the public
 - batch cancel, terminate and delete of standalone activities, which `1.32.0` refuses
   by default (a Stock_Rejection);
 - the order and texts of the standalone start's task-queue checks;
+- standalone links, worker replies, heartbeat accounting, poll fields and metrics;
 - the open tasks of `.kiro/specs/activity-executions-first-class/`, which this spec
   absorbs (umbrella Requirement 9.1).
 
@@ -42,10 +43,10 @@ This spec owns these suites: `TestStandaloneActivityTestSuite` (Tier 6.33),
 The spec adds no crate and no dependency. It changes the kernel in three places, all
 deterministic and all stated in the design: the pause request id a paused activity
 remembers, the reset that clears a pause on a started activity, and the text of the
-schedule-activity timeout refusal. It adds four fields
-to the standalone activity's stored state (`start_delay_nanos`, the worker's SDK name
-and version, and the closing retry state), keeps the pause request id in a new
-state-extension section of the run's stored state, and changes no storage schema.
+schedule-activity timeout refusal. The standalone activity retains the delay, worker
+SDK name and version, closing retry state and last attempt failure. Heartbeat counts
+and links belong to the execution. The run's state keeps the pause request id in a
+state-extension section. There is no storage schema change.
 
 ### Sibling work this spec depends on or defers to
 
@@ -248,9 +249,10 @@ the same refusal:
 | `frontend.enableBatchOperationsForStandaloneActivities` (`false`, `constants.go:1140-1144`) | always off; Stock_Rejection | `standalone_activity_batch_operations` = `false` |
 | `activity.enableCallbacks` (`false`, `config.go:37-41`) | existing option, default `false`; refusal fidelity here | none |
 
-Only `activity.enableStandalone` is a Wired conformance key. The other four keys stay
-unknown to the override store, so the bridge's set is refused and its cleanup does
-nothing.
+Of these five settings only `activity.enableStandalone` is a Wired conformance key.
+The other four stay unknown to the override store. The conformance cases for link
+limits and task queue metrics also exercise `chasm.maxLinksPerComponent` and
+`metrics.breakdownByTaskQueue`. Neither requires a new server option.
 
 ### Stock_Rejections stated by this spec
 
@@ -292,6 +294,48 @@ returns `started = true` and a run id.
    (`crates/tokeira-compatibility/src/dispatch.rs:129-135`), `config.example.toml`
    and the behavioural ledger's `*ActivityExecution` rows SHALL state the default
    `true` and cite `1.32.0`.
+7. WHEN the Standalone_Switch is `false`, THE standalone RPCs SHALL answer
+   `UNIMPLEMENTED` only for a call the server admits: a call naming an unknown
+   namespace SHALL answer `NOT_FOUND`, and a call the authorizer denies SHALL answer
+   `PERMISSION_DENIED`, as with the switch on. `1.32.0` resolves the namespace and
+   authorizes in its interceptors and checks the switch in the handler
+   (`common/rpc/interceptor/namespace_validator.go:259-320`;
+   `chasm/lib/activity/frontend.go:178-184, 238-244 @ v1.32.0`).
+   - Example: with the switch off, `ListActivityExecutions` for an unknown namespace
+     → `NOT_FOUND`, not `UNIMPLEMENTED`.
+   - The switch is checked before the request's query is read
+     (`chasm/lib/activity/frontend.go:238-250 @ v1.32.0`). Example: with the switch
+     off, `CountActivityExecutions` with `GROUP BY ActivityType` → `UNIMPLEMENTED`,
+     or `NOT_FOUND` for an unknown namespace, not `INVALID_ARGUMENT`.
+8. WHEN the Standalone_Switch is `false`, `RecordActivityTaskHeartbeat` with the task
+   token of a standalone activity SHALL answer `UNIMPLEMENTED` "Standalone activity is
+   disabled", as the worker's other calls for that activity do
+   (`service/frontend/workflow_handler.go:1456-1458 @ v1.32.0`). A token issued in
+   another namespace than the request's SHALL first answer `INVALID_ARGUMENT`
+   "Operation requested with a token from a different namespace.", as with the switch
+   on (`common/rpc/interceptor/namespace_validator.go:39, 244-249, 355-363`;
+   `common/dynamicconfig/constants.go:914-918 @ v1.32.0`).
+9. WHEN a worker heartbeats a Workflow_Activity, THE server SHALL use the workflow
+   activity path with either switch value. Only a task token with a component
+   reference or a by-ID request with an empty workflow id selects the standalone
+   path (`service/frontend/workflow_handler.go:1445-1458,1517-1549 @ v1.32.0`).
+   - Example: a worker sends progress `page 3` by token or by workflow and activity
+     id, then fails retryably without further details. Attempt two receives `page 3`
+     (`service/history/api/recordactivitytaskheartbeat/api.go:82-90`,
+     `service/history/workflow/mutable_state_impl.go:2101-2112`,
+     `service/history/api/respondactivitytaskfailed/api.go:87-95` and
+     `service/history/api/recordactivitytaskstarted/api.go:286-289 @ v1.32.0`).
+10. WHEN a worker request carries an empty task token, or one that is neither a
+    workflow token nor a standalone token, THE edge SHALL answer `INVALID_ARGUMENT`
+    "Task token not set on request." or "Error deserializing task token.", whatever
+    the standalone switch (`common/rpc/interceptor/namespace_validator.go:38,40,324-353 @ v1.32.0`,
+    with the same rule at `v1.31.0`).
+    - Example: `RecordActivityTaskHeartbeat` with token bytes `invalid-token-data` →
+      `INVALID_ARGUMENT` "Error deserializing task token."
+11. WHEN such a request leaves `namespace` empty, THE edge SHALL answer before it
+    authorizes the request, because v1.32.0 reads the namespace from the token first
+    (`common/rpc/interceptor/namespace_validator.go:111-155`,
+    `service/frontend/fx.go:294-305 @ v1.32.0`).
 
 ### Requirement 2: The standalone switch under the conformance override
 
@@ -358,6 +402,14 @@ Example: a start at 10:00:00 with `start_delay = 5s` and `schedule_to_close_time
    does for any scheduled activity, and no attempt SHALL be dispatched afterwards.
 10. THE capability `standalone_activity_start_delay` SHALL equal the effective
     Standalone_Switch (`service/frontend/namespace_handler.go:907 @ v1.32.0`).
+11. WHEN `tokeirad` restarts while a first attempt waits for its delay, THE attempt
+    SHALL be offered to pollers from First_Dispatch_Time, as with no restart: `1.32.0`
+    keeps the dispatch as a task due at First_Dispatch_Time
+    (`statemachine.go:76-83 @ v1.32.0`). The same holds for a retry waiting for its
+    backoff.
+    - Example: a start with `start_delay = 60s` and `schedule_to_start_timeout = 5s`,
+      and a restart 10s later; a worker polling from 60s receives the task, and the
+      activity does not time out at 65s.
 
 ### Requirement 4: Standalone start admission text and order
 
@@ -672,7 +724,105 @@ describe shows `sdk_name = "temporal-go"`; an activity that ran out of attempts 
    (`statemachine.go:150-151`; `activity.go:1860-1861`).
 3. WHEN an activity closes with a failure, THE outcome SHALL carry the retry state the
    activity recorded when it closed (`activity.go:2002-2007`), in describe and in poll.
-
+4. WHEN a start-to-close or heartbeat timeout ends an attempt, THE attempt's failure
+   SHALL be a timeout failure of that type with the message "activity StartToClose
+   timeout" or "activity Heartbeat timeout". WHEN a retry follows, it SHALL carry
+   nothing more (`chasm/lib/activity/activity_tasks.go:195-220, 278-302`;
+   `activity.go:1436-1453, 1677-1697 @ v1.32.0`). WHEN no retry follows, it SHALL also
+   carry the last heartbeat's details and, as its cause, the failure of the attempt
+   before it (`statemachine.go:418-427`). Describe returns the attempt's failure as
+   `last_failure`; WHEN no retry follows, poll and describe return it as the outcome
+   failure too, unless criterion 5 applies (`activity.go:2011-2022`).
+   - Example: maximum attempts 1 and heartbeat timeout 1s; the worker heartbeats with
+     details `"progress before timeout"`, then stops → the outcome failure has timeout
+     type `HEARTBEAT` and those details as `last_heartbeat_details`
+     (`tests/activity_standalone_test.go:5835-5893 @ v1.32.0`).
+   - Example: attempt 1 fails with an application failure; attempt 2 heartbeats, then
+     hits its heartbeat timeout, and a retry fits → describe with
+     `include_last_failure` returns a `HEARTBEAT` timeout failure with no heartbeat
+     details and no cause, and the activity has no outcome.
+5. WHEN that timeout leaves no retry because the next attempt cannot start before the
+   schedule-to-close deadline (retry state `RETRY_STATE_TIMEOUT`), THE outcome failure
+   SHALL instead be a `SCHEDULE_TO_CLOSE` timeout failure with the message "Not enough
+   time to schedule next retry before activity ScheduleToClose timeout, giving up
+   retrying", the last heartbeat's details and the same cause; the attempt's failure
+   stays as criterion 4 says (`statemachine.go:435-447`; `common/util.go:97 @
+   v1.32.0`).
+   - Example: `schedule_to_close_timeout = 10s`, `heartbeat_timeout = 1s`, retry
+     initial interval 30s and maximum attempts 2; a worker takes the task and never
+     heartbeats → poll's outcome failure has timeout type `SCHEDULE_TO_CLOSE` and that
+     message, and describe with `include_last_failure` returns a `HEARTBEAT` timeout
+     failure (`tests/activity_standalone_test.go:5788-5833 @ v1.32.0`).
+6. WHEN a schedule-to-start or schedule-to-close timeout closes the activity, THE
+   outcome failure SHALL be a timeout failure of that type with the message "activity
+   ScheduleToStart timeout" or "activity ScheduleToClose timeout", carrying the last
+   heartbeat's details and the last attempt's failure as its cause, and the attempt's
+   failure SHALL stay as it was: describe's `last_failure` is the last attempt's
+   failure, or absent when no attempt failed (`statemachine.go:409-417`;
+   `activity.go:1325-1351, 1882-1884`; `common/util.go:95 @ v1.32.0`).
+7. WHEN a worker reports a failure that passes admission, THE standalone activity
+   SHALL decide whether the outer failure permits a retry by the rules below.
+   A permitted retry still needs time and attempts left in the policy
+   (`chasm/lib/activity/activity.go:626-643,1430-1441` and
+   `common/retrypolicy/retry_policy.go:21-63 @ v1.32.0`). The token RPC requires
+   application failure information for a supplied failure. The by-ID RPC accepts
+   other kinds (`service/frontend/workflow_handler.go:1847-1853,1924-1958,2028-2033
+   @ v1.32.0`).
+   - A missing failure permits a retry. With maximum attempts 3, an empty failure
+     response on attempt one schedules attempt two. With maximum attempts 1, both
+     the last failure and the outcome carry "activity task failed without failure
+     details" and the retry state is `MAXIMUM_ATTEMPTS_REACHED`
+     (`chasm/lib/activity/statemachine.go:250-267 @ v1.32.0`).
+   - A terminated or canceled failure ends retries. For example, either one ends
+     attempt one even with two attempts left.
+   - A start-to-close or heartbeat timeout permits a retry unless the policy lists
+     `TemporalTimeout:StartToClose` or `TemporalTimeout:Heartbeat` respectively.
+     For example, excluding only the latter still permits a start-to-close retry.
+     Every other timeout ends retries, including schedule-to-start,
+     schedule-to-close and an unspecified timeout.
+   - A server failure permits a retry unless marked `non_retryable`. For example,
+     an unmarked server failure on attempt one can schedule attempt two.
+   - An application failure permits a retry unless marked `non_retryable` or its
+     exact type is excluded. For example, excluding `Quota` stops `Quota` and
+     permits `quota`. A permitted `next_retry_delay` overrides the interval.
+   - All other failures permit a retry. For example, a message with no failure
+     information and an activity failure wrapping a cancellation both permit one.
+     Reset-workflow, child-workflow, Nexus operation and Nexus handler failures
+     also permit a retry.
+8. WHEN an attempt's failure is kept while the activity retries and its encoded size
+   exceeds 4 KiB, THE attempt's failure SHALL be a server failure with the message
+   "Failure exceeds size limit." and `non_retryable` false, whose cause is the
+   failure truncated to fit; the failure of an attempt that closes the activity SHALL
+   be kept whole (`chasm/lib/activity/activity.go:1374-1378, 1396-1410`;
+   `common/dynamicconfig/constants.go:457-459`; `common/util.go:101 @ v1.32.0`).
+   - Example: attempt 1 fails with a 5 KiB application failure and a retry follows →
+     describe with `include_last_failure` returns that server failure, with the
+     truncated application failure as its cause.
+9. WHEN a caller describes a standalone execution, THE response SHALL report the
+   execution's approximate persisted size in `info.state_size_bytes`, including
+   after close (`chasm/lib/activity/activity.go:1820-1824,1870-1874`,
+   `chasm/context.go:192-196` and
+   `service/history/workflow/mutable_state_impl.go:2542-2548 @ v1.32.0`).
+   - Example: a scheduled execution and its completed execution each report a
+     positive size without requesting input or outcome.
+10. WHEN a heartbeat is accepted, THE activity SHALL increment
+    `info.total_heartbeat_count` once across all attempts, even with no details or
+    heartbeat timeout. A failed response carrying `last_heartbeat_details` also
+    counts once. Describe SHALL return the total independently of the details flag
+    (`chasm/lib/activity/activity.go:629-635,1714-1736,1853-1854 @ v1.32.0`).
+    - Example: a heartbeat on attempt one, details with its failure and a heartbeat
+      by ID on attempt two give a count of three.
+11. WHEN a worker polls a standalone attempt, THE `PollActivityTaskQueue` response
+    SHALL include the activity's effective `retry_policy`, including defaults
+    (`chasm/lib/activity/frontend.go:379-381,391-398,446`,
+    `chasm/lib/activity/validator.go:108-110,138-148`,
+    `common/retrypolicy/retry_policy.go:76-100`,
+    `chasm/lib/activity/activity.go:213,331-338`,
+    `service/matching/matching_engine.go:3438-3442` and
+    `service/frontend/workflow_handler.go:1426-1429 @ v1.32.0`).
+    - Example: with no policy on start, poll returns a one-second initial interval,
+      a coefficient of 2, a 100-second maximum interval and maximum attempts 0
+      (`common/dynamicconfig/constants.go:2655-2658 @ v1.32.0`).
 
 ### Requirement 16: Standalone start task-queue checks
 
@@ -737,3 +887,126 @@ v1.32.0`). Every refusal is `INVALID_ARGUMENT`, and no activity is created.
    `StartWorkflowExecution` makes on its task queue, because `1.32.0` judges both with
    `NormalizeAndValidateUserDefined` and no parent queue
    (`service/frontend/workflow_handler.go:645 @ v1.32.0`).
+
+### Requirement 17: Links on a standalone activity
+
+**User Story:** As a caller, I want the link to the execution I started or reused
+and the links contributed by each request, so I can trace related work.
+
+#### Acceptance Criteria
+
+1. WHEN a start succeeds, THE response SHALL include a `Link.Activity` with the
+   request namespace, the activity id and the returned run id
+   (`chasm/lib/activity/handler.go:166-178 @ v1.32.0`).
+   - Example: starting `ship` in `orders` with `USE_EXISTING` returns the existing
+     run's link even when `started` is false.
+2. WHEN a start supplies links, THE server SHALL validate the request count, encoded
+   size per link and variant fields after callbacks and before conflict options.
+   A new execution SHALL keep the accepted links under the request id. Describe
+   SHALL return all attached links in `info.links`
+   (`chasm/lib/activity/frontend.go:417-432`, `chasm/lib/activity/link_validator.go:33-35`,
+   `common/links/validator.go:14-65`, `chasm/lib/activity/handler.go:96-102` and
+   `chasm/lib/activity/activity.go:1853 @ v1.32.0`).
+   - Example: two valid workflow event links appear on describe. An activity link
+     without a run id gives `INVALID_ARGUMENT` "activity link must not have an empty run ID field".
+3. WHEN a start uses an existing run, THE server SHALL add its links only with
+   `on_conflict_options.attach_links`. It SHALL keep each request's full list,
+   including duplicates, once per request id. A repeat of an attached request
+   succeeds even after close. A new attachment after close gives
+   `FAILED_PRECONDITION` "cannot attach links to a closed activity"
+   (`chasm/lib/activity/handler.go:133-164`, `chasm/lib/activity/activity.go:498-522`,
+   `chasm/context.go:163-169,272-275` and `chasm/tree.go:1478-1515 @ v1.32.0`).
+   - Example: one request adds `[L]` and another attaches `[L, L]`. Describe returns
+     three copies even if the second request is repeated. Order across requests
+     is unspecified.
+4. WHEN creation or attachment would exceed the execution's link limit, THE server
+   SHALL refuse it with `FAILED_PRECONDITION` and leave the execution unchanged.
+   The default is 2,000 links, counting duplicates
+   (`chasm/lib/activity/config.go:91-96`, `common/dynamicconfig/constants.go:1115-1119`,
+   `chasm/lib/activity/activity.go:516-522` and
+   `chasm/lib/activity/link_validator.go:39-49 @ v1.32.0`).
+   - Example: with `chasm.maxLinksPerComponent = 2`, creating an activity with
+     three links returns "cannot attach more than 2 links to an activity (0 links already attached)".
+
+### Requirement 18: Standalone worker replies by ID and cancellation
+
+**User Story:** As a worker, I want a reply addressed by activity id to apply to the
+current attempt and a stale worker token to remain fenced.
+
+#### Acceptance Criteria
+
+1. WHEN a worker completes, fails, cancels or heartbeats a standalone activity by
+   ID, THE server SHALL use attempt zero to address the current attempt. It SHALL
+   still check the component namespace and any applicable stamp. A numbered worker
+   token must match the current attempt
+   (`service/frontend/workflow_handler.go:1549,1747,1958,2162` and
+   `chasm/lib/activity/activity.go:76,2040-2076 @ v1.32.0`).
+   - Example: after attempt two starts, heartbeat by ID succeeds. A heartbeat with
+     the attempt-one token gets `NOT_FOUND`.
+2. WHEN a standalone activity is scheduled and no worker has started it, THE server
+   SHALL accept completion by ID, record the start and completion at the time of
+   completion and return the supplied result. A failure, cancellation or heartbeat
+   by ID requires an attempt in progress and otherwise gives `NOT_FOUND`
+   "activity task not found" (`chasm/lib/activity/activity.go:153-163,586-605,617-619,670-672,1714-1717,2046-2051`
+   and `chasm/lib/activity/statemachine.go:192-225 @ v1.32.0`).
+   - Example: complete by ID with result `ready` before the first pickup. Poll
+     returns `ready` and the worker cannot pick up the closed execution.
+3. WHEN a worker reports cancellation for a started attempt without a cancellation
+   request, THE server SHALL answer `INVALID_ARGUMENT` "unable to mark activity as
+   canceled without activity being request canceled first" by token and by ID
+   (`chasm/lib/activity/activity.go:666-675`,
+   `chasm/lib/activity/statemachine.go:355-359` and
+   `service/history/consts/const.go:49 @ v1.32.0`).
+   - Example: a worker polls and immediately reports cancellation. The attempt
+     remains started and can still complete.
+
+### Requirement 19: Standalone activity metrics
+
+**User Story:** As an operator, I want standalone activity counters and latencies
+to describe the attempts workers actually run.
+
+#### Acceptance Criteria
+
+1. WHEN an attempt starts, THE server SHALL record one `task_schedule_to_start_latency`
+   sample from that attempt's dispatch time. Its history tags include the namespace,
+   `RecordActivityTaskStarted` operation, activity task type, `__normal__` partition
+   and task queue name. With task queue breakdown disabled the queue is `__omitted__`
+   (`chasm/lib/activity/activity.go:291-317,362-380`, `common/metrics/metric_defs.go:377,937`,
+   `common/metrics/task_queues.go:7-39,64-79`, `common/tqid/task_queue_id.go:406-410`
+   and `common/dynamicconfig/constants.go:1361-1364 @ v1.32.0`).
+   - Example: an initial pickup and a retry give two samples. Neither start delay
+     nor backoff counts as queue wait.
+2. WHEN the activity accepts a heartbeat or receives heartbeat details with a
+   failure, THE server SHALL increment `activity_heartbeat_count` under
+   `RecordActivityTaskHeartbeat` with `has_details` set from the encoded size.
+   A positive size also increments `activity_payload_size` by that many bytes
+   (`chasm/lib/activity/activity.go:629-635,1714-1736,2080-2082,2123-2138` and
+   `common/metrics/metric_defs.go:340,977-978 @ v1.32.0`).
+   - Example: a heartbeat with no details adds one with `has_details=false`
+     and no payload bytes.
+3. WHEN an activity times out, THE server SHALL increment `activity_task_timeout`
+   with the fired `timeout_type`. Only a terminal timeout also increments
+   `activity_timeout` and records schedule-to-close latency
+   (`chasm/lib/activity/activity_tasks.go:205-220,293-302`,
+   `chasm/lib/activity/statemachine.go:402-409,435-449`,
+   `chasm/lib/activity/activity.go:2107-2110,2211-2220` and
+   `common/metrics/metric_defs.go:971,976 @ v1.32.0`).
+   - Example: a start-to-close timeout followed by a retry and a second such
+     timeout that closes the execution give two task timeouts and one terminal
+     timeout tagged `StartToClose`.
+4. WHEN a standalone activity is terminated, THE server SHALL increment
+   `activity_terminate` once without a completion latency sample. Termination and
+   timeout metrics carry the activity tags, including the namespace, activity type,
+   workflow type `__temporal_standalone_activity__` and unspecified versioning behavior
+   (`chasm/lib/activity/activity.go:71,711-719,2085-2104,2182-2188`,
+   `chasm/lib/activity/statemachine.go:315`, `common/metrics/activity.go:9-29` and
+   `common/metrics/metric_defs.go:351,970 @ v1.32.0`).
+   - Example: terminating a started `ship` activity records one termination under
+     `ActivityTerminated` for activity type `ship`.
+5. WHEN the conformance fork captures these metrics, THE metrics bridge SHALL
+   map Tokeira's counters and timer samples to the names and tags above, preserving
+   counter values and timer sample counts
+   (`tests/activity_metrics_parity_test.go:72-95,313-320 @ v1.32.0`).
+   The fork change is separate from server emission.
+   - Example: two real pickups appear as two samples in the capture for
+     `TestActivityParityTestSuite/TestScheduleToStartMetric`.

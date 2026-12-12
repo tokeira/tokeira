@@ -56,6 +56,8 @@ use crate::{
 pub struct ActivityDispatchExecutor {
     engine: Weak<ChasmEngine>,
     queue: Arc<ActivityDispatchQueue>,
+    #[cfg(test)]
+    component_reads: std::sync::atomic::AtomicUsize,
 }
 
 /// Delivers task type 6 through either Nexus or an Internal return address. Both
@@ -229,13 +231,13 @@ fn activity_completion(state: &ActivityState) -> anyhow::Result<NexusCompletion>
         state.status().is_terminal(),
         "activity callback has no terminal outcome"
     );
-    let mut failure = if state.failure_payload.is_empty() {
+    let mut failure = if state.outcome_failure().is_empty() {
         Failure {
             message: state.failure.clone(),
             ..Default::default()
         }
     } else {
-        Failure::decode(state.failure_payload.as_slice())?
+        Failure::decode(state.outcome_failure())?
     };
     let canceled = state.status() == ActivityStatus::Canceled;
     if canceled && failure.failure_info.is_none() {
@@ -347,7 +349,12 @@ impl SideEffectExecutor for DeliverCallbackExecutor {
 impl ActivityDispatchExecutor {
     /// Bind matching to an engine without keeping that engine alive.
     pub fn new(engine: Weak<ChasmEngine>, queue: Arc<ActivityDispatchQueue>) -> Self {
-        Self { engine, queue }
+        Self {
+            engine,
+            queue,
+            #[cfg(test)]
+            component_reads: Default::default(),
+        }
     }
 
     /// Matching queue shared with the activity bridge.
@@ -368,6 +375,15 @@ impl SideEffectExecutor for ActivityDispatchExecutor {
             return Ok(());
         };
         let dispatch = DispatchTask::decode(&task.payload)?;
+        // Periodic rebuild revisits delayed attempts until pickup. A known
+        // stamp already has its version target, and forget releases the stamp
+        // when the execution closes or disappears.
+        if self.queue.contains_attempt(key, dispatch.stamp) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        self.component_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let snapshot = match engine.read_component(key).await {
             Ok(snapshot) => snapshot,
             Err(ChasmError::ExecutionNotFound) => {
@@ -620,6 +636,7 @@ impl SideEffectExecutor for StartActivityExecutor {
                 self.max_id_length,
                 None,
                 StartActivity {
+                    start_delay_nanos: None,
                     namespace_id: key.namespace_id.clone(),
                     activity_id: request.activity_id,
                     run_id: self.identities.next_uuid().to_string(),

@@ -1,0 +1,5 @@
+kind: fixed
+body: Tokeira returns "Task token not set on request." for a worker reply with an empty task token and "Error deserializing task token." for one with an unreadable token.
+time: 2026-12-12T20:51:21+00:00
+custom:
+    Slice: 1d3a50f8-ad9e-4737-a7b9-4da3e280a169

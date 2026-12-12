@@ -5693,8 +5693,8 @@ fn normalize_activity_command(
         return Err(Reject::InvalidCommandAttributes {
             cause: WorkflowTaskFailedCause::BadScheduleActivityAttributes,
             message: Some(format!(
-                "a valid StartToClose or ScheduleToCloseTimeout is not set on \
-                 ScheduleActivityTaskCommand. ActivityId={activity_id} \
+                // Embedded and standalone activities share this error (chasm/lib/activity/validator.go:192-196 @ v1.32.0).
+                "a valid StartToCloseTimeout or ScheduleToCloseTimeout must be set on the activity. ActivityId={activity_id} \
                  ActivityType={activity_type}"
             )),
         });

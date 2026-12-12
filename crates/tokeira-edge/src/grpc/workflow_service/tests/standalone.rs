@@ -1,7 +1,8 @@
-//! Fixed-clock standalone wire replay, recorded before extension executors land.
+//! Standalone wire contracts under a fixed CHASM clock, including delayed pickup and retry.
 
 mod shared_poll;
 mod staged;
+mod timeouts;
 
 use super::*;
 use crate::{
@@ -15,9 +16,16 @@ use std::{
 };
 use tokeira_chasm::{BusinessIdPolicy, DeploymentVersionTarget, ExecutionKey, Library, Registry};
 use tokeira_chasm_activity::{ActivityConfig, ActivityExecution, ActivityLibrary, ActivityState};
+use tokeira_projection::{InMemoryVisibilityStore, VisibilityQueryService, VisibilitySink};
+use tokeira_proto::{
+    common::Payload,
+    enums::{RetryState, TaskQueueKind},
+    public::temporal::api::sdk::v1::UserMetadata,
+    taskqueue::TaskQueue,
+};
 use tokeira_runtime::chasm::{
     ChasmEngine, ChasmTimerSweeper, CollectingVisibilitySink, DispatchMultiplexer, Engine,
-    TypedEngine,
+    OutboxRebuildScanner, ProjectionVisibilitySink, TypedEngine,
 };
 use tokeira_storage::{InMemoryChasmNodeStore, WorkerTaskProvenanceStore};
 
@@ -36,10 +44,7 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        Self::with_config(ActivityConfig {
-            enable_standalone: true,
-            ..Default::default()
-        })
+        Self::with_config(ActivityConfig::default())
     }
 
     fn with_config(config: ActivityConfig) -> Self {
@@ -136,6 +141,7 @@ impl Harness {
 
     fn start_request(&self, id: &str, run: &str) -> StartActivity {
         StartActivity {
+            start_delay_nanos: None,
             callbacks: Vec::new(),
             version_target: None,
             namespace_id: self.namespace.clone(),
@@ -289,11 +295,10 @@ impl Trace {
     }
 }
 
-// Feature: chasm-extension-archetypes, Property 17: gate-off invariance
 // Fixed bridge ids keep the lifecycle exact; only fresh wire starts normalize the
 // server-minted run UUID, including its occurrence inside the describe token.
 #[tokio::test]
-async fn standalone_activity_v1_31_0_golden() {
+async fn standalone_activity_v1_32_0_golden() {
     let h = Harness::new();
     let mut trace = Trace::default();
     let completed = "00000000-0000-4000-8000-000000000001";
@@ -321,8 +326,9 @@ async fn standalone_activity_v1_31_0_golden() {
         let label = if callbacks.is_empty() {
             "wire-start/plain"
         } else {
-            "wire-start/ignored-callbacks"
+            "wire-start/rejected-callbacks"
         };
+        let refused = !callbacks.is_empty();
         let response = h
             .grpc
             .start_activity_execution(Request::new(
@@ -345,9 +351,12 @@ async fn standalone_activity_v1_31_0_golden() {
                     ..Default::default()
                 },
             ))
-            .await
-            .unwrap()
-            .into_inner();
+            .await;
+        if refused {
+            trace.error(label, response.unwrap_err());
+            continue;
+        }
+        let response = response.unwrap().into_inner();
         trace.record(label, &response);
         h.describe("complete", completed, &mut trace, label).await;
     }
@@ -576,7 +585,7 @@ async fn standalone_activity_v1_31_0_golden() {
     for (label, callbacks) in [
         ("fresh/plain", Vec::new()),
         (
-            "fresh/ignored-callbacks",
+            "fresh/rejected-callbacks",
             vec![tokeira_proto::common::Callback {
                 variant: Some(tokeira_proto::common::callback::Variant::Internal(
                     tokeira_proto::common::callback::Internal { data: vec![1, 2] },
@@ -586,6 +595,7 @@ async fn standalone_activity_v1_31_0_golden() {
         ),
     ] {
         let fresh = Harness::new();
+        let refused = !callbacks.is_empty();
         let response = fresh
             .grpc
             .start_activity_execution(Request::new(
@@ -608,9 +618,12 @@ async fn standalone_activity_v1_31_0_golden() {
                     ..Default::default()
                 },
             ))
-            .await
-            .unwrap()
-            .into_inner();
+            .await;
+        if refused {
+            trace.error(label, response.unwrap_err());
+            continue;
+        }
+        let response = response.unwrap().into_inner();
         assert!(response.started);
         trace.record_normalized(label, &response, &response.run_id);
         let description = fresh
@@ -633,7 +646,7 @@ async fn standalone_activity_v1_31_0_golden() {
 
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/standalone_activity_v1_31_0.golden"
+        "/tests/fixtures/standalone_activity_v1_32_0.golden"
     );
     if std::env::var_os("UPDATE_CHASM_GOLDEN").is_some() {
         std::fs::write(path, &trace.0).unwrap();
@@ -642,7 +655,7 @@ async fn standalone_activity_v1_31_0_golden() {
             trace.0,
             include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/standalone_activity_v1_31_0.golden"
+                "/tests/fixtures/standalone_activity_v1_32_0.golden"
             ))
         );
     }
@@ -731,23 +744,22 @@ fn generated_callbacks(
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
-    // Feature: chasm-extension-archetypes, Property 17: gate-off invariance
-    // Fresh wire starts ignore callback bytes in persisted state and every describe field.
+    // Nonempty callback lists are refused before any activity is created.
     #[test]
-    fn gate_off_generated_starts_ignore_callbacks(specs in prop::collection::vec(("[a-z]{1,12}", "[A-Za-z0-9]{0,15}"), 0..6), internal in any::<bool>(), input in prop::collection::vec(any::<u8>(), 0..24)) {
+    fn disabled_callbacks_refuse_starts(specs in prop::collection::vec(("[a-z]{1,12}", "[A-Za-z0-9]{0,15}"), 0..6), internal in any::<bool>()) {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let callbacks = generated_callbacks(&specs, internal);
-            let mut states = Vec::new(); let mut descriptions = Vec::new();
-            for callbacks in [Vec::new(), callbacks] {
-                let h = Harness::new();
-                let started = h.grpc.start_activity_execution(Request::new(wire_start(callbacks, input.clone()))).await.unwrap().into_inner();
-                prop_assert!(started.started);
-                let key = ExecutionKey::new(&h.namespace, "generated", &started.run_id);
-                states.push(h.engine.read_component(&key).await.unwrap().data.unwrap());
-                let description = wire_description(&h, &started.run_id).await;
-                let mut trace = Trace::default(); trace.record_normalized("describe/generated", &description, &started.run_id); descriptions.push(trace.0);
+            let h = Harness::new();
+            let result = h.grpc.start_activity_execution(Request::new(wire_start(callbacks, vec![]))).await;
+            if specs.is_empty() && !internal {
+                prop_assert!(result.unwrap().into_inner().started);
+            } else {
+                let error = result.unwrap_err();
+                prop_assert_eq!(error.code(), tonic::Code::InvalidArgument);
+                prop_assert_eq!(error.message(), "completion callbacks are not enabled for this namespace");
+                prop_assert!(h.bridge.current_run(&h.namespace, "generated").await.unwrap().is_none());
             }
-            prop_assert_eq!(&states[0], &states[1]); prop_assert_eq!(&descriptions[0], &descriptions[1]); Ok(())
+            Ok(())
         })?;
     }
 
@@ -797,7 +809,11 @@ async fn atomic_wire_start_reports_one_transition_and_advances_on_updates() {
             ..Default::default()
         });
         let request = wire_start(
-            generated_callbacks(&[("path".into(), "value".into())], false),
+            if callbacks {
+                generated_callbacks(&[("path".into(), "value".into())], false)
+            } else {
+                vec![]
+            },
             vec![],
         );
         let started = h
@@ -1672,8 +1688,985 @@ async fn standalone_failed_responses_check_the_failure_kind_only_by_token() {
         ))
         .await
         .expect("the call by ID accepts any kind of failure");
+    let description = h
+        .bridge
+        .describe(ExecutionKey::new(&h.namespace, "kind-check", run))
+        .await
+        .unwrap();
+    assert_eq!(description.status, ActivityStatus::Scheduled);
+    assert_eq!(description.attempt, 2);
+    assert_eq!(description.failure, "no kind");
+}
+
+async fn assert_start_error(
+    request: workflowservice::StartActivityExecutionRequest,
+    expected: &str,
+) {
+    let h = Harness::new();
+    let id = request.activity_id.clone();
+    let error = h
+        .grpc
+        .start_activity_execution(Request::new(request))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error.message(), expected);
+    if !id.is_empty() {
+        assert!(
+            h.bridge
+                .current_run(&h.namespace, &id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+fn queued_start(name: &str) -> workflowservice::StartActivityExecutionRequest {
+    let mut request = wire_start(vec![], vec![]);
+    request.task_queue.as_mut().unwrap().name = name.to_owned();
+    request
+}
+
+#[tokio::test]
+async fn standalone_start_requires_a_queue() {
+    let mut request = queued_start("");
+    request.task_queue = None;
+    assert_start_error(request, "taskQueue is not set").await;
+}
+
+#[tokio::test]
+async fn standalone_start_requires_a_queue_name() {
+    assert_start_error(queued_start(""), "missing task queue name").await;
+}
+
+#[tokio::test]
+async fn standalone_start_preserves_spaces() {
+    let h = Harness::new();
+    let run = h
+        .grpc
+        .start_activity_execution(Request::new(queued_start("  ")))
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(
-        standalone_failure(&h, "kind-check", run).await.message,
-        "no kind"
+        wire_description(&h, &run.run_id)
+            .await
+            .info
+            .unwrap()
+            .task_queue,
+        "  "
     );
+}
+
+#[tokio::test]
+async fn standalone_start_counts_queue_bytes() {
+    assert_start_error(
+        queued_start(&format!("{}a", "é".repeat(500))),
+        "taskQueue length exceeds limit",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn standalone_start_rejects_partition_prefix() {
+    assert_start_error(
+        queued_start("/_sys/orders"),
+        "task queue name cannot start with reserved prefix /_sys/",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn standalone_start_checks_sticky_normal_name() {
+    let mut request = queued_start("orders");
+    let queue = request.task_queue.as_mut().unwrap();
+    queue.kind = TaskQueueKind::Sticky as i32;
+    queue.normal_name = "x".repeat(1001);
+    assert_start_error(request, "taskQueue length exceeds limit").await;
+}
+
+#[tokio::test]
+async fn standalone_start_checks_length_before_reserved_queue() {
+    assert_start_error(
+        queued_start(&format!("temporal-sys-per-ns-{}", "x".repeat(990))),
+        "taskQueue length exceeds limit",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn standalone_start_checks_queue_before_request_id() {
+    let mut request = queued_start("");
+    request.request_id = "x".repeat(1001);
+    assert_start_error(request, "missing task queue name").await;
+}
+
+#[tokio::test]
+async fn standalone_start_checks_queue_before_activity_id() {
+    let mut request = queued_start("");
+    request.activity_id.clear();
+    assert_start_error(request, "missing task queue name").await;
+}
+
+#[tokio::test]
+async fn standalone_start_checks_queue_before_input() {
+    let mut request = queued_start("");
+    request.input = Some(oversized_payloads());
+    assert_start_error(request, "missing task queue name").await;
+}
+
+#[tokio::test]
+async fn standalone_start_checks_options_before_request_metadata() {
+    let mut request = queued_start("orders");
+    request.request_id = "x".repeat(1001);
+    request.start_to_close_timeout = None;
+    assert_start_error(request.clone(), "a valid StartToCloseTimeout or ScheduleToCloseTimeout must be set on the activity. ActivityId=generated ActivityType=Generated").await;
+    request.priority = Some(tokeira_proto::common::Priority {
+        priority_key: -1,
+        ..Default::default()
+    });
+    assert_start_error(
+        request.clone(),
+        "invalid priorities: priority key can't be negative",
+    )
+    .await;
+    request.retry_policy = Some(tokeira_proto::common::RetryPolicy {
+        maximum_attempts: -1,
+        ..Default::default()
+    });
+    assert_start_error(
+        request.clone(),
+        "MaximumAttempts cannot be negative on retry policy.",
+    )
+    .await;
+    request.activity_type = None;
+    assert_start_error(request, "activityType is not set").await;
+}
+
+#[tokio::test]
+async fn standalone_start_checks_encoded_metadata_between_input_and_search_attributes() {
+    let payload = |size| {
+        let mut value = Payload {
+            data: vec![1; size],
+            ..Default::default()
+        };
+        value.data.truncate(size - (value.encoded_len() - size));
+        assert_eq!(value.encoded_len(), size);
+        value
+    };
+    let mut request = queued_start("orders");
+    request.user_metadata = Some(UserMetadata {
+        summary: Some(payload(400)),
+        details: Some(payload(20_000)),
+    });
+    assert!(
+        Harness::new()
+            .grpc
+            .start_activity_execution(Request::new(request.clone()))
+            .await
+            .unwrap()
+            .into_inner()
+            .started
+    );
+    request.user_metadata.as_mut().unwrap().details = Some(payload(20_001));
+    request.completion_callbacks = vec![Default::default()];
+    request.search_attributes = Some(keyword_attributes(&[("unknown", 3)]));
+    assert_start_error(
+        request.clone(),
+        "user_metadata.details exceeds size limit. Length=20001 Limit=20000",
+    )
+    .await;
+    request.user_metadata.as_mut().unwrap().summary = Some(payload(401));
+    assert_start_error(
+        request.clone(),
+        "user_metadata.summary exceeds size limit. Length=401 Limit=400",
+    )
+    .await;
+    request.input = Some(oversized_payloads());
+    assert_start_error(request, "input exceeds length limit").await;
+}
+
+#[tokio::test]
+async fn standalone_switch_precedes_delay_and_queue() {
+    let h = Harness::with_config(ActivityConfig {
+        enable_standalone: false,
+        ..Default::default()
+    });
+    let mut request = queued_start("");
+    request.start_delay = Some(prost_types::Duration {
+        seconds: -1,
+        nanos: 0,
+    });
+    let error = h
+        .grpc
+        .start_activity_execution(Request::new(request))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unimplemented);
+    assert_eq!(error.message(), "Standalone activity is disabled");
+}
+
+fn queue_name() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just(String::new()),
+        Just("  ".to_owned()),
+        Just("temporal-sys-worker-controller-per-ns-tq".to_owned()),
+        (
+            prop::sample::select(vec!["", "/_sys/", "temporal-sys-per-ns-"]),
+            prop_oneof![0usize..=1100, 999usize..=1001]
+        )
+            .prop_map(|(prefix, len)| format!(
+                "{prefix}{}",
+                "x".repeat(len.saturating_sub(prefix.len()))
+            )),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    // Feature: v132-standalone-activities, Property 15: standalone task-queue check order
+    // The first wire fault wins and only a valid request can create an execution.
+    #[test]
+    fn standalone_task_queue_check_order(
+        queue in prop::option::weighted(0.9, (queue_name(), any::<bool>(), queue_name())),
+        long_request in any::<bool>(), bad_id in 0u8..4, big_input in any::<bool>(),
+    ) {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let mut request = queued_start("orders");
+            request.task_queue = queue.map(|(name, sticky, normal_name)| TaskQueue {
+                name, normal_name,
+                kind: if sticky { TaskQueueKind::Sticky } else { TaskQueueKind::Normal } as i32,
+            });
+            if long_request { request.request_id = "x".repeat(1001); }
+            if bad_id == 1 { request.activity_id.clear(); }
+            if bad_id == 2 { request.activity_id = "x".repeat(1001); }
+            if big_input { request.input = Some(oversized_payloads()); }
+            let expected = match &request.task_queue {
+                None => "taskQueue is not set",
+                Some(q) if q.name.is_empty() => "missing task queue name",
+                Some(q) if q.name.len() > 1000 => "taskQueue length exceeds limit",
+                Some(q) if q.name.starts_with("/_sys/") => "task queue name cannot start with reserved prefix /_sys/",
+                Some(q) if q.kind == TaskQueueKind::Sticky as i32 && q.normal_name.len() > 1000 => "taskQueue length exceeds limit",
+                Some(q) if q.name.starts_with("temporal-sys-per-ns-") || q.name == "temporal-sys-worker-controller-per-ns-tq" =>
+                    &format!("cannot use internal per-namespace task queue:{}", q.name),
+                _ if bad_id == 1 => "activityId is not set",
+                _ if bad_id == 2 => "activityId exceeds length limit. Length=1001 Limit=1000",
+                _ if long_request => "request ID exceeds length limit. Length=1001 Limit=1000",
+                _ if big_input => "input exceeds length limit",
+                _ => "",
+            };
+            if expected.is_empty() {
+                assert!(Harness::new().grpc.start_activity_execution(Request::new(request)).await.unwrap().into_inner().started);
+            } else {
+                assert_start_error(request, expected).await;
+            }
+        });
+    }
+
+    // Feature: v132-standalone-activities, Property 2: start-delay admission
+    // Sign disagreement precedes negativity, and either precedes even a missing queue.
+    #[test]
+    fn standalone_start_delay_admission(
+        seconds in prop_oneof![any::<i64>(), -1i64..=1, 3_153_599_999i64..=3_153_600_001],
+        nanos in prop_oneof![any::<i32>(), -1i32..=1],
+    ) {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let mut request = queued_start("orders");
+            request.start_delay = Some(prost_types::Duration { seconds, nanos });
+            if seconds < 0 || nanos < 0 {
+                request.task_queue = None;
+                let expected = if seconds.signum() * i64::from(nanos.signum()) == -1 {
+                    "invalid StartDelay: duration has seconds and nanos with different signs"
+                } else { "invalid StartDelay: negative duration" };
+                assert_start_error(request, expected).await;
+            } else {
+                let h = Harness::new();
+                let run = h.grpc.start_activity_execution(Request::new(request)).await.unwrap().into_inner();
+                let info = wire_description(&h, &run.run_id).await.info.unwrap();
+                let delay = info.start_delay.unwrap();
+                let expected = (i128::from(seconds) * i128::from(SEC) + i128::from(nanos)).min(3_153_600_000_000_000_000);
+                assert_eq!(i128::from(delay.seconds) * i128::from(SEC) + i128::from(delay.nanos), expected);
+            }
+        });
+    }
+
+    // Feature: v132-standalone-activities, Property 13: describe returns what was asked for
+    // Neither flag discloses the other payload, regardless of outcome inclusion.
+    #[test]
+    fn standalone_describe_opt_ins(
+        details in prop::collection::vec(any::<u8>(), 1..100), message in "[a-z]{1,30}",
+        heartbeat in any::<bool>(), failure in any::<bool>(), outcome in any::<bool>(),
+    ) {
+        let details = payloads(&details);
+        let last = tokeira_proto::failure::Failure { message, ..Default::default() };
+        let response = chasm_describe_response(&workflowservice::DescribeActivityExecutionRequest {
+            include_heartbeat_details: heartbeat, include_last_failure: failure, include_outcome: outcome,
+            ..Default::default()
+        }, "run".into(), 0, crate::chasm_activity::ActivityDescription {
+            status: ActivityStatus::Failed, failure_payload: last.encode_to_vec(),
+            heartbeat_details: details.encode_to_vec(), ..Default::default()
+        }, vec![], false);
+        let info = response.info.unwrap();
+        prop_assert_eq!(info.heartbeat_details, heartbeat.then_some(details));
+        prop_assert_eq!(info.last_failure, failure.then_some(last));
+        prop_assert_eq!(response.outcome.is_some(), outcome);
+    }
+}
+
+#[tokio::test]
+async fn standalone_disabled_refuses_visibility_queries() {
+    let h = Harness::with_config(ActivityConfig {
+        enable_standalone: false,
+        ..Default::default()
+    });
+    for error in [
+        h.grpc
+            .list_activity_executions(Request::new(
+                workflowservice::ListActivityExecutionsRequest {
+                    namespace: "default".into(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap_err(),
+        h.grpc
+            .count_activity_executions(Request::new(
+                workflowservice::CountActivityExecutionsRequest {
+                    namespace: "default".into(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap_err(),
+        h.grpc
+            .describe_activity_execution(Request::new(
+                workflowservice::DescribeActivityExecutionRequest {
+                    namespace: "default".into(),
+                    activity_id: "unknown".into(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(error.code(), tonic::Code::Unimplemented);
+        assert_eq!(error.message(), "Standalone activity is disabled");
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+    // Feature: v132-standalone-activities, Property 1: start-delay deadlines
+    // List, Describe and worker pickup agree on first dispatch down to the nanosecond.
+    #[test]
+    fn standalone_delayed_dispatch_and_visibility(delay in 1i64..60_000_000_000, close in 1i64..3600) {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let store = InMemoryVisibilityStore::default();
+            let h = Harness::with_runtime_store_sink(
+                ActivityConfig::default(), Arc::new(VisibilityQueryService::new(store.clone())),
+                Arc::new(PollNoneRuntime), Arc::new(InMemoryChasmNodeStore::new()),
+                Arc::new(ProjectionVisibilitySink::new(Arc::new(VisibilitySink::new(store)), 1)),
+            );
+            let mut request = queued_start(QUEUE);
+            let schedule = h.engine.now();
+            let first = schedule + delay;
+            request.start_delay = nanos_to_proto_duration(delay);
+            request.schedule_to_close_timeout = nanos_to_proto_duration(close * SEC);
+            let run = h.grpc.start_activity_execution(Request::new(request)).await.unwrap().into_inner();
+            let info = wire_description(&h, &run.run_id).await.info.unwrap();
+            assert_eq!(info.schedule_time, nanos_to_proto_timestamp(schedule));
+            assert_eq!(info.start_delay, nanos_to_proto_duration(delay));
+            assert_eq!(info.execution_time, nanos_to_proto_timestamp(first));
+            assert_eq!(info.expiration_time, nanos_to_proto_timestamp(first + close * SEC));
+            assert_eq!(info.next_attempt_schedule_time, info.execution_time);
+            let listed = h.grpc.list_activity_executions(Request::new(workflowservice::ListActivityExecutionsRequest {
+                namespace: "default".into(), query: "ExecutionTime > '1970-01-01T00:16:40Z'".into(),
+                page_size: 10, ..Default::default()
+            })).await.unwrap().into_inner();
+            assert_eq!(listed.executions.len(), 1);
+            assert_eq!(listed.executions[0].execution_time, info.execution_time);
+            h.advance(delay - 1);
+            assert!(h.bridge.poll_activity_task(QUEUE, "worker", None).await.unwrap().is_none());
+            h.advance(1);
+            assert!(wire_description(&h, &run.run_id).await.info.unwrap().next_attempt_schedule_time.is_none());
+            let task = h.bridge.poll_activity_task(QUEUE, "worker", None).await.unwrap().unwrap();
+            assert_eq!(task.attempt_scheduled_time_nanos, first);
+        });
+    }
+}
+
+#[tokio::test]
+async fn standalone_cancel_and_terminate_during_delay_prevent_pickup() {
+    for terminate in [true, false] {
+        let h = Harness::new();
+        let mut request = queued_start(QUEUE);
+        request.start_delay = nanos_to_proto_duration(SEC);
+        let run = h
+            .grpc
+            .start_activity_execution(Request::new(request))
+            .await
+            .unwrap()
+            .into_inner();
+        let key = ExecutionKey::new(&h.namespace, "generated", run.run_id);
+        let expected = if terminate {
+            h.bridge
+                .terminate(
+                    key.clone(),
+                    "stop".into(),
+                    "request".into(),
+                    "operator".into(),
+                )
+                .await
+                .unwrap();
+            ActivityStatus::Terminated
+        } else {
+            h.bridge
+                .request_cancel(
+                    key.clone(),
+                    "operator".into(),
+                    "request".into(),
+                    "stop".into(),
+                )
+                .await
+                .unwrap();
+            ActivityStatus::Canceled
+        };
+        h.advance(SEC);
+        assert_eq!(h.bridge.describe(key).await.unwrap().status, expected);
+        assert!(
+            h.bridge
+                .poll_activity_task(QUEUE, "worker", None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn standalone_pickup_replaces_sdk_and_preserves_closing_retry_state() {
+    let h = Harness::new();
+    let mut request = queued_start(QUEUE);
+    request.retry_policy = Some(tokeira_proto::common::RetryPolicy {
+        maximum_attempts: 2,
+        ..Default::default()
+    });
+    let run = h
+        .grpc
+        .start_activity_execution(Request::new(request))
+        .await
+        .unwrap()
+        .into_inner();
+    let failure = tokeira_proto::failure::Failure {
+        message: "failed".into(),
+        failure_info: Some(
+            tokeira_proto::failure::failure::FailureInfo::ApplicationFailureInfo(Default::default()),
+        ),
+        ..Default::default()
+    };
+    for attempt in 1..=2 {
+        let mut poll = with_grpc_timeout(
+            workflowservice::PollActivityTaskQueueRequest {
+                namespace: "default".into(),
+                identity: "worker".into(),
+                task_queue: queued_start(QUEUE).task_queue,
+                ..Default::default()
+            },
+            "70S",
+        );
+        let (name, version) = if attempt == 1 {
+            poll.metadata_mut()
+                .insert("client-name", "temporal-go".parse().unwrap());
+            poll.metadata_mut()
+                .insert("client-version", "1.2.3".parse().unwrap());
+            ("temporal-go", "1.2.3")
+        } else {
+            ("", "")
+        };
+        let task = h
+            .grpc
+            .poll_activity_task_queue(poll)
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(task.attempt, attempt);
+        let info = wire_description(&h, &run.run_id).await.info.unwrap();
+        assert!(info.current_retry_interval.is_none());
+        assert_eq!(info.sdk_name, name);
+        assert_eq!(info.sdk_version, version);
+        h.grpc
+            .respond_activity_task_failed(Request::new(
+                workflowservice::RespondActivityTaskFailedRequest {
+                    namespace: "default".into(),
+                    identity: "worker".into(),
+                    task_token: task.task_token,
+                    failure: Some(failure.clone()),
+                    last_heartbeat_details: Some(payloads(b"progress")),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+        let info = h
+            .grpc
+            .describe_activity_execution(Request::new(
+                workflowservice::DescribeActivityExecutionRequest {
+                    namespace: "default".into(),
+                    activity_id: "generated".into(),
+                    run_id: run.run_id.clone(),
+                    include_last_failure: true,
+                    include_heartbeat_details: true,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .info
+            .unwrap();
+        assert_eq!(info.last_failure.as_ref(), Some(&failure));
+        assert_eq!(info.heartbeat_details, Some(payloads(b"progress")));
+        h.advance(SEC);
+    }
+    let described = wire_description(&h, &run.run_id).await;
+    assert_eq!(
+        described.outcome.as_ref().unwrap().retry_state,
+        RetryState::MaximumAttemptsReached as i32
+    );
+    let polled = h
+        .grpc
+        .poll_activity_execution(Request::new(
+            workflowservice::PollActivityExecutionRequest {
+                namespace: "default".into(),
+                activity_id: "generated".into(),
+                run_id: run.run_id,
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(polled.outcome, described.outcome);
+}
+
+#[tokio::test]
+async fn standalone_visibility_admission_precedes_disabled_switch() {
+    let h = Harness::with_config(ActivityConfig {
+        enable_standalone: false,
+        ..Default::default()
+    });
+    let denied = scoped_grpc(
+        &h,
+        &DeploymentVersionTarget {
+            deployment_name: "worker".into(),
+            build_id: "v1".into(),
+        },
+        Arc::new(tokeira_storage::InMemoryStore::default()),
+    );
+    for (service, namespace, code) in [
+        (&h.grpc, "unknown", tonic::Code::NotFound),
+        (&denied, "default", tonic::Code::PermissionDenied),
+    ] {
+        let list = service
+            .list_activity_executions(Request::new(
+                workflowservice::ListActivityExecutionsRequest {
+                    namespace: namespace.into(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap_err();
+        let count = service
+            .count_activity_executions(Request::new(
+                workflowservice::CountActivityExecutionsRequest {
+                    namespace: namespace.into(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(list.code(), code, "{list}");
+        assert_eq!(count.code(), code, "{count}");
+    }
+}
+
+#[tokio::test]
+async fn standalone_count_admits_and_checks_switch_before_query() {
+    for (enabled, namespace, code) in [
+        (false, "unknown", tonic::Code::NotFound),
+        (false, "default", tonic::Code::Unimplemented),
+        (true, "default", tonic::Code::InvalidArgument),
+    ] {
+        let h = Harness::with_visibility(
+            ActivityConfig {
+                enable_standalone: enabled,
+                ..Default::default()
+            },
+            Arc::new(VisibilityQueryService::new(
+                InMemoryVisibilityStore::default(),
+            )),
+        );
+        let error = h
+            .grpc
+            .count_activity_executions(Request::new(
+                workflowservice::CountActivityExecutionsRequest {
+                    namespace: namespace.into(),
+                    query: "GROUP BY ActivityType".into(),
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), code, "{error}");
+        if enabled {
+            assert_eq!(
+                error.message(),
+                "invalid query: operation is not supported: 'GROUP BY' clause is not supported \
+                 for search attribute ActivityType"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn workflow_heartbeat_reaches_retry_with_either_standalone_setting() -> Result<()> {
+    for enable_standalone in [true, false] {
+        let h = Harness::with_config(ActivityConfig {
+            enable_standalone,
+            ..Default::default()
+        });
+        for by_id in [false, true] {
+            let (service, runtime, workflow_id, run_id, token) =
+                crate::workflow_service::started_heartbeat_activity().await?;
+            let grpc = WorkflowServiceGrpc::new(service).with_chasm_activity(h.bridge.clone());
+            let task_token =
+                crate::task_token::encode(&token, tokeira_types::DEFAULT_NAMESPACE_ID)?;
+            let details = payloads(if by_id { b"by id" } else { b"by token" });
+            if by_id {
+                grpc.record_activity_task_heartbeat_by_id(Request::new(
+                    workflowservice::RecordActivityTaskHeartbeatByIdRequest {
+                        namespace: "default".into(),
+                        workflow_id: workflow_id.0,
+                        run_id: run_id.0.to_string(),
+                        activity_id: token.activity_id.clone(),
+                        details: Some(details.clone()),
+                        ..Default::default()
+                    },
+                ))
+                .await?;
+            } else {
+                grpc.record_activity_task_heartbeat(Request::new(
+                    workflowservice::RecordActivityTaskHeartbeatRequest {
+                        namespace: "default".into(),
+                        task_token: task_token.clone(),
+                        details: Some(details.clone()),
+                        ..Default::default()
+                    },
+                ))
+                .await?;
+            }
+            token_action(&grpc, task_token, 1).await?;
+            let LoadedRun::Existing(run) = runtime.repo().load_run(token.run_key).await? else {
+                panic!("workflow run missing");
+            };
+            let next = &run.activities[&token.activity_id];
+            assert_eq!(next.attempt, 2);
+            assert_eq!(
+                next.heartbeat_details,
+                Some(tokeira_proto::conversions::common::payloads_to_domain(
+                    &details
+                ))
+            );
+        }
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+    // Feature: v132-standalone-activities, Property 18: heartbeat routing
+    // Only a standalone token can make the switch affect a heartbeat.
+    #[test]
+    fn heartbeat_token_routing(enabled in any::<bool>(), kind in 0u8..3, suffix in prop::collection::vec(any::<u8>(), 0..48)) {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let h = Harness::new();
+            let bridge = if enabled {
+                h.bridge.clone()
+            } else {
+                Harness::with_config(ActivityConfig {enable_standalone: false, ..Default::default()}).bridge
+            };
+            let (service, _runtime, _, _, token) = crate::workflow_service::started_heartbeat_activity().await.unwrap();
+            let grpc = WorkflowServiceGrpc::new(service).with_chasm_activity(bridge);
+            let bytes = match kind {
+                0 => crate::task_token::encode(&token, tokeira_types::DEFAULT_NAMESPACE_ID).unwrap(),
+                1 => {
+                    let mut trace = Trace::default();
+                    h.start("routing", "00000000-0000-4000-8000-000000000074", &mut trace).await;
+                    h.poll(&mut trace, "pickup").await
+                }
+                _ => [vec![0xff], suffix].concat(),
+            };
+            let result = token_action(&grpc, bytes, 3).await;
+            match kind {
+                1 if !enabled => prop_assert_eq!(result.unwrap_err().code(), tonic::Code::Unimplemented),
+                2 => {
+                    let error = result.unwrap_err();
+                    prop_assert_eq!(error.code(), tonic::Code::InvalidArgument);
+                    prop_assert_eq!(error.message(), "Error deserializing task token.");
+                }
+                _ => prop_assert!(result.is_ok(), "{result:?}"),
+            }
+            Ok(())
+        })?;
+    }
+}
+
+#[tokio::test]
+async fn worker_task_token_errors_with_either_standalone_setting() {
+    for enable_standalone in [true, false] {
+        let h = Harness::with_config(ActivityConfig {
+            enable_standalone,
+            ..Default::default()
+        });
+        let scoped = scoped_grpc(
+            &h,
+            &DeploymentVersionTarget {
+                deployment_name: "worker".into(),
+                build_id: "v1".into(),
+            },
+            Arc::new(tokeira_storage::InMemoryStore::default()),
+        );
+        for (bytes, expected) in [
+            (b"".as_slice(), "Task token not set on request."),
+            (
+                b"invalid-token-data".as_slice(),
+                "Error deserializing task token.",
+            ),
+        ] {
+            let token_error = (tonic::Code::InvalidArgument, expected);
+            let missing_namespace = (tonic::Code::NotFound, "Namespace missing is not found.");
+            macro_rules! check_reply {
+                ($method:ident, $request:ident) => {
+                    check_reply!($method, $request, token_error);
+                };
+                ($method:ident, $request:ident, $missing:expr) => {
+                    for (service, namespace, (code, message)) in [
+                        (&h.grpc, "default", token_error),
+                        (&h.grpc, "", token_error),
+                        (&scoped, "", token_error),
+                        (&h.grpc, "missing", $missing),
+                    ] {
+                        let error = service
+                            .$method(Request::new(workflowservice::$request {
+                                namespace: namespace.into(),
+                                task_token: bytes.to_vec(),
+                                ..Default::default()
+                            }))
+                            .await
+                            .unwrap_err();
+                        assert_eq!(error.code(), code, "{} {namespace:?}", stringify!($method));
+                        assert_eq!(
+                            error.message(),
+                            message,
+                            "{} {namespace:?}",
+                            stringify!($method)
+                        );
+                    }
+                };
+            }
+            check_reply!(
+                record_activity_task_heartbeat,
+                RecordActivityTaskHeartbeatRequest
+            );
+            check_reply!(
+                respond_activity_task_completed,
+                RespondActivityTaskCompletedRequest
+            );
+            check_reply!(
+                respond_activity_task_failed,
+                RespondActivityTaskFailedRequest
+            );
+            check_reply!(
+                respond_activity_task_canceled,
+                RespondActivityTaskCanceledRequest
+            );
+            check_reply!(
+                respond_workflow_task_completed,
+                RespondWorkflowTaskCompletedRequest
+            );
+            check_reply!(
+                respond_workflow_task_failed,
+                RespondWorkflowTaskFailedRequest
+            );
+            check_reply!(
+                respond_query_task_completed,
+                RespondQueryTaskCompletedRequest
+            );
+            check_reply!(
+                respond_nexus_task_completed,
+                RespondNexusTaskCompletedRequest,
+                missing_namespace
+            );
+            check_reply!(
+                respond_nexus_task_failed,
+                RespondNexusTaskFailedRequest,
+                missing_namespace
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn empty_task_token_precedes_invalid_worker_identity() {
+    let h = Harness::new();
+    let error = h
+        .grpc
+        .respond_workflow_task_completed(Request::new(
+            workflowservice::RespondWorkflowTaskCompletedRequest {
+                namespace: "default".into(),
+                identity: "x".repeat(1001),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error.message(), "Task token not set on request.");
+}
+
+#[tokio::test]
+async fn standalone_heartbeat_checks_authorization_before_disabled_switch() {
+    let h = Harness::new();
+    let mut trace = Trace::default();
+    h.start(
+        "disabled",
+        "00000000-0000-4000-8000-000000000071",
+        &mut trace,
+    )
+    .await;
+    let token = h.poll(&mut trace, "pickup").await;
+    let disabled = Harness::with_config(ActivityConfig {
+        enable_standalone: false,
+        ..Default::default()
+    });
+    let denied = scoped_grpc(
+        &disabled,
+        &DeploymentVersionTarget {
+            deployment_name: "worker".into(),
+            build_id: "v1".into(),
+        },
+        Arc::new(tokeira_storage::InMemoryStore::default()),
+    );
+    assert_eq!(
+        token_action(&denied, token.clone(), 3)
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    for details in [payloads(b"beat"), oversized_payloads()] {
+        for service in [&disabled.grpc, &h.grpc] {
+            let error = service
+                .record_activity_task_heartbeat(Request::new(
+                    workflowservice::RecordActivityTaskHeartbeatRequest {
+                        namespace: "external".into(),
+                        task_token: token.clone(),
+                        details: Some(details.clone()),
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert_eq!(
+                error.message(),
+                "Operation requested with a token from a different namespace."
+            );
+        }
+        let error = disabled
+            .grpc
+            .record_activity_task_heartbeat(Request::new(
+                workflowservice::RecordActivityTaskHeartbeatRequest {
+                    namespace: "default".into(),
+                    task_token: token.clone(),
+                    details: Some(details),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unimplemented);
+        assert_eq!(error.message(), "Standalone activity is disabled");
+    }
+}
+
+#[tokio::test]
+async fn standalone_rebuild_offers_pending_attempt_at_its_deadline() {
+    for retry in [false, true] {
+        let before = Harness::new();
+        let run = "00000000-0000-4000-8000-000000000072";
+        let mut start = before.start_request("restart", run);
+        start.schedule_to_close_nanos = 120 * SEC;
+        start.heartbeat_nanos = 0;
+        start.retry_initial_interval_nanos = 60 * SEC;
+        if !retry {
+            start.start_delay_nanos = Some(60 * SEC);
+        }
+        before.bridge.start(start).await.unwrap();
+        if retry {
+            let token = before.poll(&mut Trace::default(), "attempt").await;
+            token_action(&before.grpc, token, 1).await.unwrap();
+        }
+        let store = before.store.clone();
+        drop(before);
+        let after = Harness::with_runtime_store(
+            ActivityConfig::default(),
+            Arc::new(EmptyVisibilityApi),
+            Arc::new(PollNoneRuntime),
+            store.clone(),
+        );
+        after.advance(10 * SEC);
+        let stats = OutboxRebuildScanner::new(store, after.engine.clone(), after.mux.clone())
+            .rebuild_once()
+            .await
+            .unwrap();
+        assert_eq!(stats.effects_dispatched, 1);
+        after.advance(50 * SEC - 1);
+        assert!(
+            after
+                .bridge
+                .poll_activity_task(QUEUE, "worker", None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        after.advance(1);
+        let task = after
+            .bridge
+            .poll_activity_task(QUEUE, "worker", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.run_id, run);
+        assert_eq!(task.attempt, if retry { 2 } else { 1 });
+        assert_eq!(task.started_time_nanos, 1060 * SEC);
+        after.advance(5 * SEC);
+        let sweeper = ChasmTimerSweeper::new(after.engine.clone()).with_evaluator(
+            tokeira_chasm::archetype_id_for_fqn(
+                <ActivityExecution as tokeira_chasm::Component>::FQN,
+            ),
+            after.bridge.clone(),
+        );
+        sweeper.sweep_once().await;
+        assert_eq!(
+            after
+                .bridge
+                .describe(ExecutionKey::new(&after.namespace, "restart", run))
+                .await
+                .unwrap()
+                .status,
+            ActivityStatus::Started
+        );
+    }
 }

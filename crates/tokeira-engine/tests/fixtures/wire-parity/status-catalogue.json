@@ -172,19 +172,19 @@
       "host-listener": {
         "code": 3,
         "details_base64": "",
-        "message": "invalid task token: expected ident at line 1 column 2",
+        "message": "Error deserializing task token.",
         "metadata": {}
       },
       "in-process": {
         "code": 3,
         "details_base64": "",
-        "message": "invalid task token: expected ident at line 1 column 2",
+        "message": "Error deserializing task token.",
         "metadata": {}
       },
       "public-listener": {
         "code": 3,
         "details_base64": "",
-        "message": "invalid task token: expected ident at line 1 column 2",
+        "message": "Error deserializing task token.",
         "metadata": {
           "access-control-allow-origin": "*",
           "access-control-expose-headers": "*",

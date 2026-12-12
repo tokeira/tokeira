@@ -875,12 +875,13 @@ mod handler_tests {
         let event = if matches!(kind, TimeoutType::StartToClose | TimeoutType::Heartbeat) {
             match retry_decision(&state, now, 0) {
                 RetryOutcome::Reschedule(interval) => ActivityEvent::Rescheduled {
+                    failure_payload: crate::timeouts::build_timeout_failure(kind),
                     failure: format!("activity {} timeout", kind.as_str()),
                     identity: state.last_worker_identity.clone(),
                     last_heartbeat_details: vec![],
                     interval_nanos: interval,
                 },
-                RetryOutcome::Terminal => timeout_event(&state, kind, now),
+                RetryOutcome::Terminal(_) => timeout_event(&state, kind, now),
             }
         } else {
             timeout_event(&state, kind, now)

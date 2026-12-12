@@ -655,7 +655,10 @@ async fn shared_poll_unrelated_dispatches_keep_waiting_until_deadline() {
 async fn shared_poll_disabled_standalone_preserves_workflow_poll() {
     let runtime = Arc::new(SharedPollRuntime::default());
     let h = Harness::with_runtime_store(
-        ActivityConfig::default(),
+        ActivityConfig {
+            enable_standalone: false,
+            ..Default::default()
+        },
         Arc::new(EmptyVisibilityApi),
         runtime.clone(),
         Arc::new(InMemoryChasmNodeStore::new()),

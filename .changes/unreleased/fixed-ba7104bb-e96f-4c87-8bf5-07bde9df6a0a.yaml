@@ -1,0 +1,5 @@
+kind: fixed
+body: Standalone activities retry missing worker failures, limit stored retry failures and preserve the last failure when an activity times out after an upgrade.
+time: 2026-12-12T19:22:27+00:00
+custom:
+    Slice: ba7104bb-e96f-4c87-8bf5-07bde9df6a0a

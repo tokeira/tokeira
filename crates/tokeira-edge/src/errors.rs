@@ -600,6 +600,11 @@ impl From<anyhow::Error> for EdgeError {
         if let Some(invalid) = value.downcast_ref::<tokeira_projection::InvalidVisibilityQuery>() {
             return Self::BadRequest(invalid.to_string());
         }
+        if let Some(invalid) =
+            value.downcast_ref::<tokeira_projection::InvalidVisibilityPageToken>()
+        {
+            return Self::BadRequest(invalid.to_string());
+        }
         // A query that outlived its deadline surfaces v1.31.0's frontend
         // rewrite (workflow_handler.go:3178-3180).
         if value
@@ -754,6 +759,14 @@ mod tests {
             status.message(),
             "invalid query: invalid search attribute: Bogus"
         );
+    }
+
+    #[test]
+    fn visibility_page_token_refusal_tells_the_client_to_restart() {
+        let error = tokeira_projection::PageToken::decode("invalid").unwrap_err();
+        let status = tonic::Status::from(EdgeError::from(anyhow::Error::new(error)));
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.message().contains("restart from its first page"));
     }
 
     #[test]

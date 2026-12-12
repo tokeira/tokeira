@@ -133,8 +133,8 @@ const DEFAULT_STICKY_TTL: Duration = Duration::from_secs(30);
 const CALLBACK_URL_MAX_LENGTH: usize = 1000;
 const CALLBACK_HEADER_MAX_SIZE: usize = 8 * 1024;
 const MAX_CALLBACKS_PER_WORKFLOW: usize = 32;
-// `FrontendVisibilityMaxPageSize` in `common/dynamicconfig/constants.go @
-// v1.31.0`; standalone activities reuse it in `chasm/lib/activity/config.go`.
+// Both list handlers read FrontendVisibilityMaxPageSize (common/dynamicconfig/constants.go:709-712,
+// service/frontend/service.go:288 and chasm/lib/activity/config.go:86 @ v1.32.0).
 pub(crate) const FRONTEND_VISIBILITY_MAX_PAGE_SIZE: usize = 1000;
 #[cfg(feature = "conformance")]
 const CALLBACK_URL_MAX_LENGTH_KEY: &str = "frontend.callbackURLMaxLength";
@@ -3919,13 +3919,25 @@ pub fn describe_request_to_edge(
     })
 }
 
+// The maximum also supplies the default when the client omits the size
+// or sends a nonpositive value (service/frontend/workflow_handler.go:2736-2739
+// and chasm/lib/activity/frontend.go:186-189 @ v1.32.0).
+fn visibility_page_size(requested: i32) -> usize {
+    let maximum = frontend_visibility_max_page_size();
+    if requested <= 0 {
+        maximum
+    } else {
+        (requested as usize).min(maximum)
+    }
+}
+
 pub fn list_request_to_edge(
     req: workflowservice::ListWorkflowExecutionsRequest,
 ) -> Result<ListWorkflowExecutionsRequest, ProtoConversionError> {
     Ok(ListWorkflowExecutionsRequest {
         namespace: req.namespace,
         query: non_empty(req.query),
-        page_size: req.page_size.max(0) as usize,
+        page_size: visibility_page_size(req.page_size),
         next_page_token: if req.next_page_token.is_empty() {
             None
         } else {
@@ -4119,7 +4131,9 @@ fn visibility_status_name(status: enums::WorkflowExecutionStatus) -> Option<&'st
     match status {
         Status::Completed => Some("Completed"),
         Status::Failed => Some("Failed"),
-        Status::Canceled => Some("Cancelled"),
+        // The closed-list filter uses the API enum's short name
+        // (service/frontend/workflow_handler.go:2697-2703 @ v1.32.0).
+        Status::Canceled => Some("Canceled"),
         Status::Terminated => Some("Terminated"),
         Status::ContinuedAsNew => Some("ContinuedAsNew"),
         Status::TimedOut => Some("TimedOut"),
@@ -4146,64 +4160,23 @@ fn quote_visibility_value(value: &str) -> String {
     value.replace('\\', "\\\\").replace('\'', "\\'")
 }
 
+/// Preserve the whole query so the converter can distinguish clauses from quoted text.
 pub fn count_request_to_edge(
     req: workflowservice::CountWorkflowExecutionsRequest,
 ) -> Result<CountWorkflowExecutionsRequest, ProtoConversionError> {
-    let (query, group_by) = split_count_group_by(&req.query)?;
     Ok(CountWorkflowExecutionsRequest {
         namespace: req.namespace,
-        query,
-        group_by,
+        query: non_empty(req.query),
     })
-}
-
-fn split_count_group_by(
-    query: &str,
-) -> Result<(Option<String>, Option<String>), ProtoConversionError> {
-    let upper = query.to_ascii_uppercase();
-    let group_start = upper
-        .find(" GROUP BY ")
-        .map(|index| (index, " GROUP BY ".len()))
-        .or_else(|| {
-            upper
-                .starts_with("GROUP BY ")
-                .then_some((0, "GROUP BY ".len()))
-        });
-    let Some((index, keyword_len)) = group_start else {
-        return Ok((non_empty(query.to_string()), None));
-    };
-    let field = query[index + keyword_len..].trim();
-    if field.contains(',') {
-        return Err(ProtoConversionError::InvalidArgument(
-            "'GROUP BY' clause supports only a single field".to_string(),
-        ));
-    }
-    if field != "ExecutionStatus" {
-        return Err(ProtoConversionError::InvalidArgument(
-            "'GROUP BY' clause is only supported for ExecutionStatus".to_string(),
-        ));
-    }
-    Ok((
-        non_empty(query[..index].trim().to_string()),
-        Some(field.to_string()),
-    ))
 }
 
 pub fn list_activity_request_to_edge(
     req: workflowservice::ListActivityExecutionsRequest,
 ) -> Result<ListActivityExecutionsRequest, ProtoConversionError> {
-    let max_page_size = frontend_visibility_max_page_size();
     Ok(ListActivityExecutionsRequest {
         namespace: req.namespace,
         query: non_empty(req.query),
-        // Temporal defaults zero to the configured maximum and caps larger
-        // requests at that same live namespace setting
-        // (`chasm/lib/activity/frontend.go @ v1.31.0`).
-        page_size: if req.page_size <= 0 {
-            max_page_size
-        } else {
-            (req.page_size as usize).min(max_page_size)
-        },
+        page_size: visibility_page_size(req.page_size),
         next_page_token: if req.next_page_token.is_empty() {
             None
         } else {
@@ -4212,14 +4185,13 @@ pub fn list_activity_request_to_edge(
     })
 }
 
+/// Leave field resolution to the converter, which knows the activity aliases.
 pub fn count_activity_request_to_edge(
     req: workflowservice::CountActivityExecutionsRequest,
 ) -> Result<CountActivityExecutionsRequest, ProtoConversionError> {
-    let (query, group_by) = split_count_group_by(&req.query)?;
     Ok(CountActivityExecutionsRequest {
         namespace: req.namespace,
-        query,
-        group_by,
+        query: non_empty(req.query),
     })
 }
 
@@ -9201,18 +9173,44 @@ mod tests {
     }
 
     #[test]
-    fn activity_count_extracts_execution_status_group_by() {
-        let request = workflowservice::CountActivityExecutionsRequest {
-            namespace: "default".to_owned(),
-            query: "ActivityType = 'Payment' GROUP BY ExecutionStatus".to_owned(),
-        };
+    fn count_requests_preserve_the_whole_query() {
+        for query in [
+            "ActivityType = 'Payment' GROUP BY ExecutionStatus",
+            "  WorkflowType = 'a GROUP BY b' GROUP BY TemporalNamespaceDivision  ",
+            "GROUP BY ExecutionStatus, WorkflowType",
+        ] {
+            let workflow = count_request_to_edge(workflowservice::CountWorkflowExecutionsRequest {
+                namespace: "default".into(),
+                query: query.into(),
+            })
+            .unwrap();
+            let activity =
+                count_activity_request_to_edge(workflowservice::CountActivityExecutionsRequest {
+                    namespace: "default".into(),
+                    query: query.into(),
+                })
+                .unwrap();
+            assert_eq!(workflow.query.as_deref(), Some(query));
+            assert_eq!(activity.query.as_deref(), Some(query));
+        }
+    }
 
-        let translated = count_activity_request_to_edge(request).expect("valid group by");
+    #[test]
+    fn workflow_count_preserves_the_empty_division_keyword() {
+        let response = count_response_to_proto(CountWorkflowExecutionsResponse {
+            total_count: 6,
+            groups: vec![tokeira_projection::GroupCount {
+                value: String::new(),
+                count: 6,
+            }],
+        });
+        assert_eq!(response.count, 6);
+        assert_eq!(response.groups[0].count, 6);
+        assert_eq!(response.groups[0].group_values.len(), 1);
         assert_eq!(
-            translated.query.as_deref(),
-            Some("ActivityType = 'Payment'")
+            search_attr_payload_to_domain(&response.groups[0].group_values[0]).unwrap(),
+            tokeira_types::SearchAttrValue::Keyword(String::new())
         );
-        assert_eq!(translated.group_by.as_deref(), Some("ExecutionStatus"));
     }
 
     #[test]
@@ -10535,7 +10533,7 @@ mod tests {
 
         let query = edge.query.expect("query");
         assert!(query.contains("ExecutionStatus != 'Running'"));
-        assert!(query.contains("ExecutionStatus = 'Cancelled'"));
+        assert!(query.contains("ExecutionStatus = 'Canceled'"));
     }
 
     #[test]
@@ -13034,8 +13032,24 @@ mod tests {
         }
     }
 
+    fn assert_visibility_page_size(page_size: i32, expected: usize) {
+        let workflow = list_request_to_edge(workflowservice::ListWorkflowExecutionsRequest {
+            page_size,
+            ..Default::default()
+        })
+        .expect("translate workflow list");
+        let activity =
+            list_activity_request_to_edge(workflowservice::ListActivityExecutionsRequest {
+                page_size,
+                ..Default::default()
+            })
+            .expect("translate activity list");
+        assert_eq!(workflow.page_size, expected);
+        assert_eq!(activity.page_size, expected);
+    }
+
     #[test]
-    fn activity_list_page_size_defaults_and_caps_at_v131_limit() {
+    fn visibility_list_page_size_defaults_and_caps_at_the_maximum() {
         #[cfg(feature = "conformance")]
         let _override_guard = VISIBILITY_PAGE_SIZE_OVERRIDE_TEST_LOCK
             .lock()
@@ -13045,19 +13059,11 @@ mod tests {
             crate::conformance::overrides::install_registry_reads();
             tokeira_conformance::overrides().clear(FRONTEND_VISIBILITY_MAX_PAGE_SIZE_KEY);
         }
-        let translate = |page_size| {
-            list_activity_request_to_edge(workflowservice::ListActivityExecutionsRequest {
-                page_size,
-                ..Default::default()
-            })
-            .expect("translate activity list")
-            .page_size
-        };
 
-        assert_eq!(translate(0), FRONTEND_VISIBILITY_MAX_PAGE_SIZE);
-        assert_eq!(translate(-1), FRONTEND_VISIBILITY_MAX_PAGE_SIZE);
-        assert_eq!(translate(7), 7);
-        assert_eq!(translate(2000), FRONTEND_VISIBILITY_MAX_PAGE_SIZE);
+        assert_visibility_page_size(0, FRONTEND_VISIBILITY_MAX_PAGE_SIZE);
+        assert_visibility_page_size(-1, FRONTEND_VISIBILITY_MAX_PAGE_SIZE);
+        assert_visibility_page_size(7, 7);
+        assert_visibility_page_size(i32::MAX, FRONTEND_VISIBILITY_MAX_PAGE_SIZE);
     }
 
     #[test]
@@ -13110,7 +13116,7 @@ mod tests {
 
     #[cfg(feature = "conformance")]
     #[test]
-    fn activity_list_page_size_reads_conformance_override_live() {
+    fn visibility_list_page_size_reads_conformance_override_live() {
         let _override_guard = VISIBILITY_PAGE_SIZE_OVERRIDE_TEST_LOCK
             .lock()
             .expect("visibility page-size override test lock");
@@ -13124,13 +13130,8 @@ mod tests {
             )
             .expect("visibility max-page-size override is wired");
 
-        let translated =
-            list_activity_request_to_edge(workflowservice::ListActivityExecutionsRequest {
-                page_size: 2,
-                ..Default::default()
-            })
-            .expect("translate activity list");
-        assert_eq!(translated.page_size, 1);
+        assert_visibility_page_size(0, 1);
+        assert_visibility_page_size(2, 1);
 
         overrides.clear(FRONTEND_VISIBILITY_MAX_PAGE_SIZE_KEY);
     }

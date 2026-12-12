@@ -185,15 +185,24 @@ Steps, in the order requirements Requirement 1.5 fixes:
   It also makes every workflow-surface filter non-empty, so the unfiltered
   `GROUP BY ExecutionStatus` rollup arm (`query_service.rs:94-102`) no longer matches
   and that count would fall back to a scan of every run in the namespace.
+- The compiler derives the division's attribute id rather than reading the
+  registry. DSQL attribute ids are a hash of the namespace and the name
+  (`deterministic_attr_id`, `crates/tokeira-projection/src/dsql_store.rs`), and
+  `register_attr` has written no other id since the store's first version. A
+  namespace that never registered the division has no cell with that id, so the
+  condition excludes nothing. A registry read would add a round trip to every
+  workflow-surface list and count.
 - The workflow surface keeps that rollup answer without a storage change: the rollup
   count for each status minus a grouped count of the runs that have a division, read
   through the division attribute's lookup index. The difference counts exactly the
   runs the rollup counts that have no division.
   Making the rollup itself skip divided runs would change what the rollup stores and is
-  out of scope. Task 2.3 measures both the list path and this count against a namespace
-  with no divided runs. If the list path's cost is material, the owner takes the
-  fallback task 2.3 states: the stored attribute and `GROUP BY` support without the
-  `IS NULL` default, recorded as a difference that remains.
+  out of scope.
+  Measured on DSQL with 8,000 runs of three attributes each, the condition adds
+  about 6% to the list statement and 12% to the count statement, and the status
+  count pays one index probe per run that has a division. Tokeira never sets a
+  division itself, so only runs started with a caller-set division pay it. The
+  full rule stands.
 - The `WorkflowType` and `TaskQueue` rollup arms (`query_service.rs:103-120,189-198`)
   become unreachable from the public endpoints, because the converter refuses those
   `GROUP BY` fields.
@@ -204,8 +213,12 @@ Steps, in the order requirements Requirement 1.5 fixes:
 ### 4. Grouped counts — `crates/tokeira-projection/src/dsql_store.rs`, `memory.rs`
 
 - Grouping by `TemporalNamespaceDivision` (a predefined `Keyword` → `GroupByField::Custom`)
-  buckets absent values under `""`.
-- Group order: `ExecutionStatus` by status number, others by value in byte order.
+  groups the stored value, so a run with no division and a run whose division is `""`
+  fall in different groups; the no-division group then prints as `""` (requirements
+  Requirement 6.6). DSQL groups on the stored keyword without `COALESCE`; the in-memory
+  store groups on the optional value.
+- Group order: `ExecutionStatus` by status number, others by value in byte order, the
+  no-division group last.
 - `TemporalLowCardinalityKeyword*` fields are custom `Keyword` attributes and group like
   any other `Keyword`.
 
@@ -240,6 +253,13 @@ No stored format changes. In-memory changes:
 | `FilterValue` | Unchanged variants; `ExecutionStatus` values are always the short name string. |
 | `CountWorkflowExecutionsRequest`, `CountActivityExecutionsRequest` | Lose `group_by`. |
 | `InvalidVisibilityQuery` | Display gains the `invalid query: ` prefix. |
+
+Page tokens are opaque to clients, but a client can hold one across an upgrade. A token
+records the list order it was issued for. A store refuses a token that does not decode,
+or that was issued for another order, with `INVALID_ARGUMENT` and a message saying the
+listing must restart from its first page; a client's token never produces `INTERNAL`. An
+earlier version cannot read a token this version issues, so a listing paged across the
+upgrade restarts; the changelog says so.
 
 ## Replay signatures
 
@@ -337,12 +357,22 @@ returned.
 ### Property 6: Grouped counts
 
 *For any* rows and any accepted grouped count, the groups partition the matching rows:
-their counts are positive, their values are distinct, their sum equals `count`, absent
-division values fall under `""`, and the order is the one in requirements Requirement
-6.7. *For any* `GROUP BY` with more than one field or a field outside the allowlist, the
+their counts are positive, their stored values are distinct (no division and `""` are
+different stored values that both print as `""`), their sum equals `count`, and the order
+is the one in requirements Requirement 6.7. *For any* `GROUP BY` with more than one field or a field outside the allowlist, the
 refusal text is exact.
 
 **Validates: Requirements 6.1–6.7**
+
+### Property 9: Pages cover the list once
+
+*For any* rows and any page size, following next-page tokens from the first page of a
+workflow or activity list returns every matching execution exactly once, in the
+endpoint's list order (requirements Requirement 7.4 for workflows); a page carries a
+token exactly when it holds page-size executions, and the call with the last token
+returns an empty page and no token.
+
+**Validates: Requirements 7.4, 7.5**
 
 ### Property 7: Refusal precedence
 

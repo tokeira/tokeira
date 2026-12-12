@@ -32,9 +32,9 @@ use crate::{
     rollup::{ROLLUP_STRIPES, compute_rollup_deltas, stripe_for},
     types::{
         AttrDescriptor, AttrId, CompareOp, CompiledFilter, CountResult, ExecutionRow, FieldRef,
-        FilterExpr, FilterValue, GroupByField, ListResult, PageBounds, PageToken, RollupCounter,
-        RollupDelta, RollupDimension, SearchAttrType, SortOrder, SystemField,
-        normalize_search_attr_value, search_attr_type_of, text_search_tokens,
+        FilterExpr, FilterValue, GroupByField, ListResult, NAMESPACE_DIVISION, PageBounds,
+        PageToken, RollupCounter, RollupDelta, RollupDimension, SearchAttrType, SortOrder,
+        SystemField, normalize_search_attr_value, search_attr_type_of, text_search_tokens,
         visibility_version_is_newer, workflow_status_from_keyword,
     },
 };
@@ -93,6 +93,10 @@ mod large_value_tests;
 #[cfg(all(test, feature = "dsql-integration"))]
 #[path = "dsql_transaction_start_tests.rs"]
 mod transaction_start_tests;
+
+#[cfg(all(test, feature = "dsql-integration"))]
+#[path = "dsql_division_tests.rs"]
+mod division_tests;
 
 #[path = "dsql_memo_parts.rs"]
 mod memo_parts;
@@ -716,12 +720,15 @@ impl VisibilityStore for DsqlVisibilityStore {
                 let started = Instant::now();
                 let result = match group_by {
                     Some(GroupByField::Custom {
-                        attr_id, attr_type, ..
+                        name,
+                        attr_id,
+                        attr_type,
                     }) => {
                         count_custom_group(
                             self.director.as_ref(),
                             namespace_id,
                             filter,
+                            &name,
                             attr_id,
                             attr_type,
                         )
@@ -754,26 +761,22 @@ impl VisibilityStore for DsqlVisibilityStore {
             tracing::debug_span!("dsql.visibility.count_from_rollup"),
             async move {
                 let mut permit = self.director.acquire(DbClass::Projection).await?;
-                // Fan in the stripes for each value (`stripe = hash(run_key) % 16`). `SUM`
-                // over a BIGINT column is NUMERIC, so cast it back to decode as `i64`.
-                let rows = sqlx::query(
-                    r#"
-                SELECT value, SUM(counter)::BIGINT AS counter
-                FROM execution_visibility_rollup
-                WHERE namespace_id = $1 AND archetype_id = $2 AND dimension = $3
-                GROUP BY value
-                HAVING SUM(counter) <> 0
-                "#,
-                )
-                .bind(namespace_id.0)
-                .bind(i64::from(archetype_id.0))
-                .bind(dimension.to_db_smallint())
-                .fetch_all(permit.connection()?)
-                .await?;
-                rows_to_count_result(rows)
+                let rows = sqlx::query(ROLLUP_SQL)
+                    .bind(namespace_id.0)
+                    .bind(i64::from(archetype_id.0))
+                    .bind(dimension.to_db_smallint())
+                    .fetch_all(permit.connection()?)
+                    .await?;
+                rows_to_count_result(rows, dimension == RollupDimension::ExecutionStatus)
             },
         )
         .await
+    }
+
+    fn division_attr_id(&self, namespace_id: NamespaceId) -> AttrId {
+        // register_attr has always written this hash. A namespace that has
+        // never registered the division has no matching cells to exclude.
+        deterministic_attr_id(namespace_id, NAMESPACE_DIVISION)
     }
 
     async fn resolve_attr(
@@ -964,6 +967,26 @@ async fn list_rows(
     sort: SortOrder,
     page: &PageBounds,
 ) -> Result<(ListQuery, Vec<PgRow>)> {
+    let query = list_query(filter, sort, page)?;
+    let referenced_tables = referenced_search_attr_index_tables(filter, None)?;
+    let started = Instant::now();
+    let rows = fetch_list_rows(
+        connection,
+        &query.sql,
+        namespace_id,
+        &query.values,
+        query.limit,
+    )
+    .await?;
+    let duration = started.elapsed();
+    projection_metrics::record_visibility_query_duration("list", duration);
+    for table in referenced_tables {
+        projection_metrics::record_sa_index_scan_duration(table, duration);
+    }
+    Ok((query, rows))
+}
+
+fn list_query(filter: &CompiledFilter, sort: SortOrder, page: &PageBounds) -> Result<ListQuery> {
     let (filter_sql, mut values, next_param) = compile_filter(filter, 2)?;
     let (cursor_sql, cursor_values, next_param) =
         cursor_predicate(sort, page.after.as_ref(), next_param)?;
@@ -1010,15 +1033,7 @@ async fn list_rows(
         sort_clause(sort),
         next_param
     );
-    let referenced_tables = referenced_search_attr_index_tables(filter, None)?;
-    let started = Instant::now();
-    let rows = fetch_list_rows(connection, &sql, namespace_id, &values, limit).await?;
-    let duration = started.elapsed();
-    projection_metrics::record_visibility_query_duration("list", duration);
-    for table in referenced_tables {
-        projection_metrics::record_sa_index_scan_duration(table, duration);
-    }
-    Ok((ListQuery { sql, values, limit }, rows))
+    Ok(ListQuery { sql, values, limit })
 }
 
 fn memo_page_needs_snapshot(counts: impl Iterator<Item = Option<i32>>) -> bool {
@@ -1036,7 +1051,7 @@ async fn fetch_list_rows(
     // values stay bound parameters, including the page's cursor and limit.
     let query = sqlx::query(AssertSqlSafe(sql.to_owned())).bind(namespace_id.0);
     Ok(bind_sql_values(query, values)
-        .bind(i64::try_from(limit + 1)?)
+        .bind(i64::try_from(limit)?)
         .fetch_all(connection)
         .await?)
 }
@@ -1053,18 +1068,7 @@ async fn decode_list_page(
     for row in rows {
         executions.push(row_to_execution(connection, row).await?);
     }
-    let next_page_token = if executions.len() > limit {
-        let last = executions[limit - 1].clone();
-        executions.truncate(limit);
-        Some(PageToken {
-            close_time: last.close_time,
-            start_time: last.start_time,
-            run_key: last.run_key,
-            sort_order: sort,
-        })
-    } else {
-        None
-    };
+    let next_page_token = PageToken::for_page(&executions, limit, sort);
     if hydrate_attributes {
         hydrate_component_attributes(connection, namespace_id, &mut executions).await?;
     }
@@ -1974,6 +1978,7 @@ fn system_column(field: SystemField) -> &'static str {
     // workflow-shaped ones; the workflow query surface keeps the same field names.
     match field {
         SystemField::Archetype => "archetype_id",
+        SystemField::ActivityDivision => "archetype_id::TEXT",
         SystemField::WorkflowId => "business_id",
         SystemField::RunId => "run_id::TEXT",
         SystemField::WorkflowType => "execution_type",
@@ -2028,6 +2033,7 @@ fn index_table(_attr_type: SearchAttrType) -> Result<&'static str> {
 
 fn sort_clause(sort: SortOrder) -> &'static str {
     match sort {
+        SortOrder::Workflow => "close_time DESC NULLS FIRST, start_time DESC, run_id ASC",
         SortOrder::Default => "close_time DESC NULLS LAST, start_time DESC, run_key DESC",
         SortOrder::StartTimeAsc => "start_time ASC, run_key ASC",
         SortOrder::StartTimeDesc => "start_time DESC, run_key DESC",
@@ -2044,11 +2050,25 @@ fn cursor_predicate(
     let Some(token) = token else {
         return Ok((String::new(), Vec::new(), param_offset));
     };
-    if token.sort_order != sort {
-        bail!("page token sort order does not match requested sort order");
-    }
+    token.check_order(sort)?;
     let mut compiler = SqlCompiler::new(param_offset);
     let sql = match sort {
+        SortOrder::Workflow => {
+            // The run id ascends while both times descend. A single tuple '<'
+            // would skip or repeat tied runs across pages
+            // (common/persistence/sql/sqlplugin/postgresql/query_converter.go:141-178 @ v1.32.0).
+            let start = compiler.push(SqlValue::Timestamp(token.start_time));
+            let run = compiler.push(SqlValue::Uuid(token.run_key.0));
+            let later =
+                format!("(start_time < {start} OR (start_time = {start} AND run_id > {run}))");
+            match token.close_time {
+                None => format!("AND (close_time IS NOT NULL OR {later})"),
+                Some(time) => {
+                    let close = compiler.push(SqlValue::Timestamp(time));
+                    format!("AND (close_time < {close} OR (close_time = {close} AND {later}))")
+                }
+            }
+        }
         SortOrder::Default => {
             let close = compiler.push(SqlValue::OptionalTimestamp(token.close_time));
             let start = compiler.push(SqlValue::Timestamp(token.start_time));
@@ -2103,11 +2123,7 @@ fn bind_sql_values<'q>(
     query
 }
 
-async fn count_without_group(
-    director: &DsqlConnectionDirector,
-    namespace_id: NamespaceId,
-    filter: &CompiledFilter,
-) -> Result<CountResult> {
+fn count_sql(filter: &CompiledFilter) -> Result<(String, Vec<SqlValue>)> {
     let (filter_sql, values, _next_param) = compile_filter(filter, 2)?;
     let archetype_sql = archetype_clause(filter);
     let sql = format!(
@@ -2120,6 +2136,15 @@ async fn count_without_group(
           {filter_sql}
         "#
     );
+    Ok((sql, values))
+}
+
+async fn count_without_group(
+    director: &DsqlConnectionDirector,
+    namespace_id: NamespaceId,
+    filter: &CompiledFilter,
+) -> Result<CountResult> {
+    let (sql, values) = count_sql(filter)?;
     // SQL safety: `sql` is the SQL compiler's output. Request values reach it
     // only as `$n` placeholders (Property 2) and are bound below; interpolated
     // identifiers come from the compiler's own tables.
@@ -2133,12 +2158,60 @@ async fn count_without_group(
     })
 }
 
+// SUM over BIGINT is NUMERIC. Cast the total of the stripes back to the
+// counter's type before decoding it as i64.
+const ROLLUP_SQL: &str = "
+    SELECT value, SUM(counter)::BIGINT AS counter
+    FROM execution_visibility_rollup
+    WHERE namespace_id = $1 AND archetype_id = $2 AND dimension = $3
+    GROUP BY value
+    HAVING SUM(counter) <> 0";
+
+/// A single statement gives both counts the same snapshot across concurrent
+/// status changes and deletions. Start the deduction at the division lookup
+/// index. A scalar keyword has one cell per run version, and matching the
+/// current version excludes both staged cells and cells awaiting cleanup.
+fn default_status_sql() -> String {
+    format!(
+        "SELECT totals.value, totals.counter - COALESCE(divided.n, 0) AS counter
+         FROM ({ROLLUP_SQL}) totals
+         LEFT JOIN (
+             SELECT ve.status_keyword, COUNT(*) AS n
+             FROM {ATTR_CELL_TABLE} idx
+             JOIN execution_visibility_current ve
+               ON ve.namespace_id = idx.namespace_id AND ve.run_key = idx.run_key
+              AND ve.authority_epoch = idx.authority_epoch
+              AND ve.source_transition_seq = idx.source_transition_seq
+             WHERE idx.namespace_id = $1 AND idx.attr_id = $4 AND idx.attr_type = {}
+               AND ve.archetype_id = $2 AND ve.lifecycle_state <> 2
+             GROUP BY ve.status_keyword
+         ) divided ON divided.status_keyword = totals.value
+         WHERE totals.counter > COALESCE(divided.n, 0)",
+        SearchAttrType::Keyword.to_db_smallint()
+    )
+}
+
 async fn count_system_group(
     director: &DsqlConnectionDirector,
     namespace_id: NamespaceId,
     filter: &CompiledFilter,
     field: SystemField,
 ) -> Result<CountResult> {
+    if field == SystemField::ExecutionStatus
+        && let Some(division) = filter.default_division_id()
+    {
+        let mut permit = director.acquire(DbClass::Projection).await?;
+        // SQL safety: the statement contains only fixed identifiers and type
+        // constants. Both namespace and registry ids are bound.
+        let rows = sqlx::query(AssertSqlSafe(default_status_sql()))
+            .bind(namespace_id.0)
+            .bind(i64::from(ArchetypeId::WORKFLOW.0))
+            .bind(RollupDimension::ExecutionStatus.to_db_smallint())
+            .bind(i64_from_u64(division.0, "division attribute id")?)
+            .fetch_all(permit.connection()?)
+            .await?;
+        return rows_to_count_result(rows, true);
+    }
     let (filter_sql, values, _next_param) = compile_filter(filter, 2)?;
     let archetype_sql = archetype_clause(filter);
     let group_column = system_column(field);
@@ -2160,24 +2233,23 @@ async fn count_system_group(
     query = bind_sql_values(query, &values);
     let mut permit = director.acquire(DbClass::Projection).await?;
     let rows = query.fetch_all(permit.connection()?).await?;
-    let mut total_count = 0;
     let mut groups = Vec::new();
     for row in rows {
         let count = row.try_get("group_count")?;
-        total_count += count;
         let value = system_group_value(field, &row)?;
         groups.push(RollupCounter { value, count });
     }
-    Ok(CountResult {
-        total_count,
+    Ok(CountResult::grouped(
         groups,
-    })
+        field == SystemField::ExecutionStatus,
+    ))
 }
 
 async fn count_custom_group(
     director: &DsqlConnectionDirector,
     namespace_id: NamespaceId,
     filter: &CompiledFilter,
+    name: &str,
     attr_id: AttrId,
     attr_type: SearchAttrType,
 ) -> Result<CountResult> {
@@ -2189,20 +2261,12 @@ async fn count_custom_group(
     query = bind_sql_values(query, &values);
     let mut permit = director.acquire(DbClass::Projection).await?;
     let rows = query.fetch_all(permit.connection()?).await?;
-    let mut total_count = 0;
-    let mut groups = Vec::new();
+    let mut groups = Vec::with_capacity(rows.len());
     for row in rows {
         let count = row.try_get("group_count")?;
-        total_count += count;
-        groups.push(RollupCounter {
-            value: custom_group_value(attr_type, &row)?,
-            count,
-        });
+        groups.push((custom_group_value(attr_type, &row)?, count));
     }
-    Ok(CountResult {
-        total_count,
-        groups,
-    })
+    Ok(CountResult::grouped_attributes(name, groups))
 }
 
 /// The Count grouped by a custom attribute: each listed row joined with its attribute's
@@ -2220,6 +2284,8 @@ fn custom_group_sql(
     }
     let table = index_table(attr_type)?;
     let column = attr_value_column(attr_type);
+    // Keep NULL distinct from '' until CountResult::grouped_attributes formats
+    // the buckets (common/persistence/sql/sqlplugin/visibility.go:217-223 @ v1.32.0).
     let type_id = attr_type.to_db_smallint();
     let (filter_sql, mut values, next_param) = compile_filter(filter, 2)?;
     let archetype_sql = archetype_clause(filter);
@@ -2272,48 +2338,37 @@ fn system_group_value(field: SystemField, row: &PgRow) -> Result<String> {
     })
 }
 
-fn custom_group_value(attr_type: SearchAttrType, row: &PgRow) -> Result<String> {
+fn custom_group_value(attr_type: SearchAttrType, row: &PgRow) -> Result<Option<String>> {
     Ok(match attr_type {
-        SearchAttrType::Keyword => row
-            .try_get::<Option<String>, _>("group_value")?
-            .unwrap_or_default(),
+        SearchAttrType::Keyword => row.try_get("group_value")?,
         SearchAttrType::Int => row
             .try_get::<Option<i64>, _>("group_value")?
-            .map(|value| value.to_string())
-            .unwrap_or_default(),
+            .map(|value| value.to_string()),
         SearchAttrType::Bool => row
             .try_get::<Option<bool>, _>("group_value")?
-            .map(|value| value.to_string())
-            .unwrap_or_default(),
+            .map(|value| value.to_string()),
         SearchAttrType::Double => row
             .try_get::<Option<f64>, _>("group_value")?
-            .map(|value| value.to_string())
-            .unwrap_or_default(),
+            .map(|value| value.to_string()),
         SearchAttrType::Datetime => row
             .try_get::<Option<time::OffsetDateTime>, _>("group_value")?
-            .map(|value| value.to_string())
-            .unwrap_or_default(),
+            .map(|value| value.to_string()),
         SearchAttrType::KeywordList | SearchAttrType::Text => {
             bail!("group-by is not supported for KeywordList or Text search attributes")
         }
     })
 }
 
-fn rows_to_count_result(rows: Vec<PgRow>) -> Result<CountResult> {
-    let mut total_count = 0;
+fn rows_to_count_result(rows: Vec<PgRow>, status: bool) -> Result<CountResult> {
     let mut groups = Vec::new();
     for row in rows {
         let count = row.try_get("counter")?;
-        total_count += count;
         groups.push(RollupCounter {
             value: row.try_get("value")?,
             count,
         });
     }
-    Ok(CountResult {
-        total_count,
-        groups,
-    })
+    Ok(CountResult::grouped(groups, status))
 }
 
 /// Selects a stored visibility row, filtered by `$filter`.
@@ -2598,6 +2653,90 @@ mod tests {
 
     use super::*;
     use crate::types::{workflow_lifecycle_state, workflow_status_keyword};
+
+    #[tokio::test]
+    async fn workflow_division_sql_uses_only_the_current_version() {
+        let store = crate::InMemoryVisibilityStore::default();
+        let ns = NamespaceId(Uuid::nil());
+        let division = store
+            .register_attr(
+                ns,
+                "TemporalNamespaceDivision".into(),
+                SearchAttrType::Keyword,
+            )
+            .await
+            .unwrap();
+        let mut filter = crate::compile_query(None, ns, &store, crate::QuerySurface::Workflow)
+            .await
+            .unwrap()
+            .filter;
+        filter.archetype = Some(ArchetypeId::WORKFLOW);
+        assert_eq!(filter.default_division_id(), Some(division));
+        let page = PageBounds {
+            limit: 20,
+            after: None,
+        };
+        let list = list_query(&filter, SortOrder::Workflow, &page).unwrap();
+        let count = count_sql(&filter).unwrap();
+        assert!(
+            list.sql
+                .contains("ORDER BY close_time DESC NULLS FIRST, start_time DESC, run_id ASC")
+        );
+        assert!(list.sql.contains("LIMIT $3"));
+        for (sql, values) in [(list.sql, list.values), count] {
+            assert!(sql.contains("AND archetype_id = 0"), "{sql}");
+            assert!(sql.contains(&format!("NOT EXISTS (SELECT 1 FROM execution_visibility_attr_cell idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = $2)")), "{sql}");
+            assert_eq!(values, [SqlValue::Int(i64::try_from(division.0).unwrap())]);
+        }
+        let sql = default_status_sql();
+        for part in [
+            ROLLUP_SQL,
+            "totals.counter - COALESCE(divided.n, 0)",
+            "idx.namespace_id = $1 AND idx.attr_id = $4",
+            "ve.archetype_id = $2 AND ve.lifecycle_state <> 2",
+            "ve.authority_epoch = idx.authority_epoch",
+            "ve.source_transition_seq = idx.source_transition_seq",
+            "GROUP BY ve.status_keyword",
+        ] {
+            assert!(sql.contains(part), "{sql}");
+        }
+        let (sql, _) = custom_group_sql(
+            &CompiledFilter::default(),
+            division,
+            SearchAttrType::Keyword,
+        )
+        .unwrap();
+        assert!(sql.contains("LEFT JOIN execution_visibility_attr_cell"));
+        assert!(sql.contains("GROUP BY idx.keyword_value"));
+        assert!(!sql.contains("COALESCE"));
+    }
+
+    #[test]
+    fn workflow_cursor_seeks_past_tied_open_and_closed_runs() {
+        for close_time in [None, Some(OffsetDateTime::UNIX_EPOCH)] {
+            let token = PageToken {
+                sort_order: SortOrder::Workflow,
+                run_key: RunKey(Uuid::nil()),
+                close_time,
+                start_time: OffsetDateTime::UNIX_EPOCH,
+            };
+            let (sql, _, next) = cursor_predicate(SortOrder::Workflow, Some(&token), 3).unwrap();
+            let old = PageToken {
+                sort_order: SortOrder::Default,
+                ..token
+            };
+            let error = cursor_predicate(SortOrder::Workflow, Some(&old), 3).unwrap_err();
+            assert!(error.is::<crate::InvalidVisibilityPageToken>());
+            assert!(sql.contains("start_time < $3 OR (start_time = $3 AND run_id > $4)"));
+            if close_time.is_some() {
+                assert!(sql.contains("close_time < $5 OR (close_time = $5"));
+                assert_eq!(next, 6);
+            } else {
+                assert!(sql.contains("close_time IS NOT NULL OR"));
+                assert_eq!(next, 5);
+            }
+        }
+    }
 
     #[test]
     fn only_memo_pages_with_counts_need_a_snapshot() {

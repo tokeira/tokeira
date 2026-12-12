@@ -22,6 +22,9 @@ use tokeira_types::{
 };
 use uuid::Uuid;
 
+/// The predefined keyword used for workflow visibility partitions.
+pub(crate) const NAMESPACE_DIVISION: &str = "TemporalNamespaceDivision";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct AttrId(pub u64);
 
@@ -446,9 +449,7 @@ pub enum FieldRef {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SystemField {
-    /// The execution archetype (the `archetype_id` column). The visibility query
-    /// surfaces it via the `TemporalNamespaceDivision`/`archetype` virtual SA
-    /// (Req 13.2); it is compared as the integer archetype id.
+    /// Component queries compare the archetype as an integer.
     Archetype,
     WorkflowId,
     RunId,
@@ -466,6 +467,9 @@ pub enum SystemField {
     ParentRunId,
     RootWorkflowId,
     RootRunId,
+    /// Activities expose the archetype id as a decimal keyword, so even range
+    /// and prefix comparisons use its string form.
+    ActivityDivision,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -500,6 +504,26 @@ pub struct CompiledFilter {
     pub archetype: Option<ArchetypeId>,
 }
 
+impl CompiledFilter {
+    /// Only a lone division absence test can be answered by subtracting divided
+    /// runs from the workflow status rollup. Any other predicate needs the rows.
+    pub(crate) fn default_division_id(&self) -> Option<AttrId> {
+        match &self.expr {
+            Some(FilterExpr::IsNull {
+                field:
+                    FieldRef::Custom {
+                        name,
+                        attr_id,
+                        attr_type: SearchAttrType::Keyword,
+                    },
+            }) if self.archetype == Some(ArchetypeId::WORKFLOW) && name == NAMESPACE_DIVISION => {
+                Some(*attr_id)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortOrder {
     Default,
@@ -507,7 +531,16 @@ pub enum SortOrder {
     StartTimeDesc,
     CloseTimeAsc,
     CloseTimeDesc,
+    /// Public workflow lists put open runs first and break ties by ascending
+    /// run id. Component cursors retain the store's default run-key order.
+    Workflow,
 }
+
+/// An unreadable cursor or one issued for a different list order. The client
+/// cannot safely infer a position in the new order from the old cursor.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("Invalid visibility page token. The listing must restart from its first page.")]
+pub struct InvalidVisibilityPageToken;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PageToken {
@@ -534,6 +567,37 @@ struct PageTokenWire {
 }
 
 impl PageToken {
+    /// A full page always has a continuation, even when the next read will
+    /// return zero rows (common/persistence/visibility/store/sql/visibility_store.go:424-447 @ v1.32.0).
+    pub(crate) fn for_page(rows: &[ExecutionRow], limit: usize, sort: SortOrder) -> Option<Self> {
+        rows.last()
+            .filter(|_| rows.len() == limit)
+            .map(|row| Self::after(row, sort))
+    }
+
+    /// A run key cannot resume a run-id order, even though both are UUIDs.
+    pub(crate) fn check_order(&self, sort: SortOrder) -> Result<(), InvalidVisibilityPageToken> {
+        if self.sort_order != sort {
+            return Err(InvalidVisibilityPageToken);
+        }
+        Ok(())
+    }
+
+    /// The sort tag determines which UUID the cursor carries. The public workflow
+    /// order uses the wire run id, which can differ from the internal run key.
+    fn after(row: &ExecutionRow, sort_order: SortOrder) -> Self {
+        Self {
+            close_time: row.close_time,
+            start_time: row.start_time,
+            run_key: if sort_order == SortOrder::Workflow {
+                RunKey(row.run_id.0)
+            } else {
+                row.run_key
+            },
+            sort_order,
+        }
+    }
+
     pub fn encode(&self) -> Result<String> {
         let wire = PageTokenWire {
             ct: self.close_time.map(|v| v.unix_timestamp_nanos() as i64),
@@ -545,21 +609,20 @@ impl PageToken {
         Ok(STANDARD.encode(json))
     }
 
-    pub fn decode(s: &str) -> Result<Self> {
-        let decoded = STANDARD
-            .decode(s)
-            .map_err(|e| anyhow!("malformed page token: {e}"))?;
+    /// Reject malformed client input uniformly, without exposing decoder details.
+    pub fn decode(s: &str) -> Result<Self, InvalidVisibilityPageToken> {
+        let decoded = STANDARD.decode(s).map_err(|_| InvalidVisibilityPageToken)?;
         let wire: PageTokenWire =
-            serde_json::from_slice(&decoded).map_err(|e| anyhow!("malformed page token: {e}"))?;
-        let run_key = RunKey(
-            Uuid::parse_str(&wire.rk).map_err(|e| anyhow!("malformed page token run key: {e}"))?,
-        );
+            serde_json::from_slice(&decoded).map_err(|_| InvalidVisibilityPageToken)?;
+        let run_key = RunKey(Uuid::parse_str(&wire.rk).map_err(|_| InvalidVisibilityPageToken)?);
         Ok(Self {
             close_time: wire
                 .ct
                 .map(|v| OffsetDateTime::from_unix_timestamp_nanos(v as i128))
-                .transpose()?,
-            start_time: OffsetDateTime::from_unix_timestamp_nanos(wire.st as i128)?,
+                .transpose()
+                .map_err(|_| InvalidVisibilityPageToken)?,
+            start_time: OffsetDateTime::from_unix_timestamp_nanos(wire.st as i128)
+                .map_err(|_| InvalidVisibilityPageToken)?,
             run_key,
             sort_order: wire.so,
         })
@@ -648,6 +711,87 @@ pub struct CountResult {
     pub groups: Vec<RollupCounter>,
 }
 
+/// The workflow status names, by enum number (`enums/v1/workflow.pb.go:338-360`,
+/// `go.temporal.io/api@v1.63.5`).
+pub(crate) const STATUS_NAMES: [(&str, &str); 9] = [
+    ("Unspecified", "WORKFLOW_EXECUTION_STATUS_UNSPECIFIED"),
+    ("Running", "WORKFLOW_EXECUTION_STATUS_RUNNING"),
+    ("Completed", "WORKFLOW_EXECUTION_STATUS_COMPLETED"),
+    ("Failed", "WORKFLOW_EXECUTION_STATUS_FAILED"),
+    ("Canceled", "WORKFLOW_EXECUTION_STATUS_CANCELED"),
+    ("Terminated", "WORKFLOW_EXECUTION_STATUS_TERMINATED"),
+    (
+        "ContinuedAsNew",
+        "WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW",
+    ),
+    ("TimedOut", "WORKFLOW_EXECUTION_STATUS_TIMED_OUT"),
+    ("Paused", "WORKFLOW_EXECUTION_STATUS_PAUSED"),
+];
+
+impl CountResult {
+    /// SQL groups on the stored column. Render NULL only after ordering so a
+    /// missing division follows every keyword, including a stored empty string
+    /// (common/persistence/sql/sqlplugin/postgresql/query_converter.go:194-209
+    /// and common/persistence/sql/sqlplugin/visibility.go:217-223 @ v1.32.0).
+    pub(crate) fn grouped_attributes(
+        name: &str,
+        buckets: impl IntoIterator<Item = (Option<String>, i64)>,
+    ) -> Self {
+        let mut buckets: Vec<_> = buckets.into_iter().collect();
+        buckets.sort_unstable_by(|(a, _), (b, _)| {
+            if name == NAMESPACE_DIVISION {
+                a.is_none().cmp(&b.is_none()).then_with(|| a.cmp(b))
+            } else {
+                a.cmp(b)
+            }
+        });
+        let groups = buckets
+            .into_iter()
+            .map(|(value, count)| RollupCounter {
+                value: value.unwrap_or_default(),
+                count,
+            })
+            .collect();
+        Self::from_ordered_groups(groups)
+    }
+
+    /// SQL does not specify bucket order. Use the enum numbers for statuses and
+    /// byte order for other keywords so both stores return the same sequence
+    /// (common/persistence/sql/sqlplugin/postgresql/query_converter.go:183-209 @ v1.32.0).
+    pub(crate) fn grouped(mut groups: Vec<RollupCounter>, status: bool) -> Self {
+        if status {
+            for bucket in &mut groups {
+                // The projection stores Rust's variant name. The SQL plugin
+                // returns the API short name (common/persistence/sql/sqlplugin/visibility.go:193-202 @ v1.32.0).
+                if bucket.value == "Cancelled" {
+                    bucket.value = "Canceled".into();
+                }
+            }
+            let rank = |value: &str| {
+                STATUS_NAMES
+                    .iter()
+                    .position(|(name, _)| *name == value)
+                    .unwrap_or(usize::MAX)
+            };
+            groups.sort_unstable_by(|a, b| {
+                rank(&a.value)
+                    .cmp(&rank(&b.value))
+                    .then_with(|| a.value.cmp(&b.value))
+            });
+        } else {
+            groups.sort_unstable_by(|a, b| a.value.cmp(&b.value));
+        }
+        Self::from_ordered_groups(groups)
+    }
+
+    fn from_ordered_groups(groups: Vec<RollupCounter>) -> Self {
+        Self {
+            total_count: groups.iter().map(|bucket| bucket.count).sum(),
+            groups,
+        }
+    }
+}
+
 pub fn search_attr_type_of(value: &SearchAttrValue) -> SearchAttrType {
     match value {
         SearchAttrValue::Keyword(_) => SearchAttrType::Keyword,
@@ -698,8 +842,13 @@ mod tests {
 
     #[test]
     fn page_token_decode_rejects_invalid_input() {
-        let error = PageToken::decode("not-base64").unwrap_err();
-        assert!(error.to_string().contains("malformed page token"));
+        for token in [
+            "not-base64".to_owned(),
+            STANDARD.encode("not JSON"),
+            STANDARD.encode(r#"{"ct":null,"st":0,"rk":"bad","so":"Default"}"#),
+        ] {
+            assert_eq!(PageToken::decode(&token), Err(InvalidVisibilityPageToken));
+        }
     }
 
     #[test]

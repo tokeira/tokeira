@@ -197,7 +197,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     three times; Ledger rows.
     - _Requirements: 18.4_
 
-- [ ] 4. Phase D — reset
+- [x] 4. Phase D — reset
   - [x] 4.1 `reset_run_id` on extended info; deprecated override fields on describe
     - _Requirements: 16.1, 16.5_
     - DONE: `WorkflowExecutionDescription.reset_run_id`, filled by the engine's describe
@@ -243,9 +243,19 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       chains of one to four runs, in
       `crates/tokeira-runtime/src/runtime/lifecycle_fidelity_tests.rs`; it fails with
       the walk's former refusal at a deleted run.
-  - [ ] 4.5 Checkpoint: bar green; `TestResetWorkflowTestSuite`,
+  - [x] 4.5 Checkpoint: bar green; `TestResetWorkflowTestSuite`,
     `TestWorkflowResetTestSuite` (minus the metric leaf) clean three times; Ledger rows.
     - _Requirements: 18.4_
+    - DONE: the bar passed on Linux at engine `21de7d22` (rustfmt check, `cargo lint`
+      with no warnings, `cargo check --workspace`, nextest 5,573 passed and 11 skipped,
+      doctests, rustdoc with `-D warnings`). Three fresh-process runs each:
+      `TestResetWorkflowTestSuite` 17 / 0 / 0, clean; `TestWorkflowResetTestSuite`
+      11 / 1 / 0, the one failure being the metric leaf
+      `TestRepeatedResets_FailedWorkflowDoesNotDoubleCountFailedMetric`, whose registry
+      skip is task 5.1; `TestWorkflowResetWithChildTestSuite` 3 / 0 / 6, unchanged;
+      `TestWorkflowAPIBatchResetClientTestSuite` 0 / 3 / 0, unchanged, its failures
+      owned by `v132-batch-operations-and-workers`. Ledger rows under "Reset checkpoint"
+      in `docs/readiness/conformance.md`.
 
 - [ ] 5. Phase E — registry, ledger, kept-clean suites
   - [ ] 5.1 Registry skips, each with its cited reason: the in-process metric leaf,

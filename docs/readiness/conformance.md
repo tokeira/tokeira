@@ -110,6 +110,52 @@ executed failures in the table, rather than new exclusions.
 Build and property validation, plus the continue-as-new design wording correction
 approved on 2026-09-29, are recorded in the [implementation task notes](../../.kiro/specs/v132-lifecycle-fidelity/tasks.md#phase-a-validation-and-review-checkpoint--2026-09-15).
 
+### Reset checkpoint
+
+The reset suites were measured on 2026-12-12 on macOS, against engine
+`21de7d225a70ada9f900d584567753b855735283`, the reset change on the campaign branch
+`2e28fe4d3cb418199371c772124f692789718240`, and conformance fork
+`86a0f05e15b535287b350c4a1eac3255fcbe6a0e`. The server is built with
+`cargo build -p tokeirad --features conformance --locked`. Its SHA-256 is
+`71cbd8f276cadc61e9a0fc4914ccf5aedb7c1c7403802c152c221dbcf88f2557`, unchanged across
+all runs. Each invocation uses `GOTOOLCHAIN=go1.26.8`.
+
+`TestResetWorkflowTestSuite`, `TestWorkflowResetWithChildTestSuite` and
+`TestWorkflowAPIBatchResetClientTestSuite` ran against a `tokeirad` whose
+configuration file holds the network settings and an `[emergency]` table with
+`start_admission = "shadow"`. In that mode admission measures load but refuses no
+start, so the counts show the reset behaviour alone. Each run used a fresh process,
+which the suite runner reused through `TOKEIRA_CONFORMANCE_FRONTEND_ADDR`, with the
+control, metrics and authorization-callback addresses passed as the runner expects:
+
+```sh
+TOKEIRA_CONFORMANCE_CONTROL_ADDR=<control-addr> \
+TOKEIRA_CONFORMANCE_AUTH_CALLBACK_URL=<authorization-callback-url> \
+  <preserved-conformance-binary> --config <config-file>
+
+TOKEIRA_CONFORMANCE_FRONTEND_ADDR=<frontend-addr> \
+TOKEIRA_CONFORMANCE_CONTROL_ADDR=<control-addr> \
+TOKEIRA_CONFORMANCE_METRICS_ADDR=<metrics-addr> \
+TOKEIRA_CONFORMANCE_AUTH_CALLBACK_URL=<authorization-callback-url> \
+GOTOOLCHAIN=go1.26.8 \
+  go run -tags test_dep ./tests/tokeira_conformance_runsuite/ '^<Suite>$'
+```
+
+`TestWorkflowResetTestSuite` ran with start admission at its default, and no start
+was refused in its three runs.
+
+Counts are terminal Go leaf outcomes (pass / fail / skip), excluding parent nodes.
+The "before" column is the recorded v1.32.0 baseline
+(`.kiro/specs/temporal-v1.32-compatibility/reference/outcomes-v1.32.0.json`). Each
+suite produced the same counts in all three runs.
+
+| Suite | Before (P / F / S) | Each of final runs 1–3 (P / F / S) | Checkpoint status |
+|---|---:|---:|---|
+| `TestResetWorkflowTestSuite` | 16 / 1 / 0 | 17 / 0 / 0 | Clean |
+| `TestWorkflowResetTestSuite` | 9 / 3 / 0 | 11 / 1 / 0 | 1 failure: `TestRepeatedResets_FailedWorkflowDoesNotDoubleCountFailedMetric` reads an in-process metric the harness cannot capture; it is to get a registry skip with its cited reason under `v132-lifecycle-fidelity` |
+| `TestWorkflowResetWithChildTestSuite` | 3 / 0 / 6 | 3 / 0 / 6 | Unchanged; existing exclusions retained |
+| `TestWorkflowAPIBatchResetClientTestSuite` | 0 / 3 / 0 | 0 / 3 / 0 | Unchanged; the 3 failures need batch operation type `RESET_WORKFLOW` (17) in describe and the `target_executions` selector, owned by `v132-batch-operations-and-workers` |
+
 ## Tier-2 functional corpus — cluster status
 
 From the canonical run (corpus @ v1.31.0; 100 entrypoints; 1501 per-test outcomes: 1194 fail / 267

@@ -1,0 +1,547 @@
+# Requirements Document: v132 Nexus
+
+## Introduction
+
+This is the `v132-nexus` delta spec of the Temporal `1.32.0` campaign
+(`.kiro/specs/temporal-v1.32-compatibility/`, Requirement 9.1). It owns the Nexus and
+completion-callback differences between Temporal server `1.31.0` and `1.32.0` that are
+visible through the public API and measured by the `v1.32.0` functional corpus:
+completion-callback admission and its address policy, the callback URL a Nexus handler
+receives and how a callback is routed by its URL, the reserved `__temporal_system`
+endpoint and the signal-with-start operation it serves, the answers for an endpoint
+that does not exist, standalone Nexus operations as their Stock_Rejection, Nexus
+request metrics, and update completion callbacks.
+
+The compatibility authority is Temporal server at tag `v1.32.0` in the reference fork
+(`AGENTS.md` §8) and its API module `v1.63.5`. Every behavioural claim below cites
+`path:line @ v1.32.0`. Corpus assertions cite `tests/<file>.go:line @ v1.32.0`. Tokeira
+anchors cite the campaign branch `compat/temporal-1.32` at `2e28fe4d`.
+
+Baseline evidence: `../temporal-v1.32-compatibility/reference/FINDINGS-v1.32.0.md`
+(per-suite counts and owners) and `outcomes-v1.32.0.json` beside it. This spec owns these
+suites: `TestCallbacksSuiteHSM`, `TestCallbacksSuiteCHASM`, `TestCallbacksMigrationSuite`,
+`TestNexusAPIValidationTestSuite`, `TestNexusApiTestSuiteWithLegacyErrorPaths`,
+`TestNexusApiTestSuiteWithTemporalFailures`, the three `TestNexusEndpoints*Suite`
+successors, `TestNexusStandaloneTestSuite`, `TestNexusWorkflowTestSuiteHSM`,
+`TestNexusWorkflowTestSuiteCHASM`, `TestNexusWorkflowUpdateTestSuite`,
+`TestSignalWithStartFromWorkflowTestSuite`, the signal-with-start leaves of
+`TestLinksTestSuite` (shared with `v132-lifecycle-fidelity`), and the leaf
+`TestUpdateWorkflowSdkSuite/TestUpdateSameRequestIDDeduplicatesCallbacks`.
+
+This spec adds no crate, no dependency and no migration. It adds one kernel command
+sentinel and one field on an existing history event kind; the design names both, says
+why each is pure, and states the stored-format change the event field brings.
+
+### Sibling work this spec depends on or defers to
+
+- `.kiro/specs/kernel-nexus-operations/`, `runtime-nexus-dispatch/` and
+  `runtime-nexus-http-client/` implement Nexus operations scheduled by a workflow;
+  this spec adds the reserved endpoint, the endpoint-not-found answers and the callback URL a
+  worker handler receives.
+- `.kiro/specs/nexus-async-completion/` implements the inbound completion route and the
+  firing of `temporal://system` callbacks; this spec changes which URL a worker handler is
+  given and keeps the firing path.
+- `.kiro/specs/edge-nexus-http-dispatch/` and `edge-nexus-task-transport/` implement
+  the Nexus HTTP surface and task transport; this spec adds one metric and the stock refusal
+  of the standalone operation RPCs, which today name `edge-nexus-task-transport`.
+- `.kiro/specs/api-conformance-nexus-admin/` implements endpoint administration,
+  which the corpus measures clean; this spec keeps it clean and disposes of the two internal
+  endpoint suites.
+- `v132-lifecycle-fidelity` owns update requests, their `request_id` precondition,
+  response links and signal request ids. It hands `v132-nexus` the attachment of update
+  callbacks, the `__temporal_system` endpoint and every leaf that drives it
+  (`v132-lifecycle-fidelity` Requirement 7.3, 7.5).
+- A concurrent change owns how Nexus payload content types, payload metadata and
+  headers are written and read. This spec states no payload encoding.
+
+### Criteria of the existing Nexus specs that this spec changes
+
+- `edge-nexus-task-transport` Requirement 11.5 and `runtime-nexus-dispatch`
+  Requirement 5.3: an operation whose endpoint is not registered fails with the
+  non-retryable `NOT_FOUND` handler error `"endpoint not registered"` (Requirement 6.2),
+  not a descriptive "endpoint not found" message. System_Endpoint is never looked up
+  (Requirement 5.1).
+- `runtime-nexus-dispatch` Requirement 5.4: a cancel whose endpoint is not registered
+  fails the same way (Requirement 6.3) instead of being a logged no-op.
+- `kernel-nexus-operations` Requirement 2.1: it applies only to a
+  `ScheduleNexusOperation` command that passes the command-time checks of
+  Requirements 4 and 6.1; a refused command fails the workflow task instead.
+- `nexus-async-completion` Requirement 1.2 already requires System_Callback_URL for a
+  worker target; Requirement 3.1 restores it. That spec's design (Overview, item 1) and
+  its record of the worker-dispatch callback URL describe the http URL that this spec
+  replaces.
+- `edge-nexus-task-transport`: the eight standalone operation RPCs stop naming that spec
+  and answer Requirement 7.
+- `edge-nexus-http-dispatch`, `runtime-nexus-http-client` and
+  `api-conformance-nexus-admin`: no criterion changes. `edge-nexus-http-dispatch`
+  Requirement 2.4 already resolves an endpoint through the live endpoint store, which
+  Requirement 6.4 relies on; Requirement 8.1 adds a metric beside the ones that spec
+  records.
+
+## Glossary
+
+- **Target_Release**, **Stock_Rejection**, **Stock_Posture**, **Empty_Configuration**,
+  **Ledger**, **Reference_Fork**, **Conformance_Branch**: as defined by the umbrella spec
+  (`../temporal-v1.32-compatibility/requirements.md`, Glossary).
+- **Registry_Skip**: an entry in the fork's skip registry
+  (`tests/testcore/tokeira_conformance_skip.go` on Conformance_Branch) naming one test,
+  its cited reason and its classified `skip` outcome.
+- **Conformance_Override**: a dynamic-config key that the override bridge delivers to a
+  `--features conformance` `tokeirad` (`.kiro/specs/conformance-config-override/`); a
+  production build keeps the stock value as a constant.
+- **System_Endpoint**: the reserved endpoint name `__temporal_system`
+  (`common/nexus/constants.go:7-9 @ v1.32.0`). It is never stored in the endpoint
+  registry, since an endpoint name must start with a letter
+  (`service/frontend/nexus_endpoint_client.go:29 @ v1.32.0`), and a workflow addresses
+  it by name.
+- **System_Callback_URL**: the literal `temporal://system`
+  (`common/nexus/constants.go:5 @ v1.32.0`). A callback with this URL is delivered to
+  the local completion route.
+- **Internal_Callback_URL**: the literal `temporal://internal`
+  (`chasm/nexus_completion.go:13 @ v1.32.0`). A callback with this URL completes a
+  component inside the engine.
+- **Address_Rules**: the ordered list of `{Pattern, AllowInsecure}` entries under the
+  key `callback.allowedAddresses` (`chasm/lib/callback/config.go:82-94 @ v1.32.0`). The
+  stock value is the empty list.
+- **SWS_Operation**: the operation `SignalWithStartWorkflowExecution` of the service
+  `temporal.api.workflowservice.v1.WorkflowService` on System_Endpoint
+  (`chasm/lib/workflow/nexus_service.go:60-69 @ v1.32.0`).
+- **SWS_Gate**: the key `history.enableSignalWithStartFromWorkflow`, stock `false`
+  (`common/dynamicconfig/constants.go:3218-3222 @ v1.32.0`).
+- **Execution_Callback_Cap**: the key `callback.maxPerExecution`, stock `2000`
+  (`chasm/lib/callback/config.go:17-21 @ v1.32.0`).
+- **Update_Callback_Gate**: the key `history.enableUpdateCallbacks`, stock `false`
+  (`common/dynamicconfig/constants.go:3232-3235 @ v1.32.0`).
+- **Standalone_Gate**: the key `nexusoperation.enableStandalone`, stock `false`
+  (`chasm/lib/nexusoperation/config.go:32-36 @ v1.32.0`).
+
+## Scope
+
+In scope:
+
+- Completion-callback admission: the count cap and its text, the URL and header
+  checks, and the Address_Rules policy under its `1.32.0` key and stock value.
+- The callback URL a Nexus handler receives, and the delivery of a callback by its URL.
+- System_Endpoint at command time and at execution time, and SWS_Operation with
+  SWS_Gate off (its Stock_Rejection) and on (as a Conformance_Override).
+- The answers for an endpoint that is not registered, at command time, at execution
+  time and on the Nexus HTTP surface.
+- Standalone Nexus operation RPCs as their Stock_Rejection, the
+  `standalone_nexus_operation` capability, and the `state_size_bytes` fields.
+- The `nexus_request_errors` counter, the label set of `nexus_requests` on a missing
+  namespace, and the caller-side operation metrics the corpus reads.
+- Update completion callbacks attached to an update the run already knows, with
+  Update_Callback_Gate off.
+- One observable answer across the corpus's HSM and CHASM modes.
+
+Out of scope, each with the answer Tokeira still returns:
+
+- **Standalone Nexus operations beyond the gate.** Standalone_Gate is off in stock, so
+  every standalone RPC answers its Stock_Rejection (Requirement 7). The umbrella spec
+  scopes standalone operations as Stock_Rejection (Requirement 9.1). The positive
+  suite `TestNexusStandaloneTestSuite` enables the gate
+  (`tests/nexus_standalone_test.go:44-51 @ v1.32.0`) and is a Registry_Skip.
+- **Registering update completion callbacks.** Update_Callback_Gate is off in stock, so
+  callbacks are recorded and never registered (Requirement 9;
+  `service/history/workflow/mutable_state_impl.go:3355-3373 @ v1.32.0`).
+  `TestNexusWorkflowUpdateTestSuite` and `TestUpdateSameRequestIDDeduplicatesCallbacks`
+  enable the gate (`tests/nexus_workflow_update_test.go:148-153`;
+  `tests/update_workflow_sdk_test.go:390-395 @ v1.32.0`) and are Registry_Skips.
+- **Cross-namespace commands.** `system.enableCrossNamespaceCommands` stays `false` in
+  `1.32.0` as in `1.31.0` (`common/dynamicconfig/constants.go:144-146 @ v1.32.0`); no
+  change.
+- **Payload encodings, payload metadata and Nexus headers** belong to the concurrent
+  payload change. A standalone start's `user_metadata` checks are behind the
+  Standalone_Gate, which refuses first (`chasm/lib/nexusoperation/frontend.go:62-68
+  @ v1.32.0`), so no metadata check is reachable through this spec's surface.
+- **Temporal's internal representations.** Tests that inspect Temporal's completion
+  token, its HSM and CHASM trees, its persistence tables or its MatchingService are
+  Registry_Skips (Requirement 10).
+
+## Evidence From Current Code
+
+- **The callback cap reads the old key and says "workflow".**
+  `crates/tokeira-edge/src/grpc/translate.rs:135` caps a start at 32
+  (`MAX_CALLBACKS_PER_WORKFLOW`), overridable through `system.maxCallbacksPerWorkflow`
+  (`:144`), and refuses with "cannot attach more than {n} callbacks to a workflow"
+  (`:533-535`). `1.32.0` caps at Execution_Callback_Cap and says "execution". The
+  baseline's `too_many_callbacks` leaves fail on the text.
+- **Address_Rules are read under the `1.31.0` key.** `translate.rs:146` and
+  `crates/tokeira-conformance/src/lib.rs:377, 742` read
+  `component.callbacks.allowedAddresses`. The corpus writes `callback.allowedAddresses`
+  (`tests/callbacks_test.go:71-74, 234-237 @ v1.32.0`), so no rule reaches the
+  validator and the `url_not_configured` and `https_required` leaves succeed where they
+  expect `INVALID_ARGUMENT`.
+- **A production build admits every http(s) callback.** `translate.rs:751-753` returns
+  no rules outside the conformance build, and `validate_callback_url` admits any URL
+  with a host when there are no rules (`:854-857`). `1.32.0` refuses every URL other
+  than System_Callback_URL and Internal_Callback_URL when Address_Rules is empty
+  (`chasm/lib/callback/config.go:100-125 @ v1.32.0`), as `1.31.0` did under its old key
+  (`components/callbacks/config.go:56, 95 @ v1.31.0`).
+- **A worker handler receives an http URL.** `crates/tokeira-runtime/src/publisher/outbound/nexus.rs:231-249`
+  hands a worker-target handler Tokeira's own listener URL. `1.32.0` hands every
+  worker-target handler System_Callback_URL
+  (`components/nexusoperations/executors.go:124-141 @ v1.32.0`), as `1.31.0` did by
+  default (`component.nexusoperations.useSystemCallbackURL = true`,
+  `components/nexusoperations/config.go:78-80 @ v1.31.0`), so this is a standing
+  difference rather than a new one. The Go SDK copies the URL it receives into the handler
+  workflow's completion callback unchanged (`temporalnexus/operation.go:326-338` in
+  `go.temporal.io/sdk@v1.41.1`) and holds no "unknown scheme" check.
+- **System_Callback_URL already fires locally.** `crates/tokeira-runtime/src/publisher.rs:117`
+  resolves it to the configured local listener; `crates/tokeira-runtime/src/nexus.rs:71`
+  holds the constant.
+- **System_Endpoint is not served.** `crates/tokeira-kernel/src/limits.rs:34` names it
+  and `translate.rs:6092-6095` exempts its input from the size check, but the outbound
+  publisher resolves it in the endpoint registry and fails the operation with
+  "nexus endpoint not found: __temporal_system" (`outbound/nexus.rs:308-321`). The
+  baseline's links and signal-with-start-from-workflow suites fail on that text.
+- **No endpoint is checked at command time.** The kernel's schedule arm
+  (`crates/tokeira-kernel/src/kernel.rs:6809-6845`) checks the input size and the
+  pending count only. `1.32.0` fails the workflow task when the endpoint is not in the
+  registry (`components/nexusoperations/workflow/commands.go:91-109 @ v1.32.0`).
+- **Execution-time not-found has its own text.** `outbound/nexus.rs:310` and `:370`
+  fail with an `ApplicationFailure` "nexus endpoint not found: <name>", retryable.
+  `1.32.0` fails with a `NOT_FOUND` handler error "endpoint not registered"
+  (`components/nexusoperations/executors.go:174-191 @ v1.32.0`).
+- **Standalone operation RPCs name the wrong spec.**
+  `crates/tokeira-edge/src/grpc/workflow_service.rs:4215-4262` answers all eight with
+  the `deferred_unary!` text naming `edge-nexus-task-transport`.
+  `crates/tokeira-edge/src/translate/mod.rs:742-743` advertises
+  `standalone_nexus_operation` from a field documented as deferred to `v132-nexus`.
+- **No error counter.** `crates/tokeira-edge/src/metrics.rs:59-66` defines the request
+  and preprocess-error counters; there is no counterpart of `nexus_request_errors`
+  (`common/metrics/metric_defs.go:766-767`;
+  `service/frontend/nexus_handler.go:106-111 @ v1.32.0`).
+- **The history-side callback cap is 32-based.** The edge passes its cap to the kernel
+  as `completion_callback_limit` (`crates/tokeira-kernel/src/command.rs:1237`), whose
+  refusal text (`kernel.rs:9586-9593`) already matches `1.32.0`
+  (`chasm/lib/workflow/workflow.go:136-140 @ v1.32.0`); only the limit's source
+  changes.
+- **Update callbacks are not attached.** `v132-lifecycle-fidelity` records the `request_id` precondition and
+  leaves attachment to `v132-nexus` (`v132-lifecycle-fidelity` Requirement 7.5). Tokeira writes no
+  `WorkflowExecutionOptionsUpdated` event for an update attachment.
+
+## Requirements
+
+### Requirement 1: Completion-callback address policy
+
+**User Story:** As an operator running stock configuration, I want a start's completion
+callbacks checked against the same address policy as `1.32.0`, so that a callback can
+only reach an address the namespace allows.
+
+#### Acceptance Criteria
+
+1. THE address policy SHALL be read from the key `callback.allowedAddresses`, and THE
+   key `component.callbacks.allowedAddresses` SHALL no longer be read
+   (`chasm/lib/callback/config.go:82-94`; `service/frontend/fx.go:904-913 @ v1.32.0`).
+2. WHEN a Nexus callback URL equals System_Callback_URL or Internal_Callback_URL
+   exactly, THE URL SHALL be admitted without consulting Address_Rules
+   (`chasm/lib/callback/config.go:100-104 @ v1.32.0`). For example,
+   `temporal://system` is admitted, and `temporal://system/x` is checked as any other
+   URL and refused for its scheme.
+3. WHEN any other URL does not parse, THE start SHALL fail `INVALID_ARGUMENT`
+   `"invalid callback url: <parse error>"`; WHEN its scheme is neither `http` nor
+   `https`, `"invalid url: unknown scheme: <url>"`; WHEN its host is empty,
+   `"invalid url: missing host"` (`chasm/lib/callback/config.go:105-113 @ v1.32.0`).
+4. WHEN Address_Rules holds entries, THE URL's host and port SHALL be matched against
+   each entry's pattern in order, `*` matching any run of characters and every other
+   character matching itself; THE first matching entry SHALL decide: an `http` URL on
+   an entry without `AllowInsecure` fails `INVALID_ARGUMENT`
+   `"invalid url: callback address does not allow insecure connections: <url>"`, and
+   any other match is admitted (`chasm/lib/callback/config.go:114-150, 180-194
+   @ v1.32.0`; `tests/callbacks_test.go:220-223 @ v1.32.0`).
+5. WHEN no entry matches, including when Address_Rules is empty, THE start SHALL fail
+   `INVALID_ARGUMENT` `"invalid url: url does not match any configured callback
+   address: <url>"` (`chasm/lib/callback/config.go:124 @ v1.32.0`;
+   `tests/callbacks_test.go:215-218 @ v1.32.0`). Under Empty_Configuration, a start
+   carrying `http://example.com/cb` is refused with that message.
+6. WHEN an entry has an empty pattern, THE entry SHALL be ignored; WHEN the value is not
+   a list of such entries, THE whole value SHALL be ignored and the empty list SHALL
+   apply (`chasm/lib/callback/config.go:152-178`;
+   `common/dynamicconfig/collection.go:305, 373 @ v1.32.0`).
+7. THE key `callback.allowedAddresses` SHALL be a Conformance_Override; a production
+   build SHALL use the stock empty list.
+8. THE checks SHALL run in the order of `Validate`: the count cap (Requirement 2.1)
+   first, then for each Nexus callback in order its URL length, its address, and its
+   header size; an `Internal` variant is skipped
+   (`chasm/lib/callback/validator.go:41-84 @ v1.32.0`). The URL-length and header-size
+   texts stay as today: `"invalid url: url length longer than max length allowed of
+   <n>"` and `"invalid header: header size longer than max allowed size of <n>"`
+   (`:52-57, 71-75`).
+
+### Requirement 2: Completion-callback count caps
+
+**User Story:** As an SDK user, I want the callback cap and its message to be the
+`1.32.0` ones, so that the limits I see match the server I target.
+
+#### Acceptance Criteria
+
+1. WHEN a start carries more than Execution_Callback_Cap callbacks, THE start SHALL
+   fail `INVALID_ARGUMENT` `"cannot attach more than <n> callbacks to an execution"`
+   with `<n>` the cap (`chasm/lib/callback/validator.go:42-47 @ v1.32.0`;
+   `tests/callbacks_test.go:210-213 @ v1.32.0`). With the stock cap, 2000 callbacks are
+   admitted and 2001 are refused.
+2. THE key `system.maxCallbacksPerWorkflow` SHALL no longer bound a start's callbacks,
+   since `1.32.0` stock creates callbacks in its CHASM implementation and reads
+   Execution_Callback_Cap there (`service/history/workflow/mutable_state_impl.go:3392-3408,
+   3460-3472`; `service/history/configs/config.go:512`;
+   `common/dynamicconfig/constants.go:3211-3216 @ v1.32.0`).
+3. WHEN callbacks are attached to an existing run (a start that uses the running
+   workflow with `attach_completion_callbacks`) and the run's total would exceed
+   Execution_Callback_Cap, THE request SHALL fail `FAILED_PRECONDITION`
+   `"cannot attach more than <n> callbacks to a workflow (<m> callbacks already
+   attached)"` (`chasm/lib/workflow/workflow.go:136-140 @ v1.32.0`).
+4. THE key `callback.maxPerExecution` SHALL be a Conformance_Override; a production
+   build SHALL use 2000.
+
+### Requirement 3: The callback URL a handler receives, and routing by URL
+
+**User Story:** As a Nexus user, I want a worker handler to receive the same callback
+URL `1.32.0` sends, and every callback delivered by its URL as `1.32.0` delivers it, so
+that handlers and the address policy work unchanged.
+
+#### Acceptance Criteria
+
+1. WHEN Tokeira starts an operation on an endpoint whose target is a worker, THE
+   `StartOperation` request SHALL carry callback URL System_Callback_URL and the
+   completion token in its callback header (`components/nexusoperations/executors.go:124-141,
+   262-267 @ v1.32.0`).
+2. WHEN the target is an external endpoint, THE callback URL SHALL remain Tokeira's
+   addressable completion URL, as `1.32.0` builds one from its callback template for
+   external targets (`components/nexusoperations/executors.go:136-137, 143-160
+   @ v1.32.0`).
+3. WHEN a callback fires, THE delivery SHALL be chosen by its URL: System_Callback_URL
+   goes to the local completion route; Internal_Callback_URL completes the in-engine
+   component; any other URL is sent to that URL
+   (`chasm/lib/callback/component.go:96-110`; `chasm/lib/callback/request.go:105-118
+   @ v1.32.0`).
+4. WHEN a callback request carries the legacy `source` header, THE header SHALL NOT
+   route the request internally, matching stock `callback.inspectSourceHeader = false`
+   (`chasm/lib/callback/config.go:41-48`; `chasm/lib/callback/request.go:119-122
+   @ v1.32.0`).
+5. WHEN a workflow started by a worker handler carries a System_Callback_URL callback
+   and completes, THE caller's operation SHALL resolve exactly as it does today through
+   the inbound completion route (`.kiro/specs/nexus-async-completion/`).
+
+### Requirement 4: System_Endpoint at command time
+
+**User Story:** As a workflow author, I want a `ScheduleNexusOperation` command naming
+System_Endpoint to be checked as `1.32.0` checks it, so that a bad command fails the
+workflow task with the same cause and message.
+
+#### Acceptance Criteria
+
+1. WHEN a command names System_Endpoint, THE endpoint registry SHALL NOT be consulted
+   (`components/nexusoperations/workflow/commands.go:53-55 @ v1.32.0`).
+2. WHEN that command carries a non-empty `nexus_header`, THE workflow task SHALL fail
+   with cause `BAD_SCHEDULE_NEXUS_OPERATION_ATTRIBUTES` and message
+   `"ScheduleNexusOperationCommandAttributes.NexusHeader must be empty when using
+   __temporal_system endpoint"` (`:55-60`).
+3. WHEN its `service` is not served at System_Endpoint, THE workflow task SHALL fail
+   with that cause and message `service "<service>" not found`; WHEN its `operation` is
+   not served by that service, `operation "<operation>" not found`; WHEN its input does
+   not decode as the operation's request, `failed to decode input payload: <error>`
+   (`chasm/nexus_operation_processor.go:85, 154, 198`;
+   `components/nexusoperations/workflow/commands.go:61-86 @ v1.32.0`).
+4. THE only service served at System_Endpoint in a production build SHALL be
+   `temporal.api.workflowservice.v1.WorkflowService` with the single operation
+   SWS_Operation (`chasm/lib/workflow/library.go:80-96 @ v1.32.0`). The `TestService`
+   that the corpus calls is registered only in builds tagged `test_dep`
+   (`chasm/lib/tests/fx.go:1-15 @ v1.32.0`), so a production `1.32.0` server answers
+   it with `service "TestService" not found`.
+5. WHEN SWS_Gate is off and a command names SWS_Operation with an input that decodes,
+   THE `RespondWorkflowTaskCompleted` call SHALL fail `UNIMPLEMENTED`
+   `"SignalWithStart operation is disabled"`, the workflow task SHALL stay started, and
+   no history SHALL be written (`chasm/lib/workflow/nexus_service.go:18, 79-82`;
+   `components/nexusoperations/workflow/commands.go:86-87`;
+   `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:368-375
+   @ v1.32.0`). This is the Stock_Rejection.
+6. WHEN SWS_Gate is on, THE command's input SHALL be checked in this order, each
+   failure failing the workflow task with cause `BAD_SCHEDULE_NEXUS_OPERATION_ATTRIBUTES`
+   and the message shown: a namespace other than the workflow's,
+   `Namespace in request "<a>" does not match namespace in context "<b>"`; a non-empty
+   `request_id`, `RequestID should not be set on the request`; non-empty `links`,
+   `Links should not be set on the request`; then the request checks a
+   `SignalWithStartWorkflowExecution` call makes (`chasm/lib/workflow/nexus_service.go:79-122
+   @ v1.32.0`). An empty namespace takes the workflow's.
+7. THE remaining command checks (service and operation name lengths, timeouts, header
+   keys and size, the pending-operation limit) SHALL apply after these, unchanged, and
+   System_Endpoint's input SHALL stay exempt from the payload size check
+   (`components/nexusoperations/workflow/commands.go:94-181 @ v1.32.0`).
+8. THE key `history.enableSignalWithStartFromWorkflow` SHALL be a Conformance_Override;
+   a production build SHALL use `false`.
+
+### Requirement 5: SWS_Operation at execution time
+
+**User Story:** As a workflow author with SWS_Gate on, I want a scheduled
+signal-with-start operation to complete as it does in `1.32.0`, so that the caller
+sees the target's run and the link between the two workflows.
+
+#### Acceptance Criteria
+
+1. WHEN a scheduled operation names System_Endpoint, THE operation SHALL be run inside
+   the engine and never sent over HTTP (`components/nexusoperations/executors.go:272-274,
+   1112 @ v1.32.0`).
+2. WHEN SWS_Operation runs, THE engine SHALL perform `SignalWithStartWorkflowExecution`
+   in the caller's namespace with the operation's request id as `request_id` and the
+   caller's `NexusOperationScheduled` event link as the request's link
+   (`chasm/lib/workflow/nexus_service.go:27-56, 90-108 @ v1.32.0`).
+3. WHEN it succeeds, THE caller's history SHALL record `NexusOperationCompleted` whose
+   result decodes as a `SignalWithStartWorkflowExecutionResponse` carrying `run_id`,
+   `started` and `signal_link` (`:52-56`; `tests/signal_with_start_from_workflow_test.go:83-148
+   @ v1.32.0`), and the handler link added to the operation SHALL name the target's
+   signal event (`:46-50`).
+4. WHEN it fails with an error a `SignalWithStartWorkflowExecution` call would return,
+   THE caller's history SHALL record `NexusOperationFailed` with the failure
+   `startOnHistoryService` builds from that error
+   (`components/nexusoperations/executors.go:1112 @ v1.32.0`;
+   `service/history/handler.go:2543-2600 @ v1.32.0`); for example, a reuse policy that
+   rejects the duplicate fails the operation, as
+   `tests/signal_with_start_from_workflow_test.go:428-448 @ v1.32.0` asserts.
+5. WHEN SWS_Gate was turned off after the command was accepted, THE operation SHALL
+   fail with the refusal `"SignalWithStart operation is disabled"`
+   (`chasm/lib/workflow/nexus_service.go:32-34 @ v1.32.0`).
+6. THE target workflow SHALL receive the backlink and request id that a direct
+   `SignalWithStartWorkflowExecution` with the same link gives it (`v132-lifecycle-fidelity` Requirements on
+   signal links and request ids apply unchanged).
+
+### Requirement 6: Endpoint-not-found answers
+
+**User Story:** As a workflow author, I want a command or a request naming an endpoint
+that does not exist to be answered as `1.32.0` answers it, so that my error handling
+matches.
+
+#### Acceptance Criteria
+
+1. WHEN a `ScheduleNexusOperation` command names an endpoint other than System_Endpoint
+   that is not registered in the namespace, THE workflow task SHALL fail with cause
+   `BAD_SCHEDULE_NEXUS_OPERATION_ATTRIBUTES` and message `endpoint "<name>" not found`
+   (`components/nexusoperations/workflow/commands.go:91-99 @ v1.32.0`).
+2. WHEN a scheduled operation's endpoint was deleted before its start is attempted,
+   THE operation SHALL fail with a non-retryable `NOT_FOUND` handler error
+   `"endpoint not registered"` (`components/nexusoperations/executors.go:174-191
+   @ v1.32.0`).
+3. WHEN a cancel is attempted for an operation whose endpoint was deleted, THE cancel
+   SHALL fail the same way (`components/nexusoperations/executors.go:694-711 @ v1.32.0`).
+   A cancel for an operation on System_Endpoint SHALL NOT consult the endpoint registry
+   (`:694, 737-739`).
+4. WHEN an endpoint is created and a Nexus HTTP request names it immediately after the
+   create returns, THE request SHALL find it. The `1.32.0` corpus no longer waits for
+   the endpoint to load (`tests/nexus_api_test.go`, the `TestNexusStartOperation_Outcomes`
+   and `TestNexusCancelOperation_Outcomes` bodies @ v1.32.0).
+5. WHEN a Nexus HTTP request names a namespace that does not exist, THE answer SHALL
+   be a `NOT_FOUND` handler error `namespace not found: "<ns>"`, and exactly one
+   `nexus_requests` sample SHALL be recorded with labels `namespace`, `method`,
+   `outcome = namespace_not_found`, `nexus_endpoint = _unknown_` and
+   `service_name = frontend` and no other label
+   (`tests/nexus_api_validation_test.go:30-57 @ v1.32.0`).
+
+### Requirement 7: Standalone Nexus operations as their Stock_Rejection
+
+**User Story:** As an operator running stock configuration, I want every standalone
+Nexus operation RPC refused as `1.32.0` refuses it, so that no undocumented behaviour
+appears.
+
+#### Acceptance Criteria
+
+1. WHEN any of `StartNexusOperationExecution`, `DescribeNexusOperationExecution`,
+   `PollNexusOperationExecution`, `ListNexusOperationExecutions`,
+   `CountNexusOperationExecutions`, `RequestCancelNexusOperationExecution`,
+   `TerminateNexusOperationExecution` or `DeleteNexusOperationExecution` is called on an
+   existing namespace, THE call SHALL fail `UNIMPLEMENTED`
+   `"Standalone Nexus operation is disabled"` before any request field is checked
+   (`chasm/lib/nexusoperation/frontend.go:34, 62-68, 93-99, 118-124, 142-148, 204-210,
+   234-240, 262-268, 290-296, 319-321 @ v1.32.0`).
+2. `DescribeNamespace` SHALL advertise `capabilities.standalone_nexus_operation = false`
+   (umbrella Contract Policy; `chasm/lib/nexusoperation/config.go:32-36 @ v1.32.0`).
+3. THE fields `NexusOperationExecutionInfo.state_size_bytes` and
+   `NexusOperationExecutionListInfo.state_size_bytes` SHALL never be emitted, because
+   the only responses that carry them are refused by criterion 1.
+4. THE Feature_Matrix rows for the eight RPCs SHALL name `v132-nexus` and the Stock_Rejection.
+
+### Requirement 8: Nexus request and operation metrics
+
+**User Story:** As an operator, I want the Nexus metrics `1.32.0` emits, so that the
+dashboards I built for it work.
+
+#### Acceptance Criteria
+
+1. WHEN a Nexus HTTP request ends with an error, THE edge SHALL record one
+   `nexus_request_errors` sample with the same labels as its `nexus_requests` sample; a
+   request that ends without an error SHALL record none
+   (`service/frontend/nexus_handler.go:106-111 @ v1.32.0`). The error-free outcomes are
+   `sync_success` and `async_success` for a start and `success` for a cancel
+   (`service/frontend/nexus_handler.go:491, 499, 708`;
+   `tests/nexus_api_test.go:319-331, 578-590 @ v1.32.0`). For example, a cancel that
+   answers `success` records no error sample, and a start that answers `handler_error`
+   records one.
+2. WHEN a workflow's Nexus operation reaches a terminal state, THE runtime SHALL record
+   one sample of the matching `nexus_operation_success`, `nexus_operation_fail`,
+   `nexus_operation_cancel` or `nexus_operation_timeout` counter and one
+   `nexus_operation_schedule_to_close_latency` sample, each labelled with `namespace`,
+   `nexus_endpoint` and `workflowType` (the caller's workflow type)
+   (`components/nexusoperations/metrics.go:22-100`;
+   `chasm/lib/nexusoperation/metrics.go:15-39 @ v1.32.0`;
+   `tests/nexus_workflow_test.go:570-620 @ v1.32.0`).
+3. THE fork's metrics bridge SHALL map each new engine metric to its Temporal name.
+
+### Requirement 9: Update completion callbacks with Update_Callback_Gate off
+
+**User Story:** As an SDK user, I want callbacks I attach to an update the workflow
+already knows to be recorded in history as `1.32.0` records them, so that history
+matches even though the callbacks are not registered.
+
+#### Acceptance Criteria
+
+1. WHEN an `UpdateWorkflowExecution` request with `completion_callbacks` and a
+   `request_id` names an update the run has accepted, THE run SHALL record a
+   `WorkflowExecutionOptionsUpdated` event whose only content is one
+   `workflow_update_options` entry with `update_id`, `attached_request_id` and
+   `attached_completion_callbacks`, unless the run already holds that request id, in
+   which case nothing is written (`service/history/workflow/update/update.go:435-439,
+   478-499`; `service/history/api/updateworkflow/api.go:168-177 @ v1.32.0`).
+2. WHEN it names an update the run has sent to a worker but not accepted, THE request
+   SHALL be held with the update, a second request with the same request id SHALL not
+   be held again, and each held request SHALL be recorded as in criterion 1 when the
+   update is accepted (`update.go:411-433, 466-476`).
+3. WHEN it names an update that completed, or one in an earlier state, THE request SHALL
+   proceed with nothing attached (`update.go:440-445`).
+4. THE callbacks SHALL NOT be registered, fired or counted against
+   Execution_Callback_Cap, and `DescribeNamespace` SHALL keep advertising
+   `workflow_update_callbacks = false`
+   (`service/history/workflow/mutable_state_impl.go:3355-3373 @ v1.32.0`).
+5. THE request id SHALL become one of the run's known request ids, so a later
+   attachment with it writes nothing (`update.go:483-486`).
+
+### Requirement 10: One answer across modes, and corpus dispositions
+
+**User Story:** As the integration seat, I want every `v132-nexus` suite clean or classified,
+with each skip cited, so that the Ledger shows exactly what Tokeira answers.
+
+#### Acceptance Criteria
+
+1. THE HSM and CHASM modes of a suite SHALL get the same answers from Tokeira, which
+   has one implementation of callbacks and Nexus operations; a mode switch SHALL change
+   nothing observable.
+2. THE following SHALL be Registry_Skips, each with its cited reason:
+   - `TestNexusWorkflowTestSuite{HSM,CHASM}` leaves whose names contain `CrossTree` or
+     `AfterFrameworkFlip`: they move operations between Temporal's HSM and CHASM trees
+     (`tests/nexus_workflow_test.go:278-499, 2046-2139, 3325 @ v1.32.0`);
+   - `TestNexusWorkflowTestSuite{HSM,CHASM}/TestNexusOperationSystemEndpoint`: it calls
+     `TestService`, which only a `test_dep` build serves (`chasm/lib/tests/fx.go:1
+     @ v1.32.0`); Requirement 4.4 states the production answer;
+   - `TestCallbacksSuite{HSM,CHASM}/TestScheduledCallbackTokenMigration_LegacyWriteEnvelopeRead`:
+     it decodes Temporal's internal completion token (`tests/callbacks_test.go:78-183
+     @ v1.32.0`);
+   - `TestNexusEndpointsCommonSuite` and `TestNexusEndpointsMatchingSuite`: they read
+     Temporal's persistence and MatchingService endpoint tables
+     (`tests/nexus_endpoint_test.go @ v1.32.0`); `TestNexusEndpointsOperatorSuite`
+     keeps the public coverage;
+   - `TestNexusStandaloneTestSuite`, `TestNexusWorkflowUpdateTestSuite` and
+     `TestUpdateWorkflowSdkSuite/TestUpdateSameRequestIDDeduplicatesCallbacks`: each
+     enables a gate that is off in stock (Out of scope).
+3. EVERY other failing or unfinished `v132-nexus` leaf in the baseline SHALL be replayed, its
+   cause recorded in `design.md` § Replay signatures, and fixed under the requirement
+   it falls in or raised to the integration seat.
+4. THE `v132-nexus` suites SHALL come out clean or classified three times in a row, and their
+   Ledger rows SHALL be updated.

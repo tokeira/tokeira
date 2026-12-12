@@ -1,0 +1,154 @@
+# Implementation Plan
+
+Each top-level group lands as one reviewable PR, in order. Every group ends green on the
+`AGENTS.md` §10.4 bar. Property tests carry
+`// Feature: v132-nexus, Property N: <title>`.
+
+- [ ] 1. Callback admission and routing by URL
+  - [ ] 1.1 Read the address policy under `callback.allowedAddresses`
+    - Rename the key in `crates/tokeira-edge/src/grpc/translate.rs` and
+      `crates/tokeira-conformance/src/lib.rs`; return the stock empty list in a
+      production build; remove the no-rules accept branch; check scheme on the parsed
+      URI in the order parse, scheme, host, rules.
+    - _Requirements: 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8_
+  - [ ] 1.2 Cap a start's callbacks at `callback.maxPerExecution`
+    - `MAX_CALLBACKS_PER_EXECUTION = 2000`, overridable in the conformance build; the
+      refusal says "to an execution"; pass the same cap on as
+      `completion_callback_limit`; update the tests that pin 32 and "workflow".
+    - _Requirements: 2.1, 2.2, 2.3, 2.4_
+  - [ ] 1.3 Hand worker handlers `temporal://system`
+    - Worker-target arm of `crates/tokeira-runtime/src/publisher/outbound/nexus.rs`
+      sets `SYSTEM_CALLBACK_URL`; the token stays in the callback header; the external
+      arm is unchanged; confirm the inbound route ignores a `source` header.
+    - _Requirements: 3.1, 3.2, 3.3, 3.4, 3.5_
+  - [ ] 1.4 Classification ledger
+    - Add `callback.allowedAddresses` and `callback.maxPerExecution` as
+      conformance-only overrides, `Wired`, `v132-nexus` owner, `v1.32.0` evidence; record
+      `component.callbacks.allowedAddresses` as retired and `system.maxCallbacksPerWorkflow`
+      as no longer bounding a start; `check-temporal` clean.
+    - _Requirements: 1.7, 2.4_
+  - [ ] 1.5 Property tests: Property 1, Property 2, Property 3, Property 4, Property 5
+    - Tags: `… Property 1: address policy decision`, `… Property 2: wildcard pattern
+      equivalence`, `… Property 3: callback check order`, `… Property 4: execution
+      cap`, `… Property 5: worker handlers receive the system callback URL`
+    - _Requirements: 1.2–1.6, 1.8, 2.1, 2.3, 3.1, 3.5_
+  - [ ] 1.6 Checkpoint: bar green; corpus `TestCallbacksSuiteHSM`,
+    `TestCallbacksSuiteCHASM` (minus the token-migration leaf) and
+    `TestCallbacksMigrationSuite` clean three times; Ledger rows updated.
+    - _Requirements: 10.4_
+
+- [ ] 2. The reserved endpoint and endpoint-not-found answers
+  - [ ] 2.1 Replay the `v132-nexus` leaves whose cause is not yet known
+    - `TestNexusAsyncOperationWithMultipleCallers`, `…AsyncCompletionBeforeStart`,
+      `…AsyncFailure`, `…AsyncCompletionAfterReset`, `…ScheduleToCloseTimeout`,
+      `…StartsStandaloneActivityBidirectionalLinks`,
+      `…AsyncStandaloneActivityCompletionBeforeStart` in both modes, after group 1;
+      record each cause in `design.md` § Replay signatures and assign it to a
+      requirement, or raise it to the integration seat.
+    - _Requirements: 10.3_
+  - [ ] 2.2 Kernel sentinel `WorkflowCommand::InvalidNexusOperation`
+    - Fails the workflow task with `BAD_SCHEDULE_NEXUS_OPERATION_ATTRIBUTES` and the
+      message, and reschedules, as `InvalidSearchAttributes` does.
+    - _Requirements: 4.2, 4.3, 4.6, 6.1_
+  - [ ] 2.3 Command-time checks in the edge
+    - System_Endpoint: header, static service and operation table, decode, SWS_Gate
+      (`UNIMPLEMENTED`, nothing proposed), request fields, request validation. Other
+      endpoints: registry lookup, `endpoint "<name>" not found`. Wire
+      `history.enableSignalWithStartFromWorkflow` as a conformance-only override.
+    - _Requirements: 4.1–4.8, 6.1_
+  - [ ] 2.4 Run SWS_Operation in-process
+    - New System_Endpoint arm in the outbound publisher: gate re-check, request
+      rewrite, the runtime's signal-with-start, fenced resolution with the encoded
+      response and the handler link; service errors as `startOnHistoryService` builds
+      them.
+    - _Requirements: 5.1–5.6_
+  - [ ] 2.5 `NOT_FOUND` "endpoint not registered" at execution time
+    - Both `None` arms in `outbound/nexus.rs`, start and cancel; confirm a just-created
+      endpoint is found by the HTTP path.
+    - _Requirements: 6.2, 6.3, 6.4_
+  - [ ] 2.6 Classification ledger: `history.enableSignalWithStartFromWorkflow` to a
+    conformance-only override, `Wired`, `v132-nexus` owner; `check-temporal` clean.
+    - _Requirements: 4.8_
+  - [ ] 2.7 Property tests: Property 6, Property 7, Property 8
+    - Tags: `… Property 6: system-endpoint command refusal order`, `… Property 7:
+      unregistered endpoint at command time`, `… Property 8: SWS_Operation is
+      idempotent across retries`
+    - _Requirements: 4.1–4.7, 5.2, 5.3, 6.1_
+  - [ ] 2.8 Checkpoint: bar green; corpus `TestSignalWithStartFromWorkflowTestSuite`,
+    the signal-with-start leaves of `TestLinksTestSuite`, and
+    `TestNexusWorkflowTestSuiteHSM` and `TestNexusWorkflowTestSuiteCHASM` (minus their
+    Registry_Skips) clean three times; Ledger rows updated.
+    - _Requirements: 10.1, 10.4_
+
+- [ ] 3. Standalone refusals, metrics and update-callback attachment
+  - [ ] 3.1 Refuse the eight standalone RPCs with the Stock_Rejection
+    - Replace the `deferred_unary!` handlers; namespace check first; capability doc
+      and Feature_Matrix rows name `v132-nexus`.
+    - _Requirements: 7.1, 7.2, 7.3, 7.4_
+  - [ ] 3.2 `nexus_request_errors`
+    - Edge counter recorded with every non-success `nexus_requests` sample; fix the
+      namespace-not-found label set the replay finds; fork bridge mapping.
+    - _Requirements: 6.5, 8.1, 8.3_
+  - [ ] 3.3 Caller-side operation metrics
+    - Four terminal counters and the schedule-to-close latency, labelled with namespace,
+      endpoint and caller workflow type, recorded after the resolving transition commits;
+      fork bridge mapping.
+    - _Requirements: 8.2, 8.3_
+  - [ ] 3.4 Record update-callback attachments
+    - Kernel: `workflow_update_options` on `WorkflowExecutionOptionsUpdated` and
+      `held_callbacks` on `PendingUpdate`. Storage: a new history-batch envelope
+      version with the previous one read as legacy, and a state-extension section for
+      the held callbacks, with round-trip and legacy-read tests. Attach on an
+      accepted update, hold on a sent one, flush after acceptance, dedupe by request
+      id; register nothing. Edge: serialize the field.
+    - _Requirements: 9.1–9.5_
+  - [ ] 3.5 Property tests: Property 9, Property 10, Property 11
+    - Tags: `… Property 9: standalone refusal`, `… Property 10: error counter pairs
+      with request counter`, `… Property 11: update-callback attachment events`
+    - _Requirements: 7.1, 7.3, 8.1, 9.1–9.5_
+  - [ ] 3.6 Checkpoint: bar green; corpus `TestNexusApiTestSuiteWithLegacyErrorPaths`,
+    `TestNexusApiTestSuiteWithTemporalFailures`, `TestNexusAPIValidationTestSuite` and
+    `TestNexusEndpointsOperatorSuite` clean three times; Ledger rows updated.
+    - _Requirements: 10.4_
+
+- [ ] 4. Registry and Ledger
+  - [ ] 4.1 Registry_Skips, each with its cited reason: the `CrossTree` and
+    `AfterFrameworkFlip` leaves, `TestNexusOperationSystemEndpoint`, the token-migration
+    leaves, `TestNexusEndpointsCommonSuite`, `TestNexusEndpointsMatchingSuite`,
+    `TestNexusStandaloneTestSuite`, `TestNexusWorkflowUpdateTestSuite`, and
+    `TestUpdateWorkflowSdkSuite/TestUpdateSameRequestIDDeduplicatesCallbacks`.
+    - _Requirements: 10.2_
+  - [ ] 4.2 Checkpoint: bar green; corpus `TestCallbacksSuiteHSM`, `TestCallbacksSuiteCHASM`,
+    `TestNexusWorkflowTestSuiteHSM`, `TestNexusWorkflowTestSuiteCHASM`,
+    `TestNexusEndpointsCommonSuite`, `TestNexusEndpointsMatchingSuite`,
+    `TestNexusStandaloneTestSuite`, `TestNexusWorkflowUpdateTestSuite` and
+    `TestUpdateWorkflowSdkSuite` clean or classified three times; every `v132-nexus`
+    Ledger row updated.
+    - _Requirements: 10.4_
+
+## Task Dependency Graph
+
+```mermaid
+flowchart LR
+  G1[1 callbacks] --> G2[2 reserved endpoint]
+  G2 --> G3[3 refusals, metrics, update callbacks]
+  G1 --> G4[4 registry]
+  G2 --> G4
+  G3 --> G4
+```
+
+Group 1 comes first because a worker handler's `temporal://system` callback must pass
+the new address policy before the reserved endpoint's suites can run clean. Task 3.4
+runs after `v132-lifecycle-fidelity`'s update `request_id` precondition has landed.
+
+## Notes
+
+- Registry_Skips may be added to the fork as soon as their group's checkpoint runs, so
+  each checkpoint measures only the leaves its group owns.
+- Task 2.3 decodes the System_Endpoint input with the proto-first payload rule of the
+  concurrent payload change, so it lands after that change.
+- The signal-with-start leaves of `TestLinksTestSuite` in checkpoint 2.8 also need
+  `v132-lifecycle-fidelity`'s signal backlinks; they come out clean only after both.
+- No task changes a table, a column or a migration. Task 3.4 changes the stored
+  format of history batches and adds a state-extension section (`design.md`
+  § Where the design touches §2, §3 and storage).

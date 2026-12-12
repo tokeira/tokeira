@@ -1,0 +1,135 @@
+# Implementation Plan
+
+The work lands as two reviewable PRs on `compat/temporal-1.32`, in order, after this
+spec is approved. Every task cites the requirements it implements; every design property
+has a required property-based test task. Corpus checkpoints run the named suites on
+`tokeira/conformance-v1.32.0` three times against `tokeirad` built with
+`--features conformance`.
+
+- [ ] 1. Group 1 — the parser and the converter rules
+  - [ ] 1.1 Confirm the division is stored
+    - Show, with a projection test, that a start request's `TemporalNamespaceDivision`
+      lands as a predefined `Keyword` attribute row readable by `resolve_attr`. If it
+      does not, stop and report: storing it is a storage change outside this spec.
+    - _Requirements: 8.1_
+  - [ ] 1.2 `query_parser.rs`: tokenizer and recursive-descent parser
+    - The grammar of requirements Requirement 2; `<>` read as `!=`; keywords
+      case-insensitive; backquoted names; single- and double-quoted strings; signed
+      numbers; `GROUP BY`, `ORDER BY` and `LIMIT` clauses; function calls kept as a
+      node so the compiler refuses them; nesting bounded at sqlparser's level with its
+      text; malformed input refused with the `syntax error at position <n> near
+      '<token>'` shape counted over the prefixed statement.
+    - _Requirements: 2.1–2.8_
+  - [ ] 1.3 Property test: Property 1 — the converter is total and refusals have one shape
+    - Generators: arbitrary strings, token soups from the grammar's alphabet, and
+      parentheses nested past the bound.
+    - Tag: `// Feature: v132-visibility-query-converter, Property 1: the converter is total and refusals have one shape`
+    - _Requirements: 1.2, 1.4, 2.4_
+  - [ ] 1.4 `compile_query` with `QuerySurface` and `CompiledQuery`
+    - Replace `compile_filter`'s splitter with the parser; the stage order of
+      requirements Requirement 1.5; within a comparison, field then value then
+      operator; `InvalidVisibilityQuery` keeps refusals apart from registry
+      unavailability.
+    - _Requirements: 1.1, 1.5_
+  - [ ] 1.5 Field resolution per surface
+    - The five-step order; activity aliases taken from the activity archetype's
+      registered mapper and offered only on `QuerySurface::Activity`; `ScheduleId` and
+      `TemporalScheduleId` → `WorkflowId` with the value unchanged; `archetype` and the
+      division → archetype-column mapping only on `QuerySurface::Component`; the
+      `invalid search attribute: <name>` refusal.
+    - _Requirements: 3.1–3.5, 9.1_
+  - [ ] 1.6 Property test: Property 4 — resolution order
+    - Tag: `// Feature: v132-visibility-query-converter, Property 4: resolution order`
+    - _Requirements: 3.1–3.5, 9.1_
+  - [ ] 1.7 Operators by type
+    - The operator table; the upper-cased operator refusal; `BETWEEN`/`NOT BETWEEN`
+      type check; `STARTS_WITH` literal-string check; `KeywordList` `IN` tuple check.
+    - _Requirements: 4.1–4.5_
+  - [ ] 1.8 Property test: Property 2 — operator acceptance matches the type table
+    - Reference model: the table transcribed from `converter.go:93-136 @ v1.32.0`.
+    - Tag: `// Feature: v132-visibility-query-converter, Property 2: operator acceptance matches the type table`
+    - _Requirements: 4.1–4.3_
+  - [ ] 1.9 Values and coercion
+    - `validateValueType`'s rules with Go `%#v` and type names in the refusal; unquoted
+      words refused as right-side column names; signs on numbers only; `Int`/`Double`
+      cross-kind values; `ExecutionStatus` short name, full name or number compiled to
+      the short name; `ExecutionDuration` integer or duration string (`ns us µs ms s m
+      h d`, signed, fractional, `hh:mm:ss`) compiled to nanoseconds; empty `Text`
+      refused; every `IN` item and both `BETWEEN` ends checked.
+    - _Requirements: 5.1–5.10_
+  - [ ] 1.10 Property test: Property 3 — value typing matches `validateValueType`
+    - Reference model written from `converter.go:518-790 @ v1.32.0` and
+      `query/util.go:137-151 @ v1.32.0`; the duration oracle is a table of strings
+      with their `1.32.0` nanosecond values.
+    - Tag: `// Feature: v132-visibility-query-converter, Property 3: value typing matches validateValueType`
+    - _Requirements: 5.1–5.10_
+  - [ ] 1.11 Three-valued negation in both stores
+    - Both stores move to SQL's three-valued logic. The in-memory evaluator
+      (`crates/tokeira-projection/src/memory.rs:570,601-607`) evaluates to
+      true / false / unknown and returns only true. The DSQL compiler stops wrapping a
+      two-valued match in `NOT (…)` (`dsql_store.rs:1455`) and stops compiling
+      `KeywordList`/`Text` `!=` as `NOT EXISTS` (`dsql_store.rs:1579-1587`). One
+      way that gives SQL's answer: push each `NOT` down to the comparisons
+      (De Morgan), and let a negated comparison also require the field to be present.
+    - _Requirements: 4.6_
+  - [ ] 1.12 Property test: Property 8 — three-valued negation
+    - Differential: DSQL-compiled predicate vs in-memory evaluator vs a three-valued
+      reference, over generated rows with absent fields.
+    - Tag: `// Feature: v132-visibility-query-converter, Property 8: three-valued negation`
+    - _Requirements: 4.6_
+  - [ ] 1.13 Refusal texts reach the wire
+    - `InvalidVisibilityQuery` displays `invalid query: {0}`; the edge's `BadRequest`
+      mapping is unchanged; `ComponentQueryError::InvalidQuery` carries the new text.
+    - _Requirements: 1.2, 9.2_
+  - [ ] 1.14 Property test: Property 7 — refusal precedence
+    - Tag: `// Feature: v132-visibility-query-converter, Property 7: refusal precedence`
+    - _Requirements: 1.5, 7.1–7.3_
+  - [ ] 1.15 Checkpoint: crate tests and clippy green for `tokeira-projection` and
+    `tokeira-edge`; `TestWorkflowVisibilityTestSuite` and
+    `TestWorkflowAliasSearchAttributeTestSuite` clean three times; Ledger rows 4.23 and
+    4.26 updated.
+    - _Requirements: 12.1_
+
+- [ ] 2. Group 2 — `GROUP BY`, `ORDER BY` and the division
+  - [ ] 2.1 `GROUP BY` and `ORDER BY` in the converter
+    - Single-field check; allowlist `ExecutionStatus`, `TemporalNamespaceDivision`,
+      `TemporalLowCardinalityKeyword*`; refusal naming the field as written; `ORDER BY`
+      resolved, `Text` refused, then the clause refused; List and Scan validate and
+      ignore the group.
+    - _Requirements: 6.1–6.4, 6.8, 7.1–7.4_
+  - [ ] 2.2 Remove the edge's `GROUP BY` parsing
+    - Delete `split_count_group_by`; pass the query unchanged from
+      `count_request_to_edge` and `count_activity_request_to_edge`; drop `group_by` from
+      the projection count requests; delete `parse_group_by`.
+    - _Requirements: 6.9_
+  - [ ] 2.3 The default division condition
+    - Conjoin `TemporalNamespaceDivision IS NULL` on the workflow surface when the
+      query names no division; the activity surface compares a division against the
+      archetype id written in decimal; forced scopes unchanged. Answer the unfiltered
+      workflow `GROUP BY ExecutionStatus` count as the rollup minus the grouped count
+      of runs with a division (design, "Query service"); measure on DSQL the list and
+      count paths with the condition present, and report the numbers in the PR.
+    - _Requirements: 1.3, 8.1–8.6_
+  - [ ] 2.4 Property test: Property 5 — the default division condition
+    - Tag: `// Feature: v132-visibility-query-converter, Property 5: the default division condition`
+    - _Requirements: 8.1–8.4, 1.3_
+  - [ ] 2.5 Grouped counts
+    - Division groups bucket absent values under `""`; status groups ordered by number,
+      other groups by value in byte order; `count` is the sum of the groups.
+    - _Requirements: 6.5–6.7_
+  - [ ] 2.6 Property test: Property 6 — grouped counts
+    - Tag: `// Feature: v132-visibility-query-converter, Property 6: grouped counts`
+    - _Requirements: 6.1–6.7_
+  - [ ] 2.7 Configuration record
+    - Record the switch's flip to `true` in
+      `docs/conformance/v1.32.0/tokeira-configuration.md` with its `1.32.0` citation;
+      the classification row stays a pinned behavioural constant with no override.
+    - _Requirements: 10.1, 10.2, 12.3_
+  - [ ] 2.8 Checkpoint: crate tests and clippy green; `TestAdvancedVisibilitySuite` and
+    `TestAdvancedVisibilitySuiteLegacy` clean three times, the legacy entrypoint
+    running with its converter override labelled as not honoured;
+    `TestWorkflowVisibilityTestSuite` and `TestWorkflowAliasSearchAttributeTestSuite`
+    still clean; Ledger row 4.24 updated; the batch `…/VisibilityQuery` leaves and
+    `TestScheduleCountsVisibility`, `TestScheduleNextActionTimeVisibility` re-run once
+    with outcomes reported to their owning specs.
+    - _Requirements: 11.1–11.3, 12.1, 12.2_

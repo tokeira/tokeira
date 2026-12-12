@@ -2839,7 +2839,7 @@ fn validate_workflow_id(workflow_id: &str) -> Result<(), ProtoConversionError> {
 /// The refusal of an over-long `value`, in the form v1.32.0's request validator
 /// uses: what is too long, then its length in bytes and the limit
 /// (`chasm/lib/workflow/validator.go:58, 162, 170, 182 @ v1.32.0`).
-fn exceeds_maximum_allowed_length(what: &str, value: &str) -> ProtoConversionError {
+pub(crate) fn exceeds_maximum_allowed_length(what: &str, value: &str) -> ProtoConversionError {
     ProtoConversionError::InvalidArgument(format!(
         "{what} exceeds maximum allowed length ({}/{MAX_ID_LENGTH_LIMIT})",
         value.len()
@@ -2968,7 +2968,7 @@ pub(crate) fn validate_identity_length(identity: &str) -> Result<(), ProtoConver
 /// parent component to justify. An unspecified kind counts as normal, which
 /// changes no check here. These texts are v1.31.0's own: lower case, with no
 /// full stop.
-fn validate_user_task_queue(
+pub(crate) fn validate_user_task_queue(
     task_queue: Option<&taskqueue_proto::TaskQueue>,
 ) -> Result<&taskqueue_proto::TaskQueue, ProtoConversionError> {
     let task_queue = task_queue.ok_or_else(|| invalid_argument("taskQueue is not set"))?;

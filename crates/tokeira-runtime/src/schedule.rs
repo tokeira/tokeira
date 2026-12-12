@@ -23,7 +23,8 @@ use tokeira_kernel::{
     CancelRequest, LoadedRun, StartRequest, TerminateRequest, WorkflowIdConflictPolicy,
     WorkflowIdReusePolicy,
 };
-use tokeira_projection::filter::compile_schedule_filter;
+use tokeira_projection::filter::{ScheduleFilter, ScheduleFilterTarget, compile_schedule_filter};
+use tokeira_proto::conversions::common::payload_to_failure;
 use tokeira_storage::RunRepository;
 use tokeira_types::{
     ExecutionRef, ExecutionStatus, Headers, Memo, NamespaceId, Payload, Payloads, RequestContext,
@@ -128,10 +129,34 @@ impl Default for SchedulePolicies {
     fn default() -> Self {
         Self {
             overlap_policy: OverlapPolicy::Skip,
-            catchup_window: Duration::days(365),
+            catchup_window: DEFAULT_CATCHUP_WINDOW,
             pause_on_failure: false,
             keep_original_workflow_id: false,
         }
+    }
+}
+
+/// The catchup window of a schedule that sets none
+/// (`chasm/lib/scheduler/config.go:88 @ v1.32.0`).
+pub const DEFAULT_CATCHUP_WINDOW: Duration = Duration::days(365);
+
+/// The shortest catchup window a schedule may have
+/// (`chasm/lib/scheduler/config.go:89 @ v1.32.0`).
+pub const MIN_CATCHUP_WINDOW: Duration = Duration::seconds(10);
+
+/// Resolve a requested catchup window to the one the schedule uses and
+/// describe reports.
+///
+/// An unset, zero or negative window takes the default; a positive one shorter
+/// than the minimum is raised to it (`catchupWindow`,
+/// `chasm/lib/scheduler/spec_processor.go:242-249 @ v1.32.0`). For example, a
+/// window of 1 s resolves to 10 s and a window of 0 to 365 days. Resolving at
+/// create and update, rather than at each use, is what lets describe report
+/// the window in force, as v1.32.0 does.
+pub fn resolve_catchup_window(requested: Option<Duration>) -> Duration {
+    match requested {
+        Some(window) if window.is_positive() => window.max(MIN_CATCHUP_WINDOW),
+        _ => DEFAULT_CATCHUP_WINDOW,
     }
 }
 
@@ -192,6 +217,35 @@ impl ScheduleInfo {
 pub struct BufferedAction {
     pub nominal_time: OffsetDateTime,
     pub overlap_policy_override: Option<OverlapPolicy>,
+    /// Whether a trigger or a backfill buffered this action. A manual action
+    /// keeps its bypass of the pause, the remaining-actions limit and the
+    /// catchup window when the buffer releases it, as v1.32.0's buffered start
+    /// keeps its `Manual` flag (`service/worker/scheduler/workflow.go:750-753,
+    /// 1414 @ v1.32.0`).
+    pub manual: bool,
+}
+
+impl BufferedAction {
+    /// The origin to process this action with when the buffer releases it.
+    pub fn origin(&self) -> ActionOrigin {
+        if self.manual {
+            ActionOrigin::Manual
+        } else {
+            ActionOrigin::Buffer
+        }
+    }
+}
+
+/// Where a schedule action came from, which decides the gates it passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionOrigin {
+    /// The spec produced it on this evaluation: every gate applies.
+    Spec,
+    /// The buffer released a spec action produced earlier: the pause and the
+    /// limit apply, the catchup window does not.
+    Buffer,
+    /// A trigger or a backfill: no gate applies.
+    Manual,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -342,35 +396,25 @@ impl ScheduleStore {
             .ok_or(ScheduleError::NotFound)
     }
 
+    /// List a namespace's schedules that satisfy `query`, ordered by schedule
+    /// ID. `now` dates the next action time a query on
+    /// `ScheduleNextActionTime` compares, the same instant describe and list
+    /// report it from.
     pub fn list(
         &self,
         namespace_id: NamespaceId,
         page_size: usize,
         page_token: &[u8],
         query: Option<&str>,
+        now: OffsetDateTime,
     ) -> Result<(Vec<ScheduleEntry>, Option<Vec<u8>>), ScheduleCountError> {
-        let filter = query
-            .map(str::trim)
-            .filter(|query| !query.is_empty())
-            .map(compile_schedule_filter)
-            .transpose()
-            .map_err(|_| ScheduleCountError::UnsupportedQuery)?;
+        let filter = compile_optional_schedule_filter(query)?;
         let mut entries: Vec<_> = self
             .schedules
             .iter()
             .filter(|entry| entry.key().0 == namespace_id)
+            .filter(|entry| schedule_matches(filter.as_ref(), entry.value(), now))
             .map(|entry| entry.value().clone())
-            .filter(|schedule| {
-                filter.as_ref().is_none_or(|filter| {
-                    filter.matches(
-                        &schedule.schedule_id.0,
-                        schedule.namespace_id,
-                        schedule.state.paused,
-                        &schedule.state.notes,
-                        &schedule.search_attributes,
-                    )
-                })
-            })
             .collect();
         entries.sort_by(|a, b| a.schedule_id.cmp(&b.schedule_id));
         let start = (decode_page_token(page_token).unwrap_or(0) as usize).min(entries.len());
@@ -387,37 +431,31 @@ impl ScheduleStore {
             .count()
     }
 
+    /// Count a namespace's schedules that satisfy `query`, with the same
+    /// filter and `now` as [`Self::list`], so list and count always agree.
     pub fn count_schedules(
         &self,
         namespace_id: &NamespaceId,
         query: Option<&str>,
+        now: OffsetDateTime,
     ) -> Result<u64, ScheduleCountError> {
-        let filter = query
-            .map(str::trim)
-            .filter(|query| !query.is_empty())
-            .map(compile_schedule_filter)
-            .transpose()
-            .map_err(|_| ScheduleCountError::UnsupportedQuery)?;
-
+        let filter = compile_optional_schedule_filter(query)?;
         let count = self
             .schedules
             .iter()
             .filter(|entry| entry.key().0 == *namespace_id)
-            .filter(|entry| {
-                filter.as_ref().is_none_or(|filter| {
-                    let schedule = entry.value();
-                    filter.matches(
-                        &schedule.schedule_id.0,
-                        schedule.namespace_id,
-                        schedule.state.paused,
-                        &schedule.state.notes,
-                        &schedule.search_attributes,
-                    )
-                })
-            })
+            .filter(|entry| schedule_matches(filter.as_ref(), entry.value(), now))
             .count();
-
         Ok(count as u64)
+    }
+
+    /// Every schedule, paused or not. A paused schedule still tracks its
+    /// running workflows to completion and may still run manual actions.
+    pub fn all_schedules(&self) -> Vec<ScheduleEntry> {
+        self.schedules
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect()
     }
 
     pub fn all_active_schedules(&self) -> Vec<ScheduleEntry> {
@@ -479,6 +517,48 @@ pub enum OverlapDecision {
     Buffer,
     CancelOther(Vec<WorkflowExecution>),
     TerminateOther(Vec<WorkflowExecution>),
+}
+
+fn compile_optional_schedule_filter(
+    query: Option<&str>,
+) -> Result<Option<ScheduleFilter>, ScheduleCountError> {
+    query
+        .map(str::trim)
+        .filter(|query| !query.is_empty())
+        .map(compile_schedule_filter)
+        .transpose()
+        .map_err(|_| ScheduleCountError::UnsupportedQuery)
+}
+
+/// Evaluate a schedule query against the schedule's live state.
+///
+/// The counts mirror the scheduler's `ScheduleRunningWorkflowCount` and
+/// `ScheduleBufferedStartsCount`: the workflows the schedule still watches and
+/// the starts waiting in its buffer (`chasm/lib/scheduler/scheduler.go:1016-1026
+/// @ v1.32.0`). The next action time is the first time describe would report,
+/// and is computed only for a query that reads it.
+fn schedule_matches(
+    filter: Option<&ScheduleFilter>,
+    schedule: &ScheduleEntry,
+    now: OffsetDateTime,
+) -> bool {
+    let Some(filter) = filter else {
+        return true;
+    };
+    let next_action_time = filter
+        .references_next_action_time()
+        .then(|| compute_next_times(&schedule.spec, now, 1, &schedule.schedule_id))
+        .and_then(|times| times.first().copied());
+    filter.matches(&ScheduleFilterTarget {
+        schedule_id: &schedule.schedule_id.0,
+        namespace_id: schedule.namespace_id,
+        paused: schedule.state.paused,
+        notes: &schedule.state.notes,
+        search_attributes: &schedule.search_attributes,
+        next_action_time,
+        running_workflow_count: schedule.info.running_workflows.len() as i64,
+        buffered_starts_count: schedule.info.buffered_actions.len() as i64,
+    })
 }
 
 /// Resolve an overlap policy into a concrete decision for one due action.
@@ -1086,6 +1166,7 @@ pub async fn evaluate_all_schedules<R>(
                 &schedule_id,
                 nominal_time,
                 None,
+                ActionOrigin::Spec,
                 now,
             )
             .await;
@@ -1095,10 +1176,22 @@ pub async fn evaluate_all_schedules<R>(
 
 /// Process one due (or buffered/triggered) action for a schedule.
 ///
-/// Enforces, in order: the remaining-action limit, the catchup window (firings
-/// older than the window are counted as missed and dropped rather than run, so a
-/// long outage cannot unleash a backlog of stale starts), then the overlap
-/// policy decision.
+/// Enforces, in order: the pause and the remaining-action limit, the catchup
+/// window (firings older than the window are counted as missed and dropped
+/// rather than run, so a long outage cannot unleash a backlog of stale starts),
+/// then the overlap policy decision. A manual action, from a trigger or a
+/// backfill, skips all three gates: v1.32.0 allows it whatever the schedule's
+/// state and never measures it against the catchup window
+/// (`canTakeScheduledAction`, `processTimeRange`,
+/// `service/worker/scheduler/workflow.go:727, 750-753 @ v1.32.0`). An action
+/// the pause or the limit refuses is dropped, as v1.32.0 drops a buffered start
+/// it cannot take (`:1388-1414`). Only an action the spec produces now is
+/// measured against the catchup window: one released from the buffer passed
+/// that check when it was produced, and v1.32.0's `processBuffer` does not
+/// measure it again however long it waited (`:1376-1414`).
+// One action's identity, its overrides and the clock: grouping them in a struct
+// would add a type every caller fills in once.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_due_action<R>(
     store: &ScheduleStore,
     runtime: &TokeiraRuntime<R>,
@@ -1106,6 +1199,7 @@ pub async fn handle_due_action<R>(
     schedule_id: &ScheduleId,
     nominal_time: OffsetDateTime,
     overlap_override: Option<OverlapPolicy>,
+    origin: ActionOrigin,
     now: OffsetDateTime,
 ) where
     R: RunRepository + 'static,
@@ -1113,10 +1207,14 @@ pub async fn handle_due_action<R>(
     let Ok(entry) = store.describe(namespace_id, schedule_id) else {
         return;
     };
-    if entry.state.limited_actions && entry.state.remaining_actions <= 0 {
+    let manual = origin == ActionOrigin::Manual;
+    if !manual
+        && (entry.state.paused
+            || (entry.state.limited_actions && entry.state.remaining_actions <= 0))
+    {
         return;
     }
-    if now - nominal_time > entry.policies.catchup_window {
+    if origin == ActionOrigin::Spec && now - nominal_time > entry.policies.catchup_window {
         let _ = store.update(namespace_id, schedule_id, &[], |current| {
             current.info.missed_catchup_window += 1;
         });
@@ -1136,6 +1234,7 @@ pub async fn handle_due_action<R>(
                 schedule_id,
                 nominal_time,
                 now,
+                manual,
             )
             .await;
         }
@@ -1155,6 +1254,7 @@ pub async fn handle_due_action<R>(
                 current.info.buffered_actions.push_back(BufferedAction {
                     nominal_time,
                     overlap_policy_override: overlap_override,
+                    manual,
                 });
             });
         }
@@ -1190,6 +1290,7 @@ pub async fn handle_due_action<R>(
                 schedule_id,
                 nominal_time,
                 now,
+                manual,
             )
             .await;
         }
@@ -1198,6 +1299,9 @@ pub async fn handle_due_action<R>(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CompletedWorkflowObservation {
+    workflow_id: WorkflowId,
+    /// The run the schedule started, which its recent action names, even when
+    /// the chain closed on a later run.
     run_id: RunId,
     status: ExecutionStatus,
     result: Option<Payloads>,
@@ -1242,7 +1346,11 @@ pub async fn reconcile_running_workflows<R>(store: &ScheduleStore, runtime: &Tok
 where
     R: RunRepository + 'static,
 {
-    for entry in store.all_active_schedules() {
+    // Every schedule, the paused ones included: v1.32.0 records a scheduled
+    // workflow's completion and removes it from the running set whether or
+    // not the schedule is paused (`service/worker/scheduler/workflow.go:900-921
+    // @ v1.32.0`).
+    for entry in store.all_schedules() {
         if entry.info.running_workflows.is_empty() {
             continue;
         }
@@ -1250,17 +1358,18 @@ where
         let mut completed = Vec::new();
         let mut still_running = Vec::new();
         for workflow in &entry.info.running_workflows {
-            match runtime.repo().load_run(workflow.run_key).await {
-                Ok(LoadedRun::Existing(state)) if state.status.is_open() => {
+            match load_chain_latest_run(runtime, workflow).await {
+                Some(state) if state.status.is_open() => {
                     still_running.push(workflow.clone());
                 }
-                Ok(LoadedRun::Existing(state)) => completed.push(CompletedWorkflowObservation {
+                Some(state) => completed.push(CompletedWorkflowObservation {
+                    workflow_id: workflow.workflow_id.clone(),
                     run_id: workflow.run_id,
                     status: state.status,
                     result: state.close_result,
                     failure: state.close_failure,
                 }),
-                _ => completed_without_state = true,
+                None => completed_without_state = true,
             }
         }
         let any_completed = completed_without_state || !completed.is_empty();
@@ -1268,15 +1377,21 @@ where
         let _ = store.update(entry.namespace_id, &entry.schedule_id, &[], |current| {
             current.info.running_workflows = still_running;
             apply_completed_workflows(current, &completed);
-            if any_completed && current.policies.pause_on_failure {
+            // The first failed or timed-out run pauses the schedule; a paused
+            // schedule keeps its notes (`workflow.go:923-938 @ v1.32.0`).
+            if current.policies.pause_on_failure
+                && !current.state.paused
+                && let Some(note) = completed.iter().find_map(pause_on_failure_note)
+            {
                 current.state.paused = true;
-                current.state.notes = "paused after scheduled workflow completed".to_string();
+                current.state.notes = note;
             }
-            // Only release a buffered action once the schedule is fully idle and
-            // not paused, so buffering never lets two runs overlap.
+            // Only release a buffered action once the schedule is fully idle, so
+            // buffering never lets two runs overlap. On a paused schedule a
+            // released manual action still runs and any other is dropped
+            // (`handle_due_action`).
             if any_completed
                 && current.info.running_workflows.is_empty()
-                && !current.state.paused
                 && let Some(buffered) = current.info.buffered_actions.pop_front()
             {
                 buffered_to_run.push(buffered);
@@ -1290,10 +1405,96 @@ where
                 &entry.schedule_id,
                 buffered.nominal_time,
                 buffered.overlap_policy_override,
+                buffered.origin(),
                 runtime.clock().now(),
             )
             .await;
         }
+    }
+}
+
+/// Load the latest run of the execution chain a scheduled start began, or
+/// `None` when the started run cannot be loaded.
+///
+/// v1.32.0's scheduler watches a start by its workflow ID and first execution
+/// run ID: it reads the workflow's current run and takes that run's status if
+/// it belongs to the same chain (`service/worker/scheduler/activities.go:116-147,
+/// workflow.go:1609, 1636 @ v1.32.0`). A continued-as-new or reset run
+/// therefore keeps the schedule's action running, and the action completes with
+/// the chain's last run. A run belongs to the chain when its chain root, the
+/// first run it descends from by continue-as-new or reset, is the started run's.
+/// An unrelated later run under the same workflow ID has its own root, so the
+/// started run's own state decides.
+async fn load_chain_latest_run<R>(
+    runtime: &TokeiraRuntime<R>,
+    workflow: &WorkflowExecution,
+) -> Option<tokeira_kernel::WorkflowState>
+where
+    R: RunRepository + 'static,
+{
+    let LoadedRun::Existing(started) = runtime.repo().load_run(workflow.run_key).await.ok()? else {
+        return None;
+    };
+    if started.status.is_open() {
+        return Some(started);
+    }
+    let latest_key = runtime
+        .repo()
+        .find_latest_run(workflow.namespace_id, &workflow.workflow_id)
+        .await
+        .ok()
+        .flatten()
+        .filter(|key| *key != workflow.run_key);
+    if let Some(latest_key) = latest_key
+        && let Ok(LoadedRun::Existing(latest)) = runtime.repo().load_run(latest_key).await
+        && chain_root(&latest) == chain_root(&started)
+    {
+        return Some(latest);
+    }
+    Some(started)
+}
+
+/// The first run of the chain `state` belongs to.
+///
+/// A continued-as-new run carries the chain's first run as
+/// `first_execution_run_id`. A reset run replays its base run's start, so it
+/// carries the same first run when the base had one; a reset of a chain's first
+/// run, whose start names no first run, carries the base as
+/// `original_execution_run_id` instead (`runtime/reset.rs`).
+fn chain_root(state: &tokeira_kernel::WorkflowState) -> RunId {
+    state
+        .first_execution_run_id
+        .or(state.original_execution_run_id)
+        .unwrap_or(state.run_id)
+}
+
+/// The note v1.32.0's workflow-backed scheduler writes when a run's close
+/// pauses the schedule, or `None` for a close that does not pause it. Only a
+/// failure or a timeout counts: a canceled or terminated run counts only when
+/// `CanceledTerminatedCountAsFailures` is set, which defaults to false and
+/// which Tokeira does not offer (`service/worker/scheduler/workflow.go:204,
+/// 923-938 @ v1.32.0`).
+///
+/// The CHASM scheduler pauses on the same statuses but writes
+/// `"paused, workflow failed: <workflow_id>"` or
+/// `"paused, workflow timedout: <workflow_id>"`
+/// (`chasm/lib/scheduler/scheduler.go:606-614, 667-676 @ v1.32.0`). Tokeira
+/// follows the workflow-backed scheduler, which v1.32.0 uses by default.
+fn pause_on_failure_note(observation: &CompletedWorkflowObservation) -> Option<String> {
+    let workflow_id = &observation.workflow_id.0;
+    match observation.status {
+        ExecutionStatus::Failed => {
+            let message = observation
+                .failure
+                .as_ref()
+                .map(|failure| payload_to_failure(failure).message)
+                .unwrap_or_default();
+            Some(format!(
+                "paused due to workflow failure: {workflow_id}: {message}"
+            ))
+        }
+        ExecutionStatus::TimedOut => Some(format!("paused due to workflow timeout: {workflow_id}")),
+        _ => None,
     }
 }
 
@@ -1316,6 +1517,10 @@ fn workflow_execution_status(status: ExecutionStatus) -> WorkflowExecutionStatus
 /// `Running`/`StartFailed` status so `reconcile_running_workflows` and the
 /// overlap policy track it correctly. `nominal_time` is the scheduled instant;
 /// `actual_time` is when the engine actually fired it (they differ on catchup).
+/// A `manual` start leaves `remaining_actions` alone: v1.32.0 decrements the
+/// limit only for an action the schedule's spec produced
+/// (`canTakeScheduledAction`, `service/worker/scheduler/workflow.go:750-772
+/// @ v1.32.0`).
 pub async fn trigger_schedule_action<R>(
     store: &ScheduleStore,
     runtime: &TokeiraRuntime<R>,
@@ -1323,6 +1528,7 @@ pub async fn trigger_schedule_action<R>(
     schedule_id: &ScheduleId,
     nominal_time: OffsetDateTime,
     actual_time: OffsetDateTime,
+    manual: bool,
 ) -> Result<(), ScheduleError>
 where
     R: RunRepository + 'static,
@@ -1471,7 +1677,7 @@ where
             && result.start_workflow_status == WorkflowExecutionStatus::Running
         {
             current.info.running_workflows.push(workflow);
-            if current.state.limited_actions {
+            if current.state.limited_actions && !manual {
                 current.state.remaining_actions -= 1;
             }
         }
@@ -1681,6 +1887,7 @@ mod tests {
         apply_completed_workflows(
             &mut entry,
             &[CompletedWorkflowObservation {
+                workflow_id: WorkflowId("wf".to_string()),
                 run_id: first_run,
                 status: ExecutionStatus::Completed,
                 result: Some(successful_result.clone()),
@@ -1691,6 +1898,7 @@ mod tests {
         apply_completed_workflows(
             &mut entry,
             &[CompletedWorkflowObservation {
+                workflow_id: WorkflowId("wf".to_string()),
                 run_id: second_run,
                 status: ExecutionStatus::Failed,
                 result: None,
@@ -1751,7 +1959,13 @@ mod tests {
         store.create(custom).expect("create custom schedule");
 
         let (system_matches, _) = store
-            .list(namespace_id, 1, &[], Some("ScheduleId = 'system-id'"))
+            .list(
+                namespace_id,
+                1,
+                &[],
+                Some("ScheduleId = 'system-id'"),
+                OffsetDateTime::UNIX_EPOCH,
+            )
             .expect("system query");
         assert_eq!(system_matches[0].schedule_id.0, "system-id");
 
@@ -1761,6 +1975,7 @@ mod tests {
                 1,
                 &[],
                 Some("ScheduleId IN ('custom-value', 'other')"),
+                OffsetDateTime::UNIX_EPOCH,
             )
             .expect("custom query");
         assert_eq!(custom_matches[0].schedule_id.0, "different-system-id");
@@ -2059,6 +2274,7 @@ mod tests {
             &schedule_id,
             OffsetDateTime::UNIX_EPOCH,
             None,
+            ActionOrigin::Spec,
             OffsetDateTime::UNIX_EPOCH + Duration::seconds(10),
         )
         .await;
@@ -2088,6 +2304,7 @@ mod tests {
             &schedule_id,
             OffsetDateTime::UNIX_EPOCH,
             None,
+            ActionOrigin::Spec,
             OffsetDateTime::UNIX_EPOCH + Duration::seconds(10),
         )
         .await;
@@ -2118,6 +2335,7 @@ mod tests {
             &schedule_id,
             OffsetDateTime::UNIX_EPOCH,
             None,
+            ActionOrigin::Spec,
             OffsetDateTime::UNIX_EPOCH,
         )
         .await;
@@ -2130,8 +2348,11 @@ mod tests {
         shutdown(&mut runtime).await;
     }
 
+    // v1.32.0 reads a run it cannot find as status UNSPECIFIED, which is not a
+    // failure: the run leaves the running set and the schedule stays unpaused
+    // (`service/worker/scheduler/activities.go:134-138 @ v1.32.0`).
     #[tokio::test]
-    async fn pause_on_failure_pauses_after_running_workflow_closes() {
+    async fn a_run_that_cannot_be_loaded_leaves_without_pausing() {
         let store = ScheduleStore::new();
         let mut entry = sample_entry("pause-on-failure");
         entry.policies.pause_on_failure = true;
@@ -2151,7 +2372,8 @@ mod tests {
         let stored = store
             .describe(namespace_id, &schedule_id)
             .expect("describe");
-        assert!(stored.state.paused);
+        assert!(!stored.state.paused);
+        assert!(stored.state.notes.is_empty());
         assert!(stored.info.running_workflows.is_empty());
         shutdown(&mut runtime).await;
     }
@@ -2173,6 +2395,7 @@ mod tests {
             &schedule_id,
             OffsetDateTime::UNIX_EPOCH,
             OffsetDateTime::UNIX_EPOCH,
+            false,
         )
         .await
         .expect("trigger");
@@ -2346,6 +2569,690 @@ mod tests {
             let generated = schedule_workflow_id(&workflow_id, nominal, false);
             prop_assert_eq!(generated.clone(), schedule_workflow_id(&workflow_id, nominal, false));
             prop_assert_ne!(generated, workflow_id);
+        }
+    }
+
+    fn phantom_run(namespace_id: NamespaceId) -> WorkflowExecution {
+        // No run exists under this key, so reconciliation treats it as closed.
+        WorkflowExecution {
+            namespace_id,
+            workflow_id: WorkflowId("closed".to_string()),
+            run_id: RunId::new(),
+            run_key: RunKey::new(),
+        }
+    }
+
+    // A backfill matches from its start time inclusive: v1.32.0 moves the start
+    // back a millisecond and asks for the times after it
+    // (`service/worker/scheduler/workflow.go:478-485 @ v1.32.0`).
+    #[test]
+    fn a_backfill_range_includes_its_start() {
+        let entry = sample_entry("inclusive-backfill");
+        let start = OffsetDateTime::UNIX_EPOCH + Duration::seconds(120);
+        assert_eq!(
+            compute_matching_times(
+                &entry.spec,
+                start,
+                start + Duration::seconds(60),
+                &entry.schedule_id
+            ),
+            vec![start, start + Duration::seconds(60)]
+        );
+    }
+
+    // A released buffered action keeps its manual bypass: on a paused schedule
+    // a manual one runs and leaves the limit alone, and any other is dropped
+    // (`service/worker/scheduler/workflow.go:1388-1414 @ v1.32.0`).
+    #[tokio::test]
+    async fn a_paused_schedule_releases_only_manual_buffered_actions() {
+        for manual in [true, false] {
+            let store = ScheduleStore::new();
+            let mut entry = sample_entry("paused-buffer");
+            entry.state.paused = true;
+            entry.state.limited_actions = true;
+            entry.state.remaining_actions = 0;
+            entry
+                .info
+                .running_workflows
+                .push(phantom_run(entry.namespace_id));
+            entry.info.buffered_actions.push_back(BufferedAction {
+                nominal_time: OffsetDateTime::UNIX_EPOCH,
+                overlap_policy_override: Some(OverlapPolicy::AllowAll),
+                manual,
+            });
+            let namespace_id = entry.namespace_id;
+            let schedule_id = entry.schedule_id.clone();
+            store.create(entry).expect("create");
+            let mut runtime = make_runtime(Arc::new(InMemoryStore::default()));
+
+            reconcile_running_workflows(&store, &runtime).await;
+
+            let stored = store
+                .describe(namespace_id, &schedule_id)
+                .expect("describe");
+            assert!(stored.info.buffered_actions.is_empty());
+            assert_eq!(stored.info.action_count, i64::from(manual));
+            assert_eq!(stored.info.running_workflows.len(), usize::from(manual));
+            assert_eq!(stored.state.remaining_actions, 0);
+            assert!(stored.state.paused);
+            shutdown(&mut runtime).await;
+        }
+    }
+
+    // A manual action that the overlap policy buffers keeps its flag.
+    #[tokio::test]
+    async fn a_buffered_manual_action_keeps_its_flag() {
+        let store = ScheduleStore::new();
+        let mut entry = sample_entry("buffer-flag");
+        entry.state.paused = true;
+        entry
+            .info
+            .running_workflows
+            .push(phantom_run(entry.namespace_id));
+        let namespace_id = entry.namespace_id;
+        let schedule_id = entry.schedule_id.clone();
+        store.create(entry).expect("create");
+        let mut runtime = make_runtime(Arc::new(InMemoryStore::default()));
+
+        handle_due_action(
+            &store,
+            &runtime,
+            namespace_id,
+            &schedule_id,
+            OffsetDateTime::UNIX_EPOCH,
+            Some(OverlapPolicy::BufferAll),
+            ActionOrigin::Manual,
+            OffsetDateTime::UNIX_EPOCH + Duration::days(400),
+        )
+        .await;
+
+        let stored = store
+            .describe(namespace_id, &schedule_id)
+            .expect("describe");
+        assert_eq!(
+            stored.info.buffered_actions.iter().collect::<Vec<_>>(),
+            vec![&BufferedAction {
+                nominal_time: OffsetDateTime::UNIX_EPOCH,
+                overlap_policy_override: Some(OverlapPolicy::BufferAll),
+                manual: true,
+            }]
+        );
+        assert_eq!(stored.info.missed_catchup_window, 0);
+        shutdown(&mut runtime).await;
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+        // Feature: v132-lifecycle-fidelity, Property 15: manual schedule actions bypass gates
+        #[test]
+        fn prop_manual_schedule_actions_bypass_gates(
+            paused in any::<bool>(),
+            limited in any::<bool>(),
+            remaining in 0i64..3,
+            catchup_seconds in 10i64..100,
+            age_seconds in 0i64..1000,
+            actions in 1usize..4,
+        ) {
+            let executor = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a test executor");
+            executor.block_on(async {
+                let store = ScheduleStore::new();
+                let mut entry = sample_entry("manual-prop");
+                entry.state.paused = paused;
+                entry.state.limited_actions = limited;
+                entry.state.remaining_actions = remaining;
+                entry.policies.catchup_window = Duration::seconds(catchup_seconds);
+                let namespace_id = entry.namespace_id;
+                let schedule_id = entry.schedule_id.clone();
+                store.create(entry).expect("create");
+                let mut runtime = make_runtime(Arc::new(InMemoryStore::default()));
+                let now = OffsetDateTime::UNIX_EPOCH + Duration::days(30);
+                for index in 0..actions {
+                    handle_due_action(
+                        &store,
+                        &runtime,
+                        namespace_id,
+                        &schedule_id,
+                        now - Duration::seconds(age_seconds) + Duration::seconds(index as i64),
+                        Some(OverlapPolicy::AllowAll),
+                        ActionOrigin::Manual,
+                        now,
+                    )
+                    .await;
+                }
+                let stored = store
+                    .describe(namespace_id, &schedule_id)
+                    .expect("describe");
+                assert_eq!(stored.info.action_count, actions as i64);
+                assert_eq!(stored.info.running_workflows.len(), actions);
+                assert_eq!(stored.info.missed_catchup_window, 0);
+                assert_eq!(stored.state.remaining_actions, remaining);
+
+                // Completions are reconciled on a paused schedule too.
+                store
+                    .update(namespace_id, &schedule_id, &[], |current| {
+                        current.info.running_workflows = vec![phantom_run(namespace_id)];
+                    })
+                    .expect("update");
+                reconcile_running_workflows(&store, &runtime).await;
+                let stored = store
+                    .describe(namespace_id, &schedule_id)
+                    .expect("describe");
+                assert!(stored.info.running_workflows.is_empty());
+                assert_eq!(stored.state.paused, paused);
+                shutdown(&mut runtime).await;
+            });
+        }
+    }
+
+    fn task_completion(
+        token: tokeira_types::WorkflowTaskToken,
+        commands: Vec<tokeira_kernel::WorkflowCommand>,
+    ) -> tokeira_kernel::WorkflowTaskCompletedRequest {
+        let now = OffsetDateTime::UNIX_EPOCH + Duration::milliseconds(100);
+        tokeira_kernel::WorkflowTaskCompletedRequest {
+            client_discards_speculative_with_events: false,
+            token,
+            identity: tokeira_types::WorkerIdentity("worker".into()),
+            sdk_metadata: None,
+            metering_metadata: None,
+            worker_version: None,
+            versioning_behavior: tokeira_kernel::VersioningBehavior::Unspecified,
+            deployment_version: None,
+            worker_deployment_name: None,
+            sticky: None,
+            commands,
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
+            force_new_workflow_task: false,
+            limits: Default::default(),
+            delivered_update_ids: Vec::new(),
+            request: RequestContext::unattributed(now),
+            now,
+            command_sizes: Vec::new(),
+        }
+    }
+
+    async fn complete_next_task(
+        runtime: &TokeiraRuntime<InMemoryStore>,
+        namespace_id: NamespaceId,
+        task_queue: &TaskQueueName,
+        command: impl FnOnce(&tokeira_kernel::WorkflowState) -> tokeira_kernel::WorkflowCommand,
+    ) {
+        let task = runtime
+            .poll_workflow_task(
+                tokeira_types::QueueKey {
+                    namespace_id,
+                    task_queue: task_queue.clone(),
+                    task_kind: tokeira_types::TaskKind::Workflow,
+                    deployment: None,
+                    build_id: None,
+                },
+                tokeira_types::WorkerIdentity("worker".into()),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .expect("poll")
+            .expect("a workflow task");
+        let LoadedRun::Existing(state) = runtime
+            .repo()
+            .load_run(task.token.run_key)
+            .await
+            .expect("load run")
+        else {
+            panic!("polled run missing")
+        };
+        runtime
+            .complete_workflow_task(task_completion(task.token, vec![command(&state)]))
+            .await
+            .expect("complete workflow task");
+    }
+
+    fn failure_payload(message: &str) -> Payload {
+        use prost::Message as _;
+        Payload::new(
+            tokeira_proto::failure::Failure {
+                message: message.into(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        )
+    }
+
+    // A continued-as-new run keeps the schedule's action running, and the
+    // chain's failure completes the original action and pauses the schedule
+    // with v1.32.0's note (`service/worker/scheduler/activities.go:143-147`,
+    // `workflow.go:923-934 @ v1.32.0`).
+    #[tokio::test]
+    async fn a_continued_as_new_chain_is_tracked_to_its_last_run() {
+        let store = ScheduleStore::new();
+        let mut entry = sample_entry("chain");
+        entry.policies.pause_on_failure = true;
+        let namespace_id = entry.namespace_id;
+        let schedule_id = entry.schedule_id.clone();
+        let task_queue = entry.action.start_workflow.task_queue.clone();
+        store.create(entry).expect("create");
+        let mut runtime = make_runtime(Arc::new(InMemoryStore::default()));
+
+        trigger_schedule_action(
+            &store,
+            &runtime,
+            namespace_id,
+            &schedule_id,
+            OffsetDateTime::UNIX_EPOCH,
+            OffsetDateTime::UNIX_EPOCH,
+            false,
+        )
+        .await
+        .expect("trigger");
+        let started = store
+            .describe(namespace_id, &schedule_id)
+            .expect("describe")
+            .info
+            .running_workflows[0]
+            .clone();
+
+        complete_next_task(&runtime, namespace_id, &task_queue, |state| {
+            tokeira_kernel::WorkflowCommand::ContinueAsNew {
+                new_run_id: RunId::new(),
+                workflow_type: state.workflow_type.clone(),
+                task_queue: state.task_queue.clone(),
+                input: Payloads::default(),
+                memo: Memo::default(),
+                search_attributes: SearchAttributes::default(),
+                workflow_execution_timeout: None,
+                workflow_run_timeout: None,
+                workflow_task_timeout: state.workflow_task_timeout,
+                retry_policy: None,
+                header: None,
+                initial_versioning_behavior: Default::default(),
+                successor_versioning_info: None,
+            }
+        })
+        .await;
+        reconcile_running_workflows(&store, &runtime).await;
+        let stored = store
+            .describe(namespace_id, &schedule_id)
+            .expect("describe");
+        assert_eq!(stored.info.running_workflows, vec![started.clone()]);
+        assert!(!stored.state.paused);
+        assert_eq!(
+            stored.info.recent_actions[0].start_workflow_status,
+            WorkflowExecutionStatus::Running
+        );
+
+        complete_next_task(&runtime, namespace_id, &task_queue, |_| {
+            tokeira_kernel::WorkflowCommand::FailWorkflow {
+                failure: failure_payload("boom"),
+            }
+        })
+        .await;
+        reconcile_running_workflows(&store, &runtime).await;
+        let stored = store
+            .describe(namespace_id, &schedule_id)
+            .expect("describe");
+        assert!(stored.info.running_workflows.is_empty());
+        assert_eq!(
+            stored.info.recent_actions[0].start_workflow_status,
+            WorkflowExecutionStatus::Failed
+        );
+        assert!(stored.state.paused);
+        assert_eq!(
+            stored.state.notes,
+            format!(
+                "paused due to workflow failure: {}: boom",
+                started.workflow_id.0
+            )
+        );
+        shutdown(&mut runtime).await;
+    }
+
+    // A terminated run does not pause a pause-on-failure schedule
+    // (`service/worker/scheduler/workflow.go:204, 923-928 @ v1.32.0`).
+    #[tokio::test]
+    async fn a_terminated_run_does_not_pause_the_schedule() {
+        let store = ScheduleStore::new();
+        let mut entry = sample_entry("terminated");
+        entry.policies.pause_on_failure = true;
+        let namespace_id = entry.namespace_id;
+        let schedule_id = entry.schedule_id.clone();
+        store.create(entry).expect("create");
+        let mut runtime = make_runtime(Arc::new(InMemoryStore::default()));
+        trigger_schedule_action(
+            &store,
+            &runtime,
+            namespace_id,
+            &schedule_id,
+            OffsetDateTime::UNIX_EPOCH,
+            OffsetDateTime::UNIX_EPOCH,
+            false,
+        )
+        .await
+        .expect("trigger");
+        let running = store
+            .describe(namespace_id, &schedule_id)
+            .expect("describe")
+            .info
+            .running_workflows;
+        terminate_workflows(
+            &runtime,
+            &running,
+            RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
+        )
+        .await;
+
+        reconcile_running_workflows(&store, &runtime).await;
+
+        let stored = store
+            .describe(namespace_id, &schedule_id)
+            .expect("describe");
+        assert!(stored.info.running_workflows.is_empty());
+        assert_eq!(
+            stored.info.recent_actions[0].start_workflow_status,
+            WorkflowExecutionStatus::Terminated
+        );
+        assert!(!stored.state.paused);
+        shutdown(&mut runtime).await;
+    }
+
+    // v1.32.0 measures the catchup window when the spec produces an action,
+    // never when the buffer releases it (`processTimeRange`, `processBuffer`,
+    // `service/worker/scheduler/workflow.go:727, 1376-1414 @ v1.32.0`).
+    #[tokio::test]
+    async fn a_released_buffered_action_is_not_measured_against_the_catchup_window() {
+        let store = ScheduleStore::new();
+        let entry = sample_entry("late-release");
+        let namespace_id = entry.namespace_id;
+        let schedule_id = entry.schedule_id.clone();
+        let window = entry.policies.catchup_window;
+        store.create(entry).expect("create");
+        let mut runtime = make_runtime(Arc::new(InMemoryStore::default()));
+        let nominal_time = OffsetDateTime::UNIX_EPOCH;
+        let now = nominal_time + window + Duration::seconds(1);
+
+        handle_due_action(
+            &store,
+            &runtime,
+            namespace_id,
+            &schedule_id,
+            nominal_time,
+            None,
+            ActionOrigin::Spec,
+            now,
+        )
+        .await;
+        let stored = store
+            .describe(namespace_id, &schedule_id)
+            .expect("describe");
+        assert_eq!(stored.info.missed_catchup_window, 1);
+        assert_eq!(stored.info.action_count, 0);
+
+        handle_due_action(
+            &store,
+            &runtime,
+            namespace_id,
+            &schedule_id,
+            nominal_time,
+            None,
+            ActionOrigin::Buffer,
+            now,
+        )
+        .await;
+        let stored = store
+            .describe(namespace_id, &schedule_id)
+            .expect("describe");
+        assert_eq!(stored.info.missed_catchup_window, 1);
+        assert_eq!(stored.info.action_count, 1);
+        shutdown(&mut runtime).await;
+    }
+
+    #[test]
+    fn schedule_attributes_filter_on_live_values() {
+        let store = ScheduleStore::new();
+        let mut busy = sample_entry("busy");
+        let namespace_id = busy.namespace_id;
+        busy.info.running_workflows.push(WorkflowExecution {
+            namespace_id,
+            workflow_id: WorkflowId("wf".to_string()),
+            run_id: RunId::new(),
+            run_key: RunKey::new(),
+        });
+        busy.info.buffered_actions.push_back(BufferedAction {
+            nominal_time: OffsetDateTime::UNIX_EPOCH,
+            overlap_policy_override: None,
+            manual: false,
+        });
+        store.create(busy).expect("create busy");
+        let mut idle = sample_entry("idle");
+        idle.namespace_id = namespace_id;
+        idle.spec = ScheduleSpec::default();
+        store.create(idle).expect("create idle");
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let ids = |query: &str| -> Vec<String> {
+            let (entries, _) = store
+                .list(namespace_id, 10, &[], Some(query), now)
+                .expect("supported query");
+            assert_eq!(
+                store
+                    .count_schedules(&namespace_id, Some(query), now)
+                    .expect("supported count"),
+                entries.len() as u64,
+                "{query}"
+            );
+            entries
+                .into_iter()
+                .map(|entry| entry.schedule_id.0)
+                .collect()
+        };
+
+        assert_eq!(ids("ScheduleRunningWorkflowCount >= 1"), ["busy"]);
+        assert_eq!(ids("ScheduleBufferedStartsCount = 0"), ["idle"]);
+        assert_eq!(
+            ids("ScheduleNextActionTime > '1969-12-31T23:59:59Z'"),
+            ["busy"]
+        );
+        assert_eq!(ids("ScheduleNextActionTime IS NULL"), ["idle"]);
+        assert!(
+            store
+                .list(
+                    namespace_id,
+                    10,
+                    &[],
+                    Some("ScheduleRunningWorkflowCount = 'x'"),
+                    now
+                )
+                .is_err()
+        );
+    }
+
+    #[derive(Clone, Debug)]
+    enum IdQuery {
+        Eq(String),
+        Ne(String),
+        In(Vec<String>),
+        NotIn(Vec<String>),
+        StartsWith(String),
+        NotStartsWith(String),
+        IsNull,
+        IsNotNull,
+        And(Box<IdQuery>, Box<IdQuery>),
+        Or(Box<IdQuery>, Box<IdQuery>),
+    }
+
+    impl IdQuery {
+        fn render(&self) -> String {
+            let list = |values: &[String]| {
+                values
+                    .iter()
+                    .map(|value| format!("'{value}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            match self {
+                Self::Eq(value) => format!("ScheduleId = '{value}'"),
+                Self::Ne(value) => format!("ScheduleId != '{value}'"),
+                Self::In(values) => format!("ScheduleId IN ({})", list(values)),
+                Self::NotIn(values) => format!("ScheduleId not in ({})", list(values)),
+                Self::StartsWith(value) => format!("ScheduleId STARTS_WITH '{value}'"),
+                Self::NotStartsWith(value) => format!("ScheduleId NOT STARTS_WITH '{value}'"),
+                Self::IsNull => "ScheduleId IS NULL".to_string(),
+                Self::IsNotNull => "TemporalScheduleId is not null".to_string(),
+                Self::And(left, right) => format!("({}) AND ({})", left.render(), right.render()),
+                Self::Or(left, right) => format!("({}) or ({})", left.render(), right.render()),
+            }
+        }
+
+        fn holds(&self, id: &str) -> bool {
+            match self {
+                Self::Eq(value) => id == value,
+                Self::Ne(value) => id != value,
+                Self::In(values) => values.iter().any(|value| value == id),
+                Self::NotIn(values) => values.iter().all(|value| value != id),
+                Self::StartsWith(value) => id.starts_with(value.as_str()),
+                Self::NotStartsWith(value) => !id.starts_with(value.as_str()),
+                Self::IsNull => false,
+                Self::IsNotNull => true,
+                Self::And(left, right) => left.holds(id) && right.holds(id),
+                Self::Or(left, right) => left.holds(id) || right.holds(id),
+            }
+        }
+    }
+
+    fn arb_id_query() -> impl Strategy<Value = IdQuery> {
+        let value = "[ab]{0,3}";
+        let values = prop::collection::vec("[ab]{1,3}", 1..4);
+        let leaf = prop_oneof![
+            value.prop_map(IdQuery::Eq),
+            value.prop_map(IdQuery::Ne),
+            values.clone().prop_map(IdQuery::In),
+            values.prop_map(IdQuery::NotIn),
+            value.prop_map(IdQuery::StartsWith),
+            value.prop_map(IdQuery::NotStartsWith),
+            Just(IdQuery::IsNull),
+            Just(IdQuery::IsNotNull),
+        ];
+        leaf.prop_recursive(3, 12, 2, |inner| {
+            prop_oneof![
+                (inner.clone(), inner.clone())
+                    .prop_map(|(left, right)| IdQuery::And(Box::new(left), Box::new(right))),
+                (inner.clone(), inner)
+                    .prop_map(|(left, right)| IdQuery::Or(Box::new(left), Box::new(right))),
+            ]
+        })
+    }
+
+    // Feature: v132-lifecycle-fidelity, Property 17: schedule-id filter algebra
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        #[test]
+        fn prop_schedule_id_filter_algebra(
+            ids in prop::collection::btree_set("[ab]{1,3}", 1..6),
+            query in arb_id_query(),
+        ) {
+            let store = ScheduleStore::new();
+            let namespace_id = NamespaceId::new();
+            for id in &ids {
+                let mut entry = sample_entry(id);
+                entry.namespace_id = namespace_id;
+                store.create(entry).expect("create");
+            }
+            let rendered = query.render();
+            let expected: Vec<String> =
+                ids.iter().filter(|id| query.holds(id)).cloned().collect();
+            let now = OffsetDateTime::UNIX_EPOCH;
+            let (listed, _) = store
+                .list(namespace_id, ids.len(), &[], Some(&rendered), now)
+                .expect("supported query");
+            let listed: Vec<String> = listed.into_iter().map(|entry| entry.schedule_id.0).collect();
+            prop_assert_eq!(&listed, &expected, "{}", rendered);
+            prop_assert_eq!(
+                store.count_schedules(&namespace_id, Some(&rendered), now).expect("supported count"),
+                expected.len() as u64
+            );
+        }
+    }
+
+    #[test]
+    fn or_binds_looser_than_and_in_a_schedule_query() {
+        let store = ScheduleStore::new();
+        let namespace_id = NamespaceId::new();
+        for id in ["a", "b", "c"] {
+            let mut entry = sample_entry(id);
+            entry.namespace_id = namespace_id;
+            store.create(entry).expect("create");
+        }
+        let (listed, _) = store
+            .list(
+                namespace_id,
+                10,
+                &[],
+                Some("ScheduleId = 'a' OR ScheduleId = 'b' AND ScheduleId = 'c'"),
+                OffsetDateTime::UNIX_EPOCH,
+            )
+            .expect("supported query");
+        let listed: Vec<_> = listed
+            .into_iter()
+            .map(|entry| entry.schedule_id.0)
+            .collect();
+        assert_eq!(listed, ["a"]);
+    }
+
+    fn arb_execution_status() -> impl Strategy<Value = ExecutionStatus> {
+        prop_oneof![
+            Just(ExecutionStatus::Running),
+            Just(ExecutionStatus::Paused),
+            Just(ExecutionStatus::Completed),
+            Just(ExecutionStatus::Failed),
+            Just(ExecutionStatus::Cancelled),
+            Just(ExecutionStatus::Terminated),
+            Just(ExecutionStatus::ContinuedAsNew),
+            Just(ExecutionStatus::TimedOut),
+        ]
+    }
+
+    // Feature: v132-lifecycle-fidelity, Property 18: schedule describe resolution
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+        #[test]
+        fn prop_schedule_describe_resolution(
+            window_ms in prop::option::of(-20_000i64..40_000),
+            status in arb_execution_status(),
+            message in "[a-z ]{0,12}",
+        ) {
+            let requested = window_ms.map(Duration::milliseconds);
+            let resolved = resolve_catchup_window(requested);
+            let expected = match requested {
+                Some(window) if window > Duration::ZERO => window.max(Duration::seconds(10)),
+                _ => Duration::days(365),
+            };
+            prop_assert_eq!(resolved, expected);
+
+            let observation = CompletedWorkflowObservation {
+                workflow_id: WorkflowId("wf-id".to_string()),
+                run_id: RunId::new(),
+                status,
+                result: None,
+                failure: Some(failure_payload(&message)),
+            };
+            let note = pause_on_failure_note(&observation);
+            prop_assert_eq!(
+                note.is_some(),
+                matches!(status, ExecutionStatus::Failed | ExecutionStatus::TimedOut)
+            );
+            match status {
+                ExecutionStatus::Failed => prop_assert_eq!(
+                    note,
+                    Some(format!("paused due to workflow failure: wf-id: {message}"))
+                ),
+                ExecutionStatus::TimedOut => prop_assert_eq!(
+                    note,
+                    Some("paused due to workflow timeout: wf-id".to_string())
+                ),
+                _ => {}
+            }
         }
     }
 }

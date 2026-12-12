@@ -2663,6 +2663,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let store = self.inner.schedule_store();
         let request = request.into_inner();
         let namespace_id = self.resolve_namespace_id(&request.namespace).await?;
+        schedule::validate_create_schedule_request(&request)?;
         let (namespace_id, schedule_id, entry, initial_patch) =
             schedule::create_schedule_request_to_edge(
                 request,
@@ -2719,15 +2720,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::UpdateScheduleRequest>,
     ) -> Result<Response<workflowservice::UpdateScheduleResponse>, Status> {
         let request = request.into_inner();
-        // Workflow-backed schedules reject every memo update, including an
-        // explicitly empty memo (`service/frontend/workflow_handler.go:4559-4563
-        // @ v1.31.0`). CHASM schedule memo replacement is a different surface.
-        if request.memo.is_some() {
-            return Err(Status::failed_precondition(
-                "memo updates are not supported on workflow-backed schedules",
-            ));
-        }
         let namespace_id = self.resolve_namespace_id(&request.namespace).await?;
+        schedule::validate_update_schedule_request(&request)?;
         let replace_search_attributes = request.search_attributes.is_some();
         let (namespace_id, schedule_id, token, replacement) =
             schedule::update_schedule_request_to_edge(
@@ -2760,6 +2754,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::PatchScheduleResponse>, Status> {
         let request = request.into_inner();
         let namespace_id = self.resolve_namespace_id(&request.namespace).await?;
+        schedule::validate_patch_schedule_request(&request, self.inner.clock().now())?;
         let (namespace_id, schedule_id, patch) =
             schedule::patch_schedule_request_to_edge(request, namespace_id)?;
         self.inner
@@ -2829,6 +2824,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             req.maximum_page_size as usize
         };
         let query = req.query.trim();
+        let now = self.inner.clock().now();
         let (mut entries, next_page_token) = self
             .inner
             .schedule_store()
@@ -2837,13 +2833,15 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 page_size,
                 &req.next_page_token,
                 (!query.is_empty()).then_some(query),
+                now,
             )
             .map_err(|_| Status::invalid_argument("unsupported schedule query"))?;
-        let now = self.inner.clock().now();
         for entry in &mut entries {
             entry.info.future_action_times =
                 compute_next_times(&entry.spec, now, 10, &entry.schedule_id);
         }
+        // The list entry keeps the first five of these
+        // (`schedule::SCHEDULE_LIST_ACTION_COUNT`).
         Ok(Response::new(schedule::list_schedules_response_to_proto(
             entries,
             next_page_token,
@@ -3134,7 +3132,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let count = self
             .inner
             .schedule_store()
-            .count_schedules(&namespace_id, (!query.is_empty()).then_some(query))
+            .count_schedules(
+                &namespace_id,
+                (!query.is_empty()).then_some(query),
+                self.inner.clock().now(),
+            )
             .map_err(|_| Status::invalid_argument("unsupported schedule query"))?;
         Ok(Response::new(workflowservice::CountSchedulesResponse {
             count: count as i64,

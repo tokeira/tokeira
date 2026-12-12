@@ -4371,6 +4371,11 @@ impl WorkflowService {
         Ok(())
     }
 
+    /// One manual action, from a trigger or a backfill. It runs whether or not
+    /// the schedule is paused or has actions left, is never measured against
+    /// the catchup window, and leaves `remaining_actions` alone
+    /// (`service/worker/scheduler/workflow.go:727, 750-753 @ v1.32.0`); only
+    /// the overlap policy applies.
     async fn handle_schedule_due_action(
         &self,
         namespace_id: tokeira_types::NamespaceId,
@@ -4421,6 +4426,9 @@ impl WorkflowService {
                             .push_back(tokeira_runtime::BufferedAction {
                                 nominal_time,
                                 overlap_policy_override: overlap_override,
+                                // Only triggers and backfills reach this
+                                // path; the buffer keeps their bypass.
+                                manual: true,
                             });
                     })
                     .map_err(|err| EdgeError::BadRequest(err.to_string()))?;

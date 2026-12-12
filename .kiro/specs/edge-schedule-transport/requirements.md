@@ -62,7 +62,7 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 
 #### Acceptance Criteria
 
-1. WHEN the `create_schedule` endpoint is called with a valid namespace, schedule_id, and schedule definition, THE handler SHALL store the schedule entry and return a conflict token.
+1. WHEN the `create_schedule` endpoint is called with a valid namespace, schedule_id, request_id, and schedule definition, THE handler SHALL store the schedule entry and return a conflict token. The request checks that come before translation, and their order, are those of `v132-lifecycle-fidelity` Requirement 13.
 2. WHEN the `create_schedule` endpoint is called with a schedule_id that already exists in the namespace, THE handler SHALL return `ALREADY_EXISTS`.
 3. WHEN the request includes an `initial_patch`, THE handler SHALL apply the patch to the newly created schedule before returning (e.g., trigger immediately on creation).
 4. WHEN the request includes `memo` and `search_attributes`, THE handler SHALL store them alongside the schedule entry.
@@ -191,7 +191,7 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 #### Acceptance Criteria
 
 1. WHEN the `list_schedules` endpoint is called with a namespace, THE handler SHALL return a paginated list of `ScheduleListEntry` items for all schedules in that namespace.
-2. EACH `ScheduleListEntry` SHALL include `schedule_id`, `memo`, `search_attributes`, and `ScheduleListInfo` (abbreviated spec, workflow type, notes, paused state, recent actions, future action times).
+2. EACH `ScheduleListEntry` SHALL include `schedule_id`, `memo`, `search_attributes`, and `ScheduleListInfo` (abbreviated spec, workflow type, notes, paused state, the last 5 recent actions, the first 5 future action times).
 3. WHEN the request includes `maximum_page_size`, THE handler SHALL return at most that many entries per page.
 4. WHEN more entries exist beyond the page, THE handler SHALL return a `next_page_token` that can be used to fetch the next page.
 5. WHEN the request includes a `next_page_token`, THE handler SHALL return the next page of results starting after the previous page's last entry.

@@ -527,6 +527,7 @@ async fn scheduled_retry_defaults(updated: bool, engine: bool) {
                 &id,
                 clock.now(),
                 clock.now(),
+                false,
             )
             .await
             .unwrap();

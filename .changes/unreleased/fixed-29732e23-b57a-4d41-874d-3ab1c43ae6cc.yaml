@@ -1,0 +1,5 @@
+kind: fixed
+body: Pause-on-failure pauses a schedule only for a failed or timed-out run, with v1.32.0's note; schedules follow continue-as-new and reset runs.
+time: 2026-12-12T14:17:46+00:00
+custom:
+    Slice: 29732e23-b57a-4d41-874d-3ab1c43ae6cc

@@ -1303,8 +1303,14 @@ fn stored_attr_cells(
     let mut cells = attr_cells(attr_type, value)?;
     // Empty lists and tokenless text still contribute a component value. Retain
     // its encoded image without inventing an element/token that could match a
-    // predicate. Workflow writes retain their existing empty-value semantics.
-    if preserve_empty && cells.is_empty() {
+    // predicate. A workflow's tokenless `Text` (such as `""`) is kept the same way:
+    // `1.32.0` stores it as an empty, non-`NULL` `tsvector`
+    // (`schema/postgresql/v12/visibility/schema.sql:85 @ v1.32.0`), so the run has
+    // the value, `IS NULL` is false on it and `TextField != 'a'` returns it. Without
+    // a cell the run would read as having no value. A workflow never stores an empty
+    // list: the edge drops it as `1.32.0` does (`common/payload/payload.go:84-111 @
+    // v1.32.0`).
+    if (preserve_empty || attr_type == SearchAttrType::Text) && cells.is_empty() {
         cells.push(AttrCell::default());
     }
     Ok(cells)
@@ -1441,24 +1447,100 @@ fn collect_referenced_tables(expr: &FilterExpr, tables: &mut BTreeSet<&'static s
 }
 
 fn compile_expr(expr: &FilterExpr, compiler: &mut SqlCompiler) -> Result<String> {
+    compile_polar(expr, false, compiler)
+}
+
+/// Compile `expr`, or its negation when `negated`, with SQL's three-valued meaning.
+///
+/// `1.32.0`'s SQL store keeps each search attribute in a column, so a run with no
+/// value is SQL `NULL` and every comparison on it is unknown, negated or not
+/// (`common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-124 @
+/// v1.32.0`). Here a custom attribute is a set of cells, and a membership test such
+/// as `row IN (SELECT … cells …)` is never unknown: wrapping it in `NOT (…)` would
+/// return runs that have no value at all. So `NOT` is never emitted; it is pushed
+/// down to the comparisons (De Morgan over `AND`/`OR`), and each comparison is
+/// compiled in its negated form directly — an inverted operator, `NOT IN`,
+/// `NOT BETWEEN` or `NOT LIKE` evaluated *inside* the cell subquery, or, for the
+/// multi-valued `KeywordList`/`Text`, a per-run count of matching cells that is
+/// `NULL` when the run has no cells. Every negated comparison therefore still
+/// requires the field to be present. System columns are real nullable columns, where
+/// the inverted comparison is already unknown on `NULL`. `IS NULL` is never unknown,
+/// so its negation is plain `IS NOT NULL`/`EXISTS`.
+fn compile_polar(expr: &FilterExpr, negated: bool, compiler: &mut SqlCompiler) -> Result<String> {
     match expr {
-        FilterExpr::And(lhs, rhs) => Ok(format!(
-            "({} AND {})",
-            compile_expr(lhs, compiler)?,
-            compile_expr(rhs, compiler)?
-        )),
-        FilterExpr::Or(lhs, rhs) => Ok(format!(
-            "({} OR {})",
-            compile_expr(lhs, compiler)?,
-            compile_expr(rhs, compiler)?
-        )),
-        FilterExpr::Not(expr) => Ok(format!("NOT ({})", compile_expr(expr, compiler)?)),
+        FilterExpr::And(lhs, rhs) | FilterExpr::Or(lhs, rhs) => {
+            let conjunction = matches!(expr, FilterExpr::And(..)) != negated;
+            Ok(format!(
+                "({} {} {})",
+                compile_polar(lhs, negated, compiler)?,
+                if conjunction { "AND" } else { "OR" },
+                compile_polar(rhs, negated, compiler)?
+            ))
+        }
+        FilterExpr::Not(expr) => compile_polar(expr, !negated, compiler),
+        FilterExpr::IsNull { field } if negated => compile_presence(field, compiler),
         FilterExpr::IsNull { field } => compile_is_null(field, compiler),
-        FilterExpr::Compare { field, op, value } => compile_compare(field, *op, value, compiler),
-        FilterExpr::In { field, values } => compile_in(field, values, compiler),
-        FilterExpr::Between { field, low, high } => compile_between(field, low, high, compiler),
-        FilterExpr::StartsWith { field, prefix } => compile_starts_with(field, prefix, compiler),
+        FilterExpr::Compare { field, op, value } => {
+            let op = if negated { negate_compare_op(*op) } else { *op };
+            compile_compare(field, op, value, compiler)
+        }
+        FilterExpr::In { field, values } => compile_in(field, values, negated, compiler),
+        FilterExpr::Between { field, low, high } => {
+            compile_between(field, low, high, negated, compiler)
+        }
+        FilterExpr::StartsWith { field, prefix } => {
+            compile_starts_with(field, prefix, negated, compiler)
+        }
     }
+}
+
+/// The operator whose result is the negation of `op` on any present value. Values
+/// are totally ordered here (PostgreSQL orders `NaN` above every other double), so
+/// `NOT (a < b)` is exactly `a >= b`.
+fn negate_compare_op(op: CompareOp) -> CompareOp {
+    match op {
+        CompareOp::Eq => CompareOp::Ne,
+        CompareOp::Ne => CompareOp::Eq,
+        CompareOp::Lt => CompareOp::Ge,
+        CompareOp::Le => CompareOp::Gt,
+        CompareOp::Gt => CompareOp::Le,
+        CompareOp::Ge => CompareOp::Lt,
+    }
+}
+
+/// True when the run has a value for `field`: the negation of [`compile_is_null`].
+fn compile_presence(field: &FieldRef, compiler: &mut SqlCompiler) -> Result<String> {
+    match field {
+        FieldRef::System(field) => Ok(format!("{} IS NOT NULL", system_column(*field))),
+        FieldRef::Custom { attr_id, .. } => {
+            let attr = compiler.push(SqlValue::Int(i64_from_u64(
+                attr_id.0,
+                "search attribute id",
+            )?));
+            Ok(format!(
+                "EXISTS (SELECT 1 FROM {ATTR_CELL_TABLE} idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = {attr})"
+            ))
+        }
+    }
+}
+
+/// True when the run has at least one `KeywordList`/`Text` cell for the attribute and
+/// none satisfies `matching` (a predicate over `idx.<column>`); unknown — the count
+/// is `NULL` — when it has none, as SQL's `NOT` over a `NULL` column is.
+fn compile_multi_value_none(
+    attr_type: SearchAttrType,
+    attr_id: AttrId,
+    matching: &str,
+    compiler: &mut SqlCompiler,
+) -> Result<String> {
+    let attr = compiler.push(SqlValue::Int(i64_from_u64(
+        attr_id.0,
+        "search attribute id",
+    )?));
+    let type_id = attr_type.to_db_smallint();
+    Ok(format!(
+        "(SELECT SUM(CASE WHEN {matching} THEN 1 ELSE 0 END) FROM {ATTR_CELL_TABLE} idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = {attr} AND idx.attr_type = {type_id}) = 0"
+    ))
 }
 
 fn compile_is_null(field: &FieldRef, compiler: &mut SqlCompiler) -> Result<String> {
@@ -1514,17 +1596,23 @@ fn compile_custom_compare(
         bail!("{attr_type:?} does not support ordered comparison operators");
     }
     if attr_type == SearchAttrType::Text {
-        let FilterValue::String(value) = value else {
-            return Ok(match op {
-                CompareOp::Ne => "TRUE".to_owned(),
-                _ => "FALSE".to_owned(),
-            });
-        };
-        let Some(value) = normalize_text_literal(value) else {
-            return Ok(match op {
-                CompareOp::Ne => "TRUE".to_owned(),
-                _ => "FALSE".to_owned(),
-            });
+        // A literal that is not one token matches no cell: `=` is false, and `!=` is
+        // true exactly when the run has a value.
+        let Some(value) = (match value {
+            FilterValue::String(value) => normalize_text_literal(value),
+            _ => None,
+        }) else {
+            return match op {
+                CompareOp::Ne => compile_presence(
+                    &FieldRef::Custom {
+                        name: String::new(),
+                        attr_id,
+                        attr_type,
+                    },
+                    compiler,
+                ),
+                _ => Ok("FALSE".to_owned()),
+            };
         };
         return compile_text_token_compare(attr_id, op, value, compiler);
     }
@@ -1577,14 +1665,13 @@ fn compile_multi_value_compare(
             ))
         }
         CompareOp::Ne => {
-            let attr = compiler.push(SqlValue::Int(i64_from_u64(
-                attr_id.0,
-                "search attribute id",
-            )?));
             let value = compiler.push(value);
-            Ok(format!(
-                "NOT EXISTS (SELECT 1 FROM {ATTR_CELL_TABLE} idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = {attr} AND idx.attr_type = {type_id} AND idx.{column} = {value})"
-            ))
+            compile_multi_value_none(
+                attr_type,
+                attr_id,
+                &format!("idx.{column} = {value}"),
+                compiler,
+            )
         }
         CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => {
             bail!("multi-value search attributes do not support ordered comparison operators")
@@ -1616,10 +1703,15 @@ fn compile_scalar_custom_compare(
 fn compile_in(
     field: &FieldRef,
     values: &[FilterValue],
+    negated: bool,
     compiler: &mut SqlCompiler,
 ) -> Result<String> {
     if values.is_empty() {
-        return Ok("FALSE".to_owned());
+        return if negated {
+            compile_presence(field, compiler)
+        } else {
+            Ok("FALSE".to_owned())
+        };
     }
     match field {
         FieldRef::System(field) => {
@@ -1628,14 +1720,15 @@ fn compile_in(
                 .map(|value| Ok(compiler.push(sql_value_from_filter(value)?)))
                 .collect::<Result<Vec<_>>>()?;
             Ok(format!(
-                "{} IN ({})",
+                "{} {} ({})",
                 system_column(*field),
+                if negated { "NOT IN" } else { "IN" },
                 placeholders.join(", ")
             ))
         }
         FieldRef::Custom {
             attr_id, attr_type, ..
-        } => compile_custom_in(*attr_id, *attr_type, values, compiler),
+        } => compile_custom_in(*attr_id, *attr_type, values, negated, compiler),
     }
 }
 
@@ -1643,6 +1736,7 @@ fn compile_custom_in(
     attr_id: AttrId,
     attr_type: SearchAttrType,
     values: &[FilterValue],
+    negated: bool,
     compiler: &mut SqlCompiler,
 ) -> Result<String> {
     let table = index_table(attr_type)?;
@@ -1665,7 +1759,31 @@ fn compile_custom_in(
             .collect::<Result<Vec<_>>>()?
     };
     if sql_values.is_empty() {
-        return Ok("FALSE".to_owned());
+        return if negated {
+            compile_presence(
+                &FieldRef::Custom {
+                    name: String::new(),
+                    attr_id,
+                    attr_type,
+                },
+                compiler,
+            )
+        } else {
+            Ok("FALSE".to_owned())
+        };
+    }
+    if negated
+        && matches!(
+            attr_type,
+            SearchAttrType::KeywordList | SearchAttrType::Text
+        )
+    {
+        let placeholders = sql_values
+            .into_iter()
+            .map(|value| compiler.push(value))
+            .collect::<Vec<_>>();
+        let matching = format!("idx.{column} IN ({})", placeholders.join(", "));
+        return compile_multi_value_none(attr_type, attr_id, &matching, compiler);
     }
     let attr = compiler.push(SqlValue::Int(i64_from_u64(
         attr_id.0,
@@ -1676,7 +1794,8 @@ fn compile_custom_in(
         .map(|value| compiler.push(value))
         .collect::<Vec<_>>();
     Ok(format!(
-        "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} IN ({}))",
+        "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} {} ({}))",
+        if negated { "NOT IN" } else { "IN" },
         placeholders.join(", ")
     ))
 }
@@ -1685,14 +1804,16 @@ fn compile_between(
     field: &FieldRef,
     low: &FilterValue,
     high: &FilterValue,
+    negated: bool,
     compiler: &mut SqlCompiler,
 ) -> Result<String> {
+    let between = if negated { "NOT BETWEEN" } else { "BETWEEN" };
     match field {
         FieldRef::System(field) => {
             let low = compiler.push(sql_value_from_filter(low)?);
             let high = compiler.push(sql_value_from_filter(high)?);
             Ok(format!(
-                "{} BETWEEN {low} AND {high}",
+                "{} {between} {low} AND {high}",
                 system_column(*field)
             ))
         }
@@ -1718,7 +1839,7 @@ fn compile_between(
             let low = compiler.push(sql_value_for_attr(*attr_type, low)?);
             let high = compiler.push(sql_value_for_attr(*attr_type, high)?);
             Ok(format!(
-                "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} BETWEEN {low} AND {high})"
+                "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} {between} {low} AND {high})"
             ))
         }
     }
@@ -1727,13 +1848,15 @@ fn compile_between(
 fn compile_starts_with(
     field: &FieldRef,
     prefix: &str,
+    negated: bool,
     compiler: &mut SqlCompiler,
 ) -> Result<String> {
+    let like = if negated { "NOT LIKE" } else { "LIKE" };
     match field {
         FieldRef::System(field) => {
             let pattern = compiler.push(SqlValue::Text(like_prefix(prefix)));
             Ok(format!(
-                "{} LIKE {pattern} ESCAPE '\\'",
+                "{} {like} {pattern} ESCAPE '\\'",
                 system_column(*field)
             ))
         }
@@ -1749,18 +1872,23 @@ fn compile_starts_with(
             let table = index_table(*attr_type)?;
             let column = attr_value_column(*attr_type);
             let type_id = attr_type.to_db_smallint();
-            let attr = compiler.push(SqlValue::Int(i64_from_u64(
-                attr_id.0,
-                "search attribute id",
-            )?));
             let prefix = if *attr_type == SearchAttrType::Text {
                 prefix.to_ascii_lowercase()
             } else {
                 prefix.to_owned()
             };
+            if negated && *attr_type != SearchAttrType::Keyword {
+                let pattern = compiler.push(SqlValue::Text(like_prefix(&prefix)));
+                let matching = format!("idx.{column} LIKE {pattern} ESCAPE '\\'");
+                return compile_multi_value_none(*attr_type, *attr_id, &matching, compiler);
+            }
+            let attr = compiler.push(SqlValue::Int(i64_from_u64(
+                attr_id.0,
+                "search attribute id",
+            )?));
             let pattern = compiler.push(SqlValue::Text(like_prefix(&prefix)));
             Ok(format!(
-                "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} LIKE {pattern} ESCAPE '\\')"
+                "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} {like} {pattern} ESCAPE '\\')"
             ))
         }
     }
@@ -1782,6 +1910,10 @@ fn sql_value_for_attr(attr_type: SearchAttrType, value: &FilterValue) -> Result<
             Ok(SqlValue::Text(value.clone()))
         }
         (SearchAttrType::Int, FilterValue::Int(value)) => Ok(SqlValue::Int(*value)),
+        // `Int` and `Double` fields accept either number kind; PostgreSQL compares a
+        // bigint column with a double parameter numerically
+        // (`converter.go:664-671 @ v1.32.0`).
+        (SearchAttrType::Int, FilterValue::Float(value)) => Ok(SqlValue::Float(*value)),
         (SearchAttrType::Bool, FilterValue::Bool(value)) => Ok(SqlValue::Bool(*value)),
         (SearchAttrType::Double, FilterValue::Float(value)) => Ok(SqlValue::Float(*value)),
         (SearchAttrType::Datetime, FilterValue::Datetime(value)) => Ok(SqlValue::Timestamp(*value)),
@@ -2489,8 +2621,16 @@ mod tests {
             assert_eq!(cells.len(), 1);
             assert!(cells[0].keyword_value.is_none());
             assert!(cells[0].text_token.is_none());
-            assert!(stored_attr_cells(kind, &value, false).unwrap().is_empty());
         }
+        assert!(
+            stored_attr_cells(
+                SearchAttrType::KeywordList,
+                &SearchAttrValue::KeywordList(vec![]),
+                false
+            )
+            .unwrap()
+            .is_empty()
+        );
         let actual_empty_keyword = stored_attr_cells(
             SearchAttrType::KeywordList,
             &SearchAttrValue::KeywordList(vec![String::new()]),
@@ -2499,6 +2639,28 @@ mod tests {
         .unwrap();
         assert_eq!(actual_empty_keyword[0].keyword_value.as_deref(), Some(""));
     }
+    #[test]
+    fn a_workflows_tokenless_text_keeps_a_value_no_token_can_match() {
+        for text in ["", "  ", " !!! "] {
+            let value = SearchAttrValue::Text(text.into());
+            let cells = stored_attr_cells(SearchAttrType::Text, &value, false).unwrap();
+            assert_eq!(cells.len(), 1, "{text:?}");
+            assert!(cells[0].text_token.is_none());
+            let image = ImageAttributes::build(
+                &[(
+                    AttrDescriptor {
+                        attr_id: AttrId(7),
+                        attr_type: SearchAttrType::Text,
+                    },
+                    value,
+                )],
+                false,
+            )
+            .unwrap();
+            assert_eq!(image.values.len(), 1, "the value is kept for {text:?}");
+        }
+    }
+
     #[test]
     fn memo_patch_extends_existing_memo() {
         let mut existing_entries = BTreeMap::new();
@@ -2574,7 +2736,7 @@ mod tests {
     }
 
     #[test]
-    fn keyword_list_ne_uses_anti_join() {
+    fn keyword_list_ne_requires_a_value_and_no_match() {
         let attr_id = AttrId(7);
         let filter = CompiledFilter {
             archetype: None,
@@ -2591,14 +2753,218 @@ mod tests {
 
         let (sql, values, _) = compile_filter(&filter, 2).unwrap();
 
-        assert!(sql.contains("NOT EXISTS"));
-        assert!(sql.contains("execution_visibility_attr_cell"));
-        assert!(sql.contains("keyword_value"));
-        assert!(!sql.contains("value <>"));
+        // A run with no cells sums to NULL, so `!=` is unknown on it, as SQL's `NOT`
+        // over a NULL column is.
+        assert!(!sql.contains("NOT EXISTS"), "{sql}");
+        assert!(
+            sql.contains("SUM(CASE WHEN idx.keyword_value = $2 THEN 1 ELSE 0 END)"),
+            "{sql}"
+        );
+        assert!(sql.ends_with(") = 0"), "{sql}");
         assert_eq!(
             values,
-            vec![SqlValue::Int(7), SqlValue::Text("a".to_owned())]
+            vec![SqlValue::Text("a".to_owned()), SqlValue::Int(7)]
         );
+    }
+
+    fn custom(attr_type: SearchAttrType) -> FieldRef {
+        FieldRef::Custom {
+            name: format!("{attr_type:?}"),
+            attr_id: AttrId(9),
+            attr_type,
+        }
+    }
+
+    fn not(expr: FilterExpr) -> FilterExpr {
+        FilterExpr::Not(Box::new(expr))
+    }
+
+    fn negated_comparisons() -> Vec<FilterExpr> {
+        let keyword = || FilterValue::String("a".to_owned());
+        let mut out = Vec::new();
+        for attr_type in [
+            SearchAttrType::Keyword,
+            SearchAttrType::KeywordList,
+            SearchAttrType::Text,
+            SearchAttrType::Int,
+        ] {
+            let value = if attr_type == SearchAttrType::Int {
+                FilterValue::Int(2)
+            } else {
+                keyword()
+            };
+            let field = custom(attr_type);
+            out.push(FilterExpr::Compare {
+                field: field.clone(),
+                op: CompareOp::Ne,
+                value: value.clone(),
+            });
+            out.push(not(FilterExpr::Compare {
+                field: field.clone(),
+                op: CompareOp::Eq,
+                value: value.clone(),
+            }));
+            out.push(not(FilterExpr::In {
+                field: field.clone(),
+                values: vec![value.clone()],
+            }));
+            if matches!(attr_type, SearchAttrType::Keyword | SearchAttrType::Int) {
+                out.push(not(FilterExpr::Between {
+                    field: field.clone(),
+                    low: value.clone(),
+                    high: value.clone(),
+                }));
+                out.push(not(FilterExpr::Compare {
+                    field: field.clone(),
+                    op: CompareOp::Lt,
+                    value: value.clone(),
+                }));
+            }
+            if attr_type != SearchAttrType::Int {
+                out.push(not(FilterExpr::StartsWith {
+                    field,
+                    prefix: "a".to_owned(),
+                }));
+            }
+        }
+        out
+    }
+
+    /// The forms that may stand in a three-valued compiled predicate for a negated
+    /// comparison: a semijoin into the attribute's cells (which requires a cell), or a
+    /// per-run count of matching cells (`NULL`, hence unknown, without one).
+    fn requires_presence(sql: &str) -> bool {
+        sql.starts_with("AND (run_key, authority_epoch, source_transition_seq) IN (SELECT ")
+            || (sql.starts_with("AND (SELECT SUM(CASE WHEN ") && sql.ends_with(") = 0"))
+    }
+
+    #[test]
+    fn negated_comparisons_require_the_field_and_never_negate_a_two_valued_match() {
+        for expr in negated_comparisons() {
+            let filter = CompiledFilter {
+                archetype: None,
+                expr: Some(expr.clone()),
+            };
+            let (sql, _, _) = compile_filter(&filter, 2).unwrap();
+            assert!(!sql.contains("NOT ("), "{expr:?}: {sql}");
+            assert!(!sql.contains("NOT EXISTS"), "{expr:?}: {sql}");
+            assert!(requires_presence(&sql), "{expr:?}: {sql}");
+        }
+    }
+
+    #[test]
+    fn negated_system_comparisons_stay_null_aware_columns() {
+        let close_time = FieldRef::System(SystemField::CloseTime);
+        let at = FilterValue::Datetime(OffsetDateTime::UNIX_EPOCH);
+        for (expr, expected) in [
+            (
+                not(FilterExpr::Compare {
+                    field: close_time.clone(),
+                    op: CompareOp::Eq,
+                    value: at.clone(),
+                }),
+                "AND close_time <> $2",
+            ),
+            (
+                not(FilterExpr::In {
+                    field: close_time.clone(),
+                    values: vec![at.clone()],
+                }),
+                "AND close_time NOT IN ($2)",
+            ),
+            (
+                not(FilterExpr::Between {
+                    field: close_time.clone(),
+                    low: at.clone(),
+                    high: at.clone(),
+                }),
+                "AND close_time NOT BETWEEN $2 AND $3",
+            ),
+            (
+                not(FilterExpr::IsNull {
+                    field: close_time.clone(),
+                }),
+                "AND close_time IS NOT NULL",
+            ),
+            (
+                not(FilterExpr::StartsWith {
+                    field: FieldRef::System(SystemField::ParentWorkflowId),
+                    prefix: "p".to_owned(),
+                }),
+                "AND parent_workflow_id NOT LIKE $2 ESCAPE '\\'",
+            ),
+        ] {
+            let filter = CompiledFilter {
+                archetype: None,
+                expr: Some(expr),
+            };
+            assert_eq!(compile_filter(&filter, 2).unwrap().0, expected);
+        }
+    }
+
+    #[test]
+    fn not_is_pushed_through_and_and_or() {
+        let keyword = custom(SearchAttrType::Keyword);
+        let eq = |value: &str| FilterExpr::Compare {
+            field: keyword.clone(),
+            op: CompareOp::Eq,
+            value: FilterValue::String(value.to_owned()),
+        };
+        let filter = CompiledFilter {
+            archetype: None,
+            expr: Some(not(FilterExpr::And(
+                Box::new(eq("a")),
+                Box::new(not(FilterExpr::Or(Box::new(eq("b")), Box::new(eq("c"))))),
+            ))),
+        };
+        let (sql, _, _) = compile_filter(&filter, 2).unwrap();
+        // NOT (a AND NOT (b OR c)) = (NOT a) OR (b OR c).
+        assert!(!sql.contains("NOT ("), "{sql}");
+        assert_eq!(sql.matches(" OR ").count(), 2, "{sql}");
+        assert_eq!(sql.matches("keyword_value <> ").count(), 1, "{sql}");
+        assert_eq!(sql.matches("keyword_value = ").count(), 2, "{sql}");
+        // Custom `IS NULL` is the one place an anti-join is right: it is never unknown.
+        let filter = CompiledFilter {
+            archetype: None,
+            expr: Some(not(not(FilterExpr::IsNull {
+                field: keyword.clone(),
+            }))),
+        };
+        assert!(compile_filter(&filter, 2).unwrap().0.contains("NOT EXISTS"));
+        let filter = CompiledFilter {
+            archetype: None,
+            expr: Some(not(FilterExpr::IsNull { field: keyword })),
+        };
+        let (sql, _, _) = compile_filter(&filter, 2).unwrap();
+        assert!(sql.starts_with("AND EXISTS ("), "{sql}");
+    }
+
+    fn arb_negatable() -> impl Strategy<Value = FilterExpr> {
+        let leaf = prop::sample::select(negated_comparisons()).prop_map(|expr| match expr {
+            FilterExpr::Not(inner) => *inner,
+            other => other,
+        });
+        leaf.prop_recursive(4, 16, 2, |inner| {
+            prop_oneof![
+                inner.clone().prop_map(not),
+                (inner.clone(), inner.clone())
+                    .prop_map(|(l, r)| FilterExpr::And(Box::new(l), Box::new(r))),
+                (inner.clone(), inner).prop_map(|(l, r)| FilterExpr::Or(Box::new(l), Box::new(r))),
+            ]
+        })
+    }
+
+    // Feature: v132-visibility-query-converter, Property 8: three-valued negation
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+        #[test]
+        fn prop_three_valued_negation_compiles_without_two_valued_not(expr in arb_negatable()) {
+            let filter = CompiledFilter { archetype: None, expr: Some(expr.clone()) };
+            let (sql, values, next_param) = compile_filter(&filter, 2).unwrap();
+            prop_assert!(!sql.contains("NOT ("), "{expr:?}: {sql}");
+            prop_assert!(!sql.contains("NOT EXISTS"), "{expr:?}: {sql}");
+            prop_assert_eq!(next_param, values.len() + 2);
+        }
     }
 
     #[test]

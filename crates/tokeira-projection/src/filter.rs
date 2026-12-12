@@ -1,48 +1,45 @@
 //! Filter compilation for visibility queries.
 //!
-//! Translates a user-supplied filter string (e.g. `WorkflowType = "Foo" AND
-//! StartTime > ...`) into a typed `FilterExpr` tree. Field references are
-//! resolved against the visibility store's attribute registry so that unknown
-//! or type-mismatched filters are rejected at compile time rather than at
-//! evaluation time.
+//! Public visibility queries and the embedder component query are read by the
+//! converter in the `query` child module (re-exported here as [`compile_query`]), which follows
+//! Temporal `1.32.0`'s default query converter: its grammar, field resolution, value
+//! typing and refusal texts. Field references are resolved against the visibility
+//! store's attribute registry so that unknown or ill-typed filters are refused at
+//! compile time rather than at evaluation time.
+//!
+//! The schedule list filter ([`compile_schedule_filter`]) is a separate parser with
+//! its own contract.
 
 use std::cmp::Ordering;
 
 use anyhow::{Result, anyhow};
-use async_recursion::async_recursion;
 use time::OffsetDateTime;
 use tokeira_types::{NamespaceId, SearchAttrValue, SearchAttributes};
 
-use crate::{
-    store::VisibilityStore,
-    types::{
-        CompareOp, CompiledFilter, FieldRef, FilterExpr, FilterValue, SearchAttrType, SystemField,
-    },
-};
+use crate::{store::VisibilityStore, types::CompiledFilter};
+
+mod query;
+
+pub use query::{CompiledQuery, QueryRefusal, QuerySurface, compile_query};
 
 /// Preserves registry availability failures separately from invalid predicates.
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]
 pub(crate) struct AttributeLookupError(#[from] pub(crate) anyhow::Error);
 
-/// Resolve a visibility predicate against registered fields and validate its literal types.
-/// An absent or blank predicate matches every execution within the caller's scope.
+/// Compile a query as the embedder component surface reads it, returning only the
+/// filter. Callers that serve a public endpoint use [`compile_query`] with that
+/// endpoint's [`QuerySurface`].
 pub async fn compile_filter<S: VisibilityStore + ?Sized>(
     input: Option<&str>,
     namespace_id: NamespaceId,
     store: &S,
 ) -> Result<CompiledFilter> {
-    let Some(input) = input.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(CompiledFilter {
-            expr: None,
-            archetype: None,
-        });
-    };
-    let expr = compile_expr(input, namespace_id, store).await?;
-    Ok(CompiledFilter {
-        expr: Some(expr),
-        archetype: None,
-    })
+    Ok(
+        compile_query(input, namespace_id, store, QuerySurface::Component)
+            .await?
+            .filter,
+    )
 }
 
 /// The values one schedule exposes to a `ListSchedules` or `CountSchedules`
@@ -641,6 +638,14 @@ fn strip_words<'a>(input: &'a str, words: &[&str]) -> Option<&'a str> {
     Some(rest)
 }
 
+fn split_once_ascii_case<'a>(input: &'a str, needle: &str) -> Option<(&'a str, &'a str)> {
+    input
+        .as_bytes()
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+        .map(|index| (&input[..index], &input[index + needle.len()..]))
+}
+
 /// Split an `IN` list at the commas outside quoted literals.
 fn split_schedule_list(body: &str) -> Vec<&str> {
     let mut values = Vec::new();
@@ -684,85 +689,6 @@ fn parse_schedule_value(input: &str) -> ScheduleFilterValue {
     ScheduleFilterValue::String(value.to_string())
 }
 
-#[async_recursion]
-async fn compile_expr<S>(input: &str, namespace_id: NamespaceId, store: &S) -> Result<FilterExpr>
-where
-    S: VisibilityStore + ?Sized,
-{
-    let input = strip_enclosing_parentheses(input.trim());
-    if let Some((lhs, rhs)) = split_top_level(input, " AND ") {
-        return Ok(FilterExpr::And(
-            Box::new(compile_expr(lhs, namespace_id, store).await?),
-            Box::new(compile_expr(rhs, namespace_id, store).await?),
-        ));
-    }
-    if let Some((lhs, rhs)) = split_top_level(input, " OR ") {
-        return Ok(FilterExpr::Or(
-            Box::new(compile_expr(lhs, namespace_id, store).await?),
-            Box::new(compile_expr(rhs, namespace_id, store).await?),
-        ));
-    }
-    if let Some((field, prefix)) = parse_not_starts_with(input) {
-        let field = resolve_field(field, namespace_id, store).await?;
-        ensure_starts_with_field(&field)?;
-        return Ok(FilterExpr::Not(Box::new(FilterExpr::StartsWith {
-            field,
-            prefix,
-        })));
-    }
-    if let Some(field) = parse_is_null(input) {
-        return Ok(FilterExpr::IsNull {
-            field: resolve_field(field, namespace_id, store).await?,
-        });
-    }
-    if let Some((field, low, high)) = parse_between(input) {
-        let field = resolve_field(field, namespace_id, store).await?;
-        let low = normalize_temporal_value(&field, parse_value(&low))?;
-        let high = normalize_temporal_value(&field, parse_value(&high))?;
-        ensure_value_type(&field, &low)?;
-        ensure_value_type(&field, &high)?;
-        return Ok(FilterExpr::Between { field, low, high });
-    }
-    if let Some((field, values)) = parse_in(input) {
-        let field = resolve_field(field, namespace_id, store).await?;
-        let values: Vec<_> = values
-            .into_iter()
-            .map(|v| normalize_temporal_value(&field, parse_value(&v)))
-            .collect::<Result<_>>()?;
-        for value in &values {
-            ensure_value_type(&field, value)?;
-        }
-        return Ok(FilterExpr::In { field, values });
-    }
-    if let Some((field, prefix)) = parse_starts_with(input) {
-        let field = resolve_field(field, namespace_id, store).await?;
-        ensure_starts_with_field(&field)?;
-        return Ok(FilterExpr::StartsWith { field, prefix });
-    }
-    for (needle, op) in [
-        ("!=", CompareOp::Ne),
-        (">=", CompareOp::Ge),
-        ("<=", CompareOp::Le),
-        ("=", CompareOp::Eq),
-        (">", CompareOp::Gt),
-        ("<", CompareOp::Lt),
-    ] {
-        if let Some((field, value)) = input.split_once(needle) {
-            let field = resolve_field(field.trim(), namespace_id, store).await?;
-            // `TemporalNamespaceDivision`/`archetype` compiles to the archetype id;
-            // the value is the division name, not a typed SA value.
-            if matches!(field, FieldRef::System(SystemField::Archetype)) {
-                let value = FilterValue::Int(archetype_division_to_id(value.trim()));
-                return Ok(FilterExpr::Compare { field, op, value });
-            }
-            let value = normalize_temporal_value(&field, parse_value(value.trim()))?;
-            ensure_value_type(&field, &value)?;
-            return Ok(FilterExpr::Compare { field, op, value });
-        }
-    }
-    Err(anyhow!("unsupported filter expression: {input}"))
-}
-
 /// Map a `TemporalNamespaceDivision`/`archetype` query value to the archetype id it
 /// compiles to (reference/DECISION-temporal-namespace-division.md). The empty/default
 /// division and the canonical `workflow` name map to the workflow archetype (the
@@ -782,120 +708,9 @@ fn archetype_division_to_id(value: &str) -> i64 {
 /// `archetype_id` is negative, so the predicate matches nothing.
 const NO_ARCHETYPE_MATCH: i64 = -1;
 
-async fn resolve_field<S: VisibilityStore + ?Sized>(
-    field: &str,
-    namespace_id: NamespaceId,
-    store: &S,
-) -> Result<FieldRef> {
-    let trimmed = field.trim();
-    let system = match trimmed {
-        // `TemporalNamespaceDivision` is Temporal's division SA; tokeira resolves it
-        // (and the reserved `archetype` name) to the first-class `archetype_id`
-        // column rather than a generic string SA (Req 13.2;
-        // reference/DECISION-temporal-namespace-division.md). Resolving it here is
-        // archetype-neutral — a field name → a column, no archetype-value knowledge.
-        "TemporalNamespaceDivision" | "archetype" => Some(SystemField::Archetype),
-        "WorkflowId" => Some(SystemField::WorkflowId),
-        // `ActivityId` is the standalone-activity business-id alias
-        // (`chasm.WithBusinessIDAlias("ActivityId")`, `chasm/lib/activity/library.go:66
-        // @ v1.31.0`). The business id is stored in the generic business-id column
-        // (`workflow_id`/`business_id`) for every archetype, so resolving the alias to
-        // `WorkflowId` here is the same field-name → column mapping the comment above
-        // describes — it scopes correctly because the activity count/list paths AND the
-        // query are archetype-scoped to the activity archetype.
-        "ActivityId" => Some(SystemField::WorkflowId),
-        "RunId" => Some(SystemField::RunId),
-        "WorkflowType" => Some(SystemField::WorkflowType),
-        // `ActivityType` is the standalone-activity type keyword SA
-        // (`TypeSearchAttribute = NewSearchAttributeKeyword("ActivityType", …)`,
-        // `chasm/lib/activity/activity.go:39 @ v1.31.0`). tokeira's activity
-        // visibility snapshot stores the activity type in the generic
-        // `execution_type`/`workflow_type` column (design.md "Record shape"), so the
-        // alias resolves there — the same field-name → column mapping `ActivityId`
-        // uses for the business id. Archetype-scoping of the count/list path keeps it
-        // matching only activities.
-        "ActivityType" => Some(SystemField::WorkflowType),
-        "TaskQueue" => Some(SystemField::TaskQueue),
-        "ExecutionStatus" => Some(SystemField::ExecutionStatus),
-        "StartTime" => Some(SystemField::StartTime),
-        "ExecutionTime" => Some(SystemField::ExecutionTime),
-        "CloseTime" => Some(SystemField::CloseTime),
-        "HistoryLength" => Some(SystemField::HistoryLength),
-        "ExecutionDuration" => Some(SystemField::ExecutionDuration),
-        "StateTransitionCount" => Some(SystemField::StateTransitionCount),
-        "HistorySizeBytes" => Some(SystemField::HistorySizeBytes),
-        "ParentWorkflowId" => Some(SystemField::ParentWorkflowId),
-        "ParentRunId" => Some(SystemField::ParentRunId),
-        "RootWorkflowId" => Some(SystemField::RootWorkflowId),
-        "RootRunId" => Some(SystemField::RootRunId),
-        _ => None,
-    };
-    if let Some(system) = system {
-        return Ok(FieldRef::System(system));
-    }
-    if let Some(attr) = store
-        .resolve_attr(namespace_id, trimmed)
-        .await
-        .map_err(AttributeLookupError)?
-    {
-        return Ok(FieldRef::Custom {
-            name: trimmed.to_string(),
-            attr_id: attr.attr_id,
-            attr_type: attr.attr_type,
-        });
-    }
-
-    // v1.31.0 resolves a registered custom alias before trying the reserved-prefix
-    // fallback. Thus a user-defined `WorkflowVersioningBehavior` remains distinct from
-    // `TemporalWorkflowVersioningBehavior`, while the unregistered short name aliases the
-    // system attribute (`common/persistence/visibility/store/query/resolve.go @ v1.31.0`).
-    let prefixed_or_stripped = trimmed
-        .strip_prefix("Temporal")
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("Temporal{trimmed}"));
-    if let Some(attr) = store
-        .resolve_attr(namespace_id, &prefixed_or_stripped)
-        .await
-        .map_err(AttributeLookupError)?
-    {
-        return Ok(FieldRef::Custom {
-            name: prefixed_or_stripped,
-            attr_id: attr.attr_id,
-            attr_type: attr.attr_type,
-        });
-    }
-    Err(anyhow!("unknown search attribute: {trimmed}"))
-}
-
 fn quoted_text(input: &str) -> Option<&str> {
     let quote = input.chars().next().filter(|ch| matches!(ch, '\'' | '"'))?;
     input.strip_prefix(quote)?.strip_suffix(quote)
-}
-
-fn parse_value(input: &str) -> FilterValue {
-    let trimmed = input.trim();
-    // Quoting determines the literal type, even for text like "nan" or "true"
-    // (common/sqlquery/query.go, ParseValue @ v1.31.0). Datetime conversion
-    // belongs to the resolved field, so timestamp-shaped workflow IDs stay text.
-    if let Some(text) = quoted_text(trimmed) {
-        return FilterValue::String(text.to_string());
-    }
-    if trimmed.eq_ignore_ascii_case("true") {
-        return FilterValue::Bool(true);
-    }
-    if trimmed.eq_ignore_ascii_case("false") {
-        return FilterValue::Bool(false);
-    }
-    // ExecutionStatus is no longer a distinct value type: it is queried as a
-    // generic keyword string compared against the `status_keyword` column, so a
-    // status name like "Running" parses as a plain string below (Requirement 10.5).
-    if let Ok(value) = trimmed.parse::<i64>() {
-        return FilterValue::Int(value);
-    }
-    if let Ok(value) = trimmed.parse::<f64>() {
-        return FilterValue::Float(value);
-    }
-    FilterValue::String(trimmed.to_string())
 }
 
 /// Split `input` at the first top-level occurrence of `needle`: outside
@@ -1010,156 +825,16 @@ fn strip_enclosing_parentheses(mut input: &str) -> &str {
     }
 }
 
-fn parse_between(input: &str) -> Option<(&str, String, String)> {
-    let (field, rest) = input.split_once(" BETWEEN ")?;
-    let (low, high) = rest.split_once(" AND ")?;
-    Some((
-        field.trim(),
-        low.trim().to_string(),
-        high.trim().to_string(),
-    ))
-}
-
-fn parse_in(input: &str) -> Option<(&str, Vec<String>)> {
-    let (field, rest) = input.split_once(" IN ")?;
-    let body = rest.trim();
-    let body = body.strip_prefix('(')?.strip_suffix(')')?;
-    let values = body.split(',').map(|s| s.trim().to_string()).collect();
-    Some((field.trim(), values))
-}
-
-fn parse_starts_with(input: &str) -> Option<(&str, String)> {
-    let (field, rest) = input.split_once(" STARTS_WITH ")?;
-    Some((
-        field.trim(),
-        rest.trim().trim_matches('"').trim_matches('\'').to_string(),
-    ))
-}
-
-fn parse_not_starts_with(input: &str) -> Option<(&str, String)> {
-    let (field, rest) = split_once_ascii_case(input, " NOT STARTS_WITH ")?;
-    Some((
-        field.trim(),
-        rest.trim().trim_matches('"').trim_matches('\'').to_string(),
-    ))
-}
-
-fn parse_is_null(input: &str) -> Option<&str> {
-    let (field, tail) = split_once_ascii_case(input, " IS NULL")?;
-    tail.trim().is_empty().then_some(field.trim())
-}
-
-fn split_once_ascii_case<'a>(input: &'a str, needle: &str) -> Option<(&'a str, &'a str)> {
-    input
-        .as_bytes()
-        .windows(needle.len())
-        .position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
-        .map(|index| (&input[..index], &input[index + needle.len()..]))
-}
-
-fn normalize_temporal_value(field: &FieldRef, value: FilterValue) -> Result<FilterValue> {
-    if !matches!(
-        field,
-        FieldRef::System(
-            SystemField::StartTime | SystemField::ExecutionTime | SystemField::CloseTime
-        ) | FieldRef::Custom {
-            attr_type: SearchAttrType::Datetime,
-            ..
-        }
-    ) {
-        return Ok(value);
-    }
-    // Both system and custom datetime fields accept RFC3339 text or integer
-    // nanoseconds, including IN and BETWEEN operands (validateValueType in
-    // common/persistence/visibility/store/query/converter.go @ v1.31.0).
-    match value {
-        FilterValue::Int(nanos) => OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos))
-            .map(FilterValue::Datetime)
-            .map_err(|error| anyhow!("invalid nanosecond visibility timestamp: {error}")),
-        FilterValue::String(text) => {
-            OffsetDateTime::parse(&text, &time::format_description::well_known::Rfc3339)
-                .map(FilterValue::Datetime)
-                .map_err(|error| anyhow!("invalid visibility timestamp: {error}"))
-        }
-        other => Ok(other),
-    }
-}
-
-pub fn expected_type_for_field(field: &FieldRef) -> Option<SearchAttrType> {
-    match field {
-        FieldRef::Custom { attr_type, .. } => Some(*attr_type),
-        _ => None,
-    }
-}
-
-fn ensure_value_type(field: &FieldRef, value: &FilterValue) -> Result<()> {
-    let matches = match field {
-        FieldRef::System(SystemField::WorkflowId)
-        | FieldRef::System(SystemField::RunId)
-        | FieldRef::System(SystemField::WorkflowType)
-        | FieldRef::System(SystemField::TaskQueue)
-        | FieldRef::System(SystemField::ExecutionStatus)
-        | FieldRef::System(SystemField::ParentWorkflowId)
-        | FieldRef::System(SystemField::ParentRunId)
-        | FieldRef::System(SystemField::RootWorkflowId)
-        | FieldRef::System(SystemField::RootRunId) => {
-            matches!(value, FilterValue::String(_))
-        }
-        FieldRef::System(SystemField::StartTime)
-        | FieldRef::System(SystemField::ExecutionTime)
-        | FieldRef::System(SystemField::CloseTime) => {
-            matches!(value, FilterValue::Datetime(_))
-        }
-        FieldRef::System(SystemField::HistoryLength)
-        | FieldRef::System(SystemField::ExecutionDuration)
-        | FieldRef::System(SystemField::StateTransitionCount)
-        | FieldRef::System(SystemField::HistorySizeBytes)
-        // Archetype compiles to the integer archetype id (the division value is
-        // mapped to it in `compile_expr`).
-        | FieldRef::System(SystemField::Archetype) => {
-            matches!(value, FilterValue::Int(_))
-        }
-        FieldRef::Custom { attr_type, .. } => match attr_type {
-            SearchAttrType::Keyword | SearchAttrType::KeywordList | SearchAttrType::Text => {
-                matches!(value, FilterValue::String(_))
-            }
-            SearchAttrType::Int => matches!(value, FilterValue::Int(_)),
-            SearchAttrType::Bool => matches!(value, FilterValue::Bool(_)),
-            SearchAttrType::Double => matches!(value, FilterValue::Float(_)),
-            SearchAttrType::Datetime => matches!(value, FilterValue::Datetime(_)),
-        },
-    };
-
-    if matches {
-        Ok(())
-    } else {
-        Err(anyhow!("type mismatch for filter field"))
-    }
-}
-
-fn ensure_starts_with_field(field: &FieldRef) -> Result<()> {
-    match field {
-        FieldRef::System(SystemField::WorkflowId)
-        | FieldRef::System(SystemField::RunId)
-        | FieldRef::System(SystemField::WorkflowType)
-        | FieldRef::System(SystemField::TaskQueue)
-        | FieldRef::System(SystemField::ParentWorkflowId)
-        | FieldRef::System(SystemField::ParentRunId)
-        | FieldRef::System(SystemField::RootWorkflowId)
-        | FieldRef::System(SystemField::RootRunId)
-        | FieldRef::Custom {
-            attr_type: SearchAttrType::Keyword | SearchAttrType::KeywordList | SearchAttrType::Text,
-            ..
-        } => Ok(()),
-        _ => Err(anyhow!("type mismatch for filter field")),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::InMemoryVisibilityStore;
+    use crate::{
+        memory::InMemoryVisibilityStore,
+        types::{CompareOp, FieldRef, FilterExpr, FilterValue, SearchAttrType, SystemField},
+    };
     use proptest::prelude::*;
+    use time::OffsetDateTime;
+    use tokeira_types::ArchetypeId;
 
     #[test]
     fn schedule_filter_conjoins_custom_and_paused_attributes() {
@@ -1668,7 +1343,7 @@ mod tests {
         let error = compile_filter(Some("CustomKeyword = \"x\""), namespace_id, &store)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("unknown search attribute"));
+        assert_eq!(error.to_string(), "invalid search attribute: CustomKeyword");
     }
 
     #[tokio::test]
@@ -1683,7 +1358,10 @@ mod tests {
         let error = compile_filter(Some("Attempts = \"abc\""), namespace_id, &store)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("type mismatch"));
+        assert_eq!(
+            error.to_string(),
+            "invalid expression: invalid value type for search attribute Attempts of type Int: \"abc\" (type: string)"
+        );
     }
 
     #[tokio::test]
@@ -1767,9 +1445,15 @@ mod tests {
         // `ActivityId = '<id>'` matches (TestCountActivityExecutions/CountByActivityId).
         let store = InMemoryVisibilityStore::default();
         let namespace_id = NamespaceId(uuid::Uuid::from_u128(1));
-        let compiled = compile_filter(Some("ActivityId = \"act-1\""), namespace_id, &store)
-            .await
-            .unwrap();
+        let compiled = compile_query(
+            Some("ActivityId = \"act-1\""),
+            namespace_id,
+            &store,
+            QuerySurface::Activity(ArchetypeId(7)),
+        )
+        .await
+        .unwrap()
+        .filter;
         match compiled.expr.expect("expr") {
             FilterExpr::Compare { field, op, value } => {
                 assert_eq!(field, FieldRef::System(SystemField::WorkflowId));
@@ -1790,13 +1474,15 @@ mod tests {
         // to match (TestCountActivityExecutions/CountByActivityType).
         let store = InMemoryVisibilityStore::default();
         let namespace_id = NamespaceId(uuid::Uuid::from_u128(1));
-        let compiled = compile_filter(
+        let compiled = compile_query(
             Some("ActivityType = \"PaymentActivity\""),
             namespace_id,
             &store,
+            QuerySurface::Activity(ArchetypeId(7)),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .filter;
         match compiled.expr.expect("expr") {
             FilterExpr::Compare { field, op, value } => {
                 assert_eq!(field, FieldRef::System(SystemField::WorkflowType));

@@ -16,8 +16,8 @@ use tokeira_types::{
 };
 
 use crate::{
-    CompiledFilter, ExecutionRow, MAX_PAGE_SIZE, PageBounds, PageToken, SortOrder, VisibilityStore,
-    compile_filter,
+    CompiledFilter, ExecutionRow, MAX_PAGE_SIZE, PageBounds, PageToken, QuerySurface, SortOrder,
+    VisibilityStore, compile_query,
 };
 
 /// Read-only discovery for one namespace and archetype.
@@ -123,8 +123,11 @@ pub struct ComponentPage {
 /// Separates caller input errors from projection availability/corruption failures.
 #[derive(Debug, Error)]
 pub enum ComponentQueryError {
-    /// A predicate could not be parsed or typed against registered attributes.
-    #[error("invalid component visibility query: {0}")]
+    /// A predicate could not be parsed or typed against registered attributes. The
+    /// text is the public endpoints' refusal, already `invalid query: …`
+    /// (`common/persistence/visibility/store/query/errors.go:34-36 @ v1.32.0`), so it
+    /// is displayed as is rather than under a second prefix.
+    #[error("{0}")]
     InvalidQuery(String),
     /// A page size is outside the supported bound.
     #[error("component visibility page size {0} is outside 1..=1000")]
@@ -164,15 +167,22 @@ impl ComponentVisibility {
     }
 
     async fn filter(&self, query: Option<&str>) -> Result<CompiledFilter, ComponentQueryError> {
-        let mut filter = compile_filter(query, self.namespace_id, self.store.as_ref())
-            .await
-            .map_err(|error| {
-                if error.is::<crate::filter::AttributeLookupError>() {
-                    ComponentQueryError::Store(error)
-                } else {
-                    ComponentQueryError::InvalidQuery(error.to_string())
-                }
-            })?;
+        let mut filter = compile_query(
+            query,
+            self.namespace_id,
+            self.store.as_ref(),
+            QuerySurface::Component,
+        )
+        .await
+        .map(|compiled| compiled.filter)
+        .map_err(|error| {
+            if error.is::<crate::filter::AttributeLookupError>() {
+                ComponentQueryError::Store(error)
+            } else {
+                // Same wire shape as the public endpoints' refusal.
+                ComponentQueryError::InvalidQuery(format!("invalid query: {error}"))
+            }
+        })?;
         // Scope is never accepted from a predicate or cursor. Even a forged
         // continuation only changes position within this handle's fixed scope.
         filter.archetype = Some(self.archetype_id);

@@ -10,6 +10,7 @@ pub mod filter;
 pub mod memory;
 pub mod metrics;
 pub mod projector;
+mod query_parser;
 pub mod query_service;
 pub mod rollup;
 pub mod sink;

@@ -182,6 +182,13 @@ async fn invalid_inputs_are_named_and_do_not_write() {
             Err(ComponentQueryError::InvalidQuery(_))
         ));
     }
+    assert_eq!(
+        view.count(Some("Unknown = 1"))
+            .await
+            .unwrap_err()
+            .to_string(),
+        "invalid query: invalid search attribute: Unknown"
+    );
     for size in [0, MAX_PAGE_SIZE + 1] {
         assert!(matches!(
             view.list(ComponentQuery {

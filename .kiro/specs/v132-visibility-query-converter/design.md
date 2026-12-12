@@ -120,7 +120,7 @@ pub async fn compile_query<S: VisibilityStore + ?Sized>(
     surface: QuerySurface,
 ) -> Result<CompiledQuery, CompileError>;
 
-pub enum QuerySurface { Workflow, Activity(ArchetypeId), Component(ArchetypeId) }
+pub enum QuerySurface { Workflow, Activity(ArchetypeId), Component }
 
 pub struct CompiledQuery { pub filter: CompiledFilter, pub group_by: Option<GroupByField> }
 ```
@@ -221,10 +221,13 @@ Steps, in the order requirements Requirement 1.5 fixes:
 
 ### 6. Component query — `crates/tokeira-projection/src/component_query.rs`
 
-Calls `compile_query(…, QuerySurface::Component(archetype))`, ignores `group_by`, and
+Calls `compile_query(…, QuerySurface::Component)`, ignores `group_by`, and
 keeps mapping a refusal to `ComponentQueryError::InvalidQuery`. Its message gains the
 `invalid query: ` prefix; that surface is Tokeira's own, and its tests assert the
 variant, not the text (`component_query/tests.rs:182`).
+`ExecutionStatus` on this surface is the archetype's own status keyword, so it is
+read as a plain `Keyword` without the workflow-status reader, as the activity
+archetype's status alias is (`chasm/lib/activity/activity.go:81 @ v1.32.0`).
 
 ## Data Models
 
@@ -256,12 +259,24 @@ Both entrypoints (`TestAdvancedVisibilitySuite`, `…Legacy`) fail the same two 
    `syntax error at position <n> near '<token>'` shape, but for some inputs the
    position or token can differ, because the parsers differ. No corpus test reads that
    detail.
+   Some forms `sqlparser` reads and the converter then refuses are refused here as
+   malformed, so the refusal text differs while both refuse: bind variables
+   (`A = ?`, `A = :x`), hex and bit literals (`A = 0x1F`, `A = x'1F'`, `A = b'01'`),
+   the `!` prefix (`A = !1`), a bare exponent (`A = 1e`), and a reserved word used as
+   a function name (`current_date = 1`).
 2. **Archetype scope.** A `1.32.0` workflow query that names a CHASM archetype's
    division (for example `TemporalNamespaceDivision = '<scheduler archetype id>'`) lists
    that archetype's executions through `ListWorkflowExecutions`, and an activity query
    that names a division drops the activity filter. Tokeira keeps each endpoint's
    archetype forced, so such queries return no executions of another archetype.
-3. **Archetype ids.** On the activity endpoints the division compares against Tokeira's
+3. **Text match.** `1.32.0`'s PostgreSQL store matches a `Text` value against any of
+   the query's tokens (`strings.Join(tokens, " | ")`,
+   `common/persistence/sql/sqlplugin/postgresql/query_converter.go:112 @ v1.32.0`).
+   Tokeira's DSQL store matches only a literal of one token, and its in-memory store
+   needs every token of the literal. For example, `Notes = 'hello world'` returns a run
+   whose `Notes` is `"hello there"` in `1.32.0` and returns nothing in Tokeira. This
+   is stored match behaviour, outside this spec.
+4. **Archetype ids.** On the activity endpoints the division compares against Tokeira's
    archetype id. Where Tokeira's id for an archetype is not the number `1.32.0`
    computes, a query naming `1.32.0`'s number matches nothing.
 

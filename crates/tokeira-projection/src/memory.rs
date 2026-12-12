@@ -557,24 +557,51 @@ fn matches_filter(
     {
         return Ok(false);
     }
+    // A row is returned only when the whole expression is true; unknown is not.
     match &filter.expr {
-        Some(expr) => eval_expr(inner, row, expr),
+        Some(expr) => Ok(eval_expr(inner, row, expr)? == Some(true)),
         None => Ok(true),
     }
 }
 
-fn eval_expr(inner: &VisibilityState, row: &ExecutionRow, expr: &FilterExpr) -> Result<bool> {
+/// Evaluate `expr` with SQL's three-valued logic, as `1.32.0`'s SQL visibility store
+/// does: `None` is unknown. A comparison on a field the row has no value for is
+/// unknown, `NOT` keeps unknown unknown, and `AND`/`OR` combine it as SQL does
+/// (`common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-124 @
+/// v1.32.0` builds `!=` on `KeywordList` and `Text` as SQL `NOT` over the column).
+/// Only `IS NULL` is never unknown.
+fn eval_expr(
+    inner: &VisibilityState,
+    row: &ExecutionRow,
+    expr: &FilterExpr,
+) -> Result<Option<bool>> {
     match expr {
-        FilterExpr::And(lhs, rhs) => Ok(eval_expr(inner, row, lhs)? && eval_expr(inner, row, rhs)?),
-        FilterExpr::Or(lhs, rhs) => Ok(eval_expr(inner, row, lhs)? || eval_expr(inner, row, rhs)?),
-        FilterExpr::Not(expr) => Ok(!eval_expr(inner, row, expr)?),
-        FilterExpr::IsNull { field } => Ok(field_value(inner, row, field).is_none()),
+        FilterExpr::And(lhs, rhs) => {
+            let (lhs, rhs) = (eval_expr(inner, row, lhs)?, eval_expr(inner, row, rhs)?);
+            Ok(match (lhs, rhs) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            })
+        }
+        FilterExpr::Or(lhs, rhs) => {
+            let (lhs, rhs) = (eval_expr(inner, row, lhs)?, eval_expr(inner, row, rhs)?);
+            Ok(match (lhs, rhs) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            })
+        }
+        FilterExpr::Not(expr) => Ok(eval_expr(inner, row, expr)?.map(|value| !value)),
+        FilterExpr::IsNull { field } => Ok(Some(field_value(inner, row, field).is_none())),
         FilterExpr::Compare { field, op, value } => eval_compare(inner, row, field, *op, value),
         FilterExpr::In { field, values } => eval_in(inner, row, field, values),
         FilterExpr::Between { field, low, high } => {
             reject_multi_value_range(field, "BETWEEN")?;
-            Ok(compare(field_value(inner, row, field), CompareOp::Ge, low)
-                && compare(field_value(inner, row, field), CompareOp::Le, high))
+            Ok(field_value(inner, row, field).map(|value| {
+                compare(Some(value.clone()), CompareOp::Ge, low)
+                    && compare(Some(value), CompareOp::Le, high)
+            }))
         }
         FilterExpr::StartsWith { field, prefix } => eval_starts_with(inner, row, field, prefix),
     }
@@ -586,26 +613,19 @@ fn eval_compare(
     field: &FieldRef,
     op: CompareOp,
     value: &FilterValue,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     if matches!(
         op,
         CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge
     ) {
         reject_multi_value_range(field, "range comparison")?;
     }
-    match (field, custom_value(inner, row, field)) {
-        (_, Some(SearchAttrValue::KeywordList(values))) => {
-            eval_keyword_list_compare(&values, op, value)
+    match custom_value(inner, row, field) {
+        Some(SearchAttrValue::KeywordList(values)) => {
+            eval_keyword_list_compare(&values, op, value).map(Some)
         }
-        (_, Some(SearchAttrValue::Text(text))) => eval_text_compare(&text, op, value),
-        (
-            FieldRef::Custom {
-                attr_type: SearchAttrType::KeywordList | SearchAttrType::Text,
-                ..
-            },
-            None,
-        ) => Ok(matches!(op, CompareOp::Ne)),
-        _ => Ok(compare(field_value(inner, row, field), op, value)),
+        Some(SearchAttrValue::Text(text)) => eval_text_compare(&text, op, value).map(Some),
+        _ => Ok(field_value(inner, row, field).map(|left| compare(Some(left), op, value))),
     }
 }
 
@@ -614,14 +634,14 @@ fn eval_in(
     row: &ExecutionRow,
     field: &FieldRef,
     values: &[FilterValue],
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     match custom_value(inner, row, field) {
-        Some(SearchAttrValue::KeywordList(elements)) => Ok(values.iter().any(|value| {
+        Some(SearchAttrValue::KeywordList(elements)) => Ok(Some(values.iter().any(|value| {
             let FilterValue::String(candidate) = value else {
                 return false;
             };
             elements.iter().any(|element| element == candidate)
-        })),
+        }))),
         Some(SearchAttrValue::Text(text)) => {
             let candidates = values
                 .iter()
@@ -633,15 +653,19 @@ fn eval_in(
                 })
                 .collect::<HashSet<_>>();
             if candidates.is_empty() {
-                return Ok(false);
+                return Ok(Some(false));
             }
-            Ok(InMemoryVisibilityStore::index_text(&text)
-                .iter()
-                .any(|token| candidates.contains(token)))
+            Ok(Some(
+                InMemoryVisibilityStore::index_text(&text)
+                    .iter()
+                    .any(|token| candidates.contains(token)),
+            ))
         }
-        _ => Ok(values
-            .iter()
-            .any(|v| compare(field_value(inner, row, field), CompareOp::Eq, v))),
+        _ => Ok(field_value(inner, row, field).map(|left| {
+            values
+                .iter()
+                .any(|v| compare(Some(left.clone()), CompareOp::Eq, v))
+        })),
     }
 }
 
@@ -650,21 +674,21 @@ fn eval_starts_with(
     row: &ExecutionRow,
     field: &FieldRef,
     prefix: &str,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     match custom_value(inner, row, field) {
         Some(SearchAttrValue::KeywordList(values)) => {
-            Ok(values.iter().any(|value| value.starts_with(prefix)))
+            Ok(Some(values.iter().any(|value| value.starts_with(prefix))))
         }
         Some(SearchAttrValue::Text(text)) => {
             let prefix = prefix.to_ascii_lowercase();
-            Ok(InMemoryVisibilityStore::index_text(&text)
-                .iter()
-                .any(|token| token.starts_with(&prefix)))
+            Ok(Some(
+                InMemoryVisibilityStore::index_text(&text)
+                    .iter()
+                    .any(|token| token.starts_with(&prefix)),
+            ))
         }
-        _ => Ok(matches!(
-            field_value(inner, row, field),
-            Some(FilterValue::String(v)) if v.starts_with(prefix)
-        )),
+        _ => Ok(field_value(inner, row, field)
+            .map(|value| matches!(value, FilterValue::String(v) if v.starts_with(prefix)))),
     }
 }
 
@@ -816,10 +840,20 @@ fn compare(left: Option<FilterValue>, op: CompareOp, right: &FilterValue) -> boo
         (FilterValue::String(a), FilterValue::String(b)) => cmp_ord(&a, b, op),
         (FilterValue::Int(a), FilterValue::Int(b)) => cmp_ord(&a, b, op),
         (FilterValue::Float(a), FilterValue::Float(b)) => cmp_partial(a, *b, op),
+        // `Int` and `Double` fields accept either number kind and compare them
+        // numerically, as SQL does (`converter.go:664-671 @ v1.32.0`).
+        (FilterValue::Int(a), FilterValue::Float(b)) => cmp_partial(int_as_float(a), *b, op),
+        (FilterValue::Float(a), FilterValue::Int(b)) => cmp_partial(a, int_as_float(*b), op),
         (FilterValue::Bool(a), FilterValue::Bool(b)) => cmp_ord(&a, b, op),
         (FilterValue::Datetime(a), FilterValue::Datetime(b)) => cmp_ord(&a, b, op),
         _ => false,
     }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn int_as_float(value: i64) -> f64 {
+    // The same widening SQL applies when it compares a bigint with a double.
+    value as f64
 }
 
 fn cmp_ord<T: Ord>(a: &T, b: &T, op: CompareOp) -> bool {

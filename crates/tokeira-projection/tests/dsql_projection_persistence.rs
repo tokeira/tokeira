@@ -9,7 +9,8 @@ use sqlx::{PgPool, Row, postgres::PgPoolOptions};
 use time::OffsetDateTime;
 use tokeira_projection::{
     ApplyOutcome, ComponentQuery, ComponentQueryError, ComponentVisibility, DsqlVisibilityStore,
-    ProjectionSink, VisibilityStore, seed_predefined_search_attributes, workflow_status_keyword,
+    InMemoryVisibilityStore, ProjectionSink, VisibilitySink, VisibilityStore,
+    seed_predefined_search_attributes, workflow_status_keyword,
 };
 use tokeira_storage::{
     ProjectionContext, ProjectionLog, ProjectionRecord,
@@ -149,6 +150,166 @@ async fn component_visibility_hydrates_typed_images_and_scopes_pages() -> Result
         store.apply_deletion(record).await?;
     }
     assert_eq!(handle.count(None).await?, 0);
+    Ok(())
+}
+
+// Feature: v132-visibility-query-converter, Property 8: three-valued negation
+#[tokio::test]
+async fn negated_comparisons_answer_as_the_in_memory_store_does() -> Result<()> {
+    let Some(context) = TestContext::connect().await? else {
+        return Ok(());
+    };
+    let dsql = Arc::new(context.visibility_store().await?);
+    let memory = InMemoryVisibilityStore::default();
+    let memory_sink = VisibilitySink::new(memory.clone());
+    let namespace = NamespaceId(Uuid::new_v4());
+    let archetype = ArchetypeId(9873);
+    for (name, value) in [
+        ("Kw", SearchAttrValue::Keyword(String::new())),
+        ("Tags", SearchAttrValue::KeywordList(vec![])),
+        ("Num", SearchAttrValue::Int(0)),
+    ] {
+        let attr_type = tokeira_projection::search_attr_type_of(&value);
+        dsql.register_attr(namespace, name.into(), attr_type)
+            .await?;
+        memory
+            .register_attr(namespace, name.into(), attr_type)
+            .await?;
+    }
+    let rows: [SearchAttributes; 3] = [
+        SearchAttributes::default(),
+        SearchAttributes(
+            [
+                ("Kw".into(), SearchAttrValue::Keyword("b".into())),
+                (
+                    "Tags".into(),
+                    SearchAttrValue::KeywordList(vec!["a".into()]),
+                ),
+                ("Num".into(), SearchAttrValue::Int(2)),
+            ]
+            .into(),
+        ),
+        SearchAttributes(
+            [
+                ("Kw".into(), SearchAttrValue::Keyword("a".into())),
+                (
+                    "Tags".into(),
+                    SearchAttrValue::KeywordList(vec!["b".into()]),
+                ),
+                ("Num".into(), SearchAttrValue::Int(1)),
+            ]
+            .into(),
+        ),
+    ];
+    for attributes in rows {
+        let run_key = RunKey(Uuid::new_v4());
+        let mut image = sample_context(run_key);
+        image.namespace_id = namespace;
+        image.archetype_id = archetype;
+        image.search_attributes = attributes;
+        let record = ProjectionRecord {
+            partition_id: 0,
+            fanout: 1,
+            run_key,
+            transition_seq: TransitionSeq(1),
+            context: image,
+        };
+        dsql.apply(&record, 0).await?;
+        memory_sink.apply(&record, 0).await?;
+    }
+    let dsql = ComponentVisibility::new(dsql, namespace, archetype);
+    let memory = ComponentVisibility::new(Arc::new(memory), namespace, archetype);
+    let run_ids = |page: tokeira_projection::ComponentPage| {
+        page.executions
+            .into_iter()
+            .map(|row| row.run_id.0)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    for (query, expected) in [
+        ("Kw != 'a'", 1),
+        ("NOT Kw = 'a'", 1),
+        ("Kw NOT STARTS_WITH 'a'", 1),
+        ("Kw NOT IN ('a')", 1),
+        ("Kw NOT BETWEEN 'a' AND 'a'", 1),
+        ("Tags != 'a'", 1),
+        ("NOT Tags = 'a'", 1),
+        ("Tags NOT IN ('a')", 1),
+        ("Num != 2", 1),
+        ("NOT (Num = 1 AND Kw = 'x')", 2),
+        ("NOT Kw IS NULL", 2),
+        ("Kw IS NULL", 1),
+    ] {
+        let request = || ComponentQuery {
+            query: Some(query.into()),
+            ..Default::default()
+        };
+        let from_dsql = run_ids(dsql.list(request()).await?);
+        assert_eq!(from_dsql, run_ids(memory.list(request()).await?), "{query}");
+        assert_eq!(from_dsql.len(), expected, "{query}");
+    }
+    Ok(())
+}
+
+// A workflow's `Text` set to a string with no tokens is a stored value, as `1.32.0`'s
+// empty `tsvector` is: one run with no value, one with `""`, one with `"hello"`.
+#[tokio::test]
+async fn a_workflows_tokenless_text_is_a_value_negation_returns() -> Result<()> {
+    let Some(context) = TestContext::connect().await? else {
+        return Ok(());
+    };
+    let dsql = Arc::new(context.visibility_store().await?);
+    let memory = InMemoryVisibilityStore::default();
+    let memory_sink = VisibilitySink::new(memory.clone());
+    let namespace = NamespaceId(Uuid::new_v4());
+    let attr_type = tokeira_projection::search_attr_type_of(&SearchAttrValue::Text(String::new()));
+    dsql.register_attr(namespace, "Notes".into(), attr_type)
+        .await?;
+    memory
+        .register_attr(namespace, "Notes".into(), attr_type)
+        .await?;
+    for attributes in [
+        SearchAttributes::default(),
+        SearchAttributes([("Notes".into(), SearchAttrValue::Text(String::new()))].into()),
+        SearchAttributes([("Notes".into(), SearchAttrValue::Text("hello".into()))].into()),
+    ] {
+        let run_key = RunKey(Uuid::new_v4());
+        let mut image = sample_context(run_key);
+        image.namespace_id = namespace;
+        image.archetype_id = ArchetypeId::WORKFLOW;
+        image.search_attributes = attributes;
+        let record = ProjectionRecord {
+            partition_id: 0,
+            fanout: 1,
+            run_key,
+            transition_seq: TransitionSeq(1),
+            context: image,
+        };
+        dsql.apply(&record, 0).await?;
+        memory_sink.apply(&record, 0).await?;
+    }
+    let dsql = ComponentVisibility::new(dsql, namespace, ArchetypeId::WORKFLOW);
+    let memory = ComponentVisibility::new(Arc::new(memory), namespace, ArchetypeId::WORKFLOW);
+    let run_ids = |page: tokeira_projection::ComponentPage| {
+        page.executions
+            .into_iter()
+            .map(|row| row.run_id.0)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    for (query, expected) in [
+        ("Notes != 'a'", 2),
+        ("NOT Notes = 'hello'", 1),
+        ("Notes = 'hello'", 1),
+        ("Notes IS NULL", 1),
+        ("Notes IS NOT NULL", 2),
+    ] {
+        let request = || ComponentQuery {
+            query: Some(query.into()),
+            ..Default::default()
+        };
+        let from_dsql = run_ids(dsql.list(request()).await?);
+        assert_eq!(from_dsql, run_ids(memory.list(request()).await?), "{query}");
+        assert_eq!(from_dsql.len(), expected, "{query}");
+    }
     Ok(())
 }
 

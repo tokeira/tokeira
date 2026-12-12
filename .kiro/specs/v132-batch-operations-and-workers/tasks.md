@@ -135,38 +135,82 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       `docs/readiness/conformance.md`.
 
 - [ ] 2. Worker registry
-  - [ ] 2.1 Classify system workers at ingest
+  - [x] 2.1 Classify system workers at ingest
     - `tokeira_types::WorkerHeartbeat` gains `system_worker`; one edge function sets it
       from the propagated principal or the `temporal-sys-` prefix, used by both
       heartbeat paths.
     - _Requirements: 6.1, 6.2, 6.3_
-  - [ ] 2.2 Shared selection for list and count
+    - DONE. The admitted principal takes precedence on each observation. Covered by
+      `each_heartbeat_reclassifies_the_same_worker_key`,
+      `poll_nexus_task_queue_wakes_on_publish` and
+      `property_system_workers_are_excluded_consistently`.
+  - [x] 2.2 Shared selection for list and count
     - `select_workers(heartbeats, query, include_system)` in `worker_inventory.rs`;
       `ListWorkers` honours `include_system_workers`; `DescribeWorker` unchanged.
     - _Requirements: 6.4, 6.5_
-  - [ ] 2.3 Implement `CountWorkers`
+    - DONE. `select_workers` filters before paging. Exact lookup still sees every key.
+      Covered by `property_system_workers_are_excluded_consistently` and
+      `count_workers_matches_the_registry_examples_and_operand_order`.
+  - [x] 2.3 Implement `CountWorkers`
     - Replace the Deferred_Stub; add `Action::CountWorkers` with the `ListWorkers` read
       classification; update `crates/tokeira-edge/tests/grpc_deferred_handlers.rs`, the
       Feature_Matrix row and the umbrella's Contract Policy row.
     - _Requirements: 7.1–7.6_
-  - [ ] 2.4 Property test: Property 6 — system workers are excluded consistently
+    - DONE. Both reads admit the namespace and use the same selection. Covered by
+      `worker_reads_admit_the_namespace_before_validating_the_query`,
+      `count_workers_matches_the_registry_examples_and_operand_order` and
+      `campaign_rpcs_have_one_owner_and_ground_truth_evidence`.
+  - [x] 2.4 Property test: Property 6 — system workers are excluded consistently
     - Tag: `// Feature: v132-batch-operations-and-workers, Property 6: system workers are excluded consistently`
     - _Requirements: 6.1–6.5, 7.1, 7.2_
-  - [ ] 2.5 Evaluate unknown fields as non-matching
-    - `Field::Unknown`; evaluation-time mismatches match nothing; parse errors keep the
-      `malformed query: <reason>` text.
+    - DONE. `property_system_workers_are_excluded_consistently` compares list,
+      count and exact lookup for generated queues and principals.
+  - [x] 2.5 Evaluate unknown fields as an evaluation failure
+    - `Field::Unknown`; per-worker evaluation returns `Option<bool>`, with `None` for a
+      predicate on an unknown field or an evaluation-time type mismatch; `AND` and `OR`
+      evaluate left to right and return a failed left side at once; a worker matches
+      only on `Some(true)`; parse errors keep the `malformed query: <reason>` text.
+    - Pin both operand orders of `InvalidField='foo' OR TaskQueue='q1'` on `ListWorkers`
+      and `CountWorkers`.
+    - _Requirements: 8.1–8.5_
+    - DONE. `count_workers_matches_the_registry_examples_and_operand_order` covers
+      both operand orders on both RPCs. `evaluation_errors_stop_only_the_worker_that_reaches_them`
+      covers incompatible values and operators.
+  - [x] 2.6 Property test: Property 7 — unknown fields end a worker's evaluation, never the call
+    - Tag: `// Feature: v132-batch-operations-and-workers, Property 7: unknown fields end a worker's evaluation, never the call`
     - _Requirements: 8.1–8.4_
-  - [ ] 2.6 Property test: Property 7 — unknown fields match nothing and never fail
-    - Tag: `// Feature: v132-batch-operations-and-workers, Property 7: unknown fields match nothing and never fail`
-    - _Requirements: 8.1–8.3_
-  - [ ] 2.7 Property test: Property 8 — environment round-trips
+    - DONE. `property_unknown_fields_end_only_the_workers_evaluation` checks nested
+      expressions against an independent three-outcome evaluator.
+  - [x] 2.7 Property test: Property 8 — environment round-trips
     - Tag: `// Feature: v132-batch-operations-and-workers, Property 8: environment round-trips`
     - _Requirements: 9.1, 9.2_
-  - [ ] 2.8 Changelog fragments
+    - DONE. `property_environment_round_trips` compares the encoded environment
+      from both full responses, including unknown enum values.
+  - [x] 2.8 Changelog fragments
     - `changed` for `CountWorkers` and system-worker exclusion; `fixed` for the
       unknown-field rule.
     - _Requirements: 6.4, 7.1, 8.2_
-  - [ ] 2.9 Checkpoint: bar green; `TestWorkerRegistryTestSuite` clean three times;
+    - DONE. The two fragments cover the behaviour exercised by
+      `count_workers_matches_the_registry_examples_and_operand_order`.
+      `changie batch patch --dry-run` includes both.
+  - [x] 2.9 Parser limits, literals and whitespace
+    - Bound the parser's depth and parenthesis nesting as `1.32.0` does, so no query
+      can exhaust the stack in parsing, evaluation or drop; compare string literals as
+      the `1.32.0` parser prints them; refuse a `where ` or `select ` prefix with the
+      masked `UNKNOWN`; accept any whitespace and an ignored `ORDER BY`.
+    - Tests pin the longest chain accepted and the shortest refused, the 20,000-term
+      example, both literal examples, the prefix refusal, a query split by tabs and
+      newlines, and `AND` binding tighter than `OR` without parentheses.
+    - _Requirements: 8.6, 8.7, 8.8, 8.9_
+    - DONE. The parser evaluates a flat sequence of comparisons and jumps.
+      `worker_query_depth_counts_the_statement_and_column_qualifier`,
+      `worker_query_nesting_counts_parentheses_and_prefix_not` and
+      `very_long_worker_filter_is_refused_without_exhausting_the_stack` pin the limits.
+      `worker_query_compares_the_printed_sql_literal`,
+      `worker_query_prefix_errors_are_masked_on_both_reads`,
+      `worker_query_whitespace_and_order_by_do_not_change_selection` and
+      `and_binds_more_tightly_than_or_in_worker_queries` pin the query answers.
+  - [ ] 2.10 Checkpoint: bar green; `TestWorkerRegistryTestSuite` clean three times;
     Ledger row 8.42 updated.
     - _Requirements: 15.4_
 

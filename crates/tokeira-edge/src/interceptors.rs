@@ -74,6 +74,9 @@ pub enum Action {
     ShutdownWorker,
     DescribeWorker,
     ListWorkers,
+    /// Count live workers with the same namespace read access as listing
+    /// (common/api/metadata.go:186-187 @ v1.32.0).
+    CountWorkers,
     PollNexusTaskQueue,
     RespondNexusTaskCompleted,
     RespondNexusTaskFailed,
@@ -160,6 +163,7 @@ impl Action {
         Self::ShutdownWorker,
         Self::DescribeWorker,
         Self::ListWorkers,
+        Self::CountWorkers,
         Self::PollNexusTaskQueue,
         Self::RespondNexusTaskCompleted,
         Self::RespondNexusTaskFailed,
@@ -246,6 +250,7 @@ impl Action {
             Action::ShutdownWorker => "shutdown_worker",
             Action::DescribeWorker => "describe_worker",
             Action::ListWorkers => "list_workers",
+            Action::CountWorkers => "count_workers",
             Action::PollNexusTaskQueue => "poll_nexus_task_queue",
             Action::RespondNexusTaskCompleted => "respond_nexus_task_completed",
             Action::RespondNexusTaskFailed => "respond_nexus_task_failed",
@@ -349,6 +354,7 @@ impl Action {
             Action::ShutdownWorker => "ShutdownWorker",
             Action::DescribeWorker => "DescribeWorker",
             Action::ListWorkers => "ListWorkers",
+            Action::CountWorkers => "CountWorkers",
             Action::PollNexusTaskQueue => "PollNexusTaskQueue",
             Action::RespondNexusTaskCompleted => "RespondNexusTaskCompleted",
             Action::RespondNexusTaskFailed => "RespondNexusTaskFailed",
@@ -527,6 +533,7 @@ impl Action {
                     "/temporal.api.workflowservice.v1.WorkflowService/DescribeWorker"
                 }
                 "ListWorkers" => "/temporal.api.workflowservice.v1.WorkflowService/ListWorkers",
+                "CountWorkers" => "/temporal.api.workflowservice.v1.WorkflowService/CountWorkers",
                 "PollNexusTaskQueue" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/PollNexusTaskQueue"
                 }
@@ -692,6 +699,7 @@ impl Action {
             | Action::ListSearchAttributes
             | Action::DescribeWorker
             | Action::ListWorkers
+            | Action::CountWorkers
             | Action::DescribeActivityExecution
             | Action::PollActivityExecution => (Scope::Namespace, Access::ReadOnly),
             Action::RegisterNamespace
@@ -794,6 +802,7 @@ impl Action {
             | Self::WorkflowRulesWrite
             | Self::DescribeWorker
             | Self::ListWorkers
+            | Self::CountWorkers
             | Self::RecordActivityTaskHeartbeatById
             | Self::TerminateWorkflowExecution
             | Self::RequestCancelWorkflowExecution
@@ -2042,6 +2051,7 @@ mod tests {
         for denied in [
             Action::ResetStickyTaskQueue,
             Action::ListWorkers,
+            Action::CountWorkers,
             Action::DescribeWorker,
             Action::RespondActivityTaskCompletedById,
             Action::StartActivityExecution,

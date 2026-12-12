@@ -1246,10 +1246,16 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         ],
     },
     FeatureEntry {
-        catalog: NEWER_WIRE_UNAVAILABLE,
+        catalog: FeatureCatalogMetadata {
+            tokeira_default: DefaultPosture::Enabled,
+            enablement: TEMPORAL_GA_ENABLED.enablement,
+            mutability: PolicyMutability::Immutable,
+            guidance: "Enabled by default and outside the v1.31.0 compatibility claim.",
+            ..NEWER_WIRE_UNAVAILABLE
+        },
         id: "v132-count-workers",
         name: "Worker count",
-        state: FeatureState::Stubbed,
+        state: FeatureState::Implemented,
         surfaces: &[CompatibilitySurface {
             kind: CompatibilitySurfaceKind::Rpc,
             identifier: "WorkflowService.CountWorkers",
@@ -1257,7 +1263,7 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         capability_field: None,
         dynamic_config_key: None,
         rpcs: &["WorkflowService.CountWorkers"],
-        notes: "Deferred to v132-batch-operations-and-workers; outside the unchanged v1.31.0 claim.",
+        notes: "Counts live workers matching the ListWorkers query and system-worker selection before paging.",
         evidence: &[
             CompatibilityEvidence {
                 kind: crate::CompatibilityEvidenceKind::ManualReview,
@@ -1265,7 +1271,7 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
             },
             CompatibilityEvidence {
                 kind: crate::CompatibilityEvidenceKind::ManualReview,
-                reference: "service/frontend/workflow_handler.go:7416 @ v1.32.0",
+                reference: "service/frontend/workflow_handler.go:7416-7435 @ v1.32.0",
             },
         ],
     },
@@ -1539,7 +1545,7 @@ mod tests {
 
     // Feature: temporal-v1.32-compatibility, Property 5: every upstream RPC is owned exactly once
     #[test]
-    fn campaign_rpcs_have_one_stub_owner_and_ground_truth_evidence() {
+    fn campaign_rpcs_have_one_owner_and_ground_truth_evidence() {
         let expected = [
             (
                 "CountWorkers",
@@ -1579,7 +1585,12 @@ mod tests {
                 .filter(|entry| entry.rpcs.contains(&qualified.as_str()))
                 .collect::<Vec<_>>();
             assert_eq!(owners.len(), 1, "{rpc}");
-            assert_eq!(owners[0].state, FeatureState::Stubbed, "{rpc}");
+            if rpc == "CountWorkers" {
+                assert_eq!(owners[0].state, FeatureState::Implemented);
+                assert_eq!(owners[0].catalog.tokeira_default, DefaultPosture::Enabled);
+            } else {
+                assert_eq!(owners[0].state, FeatureState::Stubbed, "{rpc}");
+            }
             assert!(
                 owners[0]
                     .evidence

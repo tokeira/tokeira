@@ -105,7 +105,6 @@ pre-resync treatment.
 | Field | Current treatment | Owning spec |
 |---|---|---|
 | `DescribeNamespaceRequest.weak_consistency` | Dropped; no alternate read path | `v132-lifecycle-fidelity` |
-| `ListWorkersRequest.include_system_workers` | Dropped; existing listing behavior retained | `v132-batch-operations-and-workers` |
 | `DescribeActivityExecutionRequest.include_heartbeat_details` | Dropped; existing describe rendering retained | `v132-standalone-activities` |
 | `DescribeActivityExecutionRequest.include_last_failure` | Dropped; existing describe rendering retained | `v132-standalone-activities` |
 | `RespondWorkflowTaskCompletedRequest.page_number` | Dropped; no completion pagination | `v132-gated-surfaces` |
@@ -120,7 +119,6 @@ pre-resync treatment.
 | `activity.v1.ActivityOptions.start_delay` | Dropped; no standalone delayed start | `v132-standalone-activities` |
 | `VersioningOverride.one_time` | New oneof tag ignored; deprecated-field fallback retained | `v132-worker-deployments` |
 | `common.v1.Link.workflow` | Rejected with the existing missing-variant error; older link variants retain their translation | `v132-lifecycle-fidelity` |
-| `CountWorkersRequest` (all fields) | Entire RPC is deferred and returns `UNIMPLEMENTED` | `v132-batch-operations-and-workers` |
 | `PauseActivityExecutionRequest`, `UnpauseActivityExecutionRequest`, `ResetActivityExecutionRequest`, `UpdateActivityExecutionOptionsRequest` (all fields) | Entire RPCs are deferred and return `UNIMPLEMENTED` | `v132-standalone-activities` |
 | `PollWorkflowExecutionTimeSkippingRequest` (all fields) | Entire RPC is deferred and returns `UNIMPLEMENTED` | `v132-gated-surfaces` |
 

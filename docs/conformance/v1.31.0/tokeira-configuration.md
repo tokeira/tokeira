@@ -42,7 +42,7 @@ An empty TOML document is valid. It selects Tokeira's documented safe defaults: 
 | `task-queue-management` — Task queue management, priority, and fairness | implemented | in-surface | general-availability | enabled | enabled | public-api: `WorkflowService.UpdateTaskQueueConfig` | task-queue / durable-live-api |
 | `user-fairness` — Task queue User Fairness | implemented | in-surface | general-availability | disabled | disabled | toml: `policy.task_queues.enable_fairness = true` | cluster, task-queue / startup-static |
 | `v132-activity-execution-operators` — Activity execution operators | stubbed | out-of-surface | absent | not-applicable | unavailable | unavailable | not-applicable / not-applicable |
-| `v132-count-workers` — Worker count | stubbed | out-of-surface | absent | not-applicable | unavailable | unavailable | not-applicable / not-applicable |
+| `v132-count-workers` — Worker count | implemented | out-of-surface | absent | not-applicable | enabled | none | not-applicable / immutable |
 | `v132-time-skipping-poll` — Workflow time-skipping poll | stubbed | out-of-surface | absent | not-applicable | unavailable | unavailable | not-applicable / not-applicable |
 | `visibility` — Workflow visibility | partial | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
 | `worker-compute-controller` — Worker Compute Controller | experimental | out-of-surface | experimental | disabled | disabled | toml: `policy.worker_compute.enabled = true` | cluster / startup-static |
@@ -266,11 +266,11 @@ Deferred to v132-standalone-activities; outside the unchanged v1.31.0 claim.
 
 ### Worker count (`v132-count-workers`)
 
-Deferred to v132-batch-operations-and-workers; outside the unchanged v1.31.0 claim.
+Counts live workers matching the ListWorkers query and system-worker selection before paging.
 
-- Guidance: Absent from Temporal v1.31.0/API v1.62.8 and outside this compatibility claim.
+- Guidance: Enabled by default and outside the v1.31.0 compatibility claim.
 - Prerequisites: none
-- Evidence: manual-review `.kiro/specs/v132-batch-operations-and-workers/`; manual-review `service/frontend/workflow_handler.go:7416 @ v1.32.0`
+- Evidence: manual-review `.kiro/specs/v132-batch-operations-and-workers/`; manual-review `service/frontend/workflow_handler.go:7416-7435 @ v1.32.0`
 
 ### Workflow time-skipping poll (`v132-time-skipping-poll`)
 

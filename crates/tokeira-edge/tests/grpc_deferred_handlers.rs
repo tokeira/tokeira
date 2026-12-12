@@ -71,10 +71,6 @@ proptest! {
         runtime.block_on(async {
             let grpc = service();
             let duration = flags[0].then_some(prost_types::Duration { seconds, nanos });
-            let status = grpc.count_workers(Request::new(workflowservice::CountWorkersRequest {
-                namespace: text[0].clone(), query: text[1].clone(), include_system_workers: flags[0],
-            })).await.expect_err("CountWorkers must remain deferred");
-            assert_deferred(status, "count_workers", "v132-batch-operations-and-workers");
             let status = grpc.pause_activity_execution(Request::new(workflowservice::PauseActivityExecutionRequest {
                 namespace: text[0].clone(), workflow_id: text[1].clone(), activity_id: text[2].clone(),
                 run_id: text[3].clone(), identity: text[4].clone(), reason: text[5].clone(),

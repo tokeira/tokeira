@@ -216,7 +216,7 @@ Sanctioned exceptions (Target_Release itself returns these, so Tokeira does too)
 
 | RPC | Target_Release behaviour (authority) | Owner | Policy in this spec |
 |---|---|---|---|
-| `CountWorkers` | Counts heartbeat-backed workers matching `query`, excluding system workers unless `include_system_workers` (`service/frontend/workflow_handler.go:7416 @ v1.32.0` → matching) | D2 | Deferred_Stub naming `v132-batch-operations-and-workers` |
+| `CountWorkers` | Counts live workers matching `query`, excluding system workers unless `include_system_workers` is true (`service/matching/workers/registry_impl.go:145-167,436-444 @ v1.32.0`) | `v132-batch-operations-and-workers` | Implemented. One user worker and one system worker count as 1 by default and 2 with the flag set. |
 | `PauseActivityExecution` | Empty `workflow_id`: Stock_Rejection (operator commands gate). Non-empty `workflow_id`: pauses the embedded activity (`chasm/lib/activity/frontend.go:450-480 @ v1.32.0`) | D1 | Deferred_Stub naming `v132-standalone-activities` |
 | `UnpauseActivityExecution` | As above (`frontend.go:486-510`) | D1 | Deferred_Stub naming `v132-standalone-activities` |
 | `ResetActivityExecution` | As above (`frontend.go:516-540`) | D1 | Deferred_Stub naming `v132-standalone-activities` |

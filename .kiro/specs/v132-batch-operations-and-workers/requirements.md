@@ -1,0 +1,516 @@
+# Requirements Document: v132 Batch Operations and Workers
+
+## Introduction
+
+This delta spec of the Temporal `1.32.0` campaign
+(`.kiro/specs/temporal-v1.32-compatibility/`, Requirement 9.1) owns the differences
+between Temporal server `1.31.0` and `1.32.0` in batch operations, the worker registry
+and task-queue statistics that are visible through the public `WorkflowService` API:
+the `*_WORKFLOW` batch operation types, the `target_executions` selector, what
+`DescribeBatchOperation` echoes back, how a batch treats a failed item, system-worker
+exclusion in `ListWorkers` and `CountWorkers`, `EnvironmentInfo` in worker heartbeats,
+`PollerGroupsInfo`, `TaskQueueStats.rate_limiting_active` and the other live statistics,
+the poller auto-enroll capability, and worker-commands queues on polls.
+
+The compatibility authority is Temporal server at tag `v1.32.0` in the reference fork
+(`AGENTS.md` §8) and the API module `v1.63.5`. Every behavioural claim cites
+`path:line @ v1.32.0`. Corpus assertions cite `tests/<file>.go:line @ v1.32.0`. Tokeira
+anchors cite the campaign branch `compat/temporal-1.32` at `2e28fe4d`.
+
+Baseline evidence: `../temporal-v1.32-compatibility/reference/FINDINGS-v1.32.0.md` and
+`reference/baseline-v1.32.0.json`. This spec owns these suites:
+`TestWorkerRegistryTestSuite` (Tier 8.42), `TestClientMiscTestSuite` (Tier 9.44, the
+batch leaf), `TestTaskQueueSuite` and `TestPollerScalingFunctionalSuite` (Tier 4.29),
+the six `TestWorkflowAPIBatch*ClientTestSuite` suites (new), `TestTaskQueueStats_Pri_Suite`
+(new, its public default scenario), and the already-clean `TestPrioritySuite`,
+`TestFairnessSuite` and `TestFairnessAutoEnableSuite` (Tier 10.45).
+
+This spec is a fidelity delta on implemented features. It adds no crate, no dependency,
+no kernel transition kind, no storage schema and no configuration option. The batch
+store, the worker-heartbeat store and the task broker are process-local and
+reconstructible; every change here lands in `tokeira-edge` or in those volatile runtime
+structures.
+
+### Sibling work this spec builds on or defers to
+
+- `.kiro/specs/edge-batch-operations-transport/` implements batch operations; this spec
+  adds the `1.32.0` operation types, selector, echo, start validation texts, list paging
+  and per-item retry.
+- The worker-heartbeat registry (Ledger Tier 8.42) implements `RecordWorkerHeartbeat`,
+  `DescribeWorker` and `ListWorkers`; this spec adds system-worker classification,
+  `CountWorkers` and the query evaluation rule.
+- The task-queue work recorded at Ledger Tier 4.29 implements live backlog statistics,
+  queue and fairness-key rate limits and poller scaling; this spec adds rates, the
+  rate-limiting flag and the root-partition rule.
+- `v132-standalone-activities` owns the activity batch operations
+  (`TerminateActivitiesOperation`, `DeleteActivitiesOperation`,
+  `CancelActivitiesOperation`), which are a Stock_Rejection at `1.32.0`.
+- `v132-worker-deployments` owns versioning semantics; this spec only reads the
+  version-absorbed backlog it already reports.
+- `v132-gated-surfaces` owns worker commands (`NamespaceInfo.Capabilities.worker_commands`)
+  and Nexus polls on worker-commands queues; this spec owns only the refusal of
+  workflow and activity polls on those queues.
+
+## Glossary
+
+Terms defined in the umbrella spec (Target_Release, Stock_Rejection, Stock_Posture,
+Deferred_Stub, Conformance_Branch, Harness_Shim, Ledger, Tier, Delta_Spec) are used as
+defined there. This spec adds:
+
+- **Workflow_Batch_Type**: one of the six non-deprecated workflow operation types
+  `TERMINATE_WORKFLOW` (13), `CANCEL_WORKFLOW` (14), `SIGNAL_WORKFLOW` (15),
+  `DELETE_WORKFLOW` (16), `RESET_WORKFLOW` (17) and
+  `UPDATE_WORKFLOW_EXECUTION_OPTIONS` (18)
+  (`temporal/api/enums/v1/batch_operation.proto @ v1.63.5`).
+- **Legacy_Batch_Type**: the deprecated values `TERMINATE` (1) through
+  `UPDATE_EXECUTION_OPTIONS` (6).
+- **Target_Selector**: one of the three ways to name a batch's targets:
+  `visibility_query`, the deprecated `executions` (5), or `target_executions` (22).
+- **Batch_Item**: one target execution of a running batch.
+- **Retryable_Item_Error**: an error from one Batch_Item attempt that `1.32.0` retries:
+  any error that is not a NOT_FOUND answer and not in the Non_Retryable_Set.
+- **Non_Retryable_Set**: for a workflow batch, two errors: an update-options error whose
+  message contains `is not present in task queue`
+  (`service/worker/batcher/activities.go:848-883`;
+  `common/worker_versioning/worker_versioning.go:47 @ v1.32.0`), and a reset by type
+  that finds no workflow task to reset to, "unable to find any scheduled or completed
+  task" (`activities.go:1108-1111, 1149-1152`, raised as a non-retryable application
+  error that `isRetryableTaskError` honours, `activities.go:924-930 @ v1.32.0`).
+- **Item_Attempt_Limit**: 50 retries after the first attempt, the batcher's default
+  `AttemptsOnRetryableError`, which a public start never overrides
+  (`service/worker/batcher/workflow.go:24, 339-342 @ v1.32.0`).
+- **System_Worker**: a heartbeat-registered worker that `ListWorkers` and `CountWorkers`
+  leave out unless `include_system_workers` is set.
+- **Internal_Task_Queue**: a task queue whose name starts with `temporal-sys-`
+  (`common/primitives/task_queues.go:41-43 @ v1.32.0`).
+- **Stats_Window**: the 30-second sliding window, in 5-second buckets, over which
+  `1.32.0` measures task add, dispatch and rate-limit events per physical queue
+  (`service/matching/matching_engine.go:3820-3822`;
+  `service/matching/task_tracker.go:51-110 @ v1.32.0`).
+- **Rate_Limited_Match**: a moment when a queue holds a ready task and a waiting poller
+  but its rate limiter delays the handout
+  (`service/matching/matcher_data.go:530-548 @ v1.32.0`).
+
+## Target State
+
+1. `DescribeBatchOperation` and `ListBatchOperations` report every workflow batch as a
+   Workflow_Batch_Type. Example: a cancellation batch is reported as
+   `BATCH_OPERATION_TYPE_CANCEL_WORKFLOW` (14), not `CANCEL` (2).
+2. `StartBatchOperation` accepts exactly one Target_Selector, including
+   `target_executions`, and refuses requests with the `1.32.0` texts.
+3. `DescribeBatchOperation` echoes the `query` or the `executions` the batch was started
+   with; the other is empty.
+4. `ListBatchOperations` with `page_size` 0 returns up to 1000 jobs.
+5. A failed Batch_Item is retried in place up to the Item_Attempt_Limit before it
+   counts as a failure; a NOT_FOUND answer counts as a success. A refusal under load is
+   therefore a normal, retried answer.
+6. `ListWorkers` and `CountWorkers` leave out System_Workers by default. `CountWorkers`
+   answers instead of returning its Deferred_Stub.
+7. A worker query naming an unknown field matches no worker; it is not an error.
+8. `DescribeTaskQueue` with `report_stats` reports add and dispatch rates and
+   `rate_limiting_active` over the Stats_Window.
+9. `PollerGroupsInfo` and the poller auto-enroll capability keep their stock values.
+10. A workflow or activity poll, or a non-Nexus `DescribeTaskQueue`, on a
+    worker-commands queue is refused.
+
+## Evidence From Current Code
+
+| Area | Current Tokeira behaviour | Anchor | Status |
+|---|---|---|---|
+| Batch type on the wire | Emits Legacy_Batch_Type values | `crates/tokeira-edge/src/translate/batch.rs:424-441` | differs |
+| Start translation | Refuses `target_executions` as "missing required field: visibility_query or executions"; texts carry Tokeira prefixes | `crates/tokeira-edge/src/translate/batch.rs:20-28, 65-82` | differs |
+| Describe echo | `query` and `executions` always empty | `crates/tokeira-edge/src/translate/batch.rs:391-394` | differs |
+| List paging | `page_size` 0 becomes 1, so a default list returns one job | `crates/tokeira-edge/src/translate/batch.rs:386`; `crates/tokeira-runtime/src/batch.rs:309-337` | differs |
+| Item outcome | One attempt per item; every error, NOT_FOUND included, counts as a failure | `crates/tokeira-edge/src/batch_engine.rs:69-89` | differs |
+| Batch entry | Keeps `visibility_query`, `executions` (as `WorkflowExecutionRef`), `reason`, `identity` | `crates/tokeira-runtime/src/batch.rs:181-198` | matches; reused |
+| `ListWorkers` | Live store, query filter, key-cursor paging; no system-worker classification | `crates/tokeira-edge/src/grpc/workflow_service.rs:3418-3466`; `crates/tokeira-edge/src/worker_inventory.rs:286-351` | differs |
+| `CountWorkers` | Deferred_Stub naming this spec | `crates/tokeira-edge/src/grpc/workflow_service.rs:3680-3686` | missing |
+| Worker query | Unknown field refused at parse time with `INVALID_ARGUMENT` | `crates/tokeira-edge/src/worker_inventory.rs:63-81` | differs |
+| Heartbeat image | Lossless protobuf image kept per worker; `environment` (25) round-trips with the `v1.63.5` bindings | `crates/tokeira-types/src/worker_heartbeat.rs:39-44` | matches |
+| `poller_groups_info` | Protobuf default on every poll response and on `DescribeNamespace` | `crates/tokeira-edge/src/grpc/translate.rs:4452, 5225, 7486`; `crates/tokeira-edge/src/translate/nexus.rs:167` | matches |
+| Task-queue rates | `tasks_add_rate`, `tasks_dispatch_rate` and `rate_limiting_active` always zero/false | `crates/tokeira-edge/src/grpc/translate.rs:3405-3417, 5574-5586` | differs |
+| Rate limiter | Queue and fairness-key handout pacing with `Ready`/`At`/`Blocked` eligibility, inspected only at the activity broker's take | `crates/tokeira-runtime/src/dispatch_rate_limit.rs:13-75`; `crates/tokeira-runtime/src/broker.rs:3728-3766` | matches; reused |
+| Worker rate | The poller's `max_tasks_per_second` paced at the edge, before the broker take, when no API rate is set | `crates/tokeira-edge/src/workflow_service.rs:1625-1634, 7802-7836` | matches; reused |
+| Non-root stats | No root-partition check | — | missing |
+| Auto-enroll capability | Advertised `false` | `crates/tokeira-edge/src/grpc/translate.rs:5184`; `crates/tokeira-edge/tests/capability_policy.rs:33-48` | matches |
+
+## Contract Policy
+
+### Surfaces owned by this spec
+
+| Surface | Target_Release behaviour | Tokeira policy |
+|---|---|---|
+| `BatchOperationType` on describe/list | Workflow_Batch_Type for every workflow batch (`service/frontend/workflow_handler.go:7035-7068 @ v1.32.0`) | Implement |
+| `StartBatchOperationRequest.target_executions` (22) | Third Target_Selector (`service/worker/batcher/workflow.go:178-232 @ v1.32.0`) | Implement |
+| `DescribeBatchOperationResponse.query` (11), `.executions` (12) | Echo of the start selector (`workflow_handler.go:6146-6175 @ v1.32.0`) | Implement |
+| `CountWorkers` | Heartbeat count, System_Workers excluded by default (`service/matching/handler.go:664-677 @ v1.32.0`) | Implement; replaces the Deferred_Stub |
+| `ListWorkersRequest.include_system_workers` (5), `CountWorkersRequest.include_system_workers` (3) | Include System_Workers when true (`service/matching/workers/registry_impl.go:145-167 @ v1.32.0`) | Implement |
+| `WorkerHeartbeat.environment` (25) | Stored and returned unread (`registry_impl.go:92-140 @ v1.32.0`) | Already preserved; pin with a test |
+| `poller_groups_info` (four messages), `poller_group_id` on poll requests | Never populated by the server; the request field only feeds a routing-key extractor (`common/rpc/interceptor/routing_key_extractor_gen.go:64-110 @ v1.32.0`) | Protobuf default; accept and ignore the request field |
+| `TaskQueueStats.rate_limiting_active` (5) | True when a Rate_Limited_Match occurred within the Stats_Window (`service/matching/physical_task_queue_manager.go:677-703 @ v1.32.0`) | Implement over Tokeira's enforced limits |
+| `NamespaceInfo.Capabilities.poller_autoscaling_auto_enroll` (13) | `frontend.pollerAutoscalingAutoEnroll`, default `false` (`common/dynamicconfig/constants.go:3628-3632`; `service/frontend/namespace_handler.go:915 @ v1.32.0`) | Advertise `false` |
+
+### Out of scope, with the answer Tokeira gives
+
+| Surface | Reason | Answer |
+|---|---|---|
+| Activity batch operations (`*ActivitiesOperation` for terminate, delete, cancel) | Stock_Rejection; owned by `v132-standalone-activities` | `INVALID_ARGUMENT` "The operation type *workflowservice.StartBatchOperationRequest_TerminateActivitiesOperation is not supported for this namespace" (and the matching type names) (`workflow_handler.go:5749-5759 @ v1.32.0`) |
+| `TestTaskQueueSuite/TestAdminGetTaskQueueUserData_*` | AdminService, outside the umbrella's public surface | Registry skip citing `tests/task_queue_test.go @ v1.32.0` |
+| `TestTaskQueueStats_Pri_Suite/TestAddMultipleTasks_ValidateStats_Cached` and the seven forced-forwarding scenario groups | Already exact registry exclusions in the umbrella's addendum | Unchanged |
+
+## Requirements
+
+### Requirement 1: Workflow batch operation types
+
+**User Story:** As an operator, I want a batch's type reported with the
+non-deprecated workflow values, so that clients built against `1.32.0` read the type
+they expect.
+
+#### Acceptance Criteria
+
+1. WHEN `DescribeBatchOperation` or `ListBatchOperations` reports a workflow batch, THE
+   `operation_type` SHALL be the Workflow_Batch_Type for its operation: termination →
+   `TERMINATE_WORKFLOW`, cancellation → `CANCEL_WORKFLOW`, signal → `SIGNAL_WORKFLOW`,
+   deletion → `DELETE_WORKFLOW`, reset → `RESET_WORKFLOW`, update workflow options →
+   `UPDATE_WORKFLOW_EXECUTION_OPTIONS` (`workflow_handler.go:7035-7068 @ v1.32.0`;
+   `tests/workflow_api_batch_terminate_test.go:51-95`; `tests/client_misc_test.go:1149-1172, 1217, 1227`).
+   `1.31.0` reported the Legacy_Batch_Type values.
+2. WHEN a batch is an unpause-activities or update-activity-options batch, THE
+   `operation_type` SHALL remain `UNPAUSE_ACTIVITY` (8) or `UPDATE_ACTIVITY_OPTIONS` (9)
+   (`workflow_handler.go:7050-7055 @ v1.32.0`).
+3. THE edge SHALL never emit a Legacy_Batch_Type. Tokeira's batch store is process-local
+   and holds the runtime's own type enum, so no stored legacy value needs the dual
+   mapping `1.32.0` applies to batches recorded by older servers
+   (`workflow_handler.go:7037-7040 @ v1.32.0`).
+
+### Requirement 2: Target selectors and start validation
+
+**User Story:** As an SDK user, I want to name a batch's targets with
+`target_executions` and get the `1.32.0` refusal for a malformed request, so that one
+request shape works against Tokeira and the targeted release.
+
+#### Acceptance Criteria
+
+1. WHEN `StartBatchOperation` carries non-empty `target_executions` and no other
+   Target_Selector, THE edge SHALL admit the batch and apply its operation to each
+   execution's `business_id` and `run_id` as a workflow ID and run ID
+   (`service/worker/batcher/activities.go:257-283 @ v1.32.0`;
+   `tests/workflow_api_batch_terminate_test.go:178-186`).
+2. WHEN the request has no operation, an empty `reason`, an empty `namespace`, or no
+   Target_Selector, THE edge SHALL refuse it with `INVALID_ARGUMENT` "must provide
+   required parameters: BatchType,Reason,Namespace, AND one of (Query OR Executions OR
+   TargetExecutions)" (`service/worker/batcher/workflow.go:178-196 @ v1.32.0`). `1.31.0`'s
+   text was "must provide required parameters: BatchType/Reason/Namespace/Query/Executions".
+3. WHEN that check passes and `job_id` is empty, THE edge SHALL refuse with
+   `INVALID_ARGUMENT` "JobId is not set on request." (`workflow.go:198-200`).
+4. WHEN more than one Target_Selector is set, THE edge SHALL refuse with
+   `INVALID_ARGUMENT` "visibility query, executions, and target executions are mutually
+   exclusive" (`workflow.go:207-209`). `1.31.0` returned an untyped error here.
+5. WHEN a workflow operation's `target_executions[i]` has a `type` other than
+   `EXECUTION_TYPE_WORKFLOW`, THE edge SHALL refuse with `INVALID_ARGUMENT`
+   "target_executions[<i>] has type <TYPE>, but operation <go type> requires Workflow",
+   where `<TYPE>` is the Go short name of the execution type (`Unspecified`, `Activity`,
+   or the number for a value the API does not define) and `<go type>` is the operation's
+   Go type name (`workflow.go:210-228 @ v1.32.0`;
+   `go.temporal.io/api@v1.63.5/enums/v1/common.pb.go:698-708`). Example: an activity
+   target on a termination batch is refused with "target_executions[0] has type
+   Activity, but operation
+   *workflowservice.StartBatchOperationRequest_TerminationOperation requires Workflow"
+   (`tests/workflow_api_batch_terminate_test.go:232-256`).
+6. WHEN the operation-specific checks fail, THE refusal SHALL carry the exact `1.32.0`
+   text with no prefix: "must provide signal name", "must provide UpdateOptions", "must
+   provide UpdateMask", "reset operation is not set", "batch reset missing target",
+   "unknown batch reset type <type>", and the unpause and update-activity-options texts
+   (`workflow.go:236-332 @ v1.32.0`).
+7. WHEN `visibility_query` is set, THE edge SHALL refuse a query that is not valid SQL
+   syntax as the condition of `select * from dummy where <query>` with
+   `INVALID_ARGUMENT` "invalid visibility query: <parser error>" before counting open
+   batches (`workflow_handler.go:5765-5771`; `common/sqlquery/query.go:14 @ v1.32.0`).
+   This check is syntax only: a query naming an unknown search attribute passes it. The
+   `<parser error>` part is Tokeira's own parser text.
+8. THE checks SHALL run in this order: the batch-API gate, the activity-operation gate,
+   criteria 2–6, criterion 7, then the concurrent-batch limit
+   (`workflow_handler.go:5745-5791 @ v1.32.0`).
+
+### Requirement 3: Describe echoes the selector
+
+**User Story:** As an operator, I want `DescribeBatchOperation` to show which workflows
+a batch targeted, so that I can audit it.
+
+#### Acceptance Criteria
+
+1. WHEN a batch was started with `visibility_query`, THE describe response SHALL carry
+   that query in `query` and an empty `executions` (`workflow_handler.go:5883-5885,
+   6146-6155 @ v1.32.0`; `tests/client_misc_test.go:1228`).
+2. WHEN a batch was started with `target_executions`, THE describe response SHALL carry
+   them unchanged in `executions` and an empty `query` (`workflow_handler.go:6008-6011`).
+3. WHEN a batch was started with the deprecated `executions`, THE describe response SHALL
+   carry one `Execution` per entry with `type` `EXECUTION_TYPE_WORKFLOW`, `business_id`
+   the workflow ID and `run_id` the run ID, in request order
+   (`workflow_handler.go:6012-6031`; `tests/workflow_api_batch_terminate_test.go:112-123, 168-176`).
+4. THE describe response SHALL carry the start request's `reason` unchanged
+   (`tests/client_misc_test.go:1229`).
+
+### Requirement 4: Batch list paging
+
+**User Story:** As an operator, I want a default `ListBatchOperations` call to return
+my recent batches, not one.
+
+#### Acceptance Criteria
+
+1. WHEN `page_size` is zero, negative, or above 1000, THE list SHALL use a page size of
+   1000, `frontend.visibilityMaxPageSize`'s stock value (`workflow_handler.go:6229-6232`;
+   `common/dynamicconfig/constants.go` @ v1.32.0). Example: three batches started in a
+   namespace and a list with `page_size` 0 return all three
+   (`tests/client_misc_test.go:1189-1210`).
+2. THE 1000 bound SHALL reuse the edge's existing `FRONTEND_VISIBILITY_MAX_PAGE_SIZE`
+   (`crates/tokeira-edge/src/grpc/translate.rs:138`), not a new constant.
+
+### Requirement 5: A failed item is retried before it counts
+
+**User Story:** As an operator, I want a batch to retry an item that was refused for a
+transient reason, so that a short spell of load does not mark items failed.
+
+#### Acceptance Criteria
+
+1. WHEN a Batch_Item attempt fails with a Retryable_Item_Error and the batch is not
+   stopped, THE batch SHALL retry that item, up to the Item_Attempt_Limit: at most 51
+   attempts in all (`service/worker/batcher/activities.go:886-930 @ v1.32.0`).
+2. WHEN an attempt answers NOT_FOUND, THE item SHALL count as complete, not failed
+   (`activities.go:962-984 @ v1.32.0`). Example: terminating a workflow that closed after
+   the batch listed it counts as complete.
+3. WHEN an attempt fails with an error in the Non_Retryable_Set, or the item reaches the
+   Item_Attempt_Limit, THE item SHALL count as one failure.
+4. Tokeira's load refusals (`EdgeError::WorkflowBusy`, `WorkflowClosing`,
+   `LaneOverloaded`, `ResourceExhausted`, `ConcurrentLimitExceeded`,
+   `PersistenceLimitExceeded` and `ServiceUnavailable`,
+   `crates/tokeira-edge/src/errors.rs:60-135, 272`) SHALL be Retryable_Item_Errors. A
+   refusal under load is a normal answer the batch retries; it is not a failure until the
+   Item_Attempt_Limit is spent.
+5. EACH attempt, first or retry, SHALL wait for the batch's existing per-second pacing,
+   as each `1.32.0` attempt waits on the batch rate limiter (`activities.go:962-969`).
+6. THE batch's completion and failure counters SHALL count items, not attempts.
+7. `1.31.0` had the same contract with a re-queue instead of an in-place retry
+   (`service/worker/batcher/activities.go:640-668 @ v1.31.0`); the observable counts are
+   the same.
+8. EVERY attempt for one signal or reset Batch_Item SHALL carry the same request ID, one
+   that no other batch job uses, so a retry after an attempt whose outcome was lost does
+   not apply the signal or reset twice, and two batch jobs signalling the same run both
+   deliver (`activities.go:608-615, 698-699, 743-744 @ v1.32.0`;
+   `tests/workflow_api_batch_signal_test.go:56-85`).
+
+### Requirement 6: System workers in the registry
+
+**User Story:** As an operator, I want `ListWorkers` and `CountWorkers` to show my
+workers and not the server's own, unless I ask for them.
+
+#### Acceptance Criteria
+
+1. WHEN a heartbeat is recorded and the request carries a propagated principal, THE
+   worker SHALL be a System_Worker exactly when the principal's type is `temporal`
+   (`service/matching/workers/registry_impl.go:527-532`;
+   `common/authorization/principal.go:7 @ v1.32.0`).
+2. WHEN a heartbeat is recorded without a propagated principal, THE worker SHALL be a
+   System_Worker exactly when its `task_queue` is an Internal_Task_Queue. A principal is
+   propagated only when `frontend.enablePrincipalPropagation` is on (default `false`), so
+   the queue rule decides under the Stock_Posture.
+3. THE classification SHALL be re-evaluated on every heartbeat for the same worker key
+   (`registry_impl.go:121-127`).
+4. WHEN `ListWorkers` or `CountWorkers` has `include_system_workers` false, THE answer
+   SHALL leave out System_Workers before the query and paging apply; when true, it
+   SHALL include them (`registry_impl.go:145-167, 427-444`).
+5. `DescribeWorker` SHALL return a System_Worker by its key; it has no exclusion
+   (`registry_impl.go:169-184`).
+
+### Requirement 7: `CountWorkers`
+
+**User Story:** As an operator, I want to count workers matching a query.
+
+#### Acceptance Criteria
+
+1. WHEN `CountWorkers` names a namespace, THE response SHALL carry `count` equal to the
+   number of live heartbeat-registered workers in that namespace that pass
+   Requirement 6.4 and the `query` (`service/matching/handler.go:664-677`;
+   `registry_impl.go:436-444 @ v1.32.0`).
+2. WHEN `query` is empty, THE count SHALL include every such worker.
+3. Example (`tests/worker_registry_test.go:249-325`): workers on queues `q1`, `q2` and
+   `temporal-sys-per-ns-tq` give 2 by default, 3 with `include_system_workers`, 1 for
+   `TaskQueue='q1'`, 0 for `WorkerInstanceKey='nonexistent'`, and 0 for
+   `InvalidField='foo'`.
+4. WHEN the namespace is unknown, THE call SHALL fail as `ListWorkers` does for an
+   unknown namespace (`workflow_handler.go:7416-7424 @ v1.32.0`).
+5. `CountWorkers` SHALL pass the edge's authorization seam with the same read
+   classification as `ListWorkers`.
+6. THE Feature_Matrix SHALL move `CountWorkers` from deferred to implemented.
+
+### Requirement 8: Worker query evaluation
+
+**User Story:** As an operator, I want a worker query naming a field the server cannot
+evaluate to match nothing, as the targeted release does.
+
+#### Acceptance Criteria
+
+1. WHEN a worker query does not parse, THE `ListWorkers` or `CountWorkers` call SHALL
+   fail with `INVALID_ARGUMENT` "malformed query: <reason>"; WHEN it parses but uses a
+   form the engine refuses before evaluation, for example a `limit` clause, THE call
+   SHALL fail with `INVALID_ARGUMENT` "operation is not supported: <reason>"
+   (`service/matching/workers/worker_query_engine.go:32-33, 84-95, 156-181 @ v1.32.0`).
+2. WHEN a query parses but a predicate cannot be evaluated for a worker, for example it
+   names an unknown field, THE worker SHALL not match and the call SHALL succeed
+   (`registry_impl.go:413-426`; `worker_query_engine.go:150-153, 290-295 @ v1.32.0`).
+   Example: `InvalidField='foo'` counts 0, not an error.
+3. THE supported fields SHALL remain `WorkerInstanceKey`, `WorkerIdentity`, `HostName`,
+   `TaskQueue`, `DeploymentName`, `BuildId`, `SdkName`, `SdkVersion`, `StartTime`,
+   `HeartbeatTime`, `WorkerStatus` and `status` (`worker_query_engine.go:15-28`).
+4. This rule is unchanged from `1.31.0`; Tokeira's parse-time refusal differed from both
+   releases.
+
+### Requirement 9: Environment info in heartbeats
+
+**User Story:** As an operator, I want the runtime and hosting details a worker reports
+returned unchanged.
+
+#### Acceptance Criteria
+
+1. WHEN a heartbeat carries `environment`, THE `DescribeWorker` response and every
+   `ListWorkers` `workers_info` entry SHALL return it unchanged, including unknown enum
+   values (`registry_impl.go:92-140`; `service/matching/handler.go:629-639 @ v1.32.0`).
+2. THE `ListWorkers` `workers` summary SHALL not carry it; `WorkerListInfo` has no such
+   field (`temporal/api/worker/v1/message.proto @ v1.63.5`; `handler.go:646-662`).
+
+### Requirement 10: Poller groups
+
+**User Story:** As an SDK author, I want poll responses and namespace descriptions to
+carry the same poller-group information the targeted release sends.
+
+#### Acceptance Criteria
+
+1. THE `poller_groups_info` and deprecated `poller_group_infos` fields of
+   `DescribeNamespaceResponse` and the workflow, activity and Nexus poll responses SHALL
+   be the protobuf default. `1.32.0` never populates them.
+2. WHEN a poll carries `poller_group_id`, THE edge SHALL accept the poll and route it as
+   if the field were empty.
+
+### Requirement 11: Task-queue rates and the rate-limiting flag
+
+**User Story:** As an operator, I want `DescribeTaskQueue` to show how fast tasks arrive
+and leave and whether a rate limit is holding them back.
+
+#### Acceptance Criteria
+
+1. WHEN `DescribeTaskQueue` has `report_stats`, THE `stats.tasks_add_rate` and
+   `stats.tasks_dispatch_rate` SHALL be the number of tasks added to, and handed out
+   from, the queue in the Stats_Window divided by the measured seconds
+   (`physical_task_queue_manager.go:677-703`; `task_tracker.go:91-110 @ v1.32.0`).
+   Example: ten tasks added in the last 5 seconds of a queue that has existed for a
+   minute give an add rate between 10/35 and 10/30 per second: 10 divided by 30 seconds
+   plus the time elapsed in the current 5-second bucket.
+2. THE measured seconds SHALL be the smaller of the time since the queue's counters
+   started and the Stats_Window plus the time elapsed in the current bucket.
+3. THE `stats.rate_limiting_active` SHALL be true exactly when at least one
+   Rate_Limited_Match was recorded for the queue within the Stats_Window
+   (`physical_task_queue_manager.go:550-555, 695-701`; `matcher_data.go:530-548 @ v1.32.0`).
+   Example (`tests/task_queue_test.go:386-438`): a queue limit of 1 per second set through
+   `UpdateTaskQueueConfig`, ten activity tasks and a waiting worker report true within
+   seconds.
+4. THE limits that produce a Rate_Limited_Match SHALL be the ones Tokeira enforces: the
+   effective queue rate (the `UpdateTaskQueueConfig` rate, or else the
+   worker-advertised `max_tasks_per_second`, the precedence `1.32.0` applies in
+   `service/matching/ratelimit_manager.go:140-167`) and the fairness-key rate, each
+   including a zero rate. `1.32.0` also caps every partition at a stock system dispatch
+   rate of 1000 per second (`admin.matchingNamespaceTaskqueueToPartitionDispatchRate`);
+   Tokeira has no such cap, so above it the two releases answer differently (design,
+   § Differences from `1.32.0` that remain).
+5. WHEN stats are reported per priority, THE add and dispatch rates SHALL be measured
+   per priority key and `rate_limiting_active` SHALL carry the queue's flag on every
+   key (`physical_task_queue_manager.go:687-701`).
+6. WHEN stats from several sources merge (priority keys into the queue total, or
+   unversioned backlog into a current or ramping version), THE rates SHALL add and the
+   flag SHALL be the logical OR (`common/taskqueue/stats.go:9-18`;
+   `task_queue_partition_manager.go:1792-1805 @ v1.32.0`).
+7. THE window SHALL use `1.32.0`'s fixed 5-second buckets and 30-second span, not a
+   configuration option.
+8. WHEN `report_stats` is false, THE response SHALL carry no `stats` and, unless
+   `include_task_queue_status` is set, no `task_queue_status`
+   (`tests/task_queue_stats_test.go:1390-1396`).
+
+### Requirement 12: Statistics on non-root partitions
+
+**User Story:** As an SDK user, I want a statistics request on a partition name refused
+as the targeted release refuses it.
+
+#### Acceptance Criteria
+
+1. WHEN `DescribeTaskQueue` has `report_stats` and the task queue name is a non-root
+   partition name `/_sys/<base>/<n>` with `n` > 0, THE call SHALL fail with
+   `INVALID_ARGUMENT` "DescribeTaskQueue stats are only supported for the root partition"
+   (`service/matching/matching_engine.go:1607-1610 @ v1.32.0`;
+   `tests/task_queue_stats_test.go:109-125`).
+2. WHEN the same request omits `report_stats`, THE call SHALL succeed.
+
+### Requirement 13: Poller auto-enroll capability
+
+**User Story:** As an SDK user, I want the namespace to advertise the auto-enroll
+default the targeted release advertises.
+
+#### Acceptance Criteria
+
+1. THE `DescribeNamespace` capability `poller_autoscaling_auto_enroll` SHALL be `false`,
+   the Stock_Posture of `frontend.pollerAutoscalingAutoEnroll`
+   (`common/dynamicconfig/constants.go:3628-3632`;
+   `service/frontend/namespace_handler.go:915 @ v1.32.0`).
+2. THE capability `poller_autoscaling` SHALL remain `true`
+   (`namespace_handler.go:914`).
+3. THE classification ledger SHALL record `frontend.pollerAutoscalingAutoEnroll` as a
+   stock-default constant owned by this spec.
+
+### Requirement 14: Worker-commands queues on polls
+
+**User Story:** As an SDK user, I want a workflow or activity poll on a worker-commands
+queue refused, as the targeted release refuses it.
+
+#### Acceptance Criteria
+
+1. WHEN `PollWorkflowTaskQueue` or `PollActivityTaskQueue` names a task queue of kind
+   `TASK_QUEUE_KIND_WORKER_COMMANDS` whose name is not a non-root partition name, THE
+   call SHALL fail with `INVALID_ARGUMENT` "worker-commands partitions must have nexus
+   task type, got: <TYPE>. base name: <name>", where `<TYPE>` is the Go short name
+   `Workflow` or `Activity` (`common/tqid/task_queue_id.go:186-194`;
+   `service/matching/matching_engine.go:701, 972 @ v1.32.0`;
+   `go.temporal.io/api@v1.63.5/enums/v1/task_queue.pb.go:146-156`). Example: an activity
+   poll on worker-commands queue `wc` is refused with "worker-commands partitions must
+   have nexus task type, got: Activity. base name: wc".
+2. WHEN such a poll names a non-root partition `/_sys/<base>/<n>` with `n` > 0, THE call
+   SHALL fail with `INVALID_ARGUMENT` "worker-commands partitions cannot have non-zero
+   partition ID. base name: <base>"; this check runs before the task-type check
+   (`task_queue_id.go:186-189 @ v1.32.0`).
+3. WHEN `DescribeTaskQueue` names a task queue of kind `TASK_QUEUE_KIND_WORKER_COMMANDS`
+   with `task_queue_type` workflow, activity or unspecified (which the frontend treats as
+   workflow), THE call SHALL fail with the texts of criteria 1 and 2
+   (`service/frontend/workflow_handler.go:3373-3375`;
+   `client/matching/client_gen.go:199-202`; `matching_engine.go:1593-1596 @ v1.32.0`).
+4. Polls and describes of other kinds SHALL be unchanged. `v132-gated-surfaces` owns
+   Nexus polls and Nexus-type describes on these queues, where `1.32.0` applies only the
+   non-zero partition check of criterion 2 (`matching_engine.go:2744 @ v1.32.0`).
+
+### Requirement 15: Registry, ledger and kept-clean suites
+
+**User Story:** As the integration seat, I want every suite this spec owns measured and
+every skip recorded where the campaign records them.
+
+#### Acceptance Criteria
+
+1. THE `TestTaskQueueSuite/TestAdminGetTaskQueueUserData_RootPartition` and
+   `_NonRootPartition` leaves SHALL be registry skips citing AdminService
+   (`tests/task_queue_test.go @ v1.32.0`).
+2. THE skip-registry entries the umbrella records for `TestTaskQueueStats_Pri_Suite`
+   SHALL be carried forward unchanged.
+3. `TestPrioritySuite`, `TestFairnessSuite`, `TestFairnessAutoEnableSuite` and
+   `TestPollerScalingFunctionalSuite` SHALL stay clean.
+4. WHEN each group of this spec lands, THE suites it names SHALL run clean three times on
+   Conformance_Branch and their Ledger rows SHALL be updated, per the umbrella's
+   Requirement 10.
+5. THE six `TestWorkflowAPIBatch*ClientTestSuite` suites and `TestTaskQueueStats_Pri_Suite`
+   SHALL be appended to `docs/readiness/functional-test-order.md` as tiers naming this
+   spec. The activity-operation leaves of the batch suites, if any enable stock-disabled
+   activity batches, SHALL be registry skips naming `v132-standalone-activities`.

@@ -1148,10 +1148,7 @@ that replay, reset and history readers see the update that ran.
     and answers it with a response whose meta names `u1` and which has no outcome gets
     `BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE` with that message, and history records no
     completed event; with no meta as well, the message is `invalid *update.Response:
-    meta is not set`. Difference from `1.32.0` that remains: a response whose outcome
-    is present but holds neither a success nor a failure is refused before it reaches
-    the run, as an invalid request, because Tokeira's completed event has no form
-    without one; `1.32.0` passes the check and records the empty outcome.
+    meta is not set`.
 
 ### Requirement 21: Start deduplication against the run's request ids
 
@@ -1194,41 +1191,6 @@ reused id never starts a second run.
    `service/history/api/create_workflow_util.go:76-77 @ v1.32.0`). For example, a
    retry of a signal-with-start whose first attempt started a run that is still
    running answers `started = false`, and the run's history holds one signal.
-
-Differences from `1.32.0` that remain:
-
-- Signal request ids. With `history.enableCHASMSignalBacklinks` on, which is off by
-  default and takes effect only with CHASM on
-  (`common/dynamicconfig/constants.go:3224-3227 @ v1.32.0`), `1.32.0` keeps
-  each signal's request id in the workflow's own record of incoming signals, apart
-  from the run's other request ids, and Describe lists both, the signal's entry
-  winning for an id held in both
-  (`service/history/workflow/mutable_state_impl.go:707-710`;
-  `service/history/api/describeworkflow/api.go:173-181, 295-306 @ v1.32.0`). Tokeira
-  keeps a signal's request id in the same record as the ids above, one entry for
-  each id, so a signal and another request that share an id replace each other's
-  entry. For example, with the switch on, after an update with request id `u1` is
-  accepted and a signal is then sent with request id `u1`, a start with request id
-  `u1` and conflict policy `FAIL` answers `started = false` from `1.32.0`, which still
-  holds the update's entry, and already-started from Tokeira, whose entry for `u1`
-  is now the signal's.
-- A run holds no entry for an update whose stored accepted or admitted event carries
-  no request, which is every such event written by a release without the request
-  forms. A state rebuilt from history cannot recover those ids, because the events
-  do not hold them.
-- `1.32.0` also attaches the request id named by a
-  `workflow_update_options[].attached_request_id` entry of a
-  `WorkflowExecutionOptionsUpdated` event, which it writes when callbacks attach to
-  an update in flight (`service/history/workflow/update/update.go:466-499`;
-  `service/history/workflow/mutable_state_impl.go:5911-5917 @ v1.32.0`), with
-  `history.enableUpdateCallbacks` on, which is off by default. Tokeira writes no such
-  entry.
-- A signal-with-start whose create loses a race to a run that holds its request id
-  only as an update's request id: `1.32.0` reads the winning run's request ids and,
-  finding its own, answers `started = false` without signalling
-  (`signal_with_start_workflow.go:291-305 @ v1.32.0`). Tokeira signals that run. A
-  winner that holds the id from its start or from an attach is not signalled again
-  by either.
 
 ### Requirement 22: Reserved per-namespace task queues on the activity surfaces
 
@@ -1280,11 +1242,6 @@ A reserved queue is any name that begins `temporal-sys-per-ns-`, and
    protobuf text>`, where the refusal is criterion 1's
    (`service/history/api/command_attr_validator.go:418-421, 543-546 @ v1.32.0`).
 
-Difference from `1.32.0` that remains: `UpdateActivityExecutionOptions` for a
-standalone activity answers `UNIMPLEMENTED`, so its reserved-queue refusal
-(`chasm/lib/activity/validator.go:560-566 @ v1.32.0`) belongs to the standalone
-activity specification.
-
 ### Requirement 23: Resource-exhausted cause and scope headers
 
 **User Story:** As an operator or client library, I want a resource-exhausted
@@ -1327,6 +1284,53 @@ wait again as long as a new poll would, so that its wait matches `1.32.0`'s.
    `contextutil.WithDeadlineBuffer`, `common/contextutil/deadline.go:16-39 @ v1.32.0`).
    For example, a poll with a 70-second deadline that discards a task 40 seconds in
    waits up to 29 more seconds, not until the end of the wait it began with.
+
+### Requirement 25: A worker reply is authorized before its task token is read
+
+**User Story:** As an operator with a custom authorizer, I want a reply that names
+its namespace to be authorized under the API the worker called, so that a denied
+caller cannot learn whether the task token is valid.
+
+The nine replies are `RecordActivityTaskHeartbeat`, `RespondActivityTaskCompleted`,
+`RespondActivityTaskFailed`, `RespondActivityTaskCanceled`, `RespondWorkflowTaskCompleted`,
+`RespondWorkflowTaskFailed`, `RespondQueryTaskCompleted`, `RespondNexusTaskCompleted`
+and `RespondNexusTaskFailed`
+(`common/rpc/interceptor/namespace_validator.go:139-200 @ v1.32.0`).
+
+#### Acceptance Criteria
+
+1. WHEN a reply names its namespace, THE edge SHALL authenticate and authorize
+   the caller, check the name length, read the task token and resolve the named
+   namespace in that order. Temporal checks the length before authorization and
+   reads the token before resolving the request namespace during state validation
+   (`service/frontend/fx.go:294-305` and
+   `common/rpc/interceptor/namespace_validator.go:111-137,202-217,233-257 @ v1.32.0`).
+   Tokeira checks length after authorization so a denied caller learns nothing
+   about the name. For example, a denied `RespondActivityTaskCompleted` naming
+   `payments` gets `PERMISSION_DENIED` even with unreadable bytes. An allowed
+   caller gets `INVALID_ARGUMENT` with "Error deserializing task token." for those
+   bytes or "Task token not set on request." for an empty token, even if
+   `payments` does not exist
+   (`common/rpc/interceptor/namespace_validator.go:38-40,324-353 @ v1.32.0`).
+2. WHEN the namespace is empty, THE edge SHALL read the token first and authorize
+   against the namespace it identifies. An empty or unreadable token fails before
+   authorization (`common/rpc/interceptor/namespace_validator.go:111-155,324-353 @ v1.32.0`).
+3. WHEN an authorized reply names an unknown namespace and the token identifies
+   an existing one, THE edge SHALL return `NOT_FOUND` for the supplied name.
+   Temporal authorizes against the supplied name and uses the token namespace
+   despite the failed name lookup (`common/authorization/interceptor.go:160-174`
+   and `common/rpc/interceptor/namespace_validator.go:233-257,355-364 @ v1.32.0`).
+   Tokeira refuses the reply so it can act only in the authorized namespace.
+4. WHEN an oversized activity heartbeat, completion or cancellation becomes an
+   activity failure, THE edge SHALL authorize the original API once before
+   conversion. Temporal converts the request in the handler after authorization
+   (`service/frontend/fx.go:294-305` and
+   `service/frontend/workflow_handler.go:1463-1485,1663-1686,2079-2102 @ v1.32.0`).
+5. WHEN a reply passes admission, THE edge SHALL authorize the called API once
+   on that node, including when it looks up the owner and then handles the reply
+   locally. A remote owner admits a forwarded reply independently. Authorization
+   of commands targeting other namespaces is separate
+   (`common/authorization/interceptor.go:179-182,362-413 @ v1.32.0`).
 
 ## Iteration and Feedback Notes
 

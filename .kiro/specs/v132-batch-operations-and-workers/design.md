@@ -11,15 +11,45 @@ configuration.
 
 ## Architecture departures
 
-Tokeira reaches the same observable answers as `1.32.0` through different mechanisms.
-These are deliberate and are not to be "fixed" toward Temporal's structure.
+The batch engine calls the edge in process. Queue dispatch and batch admission use
+Tokeira's load signals. These choices affect the following answers and timings.
 
-| Concern | `1.32.0` mechanism | Tokeira mechanism | Why the answer is the same |
+- **Dispatch limits.** Temporal caps each partition at 1,000 dispatches per second
+  by default, even without a caller limit. A match held back by that cap contributes
+  to `rate_limiting_active` (`common/dynamicconfig/constants.go:37-41`,
+  `service/matching/ratelimit_manager.go:140-167` and
+  `service/matching/physical_task_queue_manager.go:550-555,695-701 @ v1.32.0`).
+  Tokeira honors queue, worker and fairness limits. It has no partition ceiling
+  because it uses load signals for system protection and adopts no dynamic
+  configuration rate limits. Crossing that rate alone leaves the flag false.
+- **Concurrent batches.** Temporal checks the open batch count against
+  `frontend.MaxConcurrentBatchOperationPerNamespace`, one by default
+  (`common/dynamicconfig/constants.go:1120-1124` and
+  `service/frontend/workflow_handler.go:5774-5791 @ v1.32.0`). A second start
+  at that limit gets `RESOURCE_EXHAUSTED` with cause `CONCURRENT_LIMIT` and scope
+  `NAMESPACE`. Tokeira can admit both starts because it uses available capacity
+  to decide when to refuse work, as specified in
+  [load-driven admission](../load-driven-admission/requirements.md).
+- **Attempt deadlines.** Temporal bounds the client context at 30 seconds
+  (`service/worker/batcher/activities.go:45,568-573,634-635,681-688 @ v1.32.0`).
+  Tokeira stops retries at the deadline and waits for an in-flight edge call
+  to finish. The caller needs the result of the fenced transition to distinguish
+  a committed effect from a refusal before deciding to retry the item.
+- **Retry delays.** Temporal uses the Go SDK for terminate and cancel
+  (`service/worker/batcher/activities.go:681-688 @ v1.32.0`). The SDK varies the
+  delay by up to 20% in either direction (`internal/common/retry/interceptor.go:32,92,122-128`
+  in Go SDK v1.44.0 and `util/backoffutils/backoff.go:16-18` in
+  go-grpc-middleware v2.3.3).
+  Tokeira processes one item at a time in each batch and paces each attempt.
+  It uses the base delays for these in-process calls so the same sequence of
+  refusals and clock readings yields the same retry schedule.
+
+| Concern | `1.32.0` mechanism | Tokeira mechanism | Effect on the caller |
 |---|---|---|---|
 | Running a batch | A system workflow on `temporal-sys-per-ns-tq`; its type, reason, query and executions recorded in the memo; progress in activity heartbeats (`service/frontend/workflow_handler.go:5800-5927 @ v1.32.0`) | An edge task over the process-local `BatchOperationStore` entry (`crates/tokeira-runtime/src/batch.rs:181-198`); each item is a fenced transition on its target run | Describe and list read the same facts from the entry that `1.32.0` reads from the memo. History stays the authority for every target run (`AGENTS.md` §3): the batch entry is progress bookkeeping, and each item's effect commits through `commit_transition` on that run. |
 | Batch type | Persisted as a snake-case string and mapped back on read, with dual spellings for older servers (`workflow_handler.go:5972-6006, 7035-7068`) | The runtime's own `BatchOperationType` enum, mapped at the edge | The store is never persisted, so no older spelling can exist. |
 | Listing batches | A visibility query on `TemporalNamespaceDivision = 'TemporalBatcher'` | Iteration over the store, newest first | The page-size rule is the frontend's, applied before either source is read. |
-| Item retries | In-place loop with the batch rate limiter waited on each attempt (`activities.go:886-930`) | In-place loop inside `run_batch_operation_inner`, with the existing per-second pacing slept on each attempt | Counts depend only on the per-attempt outcome sequence. A `1.32.0` attempt also retries its own call through its client; Tokeira retries the edge call inside the attempt with the same timings (§ Batch operations, Retry inside an attempt). |
+| Item retries | In-place loop with the batch rate limiter waited on each attempt (`service/worker/batcher/activities.go:886-930 @ v1.32.0`) | In-place loop inside `run_batch_operation_inner`, with the existing per-second pacing slept on each attempt | The call may be retried within an item attempt. The deadline and delay rules above apply. |
 | Worker registry | In-memory buckets on the matching node that owns the namespace (`service/matching/workers/registry_impl.go`) | The process-local `HeartbeatStore` (`crates/tokeira-runtime/src/heartbeat.rs`) | Both are volatile and TTL-evicted; the read rules are the same. |
 | Task-queue statistics | One task tracker per physical partition queue, merged across partitions (`physical_task_queue_manager.go:677-703`; `common/taskqueue/stats.go`) | One tracker per broker queue key; Tokeira has no partitions | Summing per-partition counts over one window gives the queue total, which is what one tracker counts. |
 | Partition names | `tqid.PartitionFromProto` parses `/_sys/<base>/<n>` into a partition | Parsed only to apply the root-partition refusal | Tokeira has one queue per name; only the refusal is observable. |
@@ -133,8 +163,7 @@ ground-truth constant, not configuration.
 **Retry inside an attempt.** `1.32.0` makes each attempt through a client that retries
 the call itself, so one attempt can outlast a short refusal. Tokeira calls the edge in
 process, with no client in between, so `apply_operation` is wrapped in one small
-function, `call_with_client_retry(op, deadline, call)`, that reproduces those timings
-with fixed constants:
+function, `call_with_client_retry(op, deadline, call)`, that applies the following base delays.
 
 - **Attempt bound.** `ITEM_ATTEMPT_TIMEOUT = 30 s`, citing `defaultTaskTimeout`
   (`service/worker/batcher/activities.go:45, 564-575, 634 @ v1.32.0`). The pacing wait
@@ -155,12 +184,8 @@ with fixed constants:
   `PersistenceLimitExceeded` and `ServiceUnavailable` (`common/util.go:42-43, 169-172,
   204-209, 338-374 @ v1.32.0`).
 
-Only those answers are retried this way; any other answer ends the call at once.
-A call already in flight at the deadline is not cut short. The SDK adds up to 20% random jitter to each wait
-(`interceptor.go:32 @ sdk v1.44.0`); Tokeira leaves it out, so tests stay deterministic.
-Jitter only spreads retries in time and changes no outcome. The waits read the batch
-engine's existing clock; the function holds no state between items. Every constant
-carries its citation and says it is ground truth, not configuration.
+Other answers end the call immediately. The waits use the batch engine's clock
+and the [attempt deadline and retry delays](#architecture-departures).
 
 **Terminate reason.** `apply_operation`'s terminate arm passes the batch entry's
 `reason` (already kept, `crates/tokeira-runtime/src/batch.rs:181-198`) in place of the
@@ -287,12 +312,13 @@ listed in Requirement 1.1 or, for the two activity variants, `UNPAUSE_ACTIVITY` 
 ### Property 2: Start validation agrees with the reference order
 
 *For any* generated `StartBatchOperationRequest` (operation present or absent, empty or
-non-empty reason, namespace, job ID, any subset of the three selectors, target types
+non-empty reason, namespace, job ID, any subset of the three selectors, including a
+whitespace-only query alone or alongside executions, target types
 drawn from all `ExecutionType` values, and each operation's own fields), the edge's
 result equals a reference model that applies the `1.32.0` checks in the order of
 Requirement 2.8 and returns the first failing text, or admits.
 
-**Validates: Requirements 2.1–2.8**
+**Validates: Requirements 2.1–2.9**
 
 ### Property 3: The selector echo round-trips
 
@@ -405,34 +431,6 @@ root partition; and every other kind does not.
 | Workflow/activity poll or describe on a worker-commands queue | `INVALID_ARGUMENT` | `worker-commands partitions must have nexus task type, got: <Workflow\|Activity>. base name: <name>` |
 | Malformed `target_executions` type | `INVALID_ARGUMENT` | uses Go short names: `... has type Activity, but operation <go type> requires Workflow` |
 | Unsupported worker-query form | `INVALID_ARGUMENT` | `operation is not supported: <reason>` |
-
-## Differences from `1.32.0` that remain
-
-- **System dispatch ceiling.** `1.32.0` caps each task-queue partition at a stock
-  1000 dispatches per second (`common/dynamicconfig/constants.go:37-41`;
-  `service/matching/ratelimit_manager.go:140-167 @ v1.32.0`), and a match it holds back
-  sets `rate_limiting_active`. Tokeira adopts no dynamic-config rate limits and has no
-  such ceiling; it refuses work only on load signals. A queue dispatching faster than
-  that ceiling with no user limit reports `true` on `1.32.0` and `false` on Tokeira.
-- **Concurrent batches.** `1.32.0` refuses a start while
-  `frontend.MaxConcurrentBatchOperationPerNamespace` batches are open (1 by default) with
-  `RESOURCE_EXHAUSTED` `CONCURRENT_LIMIT`, scope `NAMESPACE`, "Max concurrent batch
-  operations is reached" (`service/frontend/workflow_handler.go:5773-5791 @ v1.32.0`).
-  Tokeira configures none of `1.32.0`'s dynamic-config limits and refuses work only on
-  its own load signals (`.kiro/specs/load-driven-admission/requirements.md`), so two
-  terminate batches started one after the other in one namespace both start; on `1.32.0`
-  the second is refused while the first runs (Requirement 2.10).
-- **Blank query text.** Both refuse a start whose only selector is a whitespace query;
-  Tokeira answers the missing-parameters text where `1.32.0` answers "invalid visibility
-  query: <parse error>" (`workflow_handler.go:5764-5771 @ v1.32.0`; Requirement 2.9).
-- **Unknown namespace on an invalid start.** `1.32.0`'s namespace interceptor answers
-  `NOT_FOUND` for an unknown namespace before any request check. Tokeira's gRPC batch
-  handlers translate, and so validate, before the shared interceptor pipeline resolves
-  the namespace, so a start that is both invalid and aimed at an unknown namespace gets
-  the validation refusal.
-- **Batch durability.** A `1.32.0` batch is a workflow and survives a restart; a Tokeira
-  batch entry lives in the process. This spec does not change that; it is recorded for
-  the batch transport spec's owner.
 
 ## Testing Strategy
 

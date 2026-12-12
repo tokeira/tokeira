@@ -476,18 +476,3 @@ where the campaign records them.
    `ExternalStorageReference` travels inside payload bytes.
 5. THE Ledger SHALL gain rows for the six suites with their pass, fail and
    classified-skip counts.
-
-### Requirement 12: Differences that remain
-
-**User Story:** As a reviewer, I want the differences this spec keeps written down.
-
-#### Acceptance Criteria
-
-1. A client built against API `v1.63.0` or earlier that sends a `TimeSkippingConfig`
-   with the old `disable_propagation` (tag 2, varint) or `max_skipped_duration` (tag 4,
-   message) SHALL be recorded as a remaining difference: `1.32.0`'s Go decoder keeps a
-   mismatched wire type as an unknown field and then refuses the config with
-   Time_Skipping_Refusal, while Tokeira's decoder fails the whole request with
-   `INTERNAL` before any handler runs
-   (`google.golang.org/protobuf/internal/impl/codec_field.go:175-178`,
-   `decode.go:216-224`).

@@ -24,18 +24,14 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
     - One ordered validator in `translate/batch.rs`; bare `1.32.0` texts; Go type-name
       table for the target-type text; query syntax check through the existing visibility
       check that is syntax only (it resolves no search attribute); both execution selectors land in `executions: Option<Vec<WorkflowExecutionRef>>`.
-    - Order the edge handler so the batch-API gate and the activity-operation gate run
-      first and the concurrent-batch limit last.
-    - _Requirements: 2.1–2.8_
-    - PARTLY DONE. `validate_start_batch_request` applies the activity-operation gate
-      and every `ValidateBatchOperation` check in order, with the bare texts and the Go
-      type-name table; both selectors land in `executions`. Remaining: the syntax-only
-      query check of Requirement 2.7, which needs the parser of
-      `.kiro/specs/v132-visibility-query-converter/`. Until it lands, a whitespace-only
-      query counts toward the mutual-exclusion check and, when it passes every other
-      check, is refused as missing where the syntax check would refuse it
-      (Requirement 2.9). Tokeira enforces no concurrent-batch limit (Requirement 2.10),
-      so nothing runs after these checks.
+    - Check the activity-operation gate before validating the selectors.
+      Count a blank query for mutual exclusion and report the syntax error when
+      it is the only selector. Exercise both cases in the validation property.
+      Apply no concurrent-batch limit.
+    - _Requirements: 2.1–2.10_
+    - PARTLY DONE. `validate_start_batch_request` applies the activity-operation
+      gate and the `ValidateBatchOperation` checks. Both execution selectors
+      land in `executions`.
   - [x] 1.4 Property test: Property 2 — start validation agrees with the reference order
     - Generated requests over every operation, selector subset and `ExecutionType`.
     - Tag: `// Feature: v132-batch-operations-and-workers, Property 2: start validation agrees with the reference order`
@@ -134,7 +130,7 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       now passes. Ledger rows added under "Batch operations checkpoint" in
       `docs/readiness/conformance.md`.
 
-- [ ] 2. Worker registry
+- [x] 2. Worker registry
   - [x] 2.1 Classify system workers at ingest
     - `tokeira_types::WorkerHeartbeat` gains `system_worker`; one edge function sets it
       from the propagated principal or the `temporal-sys-` prefix, used by both
@@ -210,9 +206,12 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       `worker_query_prefix_errors_are_masked_on_both_reads`,
       `worker_query_whitespace_and_order_by_do_not_change_selection` and
       `and_binds_more_tightly_than_or_in_worker_queries` pin the query answers.
-  - [ ] 2.10 Checkpoint: bar green; `TestWorkerRegistryTestSuite` clean three times;
+  - [x] 2.10 Checkpoint: bar green; `TestWorkerRegistryTestSuite` clean three times;
     Ledger row 8.42 updated.
     - _Requirements: 15.4_
+    - DONE. The bar passed. `TestWorkerRegistryTestSuite` passed all seven
+      leaves in each of three runs, including `TestWorkerRegistry_CountWorkers`
+      (7 pass / 0 fail / 0 skip, Ledger row 8.42).
 
 - [ ] 3. Task-queue statistics and poll refusals
   - [ ] 3.1 `TaskEventWindow`
@@ -263,5 +262,6 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
   - [ ] 4.1 Registry skips for the two `TestAdminGetTaskQueueUserData_*` leaves, citing
     AdminService; carry the umbrella's `TestTaskQueueStats_Pri_Suite` exclusions forward.
     - _Requirements: 15.1, 15.2_
-  - [ ] 4.2 Append the batch and stats tiers to `docs/readiness/functional-test-order.md`
+  - [x] 4.2 Append the batch and stats tiers to `docs/readiness/functional-test-order.md`
     - _Requirements: 15.5_
+    - DONE. Row 11.71 covers task queue statistics and rows 13.61 and 13.62 cover all six workflow batch suites. None enables standalone activity batches.

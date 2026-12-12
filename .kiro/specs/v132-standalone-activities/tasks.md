@@ -5,7 +5,7 @@ every design property has a required property-based test task. Corpus checkpoint
 named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built with
 `--features conformance`.
 
-- [ ] 1. Group 1 — standalone activities on, start delay, start admission
+- [x] 1. Group 1 — standalone activities on, start delay, start admission
   - [x] 1.1 Flip the Standalone_Switch default
     - `CompatibilityConfig` default and serde default, `ActivityConfig::default`; doc
       comments cite `chasm/lib/activity/config.go:11-15 @ v1.32.0`; update the
@@ -182,13 +182,17 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
       - DONE. `standalone_by_id_failure_uses_outer_kind_and_exclusions` covers
         the wire examples. `worker_failure_retryability` compares the classifier
         with the reference over failure kinds, flags, timeouts and policy exclusions.
-  - [ ] 1.16 Checkpoint: `TestStandaloneActivityTestSuite` and
+  - [x] 1.16 Checkpoint: `TestStandaloneActivityTestSuite` and
     `TestActivityParityTestSuite` give identical counts three runs in a row, with the
     operator-command, batch and callback tests skipped by name (task 3.4); the Ledger
     row for Tier 6.33 and a new row for `TestActivityParityTestSuite` record the
     counts. No corpus test asserts the task-queue texts of Requirement 16; tasks 1.7
     and 1.8 pin them, and the checkpoint confirms the suites stay at their counts.
     - _Requirements: 2.5, 14.1, 14.3, 16.1_
+    - DONE. Three runs each gave the same terminal outcomes and failing leaves.
+      Standalone recorded 147 pass / 26 fail / 4 skip and parity recorded
+      155 pass / 25 fail / 1 skip (Ledger rows 6.33 and 14.63). The activity,
+      client and API rules suites passed all 9, 5 and 4 leaves respectively.
 
 - [ ] 2. Group 2 — operator RPCs and workflow-activity operations
   - [ ] 2.1 Standalone_Path refusal
@@ -282,7 +286,7 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
     - [ ] 3.3.4 Mark the absorbed spec's open tasks as moved here (from task 5.1; its
       checkpoint is task 3.5)
       - _Requirements: 13.4_
-  - [ ] 3.4 Registry skips by name, each citing the setting's `v1.32.0` default:
+  - [x] 3.4 Registry skips by name, each citing the setting's `v1.32.0` default:
     tests that need `history.enableStandaloneActivityOperatorCommands`
     (the standalone `TestPauseActivityExecution`, `TestUnpauseActivityExecution`,
     `TestResetActivityExecution`, `TestUpdateActivityExecutionOptions` families, the
@@ -291,6 +295,11 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
     (the positive cancel, delete and terminate batch tests), or `activity.enableCallbacks`.
     The skip audit lists every name.
     - _Requirements: 14.1, 14.2_
+    - DONE. The fork at `fbc345f86e818cd64e0baaec3a7df4958a9709ae` names
+      the exclusions for operator commands, batches and callbacks in
+      `tests/testcore/tokeira_conformance_skip.go`. Its companion
+      `tokeira_conformance_skip_audit.json` lists all 81 names. Ledger rows
+      6.33 and 14.63 distinguish skips from tests that never start.
   - [ ] 3.5 Checkpoint: every suite in the Introduction clean or classified three runs
     in a row, including `TestActivityAPIBatchCancelClientTestSuite`,
     `TestActivityAPIBatchDeleteClientTestSuite`,

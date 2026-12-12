@@ -32,9 +32,302 @@ use tokeira_types::{
 };
 use tonic::Status;
 
+use crate::grpc::{
+    payload_limits::{BLOB_SIZE_EXCEEDS_LIMIT, blob_exceeds_limit},
+    translate::{MAX_ID_LENGTH_LIMIT, exceeds_maximum_allowed_length, validate_user_task_queue},
+};
+
 /// v1.31.0 limits each repeated spec field in the ListSchedules memo view to
 /// ten entries (`service/worker/scheduler/workflow.go:1151-1161 @ v1.31.0`).
 const SCHEDULE_LIST_SPEC_FIELD_LIMIT: usize = 10;
+
+/// A ListSchedules entry carries the last five recent actions and the first
+/// five future action times (`RecentActionCountForList`,
+/// `FutureActionCountForList`, `service/worker/scheduler/workflow.go:207-209,
+/// 1218-1219 @ v1.32.0`). Describe keeps ten of each.
+pub(crate) const SCHEDULE_LIST_ACTION_COUNT: usize = 5;
+
+/// The prefix of a V1 schedule's scheduler workflow ID
+/// (`service/worker/scheduler/workflow.go:73 @ v1.32.0`). Tokeira runs no
+/// scheduler workflow, but v1.32.0 checks every schedule ID with this prefix
+/// so that a schedule stays within the workflow ID limit on either scheduler,
+/// and Tokeira refuses the same IDs.
+const SCHEDULER_WORKFLOW_ID_PREFIX: &str = "temporal-sys-scheduler:";
+
+/// The suffix v1.32.0 appends to a start action's workflow ID before checking
+/// its length, standing in for the start time a V1 scheduler appends to each
+/// run's ID (`service/worker/scheduler/workflow.go:77 @ v1.32.0`).
+const APPENDED_TIMESTAMP_FOR_VALIDATION: &str = "-2009-11-10T23:00:00Z";
+
+/// `common.ScheduleNotesSizeLimit` (`common/constants.go:50 @ v1.32.0`),
+/// compared with a pause or unpause note's length in bytes.
+const SCHEDULE_NOTES_SIZE_LIMIT: usize = 1000;
+
+/// `PreferProtoDataConverter` encodes a patch as one `binary/protobuf`
+/// payload that names its message type (`common/sdk/converter.go:11-17
+/// @ v1.32.0`; `converter/payload_converter.go:37-48` of the Go SDK v1.44.0
+/// that v1.32.0 builds with).
+const SCHEDULE_PATCH_MESSAGE_TYPE: &str = "temporal.api.schedule.v1.SchedulePatch";
+
+fn conversion_status(error: tokeira_proto::conversions::ProtoConversionError) -> Status {
+    Status::invalid_argument(error.to_string())
+}
+
+/// v1.32.0's `ValidateWorkflowID` on a workflow ID the schedule derives
+/// (`chasm/lib/workflow/validator.go:51-61 @ v1.32.0`). The derived IDs carry a
+/// non-empty prefix or suffix, so only the length can refuse them; the
+/// refusal reports the derived ID's length, for example
+/// `WorkflowId exceeds maximum allowed length (1001/1000)`.
+fn validate_schedule_workflow_id(workflow_id: &str) -> Result<(), Status> {
+    if workflow_id.is_empty() {
+        return Err(Status::invalid_argument(
+            "WorkflowId is not set on request.",
+        ));
+    }
+    if workflow_id.len() > MAX_ID_LENGTH_LIMIT {
+        return Err(conversion_status(exceeds_maximum_allowed_length(
+            "WorkflowId",
+            workflow_id,
+        )));
+    }
+    Ok(())
+}
+
+fn validate_schedule_request_id_length(request_id: &str) -> Result<(), Status> {
+    if request_id.len() > MAX_ID_LENGTH_LIMIT {
+        return Err(Status::invalid_argument("RequestId length exceeds limit."));
+    }
+    Ok(())
+}
+
+/// The fault `durationpb.Duration.CheckValid` finds in `value`, worded as Go's
+/// protobuf runtime words it (`types/known/durationpb/duration.pb.go:200-244`
+/// of google.golang.org/protobuf v1.36.11, which v1.32.0 builds with). Go
+/// renders the duration with its text format, whose spacing varies between
+/// builds; this renders the set fields separated by one space.
+fn proto_duration_fault(value: &ProtoDuration) -> Option<String> {
+    // 10,000 years of 365.25 days, the bound Go's runtime checks.
+    const ABS_DURATION_SECONDS: i64 = 315_576_000_000;
+    let fault = if value.seconds < -ABS_DURATION_SECONDS {
+        "exceeds -10000 years"
+    } else if value.seconds > ABS_DURATION_SECONDS {
+        "exceeds +10000 years"
+    } else if value.nanos <= -1_000_000_000 || value.nanos >= 1_000_000_000 {
+        "has out-of-range nanos"
+    } else if (value.seconds > 0 && value.nanos < 0) || (value.seconds < 0 && value.nanos > 0) {
+        "has seconds and nanos with different signs"
+    } else {
+        return None;
+    };
+    let fields = [
+        ("seconds", value.seconds),
+        ("nanos", i64::from(value.nanos)),
+    ]
+    .into_iter()
+    .filter(|(_, field)| *field != 0)
+    .map(|(name, field)| format!("{name}:{field}"))
+    .collect::<Vec<_>>()
+    .join(" ");
+    Some(format!("proto: duration ({fields}) {fault}"))
+}
+
+/// Every interval and phase of a schedule spec must be a valid protobuf
+/// duration, checked before the spec is compiled; v1.32.0 enforces this by
+/// default (`validateScheduleIntervalDurations`, `canonicalizeScheduleSpec`,
+/// `service/frontend/workflow_handler.go:6907-6934`;
+/// `frontend.enforceScheduleDurationValidation`,
+/// `common/dynamicconfig/constants.go:988-994 @ v1.32.0`).
+fn validate_schedule_spec_durations(
+    spec: Option<&proto_schedule::ScheduleSpec>,
+) -> Result<(), Status> {
+    for interval in spec
+        .map(|spec| spec.interval.as_slice())
+        .unwrap_or_default()
+    {
+        for (field, value) in [("interval", &interval.interval), ("phase", &interval.phase)] {
+            if let Some(fault) = value.as_ref().and_then(proto_duration_fault) {
+                return Err(Status::invalid_argument(format!(
+                    "Invalid schedule spec: {field} is not a valid duration: {fault}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The checks v1.32.0 makes on a schedule's start-workflow action, in its
+/// order: the workflow ID with a start time appended, the workflow type, the
+/// task queue, the three timeouts, no cron schedule, and no ID reuse policy
+/// but `ALLOW_DUPLICATE` (`validateStartWorkflowArgsForSchedule`,
+/// `service/frontend/workflow_handler.go:3928-3984 @ v1.32.0`). Create and
+/// update make these checks; an absent action passes them. The search
+/// attributes it checks last are checked when the action is translated.
+fn validate_start_workflow_args_for_schedule(
+    start: Option<&workflow::NewWorkflowExecutionInfo>,
+) -> Result<(), Status> {
+    let Some(start) = start else {
+        return Ok(());
+    };
+    validate_schedule_workflow_id(&format!(
+        "{}{APPENDED_TIMESTAMP_FOR_VALIDATION}",
+        start.workflow_id
+    ))?;
+    let workflow_type = start
+        .workflow_type
+        .as_ref()
+        .map(|workflow_type| workflow_type.name.as_str())
+        .unwrap_or_default();
+    if workflow_type.is_empty() {
+        return Err(Status::invalid_argument(
+            "WorkflowType is not set on request.",
+        ));
+    }
+    if workflow_type.len() > MAX_ID_LENGTH_LIMIT {
+        return Err(Status::invalid_argument(
+            "WorkflowType length exceeds limit.",
+        ));
+    }
+    validate_user_task_queue(start.task_queue.as_ref()).map_err(conversion_status)?;
+    crate::grpc::translate::validate_start_durations(
+        start.workflow_execution_timeout.as_ref(),
+        start.workflow_run_timeout.as_ref(),
+        start.workflow_task_timeout.as_ref(),
+        None,
+    )
+    .map_err(conversion_status)?;
+    if !start.cron_schedule.is_empty() {
+        return Err(Status::invalid_argument(
+            "Scheduled workflow must not contain CronSchedule",
+        ));
+    }
+    if start.workflow_id_reuse_policy != enums::WorkflowIdReusePolicy::Unspecified as i32
+        && start.workflow_id_reuse_policy != enums::WorkflowIdReusePolicy::AllowDuplicate as i32
+    {
+        return Err(Status::invalid_argument(
+            "Scheduled workflow must not contain WorkflowIDReusePolicy",
+        ));
+    }
+    Ok(())
+}
+
+fn start_workflow_action(
+    schedule: Option<&proto_schedule::Schedule>,
+) -> Option<&workflow::NewWorkflowExecutionInfo> {
+    match schedule?.action.as_ref()?.action.as_ref()? {
+        schedule_action::Action::StartWorkflow(start) => Some(start),
+    }
+}
+
+/// CreateSchedule's checks, made after the namespace resolves and before the
+/// request is translated, in v1.32.0's order: the scheduler workflow ID the
+/// schedule ID makes, a request ID that is set and within the ID limit, the
+/// spec's durations, then the start action
+/// (`service/frontend/workflow_handler.go:3812-3863 @ v1.32.0`).
+///
+/// For example a 978-byte schedule ID is refused with
+/// `INVALID_ARGUMENT` `"WorkflowId exceeds maximum allowed length (1001/1000)"`,
+/// whatever else the request holds.
+pub fn validate_create_schedule_request(
+    request: &workflowservice::CreateScheduleRequest,
+) -> Result<(), Status> {
+    validate_schedule_workflow_id(&format!(
+        "{SCHEDULER_WORKFLOW_ID_PREFIX}{}",
+        request.schedule_id
+    ))?;
+    if request.request_id.is_empty() {
+        return Err(Status::invalid_argument("RequestId is not set on request."));
+    }
+    validate_schedule_request_id_length(&request.request_id)?;
+    let schedule = request.schedule.as_ref();
+    validate_schedule_spec_durations(schedule.and_then(|schedule| schedule.spec.as_ref()))?;
+    validate_start_workflow_args_for_schedule(start_workflow_action(schedule))
+}
+
+/// UpdateSchedule's checks, in v1.32.0's order: the request ID's length, the
+/// start action, the spec's durations, the size of the memo and the action's
+/// input together against the blob size limit, and last the refusal of any
+/// memo, which a workflow-backed schedule cannot take
+/// (`service/frontend/workflow_handler.go:4629-4697, 6880-6905 @ v1.32.0`).
+/// An update with no start action fails the size check:
+/// `"Only StartWorkflow action is supported for schedules"`.
+///
+/// For example an update whose memo alone is over the limit is refused with
+/// `INVALID_ARGUMENT` `"Blob data size exceeds limit."`, not with the memo
+/// refusal.
+pub fn validate_update_schedule_request(
+    request: &workflowservice::UpdateScheduleRequest,
+) -> Result<(), Status> {
+    validate_schedule_request_id_length(&request.request_id)?;
+    let schedule = request.schedule.as_ref();
+    let start = start_workflow_action(schedule);
+    validate_start_workflow_args_for_schedule(start)?;
+    validate_schedule_spec_durations(schedule.and_then(|schedule| schedule.spec.as_ref()))?;
+    let Some(start) = start else {
+        return Err(Status::invalid_argument(
+            "Only StartWorkflow action is supported for schedules",
+        ));
+    };
+    let payload_size = request.memo.as_ref().map_or(0, prost::Message::encoded_len)
+        + start.input.as_ref().map_or(0, prost::Message::encoded_len);
+    if blob_exceeds_limit(payload_size, "UpdateSchedule") {
+        return Err(Status::invalid_argument(BLOB_SIZE_EXCEEDS_LIMIT));
+    }
+    // Workflow-backed schedules reject every memo update, an explicitly empty
+    // memo included (`service/frontend/workflow_handler.go:4691-4694
+    // @ v1.32.0`).
+    if request.memo.is_some() {
+        return Err(Status::failed_precondition(
+            "memo updates are not supported on workflow-backed schedules",
+        ));
+    }
+    Ok(())
+}
+
+/// PatchSchedule's checks, in v1.32.0's order: a patch is present, the request
+/// ID's length, the pause and unpause notes' lengths, then the size of the
+/// patch encoded as a payload against the blob size limit
+/// (`service/frontend/workflow_handler.go:4779-4834 @ v1.32.0`). v1.32.0 stamps
+/// a trigger without a scheduled time with `now` before it measures the
+/// patch, so the size counts that timestamp too.
+pub fn validate_patch_schedule_request(
+    request: &workflowservice::PatchScheduleRequest,
+    now: OffsetDateTime,
+) -> Result<(), Status> {
+    let Some(patch) = request.patch.as_ref() else {
+        return Err(Status::invalid_argument("Patch is not set on request."));
+    };
+    validate_schedule_request_id_length(&request.request_id)?;
+    if patch.pause.len() > SCHEDULE_NOTES_SIZE_LIMIT
+        || patch.unpause.len() > SCHEDULE_NOTES_SIZE_LIMIT
+    {
+        return Err(Status::invalid_argument("Schedule notes exceeds limit."));
+    }
+    let mut measured = patch.clone();
+    if let Some(trigger) = measured.trigger_immediately.as_mut() {
+        trigger
+            .scheduled_time
+            .get_or_insert_with(|| to_proto_timestamp(now));
+    }
+    let encoded = common::Payloads {
+        payloads: vec![common::Payload {
+            metadata: [
+                ("encoding".to_owned(), b"binary/protobuf".to_vec()),
+                (
+                    "messageType".to_owned(),
+                    SCHEDULE_PATCH_MESSAGE_TYPE.as_bytes().to_vec(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            data: prost::Message::encode_to_vec(&measured),
+            ..Default::default()
+        }],
+    };
+    if blob_exceeds_limit(prost::Message::encoded_len(&encoded), "PatchSchedule") {
+        return Err(Status::invalid_argument(BLOB_SIZE_EXCEEDS_LIMIT));
+    }
+    Ok(())
+}
 
 pub fn create_schedule_request_to_edge(
     request: workflowservice::CreateScheduleRequest,
@@ -151,13 +444,47 @@ pub fn patch_schedule_request_to_edge(
 pub fn describe_schedule_response_to_proto(
     entry: &domain::ScheduleEntry,
 ) -> workflowservice::DescribeScheduleResponse {
+    let mut info = schedule_info_to_proto(&entry.info);
+    info.state_size_bytes = schedule_state_size_bytes(entry);
     workflowservice::DescribeScheduleResponse {
         schedule: Some(schedule_to_proto(entry)),
-        info: Some(schedule_info_to_proto(&entry.info)),
+        info: Some(info),
         memo: Some(memo_from_domain(&entry.memo)),
         search_attributes: Some(search_attributes_from_domain(&entry.search_attributes)),
         conflict_token: entry.conflict_token.clone(),
     }
+}
+
+/// The approximate size of a schedule's stored state, which describe reports
+/// as `info.state_size_bytes`.
+///
+/// v1.32.0's CHASM scheduler reports the execution's approximate state size
+/// (`chasm/lib/scheduler/scheduler.go:745 @ v1.32.0`). Tokeira's schedule
+/// record is the `ScheduleEntry`, so its approximation is the encoded size of
+/// that record in its wire form: the schedule, its info, memo, search
+/// attributes, conflict token and carried completion payloads. Future action
+/// times are left out because describe computes them from the current time
+/// rather than storing them; with them out, the same stored state always
+/// reports the same size. A schedule always has a spec, an action and
+/// policies to encode, so the size is positive.
+pub fn schedule_state_size_bytes(entry: &domain::ScheduleEntry) -> i64 {
+    let mut info = schedule_info_to_proto(&entry.info);
+    info.future_action_times.clear();
+    let record = workflowservice::DescribeScheduleResponse {
+        schedule: Some(schedule_to_proto(entry)),
+        info: Some(info),
+        memo: Some(memo_from_domain(&entry.memo)),
+        search_attributes: Some(search_attributes_from_domain(&entry.search_attributes)),
+        conflict_token: entry.conflict_token.clone(),
+    };
+    let carried = entry.last_completion_result.as_ref().map_or(0, |result| {
+        prost::Message::encoded_len(&payloads_from_domain(result))
+    }) + entry.continued_failure.as_ref().map_or(0, |failure| {
+        prost::Message::encoded_len(&payload_from_domain(failure))
+    });
+    i64::try_from(prost::Message::encoded_len(&record) + carried)
+        .unwrap_or(i64::MAX)
+        .max(1)
 }
 
 pub fn list_schedules_response_to_proto(
@@ -179,9 +506,11 @@ pub fn list_schedules_response_to_proto(
                     }),
                     notes: entry.state.notes.clone(),
                     paused: entry.state.paused,
-                    recent_actions: entry
+                    recent_actions: entry.info.recent_actions[entry
                         .info
                         .recent_actions
+                        .len()
+                        .saturating_sub(SCHEDULE_LIST_ACTION_COUNT)..]
                         .iter()
                         .map(schedule_action_result_to_proto)
                         .collect(),
@@ -189,6 +518,7 @@ pub fn list_schedules_response_to_proto(
                         .info
                         .future_action_times
                         .iter()
+                        .take(SCHEDULE_LIST_ACTION_COUNT)
                         .copied()
                         .map(to_proto_timestamp)
                         .collect(),
@@ -466,8 +796,9 @@ pub fn schedule_policies_to_domain(
 ) -> domain::SchedulePolicies {
     domain::SchedulePolicies {
         overlap_policy: overlap_policy_to_domain(policies.overlap_policy),
-        catchup_window: proto_duration_to_time(policies.catchup_window.as_ref())
-            .unwrap_or(Duration::days(365)),
+        catchup_window: domain::resolve_catchup_window(proto_duration_to_time(
+            policies.catchup_window.as_ref(),
+        )),
         pause_on_failure: policies.pause_on_failure,
         keep_original_workflow_id: policies.keep_original_workflow_id,
     }
@@ -528,7 +859,7 @@ pub fn schedule_info_to_proto(info: &domain::ScheduleInfo) -> proto_schedule::Sc
             .map(to_proto_timestamp)
             .collect(),
         create_time: Some(to_proto_timestamp(info.create_time)),
-        update_time: Some(to_proto_timestamp(info.update_time)),
+        update_time: info.update_time.map(to_proto_timestamp),
         invalid_schedule_error: String::new(),
     };
     info
@@ -687,10 +1018,13 @@ fn interval_to_proto(interval: &domain::IntervalSpec) -> proto_schedule::Interva
 pub fn compile_calendar_spec(
     calendar: proto_schedule::CalendarSpec,
 ) -> Result<domain::StructuredCalendarSpec, Status> {
+    // An empty second, minute or hour means 0, but `*` and a stepped start
+    // span the field's whole range (`service/worker/scheduler/calendar.go:226-228
+    // @ v1.32.0`): `minute: "*"` fires every minute, not only at minute 0.
     Ok(domain::StructuredCalendarSpec {
-        second: parse_calendar_field(&calendar.second, 0, 0, true)?,
-        minute: parse_calendar_field(&calendar.minute, 0, 0, true)?,
-        hour: parse_calendar_field(&calendar.hour, 0, 0, true)?,
+        second: parse_calendar_field(&calendar.second, 0, 59, true)?,
+        minute: parse_calendar_field(&calendar.minute, 0, 59, true)?,
+        hour: parse_calendar_field(&calendar.hour, 0, 23, true)?,
         day_of_month: parse_calendar_field(&calendar.day_of_month, 1, 31, false)?,
         month: parse_calendar_field(&calendar.month, 1, 12, false)?,
         year: parse_calendar_field(&calendar.year, 1970, 9999, false)?,
@@ -863,6 +1197,52 @@ fn retry_policy_from_domain(value: &RetryPolicy) -> common::RetryPolicy {
 mod tests {
     use super::*;
     use tokeira_proto::taskqueue;
+
+    #[test]
+    fn describe_reports_an_update_time_only_after_an_update() {
+        let created = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(5);
+        let mut info = domain::ScheduleInfo::new(created);
+        let proto = schedule_info_to_proto(&info);
+        assert_eq!(proto.create_time, Some(to_proto_timestamp(created)));
+        assert_eq!(proto.update_time, None);
+
+        let updated = created + time::Duration::seconds(10);
+        info.update_time = Some(updated);
+        assert_eq!(
+            schedule_info_to_proto(&info).update_time,
+            Some(to_proto_timestamp(updated))
+        );
+    }
+
+    #[test]
+    fn a_wildcard_time_field_spans_its_whole_range() {
+        let spans = |ranges: &[domain::Range]| {
+            ranges
+                .iter()
+                .map(|range| (range.start, range.end, range.step))
+                .collect::<Vec<_>>()
+        };
+        let compiled = compile_calendar_spec(proto_schedule::CalendarSpec {
+            second: "7".to_string(),
+            minute: "*".to_string(),
+            hour: "*/6".to_string(),
+            ..Default::default()
+        })
+        .expect("valid calendar");
+        assert_eq!(spans(&compiled.second), [(7, 7, 1)]);
+        assert_eq!(spans(&compiled.minute), [(0, 59, 1)]);
+        assert_eq!(spans(&compiled.hour), [(0, 23, 6)]);
+
+        let defaults = compile_calendar_spec(proto_schedule::CalendarSpec {
+            second: "*".to_string(),
+            ..Default::default()
+        })
+        .expect("valid calendar");
+        assert_eq!(spans(&defaults.second), [(0, 59, 1)]);
+        assert_eq!(spans(&defaults.minute), [(0, 0, 1)]);
+        assert_eq!(spans(&defaults.hour), [(0, 0, 1)]);
+        assert_eq!(spans(&defaults.day_of_month), [(1, 31, 1)]);
+    }
 
     fn minimal_action() -> proto_schedule::ScheduleAction {
         proto_schedule::ScheduleAction {
@@ -1056,5 +1436,560 @@ mod tests {
             }]
         );
         assert!(calendar.comment.is_empty());
+    }
+
+    fn start_of(
+        action: &mut proto_schedule::ScheduleAction,
+    ) -> &mut workflow::NewWorkflowExecutionInfo {
+        let Some(schedule_action::Action::StartWorkflow(start)) = &mut action.action else {
+            panic!("the minimal action starts a workflow");
+        };
+        start
+    }
+
+    fn create_request(schedule_id: &str) -> workflowservice::CreateScheduleRequest {
+        workflowservice::CreateScheduleRequest {
+            namespace: "default".to_string(),
+            schedule_id: schedule_id.to_string(),
+            schedule: Some(minimal_schedule()),
+            request_id: "request".to_string(),
+            ..Default::default()
+        }
+    }
+
+    // Describe reports the catchup window in force: unset, zero or negative
+    // windows take 365 days and short ones rise to 10 s
+    // (`chasm/lib/scheduler/spec_processor.go:242-249`;
+    // `tests/schedule_test.go:454-503 @ v1.32.0`).
+    #[test]
+    fn describe_reports_the_resolved_catchup_window() {
+        let year = ProtoDuration {
+            seconds: 365 * 24 * 60 * 60,
+            nanos: 0,
+        };
+        let seconds = |seconds| ProtoDuration { seconds, nanos: 0 };
+        for (requested, expected) in [
+            (None, year),
+            (Some(seconds(0)), year),
+            (Some(seconds(-1)), year),
+            (Some(seconds(1)), seconds(10)),
+            (Some(seconds(30)), seconds(30)),
+        ] {
+            let mut request = create_request("catchup");
+            if let Some(window) = requested {
+                request.schedule.as_mut().expect("schedule").policies =
+                    Some(proto_schedule::SchedulePolicies {
+                        catchup_window: Some(window),
+                        ..Default::default()
+                    });
+            }
+            let (_, _, entry, _) = create_schedule_request_to_edge(
+                request,
+                tokeira_types::DEFAULT_NAMESPACE_ID,
+                OffsetDateTime::UNIX_EPOCH,
+            )
+            .expect("valid schedule");
+            let described = describe_schedule_response_to_proto(&entry);
+            assert_eq!(
+                described
+                    .schedule
+                    .and_then(|schedule| schedule.policies)
+                    .and_then(|policies| policies.catchup_window),
+                Some(expected),
+                "{requested:?}"
+            );
+        }
+    }
+
+    // Describe reports a positive state size that depends only on the stored
+    // schedule, not on the future action times computed for the response
+    // (`chasm/lib/scheduler/scheduler.go:745`;
+    // `tests/schedule_test.go:2861-2903 @ v1.32.0`).
+    #[test]
+    fn describe_reports_a_positive_deterministic_state_size() {
+        let (_, _, mut entry, _) = create_schedule_request_to_edge(
+            create_request("sized"),
+            tokeira_types::DEFAULT_NAMESPACE_ID,
+            OffsetDateTime::UNIX_EPOCH,
+        )
+        .expect("valid schedule");
+        let size = |entry: &domain::ScheduleEntry| {
+            describe_schedule_response_to_proto(entry)
+                .info
+                .expect("info")
+                .state_size_bytes
+        };
+        let base = size(&entry);
+        assert!(base > 0);
+        entry.info.future_action_times = vec![OffsetDateTime::UNIX_EPOCH + Duration::days(9)];
+        assert_eq!(size(&entry), base);
+        entry.state.notes = "a longer stored note".to_string();
+        assert!(size(&entry) > base);
+    }
+
+    fn update_request() -> workflowservice::UpdateScheduleRequest {
+        workflowservice::UpdateScheduleRequest {
+            namespace: "default".to_string(),
+            schedule_id: "s".to_string(),
+            schedule: Some(minimal_schedule()),
+            request_id: "request".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn invalid_interval() -> ProtoDuration {
+        ProtoDuration {
+            seconds: 1,
+            nanos: -1,
+        }
+    }
+
+    fn refusal(result: Result<(), Status>) -> (tonic::Code, String) {
+        let status = result.expect_err("the request is refused");
+        (status.code(), status.message().to_owned())
+    }
+
+    // `ValidateWorkflowID` on `WorkflowIDPrefix + ScheduleId` refuses a
+    // schedule ID whose scheduler workflow ID would pass 1000 bytes
+    // (`service/frontend/workflow_handler.go:3826-3832 @ v1.32.0`).
+    #[test]
+    fn create_refuses_a_schedule_id_whose_scheduler_workflow_id_is_too_long() {
+        validate_create_schedule_request(&create_request(&"s".repeat(977)))
+            .expect("a 1000-byte scheduler workflow ID is accepted");
+        assert_eq!(
+            refusal(validate_create_schedule_request(&create_request(
+                &"s".repeat(978)
+            ))),
+            (
+                tonic::Code::InvalidArgument,
+                "WorkflowId exceeds maximum allowed length (1001/1000)".to_owned()
+            )
+        );
+    }
+
+    // The start action's workflow ID is checked with a start time appended
+    // (`service/frontend/workflow_handler.go:3937-3939 @ v1.32.0`), on create
+    // and on update alike.
+    #[test]
+    fn the_start_action_workflow_id_is_checked_with_a_start_time_appended() {
+        for length in [979, 980] {
+            let mut create = create_request("s");
+            let mut update = update_request();
+            for schedule in [create.schedule.as_mut(), update.schedule.as_mut()] {
+                let action = schedule
+                    .and_then(|schedule| schedule.action.as_mut())
+                    .expect("an action");
+                start_of(action).workflow_id = "w".repeat(length);
+            }
+            let outcomes = [
+                validate_create_schedule_request(&create),
+                validate_update_schedule_request(&update),
+            ];
+            for outcome in outcomes {
+                if length == 979 {
+                    outcome.expect("a 1000-byte suffixed ID is accepted");
+                } else {
+                    assert_eq!(
+                        refusal(outcome),
+                        (
+                            tonic::Code::InvalidArgument,
+                            "WorkflowId exceeds maximum allowed length (1001/1000)".to_owned()
+                        )
+                    );
+                }
+            }
+        }
+    }
+
+    // An empty workflow ID passes: the appended start time makes the checked
+    // ID non-empty, so v1.32.0 refuses neither create nor update for it.
+    #[test]
+    fn an_empty_start_action_workflow_id_passes_the_check() {
+        let mut request = create_request("s");
+        let action = request
+            .schedule
+            .as_mut()
+            .and_then(|schedule| schedule.action.as_mut())
+            .expect("an action");
+        start_of(action).workflow_id.clear();
+        validate_create_schedule_request(&request).expect("accepted");
+    }
+
+    #[test]
+    fn the_start_action_checks_follow_the_workflow_id_in_v1_32_0_order() {
+        let cases: [(fn(&mut workflow::NewWorkflowExecutionInfo), &str); 6] = [
+            (
+                |start| start.workflow_type = None,
+                "WorkflowType is not set on request.",
+            ),
+            (
+                |start| {
+                    start.workflow_type = Some(common::WorkflowType {
+                        name: "t".repeat(1001),
+                    })
+                },
+                "WorkflowType length exceeds limit.",
+            ),
+            (|start| start.task_queue = None, "taskQueue is not set"),
+            (
+                |start| {
+                    start.workflow_run_timeout = Some(ProtoDuration {
+                        seconds: -1,
+                        nanos: 0,
+                    })
+                },
+                "An invalid WorkflowRunTimeoutSeconds is set on request. cause: negative duration",
+            ),
+            (
+                |start| start.cron_schedule = "* * * * *".to_owned(),
+                "Scheduled workflow must not contain CronSchedule",
+            ),
+            (
+                |start| {
+                    start.workflow_id_reuse_policy =
+                        enums::WorkflowIdReusePolicy::RejectDuplicate as i32
+                },
+                "Scheduled workflow must not contain WorkflowIDReusePolicy",
+            ),
+        ];
+        fn start_in(
+            request: &mut workflowservice::CreateScheduleRequest,
+        ) -> &mut workflow::NewWorkflowExecutionInfo {
+            start_of(
+                request
+                    .schedule
+                    .as_mut()
+                    .and_then(|schedule| schedule.action.as_mut())
+                    .expect("an action"),
+            )
+        }
+        for (fault, message) in cases {
+            let mut request = create_request("s");
+            fault(start_in(&mut request));
+            assert_eq!(
+                refusal(validate_create_schedule_request(&request)),
+                (tonic::Code::InvalidArgument, message.to_owned())
+            );
+            // The over-long workflow ID comes first.
+            start_in(&mut request).workflow_id = "w".repeat(980);
+            assert!(
+                refusal(validate_create_schedule_request(&request))
+                    .1
+                    .starts_with("WorkflowId exceeds")
+            );
+        }
+    }
+
+    #[test]
+    fn an_invalid_interval_or_phase_duration_is_refused_with_the_field_named() {
+        let mut request = create_request("s");
+        let spec = request
+            .schedule
+            .as_mut()
+            .and_then(|schedule| schedule.spec.as_mut())
+            .expect("a spec");
+        spec.interval[0].interval = Some(invalid_interval());
+        assert_eq!(
+            refusal(validate_create_schedule_request(&request)),
+            (
+                tonic::Code::InvalidArgument,
+                "Invalid schedule spec: interval is not a valid duration: proto: duration \
+                 (seconds:1 nanos:-1) has seconds and nanos with different signs"
+                    .to_owned()
+            )
+        );
+        let spec = request
+            .schedule
+            .as_mut()
+            .and_then(|schedule| schedule.spec.as_mut())
+            .expect("a spec");
+        spec.interval[0].interval = Some(ProtoDuration {
+            seconds: 60,
+            nanos: 0,
+        });
+        spec.interval[0].phase = Some(ProtoDuration {
+            seconds: 0,
+            nanos: 1_000_000_000,
+        });
+        assert_eq!(
+            refusal(validate_create_schedule_request(&request)),
+            (
+                tonic::Code::InvalidArgument,
+                "Invalid schedule spec: phase is not a valid duration: proto: duration \
+                 (nanos:1000000000) has out-of-range nanos"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn an_update_without_a_start_action_fails_the_size_check() {
+        let mut request = update_request();
+        request.schedule = None;
+        assert_eq!(
+            refusal(validate_update_schedule_request(&request)),
+            (
+                tonic::Code::InvalidArgument,
+                "Only StartWorkflow action is supported for schedules".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn a_patch_is_checked_in_v1_32_0_order() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let mut request = workflowservice::PatchScheduleRequest {
+            namespace: "default".to_owned(),
+            schedule_id: "s".to_owned(),
+            request_id: "r".repeat(1001),
+            ..Default::default()
+        };
+        assert_eq!(
+            refusal(validate_patch_schedule_request(&request, now)),
+            (
+                tonic::Code::InvalidArgument,
+                "Patch is not set on request.".to_owned()
+            )
+        );
+        request.patch = Some(proto_schedule::SchedulePatch {
+            pause: "n".repeat(1001),
+            ..Default::default()
+        });
+        assert_eq!(
+            refusal(validate_patch_schedule_request(&request, now)).1,
+            "RequestId length exceeds limit."
+        );
+        request.request_id = "r".repeat(1000);
+        assert_eq!(
+            refusal(validate_patch_schedule_request(&request, now)).1,
+            "Schedule notes exceeds limit."
+        );
+        request.patch = Some(proto_schedule::SchedulePatch {
+            pause: "n".repeat(1000),
+            ..Default::default()
+        });
+        validate_patch_schedule_request(&request, now).expect("accepted");
+        request.patch = Some(proto_schedule::SchedulePatch {
+            trigger_immediately: Some(proto_schedule::TriggerImmediatelyRequest::default()),
+            backfill_request: vec![
+                proto_schedule::BackfillRequest::default();
+                crate::grpc::payload_limits::blob_size_limit_error() / 2
+            ],
+            ..Default::default()
+        });
+        assert_eq!(
+            refusal(validate_patch_schedule_request(&request, now)).1,
+            "Blob data size exceeds limit."
+        );
+    }
+
+    fn action_result(second: i64) -> domain::ScheduleActionResult {
+        let at = OffsetDateTime::UNIX_EPOCH + Duration::seconds(second);
+        domain::ScheduleActionResult {
+            schedule_time: at,
+            actual_time: at,
+            start_workflow_result: None,
+            start_workflow_status: domain::WorkflowExecutionStatus::Running,
+        }
+    }
+
+    /// The faults an update can carry, in the order v1.32.0 checks them.
+    #[derive(Clone, Copy, Debug)]
+    struct UpdateFaults {
+        request_id_too_long: bool,
+        no_workflow_type: bool,
+        invalid_interval: bool,
+        over_blob_limit: bool,
+        memo: bool,
+    }
+
+    fn faulty_update(faults: UpdateFaults) -> workflowservice::UpdateScheduleRequest {
+        let mut request = update_request();
+        if faults.request_id_too_long {
+            request.request_id = "r".repeat(1001);
+        }
+        let schedule = request.schedule.as_mut().expect("a schedule");
+        if faults.invalid_interval {
+            schedule.spec.as_mut().expect("a spec").interval[0].interval = Some(invalid_interval());
+        }
+        let start = start_of(schedule.action.as_mut().expect("an action"));
+        if faults.no_workflow_type {
+            start.workflow_type = None;
+        }
+        if faults.over_blob_limit {
+            // The input and the memo count together; the input alone is over.
+            start.input = Some(common::Payloads {
+                payloads: vec![common::Payload {
+                    data: vec![0; crate::grpc::payload_limits::blob_size_limit_error()],
+                    ..Default::default()
+                }],
+            });
+        }
+        if faults.memo {
+            request.memo = Some(common::Memo::default());
+        }
+        request
+    }
+
+    fn first_update_refusal(faults: UpdateFaults) -> Option<(tonic::Code, &'static str)> {
+        let invalid = tonic::Code::InvalidArgument;
+        [
+            (
+                faults.request_id_too_long,
+                invalid,
+                "RequestId length exceeds limit.",
+            ),
+            (
+                faults.no_workflow_type,
+                invalid,
+                "WorkflowType is not set on request.",
+            ),
+            (
+                faults.invalid_interval,
+                invalid,
+                "Invalid schedule spec: interval",
+            ),
+            (
+                faults.over_blob_limit,
+                invalid,
+                "Blob data size exceeds limit.",
+            ),
+            (
+                faults.memo,
+                tonic::Code::FailedPrecondition,
+                "memo updates are not supported on workflow-backed schedules",
+            ),
+        ]
+        .into_iter()
+        .find(|(present, _, _)| *present)
+        .map(|(_, code, message)| (code, message))
+    }
+
+    /// The faults a create can carry, in the order v1.32.0 checks them.
+    #[derive(Clone, Copy, Debug)]
+    struct CreateFaults {
+        schedule_id_too_long: bool,
+        request_id: Option<bool>,
+        invalid_interval: bool,
+        workflow_id_too_long: bool,
+    }
+
+    proptest::proptest! {
+        // Feature: v132-lifecycle-fidelity, Property 16: schedule list caps and validation order
+        #[test]
+        fn prop_schedule_list_caps_and_validation_order(
+            recent in 0usize..13,
+            future in 0usize..13,
+            update in (
+                proptest::bool::ANY,
+                proptest::bool::ANY,
+                proptest::bool::ANY,
+                proptest::bool::ANY,
+                proptest::bool::ANY,
+            ),
+            create in (
+                proptest::bool::ANY,
+                proptest::option::of(proptest::bool::ANY),
+                proptest::bool::ANY,
+                proptest::bool::ANY,
+            ),
+        ) {
+            let (_, _, mut entry, _) = create_schedule_request_to_edge(
+                create_request("s"),
+                tokeira_types::DEFAULT_NAMESPACE_ID,
+                OffsetDateTime::UNIX_EPOCH,
+            )
+            .expect("valid schedule");
+            entry.info.recent_actions = (0..recent as i64).map(action_result).collect();
+            entry.info.future_action_times = (0..future as i64)
+                .map(|second| OffsetDateTime::UNIX_EPOCH + Duration::seconds(second))
+                .collect();
+            let response = list_schedules_response_to_proto(vec![entry], None);
+            let info = response.schedules[0].info.as_ref().expect("list info");
+            let kept_recent = recent.min(5);
+            proptest::prop_assert_eq!(
+                info.recent_actions
+                    .iter()
+                    .map(|action| action.schedule_time.as_ref().map(|time| time.seconds))
+                    .collect::<Vec<_>>(),
+                ((recent - kept_recent) as i64..recent as i64)
+                    .map(Some)
+                    .collect::<Vec<_>>()
+            );
+            proptest::prop_assert_eq!(
+                info.future_action_times
+                    .iter()
+                    .map(|time| time.seconds)
+                    .collect::<Vec<_>>(),
+                (0..future.min(5) as i64).collect::<Vec<_>>()
+            );
+
+            let faults = UpdateFaults {
+                request_id_too_long: update.0,
+                no_workflow_type: update.1,
+                invalid_interval: update.2,
+                over_blob_limit: update.3,
+                memo: update.4,
+            };
+            let outcome = validate_update_schedule_request(&faulty_update(faults));
+            match first_update_refusal(faults) {
+                None => proptest::prop_assert!(outcome.is_ok()),
+                Some((code, message)) => {
+                    let (actual_code, actual) = refusal(outcome);
+                    proptest::prop_assert_eq!(actual_code, code);
+                    proptest::prop_assert!(actual.starts_with(message), "{actual}");
+                }
+            }
+
+            // Create: the scheduler workflow ID, a set request ID, its length,
+            // the spec's durations, then the start action.
+            let faults = CreateFaults {
+                schedule_id_too_long: create.0,
+                request_id: create.1,
+                invalid_interval: create.2,
+                workflow_id_too_long: create.3,
+            };
+            let mut request = create_request(if faults.schedule_id_too_long {
+                "s".repeat(978)
+            } else {
+                "s".to_owned()
+            }.as_str());
+            match faults.request_id {
+                Some(true) => request.request_id.clear(),
+                Some(false) => request.request_id = "r".repeat(1001),
+                None => {}
+            }
+            let schedule = request.schedule.as_mut().expect("a schedule");
+            if faults.invalid_interval {
+                schedule.spec.as_mut().expect("a spec").interval[0].interval =
+                    Some(invalid_interval());
+            }
+            if faults.workflow_id_too_long {
+                start_of(schedule.action.as_mut().expect("an action")).workflow_id =
+                    "w".repeat(980);
+            }
+            let expected = if faults.schedule_id_too_long {
+                Some("WorkflowId exceeds maximum allowed length (1001/1000)")
+            } else if faults.request_id == Some(true) {
+                Some("RequestId is not set on request.")
+            } else if faults.request_id == Some(false) {
+                Some("RequestId length exceeds limit.")
+            } else if faults.invalid_interval {
+                Some("Invalid schedule spec: interval")
+            } else if faults.workflow_id_too_long {
+                Some("WorkflowId exceeds maximum allowed length (1001/1000)")
+            } else {
+                None
+            };
+            let outcome = validate_create_schedule_request(&request);
+            match expected {
+                None => proptest::prop_assert!(outcome.is_ok()),
+                Some(message) => {
+                    let (code, actual) = refusal(outcome);
+                    proptest::prop_assert_eq!(code, tonic::Code::InvalidArgument);
+                    proptest::prop_assert!(actual.starts_with(message), "{actual}");
+                }
+            }
+        }
     }
 }

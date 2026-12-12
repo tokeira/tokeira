@@ -679,7 +679,16 @@ like `1.32.0`.
    (`workflow.go:900-921`; `tests/schedule_test.go:4510-4512`).
 4. WHEN a backfill range is given, THE first matching time SHALL be inclusive of the
    range start (`workflow.go:481-484`).
-5. WHEN buffered Manual_Actions are released, THE same bypass rules SHALL apply.
+5. WHEN buffered Manual_Actions are released, THE same bypass rules SHALL apply. A
+   buffered action that is not a Manual_Action and is released while the schedule is
+   paused or out of actions SHALL be dropped, not started
+   (`processBuffer`, `workflow.go:1388-1414`). For example, a backfill buffered behind a
+   running workflow on a paused schedule starts when that workflow completes.
+6. WHEN a buffered action that is not a Manual_Action is released, THE catchup window
+   SHALL NOT be measured again: an action is measured only when the spec produces it
+   (`processTimeRange`, `processBuffer`, `workflow.go:727, 1376-1414 @ v1.32.0`). For
+   example, an action buffered behind a run that outlasts the catchup window still
+   starts when that run closes, and `missed_catchup_window` does not grow.
 
 ### Requirement 13: Schedule request validation and list caps
 
@@ -693,18 +702,67 @@ shaped as `1.32.0` does.
    `tests/schedule_test.go:1810-1812`).
 2. WHEN `UpdateSchedule` or `PatchSchedule` carries a `request_id` longer than 1000
    bytes, THE request SHALL fail `INVALID_ARGUMENT` `"RequestId length exceeds limit."`
-   before any other validation (`workflow_handler.go:4643-4645`, `errors.go:31`;
+   before any other check of the request; `PatchSchedule` first refuses a request
+   with no patch, `INVALID_ARGUMENT` `"Patch is not set on request."`
+   (`workflow_handler.go:4643-4645, 4787-4797`, `errors.go:31, 48`;
    `tests/schedule_test.go:4670-4676`).
-3. WHEN `CreateSchedule` carries an empty `request_id`, THE request SHALL fail as
-   `1.32.0` does (`:3835-3837`).
+3. WHEN `CreateSchedule` carries an empty `request_id`, THE request SHALL fail
+   `INVALID_ARGUMENT` `"RequestId is not set on request."`, and a `request_id` longer
+   than 1000 bytes SHALL fail `"RequestId length exceeds limit."`
+   (`workflow_handler.go:3834-3840`, `errors.go:19, 31`).
 4. WHEN an `UpdateSchedule` memo plus action input exceeds `limit.blobSize.error`,
    THE request SHALL fail `INVALID_ARGUMENT` before the memo-update rejection
    (`:4677-4682, 6880-6905`; `tests/schedule_test.go:4750-4766`).
 5. WHEN a schedule spec interval or phase is not a valid protobuf duration, THE
    request SHALL fail `INVALID_ARGUMENT`
    `"Invalid schedule spec: interval is not a valid duration: …"` or
-   `"… phase is not a valid duration: …"` (`:6907-6934`).
-
+   `"… phase is not a valid duration: …"` (`:6907-6934`). The text after the colon is
+   Go's protobuf runtime's: `proto: duration (<fields>) <fault>`, where the fault is
+   `exceeds -10000 years`, `exceeds +10000 years`, `has out-of-range nanos` or
+   `has seconds and nanos with different signs`
+   (`types/known/durationpb/duration.pb.go:200-244` of google.golang.org/protobuf
+   v1.36.11). Go spaces the rendered fields differently between builds; Tokeira
+   separates them with one space. For example, an interval of 1 s and -1 ns fails
+   `"Invalid schedule spec: interval is not a valid duration: proto: duration
+   (seconds:1 nanos:-1) has seconds and nanos with different signs"`.
+6. WHEN `CreateSchedule`'s scheduler workflow ID, `temporal-sys-scheduler:` followed by
+   the `schedule_id`, is longer than 1000 bytes, THE request SHALL fail
+   `INVALID_ARGUMENT` `"WorkflowId exceeds maximum allowed length (<length>/1000)"`,
+   with the scheduler workflow ID's length. `1.32.0` makes this check for both
+   schedulers, so that a schedule can move back to the workflow-backed scheduler
+   within the limit (`workflow_handler.go:3826-3832`;
+   `service/worker/scheduler/workflow.go:73`;
+   `chasm/lib/workflow/validator.go:51-61 @ v1.32.0`). For example, a 977-byte
+   `schedule_id` is accepted and a 978-byte one fails
+   `"WorkflowId exceeds maximum allowed length (1001/1000)"`.
+7. WHEN `CreateSchedule` or `UpdateSchedule` carries a start-workflow action, THE
+   request SHALL check the action in this order, each failing `INVALID_ARGUMENT`:
+   the action's `workflow_id` followed by `-2009-11-10T23:00:00Z` within 1000 bytes
+   (`"WorkflowId exceeds maximum allowed length (<length>/1000)"`); a workflow type
+   (`"WorkflowType is not set on request."`) of at most 1000 bytes
+   (`"WorkflowType length exceeds limit."`); the task queue, as a start checks it; the
+   three timeouts, as a start checks them; no cron schedule
+   (`"Scheduled workflow must not contain CronSchedule"`); and no ID reuse policy but
+   `ALLOW_DUPLICATE` (`"Scheduled workflow must not contain WorkflowIDReusePolicy"`)
+   (`validateStartWorkflowArgsForSchedule`, `workflow_handler.go:3928-3984`;
+   `service/worker/scheduler/workflow.go:77 @ v1.32.0`). An empty `workflow_id` passes
+   this check. For example, a 979-byte `workflow_id` is accepted and a 980-byte one
+   fails `"WorkflowId exceeds maximum allowed length (1001/1000)"`, before a missing
+   workflow type is reported.
+8. THE schedule requests SHALL make their checks in `1.32.0`'s order, after the
+   namespace resolves. `CreateSchedule`: the scheduler workflow ID, the `request_id`,
+   the spec's durations, then the start action (`workflow_handler.go:3812-3863`).
+   `UpdateSchedule`: the `request_id`, the start action, the spec's durations, the size
+   of the memo and the action's input together against `limit.blobSize.error`, then the
+   memo rejection; an update without a start action fails the size check with
+   `INVALID_ARGUMENT` `"Only StartWorkflow action is supported for schedules"`
+   (`:4629-4697, 6880-6892`). `PatchSchedule`: the patch, the `request_id`, the pause
+   and unpause notes at most 1000 bytes each (`"Schedule notes exceeds limit."`), then
+   the patch's size, encoded as one `binary/protobuf` payload and measured with a
+   trigger's missing scheduled time set to now, against `limit.blobSize.error`
+   (`:4779-4834`; `common/constants.go:50`; `common/sdk/converter.go:11-17`). For
+   example, an update carrying a 1001-byte `request_id` and an over-limit memo fails
+   `"RequestId length exceeds limit."`.
 ### Requirement 14: Schedule-id filter and schedule search attributes
 
 **User Story:** As an operator, I want `ListSchedules` and `CountSchedules` to accept
@@ -722,6 +780,30 @@ the `ScheduleId` operators and schedule search attributes `1.32.0` accepts.
    1012`; `tests/schedule_test.go:5157-5236, 5460-5525`).
 3. IF a query uses an unsupported field or operator, THEN THE request SHALL fail
    `INVALID_ARGUMENT` as today.
+4. IF a schedule query names a reserved field, THEN `ListSchedules` and
+   `CountSchedules` SHALL fail `INVALID_ARGUMENT`
+   `invalid query filter for schedules: cannot filter on "<name>"`. A reserved field is
+   a system or predefined search attribute or any name starting `Temporal`, except
+   `TemporalSchedulePaused` (`service/worker/scheduler/query.go:70-110`,
+   `common/searchattribute/sadefs/constants.go:186-193, 299-311 @ v1.32.0`). For
+   example, `ExecutionDuration > '1s'` and `TemporalScheduleId = 'nightly'` are both
+   refused, and `TemporalSchedulePaused = true` is accepted
+   (`tests/schedule_test.go:1135-1140`). A malformed predicate anywhere in the query is
+   refused as unsupported first, as v1.32.0 resolves every name before it checks any.
+5. IF a schedule query names a field that resolves to no search attribute, THEN
+   `ListSchedules` and `CountSchedules` SHALL fail `INVALID_ARGUMENT`
+   `invalid query: invalid search attribute: <name>`, before any name is checked for
+   reservation. A name resolves when it is a system or predefined search attribute, a
+   custom search attribute the namespace registers, `ScheduleId` or
+   `TemporalScheduleId`, or one of these once the `Temporal` prefix is added or removed
+   (`common/persistence/visibility/store/query/resolve.go:13-85`,
+   `common/persistence/visibility/store/query/errors.go:22, 34-36 @ v1.32.0`). For
+   example, `Foo = 'x'` with no custom attribute `Foo`, `paused = true`, `notes = 'x'`
+   and `NamespaceId = 'ns'` are refused as unknown;
+   `ExecutionDuration > '1s' AND Foo = 'x'` is refused for `Foo`; and
+   `CustomKeywordField = 'x'` is accepted once the namespace registers
+   `CustomKeywordField`. A deployment without a search-attribute registry refuses no
+   name as unknown.
 
 ### Requirement 15: Schedule describe fidelity
 
@@ -735,10 +817,14 @@ state size described as `1.32.0` describes them.
    pause it (`scheduler/workflow.go:923-928 @ v1.32.0`;
    `tests/schedule_test.go:314-402`).
 2. WHEN the schedule pauses for a failure, THE note SHALL be
-   `"paused due to workflow failure: <workflow_id>: <message>"` (`workflow.go:923-928`);
-   the CHASM-mode note `"paused, workflow <status>: <workflow_id>"`
-   (`scheduler.go:669-678`) SHALL be recorded as a mode difference and verified
-   against the CHASM leaves before the text is fixed.
+   `"paused due to workflow failure: <workflow_id>: <message>"`, and for a timeout
+   `"paused due to workflow timeout: <workflow_id>"` (`workflow.go:923-938`). The
+   CHASM scheduler writes `"paused, workflow failed: <workflow_id>"` or
+   `"paused, workflow timedout: <workflow_id>"` (`scheduler.go:606-614, 667-676`); its
+   leaves assert only the pause, never the note (`tests/schedule_test.go:314-402`), so
+   Tokeira writes the workflow-backed scheduler's note. For example, run `wf-1` failing
+   with the message `boom` pauses the schedule with the note
+   `"paused due to workflow failure: wf-1: boom"`.
 3. WHEN a schedule is described, THE `policies.catchup_window` SHALL be the resolved
    Catchup_Window (`spec_processor.go:243-249`; `tests/schedule_test.go:454-503`).
 4. WHEN a schedule is described, THE `info.state_size_bytes` SHALL be a positive
@@ -753,6 +839,41 @@ state size described as `1.32.0` describes them.
    schedule drains as continued-as-new runs complete, and that completing a reset run
    completes the original action (`tests/schedule_test.go:443, 1549-1672, 2536, 2566,
    2605-2612, 2733, 2778-2785`).
+6. WHEN a schedule is described, THE `info.running_workflows` SHALL list only the
+   tracked workflows whose latest run is still running and belongs to the chain the
+   schedule started; a workflow that is not found is left out and one that cannot be
+   read is kept (`service/frontend/workflow_handler.go:4516-4533 @ v1.32.0`). For
+   example, describing a schedule right after its last backfilled run completes lists
+   no running workflow, though the scheduler records the completion on its next tick
+   (`tests/schedule_test.go:4508-4514`).
+7. WHEN a calendar's `second`, `minute` or `hour` is `*` or a stepped range such as
+   `*/6`, THE calendar SHALL span the field's whole range (0–59, 0–59, 0–23); an empty
+   field means 0 (`service/worker/scheduler/calendar.go:226-228 @ v1.32.0`). For
+   example, `{second: "7", minute: "*", hour: "*"}` fires at second 7 of every minute.
+8. WHEN a schedule has been idle for 7 days since its last event, THE schedule SHALL be
+   removed: describe answers `NOT_FOUND` `schedule not found`, list and count leave it
+   out, and its ID is free for a new schedule. A schedule is idle unless it is paused,
+   or it may still take a scheduled action (it is not out of remaining actions) and its
+   spec has a time still to come. Its last event is the latest of its newest recent
+   action's actual time, its create time and its update time; an update moves it, a
+   trigger or a backfill moves it through the action it takes, and a pause or unpause
+   on its own does not. A buffered action or a running workflow does not keep it, and
+   a running workflow keeps running. The retention is a constant of 7 days. The
+   expiration is derived from the stored create time, update time and recent actions,
+   and is never stored itself
+   (`getRetentionExpiration`, `getLastEvent`,
+   `service/worker/scheduler/workflow.go:148, 203, 371-374, 806-809, 1027, 1679-1704`;
+   `service/frontend/workflow_handler.go:3692-3693, 4465-4472`;
+   `service/worker/scheduler/fx.go:32-36 @ v1.32.0`). For example, a schedule whose
+   only calendar date, 10:00 on 1 May, has passed and fired is described until 09:59:59
+   on 8 May and answers `NOT_FOUND` `schedule not found` from 10:00 on 8 May.
+9. WHEN a schedule is described, THE `info.update_time` SHALL be the time its last
+   update was applied, and SHALL be absent for a schedule never updated. Only an
+   update sets it; an action, a trigger, a backfill, a pause and an unpause leave it
+   alone (`processUpdate`, `service/worker/scheduler/workflow.go:276-278, 1027
+   @ v1.32.0`). For example, a schedule created at 09:00 and triggered at 09:05
+   describes with `create_time` 09:00 and no `update_time`; updated at 09:10 and
+   triggered again at 09:15, it describes with `update_time` 09:10.
 
 ### Requirement 16: Reset linkage and chain reapply
 

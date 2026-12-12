@@ -197,39 +197,142 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - _Requirements: 10.1–10.4_
 
 - [ ] 3. Phase C — schedules
-  - [ ] 3.1 Manual actions and paused reconciliation
+  - [x] 3.1 Manual actions and paused reconciliation
     - `manual` flag through due and buffered actions; gates and decrement bypassed;
       reconcile every schedule; inclusive backfill start.
+    - DONE 2026-12-12. `BufferedAction::manual`, an `ActionOrigin` argument to
+      `handle_due_action` and a `manual` argument to `trigger_schedule_action`; the edge buffers triggers
+      and backfills as manual. `a_paused_schedule_releases_only_manual_buffered_actions`,
+      `a_buffered_manual_action_keeps_its_flag` and
+      `a_backfill_range_includes_its_start` pin the release and the inclusive start.
     - _Requirements: 12.1, 12.2, 12.3, 12.4, 12.5_
-  - [ ] 3.2 Property test: Property 15 — manual schedule actions bypass gates
+  - [x] 3.2 Property test: Property 15 — manual schedule actions bypass gates
     - Tag: `… Property 15: manual schedule actions bypass gates`
+    - DONE 2026-12-12. `prop_manual_schedule_actions_bypass_gates` in
+      `crates/tokeira-runtime/src/schedule.rs`, 32 cases over pause, limit, catchup
+      window, age and action count, with reconciliation on the paused schedule.
     - _Requirements: 12.1–12.5_
-  - [ ] 3.3 Validation order and list caps
+  - [x] 3.3 Validation order and list caps
     - Request-id length first; create requires a request id; payload size before the
       memo rejection using the `limit.blobSize.*` consult sites (verified `Wired`,
       task 5.3); duration validation with exact messages; list caps of 5.
-    - _Requirements: 13.1, 13.2, 13.3, 13.4, 13.5_
-  - [ ] 3.4 Property test: Property 16 — schedule list caps and validation order
+    - DONE 2026-12-12. `validate_update_schedule_request` and
+      `validate_patch_schedule_request` in `crates/tokeira-edge/src/translate/schedule.rs`;
+      `list_schedules_response_to_proto` caps both lists.
+      `an_invalid_interval_or_phase_duration_is_refused_with_the_field_named`,
+      `an_update_without_a_start_action_fails_the_size_check` and
+      `a_patch_is_checked_in_v1_32_0_order` pin the texts.
+    - _Requirements: 13.1, 13.2, 13.3, 13.4, 13.5, 13.8_
+  - [x] 3.4 Property test: Property 16 — schedule list caps and validation order
     - Tag: `… Property 16: schedule list caps and validation order`
-    - _Requirements: 13.1–13.5_
-  - [ ] 3.5 Schedule-id operators and schedule search attributes in the filter
+    - DONE 2026-12-12. `prop_schedule_list_caps_and_validation_order` in
+      `crates/tokeira-edge/src/translate/schedule.rs`, over list lengths and every
+      combination of update and create faults.
+    - _Requirements: 13.1–13.8_
+  - [x] 3.5 Schedule-id operators and schedule search attributes in the filter
+    - DONE 2026-12-12. `compile_schedule_filter` and `ScheduleFilterTarget` in
+      `crates/tokeira-projection/src/filter.rs`; `ScheduleStore::list` and
+      `count_schedules` in `crates/tokeira-runtime/src/schedule.rs` fill the live
+      values. `schedule_filter_reads_live_schedule_attributes_and_refuses_unknown_operators`,
+      `schedule_attributes_filter_on_live_values` and
+      `or_binds_looser_than_and_in_a_schedule_query` pin the operators, the live
+      values and the refusals.
     - _Requirements: 14.1, 14.2, 14.3_
-  - [ ] 3.6 Property test: Property 17 — schedule-id filter algebra
+  - [x] 3.6 Property test: Property 17 — schedule-id filter algebra
     - Tag: `… Property 17: schedule-id filter algebra`
+    - DONE 2026-12-12. `prop_schedule_id_filter_algebra` in
+      `crates/tokeira-runtime/src/schedule.rs`, over schedule-ID sets and nested
+      `AND`/`OR` queries of the eight operators, through list and count.
     - _Requirements: 14.1–14.3_
-  - [ ] 3.7 Describe fidelity
+  - [x] 3.7 Describe fidelity
     - Pause-on-failure on `FAILED`/`TIMED_OUT` with the V1 note (verify the CHASM
       note against the CHASM leaves); resolved catchup window; `state_size_bytes`;
       successor tracking for continue-as-new and reset runs.
-    - _Requirements: 15.1, 15.2, 15.3, 15.4, 15.5_
-  - [ ] 3.8 Property test: Property 18 — schedule describe resolution
+    - DONE 2026-12-12. `pause_on_failure_note`, `load_chain_latest_run` and
+      `resolve_catchup_window` in `crates/tokeira-runtime/src/schedule.rs`;
+      `schedule_state_size_bytes` in `crates/tokeira-edge/src/translate/schedule.rs`.
+      The CHASM leaves assert only the pause, so the V1 note stands. A released
+      buffered action is no longer measured against the catchup window
+      (Requirement 12.6).
+      `a_continued_as_new_chain_is_tracked_to_its_last_run`,
+      `a_terminated_run_does_not_pause_the_schedule`,
+      `a_run_that_cannot_be_loaded_leaves_without_pausing`,
+      `a_released_buffered_action_is_not_measured_against_the_catchup_window`,
+      `describe_reports_the_resolved_catchup_window` and
+      `describe_reports_a_positive_deterministic_state_size` pin them. No test drives a
+      reset run; it follows by the same chain check.
+    - _Requirements: 12.6, 15.1, 15.2, 15.3, 15.4, 15.5_
+  - [x] 3.8 Property test: Property 18 — schedule describe resolution
     - Tag: `… Property 18: schedule describe resolution`
+    - DONE 2026-12-12. `prop_schedule_describe_resolution` in
+      `crates/tokeira-runtime/src/schedule.rs` covers the window and the pause rule;
+      `describe_reports_a_positive_deterministic_state_size` covers the state size.
     - _Requirements: 15.1, 15.3, 15.4_
-  - [ ] 3.9 Checkpoint: bar green; `TestScheduleV1`, `TestScheduleCHASM`,
+  - [x] 3.10 The schedule workflow-ID checks
+    - Create checks `temporal-sys-scheduler:` plus the schedule ID; create and update
+      check the start action's workflow ID with `-2009-11-10T23:00:00Z` appended, then
+      its type, task queue, timeouts, cron schedule and ID reuse policy.
+    - DONE 2026-12-12. `validate_create_schedule_request` and the start-action checks
+      in `crates/tokeira-edge/src/translate/schedule.rs`;
+      `create_refuses_a_schedule_id_whose_scheduler_workflow_id_is_too_long`,
+      `the_start_action_workflow_id_is_checked_with_a_start_time_appended`,
+      `an_empty_start_action_workflow_id_passes_the_check` and
+      `the_start_action_checks_follow_the_workflow_id_in_v1_32_0_order` pin the
+      limits, the texts and the order.
+    - _Requirements: 13.6, 13.7, 13.8_
+  - [x] 3.11 Reserved names, live running workflows and wildcard calendar fields
+    - DONE 2026-12-12. `compile_schedule_filter` in
+      `crates/tokeira-projection/src/filter.rs` refuses reserved names and
+      `ScheduleCountError::InvalidQuery` carries the text to the edge;
+      `schedule_filter_refuses_reserved_names_as_v1_32_0_does` pins the names, the
+      text and the malformed-first order. `schedule_running_workflows` in
+      `crates/tokeira-edge/src/workflow_service.rs` filters describe's running
+      workflows live; `describe_drops_a_scheduled_run_once_its_chain_has_closed`
+      pins the rule. `compile_calendar_spec` in
+      `crates/tokeira-edge/src/translate/schedule.rs` spans `*` over the whole field;
+      `a_wildcard_time_field_spans_its_whole_range` pins it. `check_schedule_query`
+      in `crates/tokeira-edge/src/workflow_service.rs` refuses a name the
+      namespace's registry does not resolve, before the reserved check, for list and
+      count alike; `namespace`, `notes`, `paused` and `schedule_id` are read as
+      search attributes, so they meet the same refusal. `schedule_query_names_resolve_before_reservation_as_v1_32_0_does`
+      pins the text, the dropped spellings, a registered custom attribute and the
+      order against reserved names and malformed predicates.
+    - _Requirements: 14.4, 14.5, 15.6, 15.7_
+  - [x] 3.12 Remove a schedule after its idle retention
+    - DONE 2026-12-12. `ScheduleStore::remove_expired`, `schedule_last_event` and
+      `SCHEDULE_RETENTION` in `crates/tokeira-runtime/src/schedule.rs`, called by
+      `evaluate_all_schedules` after each tick's actions.
+      `an_exhausted_schedule_expires_seven_days_after_its_last_action`,
+      `used_up_limited_actions_expire_seven_days_after_the_last_action`,
+      `a_schedule_that_can_still_fire_or_is_paused_never_expires`,
+      `an_update_before_the_expiration_moves_it`,
+      `a_backfilled_action_is_a_fresh_last_event`,
+      `a_passed_calendar_date_expires_seven_days_later`,
+      `a_calendar_without_a_year_bound_is_not_proven_exhausted` and
+      `the_engine_removes_a_loaded_schedule_on_its_first_tick_past_the_expiration` pin
+      the rule.
+    - _Requirements: 15.8_
+  - [x] 3.13 Set a schedule's update time only on an update
+    - DONE 2026-12-12. `ScheduleInfo::update_time` is `Option<OffsetDateTime>`, `None`
+      at creation; `trigger_schedule_action` and the edge's `trigger_scheduled_workflow`
+      no longer write it, and describe emits it only when set.
+      `an_action_leaves_the_update_time_alone`, `update_sets_update_time`,
+      `create_initializes_info`, `describe_reports_an_update_time_only_after_an_update`
+      and the scheduled retry-defaults tests pin it.
+    - _Requirements: 15.9_
+  - [x] 3.9 Checkpoint: bar green; `TestScheduleV1`, `TestScheduleCHASM`,
     `TestScheduleCountsVisibility`, `TestScheduleNextActionTimeVisibility`,
     `TestScheduleManyCalendars`, `TestScheduleFarFutureActionTimes` clean or classified
     three times; Ledger rows.
     - _Requirements: 18.4_
+    - DONE: the bar passed on Linux at engine `022d2f3a` (rustfmt check, `cargo lint`
+      with no warnings, `cargo check --workspace`, nextest 5,652 passed and 11 skipped,
+      doctests, rustdoc with `-D warnings`). Three fresh-process runs each, with the
+      same counts every time and no failure: `TestScheduleV1` 45 / 0 / 1 and
+      `TestScheduleCHASM` 58 / 0 / 10, their skips and unstarted leaves being v1.32.0's
+      own skips and the fork's registry exclusions; the four single-test suites
+      1 / 0 / 0 each. Ledger rows under "Schedules checkpoint" in
+      `docs/readiness/conformance.md`.
 
 - [x] 4. Phase D — reset
   - [x] 4.1 `reset_run_id` on extended info; deprecated override fields on describe
@@ -299,8 +402,13 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     `history.enableCHASMSignalBacklinks` to conformance-only overrides, `Wired`,
     D6 owner, `v1.32.0` evidence; `check-temporal` clean.
     - _Requirements: 18.2_
-  - [ ] 5.3 Verify `limit.blobSize.error` / `limit.blobSize.warn` are `Wired`; wire them
+  - [x] 5.3 Verify `limit.blobSize.error` / `limit.blobSize.warn` are `Wired`; wire them
     if not, with a ledger amendment.
+    - DONE 2026-12-12. Both rows are `wired` in
+      `docs/conformance/v1.32.0/temporal-configuration.md`; the edge consults them
+      through `blob_size_limit_error` and `blob_size_limit_warn` in
+      `crates/tokeira-edge/src/grpc/payload_limits.rs`, which the schedule size checks
+      use. No ledger amendment.
     - _Requirements: 18.3_
   - [ ] 5.4 Re-run `TestWorkflowTypeEncodingSuite`, `TestPrematureEosTestSuite`,
     `TestRelayTaskTestSuite`, and `TestHttpApiTestSuite` (with the fork's synchronized
@@ -323,7 +431,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "1.23": ["1.21"], "1.24": ["1.23"],
   "2.1": ["1.19"], "2.2": ["2.1"],
   "3.1": ["1.19"], "3.2": ["3.1"], "3.3": ["5.3"], "3.4": ["3.3"], "3.5": [], "3.6": ["3.5"],
-  "3.7": ["1.19"], "3.8": ["3.7"], "3.9": ["3.2", "3.4", "3.6", "3.8"],
+  "3.7": ["1.19"], "3.8": ["3.7"], "3.9": ["3.2", "3.4", "3.6", "3.8", "3.10", "3.11", "3.12", "3.13"],
+  "3.10": ["3.3"], "3.11": ["3.3"], "3.12": [], "3.13": [],
   "4.1": ["1.19"], "4.2": ["4.1"], "4.3": ["4.1"], "4.4": ["4.2"], "4.5": ["4.3", "4.4"],
   "5.1": [], "5.2": ["1.11", "2.1"], "5.3": [], "5.4": ["1.19"], "5.5": ["2.2", "3.9", "4.5", "5.1", "5.2", "5.4"]
 }

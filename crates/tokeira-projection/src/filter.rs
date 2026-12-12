@@ -6,6 +6,8 @@
 //! or type-mismatched filters are rejected at compile time rather than at
 //! evaluation time.
 
+use std::cmp::Ordering;
+
 use anyhow::{Result, anyhow};
 use async_recursion::async_recursion;
 use time::OffsetDateTime;
@@ -43,22 +45,75 @@ pub async fn compile_filter<S: VisibilityStore + ?Sized>(
     })
 }
 
+/// The values one schedule exposes to a `ListSchedules` or `CountSchedules`
+/// query.
+///
+/// `next_action_time` and the two counts are the scheduler's Temporal-managed
+/// search attributes `ScheduleNextActionTime`, `ScheduleRunningWorkflowCount`
+/// and `ScheduleBufferedStartsCount`
+/// (`chasm/lib/scheduler/scheduler.go:75-86, 1001-1030 @ v1.32.0`). Tokeira
+/// keeps schedules in memory and evaluates the query against them directly, so
+/// the caller reads these from the live schedule at query time; there is no
+/// indexed copy that could lag behind it.
+#[derive(Clone, Copy, Debug)]
+pub struct ScheduleFilterTarget<'a> {
+    pub schedule_id: &'a str,
+    pub paused: bool,
+    pub search_attributes: &'a SearchAttributes,
+    /// The schedule's next action time, or `None` when it has none. A query on
+    /// `ScheduleNextActionTime` then matches only `IS NULL`, as v1.32.0 omits
+    /// the attribute when there is no future action time.
+    pub next_action_time: Option<OffsetDateTime>,
+    pub running_workflow_count: i64,
+    pub buffered_starts_count: i64,
+}
+
+/// A compiled schedule query.
+///
+/// The grammar is the subset of v1.32.0's visibility query language that a
+/// schedule list uses: comparisons (`=`, `!=`, `>`, `>=`, `<`, `<=`), `IN`,
+/// `NOT IN`, `STARTS_WITH`, `NOT STARTS_WITH`, `BETWEEN`, `IS NULL` and
+/// `IS NOT NULL`, joined by `AND` and `OR` with SQL precedence and parentheses.
+/// A field with no value satisfies only `IS NULL`, as a missing column does in
+/// SQL.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScheduleFilter {
     expr: ScheduleFilterExpr,
 }
 
 impl ScheduleFilter {
-    pub fn matches(
-        &self,
-        schedule_id: &str,
-        namespace_id: NamespaceId,
-        paused: bool,
-        notes: &str,
-        search_attributes: &SearchAttributes,
-    ) -> bool {
-        self.expr
-            .matches(schedule_id, namespace_id, paused, notes, search_attributes)
+    pub fn matches(&self, target: &ScheduleFilterTarget<'_>) -> bool {
+        self.expr.matches(target)
+    }
+
+    /// Whether the query reads `ScheduleNextActionTime`. Computing a next
+    /// action time walks the schedule's spec, so a caller fills
+    /// [`ScheduleFilterTarget::next_action_time`] only when this is true.
+    pub fn references_next_action_time(&self) -> bool {
+        self.expr.references(&ScheduleField::NextActionTime)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScheduleCompareOp {
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
+impl ScheduleCompareOp {
+    fn holds(self, ordering: Ordering) -> bool {
+        match self {
+            Self::Eq => ordering == Ordering::Equal,
+            Self::Ne => ordering != Ordering::Equal,
+            Self::Gt => ordering == Ordering::Greater,
+            Self::Ge => ordering != Ordering::Less,
+            Self::Lt => ordering == Ordering::Less,
+            Self::Le => ordering != Ordering::Greater,
+        }
     }
 }
 
@@ -66,40 +121,108 @@ impl ScheduleFilter {
 enum ScheduleFilterExpr {
     And(Box<ScheduleFilterExpr>, Box<ScheduleFilterExpr>),
     Or(Box<ScheduleFilterExpr>, Box<ScheduleFilterExpr>),
-    Eq {
+    Compare {
         field: ScheduleField,
+        op: ScheduleCompareOp,
         value: ScheduleFilterValue,
     },
     In {
         field: ScheduleField,
         values: Vec<ScheduleFilterValue>,
+        negated: bool,
+    },
+    StartsWith {
+        field: ScheduleField,
+        prefix: String,
+        negated: bool,
+    },
+    IsNull {
+        field: ScheduleField,
+        negated: bool,
     },
 }
 
 impl ScheduleFilterExpr {
-    fn matches(
-        &self,
-        schedule_id: &str,
-        namespace_id: NamespaceId,
-        paused: bool,
-        notes: &str,
-        search_attributes: &SearchAttributes,
-    ) -> bool {
+    fn matches(&self, target: &ScheduleFilterTarget<'_>) -> bool {
         match self {
-            Self::And(left, right) => {
-                left.matches(schedule_id, namespace_id, paused, notes, search_attributes)
-                    && right.matches(schedule_id, namespace_id, paused, notes, search_attributes)
+            Self::And(left, right) => left.matches(target) && right.matches(target),
+            Self::Or(left, right) => left.matches(target) || right.matches(target),
+            Self::Compare { field, op, value } => field
+                .value(target)
+                .and_then(|actual| compare_schedule_values(&actual, value))
+                .is_some_and(|ordering| op.holds(ordering)),
+            Self::In {
+                field,
+                values,
+                negated,
+            } => field.value(target).is_some_and(|actual| {
+                let found = values
+                    .iter()
+                    .any(|value| compare_schedule_values(&actual, value) == Some(Ordering::Equal));
+                found != *negated
+            }),
+            Self::StartsWith {
+                field,
+                prefix,
+                negated,
+            } => match field.value(target) {
+                Some(ScheduleFilterValue::String(actual)) => {
+                    actual.starts_with(prefix.as_str()) != *negated
+                }
+                _ => false,
+            },
+            Self::IsNull { field, negated } => field.value(target).is_none() != *negated,
+        }
+    }
+
+    /// The first name in the query that v1.32.0 refuses for schedules. Every
+    /// name the schedule itself answers parses to a dedicated field, so only
+    /// a name read as a search attribute can be reserved.
+    fn reserved_name(&self) -> Option<&str> {
+        match self {
+            Self::And(left, right) | Self::Or(left, right) => {
+                left.reserved_name().or_else(|| right.reserved_name())
             }
-            Self::Or(left, right) => {
-                left.matches(schedule_id, namespace_id, paused, notes, search_attributes)
-                    || right.matches(schedule_id, namespace_id, paused, notes, search_attributes)
+            Self::Compare { field, .. }
+            | Self::In { field, .. }
+            | Self::StartsWith { field, .. }
+            | Self::IsNull { field, .. } => match field {
+                ScheduleField::SearchAttribute(name) if is_reserved_for_schedules(name) => {
+                    Some(name)
+                }
+                _ => None,
+            },
+        }
+    }
+
+    /// Every name the query reads as a search attribute, left to right, the
+    /// order in which v1.32.0's converter resolves them.
+    fn attribute_names<'a>(&'a self, names: &mut Vec<&'a str>) {
+        match self {
+            Self::And(left, right) | Self::Or(left, right) => {
+                left.attribute_names(names);
+                right.attribute_names(names);
             }
-            Self::Eq { field, value } => field
-                .value(schedule_id, namespace_id, paused, notes, search_attributes)
-                .is_some_and(|actual| actual == *value),
-            Self::In { field, values } => field
-                .value(schedule_id, namespace_id, paused, notes, search_attributes)
-                .is_some_and(|actual| values.contains(&actual)),
+            Self::Compare { field, .. }
+            | Self::In { field, .. }
+            | Self::StartsWith { field, .. }
+            | Self::IsNull { field, .. } => {
+                if let ScheduleField::SearchAttribute(name) = field {
+                    names.push(name);
+                }
+            }
+        }
+    }
+
+    fn references(&self, wanted: &ScheduleField) -> bool {
+        match self {
+            Self::And(left, right) | Self::Or(left, right) => {
+                left.references(wanted) || right.references(wanted)
+            }
+            Self::Compare { field, .. }
+            | Self::In { field, .. }
+            | Self::StartsWith { field, .. }
+            | Self::IsNull { field, .. } => field == wanted,
         }
     }
 }
@@ -107,50 +230,94 @@ impl ScheduleFilterExpr {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ScheduleField {
     ScheduleId,
-    Namespace,
     Paused,
-    Notes,
+    NextActionTime,
+    RunningWorkflowCount,
+    BufferedStartsCount,
     SearchAttribute(String),
 }
 
 impl ScheduleField {
     fn parse(input: &str) -> Self {
         match input.trim() {
-            "schedule_id" | "ScheduleId" => Self::ScheduleId,
-            "namespace" | "Namespace" => Self::Namespace,
-            "paused" | "Paused" | "TemporalSchedulePaused" | "SchedulePaused" => Self::Paused,
-            "notes" | "Notes" => Self::Notes,
+            // `TemporalScheduleId` is not an alias here: it carries the reserved
+            // prefix, so v1.32.0's validator refuses it before the rewrite that
+            // would accept it runs (`service/worker/scheduler/query.go:100-106`,
+            // `service/frontend/workflow_handler.go:5169-5186 @ v1.32.0`). It
+            // falls through to a search attribute and `compile_schedule_filter`
+            // refuses it.
+            "ScheduleId" => Self::ScheduleId,
+            // `SchedulePaused` resolves by adding the reserved prefix
+            // (`common/persistence/visibility/store/query/resolve.go:66-71
+            // @ v1.32.0`). Every other name, including any spelling v1.32.0
+            // does not resolve, is a search attribute and must pass
+            // `check_schedule_query_names`.
+            "TemporalSchedulePaused" | "SchedulePaused" => Self::Paused,
+            "ScheduleNextActionTime" => Self::NextActionTime,
+            "ScheduleRunningWorkflowCount" => Self::RunningWorkflowCount,
+            "ScheduleBufferedStartsCount" => Self::BufferedStartsCount,
             other => Self::SearchAttribute(other.to_string()),
         }
     }
 
-    fn value(
-        &self,
-        schedule_id: &str,
-        namespace_id: NamespaceId,
-        paused: bool,
-        notes: &str,
-        search_attributes: &SearchAttributes,
-    ) -> Option<ScheduleFilterValue> {
+    fn value(&self, target: &ScheduleFilterTarget<'_>) -> Option<ScheduleFilterValue> {
         match self {
             Self::ScheduleId => {
                 // ScheduleId is a synthetic field until the namespace defines a
                 // custom SA with that name; the custom value then takes normal
-                // SA precedence (`common/searchattribute/sadefs/constants.go`
-                // @ v1.31.0). This is why a per-entry fallback is required.
-                search_attributes
+                // SA precedence (`schedule_id_query_rewriter.go:143-150
+                // @ v1.32.0`). Otherwise v1.32.0 rewrites it to a WorkflowId
+                // comparison against the schedule's own ID, which is never
+                // null, so `IS NULL` never matches it.
+                target
+                    .search_attributes
                     .0
                     .get("ScheduleId")
                     .and_then(search_attr_value)
-                    .or_else(|| Some(ScheduleFilterValue::String(schedule_id.to_string())))
+                    .or_else(|| Some(ScheduleFilterValue::String(target.schedule_id.to_string())))
             }
-            Self::Namespace => Some(ScheduleFilterValue::String(namespace_id.0.to_string())),
-            Self::Paused => Some(ScheduleFilterValue::Bool(paused)),
-            Self::Notes => Some(ScheduleFilterValue::String(notes.to_string())),
-            Self::SearchAttribute(name) => {
-                search_attributes.0.get(name).and_then(search_attr_value)
+            Self::Paused => Some(ScheduleFilterValue::Bool(target.paused)),
+            Self::NextActionTime => target.next_action_time.map(ScheduleFilterValue::Datetime),
+            // Both counts are emitted even when zero, so that exact and range
+            // queries both work (`scheduler.go:1020-1026 @ v1.32.0`).
+            Self::RunningWorkflowCount => {
+                Some(ScheduleFilterValue::Int(target.running_workflow_count))
             }
+            Self::BufferedStartsCount => {
+                Some(ScheduleFilterValue::Int(target.buffered_starts_count))
+            }
+            Self::SearchAttribute(name) => target
+                .search_attributes
+                .0
+                .get(name)
+                .and_then(search_attr_value),
         }
+    }
+
+    /// Coerce a literal to the type a system-defined schedule attribute
+    /// holds, refusing one that can never match. Custom search attributes are
+    /// typed per schedule, so their literals are coerced at evaluation instead.
+    fn coerce(&self, value: ScheduleFilterValue) -> Result<ScheduleFilterValue> {
+        match (self, value) {
+            (Self::NextActionTime, value) => datetime_literal(&value)
+                .map(ScheduleFilterValue::Datetime)
+                .ok_or_else(|| anyhow!("unsupported schedule query")),
+            (Self::RunningWorkflowCount | Self::BufferedStartsCount, value) => match value {
+                ScheduleFilterValue::Int(_) => Ok(value),
+                _ => Err(anyhow!("unsupported schedule query")),
+            },
+            (_, value) => Ok(value),
+        }
+    }
+
+    fn accepts_starts_with(&self) -> bool {
+        !matches!(
+            self,
+            Self::Paused
+                | Self::NextActionTime
+                | Self::RunningWorkflowCount
+                | Self::BufferedStartsCount
+        )
     }
 }
 
@@ -160,6 +327,42 @@ enum ScheduleFilterValue {
     Bool(bool),
     Int(i64),
     Double(f64),
+    Datetime(OffsetDateTime),
+}
+
+/// Order an attribute's value against a query literal, or `None` when the two
+/// cannot be compared, which matches nothing. A datetime accepts RFC 3339 text
+/// or integer nanoseconds, as v1.32.0's converter does for datetime fields.
+fn compare_schedule_values(
+    actual: &ScheduleFilterValue,
+    literal: &ScheduleFilterValue,
+) -> Option<Ordering> {
+    use ScheduleFilterValue as V;
+    match (actual, literal) {
+        (V::String(actual), V::String(literal)) => Some(actual.as_str().cmp(literal.as_str())),
+        (V::Bool(actual), V::Bool(literal)) => Some(actual.cmp(literal)),
+        (V::Int(actual), V::Int(literal)) => Some(actual.cmp(literal)),
+        (V::Int(actual), V::Double(literal)) => (*actual as f64).partial_cmp(literal),
+        (V::Double(actual), V::Int(literal)) => actual.partial_cmp(&(*literal as f64)),
+        (V::Double(actual), V::Double(literal)) => actual.partial_cmp(literal),
+        (V::Datetime(actual), literal) => {
+            datetime_literal(literal).map(|literal| actual.cmp(&literal))
+        }
+        _ => None,
+    }
+}
+
+fn datetime_literal(value: &ScheduleFilterValue) -> Option<OffsetDateTime> {
+    match value {
+        ScheduleFilterValue::Datetime(value) => Some(*value),
+        ScheduleFilterValue::String(text) => {
+            OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()
+        }
+        ScheduleFilterValue::Int(nanos) => {
+            OffsetDateTime::from_unix_timestamp_nanos(i128::from(*nanos)).ok()
+        }
+        _ => None,
+    }
 }
 
 fn search_attr_value(value: &SearchAttrValue) -> Option<ScheduleFilterValue> {
@@ -170,7 +373,7 @@ fn search_attr_value(value: &SearchAttrValue) -> Option<ScheduleFilterValue> {
         SearchAttrValue::Int(value) => Some(ScheduleFilterValue::Int(*value)),
         SearchAttrValue::Double(value) => Some(ScheduleFilterValue::Double(*value)),
         SearchAttrValue::Bool(value) => Some(ScheduleFilterValue::Bool(*value)),
-        SearchAttrValue::Datetime(value) => Some(ScheduleFilterValue::String(value.to_string())),
+        SearchAttrValue::Datetime(value) => Some(ScheduleFilterValue::Datetime(*value)),
         SearchAttrValue::KeywordList(_) => None,
     }
 }
@@ -180,55 +383,285 @@ pub fn compile_schedule_filter(query: &str) -> Result<ScheduleFilter> {
     if input.is_empty() {
         return Err(anyhow!("unsupported schedule query"));
     }
-    Ok(ScheduleFilter {
-        expr: compile_schedule_expr(input)?,
-    })
+    let expr = compile_schedule_expr(input)?;
+    // v1.32.0 resolves every name before it checks any for reservation, so a
+    // malformed predicate anywhere in the query wins over a reserved name
+    // (`service/worker/scheduler/query.go:70-110 @ v1.32.0`); the check
+    // therefore runs on the compiled tree, not predicate by predicate.
+    if let Some(name) = expr.reserved_name() {
+        return Err(anyhow!(
+            "invalid query filter for schedules: cannot filter on {name:?}"
+        ));
+    }
+    Ok(ScheduleFilter { expr })
+}
+
+/// The names a schedule query reads as search attributes, in the order
+/// v1.32.0 resolves them, once the whole query has parsed.
+///
+/// v1.32.0 parses the query, then resolves each name while converting it,
+/// and only then checks the resolved names for reservation
+/// (`service/worker/scheduler/query.go:70-110 @ v1.32.0`). A malformed
+/// predicate therefore wins over any name, so this refuses one exactly as
+/// [`compile_schedule_filter`] does. The caller looks up each name's
+/// [`schedule_attribute_custom_candidate`] in the namespace's registry and
+/// passes the answers to [`check_schedule_query_names`].
+pub fn schedule_query_attribute_names(query: &str) -> Result<Vec<String>> {
+    let input = query.trim();
+    if input.is_empty() {
+        return Err(anyhow!("unsupported schedule query"));
+    }
+    let expr = compile_schedule_expr(input)?;
+    let mut names = Vec::new();
+    expr.attribute_names(&mut names);
+    Ok(names.into_iter().map(str::to_owned).collect())
+}
+
+/// The custom search attribute whose registration decides whether `name`
+/// resolves, or `None` when only the standard catalog can resolve it.
+///
+/// v1.32.0 tries `name` as a custom attribute only when it lacks the
+/// reserved prefix (`sadefs.IsMappable`); a prefixed name falls back to the
+/// name without the prefix, which may be custom
+/// (`common/persistence/visibility/store/query/resolve.go:52-75 @ v1.32.0`).
+pub fn schedule_attribute_custom_candidate(name: &str) -> Option<&str> {
+    let candidate = name.strip_prefix(RESERVED_PREFIX).unwrap_or(name);
+    (!is_standard_attribute(candidate)).then_some(candidate)
+}
+
+/// Refuse a schedule query's names as v1.32.0 does: first any name that
+/// resolves to nothing, then any reserved name.
+///
+/// `is_custom` answers whether the namespace registers a name as a custom
+/// search attribute. Resolution runs over every name before reservation is
+/// checked, so an unknown name is refused even when a reserved one precedes
+/// it. For example, `ExecutionDuration > '1s' AND Foo = 'x'`, with `Foo`
+/// unregistered, is refused with `invalid query: invalid search attribute:
+/// Foo` (`common/persistence/visibility/store/query/resolve.go:13-85`,
+/// `query/errors.go:22, 34-36`, `service/worker/scheduler/query.go:97-106
+/// @ v1.32.0`).
+pub fn check_schedule_query_names(
+    names: &[String],
+    is_custom: impl Fn(&str) -> bool,
+) -> Result<()> {
+    if let Some(unknown) = names.iter().find(|name| !resolves(name, &is_custom)) {
+        return Err(anyhow!(
+            "invalid query: invalid search attribute: {unknown}"
+        ));
+    }
+    if let Some(name) = names.iter().find(|name| is_reserved_for_schedules(name)) {
+        return Err(anyhow!(
+            "invalid query filter for schedules: cannot filter on {name:?}"
+        ));
+    }
+    Ok(())
+}
+
+const RESERVED_PREFIX: &str = "Temporal";
+
+fn is_standard_attribute(name: &str) -> bool {
+    crate::system_attrs::STANDARD_SEARCH_ATTRIBUTES
+        .iter()
+        .any(|attr| attr.name == name)
+}
+
+/// Whether v1.32.0's `ResolveSearchAttributeAlias` finds a field for `name`
+/// on the workflow-backed schedule path, which has no CHASM mapper
+/// (`service/frontend/workflow_handler.go:5160-5167`,
+/// `common/persistence/visibility/store/query/resolve.go:52-75 @ v1.32.0`):
+/// a custom attribute, a standard one, `ScheduleId` under either spelling,
+/// or a standard or custom one once the reserved prefix is toggled. The
+/// reserved-only names (`NamespaceId`, `Memo` and the like) are in no type
+/// map, so they resolve to nothing.
+fn resolves(name: &str, is_custom: &impl Fn(&str) -> bool) -> bool {
+    if is_standard_attribute(name) {
+        return true;
+    }
+    match name.strip_prefix(RESERVED_PREFIX) {
+        Some("ScheduleId") => true,
+        Some(rest) => is_standard_attribute(rest) || is_custom(rest),
+        None => is_custom(name) || is_standard_attribute(&format!("{RESERVED_PREFIX}{name}")),
+    }
+}
+
+/// Internal field names `sadefs.IsReserved` reports beyond the standard
+/// catalog (`common/searchattribute/sadefs/constants.go:186-193 @ v1.32.0`).
+const RESERVED_FIELD_NAMES: &[&str] = &["NamespaceId", "MemoEncoding", "Memo", "VisibilityTaskKey"];
+
+/// Whether v1.32.0's schedule-query validator refuses `name`: every system,
+/// predefined or reserved name and every `Temporal`-prefixed name, except
+/// `TemporalSchedulePaused`, which a schedule publishes
+/// (`service/worker/scheduler/query.go:100-106`,
+/// `common/searchattribute/sadefs/constants.go:299-311 @ v1.32.0`). The
+/// standard catalog is `sadefs`' system and predefined tables.
+fn is_reserved_for_schedules(name: &str) -> bool {
+    name != "TemporalSchedulePaused"
+        && (name.starts_with(RESERVED_PREFIX)
+            || RESERVED_FIELD_NAMES.contains(&name)
+            || is_standard_attribute(name))
 }
 
 fn compile_schedule_expr(input: &str) -> Result<ScheduleFilterExpr> {
     let input = strip_enclosing_parentheses(input.trim());
-    if let Some((left, right)) = split_top_level(input, " AND ") {
-        return Ok(ScheduleFilterExpr::And(
-            Box::new(compile_schedule_expr(left)?),
-            Box::new(compile_schedule_expr(right)?),
-        ));
-    }
+    // `OR` binds looser than `AND`, so split on it first: `a OR b AND c` is
+    // `a OR (b AND c)`, as in v1.32.0's SQL grammar.
     if let Some((left, right)) = split_top_level(input, " OR ") {
         return Ok(ScheduleFilterExpr::Or(
             Box::new(compile_schedule_expr(left)?),
             Box::new(compile_schedule_expr(right)?),
         ));
     }
-    if let Some((field, values)) = parse_schedule_in(input) {
-        return Ok(ScheduleFilterExpr::In {
-            field: ScheduleField::parse(field),
-            values: values
-                .into_iter()
-                .map(|value| parse_schedule_value(&value))
-                .collect(),
-        });
+    if let Some((left, right)) = split_top_level(input, " AND ") {
+        return Ok(ScheduleFilterExpr::And(
+            Box::new(compile_schedule_expr(left)?),
+            Box::new(compile_schedule_expr(right)?),
+        ));
     }
-    if let Some((field, value)) = input.split_once('=') {
-        if field.contains('!') || value.contains('=') {
-            return Err(anyhow!("unsupported schedule query"));
-        }
-        return Ok(ScheduleFilterExpr::Eq {
-            field: ScheduleField::parse(field),
-            value: parse_schedule_value(value),
-        });
-    }
-    Err(anyhow!("unsupported schedule query"))
+    compile_schedule_predicate(input)
 }
 
-fn parse_schedule_in(input: &str) -> Option<(&str, Vec<String>)> {
-    let (field, rest) = input.split_once(" IN ")?;
-    let body = rest.trim().strip_prefix('(')?.strip_suffix(')')?;
-    Some((
-        field.trim(),
-        body.split(',')
-            .map(|value| value.trim().to_string())
-            .collect(),
-    ))
+fn compile_schedule_predicate(input: &str) -> Result<ScheduleFilterExpr> {
+    let unsupported = || anyhow!("unsupported schedule query");
+    let (name, rest) = split_schedule_field(input).ok_or_else(unsupported)?;
+    let field = ScheduleField::parse(name);
+    for (words, negated) in [
+        (&["NOT", "STARTS_WITH"][..], true),
+        (&["STARTS_WITH"][..], false),
+    ] {
+        if let Some(prefix) = strip_words(rest, words) {
+            if !field.accepts_starts_with() {
+                return Err(unsupported());
+            }
+            let prefix = quoted_text(prefix.trim()).ok_or_else(unsupported)?;
+            return Ok(ScheduleFilterExpr::StartsWith {
+                field,
+                prefix: prefix.to_string(),
+                negated,
+            });
+        }
+    }
+    for (words, negated) in [(&["NOT", "IN"][..], true), (&["IN"][..], false)] {
+        if let Some(list) = strip_words(rest, words) {
+            let body = list
+                .trim()
+                .strip_prefix('(')
+                .and_then(|body| body.strip_suffix(')'))
+                .ok_or_else(unsupported)?;
+            let values = split_schedule_list(body)
+                .into_iter()
+                .map(|value| field.coerce(parse_schedule_value(value)))
+                .collect::<Result<Vec<_>>>()?;
+            if values.is_empty() {
+                return Err(unsupported());
+            }
+            return Ok(ScheduleFilterExpr::In {
+                field,
+                values,
+                negated,
+            });
+        }
+    }
+    for (words, negated) in [
+        (&["IS", "NOT", "NULL"][..], true),
+        (&["IS", "NULL"][..], false),
+    ] {
+        if let Some(tail) = strip_words(rest, words) {
+            if !tail.trim().is_empty() {
+                return Err(unsupported());
+            }
+            return Ok(ScheduleFilterExpr::IsNull { field, negated });
+        }
+    }
+    if let Some(range) = strip_words(rest, &["BETWEEN"]) {
+        let (low, high) = split_once_ascii_case(range, " AND ").ok_or_else(unsupported)?;
+        let bound = |op, value: &str| -> Result<ScheduleFilterExpr> {
+            Ok(ScheduleFilterExpr::Compare {
+                field: field.clone(),
+                op,
+                value: field.coerce(parse_schedule_value(value))?,
+            })
+        };
+        return Ok(ScheduleFilterExpr::And(
+            Box::new(bound(ScheduleCompareOp::Ge, low)?),
+            Box::new(bound(ScheduleCompareOp::Le, high)?),
+        ));
+    }
+    for (symbol, op) in [
+        ("!=", ScheduleCompareOp::Ne),
+        (">=", ScheduleCompareOp::Ge),
+        ("<=", ScheduleCompareOp::Le),
+        ("=", ScheduleCompareOp::Eq),
+        (">", ScheduleCompareOp::Gt),
+        ("<", ScheduleCompareOp::Lt),
+    ] {
+        if let Some(value) = rest.strip_prefix(symbol) {
+            return Ok(ScheduleFilterExpr::Compare {
+                value: field.coerce(parse_schedule_value(value))?,
+                field,
+                op,
+            });
+        }
+    }
+    Err(unsupported())
+}
+
+/// Split a predicate into its field name and the text after it, which starts
+/// at the operator. A name is a bare identifier or a backquoted one.
+fn split_schedule_field(input: &str) -> Option<(&str, &str)> {
+    let input = input.trim();
+    if let Some(quoted) = input.strip_prefix('`') {
+        let (name, rest) = quoted.split_once('`')?;
+        return (!name.is_empty()).then(|| (name, rest.trim_start()));
+    }
+    let end = input
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .unwrap_or(input.len());
+    (end > 0).then(|| (&input[..end], input[end..].trim_start()))
+}
+
+/// Strip a sequence of case-insensitive keywords, each a whole word, from the
+/// start of `input`, returning what follows them.
+fn strip_words<'a>(input: &'a str, words: &[&str]) -> Option<&'a str> {
+    let mut rest = input;
+    for word in words {
+        let candidate = rest.get(..word.len())?;
+        if !candidate.eq_ignore_ascii_case(word) {
+            return None;
+        }
+        let after = &rest[word.len()..];
+        if after
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
+            return None;
+        }
+        rest = after.trim_start();
+    }
+    Some(rest)
+}
+
+/// Split an `IN` list at the commas outside quoted literals.
+fn split_schedule_list(body: &str) -> Vec<&str> {
+    let mut values = Vec::new();
+    let mut quote = None;
+    let mut start = 0;
+    for (index, ch) in body.char_indices() {
+        match ch {
+            '\'' | '"' if quote == Some(ch) => quote = None,
+            '\'' | '"' if quote.is_none() => quote = Some(ch),
+            ',' if quote.is_none() => {
+                values.push(body[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = body[start..].trim();
+    if !last.is_empty() || !values.is_empty() {
+        values.push(last);
+    }
+    values
 }
 
 fn parse_schedule_value(input: &str) -> ScheduleFilterValue {
@@ -730,7 +1163,6 @@ mod tests {
 
     #[test]
     fn schedule_filter_conjoins_custom_and_paused_attributes() {
-        let namespace_id = NamespaceId(uuid::Uuid::from_u128(1));
         let mut attributes = SearchAttributes::default();
         attributes.0.insert(
             "CustomKeywordField".to_string(),
@@ -741,8 +1173,179 @@ mod tests {
         )
         .expect("supported schedule conjunction");
 
-        assert!(filter.matches("schedule", namespace_id, false, "", &attributes));
-        assert!(!filter.matches("schedule", namespace_id, true, "", &attributes));
+        let target = |paused| ScheduleFilterTarget {
+            schedule_id: "schedule",
+            paused,
+            search_attributes: &attributes,
+            next_action_time: None,
+            running_workflow_count: 0,
+            buffered_starts_count: 0,
+        };
+        assert!(filter.matches(&target(false)));
+        assert!(!filter.matches(&target(true)));
+    }
+
+    #[test]
+    fn schedule_filter_reads_live_schedule_attributes_and_refuses_unknown_operators() {
+        let attributes = SearchAttributes::default();
+        let next = OffsetDateTime::from_unix_timestamp(1_000).expect("valid timestamp");
+        let target = ScheduleFilterTarget {
+            schedule_id: "nightly-report",
+            paused: false,
+            search_attributes: &attributes,
+            next_action_time: Some(next),
+            running_workflow_count: 2,
+            buffered_starts_count: 0,
+        };
+        for (query, expected) in [
+            ("ScheduleId STARTS_WITH 'nightly'", true),
+            ("ScheduleId not starts_with 'nightly'", false),
+            ("ScheduleId NOT IN ('a', 'nightly-report')", false),
+            ("ScheduleId != 'other'", true),
+            ("`ScheduleId` IS NOT NULL", true),
+            ("ScheduleId IS NULL", false),
+            ("ScheduleRunningWorkflowCount BETWEEN 1 AND 2", true),
+            ("ScheduleRunningWorkflowCount > 2", false),
+            ("ScheduleBufferedStartsCount <= 0", true),
+            ("ScheduleNextActionTime = '1970-01-01T00:16:40Z'", true),
+            ("ScheduleNextActionTime >= 1000000000001", false),
+            ("ScheduleNextActionTime IS NULL", false),
+        ] {
+            let filter = compile_schedule_filter(query).expect(query);
+            assert_eq!(filter.matches(&target), expected, "{query}");
+            assert_eq!(
+                filter.references_next_action_time(),
+                query.starts_with("ScheduleNextActionTime"),
+                "{query}"
+            );
+        }
+        for query in [
+            "ScheduleId LIKE 'nightly%'",
+            "ScheduleId IN ()",
+            "ScheduleId STARTS_WITH nightly",
+            "ScheduleRunningWorkflowCount STARTS_WITH '1'",
+            "ScheduleRunningWorkflowCount = 'two'",
+            "ScheduleNextActionTime > 'tomorrow'",
+            "ScheduleId IS NULL OR",
+            "= 'x'",
+        ] {
+            assert!(compile_schedule_filter(query).is_err(), "{query}");
+        }
+    }
+
+    #[test]
+    fn schedule_filter_refuses_reserved_names_as_v1_32_0_does() {
+        for (query, name) in [
+            ("ExecutionDuration > '1s'", "ExecutionDuration"),
+            ("WorkflowType = 'scheduler'", "WorkflowType"),
+            ("BatcherUser = 'someone'", "BatcherUser"),
+            ("NamespaceId = 'ns'", "NamespaceId"),
+            ("TemporalScheduleId = 'nightly'", "TemporalScheduleId"),
+            ("TemporalScheduledById IS NULL", "TemporalScheduledById"),
+            (
+                "TemporalSchedulePaused = false AND (ScheduleId = 'a' OR StartTime > 0)",
+                "StartTime",
+            ),
+        ] {
+            let error = compile_schedule_filter(query).expect_err(query);
+            assert_eq!(
+                error.to_string(),
+                format!("invalid query filter for schedules: cannot filter on \"{name}\""),
+                "{query}"
+            );
+        }
+        // A malformed predicate anywhere wins over a reserved name.
+        assert_eq!(
+            compile_schedule_filter("ExecutionDuration > 1 AND ScheduleId IN ()")
+                .expect_err("malformed")
+                .to_string(),
+            "unsupported schedule query"
+        );
+        for query in [
+            "TemporalSchedulePaused = true",
+            "SchedulePaused = true",
+            "ScheduleId = 'nightly'",
+            "CustomKeywordField = 'x'",
+        ] {
+            compile_schedule_filter(query).expect(query);
+        }
+    }
+
+    #[test]
+    fn schedule_query_names_resolve_before_reservation_as_v1_32_0_does() {
+        let custom = |name: &str| name == "CustomKeywordField";
+        let check = |query: &str| {
+            schedule_query_attribute_names(query)
+                .and_then(|names| check_schedule_query_names(&names, custom))
+                .map_err(|error| error.to_string())
+        };
+        let unknown = |name: &str| Err(format!("invalid query: invalid search attribute: {name}"));
+        let reserved = |name: &str| {
+            Err(format!(
+                "invalid query filter for schedules: cannot filter on \"{name}\""
+            ))
+        };
+
+        // A name that resolves to nothing, including every spelling v1.32.0
+        // does not know and the reserved-only fields.
+        for name in [
+            "Foo",
+            "namespace",
+            "Namespace",
+            "notes",
+            "Notes",
+            "paused",
+            "Paused",
+            "schedule_id",
+            "NamespaceId",
+            "TemporalFoo",
+        ] {
+            assert_eq!(check(&format!("{name} = 'x'")), unknown(name), "{name}");
+        }
+        // Resolution covers every name before any is checked for reservation,
+        // wherever the unknown one sits.
+        assert_eq!(
+            check("ExecutionDuration > '1s' AND Foo = 'x'"),
+            unknown("Foo")
+        );
+        assert_eq!(check("Foo = 'x' OR WorkflowType = 'w'"), unknown("Foo"));
+        assert_eq!(check("Foo = 'x' AND Bar = 'y'"), unknown("Foo"));
+        // A malformed predicate wins over an unknown name.
+        assert_eq!(
+            check("Foo = 'x' AND ScheduleId IN ()"),
+            Err("unsupported schedule query".to_string())
+        );
+        // Names that resolve, then meet the reserved check.
+        assert_eq!(
+            check("ExecutionDuration > '1s'"),
+            reserved("ExecutionDuration")
+        );
+        assert_eq!(
+            check("TemporalScheduleId = 'a'"),
+            reserved("TemporalScheduleId")
+        );
+        assert_eq!(
+            check("TemporalCustomKeywordField = 'a'"),
+            reserved("TemporalCustomKeywordField")
+        );
+        assert_eq!(
+            check("TemporalWorkflowId = 'a'"),
+            reserved("TemporalWorkflowId")
+        );
+        for query in [
+            "CustomKeywordField = 'x'",
+            "ChangeVersion = 'x'",
+            "ScheduleId = 'a' AND TemporalSchedulePaused = true AND SchedulePaused = false",
+            "ScheduleNextActionTime IS NULL AND ScheduleRunningWorkflowCount = 0",
+        ] {
+            assert_eq!(check(query), Ok(()), "{query}");
+        }
+        assert_eq!(
+            schedule_attribute_custom_candidate("TemporalFoo"),
+            Some("Foo")
+        );
+        assert_eq!(schedule_attribute_custom_candidate("Foo"), Some("Foo"));
+        assert_eq!(schedule_attribute_custom_candidate("WorkflowType"), None);
     }
 
     // The legacy list-closed conversion emits
@@ -944,7 +1547,6 @@ mod tests {
 
     #[test]
     fn schedule_filters_preserve_quoted_text_literals() {
-        let namespace_id = NamespaceId(uuid::Uuid::from_u128(1));
         for text in ["nan", "inf", "true", "false", "123", "1.25"] {
             let mut attributes = SearchAttributes::default();
             attributes.0.insert(
@@ -959,7 +1561,14 @@ mod tests {
                     ] {
                         let filter = compile_schedule_filter(&query).unwrap();
                         assert!(
-                            filter.matches(text, namespace_id, false, "", &attributes),
+                            filter.matches(&ScheduleFilterTarget {
+                                schedule_id: text,
+                                paused: false,
+                                search_attributes: &attributes,
+                                next_action_time: None,
+                                running_workflow_count: 0,
+                                buffered_starts_count: 0,
+                            }),
                             "{query}"
                         );
                     }

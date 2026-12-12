@@ -376,30 +376,157 @@ outside this campaign.
 
 ### Phase C — schedules
 
-**C1. Manual actions and paused reconciliation (Req 12).** `ScheduleDueAction` in
-`crates/tokeira-runtime/src/schedule.rs` gains `manual: bool`; `handle_due_action` and
-`trigger_schedule_action` skip the paused, remaining-actions, and catchup gates and the
-remaining-actions decrement when `manual`; buffered starts keep the flag.
-`reconcile_running_workflows` iterates every schedule, not `all_active_schedules()`.
+**C1. Manual actions and paused reconciliation (Req 12).** `BufferedAction` in
+`crates/tokeira-runtime/src/schedule.rs` gains `manual: bool`, and `handle_due_action`
+and `trigger_schedule_action` take one; a manual action skips the paused,
+remaining-actions, and catchup gates and the remaining-actions decrement, and any
+other action the pause or the limit refuses is dropped. Buffered starts keep the
+flag, and the edge buffers its triggers and backfills as manual.
+`reconcile_running_workflows` iterates every schedule, not `all_active_schedules()`,
+releases a buffered action whether or not the schedule is paused, and leaves a paused
+schedule's notes alone. `handle_due_action` takes an `ActionOrigin` (`Spec`, `Buffer`
+or `Manual`) in place of a flag: only a `Spec` action, one the spec produces on this
+evaluation, is measured against the catchup window. A buffered action was measured
+when the spec produced it, and v1.32.0's `processBuffer` does not measure it again
+however long it waited (`service/worker/scheduler/workflow.go:727, 1376-1414
+@ v1.32.0`). For example, with the default 365-day window, an action buffered behind a
+run that lasts longer than the window still starts when that run closes.
 
 **C2. Validation and caps (Req 13).** `translate/schedule.rs` `list_schedules_response_to_proto`
-tails `recent_actions` to 5 and heads `future_action_times` to 5. Request-id length
-(> 1000 bytes) is checked first in update and patch; the `request_id` required check
-on create; payload size (memo + input) against the `limit.blobSize.*` consult sites
-before the memo-update rejection; interval and phase durations validated with the two
-exact messages.
+tails `recent_actions` to 5 and heads `future_action_times` to 5.
+`validate_create_schedule_request`, `validate_update_schedule_request` and
+`validate_patch_schedule_request` in the same file make Requirement 13's checks in its
+order; the gRPC handlers call them once the namespace resolves and before
+translation. Create checks the scheduler workflow ID, `temporal-sys-scheduler:` plus
+the schedule ID; create and update check the start action's workflow ID with
+`-2009-11-10T23:00:00Z` appended, then its type, task queue, timeouts, cron schedule
+and ID reuse policy. The payload sizes use the `limit.blobSize.*` accessors in
+`grpc/payload_limits.rs`.
 
-**C3. Filter (Req 14).** `crates/tokeira-projection/src/filter.rs` schedule parser
-accepts `ScheduleId` with `=`, `!=`, `IN`, `NOT IN`, `STARTS_WITH`, `NOT STARTS_WITH`,
-`IS NULL`, `IS NOT NULL`, and the three schedule search attributes as comparable
-fields (`ScheduleNextActionTime` timestamp comparisons; the two counts as integers)
-evaluated against the schedule's live state at list/count time.
+**C3. Filter (Req 14).** `compile_schedule_filter` in
+`crates/tokeira-projection/src/filter.rs` parses comparisons (`=`, `!=`, `>`, `>=`, `<`,
+`<=`), `IN`, `NOT IN`, `STARTS_WITH`, `NOT STARTS_WITH`, `BETWEEN`, `IS NULL` and
+`IS NOT NULL`, with case-insensitive keywords, joined by `AND` and `OR` with SQL
+precedence (`OR` binds looser) and parentheses. `ScheduleId` compares the schedule's ID, which is never null, as v1.32.0's rewrite to a `WorkflowId`
+comparison implies; a custom search attribute named `ScheduleId` takes precedence
+(`service/worker/scheduler/schedule_id_query_rewriter.go:29-74, 98-150 @ v1.32.0`).
+`ScheduleNextActionTime` (RFC 3339 text or integer nanoseconds),
+`ScheduleRunningWorkflowCount` and `ScheduleBufferedStartsCount` (integers) are read
+from a `ScheduleFilterTarget` the runtime fills at list and count time: the first
+future action time describe would report (computed only when the query reads it, and
+absent when there is none), the running-workflow set's length and the buffer's length
+(`chasm/lib/scheduler/scheduler.go:75-86, 1001-1030 @ v1.32.0`). A field with no value
+satisfies only `IS NULL`. A literal a system attribute cannot hold, `STARTS_WITH` on a
+non-text system attribute, an empty `IN` list or an unknown operator fails
+`INVALID_ARGUMENT` `"unsupported schedule query"`. For example,
+`ScheduleRunningWorkflowCount >= 1` lists the schedules with a workflow running, and
+`ScheduleRunningWorkflowCount = 'two'` is refused. The schedule's own fields are
+`ScheduleId`, `TemporalSchedulePaused` and `SchedulePaused` (which v1.32.0 resolves by
+adding the `Temporal` prefix) and the three scheduler attributes; every other name is
+a search attribute. Before the store lists or counts, the edge's
+`check_schedule_query` validates the names in v1.32.0's order
+(`service/worker/scheduler/query.go:70-110 @ v1.32.0`). First the whole query must
+parse. Then every name must resolve: a system or predefined attribute, a custom
+attribute the namespace registers, `ScheduleId` under either spelling, or one of these
+with the `Temporal` prefix toggled
+(`common/persistence/visibility/store/query/resolve.go:13-85 @ v1.32.0`). The first
+that does not, left to right, fails `INVALID_ARGUMENT`
+`invalid query: invalid search attribute: <name>`. The registry is read through
+`VisibilityApi::search_attribute_types`, the seam that admits search attributes on
+writes, one read per name. Last, a name v1.32.0 reserves (a system or predefined
+search attribute or any `Temporal`-prefixed name but `TemporalSchedulePaused`) fails
+`INVALID_ARGUMENT` `invalid query filter for schedules: cannot filter on "<name>"`.
+For example, `ExecutionDuration > '1s' AND Foo = 'x'` is refused for `Foo` when the
+namespace has no `Foo`, and for `ExecutionDuration` when it has one.
+`TemporalScheduleId` resolves but is reserved, so v1.32.0 refuses it before its
+schedule-id rewrite runs. `NamespaceId`, `Memo`, `MemoEncoding` and
+`VisibilityTaskKey` are in no type map, so they are refused as unknown. Without a
+registry the edge refuses no name as unknown, and `compile_schedule_filter` still
+refuses reserved names, including those four. v1.32.0 supplies the three
+scheduler attributes to its query validator only when CHASM schedulers are enabled,
+and with the workflow-backed scheduler, its default, refuses them as unknown
+(`service/frontend/workflow_handler.go:5158-5177 @ v1.32.0`). Tokeira accepts them
+whatever the mode, as Requirement 14 asks.
 
-**C4. Describe fidelity (Req 15).** `pause_on_failure` keys on `FAILED`/`TIMED_OUT`
-with the V1 note text; `catchup_window` resolved per `spec_processor.go:243-249` at
-create/update and reported by describe; `state_size_bytes` = the postcard-encoded
-size of the stored schedule record (deterministic, positive); successor tracking:
-the running-workflow set follows continue-as-new and reset successors by workflow id.
+**C4. Describe fidelity (Req 15).**
+
+- *Pause-on-failure.* `reconcile_running_workflows` pauses a `pause_on_failure`
+  schedule for the first closed run whose status is `FAILED` or `TIMED_OUT`, with the
+  workflow-backed scheduler's notes `"paused due to workflow failure: <workflow_id>:
+  <failure message>"` and `"paused due to workflow timeout: <workflow_id>"`
+  (`service/worker/scheduler/workflow.go:923-938 @ v1.32.0`). A canceled, terminated or
+  completed run, or one that cannot be loaded, leaves the schedule running. The CHASM
+  scheduler pauses on the same statuses but writes `"paused, workflow failed:
+  <workflow_id>"` or `"paused, workflow timedout: <workflow_id>"`
+  (`chasm/lib/scheduler/scheduler.go:606-614, 667-676 @ v1.32.0`); its leaves assert
+  only the pause, never the note (`tests/schedule_test.go:314-402 @ v1.32.0`), so
+  Tokeira writes the workflow-backed scheduler's note, as for the memo rejection.
+- *Catchup window.* `resolve_catchup_window` in `crates/tokeira-runtime/src/schedule.rs`
+  resolves the requested window when create or update translates the policies, and
+  describe reports the stored value. The rule is the CHASM scheduler's
+  (`chasm/lib/scheduler/spec_processor.go:242-249 @ v1.32.0`), which its describe leaf
+  pins (`tests/schedule_test.go:454-503`). The workflow-backed scheduler raises a zero
+  or negative window to 10 s rather than defaulting it
+  (`service/worker/scheduler/workflow.go:413, 1333-1342 @ v1.32.0`); the two agree for
+  every unset or positive window.
+- *State size.* `schedule_state_size_bytes` in `crates/tokeira-edge/src/translate/schedule.rs`
+  is the protobuf-encoded size of the stored schedule record: the schedule, its info
+  without the future action times describe computes from the clock, memo, search
+  attributes, conflict token, and carried completion result and failure. It is positive
+  and depends only on the stored state. v1.32.0's CHASM scheduler reports its
+  execution's approximate state size (`chasm/lib/scheduler/scheduler.go:745`); the
+  workflow-backed scheduler leaves the field zero.
+- *Successors.* For each tracked run that has closed, reconciliation loads the
+  workflow's latest run and takes its status when it belongs to the same chain: its
+  `first_execution_run_id`, else its `original_execution_run_id`, else its own run ID,
+  equals the started run's. A continue-as-new successor carries the chain's first run;
+  a reset run carries its base's first run, or names the base as its original run.
+  The running set and the recent action keep the started run's ID, so the action
+  completes with the chain's last run (`service/worker/scheduler/activities.go:116-147,
+  workflow.go:1609, 1636 @ v1.32.0`).
+- *Idle retention.* Each engine tick, after the tick's actions,
+  `ScheduleStore::remove_expired` in `crates/tokeira-runtime/src/schedule.rs` removes
+  every unpaused schedule whose last event (`schedule_last_event`: the newest recent
+  action's actual time, the create time and the update time) is at least
+  `SCHEDULE_RETENTION`, 7 days, old and that cannot fire again: it is out of remaining
+  actions, or its spec has no time still to come. The removal is the map removal delete
+  makes, guarded by the conflict token the schedule was judged at, so a request that
+  changes the schedule meanwhile keeps it. The expiration is derived from the stored
+  create time, update time and recent actions, and is never stored itself. The next-time
+  search covers the 366 days describe's future action times cover; finding none proves
+  the spec exhausted only when its end time or its calendars' year bounds rule out
+  every later time, so a spec without a year bound, such as 29 February, is kept.
+  The answer is remembered per conflict token until the time found arrives, so an idle
+  calendar schedule is searched once rather than every tick. v1.32.0's third hold, an
+  allow-all backfill still in progress (`service/worker/scheduler/workflow.go:874-877
+  @ v1.32.0`), has no counterpart: Tokeira finishes a backfill's actions inside the
+  patch request.
+- *Update time.* `ScheduleInfo::update_time` in `crates/tokeira-runtime/src/schedule.rs`
+  is `None` until an update applies, and only `UpdateSchedule` sets it. Neither action
+  path, `trigger_schedule_action` nor the edge's `trigger_scheduled_workflow`, writes
+  it, so describe omits it for a schedule never updated and keeps the update's time
+  across later actions, as v1.32.0 does (`service/worker/scheduler/workflow.go:276-278,
+  1027 @ v1.32.0`). The idle retention's last event reads the actions' own times, so
+  it does not depend on the update time moving with them.
+- *Backfills, a difference that remains.* Tokeira works through a backfill's whole
+  range inside the PatchSchedule request: it lists every matching time, then takes each
+  one's overlap decision in turn, one store read and one store write per time, so the
+  request's time grows with the range. Under `BUFFER_ALL` no buffer limit applies and
+  nothing is counted in `buffer_dropped`. v1.32.0 queues the request and works through
+  it incrementally: past 1,000 queued backfill requests one is dropped and counted in
+  `BufferDropped` (`service/worker/scheduler/workflow.go:487-494 @ v1.32.0`); each pass
+  takes at most 10 actions, and only while fewer than 500 starts, half of the 1,000
+  `MaxBufferSize`, are buffered (`workflow.go:212-213, 847-872`); a start past 1,000
+  buffered is dropped and counted (`addStart`, `workflow.go:1354-1361`). For example,
+  one backfill of the hour from 09:00:00 to 10:00:00 on a 1-second schedule under
+  `BUFFER_ALL`, whose workflow never completes, matches 3,601 times. Tokeira starts one
+  run and buffers the other 3,600 before PatchSchedule answers, with `buffer_dropped`
+  0. v1.32.0 answers at once, then adds 10 of the backfill's times each time the
+  scheduler wakes, every second for this schedule: it starts one run, stops adding at
+  500 buffered starts and leaves the rest of the range queued until the buffer
+  drains, with `BufferDropped` 0. In both, the schedule's own firings keep buffering
+  behind the running workflow; v1.32.0 drops and counts each one past 1,000
+  buffered, and Tokeira buffers them all.
 
 ### Phase D — reset
 
@@ -469,8 +596,8 @@ basics after the fork's synchronized read; Ledger rows.
 | `UpdateProtocolBody` (kernel command) | `Accepted` carries `accepted_request: Option<AdmittedUpdateRequest>`; `Completed` `+ identity` | `update.v1.Acceptance.accepted_request`, `update.v1.Response.meta` |
 | `MultiOperationError` (runtime) | `+ StartDeduped` | `StartOutcome` `StartDeduped` (`startworkflow/api.go:887-900`) |
 | Request-id info (runtime) | signal entries `{event_type: SIGNALED, event_id: Option, buffered: bool}` behind the override | `WorkflowExtendedInfo.request_id_infos` |
-| `ScheduleDueAction` (runtime) | `+ manual: bool` | `workflow.go:750-753` |
-| Schedule record (runtime) | resolved `catchup_window`; `state_size_bytes` derived | `spec_processor.go:243-249`, `scheduler.go:745` |
+| `BufferedAction` (runtime) | `+ manual: bool`; `handle_due_action` takes an `ActionOrigin` | `workflow.go:727, 750-753, 1376-1414` |
+| Schedule record (runtime) | resolved `catchup_window`; `state_size_bytes` derived at describe | `spec_processor.go:242-249`, `scheduler.go:745` |
 | Pause gate (edge consult site) | production `false`; conformance override `frontend.WorkflowPauseEnabled` | `constants.go:3634-3638` |
 | Backlinks policy (config) | conformance override `history.enableCHASMSignalBacklinks`, default `false` | `constants.go:3224-3231` |
 | Batch reset operation (`BatchOperationParams::Reset`) | `+ post_reset_overrides: Result<Vec<BatchPostResetOverride>, String>`, `+ reapply_exclude_signal: bool`, `+ reapply_exclude_update: bool` | `BatchOperationReset.post_reset_operations`, `options.reset_reapply_type`, `options.reset_reapply_exclude_types`, `reset_reapply_type` |
@@ -641,10 +768,12 @@ exactly one start, `remaining_actions` is unchanged, and completions are reconci
 
 *For any* schedule with `n` recent actions and `k` future times, the list entry
 carries `min(n, 5)` latest actions and `min(k, 5)` earliest times; for any update
-request, request-id length is checked before payload size, and payload size before
-the memo-update rejection.
+request carrying any set of faults, the refusal is the first fault's in the order
+request-id length, start action, spec durations, payload size, memo rejection; and for
+any create request, the first in the order scheduler workflow ID, request ID set,
+request-id length, spec durations, start action's workflow ID.
 
-**Validates: Requirements 13.1, 13.2, 13.3, 13.4, 13.5**
+**Validates: Requirements 13.1, 13.2, 13.3, 13.4, 13.5, 13.6, 13.7, 13.8**
 
 ### Property 17: Schedule-id filter algebra
 
@@ -772,6 +901,11 @@ Signal-with-start recognises only the run it is itself creating.
 | Pause/unpause field too long | `EdgeError::BadRequest` | `INVALID_ARGUMENT` `"reason is too long."` / `"request id is too long."` / `"identity is too long."` |
 | Pause/unpause without a workflow id | `EdgeError::BadRequest` | `INVALID_ARGUMENT` `"Can't load workflow execution.  WorkflowId not set."` |
 | Schedule request id too long | same | `INVALID_ARGUMENT` `"RequestId length exceeds limit."` |
+| Schedule create without a request id | same | `INVALID_ARGUMENT` `"RequestId is not set on request."` |
+| Schedule or start-action workflow ID too long | same | `INVALID_ARGUMENT` `"WorkflowId exceeds maximum allowed length (<length>/1000)"` |
+| Schedule start action without a workflow type, or with a cron schedule or ID reuse policy | same | `INVALID_ARGUMENT` `"WorkflowType is not set on request."` / `"Scheduled workflow must not contain CronSchedule"` / `"Scheduled workflow must not contain WorkflowIDReusePolicy"` |
+| Schedule update without a start action | same | `INVALID_ARGUMENT` `"Only StartWorkflow action is supported for schedules"` |
+| Schedule patch missing, or notes too long | same | `INVALID_ARGUMENT` `"Patch is not set on request."` / `"Schedule notes exceeds limit."` |
 | Schedule payload over blob limit | same | `INVALID_ARGUMENT` per `CheckEventBlobSizeLimit` |
 | Invalid schedule duration | same | `INVALID_ARGUMENT` `"Invalid schedule spec: interval is not a valid duration: …"` / `"… phase …"` |
 | Unsupported schedule query | existing | `INVALID_ARGUMENT` `"unsupported schedule query"` |

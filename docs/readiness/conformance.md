@@ -118,7 +118,8 @@ The reset suites were measured on 2026-12-12 on macOS, against engine
 `86a0f05e15b535287b350c4a1eac3255fcbe6a0e`. The server is built with
 `cargo build -p tokeirad --features conformance --locked`. Its SHA-256 is
 `71cbd8f276cadc61e9a0fc4914ccf5aedb7c1c7403802c152c221dbcf88f2557`, unchanged across
-all runs. Each invocation uses `GOTOOLCHAIN=go1.26.8`.
+all runs. The Go toolchain is 1.26.8, the version the fork's `go.mod` names; no
+`GOTOOLCHAIN` variable was set.
 
 `TestResetWorkflowTestSuite`, `TestWorkflowResetWithChildTestSuite` and
 `TestWorkflowAPIBatchResetClientTestSuite` ran against a `tokeirad` whose
@@ -137,7 +138,6 @@ TOKEIRA_CONFORMANCE_FRONTEND_ADDR=<frontend-addr> \
 TOKEIRA_CONFORMANCE_CONTROL_ADDR=<control-addr> \
 TOKEIRA_CONFORMANCE_METRICS_ADDR=<metrics-addr> \
 TOKEIRA_CONFORMANCE_AUTH_CALLBACK_URL=<authorization-callback-url> \
-GOTOOLCHAIN=go1.26.8 \
   go run -tags test_dep ./tests/tokeira_conformance_runsuite/ '^<Suite>$'
 ```
 
@@ -155,6 +155,78 @@ suite produced the same counts in all three runs.
 | `TestWorkflowResetTestSuite` | 9 / 3 / 0 | 11 / 1 / 0 | 1 failure: `TestRepeatedResets_FailedWorkflowDoesNotDoubleCountFailedMetric` reads an in-process metric the harness cannot capture; it is to get a registry skip with its cited reason under `v132-lifecycle-fidelity` |
 | `TestWorkflowResetWithChildTestSuite` | 3 / 0 / 6 | 3 / 0 / 6 | Unchanged; existing exclusions retained |
 | `TestWorkflowAPIBatchResetClientTestSuite` | 0 / 3 / 0 | 0 / 3 / 0 | Unchanged; the 3 failures need batch operation type `RESET_WORKFLOW` (17) in describe and the `target_executions` selector, owned by `v132-batch-operations-and-workers` |
+
+### Schedules checkpoint
+
+The schedule suites were measured on 2026-12-12 on macOS, against engine
+`1cfa5c5edeb334f5b490bbbd49fc1304149f2b7e`, the schedules change on the campaign
+branch `022d2f3a05592be64d3b886738289e550e210089`, and conformance fork
+`e5a7b2fa36fd9b3757872998716fcdefaf312a77`. The server is built with
+`cargo build -p tokeirad --features conformance --locked`. Its SHA-256 is
+`e443716662b941e4bfc6c770f41181302d6a12cec34e020546fb43efda5501a7`, the same binary
+for every run. The Go toolchain is 1.26.8, the version the fork's `go.mod` names; no
+`GOTOOLCHAIN` variable was set.
+
+The `tokeirad` configuration file holds the network settings, the HTTP API's two
+additional forwarded headers, and an `[emergency]` table with
+`start_admission = "shadow"`. Each run used a fresh process, started and reached as
+the [reset checkpoint](#reset-checkpoint) shows.
+
+Counts are terminal Go leaf outcomes (pass / fail / skip), excluding parent nodes.
+The "before" column is the recorded v1.32.0 baseline
+(`.kiro/specs/temporal-v1.32-compatibility/reference/outcomes-v1.32.0.json`); for
+`TestScheduleCHASM` it also gives the leaves that run did not finish. Each suite
+produced the same counts in all three runs, and no leaf failed in any of them.
+
+| Suite | Before (P / F / S) | Each of final runs 1–3 (P / F / S) | Checkpoint status |
+|---|---:|---:|---|
+| `TestScheduleV1` | 36 / 8 / 5 | 45 / 0 / 1 | Clean; v1.32.0's own skip and existing exclusions retained |
+| `TestScheduleCHASM` | 4 / 13 / 1, 40 unfinished | 58 / 0 / 10 | Clean; v1.32.0's own skips and existing exclusions retained |
+| `TestScheduleCountsVisibility` | 0 / 1 / 0 | 1 / 0 / 0 | Clean |
+| `TestScheduleNextActionTimeVisibility` | 0 / 1 / 0 | 1 / 0 / 0 | Clean |
+| `TestScheduleManyCalendars` | 0 / 1 / 0 | 1 / 0 / 0 | Clean |
+| `TestScheduleFarFutureActionTimes` | 1 / 0 / 0 | 1 / 0 / 0 | Clean |
+
+Three skips are v1.32.0's own, which v1.32.0 never runs either:
+`Backfill/BufferOneOverlap` in both suites (`tests/schedule_test.go:4531 @ v1.32.0`)
+and `TestScheduleCHASM/TestUpdateScheduleMemoOnly`
+(`tests/schedule_test.go:4019 @ v1.32.0`).
+
+Every other excluded leaf is a schedule entry in the fork's skip registry
+(`tests/testcore/tokeira_conformance_skip.go`). The suite runner passes the deepest
+entries to `go test -skip`, so those leaves never start and appear in no count; the
+others start and report a skip. Grouped by the reason their entries give:
+
+- **The internal `temporal-sys-scheduler` workflow.** `TestScheduleV1/TestRefresh`
+  and `TestScheduleV1/TestNextTimeCache` read or signal it; Tokeira owns a native
+  schedule store. Neither starts.
+- **The internal scheduler client.** `TestScheduleV1/TestCreatesCHASMSentinel` and
+  `TestScheduleV1/TestSkipsCHASMSentinelWhenDisabled` inspect CHASM migration
+  sentinels through it, and `TestScheduleCHASM/TestMigrationCallbackAttach` seeds a
+  scheduler from migration state through it; Tokeira has no internal scheduler
+  service. The first two never start; the third reports a skip.
+- **`scheduler.tweakables` overrides.** The seven `TestScheduleCHASM/IdleClose/*`
+  leaves and `TestScheduleCHASM/PausedBehavior/DropsCatchup` shorten the idle time to
+  3 s, and `TestScheduleCHASM/TestBufferOverrunDropsActions` shrinks the buffer to 2
+  actions; Tokeira keeps configuration constant and takes no such override. The
+  first eight never start; the ninth reports a skip.
+- **Behaviour only the CHASM scheduler has.** v1.32.0 reaches that scheduler only
+  through an experiment its default configuration allows for no namespace, and its
+  default workflow-backed scheduler, like Tokeira, has none of these:
+  `TestCreatesWorkflowSentinel` (the sentinel workflow that reserves the ID),
+  `TestPatchRejectsExcessBackfillers` (the concurrent-backfiller limit),
+  `TestResetWithAdditionalCallback_HSMCallbacks`,
+  `TestResetWithAdditionalCallback_ChasmCallbacks` and
+  `TestScheduledWorkflowContinueAsNewCompletion` (the scheduler's completion callback
+  on the workflows it starts), and `TestUpdateScheduleMemo` (memo updates). All six,
+  in `TestScheduleCHASM`, report a skip.
+
+Against the recorded run, `TestScheduleCountsVisibility`,
+`TestScheduleNextActionTimeVisibility` and `TestScheduleManyCalendars` now pass, as
+do its eight `TestScheduleV1` failures and the nine `TestScheduleCHASM` failures
+outside the registry. Every `TestScheduleCHASM` test the recorded run did not finish
+now passes, other than the leaves the registry excludes and v1.32.0's own
+`Backfill/BufferOneOverlap` skip.
 
 ## Tier-2 functional corpus — cluster status
 

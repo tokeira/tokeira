@@ -1,0 +1,5 @@
+kind: changed
+body: Describing a schedule reports the catchup window in force and a positive state size.
+time: 2026-12-12T14:17:46+00:00
+custom:
+    Slice: 1d7f4365-e0b9-43f5-b168-1719970b7b1b

@@ -1,0 +1,5 @@
+kind: fixed
+body: ListSchedules and CountSchedules now refuse a query naming a search attribute the namespace has not registered with INVALID_ARGUMENT, as v1.32.0 does.
+time: 2026-12-12T15:30:00+00:00
+custom:
+    Slice: 220563bc-a565-4479-90e0-f99677d35350

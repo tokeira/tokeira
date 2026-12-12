@@ -783,14 +783,27 @@ the `ScheduleId` operators and schedule search attributes `1.32.0` accepts.
 4. IF a schedule query names a reserved field, THEN `ListSchedules` and
    `CountSchedules` SHALL fail `INVALID_ARGUMENT`
    `invalid query filter for schedules: cannot filter on "<name>"`. A reserved field is
-   a system or predefined search attribute, `NamespaceId`, `Memo`, `MemoEncoding`,
-   `VisibilityTaskKey`, or any name starting `Temporal`, except
+   a system or predefined search attribute or any name starting `Temporal`, except
    `TemporalSchedulePaused` (`service/worker/scheduler/query.go:70-110`,
    `common/searchattribute/sadefs/constants.go:186-193, 299-311 @ v1.32.0`). For
    example, `ExecutionDuration > '1s'` and `TemporalScheduleId = 'nightly'` are both
    refused, and `TemporalSchedulePaused = true` is accepted
    (`tests/schedule_test.go:1135-1140`). A malformed predicate anywhere in the query is
    refused as unsupported first, as v1.32.0 resolves every name before it checks any.
+5. IF a schedule query names a field that resolves to no search attribute, THEN
+   `ListSchedules` and `CountSchedules` SHALL fail `INVALID_ARGUMENT`
+   `invalid query: invalid search attribute: <name>`, before any name is checked for
+   reservation. A name resolves when it is a system or predefined search attribute, a
+   custom search attribute the namespace registers, `ScheduleId` or
+   `TemporalScheduleId`, or one of these once the `Temporal` prefix is added or removed
+   (`common/persistence/visibility/store/query/resolve.go:13-85`,
+   `common/persistence/visibility/store/query/errors.go:22, 34-36 @ v1.32.0`). For
+   example, `Foo = 'x'` with no custom attribute `Foo`, `paused = true`, `notes = 'x'`
+   and `NamespaceId = 'ns'` are refused as unknown;
+   `ExecutionDuration > '1s' AND Foo = 'x'` is refused for `Foo`; and
+   `CustomKeywordField = 'x'` is accepted once the namespace registers
+   `CustomKeywordField`. A deployment without a search-attribute registry refuses no
+   name as unknown.
 
 ### Requirement 15: Schedule describe fidelity
 

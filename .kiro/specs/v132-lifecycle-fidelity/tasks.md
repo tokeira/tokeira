@@ -290,8 +290,14 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       workflows live; `describe_drops_a_scheduled_run_once_its_chain_has_closed`
       pins the rule. `compile_calendar_spec` in
       `crates/tokeira-edge/src/translate/schedule.rs` spans `*` over the whole field;
-      `a_wildcard_time_field_spans_its_whole_range` pins it.
-    - _Requirements: 14.4, 15.6, 15.7_
+      `a_wildcard_time_field_spans_its_whole_range` pins it. `check_schedule_query`
+      in `crates/tokeira-edge/src/workflow_service.rs` refuses a name the
+      namespace's registry does not resolve, before the reserved check, for list and
+      count alike; `namespace`, `notes`, `paused` and `schedule_id` are read as
+      search attributes, so they meet the same refusal. `schedule_query_names_resolve_before_reservation_as_v1_32_0_does`
+      pins the text, the dropped spellings, a registered custom attribute and the
+      order against reserved names and malformed predicates.
+    - _Requirements: 14.4, 14.5, 15.6, 15.7_
   - [ ] 3.9 Checkpoint: bar green; `TestScheduleV1`, `TestScheduleCHASM`,
     `TestScheduleCountsVisibility`, `TestScheduleNextActionTimeVisibility`,
     `TestScheduleManyCalendars`, `TestScheduleFarFutureActionTimes` clean or classified

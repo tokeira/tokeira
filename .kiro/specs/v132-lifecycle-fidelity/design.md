@@ -420,14 +420,29 @@ satisfies only `IS NULL`. A literal a system attribute cannot hold, `STARTS_WITH
 non-text system attribute, an empty `IN` list or an unknown operator fails
 `INVALID_ARGUMENT` `"unsupported schedule query"`. For example,
 `ScheduleRunningWorkflowCount >= 1` lists the schedules with a workflow running, and
-`ScheduleRunningWorkflowCount = 'two'` is refused. Once the whole query compiles,
-a name v1.32.0 reserves (a system or predefined search attribute, `NamespaceId`,
-`Memo`, `MemoEncoding`, `VisibilityTaskKey`, or any `Temporal`-prefixed name but
-`TemporalSchedulePaused`) fails `INVALID_ARGUMENT`
-`invalid query filter for schedules: cannot filter on "<name>"`
-(`service/worker/scheduler/query.go:70-110 @ v1.32.0`); the runtime carries the
-message to the edge unchanged. `TemporalScheduleId` is such a name: v1.32.0 refuses it
-before its schedule-id rewrite runs. v1.32.0 supplies the three
+`ScheduleRunningWorkflowCount = 'two'` is refused. The schedule's own fields are
+`ScheduleId`, `TemporalSchedulePaused` and `SchedulePaused` (which v1.32.0 resolves by
+adding the `Temporal` prefix) and the three scheduler attributes; every other name is
+a search attribute. Before the store lists or counts, the edge's
+`check_schedule_query` validates the names in v1.32.0's order
+(`service/worker/scheduler/query.go:70-110 @ v1.32.0`). First the whole query must
+parse. Then every name must resolve: a system or predefined attribute, a custom
+attribute the namespace registers, `ScheduleId` under either spelling, or one of these
+with the `Temporal` prefix toggled
+(`common/persistence/visibility/store/query/resolve.go:13-85 @ v1.32.0`). The first
+that does not, left to right, fails `INVALID_ARGUMENT`
+`invalid query: invalid search attribute: <name>`. The registry is read through
+`VisibilityApi::search_attribute_types`, the seam that admits search attributes on
+writes, one read per name. Last, a name v1.32.0 reserves (a system or predefined
+search attribute or any `Temporal`-prefixed name but `TemporalSchedulePaused`) fails
+`INVALID_ARGUMENT` `invalid query filter for schedules: cannot filter on "<name>"`.
+For example, `ExecutionDuration > '1s' AND Foo = 'x'` is refused for `Foo` when the
+namespace has no `Foo`, and for `ExecutionDuration` when it has one.
+`TemporalScheduleId` resolves but is reserved, so v1.32.0 refuses it before its
+schedule-id rewrite runs. `NamespaceId`, `Memo`, `MemoEncoding` and
+`VisibilityTaskKey` are in no type map, so they are refused as unknown. Without a
+registry the edge refuses no name as unknown, and `compile_schedule_filter` still
+refuses reserved names, including those four. v1.32.0 supplies the three
 scheduler attributes to its query validator only when CHASM schedulers are enabled,
 and with the workflow-backed scheduler, its default, refuses them as unknown
 (`service/frontend/workflow_handler.go:5158-5177 @ v1.32.0`). Tokeira accepts them

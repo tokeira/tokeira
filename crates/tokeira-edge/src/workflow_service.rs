@@ -4390,6 +4390,48 @@ impl WorkflowService {
         Ok(())
     }
 
+    /// Refuse a non-empty schedule query as v1.32.0 does before it lists or
+    /// counts anything.
+    ///
+    /// v1.32.0 validates a schedule query against the namespace's registered
+    /// search attributes (`service/frontend/workflow_handler.go:5138-5190`,
+    /// `service/worker/scheduler/query.go:70-110 @ v1.32.0`), so a name the
+    /// namespace has not registered is refused rather than matching nothing.
+    /// The registry is read through the same
+    /// [`VisibilityApi::search_attribute_types`] seam that admits search
+    /// attributes on writes, one read per name the query reads; a query can
+    /// name only as many attributes as its text holds, so the reads are
+    /// bounded by the query itself. A deployment without a registry refuses
+    /// no name as unknown, as it does on writes; the schedule store's own
+    /// compile still refuses reserved names.
+    pub async fn check_schedule_query(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        query: &str,
+    ) -> Result<(), EdgeError> {
+        let names = tokeira_projection::filter::schedule_query_attribute_names(query)
+            .map_err(|error| EdgeError::BadRequest(error.to_string()))?;
+        let mut custom = HashSet::new();
+        for candidate in names.iter().filter_map(|name| {
+            tokeira_projection::filter::schedule_attribute_custom_candidate(name)
+        }) {
+            match self
+                .visibility
+                .search_attribute_types(namespace_id, &[candidate.to_owned()])
+                .await
+                .map_err(EdgeError::from)?
+            {
+                tokeira_projection::SearchAttributeLookup::Registered(_) => {
+                    custom.insert(candidate);
+                }
+                tokeira_projection::SearchAttributeLookup::Unknown(_) => {}
+                tokeira_projection::SearchAttributeLookup::Unavailable => return Ok(()),
+            }
+        }
+        tokeira_projection::filter::check_schedule_query_names(&names, |name| custom.contains(name))
+            .map_err(|error| EdgeError::BadRequest(error.to_string()))
+    }
+
     /// The schedule's tracked workflows that are still running, as describe
     /// reports them.
     ///

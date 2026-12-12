@@ -2828,6 +2828,9 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             req.maximum_page_size as usize
         };
         let query = req.query.trim();
+        if !query.is_empty() {
+            self.inner.check_schedule_query(namespace_id, query).await?;
+        }
         let now = self.inner.clock().now();
         let (mut entries, next_page_token) = self
             .inner
@@ -3133,6 +3136,9 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .await
             .map_err(namespace_resolution_status)?;
         let query = req.query.trim();
+        if !query.is_empty() {
+            self.inner.check_schedule_query(namespace_id, query).await?;
+        }
         let count = self
             .inner
             .schedule_store()

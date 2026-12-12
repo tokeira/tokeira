@@ -553,9 +553,7 @@ fn schedule_matches(
         .and_then(|times| times.first().copied());
     filter.matches(&ScheduleFilterTarget {
         schedule_id: &schedule.schedule_id.0,
-        namespace_id: schedule.namespace_id,
         paused: schedule.state.paused,
-        notes: &schedule.state.notes,
         search_attributes: &schedule.search_attributes,
         next_action_time,
         running_workflow_count: schedule.info.running_workflows.len() as i64,

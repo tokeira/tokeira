@@ -280,7 +280,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `the_start_action_checks_follow_the_workflow_id_in_v1_32_0_order` pin the
       limits, the texts and the order.
     - _Requirements: 13.6, 13.7, 13.8_
-  - [x] 3.10 Reserved names, live running workflows and wildcard calendar fields
+  - [x] 3.11 Reserved names, live running workflows and wildcard calendar fields
     - DONE 2026-12-12. `compile_schedule_filter` in
       `crates/tokeira-projection/src/filter.rs` refuses reserved names and
       `ScheduleCountError::InvalidQuery` carries the text to the edge;
@@ -298,7 +298,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       pins the text, the dropped spellings, a registered custom attribute and the
       order against reserved names and malformed predicates.
     - _Requirements: 14.4, 14.5, 15.6, 15.7_
-  - [x] 3.11 Remove a schedule after its idle retention
+  - [x] 3.12 Remove a schedule after its idle retention
     - DONE 2026-12-12. `ScheduleStore::remove_expired`, `schedule_last_event` and
       `SCHEDULE_RETENTION` in `crates/tokeira-runtime/src/schedule.rs`, called by
       `evaluate_all_schedules` after each tick's actions.
@@ -312,7 +312,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `the_engine_removes_a_loaded_schedule_on_its_first_tick_past_the_expiration` pin
       the rule.
     - _Requirements: 15.8_
-  - [x] 3.12 Set a schedule's update time only on an update
+  - [x] 3.13 Set a schedule's update time only on an update
     - DONE 2026-12-12. `ScheduleInfo::update_time` is `Option<OffsetDateTime>`, `None`
       at creation; `trigger_schedule_action` and the edge's `trigger_scheduled_workflow`
       no longer write it, and describe emits it only when set.
@@ -320,11 +320,19 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `create_initializes_info`, `describe_reports_an_update_time_only_after_an_update`
       and the scheduled retry-defaults tests pin it.
     - _Requirements: 15.9_
-  - [ ] 3.9 Checkpoint: bar green; `TestScheduleV1`, `TestScheduleCHASM`,
+  - [x] 3.9 Checkpoint: bar green; `TestScheduleV1`, `TestScheduleCHASM`,
     `TestScheduleCountsVisibility`, `TestScheduleNextActionTimeVisibility`,
     `TestScheduleManyCalendars`, `TestScheduleFarFutureActionTimes` clean or classified
     three times; Ledger rows.
     - _Requirements: 18.4_
+    - DONE: the bar passed on Linux at engine `022d2f3a` (rustfmt check, `cargo lint`
+      with no warnings, `cargo check --workspace`, nextest 5,652 passed and 11 skipped,
+      doctests, rustdoc with `-D warnings`). Three fresh-process runs each, with the
+      same counts every time and no failure: `TestScheduleV1` 45 / 0 / 1 and
+      `TestScheduleCHASM` 58 / 0 / 10, their skips and unstarted leaves being v1.32.0's
+      own skips and the fork's registry exclusions; the four single-test suites
+      1 / 0 / 0 each. Ledger rows under "Schedules checkpoint" in
+      `docs/readiness/conformance.md`.
 
 - [x] 4. Phase D — reset
   - [x] 4.1 `reset_run_id` on extended info; deprecated override fields on describe
@@ -423,8 +431,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "1.23": ["1.21"], "1.24": ["1.23"],
   "2.1": ["1.19"], "2.2": ["2.1"],
   "3.1": ["1.19"], "3.2": ["3.1"], "3.3": ["5.3"], "3.4": ["3.3"], "3.5": [], "3.6": ["3.5"],
-  "3.7": ["1.19"], "3.8": ["3.7"], "3.9": ["3.2", "3.4", "3.6", "3.8", "3.10"],
-  "3.10": ["3.3"],
+  "3.7": ["1.19"], "3.8": ["3.7"], "3.9": ["3.2", "3.4", "3.6", "3.8", "3.10", "3.11", "3.12", "3.13"],
+  "3.10": ["3.3"], "3.11": ["3.3"], "3.12": [], "3.13": [],
   "4.1": ["1.19"], "4.2": ["4.1"], "4.3": ["4.1"], "4.4": ["4.2"], "4.5": ["4.3", "4.4"],
   "5.1": [], "5.2": ["1.11", "2.1"], "5.3": [], "5.4": ["1.19"], "5.5": ["2.2", "3.9", "4.5", "5.1", "5.2", "5.4"]
 }

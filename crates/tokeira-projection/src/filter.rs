@@ -177,6 +177,26 @@ impl ScheduleFilterExpr {
         }
     }
 
+    /// The first name in the query that v1.32.0 refuses for schedules. Every
+    /// name the schedule itself answers parses to a dedicated field, so only
+    /// a name read as a search attribute can be reserved.
+    fn reserved_name(&self) -> Option<&str> {
+        match self {
+            Self::And(left, right) | Self::Or(left, right) => {
+                left.reserved_name().or_else(|| right.reserved_name())
+            }
+            Self::Compare { field, .. }
+            | Self::In { field, .. }
+            | Self::StartsWith { field, .. }
+            | Self::IsNull { field, .. } => match field {
+                ScheduleField::SearchAttribute(name) if is_reserved_for_schedules(name) => {
+                    Some(name)
+                }
+                _ => None,
+            },
+        }
+    }
+
     fn references(&self, wanted: &ScheduleField) -> bool {
         match self {
             Self::And(left, right) | Self::Or(left, right) => {
@@ -205,9 +225,13 @@ enum ScheduleField {
 impl ScheduleField {
     fn parse(input: &str) -> Self {
         match input.trim() {
-            // v1.32.0 accepts the name with or without the reserved `Temporal`
-            // prefix (`schedule_id_query_rewriter.go:146-150 @ v1.32.0`).
-            "schedule_id" | "ScheduleId" | "TemporalScheduleId" => Self::ScheduleId,
+            // `TemporalScheduleId` is not an alias here: it carries the reserved
+            // prefix, so v1.32.0's validator refuses it before the rewrite that
+            // would accept it runs (`service/worker/scheduler/query.go:100-106`,
+            // `service/frontend/workflow_handler.go:5169-5186 @ v1.32.0`). It
+            // falls through to a search attribute and `compile_schedule_filter`
+            // refuses it.
+            "schedule_id" | "ScheduleId" => Self::ScheduleId,
             "namespace" | "Namespace" => Self::Namespace,
             "paused" | "Paused" | "TemporalSchedulePaused" | "SchedulePaused" => Self::Paused,
             "notes" | "Notes" => Self::Notes,
@@ -345,9 +369,36 @@ pub fn compile_schedule_filter(query: &str) -> Result<ScheduleFilter> {
     if input.is_empty() {
         return Err(anyhow!("unsupported schedule query"));
     }
-    Ok(ScheduleFilter {
-        expr: compile_schedule_expr(input)?,
-    })
+    let expr = compile_schedule_expr(input)?;
+    // v1.32.0 resolves every name before it checks any for reservation, so a
+    // malformed predicate anywhere in the query wins over a reserved name
+    // (`service/worker/scheduler/query.go:70-110 @ v1.32.0`); the check
+    // therefore runs on the compiled tree, not predicate by predicate.
+    if let Some(name) = expr.reserved_name() {
+        return Err(anyhow!(
+            "invalid query filter for schedules: cannot filter on {name:?}"
+        ));
+    }
+    Ok(ScheduleFilter { expr })
+}
+
+/// Internal field names `sadefs.IsReserved` reports beyond the standard
+/// catalog (`common/searchattribute/sadefs/constants.go:186-193 @ v1.32.0`).
+const RESERVED_FIELD_NAMES: &[&str] = &["NamespaceId", "MemoEncoding", "Memo", "VisibilityTaskKey"];
+
+/// Whether v1.32.0's schedule-query validator refuses `name`: every system,
+/// predefined or reserved name and every `Temporal`-prefixed name, except
+/// `TemporalSchedulePaused`, which a schedule publishes
+/// (`service/worker/scheduler/query.go:100-106`,
+/// `common/searchattribute/sadefs/constants.go:299-311 @ v1.32.0`). The
+/// standard catalog is `sadefs`' system and predefined tables.
+fn is_reserved_for_schedules(name: &str) -> bool {
+    name != "TemporalSchedulePaused"
+        && (name.starts_with("Temporal")
+            || RESERVED_FIELD_NAMES.contains(&name)
+            || crate::system_attrs::STANDARD_SEARCH_ATTRIBUTES
+                .iter()
+                .any(|attr| attr.name == name))
 }
 
 fn compile_schedule_expr(input: &str) -> Result<ScheduleFilterExpr> {
@@ -1084,6 +1135,44 @@ mod tests {
             "= 'x'",
         ] {
             assert!(compile_schedule_filter(query).is_err(), "{query}");
+        }
+    }
+
+    #[test]
+    fn schedule_filter_refuses_reserved_names_as_v1_32_0_does() {
+        for (query, name) in [
+            ("ExecutionDuration > '1s'", "ExecutionDuration"),
+            ("WorkflowType = 'scheduler'", "WorkflowType"),
+            ("BatcherUser = 'someone'", "BatcherUser"),
+            ("NamespaceId = 'ns'", "NamespaceId"),
+            ("TemporalScheduleId = 'nightly'", "TemporalScheduleId"),
+            ("TemporalScheduledById IS NULL", "TemporalScheduledById"),
+            (
+                "TemporalSchedulePaused = false AND (ScheduleId = 'a' OR StartTime > 0)",
+                "StartTime",
+            ),
+        ] {
+            let error = compile_schedule_filter(query).expect_err(query);
+            assert_eq!(
+                error.to_string(),
+                format!("invalid query filter for schedules: cannot filter on \"{name}\""),
+                "{query}"
+            );
+        }
+        // A malformed predicate anywhere wins over a reserved name.
+        assert_eq!(
+            compile_schedule_filter("ExecutionDuration > 1 AND ScheduleId IN ()")
+                .expect_err("malformed")
+                .to_string(),
+            "unsupported schedule query"
+        );
+        for query in [
+            "TemporalSchedulePaused = true",
+            "SchedulePaused = true",
+            "ScheduleId = 'nightly'",
+            "CustomKeywordField = 'x'",
+        ] {
+            compile_schedule_filter(query).expect(query);
         }
     }
 

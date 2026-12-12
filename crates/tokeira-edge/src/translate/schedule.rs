@@ -1018,10 +1018,13 @@ fn interval_to_proto(interval: &domain::IntervalSpec) -> proto_schedule::Interva
 pub fn compile_calendar_spec(
     calendar: proto_schedule::CalendarSpec,
 ) -> Result<domain::StructuredCalendarSpec, Status> {
+    // An empty second, minute or hour means 0, but `*` and a stepped start
+    // span the field's whole range (`service/worker/scheduler/calendar.go:226-228
+    // @ v1.32.0`): `minute: "*"` fires every minute, not only at minute 0.
     Ok(domain::StructuredCalendarSpec {
-        second: parse_calendar_field(&calendar.second, 0, 0, true)?,
-        minute: parse_calendar_field(&calendar.minute, 0, 0, true)?,
-        hour: parse_calendar_field(&calendar.hour, 0, 0, true)?,
+        second: parse_calendar_field(&calendar.second, 0, 59, true)?,
+        minute: parse_calendar_field(&calendar.minute, 0, 59, true)?,
+        hour: parse_calendar_field(&calendar.hour, 0, 23, true)?,
         day_of_month: parse_calendar_field(&calendar.day_of_month, 1, 31, false)?,
         month: parse_calendar_field(&calendar.month, 1, 12, false)?,
         year: parse_calendar_field(&calendar.year, 1970, 9999, false)?,
@@ -1194,6 +1197,36 @@ fn retry_policy_from_domain(value: &RetryPolicy) -> common::RetryPolicy {
 mod tests {
     use super::*;
     use tokeira_proto::taskqueue;
+
+    #[test]
+    fn a_wildcard_time_field_spans_its_whole_range() {
+        let spans = |ranges: &[domain::Range]| {
+            ranges
+                .iter()
+                .map(|range| (range.start, range.end, range.step))
+                .collect::<Vec<_>>()
+        };
+        let compiled = compile_calendar_spec(proto_schedule::CalendarSpec {
+            second: "7".to_string(),
+            minute: "*".to_string(),
+            hour: "*/6".to_string(),
+            ..Default::default()
+        })
+        .expect("valid calendar");
+        assert_eq!(spans(&compiled.second), [(7, 7, 1)]);
+        assert_eq!(spans(&compiled.minute), [(0, 59, 1)]);
+        assert_eq!(spans(&compiled.hour), [(0, 23, 6)]);
+
+        let defaults = compile_calendar_spec(proto_schedule::CalendarSpec {
+            second: "*".to_string(),
+            ..Default::default()
+        })
+        .expect("valid calendar");
+        assert_eq!(spans(&defaults.second), [(0, 59, 1)]);
+        assert_eq!(spans(&defaults.minute), [(0, 0, 1)]);
+        assert_eq!(spans(&defaults.hour), [(0, 0, 1)]);
+        assert_eq!(spans(&defaults.day_of_month), [(1, 31, 1)]);
+    }
 
     fn minimal_action() -> proto_schedule::ScheduleAction {
         proto_schedule::ScheduleAction {

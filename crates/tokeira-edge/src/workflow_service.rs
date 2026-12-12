@@ -1372,6 +1372,25 @@ pub trait WorkerDeploymentRuntimeApi: Send + Sync + 'static {
     }
 }
 
+/// Whether a scheduled start whose run ID is `started` still counts as running,
+/// given the workflow ID's latest run as `(status, run_id, first_run_id)`:
+/// `None` when it could not be read, `Some(None)` when it was not found.
+/// An unreadable workflow is assumed running and a missing one is not; a
+/// found one counts while its latest run is open and in the started chain
+/// (`service/frontend/workflow_handler.go:4518-4533 @ v1.32.0`).
+fn schedule_run_still_running(
+    latest: Option<Option<(ExecutionStatus, RunId, Option<RunId>)>>,
+    started: RunId,
+) -> bool {
+    match latest {
+        None => true,
+        Some(None) => false,
+        Some(Some((status, run_id, first_run_id))) => {
+            status.is_open() && first_run_id.unwrap_or(run_id) == started
+        }
+    }
+}
+
 #[async_trait]
 pub trait ExecutionResolver: Send + Sync + 'static {
     async fn current_run_key(&self, namespace: &str, workflow_id: &str) -> Result<Option<RunKey>>;
@@ -4369,6 +4388,37 @@ impl WorkflowService {
             }
         }
         Ok(())
+    }
+
+    /// The schedule's tracked workflows that are still running, as describe
+    /// reports them.
+    ///
+    /// The scheduler learns of a completion only on its next tick, so describe
+    /// checks each tracked workflow live, as v1.32.0 does: it keeps one only
+    /// while the workflow ID's latest run is running and belongs to the chain
+    /// the schedule started, drops one that is not found, and keeps one it
+    /// cannot read (`service/frontend/workflow_handler.go:4516-4533 @ v1.32.0`).
+    /// The stored set is left alone; the next tick records the completion, as
+    /// v1.32.0's refresh signal does (`:4535-4550`).
+    pub async fn schedule_running_workflows(
+        &self,
+        namespace: &str,
+        workflows: &[WorkflowExecution],
+    ) -> Vec<WorkflowExecution> {
+        let mut running = Vec::with_capacity(workflows.len());
+        for workflow in workflows {
+            let latest = self
+                .resolver
+                .describe_execution(namespace, &workflow.workflow_id.0, None)
+                .await;
+            let latest = latest
+                .map(|found| found.map(|run| (run.status, run.run_id, run.first_run_id)))
+                .ok();
+            if schedule_run_still_running(latest, workflow.run_id) {
+                running.push(workflow.clone());
+            }
+        }
+        running
     }
 
     /// One manual action, from a trigger or a backfill. It runs whether or not
@@ -11179,6 +11229,32 @@ pub fn not_wired_runtime() -> anyhow::Error {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn describe_drops_a_scheduled_run_once_its_chain_has_closed() {
+        use super::{ExecutionStatus, RunId, schedule_run_still_running};
+        let started = RunId(uuid::Uuid::from_u128(1));
+        let successor = RunId(uuid::Uuid::from_u128(2));
+        let unrelated = RunId(uuid::Uuid::from_u128(3));
+        let open = ExecutionStatus::Running;
+        let closed = ExecutionStatus::Completed;
+        for (latest, expected) in [
+            (Some(Some((open, started, None))), true),
+            (Some(Some((open, started, Some(started)))), true),
+            (Some(Some((closed, started, Some(started)))), false),
+            (Some(Some((open, successor, Some(started)))), true),
+            (Some(Some((closed, successor, Some(started)))), false),
+            (Some(Some((open, unrelated, Some(unrelated)))), false),
+            (Some(None), false),
+            (None, true),
+        ] {
+            assert_eq!(
+                schedule_run_still_running(latest, started),
+                expected,
+                "{latest:?}"
+            );
+        }
+    }
+
     #[test]
     fn start_internal_errors_hide_storage_identifiers_without_changing_status() {
         let original = "run-key=private bundle=17 shard=4 store-reason";

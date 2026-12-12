@@ -407,8 +407,7 @@ and ID reuse policy. The payload sizes use the `limit.blobSize.*` accessors in
 `crates/tokeira-projection/src/filter.rs` parses comparisons (`=`, `!=`, `>`, `>=`, `<`,
 `<=`), `IN`, `NOT IN`, `STARTS_WITH`, `NOT STARTS_WITH`, `BETWEEN`, `IS NULL` and
 `IS NOT NULL`, with case-insensitive keywords, joined by `AND` and `OR` with SQL
-precedence (`OR` binds looser) and parentheses. `ScheduleId` (or `TemporalScheduleId`)
-compares the schedule's ID, which is never null, as v1.32.0's rewrite to a `WorkflowId`
+precedence (`OR` binds looser) and parentheses. `ScheduleId` compares the schedule's ID, which is never null, as v1.32.0's rewrite to a `WorkflowId`
 comparison implies; a custom search attribute named `ScheduleId` takes precedence
 (`service/worker/scheduler/schedule_id_query_rewriter.go:29-74, 98-150 @ v1.32.0`).
 `ScheduleNextActionTime` (RFC 3339 text or integer nanoseconds),
@@ -421,7 +420,14 @@ satisfies only `IS NULL`. A literal a system attribute cannot hold, `STARTS_WITH
 non-text system attribute, an empty `IN` list or an unknown operator fails
 `INVALID_ARGUMENT` `"unsupported schedule query"`. For example,
 `ScheduleRunningWorkflowCount >= 1` lists the schedules with a workflow running, and
-`ScheduleRunningWorkflowCount = 'two'` is refused. v1.32.0 supplies the three
+`ScheduleRunningWorkflowCount = 'two'` is refused. Once the whole query compiles,
+a name v1.32.0 reserves (a system or predefined search attribute, `NamespaceId`,
+`Memo`, `MemoEncoding`, `VisibilityTaskKey`, or any `Temporal`-prefixed name but
+`TemporalSchedulePaused`) fails `INVALID_ARGUMENT`
+`invalid query filter for schedules: cannot filter on "<name>"`
+(`service/worker/scheduler/query.go:70-110 @ v1.32.0`); the runtime carries the
+message to the edge unchanged. `TemporalScheduleId` is such a name: v1.32.0 refuses it
+before its schedule-id rewrite runs. v1.32.0 supplies the three
 scheduler attributes to its query validator only when CHASM schedulers are enabled,
 and with the workflow-backed scheduler, its default, refuses them as unknown
 (`service/frontend/workflow_handler.go:5158-5177 @ v1.32.0`). Tokeira accepts them

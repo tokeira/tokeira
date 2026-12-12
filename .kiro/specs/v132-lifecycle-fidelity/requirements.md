@@ -780,6 +780,17 @@ the `ScheduleId` operators and schedule search attributes `1.32.0` accepts.
    1012`; `tests/schedule_test.go:5157-5236, 5460-5525`).
 3. IF a query uses an unsupported field or operator, THEN THE request SHALL fail
    `INVALID_ARGUMENT` as today.
+4. IF a schedule query names a reserved field, THEN `ListSchedules` and
+   `CountSchedules` SHALL fail `INVALID_ARGUMENT`
+   `invalid query filter for schedules: cannot filter on "<name>"`. A reserved field is
+   a system or predefined search attribute, `NamespaceId`, `Memo`, `MemoEncoding`,
+   `VisibilityTaskKey`, or any name starting `Temporal`, except
+   `TemporalSchedulePaused` (`service/worker/scheduler/query.go:70-110`,
+   `common/searchattribute/sadefs/constants.go:186-193, 299-311 @ v1.32.0`). For
+   example, `ExecutionDuration > '1s'` and `TemporalScheduleId = 'nightly'` are both
+   refused, and `TemporalSchedulePaused = true` is accepted
+   (`tests/schedule_test.go:1135-1140`). A malformed predicate anywhere in the query is
+   refused as unsupported first, as v1.32.0 resolves every name before it checks any.
 
 ### Requirement 15: Schedule describe fidelity
 
@@ -815,6 +826,17 @@ state size described as `1.32.0` describes them.
    schedule drains as continued-as-new runs complete, and that completing a reset run
    completes the original action (`tests/schedule_test.go:443, 1549-1672, 2536, 2566,
    2605-2612, 2733, 2778-2785`).
+6. WHEN a schedule is described, THE `info.running_workflows` SHALL list only the
+   tracked workflows whose latest run is still running and belongs to the chain the
+   schedule started; a workflow that is not found is left out and one that cannot be
+   read is kept (`service/frontend/workflow_handler.go:4516-4533 @ v1.32.0`). For
+   example, describing a schedule right after its last backfilled run completes lists
+   no running workflow, though the scheduler records the completion on its next tick
+   (`tests/schedule_test.go:4508-4514`).
+7. WHEN a calendar's `second`, `minute` or `hour` is `*` or a stepped range such as
+   `*/6`, THE calendar SHALL span the field's whole range (0–59, 0–59, 0–23); an empty
+   field means 0 (`service/worker/scheduler/calendar.go:226-228 @ v1.32.0`). For
+   example, `{second: "7", minute: "*", hour: "*"}` fires at second 7 of every minute.
 
 ### Requirement 16: Reset linkage and chain reapply
 

@@ -2710,6 +2710,10 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .map_err(schedule_error_status)?;
         entry.info.future_action_times =
             compute_next_times(&entry.spec, self.inner.clock().now(), 10, &schedule_id);
+        entry.info.running_workflows = self
+            .inner
+            .schedule_running_workflows(&req.namespace, &entry.info.running_workflows)
+            .await;
         Ok(Response::new(
             schedule::describe_schedule_response_to_proto(&entry),
         ))
@@ -2835,7 +2839,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 (!query.is_empty()).then_some(query),
                 now,
             )
-            .map_err(|_| Status::invalid_argument("unsupported schedule query"))?;
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
         for entry in &mut entries {
             entry.info.future_action_times =
                 compute_next_times(&entry.spec, now, 10, &entry.schedule_id);
@@ -3137,7 +3141,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 (!query.is_empty()).then_some(query),
                 self.inner.clock().now(),
             )
-            .map_err(|_| Status::invalid_argument("unsupported schedule query"))?;
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
         Ok(Response::new(workflowservice::CountSchedulesResponse {
             count: count as i64,
             groups: Vec::new(),

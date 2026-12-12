@@ -323,8 +323,10 @@ pub struct ScheduleStore {
 
 #[derive(Debug, Error)]
 pub enum ScheduleCountError {
-    #[error("unsupported schedule query")]
-    UnsupportedQuery,
+    /// The query is refused; the message is the text the caller answers with
+    /// `INVALID_ARGUMENT`.
+    #[error("{0}")]
+    InvalidQuery(String),
 }
 
 impl ScheduleStore {
@@ -527,7 +529,7 @@ fn compile_optional_schedule_filter(
         .filter(|query| !query.is_empty())
         .map(compile_schedule_filter)
         .transpose()
-        .map_err(|_| ScheduleCountError::UnsupportedQuery)
+        .map_err(|error| ScheduleCountError::InvalidQuery(error.to_string()))
 }
 
 /// Evaluate a schedule query against the schedule's live state.
@@ -3099,7 +3101,7 @@ mod tests {
                 Self::StartsWith(value) => format!("ScheduleId STARTS_WITH '{value}'"),
                 Self::NotStartsWith(value) => format!("ScheduleId NOT STARTS_WITH '{value}'"),
                 Self::IsNull => "ScheduleId IS NULL".to_string(),
-                Self::IsNotNull => "TemporalScheduleId is not null".to_string(),
+                Self::IsNotNull => "`ScheduleId` is not null".to_string(),
                 Self::And(left, right) => format!("({}) AND ({})", left.render(), right.render()),
                 Self::Or(left, right) => format!("({}) or ({})", left.render(), right.render()),
             }

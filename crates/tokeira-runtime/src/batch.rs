@@ -71,10 +71,11 @@ pub enum BatchOperationParams {
         /// each reset the batcher sends fails
         /// (`service/worker/batcher/activities.go:739-750 @ v1.32.0`).
         post_reset_overrides: Result<Vec<BatchPostResetOverride>, String>,
-        /// Whether each reset leaves signals out of its reapply.
-        reapply_exclude_signal: bool,
-        /// Whether each reset leaves updates out of its reapply.
-        reapply_exclude_update: bool,
+        /// Each reset's `(exclude_signal, exclude_update)` or its INTERNAL
+        /// refusal. The batcher forwards the selected reapply type to each
+        /// reset, so an unknown value fails the item after target resolution
+        /// (service/worker/batcher/activities.go:718-750 @ v1.32.0).
+        reapply_exclusions: Result<(bool, bool), String>,
     },
     /// Workflow-execution options mutation carried by a batch.
     UpdateWorkflowExecutionOptions {

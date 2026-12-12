@@ -1106,37 +1106,22 @@ where
         &self,
         request: SignalWithStartRequest,
     ) -> Result<SignalWithStartResult> {
-        self.signal_with_start_body(request, None, None).await
+        self.signal_with_start_body(request, None).await
     }
 
-    /// [`Self::signal_with_start_workflow`] for a request that carries a
-    /// refusal of Tokeira's own, of a field v1.31.0 does not check. The
-    /// refusal is answered as [`NewRunRefused`] only where the call is about
-    /// to start a run, after the ID policies and before anything is written;
-    /// a running workflow is signalled without it
-    /// (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:30-55
-    /// @ v1.31.0`).
-    ///
-    /// This is a client's SignalWithStartWorkflowExecution, so at the same
-    /// point it asks the start limit for a place and, without one, answers
-    /// [`StartRefusedForLoad`]; a running workflow is signalled without one.
-    pub async fn signal_with_start_workflow_refusing_new_run(
+    /// Apply the client start limit only if this call needs a new run.
+    /// Signalling an existing run consumes no start capacity.
+    pub async fn signal_with_start_workflow_for_client(
         &self,
         request: SignalWithStartRequest,
-        own_refusal: Option<String>,
     ) -> Result<SignalWithStartResult> {
-        self.signal_with_start_body(
-            request,
-            own_refusal,
-            Some(StartCall::SignalWithStartWorkflowExecution),
-        )
-        .await
+        self.signal_with_start_body(request, Some(StartCall::SignalWithStartWorkflowExecution))
+            .await
     }
 
     async fn signal_with_start_body(
         &self,
         mut request: SignalWithStartRequest,
-        own_refusal: Option<String>,
         start_call: Option<StartCall>,
     ) -> Result<SignalWithStartResult> {
         let mut admitted = false;
@@ -1225,12 +1210,6 @@ where
                     });
                 }
             };
-            if let Some(message) = &own_refusal {
-                return Err(NewRunRefused {
-                    message: message.clone(),
-                }
-                .into());
-            }
             self.admit_new_run(start_call, &mut admitted)?;
             let command = Command::SignalWithStart(request.clone());
             let result = match incumbent {

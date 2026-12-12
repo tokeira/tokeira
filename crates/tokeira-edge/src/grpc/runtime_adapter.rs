@@ -152,16 +152,8 @@ where
         &self,
         req: tokeira_kernel::SignalWithStartRequest,
     ) -> Result<SignalWithStartResult> {
-        self.runtime.signal_with_start_workflow(req).await
-    }
-
-    async fn signal_with_start_workflow_refusing_new_run(
-        &self,
-        req: tokeira_kernel::SignalWithStartRequest,
-        own_refusal: Option<String>,
-    ) -> Result<SignalWithStartResult> {
         self.runtime
-            .signal_with_start_workflow_refusing_new_run(req, own_refusal)
+            .signal_with_start_workflow_for_client(req)
             .await
     }
 

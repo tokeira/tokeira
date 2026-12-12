@@ -4,10 +4,19 @@
 //! `service/frontend/errors.go @ v1.31.0`).
 
 use super::*;
+use crate::{
+    grpc::{errors::proto_conversion_status, workflow_service::batch_translate_error_status},
+    translate::batch::start_batch_request_to_edge,
+};
+use proptest::prelude::*;
+use tokeira_proto::public::temporal::api::batch::v1 as proto_batch;
+use workflowservice::start_batch_operation_request::Operation as BatchOperation;
 
 type Start = workflowservice::StartWorkflowExecutionRequest;
 type SignalWithStart = workflowservice::SignalWithStartWorkflowExecutionRequest;
 
+const PARTIAL_TIME_SKIPPING: &str =
+    "error applying update_options: time_skipping_config doesn't support partial update";
 const OVER_LIMIT: usize = MAX_ID_LENGTH_LIMIT + 1;
 
 fn start() -> Start {
@@ -660,7 +669,12 @@ fn the_multi_operation_start_makes_a_starts_checks() {
         let MultiOperationRequestError::PerOperation { start, .. } = &error else {
             panic!("expected an operation's error, got {error:?}");
         };
-        assert_eq!(start.as_deref(), Some(fault.text), "{}", fault.name);
+        assert_eq!(
+            start.as_ref().unwrap().to_string(),
+            fault.text,
+            "{}",
+            fault.name
+        );
         let status = multi_operation_request_error_to_status(error);
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
         assert_eq!(status.message(), "Update-with-Start could not be executed.");
@@ -703,7 +717,7 @@ fn a_multi_operation_reports_each_operations_fault() {
     assert_eq!(
         multi_operation_request_to_edge(multi_operation(request, no_meta.clone())).unwrap_err(),
         MultiOperationRequestError::PerOperation {
-            start: Some("WorkflowType is not set on request.".to_owned()),
+            start: Some(invalid_argument("WorkflowType is not set on request.")),
             update: Some(UPDATE_META_NOT_SET.to_owned()),
         }
     );
@@ -715,7 +729,7 @@ fn a_multi_operation_reports_each_operations_fault() {
     assert_eq!(
         multi_operation_request_to_edge(multi_operation(request, update("another"))).unwrap_err(),
         MultiOperationRequestError::PerOperation {
-            start: Some("WorkflowType is not set on request.".to_owned()),
+            start: Some(invalid_argument("WorkflowType is not set on request.")),
             update: None,
         }
     );
@@ -759,9 +773,9 @@ fn a_multi_operation_reports_each_operations_fault() {
     assert_eq!(
         unsettled()
             .unwrap_err()
-            .settle_start(Some("start fault".to_owned())),
+            .settle_start(Some(invalid_argument("start fault"))),
         MultiOperationRequestError::PerOperation {
-            start: Some("start fault".to_owned()),
+            start: Some(invalid_argument("start fault")),
             update: Some(UPDATE_META_NOT_SET.to_owned()),
         }
     );
@@ -786,9 +800,9 @@ fn a_multi_operation_reports_each_operations_fault() {
     assert_eq!(
         inconsistent()
             .unwrap_err()
-            .settle_start(Some("start fault".to_owned())),
+            .settle_start(Some(invalid_argument("start fault"))),
         MultiOperationRequestError::PerOperation {
-            start: Some("start fault".to_owned()),
+            start: Some(invalid_argument("start fault")),
             update: None,
         }
     );
@@ -869,7 +883,7 @@ fn the_versioning_override_and_eager_options_follow_the_search_attributes() {
         .expect("the override's fault waits")
         .search_attribute_admission
         .unwrap();
-    assert_eq!(admission.later_refusal.as_deref(), Some(OVERRIDE_FAULT));
+    assert_eq!(admission.later_refusal.unwrap().to_string(), OVERRIDE_FAULT);
 
     let mut request = signal_with_start();
     request.versioning_override = bad_override();
@@ -890,7 +904,7 @@ fn the_versioning_override_and_eager_options_follow_the_search_attributes() {
         .expect("the override's fault waits")
         .search_attribute_admission
         .unwrap();
-    assert_eq!(admission.later_refusal.as_deref(), Some(OVERRIDE_FAULT));
+    assert_eq!(admission.later_refusal.unwrap().to_string(), OVERRIDE_FAULT);
 }
 
 /// The on-conflict options' one refusal, between the ID policies and the
@@ -950,7 +964,7 @@ fn faults_after_the_search_attributes_wait_behind_them() {
                 .search_attribute_admission
                 .expect("search attributes carried as sent");
             assert_eq!(admission.sent, attributes().unwrap());
-            assert_eq!(admission.later_refusal.as_deref(), Some(fault.text));
+            assert_eq!(admission.later_refusal.unwrap().to_string(), fault.text);
         } else {
             assert_eq!(refusal(translated), fault.text, "{}", fault.name);
         }
@@ -977,7 +991,7 @@ fn faults_after_the_search_attributes_wait_behind_them() {
                 .expect(fault.name)
                 .search_attribute_admission
                 .expect("search attributes carried as sent");
-            assert_eq!(admission.later_refusal.as_deref(), Some(fault.text));
+            assert_eq!(admission.later_refusal.unwrap().to_string(), fault.text);
         } else {
             assert_eq!(refusal(translated), fault.text, "{}", fault.name);
         }
@@ -1014,15 +1028,16 @@ fn faults_after_the_search_attributes_wait_behind_them() {
             .search_attribute_admission
             .unwrap()
             .later_refusal
-            .as_deref(),
-        Some(MULTI_OP_START_EAGER)
+            .unwrap()
+            .to_string(),
+        MULTI_OP_START_EAGER
     );
     let mut request = start();
     request.request_eager_execution = true;
     assert_eq!(
         multi_operation_request_to_edge(multi_operation(request, update("workflow"))).unwrap_err(),
         MultiOperationRequestError::PerOperation {
-            start: Some(MULTI_OP_START_EAGER.to_owned()),
+            start: Some(invalid_argument(MULTI_OP_START_EAGER)),
             update: None,
         }
     );
@@ -1086,7 +1101,7 @@ fn a_multi_operation_makes_the_frontend_checks_before_historys() {
                 ))
                 .unwrap_err(),
                 MultiOperationRequestError::PerOperation {
-                    start: Some(text.to_owned()),
+                    start: Some(invalid_argument(text)),
                     update: None,
                 },
                 "{text}"
@@ -1103,8 +1118,9 @@ fn a_multi_operation_makes_the_frontend_checks_before_historys() {
                     .search_attribute_admission
                     .unwrap()
                     .later_refusal
-                    .as_deref(),
-                Some(text)
+                    .unwrap()
+                    .to_string(),
+                text
             );
             assert!(translated.start_new_run_refusal.is_some());
         }
@@ -1256,7 +1272,7 @@ fn a_multi_operation_carries_tokeiras_own_start_refusals() {
             multi_operation_request_to_edge(multi_operation(frontend, update("workflow")))
                 .unwrap_err(),
             MultiOperationRequestError::PerOperation {
-                start: Some("priority key can't be negative".to_owned()),
+                start: Some(invalid_argument("priority key can't be negative")),
                 update: None,
             }
         );
@@ -1767,6 +1783,252 @@ fn options_request(
     }
 }
 
+fn time_skipping_config() -> impl Strategy<Value = Option<proto_common::TimeSkippingConfig>> {
+    prop_oneof![
+        Just(None),
+        Just(Some(Default::default())),
+        (any::<bool>(), any::<bool>(), any::<i32>(), any::<bool>()).prop_map(
+            |(enabled, disable_propagation, max_session_skip_count, forward)| {
+                Some(proto_common::TimeSkippingConfig {
+                    enabled,
+                    disable_propagation,
+                    max_session_skip_count,
+                    fast_forward_config: forward.then(Default::default),
+                })
+            }
+        ),
+    ]
+}
+
+fn post_options(
+    options: workflow::WorkflowExecutionOptions,
+    path: &str,
+) -> workflow::PostResetOperation {
+    workflow::PostResetOperation {
+        variant: Some(
+            workflow::post_reset_operation::Variant::UpdateWorkflowOptions(
+                workflow::post_reset_operation::UpdateWorkflowOptions {
+                    workflow_execution_options: Some(options),
+                    update_mask: Some(prost_types::FieldMask {
+                        paths: vec![path.into()],
+                    }),
+                },
+            ),
+        ),
+    }
+}
+
+fn time_skipping_reset(
+    options: workflow::WorkflowExecutionOptions,
+) -> workflowservice::ResetWorkflowExecutionRequest {
+    workflowservice::ResetWorkflowExecutionRequest {
+        namespace: "default".into(),
+        request_id: "reset".into(),
+        workflow_execution: Some(execution("workflow", "")),
+        post_reset_operations: vec![post_options(options, "priority")],
+        ..Default::default()
+    }
+}
+
+fn config_batch(operation: BatchOperation) -> workflowservice::StartBatchOperationRequest {
+    workflowservice::StartBatchOperationRequest {
+        namespace: "default".into(),
+        job_id: "job".into(),
+        reason: "options".into(),
+        visibility_query: "WorkflowType = 'type'".into(),
+        operation: Some(operation),
+        ..Default::default()
+    }
+}
+
+fn assert_config_result(status: Option<Status>, present: bool, earlier: Option<&str>) {
+    let expected = earlier
+        .map(|text| (Code::InvalidArgument, text))
+        .or_else(|| {
+            present.then_some((
+                Code::Unimplemented,
+                "The Time-Skipping feature is not enabled for namespace.",
+            ))
+        });
+    assert_eq!(
+        status
+            .as_ref()
+            .map(|status| (status.code(), status.message())),
+        expected
+    );
+}
+
+fn inject_earlier_fault<T>(
+    request: &mut T,
+    faults: Vec<Fault<T>>,
+    index: Option<usize>,
+) -> Option<&'static str> {
+    let index = index?;
+    let frontend: Vec<_> = faults
+        .into_iter()
+        .filter(|fault| !matches!(fault.name, "input" | "signal input"))
+        .collect();
+    let fault = &frontend[index % frontend.len()];
+    (fault.apply)(request);
+    Some(fault.text)
+}
+
+proptest! {
+    // Feature: v132-gated-surfaces, Property 1: any present time-skipping config is refused at its place in order
+    #[test]
+    fn time_skipping_refusal_respects_request_order(
+        config in time_skipping_config(),
+        earlier in prop::option::of(0usize..48),
+    ) {
+        let present = config.is_some();
+        let mut request = start();
+        request.time_skipping_config = config.clone();
+        let fault = inject_earlier_fault(&mut request, start_faults(), earlier);
+        assert_config_result(start_request_to_edge(request.clone()).err().map(proto_conversion_status), present, fault);
+        let composed = multi_operation_request_to_edge(multi_operation(request, update("workflow")));
+        match composed {
+            Ok(_) => prop_assert!(!present && fault.is_none()),
+            Err(error) => {
+                let status = multi_operation_request_error_to_status(error);
+                prop_assert_eq!(status.message(), "Update-with-Start could not be executed.");
+                let details = RpcStatus::decode(status.details()).unwrap();
+                let failure = errordetails_proto::MultiOperationExecutionFailure::decode(
+                    details.details[0].value.as_slice()
+                ).unwrap();
+                prop_assert_eq!(failure.statuses.len(), 2);
+                let start = &failure.statuses[0];
+                prop_assert_eq!(start.code, status.code() as i32);
+                assert_config_result(Some(Status::new(status.code(), &start.message)), present, fault);
+                prop_assert_eq!(failure.statuses[1].code, Code::Aborted as i32);
+                prop_assert_eq!(&failure.statuses[1].message, "Operation was aborted.");
+            }
+        }
+
+        let mut signal = signal_with_start();
+        signal.time_skipping_config = config.clone();
+        let fault = inject_earlier_fault(&mut signal, signal_with_start_faults(), earlier);
+        assert_config_result(signal_with_start_request_to_edge(signal).err().map(proto_conversion_status), present, fault);
+
+        let options = workflow::WorkflowExecutionOptions { time_skipping_config: config, ..Default::default() };
+        let mut update = options_request(options.clone(), &["priority"]);
+        let bad_path = invalid_mask_path("error parsing UpdateMask", r#""bad""#);
+        let fault = earlier.map(|index| match index % 4 {
+            0 => { update.workflow_execution = None; "WorkflowId is not set on request." }
+            1 => { update.update_mask = None; "UpdateMask is required" }
+            2 => { update.update_mask.as_mut().unwrap().paths = vec!["bad".into()]; bad_path.as_str() }
+            _ => {
+                update.workflow_execution_options.as_mut().unwrap().priority =
+                    Some(proto_common::Priority { priority_key: -1, ..Default::default() });
+                "priority key can't be negative"
+            }
+        });
+        assert_config_result(update_workflow_execution_options_request_to_edge(update).err().map(proto_conversion_status), present, fault);
+
+        let mut reset = time_skipping_reset(options.clone());
+        let fault = earlier.map(|index| match index % 3 {
+            0 => { reset.request_id.clear(); "RequestId is not set on request." }
+            1 => { reset.workflow_execution = None; "Execution is not set on request." }
+            _ => { reset.workflow_execution = Some(execution("workflow", "bad")); "Invalid RunId." }
+        });
+        let post_reset_operations = reset.post_reset_operations.clone();
+        assert_config_result(reset_request_to_edge(reset).err().map(proto_conversion_status), present, fault);
+
+        for operation in [
+            BatchOperation::UpdateWorkflowOptionsOperation(proto_batch::BatchOperationUpdateWorkflowExecutionOptions {
+                workflow_execution_options: Some(options),
+                update_mask: Some(Default::default()),
+                ..Default::default()
+            }),
+            BatchOperation::ResetOperation(proto_batch::BatchOperationReset {
+                options: Some(proto_common::ResetOptions {
+                    target: Some(proto_common::reset_options::Target::FirstWorkflowTask(())),
+                    ..Default::default()
+                }),
+                post_reset_operations,
+                ..Default::default()
+            })
+        ] {
+            let mut batch = config_batch(operation);
+            let fault = earlier.map(|index| match batch.operation.as_mut().unwrap() {
+                BatchOperation::UpdateWorkflowOptionsOperation(op) if index % 2 == 0 => {
+                    op.update_mask = None; "must provide UpdateMask"
+                }
+                BatchOperation::ResetOperation(op) if index % 2 == 0 => {
+                    op.options.as_mut().unwrap().target = None; "batch reset missing target"
+                }
+                _ => { batch.job_id.clear(); "JobId is not set on request." }
+            });
+            assert_config_result(start_batch_request_to_edge(batch).err().map(batch_translate_error_status), present, fault);
+        }
+    }
+
+    // Feature: v132-gated-surfaces, Property 3: partial time-skipping masks are refused after versioning faults
+    #[test]
+    fn time_skipping_partial_masks_follow_versioning_faults(
+        paths in prop::collection::vec(prop::sample::select({
+            let mut paths = Vec::new();
+            table_paths(WORKFLOW_EXECUTION_OPTIONS_FIELDS, "", &mut paths);
+            paths
+        }), 0..16),
+    ) {
+        let has = |name| paths.iter().any(|path| path == name);
+        let expected = if has("versioning_override.behavior") != has("versioning_override.deployment") {
+            Some("error applying update_options: versioning_override fields must be updated together")
+        } else if paths.iter().any(|path| path.starts_with("time_skipping_config.")) {
+            Some(PARTIAL_TIME_SKIPPING)
+        } else {
+            None
+        };
+        let change = workflow_execution_options_change(None, Some(prost_types::FieldMask { paths }));
+        prop_assert_eq!(change.mask_fault, None);
+        prop_assert_eq!(change.merge_fault.as_deref(), expected);
+    }
+}
+
+#[test]
+fn reset_refuses_unknown_reapply_type_without_post_operations() {
+    let mut reset = workflowservice::ResetWorkflowExecutionRequest {
+        request_id: "reset".into(),
+        workflow_execution: Some(execution("workflow", "")),
+        reset_reapply_type: 42,
+        ..Default::default()
+    };
+    for value in [42, -1, i32::MIN, i32::MAX] {
+        reset.reset_reapply_type = value;
+        let status = proto_conversion_status(reset_request_to_edge(reset.clone()).unwrap_err());
+        assert_eq!(status.code(), Code::Internal);
+        assert_eq!(
+            status.message(),
+            format!("unknown reset reapply type: {value}")
+        );
+    }
+    reset.workflow_execution = Some(execution("workflow", "bad"));
+    assert_eq!(refusal(reset_request_to_edge(reset)), "Invalid RunId.");
+}
+
+#[test]
+fn time_skipping_reset_checks_reapply_before_all_configs_before_any_merge() {
+    let mut reset = time_skipping_reset(workflow::WorkflowExecutionOptions {
+        time_skipping_config: Some(Default::default()),
+        ..Default::default()
+    });
+    reset
+        .post_reset_operations
+        .insert(0, post_options(Default::default(), "bad"));
+    reset.reset_reapply_type = 42;
+    let status = proto_conversion_status(reset_request_to_edge(reset.clone()).unwrap_err());
+    assert_eq!(status.code(), Code::Internal);
+    assert_eq!(status.message(), "unknown reset reapply type: 42");
+    reset.reset_reapply_type = 0;
+    assert_config_result(
+        reset_request_to_edge(reset)
+            .err()
+            .map(proto_conversion_status),
+        true,
+        None,
+    );
+}
+
 fn invalid_mask_path(prefix: &str, quoted: &str) -> String {
     format!(
         "{prefix}: proto: invalid path {quoted} for message \
@@ -1819,14 +2081,9 @@ fn update_workflow_execution_options_refuses_a_path_that_is_not_the_messages() {
         );
     }
 
-    // Every path of v1.63.5's message passes the mask check
-    // (service/frontend/workflow_handler.go:7089 @ v1.32.0), and the merge
-    // accepts each one it does not use and changes nothing for it. This is a
-    // known deviation: v1.32.0's merge refuses every path beneath
-    // `versioning_override` other than the deprecated `behavior` and
-    // `deployment` pair, and every path beneath `time_skipping_config`
-    // (service/history/api/updateworkflowoptions/api.go:226-235, 282-287
-    // @ v1.32.0).
+    // A whole time_skipping_config with no value clears an already absent
+    // config. Nested versioning overrides still await the partial-update
+    // check (service/history/api/updateworkflowoptions/api.go:226-235,275-287 @ v1.32.0).
     let unused = [
         "versioning_override.pinned",
         "versioning_override.pinned.behavior",
@@ -1838,12 +2095,6 @@ fn update_workflow_execution_options_refuses_a_path_that_is_not_the_messages() {
         "versioning_override.deployment.series_name",
         "versioning_override.deployment.build_id",
         "time_skipping_config",
-        "time_skipping_config.enabled",
-        "time_skipping_config.disable_propagation",
-        "time_skipping_config.fast_forward_config",
-        "time_skipping_config.fast_forward_config.id",
-        "time_skipping_config.fast_forward_config.duration.seconds",
-        "time_skipping_config.max_session_skip_count",
     ];
     let options = || workflow::WorkflowExecutionOptions {
         versioning_override: Some(workflow::VersioningOverride {
@@ -1856,6 +2107,23 @@ fn update_workflow_execution_options_refuses_a_path_that_is_not_the_messages() {
         }),
         ..Default::default()
     };
+    for path in [
+        "time_skipping_config.enabled",
+        "time_skipping_config.disable_propagation",
+        "time_skipping_config.fast_forward_config",
+        "time_skipping_config.fast_forward_config.id",
+        "time_skipping_config.fast_forward_config.duration.seconds",
+        "time_skipping_config.max_session_skip_count",
+    ] {
+        let translated =
+            update_workflow_execution_options_request_to_edge(options_request(options(), &[path]))
+                .unwrap();
+        assert_eq!(
+            translated.merge_fault.as_deref(),
+            Some(PARTIAL_TIME_SKIPPING),
+            "{path}"
+        );
+    }
     for path in unused {
         let translated =
             update_workflow_execution_options_request_to_edge(options_request(options(), &[path]))
@@ -1893,6 +2161,14 @@ fn update_workflow_execution_options_refuses_a_path_that_is_not_the_messages() {
     );
 }
 
+fn table_paths(fields: &[MaskField], prefix: &str, paths: &mut Vec<String>) {
+    for field in fields {
+        let path = format!("{prefix}{}", field.name);
+        table_paths(field.fields, &format!("{path}."), paths);
+        paths.push(path);
+    }
+}
+
 /// The table of mask paths is the options message's descriptor: every field
 /// by its proto name, with the fields of each singular message beneath it.
 #[test]
@@ -1912,14 +2188,6 @@ fn the_mask_path_table_is_the_options_messages_descriptor() {
             paths.push(path);
         }
     }
-    fn table_paths(fields: &[MaskField], prefix: &str, paths: &mut Vec<String>) {
-        for field in fields {
-            let path = format!("{prefix}{}", field.name);
-            table_paths(field.fields, &format!("{path}."), paths);
-            paths.push(path);
-        }
-    }
-
     let pool = DescriptorPool::decode(tokeira_proto::public::FILE_DESCRIPTOR_SET).unwrap();
     let message = pool
         .get_message_by_name("temporal.api.workflow.v1.WorkflowExecutionOptions")
@@ -2139,6 +2407,13 @@ fn a_resets_options_operation_is_checked_as_history_checks_it() {
         )),
         "error applying update_options: versioning_override fields must be updated together"
     );
+    assert_eq!(
+        refusal(reset(
+            Some(Default::default()),
+            Some(&["time_skipping_config.enabled"])
+        )),
+        PARTIAL_TIME_SKIPPING
+    );
     // A path the merge does not use is accepted.
     assert!(
         reset(
@@ -2149,13 +2424,12 @@ fn a_resets_options_operation_is_checked_as_history_checks_it() {
     );
 }
 
-/// A batch's options operation requires only the options and the mask when it
-/// starts (service/worker/batcher/workflow.go:246-252 @ v1.32.0). Every other
-/// fault is carried to each item, which meets it as the call would, with the
-/// call's own text (service/worker/batcher/activities.go:780-791 @ v1.32.0).
+/// The batch refuses a present time-skipping config at start, but every
+/// target encounters its own merge fault (service/frontend/workflow_handler.go:5841-5849,
+/// service/worker/batcher/activities.go:780-791 @ v1.32.0).
 #[test]
 fn a_batchs_options_operation_reads_the_mask_as_the_call_does() {
-    use crate::translate::batch::{BatchTranslateError, start_batch_request_to_edge};
+    use crate::translate::batch::BatchTranslateError;
     use tokeira_proto::public::temporal::api::batch::v1 as batch;
     use tokeira_runtime::{BatchOperationParams, BatchOptionsFaults};
 
@@ -2219,6 +2493,16 @@ fn a_batchs_options_operation_reads_the_mask_as_the_call_does() {
                 "error parsing UpdateMask",
                 r#""priority.priorityKey""#
             )),
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        carried(start(
+            Some(Default::default()),
+            Some(&["time_skipping_config.enabled"])
+        )),
+        BatchOptionsFaults {
+            merge: Some(PARTIAL_TIME_SKIPPING.into()),
             ..Default::default()
         }
     );
@@ -2641,26 +2925,14 @@ fn a_versioning_override_is_read_as_v1_31_0_validates_it() {
 /// @ v1.31.0).
 #[test]
 fn refusals_made_after_historys_checks_travel_with_the_request() {
-    let skipping = || {
-        Some(proto_common::TimeSkippingConfig {
-            enabled: true,
-            ..Default::default()
-        })
-    };
     type Apply = fn(&mut Start);
-    let own_faults: [(&str, Apply); 4] = [
+    let own_faults: [(&str, Apply); 3] = [
         ("eager_worker_deployment_options", |request| {
             request.eager_worker_deployment_options =
                 Some(deployment_proto::WorkerDeploymentOptions {
                     worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
                     ..Default::default()
                 });
-        }),
-        ("time_skipping_config", |request| {
-            request.time_skipping_config = Some(proto_common::TimeSkippingConfig {
-                enabled: true,
-                ..Default::default()
-            });
         }),
         ("continued_failure", |request| {
             request.continued_failure = Some(Default::default());
@@ -2690,19 +2962,11 @@ fn refusals_made_after_historys_checks_travel_with_the_request() {
     assert_eq!(start_request_to_edge(start()).unwrap().own_refusal, None);
 
     let mut request = signal_with_start();
-    request.time_skipping_config = skipping();
     request.signal_input = Some(oversized_input());
     let translated = signal_with_start_request_to_edge(request.clone()).unwrap();
     assert_eq!(
         translated.signal_refusal.as_deref(),
         Some("Blob data size exceeds limit.")
-    );
-    assert_eq!(
-        translated.own_refusal.as_deref(),
-        Some(
-            "missing required field: \
-             SignalWithStartWorkflowExecutionRequest.time_skipping_config"
-        )
     );
     // The start's own limits are still history's first check.
     request.signal_input = None;
@@ -2713,7 +2977,6 @@ fn refusals_made_after_historys_checks_travel_with_the_request() {
     );
     let translated = signal_with_start_request_to_edge(signal_with_start()).unwrap();
     assert_eq!(translated.signal_refusal, None);
-    assert_eq!(translated.own_refusal, None);
 }
 
 /// The activity management calls: an empty workflow ID, an absent execution
@@ -2832,7 +3095,7 @@ fn a_starts_retry_policy_is_defaulted_and_validated() {
                 assert_eq!(format!("{plain:?}"), format!("{composed:?}"));
             }
             (Err(plain), Err(signalled), Err(composed)) => {
-                assert_eq!(&plain.to_string(), composed);
+                assert_eq!(plain, composed);
                 assert_eq!(plain.to_string(), signalled.to_string());
             }
             other => panic!("the three starts disagree: {other:?}"),

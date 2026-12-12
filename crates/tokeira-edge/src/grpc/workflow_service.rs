@@ -7,6 +7,7 @@
 //! orchestration.
 
 use tokeira_kernel::deadline_after;
+use tokeira_proto::workflowservice::execute_multi_operation_request::operation::Operation as MultiOperation;
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -524,6 +525,9 @@ pub(super) fn batch_translate_error_status(error: batch::BatchTranslateError) ->
         batch::BatchTranslateError::MissingField(_)
         | batch::BatchTranslateError::InvalidArgument(_) => {
             Status::invalid_argument(error.to_string())
+        }
+        batch::BatchTranslateError::AfterNamespace { source, .. } => {
+            proto_conversion_status(source)
         }
         batch::BatchTranslateError::Unsupported(_) => Status::invalid_argument(error.to_string()),
     }
@@ -1848,6 +1852,16 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::ExecuteMultiOperationRequest>,
     ) -> Result<Response<workflowservice::ExecuteMultiOperationResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
+        // The outer namespace is checked before either leg. A config can
+        // fail translation before ordinary admission gets to resolve it
+        // (service/frontend/workflow_handler.go:764-783,862-864 @ v1.32.0).
+        let req = request.get_ref();
+        if let Some(MultiOperation::StartWorkflow(start)) =
+            req.operations.first().and_then(|op| op.operation.as_ref())
+            && start.time_skipping_config.is_some()
+        {
+            self.resolve_namespace_id(&req.namespace).await?;
+        }
         // Validate the whole composition BEFORE any runtime call (Req 1 /
         // Property 1): the `[Start, Update]` shape gate returns a plain
         // INVALID_ARGUMENT, per-operation failures return the structured
@@ -3058,8 +3072,13 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         request: Request<workflowservice::StartBatchOperationRequest>,
     ) -> Result<Response<workflowservice::StartBatchOperationResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = batch::start_batch_request_to_edge(request.into_inner())
-            .map_err(batch_translate_error_status)?;
+        let translated = batch::start_batch_request_to_edge(request.into_inner());
+        // An unknown namespace wins over the time-skipping gate, but not
+        // over batch validation (service/frontend/workflow_handler.go:5761-5797,5828-5849 @ v1.32.0).
+        if let Err(batch::BatchTranslateError::AfterNamespace { namespace, .. }) = &translated {
+            self.resolve_namespace_id(namespace).await?;
+        }
+        let edge_req = translated.map_err(batch_translate_error_status)?;
         self.inner.start_batch_operation(&headers, edge_req).await?;
         Ok(Response::new(
             workflowservice::StartBatchOperationResponse::default(),
@@ -3752,14 +3771,18 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     );
     // === End Standalone activity operators block ===
 
-    // === Gated surfaces — deferred to v132-gated-surfaces spec ===
-    deferred_unary!(
-        poll_workflow_execution_time_skipping,
-        PollWorkflowExecutionTimeSkippingRequest,
-        PollWorkflowExecutionTimeSkippingResponse,
-        "v132-gated-surfaces"
-    );
-    // === End Gated surfaces block ===
+    async fn poll_workflow_execution_time_skipping(
+        &self,
+        request: Request<workflowservice::PollWorkflowExecutionTimeSkippingRequest>,
+    ) -> Result<Response<workflowservice::PollWorkflowExecutionTimeSkippingResponse>, Status> {
+        let req = request.into_inner();
+        // The stock gate precedes fast_forward_id validation and any run
+        // lookup (service/frontend/workflow_handler.go:7608-7625 @ v1.32.0).
+        translate::execution_to_edge(req.workflow_execution.as_ref())
+            .map_err(proto_conversion_status)?;
+        self.resolve_namespace_id(&req.namespace).await?;
+        Err(Status::unimplemented(translate::TIME_SKIPPING_NOT_ENABLED))
+    }
 
     // === Worker Config — deferred to worker-config-management spec ===
     deferred_unary!(

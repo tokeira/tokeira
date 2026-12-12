@@ -5,14 +5,23 @@
 //! `common/searchattribute/validator.go @ v1.31.0`).
 
 use super::*;
+use proptest::prelude::*;
 use tokeira_proto::{
     common::{ActivityType, Payload, Payloads, RetryPolicy, SearchAttributes, WorkflowExecution},
     failure::{Failure, failure::FailureInfo},
     history::{HistoryEvent, history_event::Attributes},
-    public::temporal::api::command::v1::{Command, ScheduleActivityTaskCommandAttributes, command},
+    public::temporal::api::{
+        batch::v1 as proto_batch,
+        command::v1::{Command, ScheduleActivityTaskCommandAttributes, command},
+        deployment::v1 as deployment,
+    },
     taskqueue::TaskQueue,
 };
+use workflowservice::execute_multi_operation_request::{
+    Operation as MultiOperationItem, operation::Operation as MultiOperationLeg,
+};
 
+const TIME_SKIPPING: &str = "The Time-Skipping feature is not enabled for namespace.";
 const QUEUE: &str = "validation";
 const WORKFLOW: &str = "validation";
 const ACTIVITY: &str = "activity";
@@ -1380,6 +1389,14 @@ async fn update_workflow_execution_options_checks_in_v1_31_0_order() {
         invalid(MERGE_FAULT)
     );
 
+    let partial = &["time_skipping_config.enabled"][..];
+    assert_eq!(
+        call("options", Default::default(), partial).await,
+        invalid(
+            "error applying update_options: time_skipping_config doesn't support partial update"
+        )
+    );
+
     // A path the merge does not use is accepted and changes nothing.
     let auto_upgrade = || workflow::WorkflowExecutionOptions {
         versioning_override: Some(workflow::VersioningOverride {
@@ -1426,6 +1443,7 @@ async fn update_workflow_execution_options_checks_in_v1_31_0_order() {
     for (options, paths) in [
         (bad_override(), half),
         (Default::default(), half),
+        (Default::default(), partial),
         (Default::default(), &[][..]),
         (auto_upgrade(), &["versioning_override"][..]),
     ] {
@@ -1938,47 +1956,12 @@ const RUNNING: i32 = enums::WorkflowExecutionStatus::Running as i32;
 /// @ v1.31.0).
 #[tokio::test]
 async fn a_start_makes_tokeiras_own_refusals_only_where_a_run_starts() {
-    use tokeira_proto::public::temporal::api::{
-        common::v1::{FastForwardConfig, TimeSkippingConfig},
-        deployment::v1 as deployment,
-    };
-
     type Start = workflowservice::StartWorkflowExecutionRequest;
     type Apply = fn(&mut Start);
-    // A time-skipping case is named by the config's field it sets. Each of
-    // the four asks for behaviour, so each refusal names the request's
-    // `time_skipping_config`.
-    let fields: [(&str, Apply); 7] = [
+    let fields: [(&str, Apply); 3] = [
         ("eager_worker_deployment_options", |start| {
             start.eager_worker_deployment_options = Some(deployment::WorkerDeploymentOptions {
                 worker_versioning_mode: enums::WorkerVersioningMode::Versioned as i32,
-                ..Default::default()
-            });
-        }),
-        ("time_skipping_config.enabled", |start| {
-            start.time_skipping_config = Some(TimeSkippingConfig {
-                enabled: true,
-                ..Default::default()
-            });
-        }),
-        ("time_skipping_config.fast_forward_config", |start| {
-            start.time_skipping_config = Some(TimeSkippingConfig {
-                fast_forward_config: Some(FastForwardConfig {
-                    id: "fast-forward".into(),
-                    duration: period(60, 0),
-                }),
-                ..Default::default()
-            });
-        }),
-        ("time_skipping_config.max_session_skip_count", |start| {
-            start.time_skipping_config = Some(TimeSkippingConfig {
-                max_session_skip_count: 10,
-                ..Default::default()
-            });
-        }),
-        ("time_skipping_config.disable_propagation", |start| {
-            start.time_skipping_config = Some(TimeSkippingConfig {
-                disable_propagation: true,
                 ..Default::default()
             });
         }),
@@ -1992,10 +1975,7 @@ async fn a_start_makes_tokeiras_own_refusals_only_where_a_run_starts() {
 
     for (field, apply) in fields {
         let grpc = grpc_with_registered_attributes().await;
-        let request_field = field
-            .split_once('.')
-            .map_or(field, |(request_field, _)| request_field);
-        let own = format!("missing required field: StartWorkflowExecutionRequest.{request_field}");
+        let own = format!("missing required field: StartWorkflowExecutionRequest.{field}");
         let request = |workflow_id: &str,
                        conflict: enums::WorkflowIdConflictPolicy,
                        reuse: enums::WorkflowIdReusePolicy,
@@ -2129,111 +2109,195 @@ async fn a_start_makes_tokeiras_own_refusals_only_where_a_run_starts() {
     }
 }
 
-/// Tokeira's own refusal of a SignalWithStartWorkflowExecution is made only
-/// where the call is about to start a run: a running workflow is signalled
-/// as v1.31.0 signals it
-/// (service/history/api/signalwithstartworkflow/api.go:68-77;
-/// service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:30-55
-/// @ v1.31.0).
 #[tokio::test]
-async fn a_signal_with_start_makes_tokeiras_own_refusal_only_where_a_run_starts() {
-    use tokeira_proto::public::temporal::api::common::v1::TimeSkippingConfig;
-
-    const OWN: &str =
-        "missing required field: SignalWithStartWorkflowExecutionRequest.time_skipping_config";
+async fn time_skipping_is_refused_before_start_or_signal_even_on_an_open_run() {
     let grpc = grpc_with_registered_attributes().await;
-    let send = |workflow_id: &str,
-                conflict: enums::WorkflowIdConflictPolicy,
-                reuse: enums::WorkflowIdReusePolicy,
-                skipping: bool| {
-        let grpc = &grpc;
-        let request = workflowservice::SignalWithStartWorkflowExecutionRequest {
-            namespace: "default".into(),
-            workflow_id: workflow_id.into(),
-            workflow_type: Some(tokeira_proto::common::WorkflowType {
-                name: "validation".into(),
-            }),
-            task_queue: queue(),
-            signal_name: "signal".into(),
-            workflow_id_conflict_policy: conflict as i32,
-            workflow_id_reuse_policy: reuse as i32,
-            time_skipping_config: skipping.then(|| TimeSkippingConfig {
-                enabled: true,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        async move {
-            grpc.signal_with_start_workflow_execution(Request::new(request))
-                .await
-                .map(tonic::Response::into_inner)
-        }
+    let mut signal = workflowservice::SignalWithStartWorkflowExecutionRequest {
+        namespace: "default".into(),
+        workflow_id: "running".into(),
+        workflow_type: start_request("running").workflow_type,
+        task_queue: queue(),
+        signal_name: "signal".into(),
+        ..Default::default()
     };
-    let conflict_unspecified = enums::WorkflowIdConflictPolicy::Unspecified;
-    let reuse_unspecified = enums::WorkflowIdReusePolicy::Unspecified;
-
-    // No workflow: a run would start. Refused, and nothing is created.
-    let status = send("absent", conflict_unspecified, reuse_unspecified, true)
+    let first = grpc
+        .signal_with_start_workflow_execution(Request::new(signal.clone()))
         .await
-        .expect_err("refused");
-    assert_eq!(refused(status), OWN);
-    assert_eq!(describe_run(&grpc, "absent").await, Err(Code::NotFound));
-
-    // A running workflow is signalled, with no refusal.
-    let first = send("running", conflict_unspecified, reuse_unspecified, false)
-        .await
-        .expect("started");
+        .unwrap()
+        .into_inner();
     assert!(first.started);
-    for conflict in [
-        conflict_unspecified,
-        enums::WorkflowIdConflictPolicy::UseExisting,
-    ] {
-        let signalled = send("running", conflict, reuse_unspecified, true)
-            .await
-            .expect("a running workflow is signalled");
-        assert!(!signalled.started);
-        assert_eq!(signalled.run_id, first.run_id);
-    }
 
-    // TERMINATE_EXISTING would start a run: refused, and the running
-    // workflow is neither terminated nor replaced.
-    let status = send(
-        "running",
-        enums::WorkflowIdConflictPolicy::TerminateExisting,
-        reuse_unspecified,
-        true,
-    )
-    .await
-    .expect_err("refused");
-    assert_eq!(refused(status), OWN);
+    let mut start = start_request("running");
+    start.workflow_id_conflict_policy = enums::WorkflowIdConflictPolicy::UseExisting as i32;
+    start.time_skipping_config = Some(Default::default());
+    signal.time_skipping_config = Some(Default::default());
+    for (search, code, message) in [
+        (None, Code::Unimplemented, TIME_SKIPPING),
+        (
+            attributes(&[("CustomKeyword", typed("\"a\"", "Keyword"))]),
+            Code::Unimplemented,
+            TIME_SKIPPING,
+        ),
+        (
+            attributes(&[("Unregistered", typed("\"a\"", "Keyword"))]),
+            Code::InvalidArgument,
+            "Namespace default has no mapping defined for search attribute Unregistered",
+        ),
+    ] {
+        start.search_attributes = search.clone();
+        signal.search_attributes = search;
+        for status in [
+            grpc.start_workflow_execution(Request::new(start.clone()))
+                .await
+                .unwrap_err(),
+            grpc.signal_with_start_workflow_execution(Request::new(signal.clone()))
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(status.code(), code);
+            assert_eq!(status.message(), message);
+        }
+        let status = multi_operation(
+            &grpc,
+            start.clone(),
+            update_request(
+                "running",
+                enums::UpdateWorkflowExecutionLifecycleStage::Completed,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status.code(), code);
+        assert_eq!(status.message(), "Update-with-Start could not be executed.");
+        let legs = multi_operation_statuses(&status);
+        assert_eq!(legs.len(), 2);
+        assert_eq!(legs[0].0, code as i32);
+        assert_eq!(legs[0].1, message);
+        assert_eq!(legs[1].0, Code::Aborted as i32);
+        assert_eq!(legs[1].1, "Operation was aborted.");
+    }
     assert_eq!(
         describe_run(&grpc, "running").await,
-        Ok((first.run_id.clone(), RUNNING))
+        Ok((first.run_id, RUNNING))
     );
+}
 
-    // A closed workflow: a reuse policy that refuses it answers as v1.31.0
-    // does; one that allows a new run meets the refusal.
-    terminate(&grpc, "running").await;
-    let closed = describe_run(&grpc, "running").await;
-    let status = send(
-        "running",
-        conflict_unspecified,
-        enums::WorkflowIdReusePolicy::RejectDuplicate,
-        true,
-    )
-    .await
-    .expect_err("the reuse policy refuses");
-    assert_eq!(status.code(), Code::AlreadyExists, "{status:?}");
-    let status = send(
-        "running",
-        conflict_unspecified,
-        enums::WorkflowIdReusePolicy::AllowDuplicate,
-        true,
-    )
-    .await
-    .expect_err("refused");
-    assert_eq!(refused(status), OWN);
-    assert_eq!(describe_run(&grpc, "running").await, closed);
+#[tokio::test]
+async fn time_skipping_preserves_multi_operation_namespace_and_both_faults() {
+    let grpc = grpc_with_registered_attributes().await;
+    let mut start = start_request("workflow");
+    start.time_skipping_config = Some(Default::default());
+    start.request_eager_execution = true;
+    start.search_attributes = attributes(&[("CustomKeyword", typed("\"a\"", "Keyword"))]);
+    let mut update = update_request(
+        "workflow",
+        enums::UpdateWorkflowExecutionLifecycleStage::Completed,
+    );
+    update.request.as_mut().unwrap().meta = None;
+    let status = multi_operation(&grpc, start.clone(), update.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::Unimplemented);
+    let statuses = multi_operation_statuses(&status);
+    assert_eq!(statuses[0].0, Code::Unimplemented as i32);
+    assert_eq!(statuses[0].1, TIME_SKIPPING);
+    assert_eq!(statuses[1].0, Code::InvalidArgument as i32);
+    assert_eq!(statuses[1].1, "Update meta is not set on request.");
+
+    start.search_attributes = None;
+    let status = grpc
+        .execute_multi_operation(Request::new(
+            workflowservice::ExecuteMultiOperationRequest {
+                namespace: "missing".into(),
+                operations: vec![
+                    MultiOperationItem {
+                        operation: Some(MultiOperationLeg::StartWorkflow(start)),
+                    },
+                    MultiOperationItem {
+                        operation: Some(MultiOperationLeg::UpdateWorkflow(update)),
+                    },
+                ],
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::NotFound);
+    assert_eq!(status.message(), "Namespace missing is not found.");
+}
+
+#[tokio::test]
+async fn batch_time_skipping_follows_namespace_and_precedes_target_checks() {
+    let grpc = grpc_with_registered_attributes().await;
+    let mut batch = workflowservice::StartBatchOperationRequest {
+        namespace: "missing".into(),
+        job_id: "batch".into(),
+        reason: "options".into(),
+        visibility_query: "WorkflowType = 'type'".into(),
+        operation: Some(workflowservice::start_batch_operation_request::Operation::UpdateWorkflowOptionsOperation(
+            proto_batch::BatchOperationUpdateWorkflowExecutionOptions {
+                workflow_execution_options: Some(tokeira_proto::public::temporal::api::workflow::v1::WorkflowExecutionOptions {
+                    time_skipping_config: Some(Default::default()),
+                    ..Default::default()
+                }),
+                update_mask: Some(prost_types::FieldMask { paths: vec!["bad_path".into()] }),
+                ..Default::default()
+            }
+        )),
+        ..Default::default()
+    };
+    let status = grpc
+        .start_batch_operation(Request::new(batch.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::NotFound);
+    assert_eq!(status.message(), "Namespace missing is not found.");
+    batch.namespace = "default".into();
+    let status = grpc
+        .start_batch_operation(Request::new(batch))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::Unimplemented);
+    assert_eq!(status.message(), TIME_SKIPPING);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(100))]
+
+    // Feature: v132-gated-surfaces, Property 2: the poll answers in three steps
+    #[test]
+    fn time_skipping_poll_checks_execution_then_namespace_then_gate(
+        present in prop::bool::weighted(0.85),
+        workflow_id in prop_oneof![1 => Just(String::new()), 4 => "[a-z]{1,12}"],
+        run_id in prop_oneof![Just(String::new()), Just("invalid".into()), any::<u128>().prop_map(|id| uuid::Uuid::from_u128(id).to_string())],
+        namespace in prop::sample::select(vec!["", "missing", "default"]),
+        fast_forward_id in prop_oneof![Just(String::new()), Just(" ".into()), any::<String>()],
+    ) {
+        let expected = if !present {
+            (Code::InvalidArgument, "Execution is not set on request.")
+        } else if workflow_id.is_empty() {
+            (Code::InvalidArgument, "WorkflowId is not set on request.")
+        } else if run_id == "invalid" {
+            (Code::InvalidArgument, "Invalid RunId.")
+        } else {
+            match namespace {
+                "" => (Code::InvalidArgument, "Namespace is empty."),
+                "missing" => (Code::NotFound, "Namespace missing is not found."),
+                _ => (Code::Unimplemented, TIME_SKIPPING),
+            }
+        };
+        let request = workflowservice::PollWorkflowExecutionTimeSkippingRequest {
+            namespace: namespace.into(),
+            workflow_execution: present.then_some(WorkflowExecution { workflow_id, run_id }),
+            fast_forward_id,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let status = runtime.block_on(async {
+            grpc_with_registered_attributes().await
+                .poll_workflow_execution_time_skipping(Request::new(request)).await.unwrap_err()
+        });
+        prop_assert_eq!((status.code(), status.message()), expected);
+    }
 }
 
 const ADMITTED_NOT_SUPPORTED: &str = "UpdateWorkflowExecution issued asynchronously and waiting on update admitted is not supported.";

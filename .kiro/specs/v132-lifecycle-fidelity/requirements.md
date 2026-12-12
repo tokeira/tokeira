@@ -955,6 +955,13 @@ signals from the whole surviving chain, so that reset semantics match `1.32.0`.
    example, job `job`, workflow `workflow-id`, run `run-id` resets with request id
    `9e78d350-ac50-5576-9831-42d0410c5fe7`, and listing that execution twice resets it
    once.
+8. WHEN a `ResetWorkflowExecution` request names a reset reapply type that is not a
+   known enum value, THE edge SHALL refuse it with `INTERNAL`
+   "unknown reset reapply type: <n>", after the execution is validated and before any
+   post-reset operation is checked (`service/frontend/workflow_handler.go:2409-2412
+   @ v1.32.0`; the same check at `:2399-2402 @ v1.31.0`).
+   Example: reapply type 42 with no post-reset operations → `INTERNAL`
+   "unknown reset reapply type: 42".
 
 ### Requirement 17: Suites kept clean
 

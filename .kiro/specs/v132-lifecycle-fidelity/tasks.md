@@ -373,6 +373,14 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       (`crates/tokeira-edge/tests/batch_operations.rs`); the strengthened
       `versioning_info_projection_fidelity`
       (`crates/tokeira-edge/src/grpc/translate.rs`).
+  - [x] 4.7 Unknown reset reapply types
+    - Every reset with an unknown reapply type is refused with `INTERNAL` before its
+      post-reset operations are checked.
+    - DONE. `reset_refuses_unknown_reapply_type_without_post_operations`,
+      `time_skipping_reset_checks_reapply_before_all_configs_before_any_merge`,
+      `batch_reset_defers_unknown_reapply_type_to_each_reset` and
+      `batch_reset_fails_each_workflow_on_an_unknown_reapply_type`.
+    - _Requirements: 16.8_
   - [x] 4.4 Property test: Property 19 — reset linkage and chain reapply
     - Tag: `… Property 19: reset linkage and chain reapply`
     - _Requirements: 16.1–16.3_

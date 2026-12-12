@@ -1279,7 +1279,7 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         catalog: NEWER_WIRE_UNAVAILABLE,
         id: "v132-time-skipping-poll",
         name: "Workflow time-skipping poll",
-        state: FeatureState::Stubbed,
+        state: FeatureState::Implemented,
         surfaces: &[CompatibilitySurface {
             kind: CompatibilitySurfaceKind::Rpc,
             identifier: "WorkflowService.PollWorkflowExecutionTimeSkipping",
@@ -1287,7 +1287,7 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         capability_field: None,
         dynamic_config_key: None,
         rpcs: &["WorkflowService.PollWorkflowExecutionTimeSkipping"],
-        notes: "Deferred to v132-gated-surfaces; outside the unchanged v1.31.0 claim.",
+        notes: "Stock v1.32.0 rejection only. After execution and namespace checks the poll returns UNIMPLEMENTED because frontend.WorkflowTimeSkippingEnabled defaults to false.",
         evidence: &[
             CompatibilityEvidence {
                 kind: crate::CompatibilityEvidenceKind::ManualReview,
@@ -1296,6 +1296,10 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
             CompatibilityEvidence {
                 kind: crate::CompatibilityEvidenceKind::ManualReview,
                 reference: "service/frontend/workflow_handler.go:7608-7625 @ v1.32.0",
+            },
+            CompatibilityEvidence {
+                kind: crate::CompatibilityEvidenceKind::ManualReview,
+                reference: "common/dynamicconfig/constants.go:3639-3643 @ v1.32.0",
             },
         ],
     },
@@ -1572,11 +1576,6 @@ mod tests {
                 "v132-standalone-activities",
                 "chasm/lib/activity/frontend.go",
             ),
-            (
-                "PollWorkflowExecutionTimeSkipping",
-                "v132-gated-surfaces",
-                "service/frontend/workflow_handler.go",
-            ),
         ];
         for (rpc, spec, source) in expected {
             let qualified = format!("WorkflowService.{rpc}");
@@ -1607,6 +1606,22 @@ mod tests {
                 "{rpc}"
             );
         }
+    }
+
+    #[test]
+    fn time_skipping_poll_records_the_stock_rejection() {
+        let entry = FEATURE_MATRIX
+            .iter()
+            .find(|entry| {
+                entry
+                    .rpcs
+                    .contains(&"WorkflowService.PollWorkflowExecutionTimeSkipping")
+            })
+            .unwrap();
+        assert_eq!(entry.state, FeatureState::Implemented);
+        assert!(entry.notes.contains("UNIMPLEMENTED"));
+        assert!(entry.evidence.iter().any(|evidence| evidence.reference
+            == "service/frontend/workflow_handler.go:7608-7625 @ v1.32.0"));
     }
 
     #[test]

@@ -1,0 +1,5 @@
+kind: fixed
+body: ResetWorkflowExecution refuses an unknown reapply type with INTERNAL instead of reapplying every eligible event.
+time: 2026-12-12T20:01:36+00:00
+custom:
+    Slice: 10e60afd-96bb-4374-b8a0-e1d1058fbae8

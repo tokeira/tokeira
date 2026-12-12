@@ -9,10 +9,7 @@ use tokeira_edge::{
     grpc::{runtime_adapter::RuntimeAdapter, workflow_service::WorkflowServiceGrpc},
     workflow_service::InMemoryExecutionResolver,
 };
-use tokeira_proto::{
-    common,
-    workflowservice::{self, workflow_service_server::WorkflowService as _},
-};
+use tokeira_proto::workflowservice::{self, workflow_service_server::WorkflowService as _};
 use tokeira_runtime::{
     LaneConfig, TimerScannerConfig, TokeiraRuntime, WorkflowTimeoutScannerConfig,
 };
@@ -106,13 +103,6 @@ proptest! {
                 update_mask: flags[5].then_some(prost_types::FieldMask { paths }),
             })).await.expect_err("UpdateActivityExecutionOptions must remain deferred");
             assert_deferred(status, "update_activity_execution_options", "v132-standalone-activities");
-            let status = grpc.poll_workflow_execution_time_skipping(Request::new(workflowservice::PollWorkflowExecutionTimeSkippingRequest {
-                namespace: text[0].clone(), fast_forward_id: text[7].clone(),
-                workflow_execution: flags[0].then(|| common::WorkflowExecution {
-                    workflow_id: text[1].clone(), run_id: text[3].clone(),
-                }),
-            })).await.expect_err("PollWorkflowExecutionTimeSkipping must remain deferred");
-            assert_deferred(status, "poll_workflow_execution_time_skipping", "v132-gated-surfaces");
         });
     }
 }

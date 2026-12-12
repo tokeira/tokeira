@@ -38,7 +38,7 @@ use tokeira_runtime::{
     NexusTaskRequest,
     go_quote::go_quote_bytes,
     nexus::{NexusEndpointSpecTarget, NexusEndpointStore, NexusEndpointStoreError},
-    read_quoted_media_parameter,
+    parse_media_type,
 };
 use tokeira_types::{NamespaceId, TaskQueueName};
 use tokio::sync::oneshot;
@@ -1164,6 +1164,9 @@ fn http_body_to_payload(request: &NexusHttpRequest) -> Result<common_proto::Payl
         }
         return Ok(unknown_content_payload(content, &request.body));
     }
+    // Read as `mime.ParseMediaType` reads it, so a quoted value is whole and an
+    // unreadable content type holds the body as `unknown/nexus-content`
+    // (`common/nexus/payload_serializer.go:52-55 @ v1.32.0`).
     let Some((media_type, parameters)) = parse_media_type(&content_type) else {
         return Ok(unknown_content_payload(content, &request.body));
     };
@@ -1206,33 +1209,6 @@ fn http_body_to_payload(request: &NexusHttpRequest) -> Result<common_proto::Payl
         }
         _ => Ok(unknown_content_payload(content, &request.body)),
     }
-}
-
-fn parse_media_type(value: &str) -> Option<(String, BTreeMap<String, String>)> {
-    let mut parts = value.split(';');
-    let media_type = parts.next()?.trim().to_ascii_lowercase();
-    if media_type.is_empty() || !media_type.contains('/') {
-        return None;
-    }
-    let mut parameters = BTreeMap::new();
-    for part in parts {
-        let (name, value) = part.trim().split_once('=')?;
-        let name = name.trim().to_ascii_lowercase();
-        let value = value.trim();
-        // A quoted value is read as Go reads it, so a message type quoted
-        // with `%q` comes back as it was written.
-        let value = if value.starts_with('"') {
-            let (value, rest) = read_quoted_media_parameter(value)?;
-            if !rest.is_empty() {
-                return None;
-            }
-            value
-        } else {
-            strip_optional_quotes(value)?.to_owned()
-        };
-        parameters.insert(name, value);
-    }
-    Some((media_type, parameters))
 }
 
 fn payload_with_encoding(encoding: &str, data: Vec<u8>) -> common_proto::Payload {
@@ -2597,6 +2573,30 @@ mod tests {
             assert_eq!(read.metadata["encoding"], sent.metadata["encoding"]);
             assert_eq!(read.metadata["messageType"], received);
         }
+    }
+
+    // A quoted parameter is read whole, `;` inside it included, and an unclosed
+    // quote makes the content type unreadable, which holds the body as
+    // `unknown/nexus-content`, as `mime.ParseMediaType` and v1.32.0 read them.
+    #[test]
+    fn a_quoted_parameter_is_read_whole() {
+        let read = |content_type: &str| {
+            let mut request = start_request(String::new(), b"{}".to_vec());
+            request.headers = vec![("Content-Type".to_owned(), content_type.to_owned())];
+            http_body_to_payload(&request).expect("payload").metadata
+        };
+        let metadata = read(r#"application/json; format=protobuf; message-type="a;b""#);
+        assert_eq!(metadata["encoding"], b"json/protobuf");
+        assert_eq!(metadata["messageType"], b"a;b");
+
+        let unclosed = r#"application/x-protobuf; message-type="abc"#;
+        assert_eq!(
+            read(unclosed),
+            BTreeMap::from([
+                ("encoding".to_owned(), b"unknown/nexus-content".to_vec()),
+                ("type".to_owned(), unclosed.as_bytes().to_vec()),
+            ])
+        );
     }
 
     #[test]

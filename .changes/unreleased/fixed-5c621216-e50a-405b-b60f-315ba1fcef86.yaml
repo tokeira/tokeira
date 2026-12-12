@@ -1,0 +1,5 @@
+kind: fixed
+body: A Nexus completion delivered inside one Tokeira server reads its content headers as one sent over HTTP does, as Temporal reads them.
+time: 2026-12-12T14:53:22+00:00
+custom:
+    Slice: 5c621216-e50a-405b-b60f-315ba1fcef86

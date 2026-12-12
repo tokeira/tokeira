@@ -21,7 +21,7 @@ use tokeira_kernel::{
 use tokeira_runtime::{
     AdmittedUpdateRequest, NexusCompletionFailureBody, NexusCompletionToken, QueryResult,
     ResetWorkflowResult, SignalWithStartResult, StartWorkflowResult, UpdateLifecycleSnapshot,
-    UpdateTransportResolution, UpdateWaitPolicy,
+    UpdateTransportResolution, UpdateWaitPolicy, nexus_content_type_header,
 };
 use tokeira_types::{
     ActivityTaskToken, ExecutionRef, Payload, Payloads, QueueKey, RequestContext, RunKey,
@@ -296,7 +296,7 @@ async fn succeeded_completion_resolves_and_returns_200() {
         Some(&token),
         Some("operation-token"),
         Some("succeeded"),
-        None,
+        &nexus_content_type_header(None),
         b"",
     )
     .await;
@@ -336,7 +336,7 @@ async fn failed_completion_wraps_failure_and_returns_200() {
         Some(&token),
         Some("operation-token"),
         Some("failed"),
-        Some("application/json"),
+        &nexus_content_type_header(Some("application/json")),
         &failure_body("boom"),
     )
     .await;
@@ -394,7 +394,7 @@ async fn canceled_completion_resolves_to_canceled_and_returns_200() {
         Some("operation-token"),
         Some("canceled"),
         // A charset parameter must not defeat the content-type check.
-        Some("application/json; charset=utf-8"),
+        &nexus_content_type_header(Some("application/json; charset=utf-8")),
         &failure_body("user canceled"),
     )
     .await;
@@ -416,8 +416,15 @@ async fn already_resolved_or_absent_operation_returns_404() {
     let runtime = FakeRuntime::new(Behavior::Rejected);
     let token = encoded_token(RunKey::new(), "op-4", 17);
 
-    let response =
-        handle_nexus_callback(&runtime, Some(&token), None, Some("succeeded"), None, b"").await;
+    let response = handle_nexus_callback(
+        &runtime,
+        Some(&token),
+        None,
+        Some("succeeded"),
+        &nexus_content_type_header(None),
+        b"",
+    )
+    .await;
 
     assert_eq!(
         response.status, 404,
@@ -431,8 +438,15 @@ async fn transient_runtime_error_returns_503() {
     let runtime = FakeRuntime::new(Behavior::Errored);
     let token = encoded_token(RunKey::new(), "op-5", 19);
 
-    let response =
-        handle_nexus_callback(&runtime, Some(&token), None, Some("succeeded"), None, b"").await;
+    let response = handle_nexus_callback(
+        &runtime,
+        Some(&token),
+        None,
+        Some("succeeded"),
+        &nexus_content_type_header(None),
+        b"",
+    )
+    .await;
 
     assert_eq!(
         response.status, 503,
@@ -444,7 +458,15 @@ async fn transient_runtime_error_returns_503() {
 async fn missing_token_is_bad_request_and_does_not_resolve() {
     let runtime = FakeRuntime::new(Behavior::Accepted);
 
-    let response = handle_nexus_callback(&runtime, None, None, Some("succeeded"), None, b"").await;
+    let response = handle_nexus_callback(
+        &runtime,
+        None,
+        None,
+        Some("succeeded"),
+        &nexus_content_type_header(None),
+        b"",
+    )
+    .await;
 
     assert_eq!(response.status, 400);
     assert!(
@@ -462,7 +484,7 @@ async fn undecodable_token_is_bad_request_and_does_not_resolve() {
         Some("not-a-valid-token"),
         None,
         Some("succeeded"),
-        None,
+        &nexus_content_type_header(None),
         b"",
     )
     .await;
@@ -485,7 +507,7 @@ async fn wrong_version_token_is_bad_request() {
         Some(&wrong_version),
         None,
         Some("succeeded"),
-        None,
+        &nexus_content_type_header(None),
         b"",
     )
     .await;
@@ -499,7 +521,15 @@ async fn missing_state_header_is_bad_request() {
     let runtime = FakeRuntime::new(Behavior::Accepted);
     let token = encoded_token(RunKey::new(), "op-7", 29);
 
-    let response = handle_nexus_callback(&runtime, Some(&token), None, None, None, b"").await;
+    let response = handle_nexus_callback(
+        &runtime,
+        Some(&token),
+        None,
+        None,
+        &nexus_content_type_header(None),
+        b"",
+    )
+    .await;
 
     assert_eq!(response.status, 400);
     assert!(runtime.calls().is_empty());
@@ -510,8 +540,15 @@ async fn unknown_state_is_bad_request() {
     let runtime = FakeRuntime::new(Behavior::Accepted);
     let token = encoded_token(RunKey::new(), "op-8", 31);
 
-    let response =
-        handle_nexus_callback(&runtime, Some(&token), None, Some("running"), None, b"").await;
+    let response = handle_nexus_callback(
+        &runtime,
+        Some(&token),
+        None,
+        Some("running"),
+        &nexus_content_type_header(None),
+        b"",
+    )
+    .await;
 
     assert_eq!(response.status, 400);
     assert!(runtime.calls().is_empty());
@@ -528,7 +565,7 @@ async fn failed_without_json_content_type_is_bad_request() {
         None,
         Some("failed"),
         // Missing the required `application/json` content type.
-        None,
+        &nexus_content_type_header(None),
         &failure_body("boom"),
     )
     .await;
@@ -547,7 +584,7 @@ async fn failed_with_malformed_body_is_bad_request() {
         Some(&token),
         None,
         Some("failed"),
-        Some("application/json"),
+        &nexus_content_type_header(Some("application/json")),
         b"{ this is not valid json",
     )
     .await;
@@ -564,8 +601,15 @@ async fn forwards_exact_run_key_from_token() {
     let run_key = RunKey(Uuid::from_u128(0x1234_5678_9abc_def0_1122_3344_5566_7788));
     let token = encoded_token(run_key, "op-11", 43);
 
-    let response =
-        handle_nexus_callback(&runtime, Some(&token), None, Some("succeeded"), None, b"").await;
+    let response = handle_nexus_callback(
+        &runtime,
+        Some(&token),
+        None,
+        Some("succeeded"),
+        &nexus_content_type_header(None),
+        b"",
+    )
+    .await;
 
     assert_eq!(response.status, 200);
     assert_eq!(runtime.calls()[0].0, run_key);

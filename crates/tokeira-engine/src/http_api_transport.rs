@@ -421,7 +421,13 @@ async fn render_grpc_response(
     };
     match render_success(dispatch, protobuf) {
         Ok(rendered) => rendered_response(rendered),
-        Err(error) => internal_response(dispatch, &error.to_string()),
+        Err(error) => error_response(render_error(
+            &dispatch.output,
+            dispatch.representation,
+            error.render_code(),
+            &error.to_string(),
+            None,
+        )),
     }
 }
 
@@ -994,6 +1000,84 @@ mod tests {
             )
             .into_http()))
         }
+    }
+
+    /// Answers every call with one successful unary response holding `message`.
+    #[derive(Clone, Debug)]
+    struct MessageInner {
+        message: Bytes,
+    }
+
+    impl Service<Request<Body>> for MessageInner {
+        type Response = Response<Body>;
+        type Error = Infallible;
+        type Future = Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _request: Request<Body>) -> Self::Future {
+            let mut frame = vec![0];
+            frame.extend_from_slice(
+                &u32::try_from(self.message.len())
+                    .expect("small message")
+                    .to_be_bytes(),
+            );
+            frame.extend_from_slice(&self.message);
+            ready(Ok(Response::builder()
+                .status(200)
+                .header("content-type", "application/grpc")
+                .header("grpc-status", "0")
+                .body(Body::new(Full::new(Bytes::from(frame))))
+                .expect("response")))
+        }
+    }
+
+    // A response payload whose data the shorthand can't be written from answers
+    // as v1.32.0 does: HTTP 500 with code 2 and the protojson encoder's message,
+    // which names the Go type that failed (internal/protojson/json_marshal.go:185-187
+    // in go.temporal.io/api v1.63.5; service/frontend/http_api_server.go:287-317
+    // @ v1.32.0).
+    #[tokio::test]
+    async fn payload_data_without_a_shorthand_answers_code_2() {
+        let payload = tokeira_proto::common::Payload {
+            metadata: [("encoding".to_owned(), b"json/plain".to_vec())].into(),
+            data: b"not json".to_vec(),
+            ..Default::default()
+        };
+        let message = tokeira_proto::workflowservice::QueryWorkflowResponse {
+            query_result: Some(tokeira_proto::common::Payloads {
+                payloads: vec![payload],
+            }),
+            ..Default::default()
+        };
+        let mut service = HttpApiLayer::new(
+            HttpApiCatalog::pinned().expect("catalog"),
+            HttpApiPolicy::permissive(),
+        )
+        .layer(MessageInner {
+            message: message.encode_to_vec().into(),
+        });
+        let response = service
+            .call(request(
+                "POST",
+                "/namespaces/default/workflows/wf/query/state",
+                b"{}".to_vec(),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), 500);
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        assert_eq!(
+            String::from_utf8(body.to_vec()).expect("UTF-8"),
+            r#"{"code":2,"message":"MaybeMarshalProtoJSON impl for *common.Payloads failed: invalid character 'o' in literal null (expecting 'u')"}"#
+        );
     }
 
     #[derive(Clone, PartialEq, prost::Message)]

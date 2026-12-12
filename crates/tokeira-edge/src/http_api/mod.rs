@@ -5,6 +5,7 @@
 //! router remain in `tokeirad`; workflow semantics remain in the existing edge
 //! services and authoritative runtime.
 
+mod go_json;
 mod json;
 mod policy;
 mod response;
@@ -50,7 +51,7 @@ pub fn decode_binary_metadata(value: &[u8]) -> Result<Vec<u8>, base64::DecodeErr
 pub const MAX_HTTP_API_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
 /// Failure while constructing or translating the public HTTP API.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HttpApiError {
     /// The vendored descriptor set or an annotation is internally inconsistent.
     #[error("HTTP API descriptor error: {0}")]
@@ -65,6 +66,27 @@ pub enum HttpApiError {
     /// The existing Tonic service returned an invalid unary gRPC envelope.
     #[error("invalid inner gRPC response: {0}")]
     InvalidGrpcResponse(String),
+    /// A payload in a successful response has data its shorthand can't be written
+    /// from, such as `json/plain` data that isn't JSON; carries v1.32.0's whole
+    /// message for it.
+    #[error("{0}")]
+    PayloadShorthand(String),
+}
+
+impl HttpApiError {
+    /// The gRPC code a response that failed to render with this error answers
+    /// with. A payload the shorthand can't write answers code 2 (Unknown), as
+    /// v1.32.0's error handler gives the plain error its encoder returns
+    /// (`errorHandler`, service/frontend/http_api_server.go:287-317 @ v1.32.0;
+    /// `serviceerror.ToStatus`); every other failure is Tokeira's own and
+    /// answers code 13 (Internal).
+    #[must_use]
+    pub fn render_code(&self) -> i32 {
+        match self {
+            Self::PayloadShorthand(_) => 2,
+            _ => 13,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -291,14 +291,14 @@ use tokeira_runtime::{
     HttpNexusClient, HttpNexusCompletionClient, InMemoryNexusEndpointStore, MembershipConfig,
     NEXUS_CALLBACK_PATH, NEXUS_OPERATION_STATE_HEADER, NEXUS_OPERATION_TOKEN_HEADER,
     NexusCompletion, NexusCompletionClient, NexusCompletionDeps, NexusCompletionRuntimeConfig,
-    NexusEndpointRegistry, NexusEndpointSpec, NexusEndpointSpecTarget, NexusEndpointStore,
-    NexusNamespaceResolver, NexusWorkerComputeProvider, OBSERVATION_CHANNEL_CAPACITY,
-    RECONCILE_CHANNEL_CAPACITY, RepositoryBackedTaskQueueConfigStore, RuntimeConfig,
-    RuntimeShutdownHandle, ScheduleEngineConfig, ScheduleStore, SweepResult,
+    NexusContentHeaders, NexusEndpointRegistry, NexusEndpointSpec, NexusEndpointSpecTarget,
+    NexusEndpointStore, NexusNamespaceResolver, NexusWorkerComputeProvider,
+    OBSERVATION_CHANNEL_CAPACITY, RECONCILE_CHANNEL_CAPACITY, RepositoryBackedTaskQueueConfigStore,
+    RuntimeConfig, RuntimeShutdownHandle, ScheduleEngineConfig, ScheduleStore, SweepResult,
     TEMPORAL_CALLBACK_TOKEN_HEADER, TokeiraRuntime, WorkerComputeControllerService,
     WorkerComputeOutbox, WorkerComputeReconciler, WorkflowTaskReportedProblem,
-    nexus_payload_to_body, reported_problem_from_state, run_schedule_engine,
-    system_callback_post_url,
+    nexus_content_headers, nexus_content_type_header, nexus_payload_to_body,
+    reported_problem_from_state, run_schedule_engine, system_callback_post_url,
 };
 use tokeira_storage::{
     ConnectionDirector, DbClass, InMemoryStore, InMemoryWorkerComputeRepository, LeaseOutcome,
@@ -2422,10 +2422,13 @@ impl NexusCompletionClient for InProcessNexusCompletionClient {
         };
 
         let state = completion.operation_state();
-        let (body, content_type) = match completion {
-            NexusCompletion::Succeeded(payloads) => nexus_payload_to_body(&payloads),
+        let (body, content) = match completion {
+            NexusCompletion::Succeeded(payloads) => {
+                let (body, content) = nexus_payload_to_body(&payloads);
+                (body, content_headers_after_http(content))
+            }
             NexusCompletion::Failed(body) | NexusCompletion::Canceled(body) => {
-                (body, Some("application/json".to_owned()))
+                (body, nexus_content_type_header(Some("application/json")))
             }
         };
         let response = handle_nexus_callback(
@@ -2433,7 +2436,7 @@ impl NexusCompletionClient for InProcessNexusCompletionClient {
             Some(token),
             Some(operation_token),
             Some(state),
-            content_type.as_deref(),
+            &content,
             &body,
         )
         .await;
@@ -5282,15 +5285,11 @@ async fn nexus_callback_response(
     let token = header(TEMPORAL_CALLBACK_TOKEN_HEADER);
     let operation_token = header(NEXUS_OPERATION_TOKEN_HEADER);
     let state = header(NEXUS_OPERATION_STATE_HEADER);
-    // A succeeded completion's content type becomes payload metadata, so a
-    // value that is UTF-8 but not ASCII is kept rather than read as absent
-    // (`to_str` takes visible ASCII only); v1.32.0 keeps any value's bytes
-    // (`common/nexus/payload_serializer.go:92-97 @ v1.32.0`).
-    let content_type = parts
-        .headers
-        .get(hyper::header::CONTENT_TYPE)
-        .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
-        .map(str::to_owned);
+    // A succeeded completion's result is read from every `Content-*` header,
+    // each value's bytes kept as payload metadata, as v1.32.0 keeps them
+    // (`common/nexus/nexusrpc/completion.go:297`,
+    // `common/nexus/payload_serializer.go:31-40, 92-97 @ v1.32.0`).
+    let content = nexus_content_headers(&parts.headers);
 
     // Bound the body before buffering it. This listener is network-exposed (default
     // bind is loopback, but operators may widen it) and reads the whole body *before*
@@ -5324,7 +5323,7 @@ async fn nexus_callback_response(
         token.as_deref(),
         operation_token.as_deref(),
         state.as_deref(),
-        content_type.as_deref(),
+        &content,
         &body_bytes,
     )
     .await;
@@ -6065,6 +6064,37 @@ where
     }
 }
 
+/// The content headers a completion carries, as the callback handler reads
+/// them once they have crossed HTTP. v1.32.0 always delivers a completion over
+/// HTTP, so a payload's metadata names reach the handler lower-cased and its
+/// values without the spaces and tabs around them: Go's header writer trims
+/// each value, its reader trims it again, and the handler lower-cases the name
+/// (`Header.writeSubset`, `src/net/http/header.go:207`, and `readMIMEHeader`,
+/// `src/net/textproto/reader.go:162, 574` in Go 1.26.8;
+/// `prefixStrippedHTTPHeaderToNexusHeader`,
+/// `common/nexus/nexusrpc/api.go:53-63 @ v1.32.0`). The embedded hand-off skips
+/// the hop, so it applies the same two steps; a metadata key `Topic` arrives
+/// as `topic` either way.
+fn content_headers_after_http(content: NexusContentHeaders) -> NexusContentHeaders {
+    content
+        .into_iter()
+        .map(|(name, value)| {
+            // Other whitespace bytes are control bytes, which no header holds;
+            // `nexus_payload_to_body` sends such a payload in another form.
+            let blank = |byte: &u8| matches!(byte, b' ' | b'\t');
+            let start = value
+                .iter()
+                .position(|byte| !blank(byte))
+                .unwrap_or(value.len());
+            let end = value
+                .iter()
+                .rposition(|byte| !blank(byte))
+                .map_or(start, |last| last + 1);
+            (name.to_ascii_lowercase(), value[start..end].to_vec())
+        })
+        .collect()
+}
+
 #[doc(hidden)]
 pub fn __cli_parse() -> Cli {
     Cli::parse()
@@ -6089,6 +6119,29 @@ mod tests {
     // Endpoint target/config types are referenced only by the Nexus endpoint store
     // tests below; importing them here (not at crate scope) keeps the lib build clean.
     use tokeira_runtime::{EndpointTarget, NexusEndpointConfig};
+
+    // A completion handed over in process is read as one that crossed HTTP:
+    // metadata names lower-cased and the blanks around each value trimmed.
+    #[test]
+    fn an_embedded_completion_reads_its_content_as_after_http() {
+        let payload = tokeira_types::Payload {
+            data: b"body".to_vec(),
+            metadata: std::collections::BTreeMap::from([
+                ("encoding".to_owned(), b"unknown/nexus-content".to_vec()),
+                ("Topic".to_owned(), b" \tnews \t".to_vec()),
+            ]),
+            external_payloads: Vec::new(),
+        };
+        let (body, content) = nexus_payload_to_body(&tokeira_types::Payloads(vec![payload]));
+        let read = tokeira_runtime::body_to_payloads(&body, &content_headers_after_http(content));
+        assert_eq!(
+            read.0[0].metadata,
+            std::collections::BTreeMap::from([
+                ("encoding".to_owned(), b"unknown/nexus-content".to_vec()),
+                ("topic".to_owned(), b"news".to_vec()),
+            ])
+        );
+    }
 
     // `bounded-visibility-apply`: the listener-backed and embedded engines both build
     // their DSQL stack in `build_dsql_stack`, which copies the attribute index before it

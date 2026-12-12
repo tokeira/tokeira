@@ -10,8 +10,8 @@ one-time versioning override, the explicit child versioning override, version
 reactivation on by default, the revision rule that stops pinned workflows from
 bouncing between target versions, partial override masks, a pinned override with an
 unrecognised behavior value, the worker-poll deployment-options text, a version's
-compute status, and the stock posture of the demotion signal and of the deprecated
-Worker Versioning V1/V2 APIs.
+compute status, which reports the last check of its compute provider, and the stock
+posture of the demotion signal and of the deprecated Worker Versioning V1/V2 APIs.
 
 The compatibility authority is Temporal server at tag `v1.32.0` and its API module
 `v1.63.5` (`AGENTS.md` §8). Behavioural claims cite `path:line @ v1.32.0`; corpus
@@ -40,7 +40,8 @@ under its name (§ "Request-check differences for the delta specs").
   implement the override transport and the per-run versioning state. This spec adds
   the one-time override and the child override to both.
 - `.kiro/specs/worker-compute-controller/` implements compute configuration; this spec
-  records that a version's compute status stays unset (Requirement 11).
+  adds the Provider_Check to its controller and keeps the result on its per-version
+  record (Requirement 11).
 - `.kiro/specs/v132-lifecycle-fidelity/` owns `UpdateWorkflowExecutionOptionsResponse.update_time`
   and the reset paths; this spec supplies only the override rules those paths apply.
 - `.kiro/specs/v132-gated-surfaces/` owns `time_skipping_config` on the same options
@@ -79,6 +80,10 @@ under its name (§ "Request-check differences for the delta specs").
   (`service/history/api/respondworkflowtaskcompleted/api.go`,
   `service/history/api/create_workflow_util.go`,
   `service/history/ndc/workflow_resetter.go @ v1.32.0`).
+- **Provider_Check**: the check of a version's stored compute configuration that
+  Tokeira runs where `1.32.0` runs its compute provider's validation: each scaling
+  group's provider and scaler must be ones the worker-compute controller can use, and
+  a provider's `nexus_endpoint` must be registered (Requirement 11).
 - **Stock_Rejection**, **Ledger**, **Conformance_Branch**, **Harness_Shim**,
   **Stock_Posture**: as defined by the umbrella spec.
 
@@ -99,8 +104,10 @@ under its name (§ "Request-check differences for the delta specs").
   a task started without one never clears or re-raises a notification.
 - The options update refuses partial override masks; an Unrecognised_Pinned_Override
   stores a pinned behavior with no Override_Target; the worker-poll text is
-  `1.32.0`'s; a version summary leaves its compute status unset, a difference visible
-  only when compute configuration is in use.
+  `1.32.0`'s.
+- A version summary reports the last Provider_Check of the version's compute
+  configuration, run when the configuration is stored and every six hours after, and
+  leaves `compute_status` unset for a version never checked.
 - A task queue that belongs to versions of several deployments takes its current and
   ramping versions as `1.32.0` chooses them: the latest-changed one that includes the
   task queue.
@@ -138,7 +145,11 @@ under its name (§ "Request-check differences for the delta specs").
   (`crates/tokeira-edge/src/translate/history_serializer.rs:2190-2202`).
 - **Poll deployment options** missing a name or build ID answer a missing-field text
   (`translate.rs:2159-2178`).
-- **Compute status** is always unset (`translate.rs:3327`).
+- **Compute status** is always unset (`translate.rs:3327`). No provider check exists:
+  `ValidateWorkerDeploymentVersionComputeConfig` checks the configuration's shape only
+  (`crates/tokeira-runtime/src/deployment_registry.rs:1740-1751`), and the controller
+  keeps a record only for a version with a group it scales
+  (`crates/tokeira-runtime/src/worker_compute/reconciliation.rs:102-118`).
 - **Already matching:** `server_scaled_provider_cloud_run` is advertised `false`
   (`crates/tokeira-edge/src/grpc/translate.rs:5136`), which `GetSystemInfo`
   never sets at `v1.32.0` (`service/frontend/workflow_handler.go:3486 @ v1.32.0`).
@@ -157,6 +168,7 @@ under its name (§ "Request-check differences for the delta specs").
 | `worker.reactivationSignalDedupCacheMaxSize` | `10000`, LRU size only | Not adopted: Tokeira keeps no reactivation cache (design § Reactivation) |
 | `matching.enableWorkerDeploymentVersionDemotionSignal` | `false` (`constants.go:1508-1512 @ v1.32.0`) | Not adopted: internal mechanism, no observable change (Requirement 9) |
 | `system.enableSendTargetVersionChanged` | `true`, unchanged | Unchanged |
+| `workercontroller.periodic_validation_interval_s` | `21600` (`auto-scaled-workers wci/client/config.go:86-90`) | Not adopted: a six-hour constant (Requirement 11) |
 | `frontend.globalNamespaceWorkerDeploymentReadBurstRatio` | `10` | Not adopted: Tokeira refuses only on load signals (umbrella policy) |
 
 ### Response fields owned by this spec
@@ -441,30 +453,99 @@ absence in Tokeira is known to be correct rather than overlooked.
 
 ### Requirement 11: Version compute status
 
-**User Story:** As an operator using compute configuration, I want to know what a
-version summary's compute status means in Tokeira, so that I do not read an unset field
-as a healthy provider.
+**User Story:** As an operator using compute configuration, I want a version summary to
+report when the server last checked the version's compute provider and what that check
+found, so that I can tell a provider that works from one that has stopped working.
+
+`1.32.0` keeps one provider check result per version and reports it as
+`WorkerDeploymentVersionSummary.compute_status.provider_validation`: the check's time
+in `last_check_time`, and in `error_message` the reason it failed, or an empty string
+when it passed (`service/worker/workerdeployment/compute_util.go:110-123 @ v1.32.0`).
+The check runs when a configuration is stored, when a validate request names no
+changes, and every six hours after that
+(`go.temporal.io/auto-scaled-workers@v0.2.0-1.32.0.158.0`, `wci/workflow/workflow.go:32, 224-244, 280-330, 384-436, 524-558`;
+`wci/client/config.go:86-90`). The status lives on the per-version controller and is
+copied onto the version summary that `DescribeWorkerDeployment` and
+`ListWorkerDeployments` return (`version_workflow.go:231-243, 1253-1278`,
+`client.go:1830-1847`, `workflow.go:1865-1881 @ v1.32.0`). `1.31.0` had no such field.
+
+Tokeira's Provider_Check is the smallest test that the configuration can be used by the
+controller that will use it. It walks the scaling groups in ascending key order and stops
+at the first that fails:
+
+- a group whose provider names a `nexus_endpoint` passes when that endpoint is
+  registered, and fails with `<key>: cannot connect to the compute provider: Nexus
+  endpoint '<name>' is not registered`;
+- a group whose provider names no endpoint fails with `<key>: Could not instantiate
+  compute provider with type '<type>'`, the text `1.32.0` gives for a provider it does
+  not run (`wci/workflow/activities.go:203-211`, `wci/workflow/compute_provider/registry.go:72-85`);
+  Tokeira runs no in-process provider (`.kiro/specs/worker-compute-controller/requirements.md`,
+  § Existing `ComputeProvider`);
+- a group whose scaler is `rate-based` fails with `<key>: Could not instantiate scaling
+  algorithm with type 'rate-based'` (`wci/workflow/activities.go:223-232`), because
+  Tokeira's controller does not run that scaler.
+
+For example, a version stores a configuration with one group `main` whose provider
+names the endpoint `capacity` and whose scaler is `no-sync`. If `capacity` is
+registered, the next describe reports `compute_status { provider_validation {
+error_message: "" last_check_time: <the store's check time> } }`. If the operator then
+deletes the endpoint, the check six hours later reports `error_message: "main: cannot
+connect to the compute provider: Nexus endpoint 'capacity' is not registered"` with that
+check's time.
 
 #### Acceptance Criteria
 
-1. `WorkerDeploymentVersionSummary.compute_status` SHALL stay unset for every version
-   (`crates/tokeira-edge/src/grpc/translate.rs:3327`).
-2. THIS SHALL be recorded as a difference that remains. `1.32.0` fills
-   `compute_status.provider_validation` with the last provider check's time and its
-   error message, a check its worker-controller workflow runs when a compute
-   configuration is stored and then every six hours (`compute_util.go:110-123`;
-   `version_workflow.go:231-243 @ v1.32.0`;
-   `go.temporal.io/auto-scaled-workers@v0.2.0-1.32.0.158.0`,
-   `wci/workflow/workflow.go:32, 224-242, 524-558`). Tokeira has no provider check:
-   `ValidateWorkerDeploymentVersionComputeConfig` checks the configuration's shape only
-   (`crates/tokeira-runtime/src/deployment_registry.rs:1740-1751`). The difference is
-   visible only for a version that has a compute configuration; without one, `1.32.0`
-   leaves the field unset too. No corpus assertion reads it.
-3. A later amendment that adds the provider check SHALL keep the status on the
-   worker-compute controller's own per-version record
-   (`crates/tokeira-storage/src/worker_compute.rs:63`, which already carries a
-   `format_version` and `last_failure_category`), not on the deployment registry
-   document, so it needs no new registry layout.
+1. WHEN a compute configuration with at least one scaling group is stored for a version,
+   THE worker-compute controller SHALL run the Provider_Check against it and record the
+   result, within one catalog sweep interval of the store
+   (`crates/tokeira-runtime/src/worker_compute/mod.rs:75`) even when the store's
+   reconcile hint is dropped.
+2. WHEN a `ValidateWorkerDeploymentVersionComputeConfig` request names no scaling group
+   to add, change or remove, and the version's stored configuration has at least one
+   scaling group, THE server SHALL run the Provider_Check against that configuration
+   and record the result before it answers, as `1.32.0` does
+   (`wci/workflow/workflow.go:312-328`).
+3. WHILE a version has a compute configuration with at least one scaling group, THE
+   controller SHALL run the Provider_Check again six hours after the previous one. The
+   six hours are a constant: Tokeira does not adopt
+   `workercontroller.periodic_validation_interval_s`.
+4. THE controller SHALL keep only the last result: the check's time and its error
+   message, empty when the check passed. It SHALL keep it on the version's
+   `WorkerComputeControllerRecord` (`crates/tokeira-storage/src/worker_compute.rs:63`),
+   not on the deployment registry document, for every version with a stored compute
+   configuration, including one whose groups the controller does not scale.
+5. WHEN `DescribeWorkerDeployment` or `ListWorkerDeployments` returns a version summary,
+   THE server SHALL set `compute_status.provider_validation` to the version's last
+   result, with `last_check_time` set to the check's time and `error_message` to its
+   error message.
+6. WHILE a version has never had a Provider_Check result, THE server SHALL leave
+   `compute_status` unset. A version that has never had a compute configuration is
+   always in this state, as in `1.32.0`.
+7. WHEN a version's compute configuration is replaced, THE controller SHALL check the
+   new configuration and replace the last result; until that check is recorded, the
+   summary reports the previous result.
+8. WHEN a version's compute configuration is removed, THE controller SHALL stop
+   checking it and SHALL keep the last result, which the summary goes on reporting, as
+   `1.32.0` does: nothing in `1.32.0` clears a version's compute status
+   (`version_workflow.go:240, 471, 1270 @ v1.32.0` are its only writes), and removing
+   every group deletes the controller and cancels its timer
+   (`wci/workflow/workflow.go:370-382, 455-460`). A configuration stored again later is
+   checked as in criterion 1.
+9. IF recording a result fails, THEN THE previous result SHALL stay as it was and the
+   check SHALL run again on the next sweep, as `1.32.0` leaves the status unchanged on
+   a transient failure (`wci/workflow/workflow.go:541-552`).
+10. WHEN a configuration is stored, or validated with changes, THE server SHALL answer
+    from the configuration's shape alone and SHALL NOT refuse it for a failing
+    Provider_Check; a store's check is recorded as criterion 1 states. `1.32.0`
+    refuses such a store or validation with `INVALID_ARGUMENT` and leaves the last
+    result unchanged (`wci/workflow/workflow.go:296-317, 386-406`). This difference
+    remains: Tokeira resolves a provider's endpoint when it uses it, so that a version
+    and its endpoint can be created in either order
+    (`.kiro/specs/worker-compute-controller/requirements.md`, § Existing
+    `ComputeProvider`). It is visible only with compute configuration in use, which
+    `1.32.0` switches off by default (`wci/client/config.go:23-27, 48-52`).
+11. A property test SHALL pin the Provider_Check's answer and the reported status
+    across stores, replacements, removals, endpoint changes and elapsed time.
 
 ### Requirement 12: Final-release posture of Worker Versioning V1/V2
 

@@ -6,13 +6,14 @@
 override, an explicit child override, reactivation on by default with a revision-keyed
 skip, a revision rule for target-change notification, and two request checks. It also
 chooses a task queue's current and ramping version across deployments as `1.32.0`
-does, and records that a version's compute status stays unset. This design maps each onto Tokeira's existing seams:
-the edge override translation, the kernel's per-run versioning state, the runtime's
-child and start paths, and the single-document deployment registry.
+does, and reports a version's compute status from a check of its compute provider.
+This design maps each onto Tokeira's existing seams: the edge override translation,
+the kernel's per-run versioning state, the runtime's child and start paths, the
+single-document deployment registry, and the worker-compute controller.
 
 ## Architecture departures
 
-Tokeira reaches `1.32.0`'s answers with a different mechanism in four places. Each is
+Tokeira reaches `1.32.0`'s answers with a different mechanism in five places. Each is
 stated so it is not mistaken for an oversight.
 
 1. **No version or deployment workflows.** `1.32.0` keeps each deployment and version
@@ -47,8 +48,19 @@ stated so it is not mistaken for an oversight.
    enum variants appended at the end, a state-extension section whose absence means
    the `1.31.0` behaviour, and the child override on the initiated event, which follows
    the umbrella's shared rule for stored history (`.kiro/specs/temporal-v1.32-compatibility/design.md` § Stored history across the delta specs): it joins the one new
-   history-batch envelope version shared with `v132-gated-surfaces`. No table, column or
-   migration is added.
+   history-batch envelope version shared with `v132-gated-surfaces`. The worker-compute
+   controller record, which is not run state, gains the provider check result as a
+   value written after the record, under the record's own `format_version`
+   (§ Compute status). No table, column or migration is added.
+5. **Provider check in the controller.** `1.32.0` validates a compute configuration in
+   a per-version controller workflow by calling the cloud provider's API for each
+   group's provider type (`wci/workflow/activities.go:187-254`;
+   `wci/workflow/compute_provider/aws_lambda.go:54-79`, for example). Tokeira asks a
+   remote provider for capacity through a registered Nexus endpoint and runs no
+   provider in-process, so its Provider_Check confirms what its controller needs: the
+   endpoint is registered, and the provider and scaler are ones it can drive. The
+   check's timing, its result and the summary's answer follow `1.32.0`; the check's
+   content is Tokeira's (§ Compute status).
 
 ## Dependencies and non-goals
 
@@ -57,8 +69,11 @@ stated so it is not mistaken for an oversight.
   update (`.kiro/specs/v132-gated-surfaces/`).
 - Not adopted: `matching.enableWorkerDeploymentVersionDemotionSignal`,
   `worker.reactivationSignalDedupCacheMaxSize`,
+  `workercontroller.periodic_validation_interval_s`,
   `frontend.globalNamespaceWorkerDeploymentReadBurstRatio` (requirements § Contract
   Policy). Tokeira adds no configuration option.
+- Amended here, landed by task 5.8: `.kiro/specs/worker-compute-controller/` gains the
+  Provider_Check and the record's result (§ Compute status).
 - Out of scope: the V1/V2 APIs beyond their Stock_Rejection (umbrella).
 
 ## Components and interfaces
@@ -196,18 +211,124 @@ again is moved again. No stored field is added.
 
 ### Compute status
 
-`compute_status` stays unset (Requirement 11). Tokeira has no provider check today:
-`ValidateWorkerDeploymentVersionComputeConfig` checks the configuration's shape only
-and never contacts a provider (`crates/tokeira-runtime/src/deployment_registry.rs:1740-1751`;
-`crates/tokeira-runtime/src/worker_compute/config.rs:158`). Building one would add
-provider-facing behaviour to the worker-compute controller for a field no corpus
-assertion reads and that differs only when compute configuration is in use. If that
-changes, an amendment adds the check, run when a configuration is stored and then every
-six hours (`auto-scaled-workers wci/workflow/workflow.go:32`), and keeps its result on
-`WorkerComputeControllerRecord` (`crates/tokeira-storage/src/worker_compute.rs:63`),
-the per-version record that already carries a `format_version`, where `1.32.0` keeps it
-on its per-version controller (`version_activities.go:203-214 @ v1.32.0`). That home
-needs no new registry document layout.
+**Seam.** The worker-compute reconciler already runs when a compute configuration is
+stored, through the registry's reconcile hint
+(`crates/tokeira-runtime/src/deployment_registry.rs:1731`), and on every catalog sweep
+(`crates/tokeira-runtime/src/worker_compute/service.rs:124-150`, once a minute per
+`worker_compute/mod.rs:75`). The Provider_Check runs there, in
+`reconcile_namespace` and `reconcile_key`
+(`crates/tokeira-runtime/src/worker_compute/reconciliation.rs:86-134, 268-302`), for
+every version whose stored configuration has at least one scaling group. It is due when
+any of these holds:
+
+- the record holds no result;
+- the result's `config_digest` differs from the digest of the configuration now stored,
+  which is how a replaced configuration is noticed even when the store's hint was
+  dropped;
+- six hours have passed since the result's `checked_at` (`PROVIDER_CHECK_INTERVAL`, a
+  constant equal to `1.32.0`'s default, `wci/client/config.go:86-90`).
+
+A configuration with no scaling groups is never due, so removal stops the checks and
+keeps the last result (Requirement 11.8).
+
+`check_compute_providers(config, is_registered)` is a pure function beside
+`validate_compute_config` (`worker_compute/config.rs:158`). It walks the groups in
+ascending key order and returns the first failure's message, or success. `1.32.0`
+walks a Go map, whose order is unspecified (`wci/workflow/activities.go:199`), so
+Tokeira's answer is one of the answers `1.32.0` can give. `is_registered` asks the
+`NexusEndpointRegistry` the delivery path already resolves against
+(`worker_compute/provider.rs:104`); the reconciler gains that handle in its
+constructor. The check makes no network call. Endpoint registration is what
+Tokeira's controller needs before it can deliver a capacity request, and it is the one
+fact the controller can establish without the provider's cooperation: the provider's
+`details` are opaque to Tokeira and are judged only by the provider
+(`.kiro/specs/worker-compute-controller/requirements.md`, § Existing `ComputeProvider`).
+
+The result is written with `record_provider_check(key, namespace_name,
+expected_revision, check)`, a new repository method that compares the record's
+revision and sets the result. It works for a record in any lifecycle and inserts an
+`Inactive` record, holding no slot, when the version has none: a version whose groups
+the controller does not scale has no record today
+(`reconciliation.rs:102-118`), and Requirement 11.4 needs one. The existing paths keep
+the result untouched: `inactivate_controller` returns an `Inactive` record unchanged
+(`crates/tokeira-storage/src/worker_compute.rs:470-495`), and admission and scaling
+decisions copy the record they were given. A revision mismatch drops the write; the
+next sweep runs the check again (Requirement 11.9).
+
+`ValidateWorkerDeploymentVersionComputeConfig` with no changes
+(`deployment_registry.rs:1740-1751`) runs the same check against the stored
+configuration and records it with the same method before answering (Requirement 11.2).
+
+**Read path.** `VersionView` (`deployment_registry.rs:2371`) gains `provider_check:
+Option<WorkerComputeProviderCheck>`. The registry's describe and list paths fill it
+with `load_controller(key)`, a new point read, for each version they return: every
+version on a describe, and the latest, current and ramping versions on a list page. A
+failed read fails the request with the error a failed registry read gives; leaving the
+field unset would report a checked version as never checked.
+`worker_deployment_version_summary_from_edge`
+(`crates/tokeira-edge/src/grpc/translate.rs:3321-3327`) maps it to
+`ComputeStatus { provider_validation: { error_message, last_check_time } }`, and leaves
+`compute_status` unset when it is `None`.
+
+**Record change.** `WorkerComputeControllerRecord`
+(`crates/tokeira-storage/src/worker_compute.rs:61-89`) gains
+
+```rust
+/// The last Provider_Check of the version's stored compute configuration.
+pub struct WorkerComputeProviderCheck {
+    pub checked_at: OffsetDateTime,
+    /// Empty when the check passed.
+    pub error_message: String,
+    /// Digest of the whole configuration that was checked.
+    pub config_digest: ConfigurationFingerprint,
+}
+```
+
+as `provider_check: Option<WorkerComputeProviderCheck>`. `config_digest` comes from a
+new `compute_config_digest(&ComputeConfig)` that hashes every group's key, task types,
+provider and scaler under its own domain string, as `configuration_fingerprint` does
+for one group (`worker_compute/config.rs:500-515`). The message is built from the
+group key, provider type and endpoint name, each already bounded by the configuration's
+own limits, so the record's size stays bounded.
+
+**Stored format.** The record is a positional postcard blob
+(`crates/tokeira-storage/src/dsql/codec.rs:75-83`), and today nothing reads its
+`format_version`. A field appended inside the struct would leave every existing record
+short. So the result is written after the record, as `codec.rs` writes a state
+extension after `WorkflowState` (`crates/tokeira-storage/src/codec.rs:13-40`):
+
+```text
+WorkerComputeControllerRecord (postcard)   provider_check is #[serde(skip)]
+[ Option<WorkerComputeProviderCheck> ]     present when format_version >= 2
+```
+
+`WORKER_COMPUTE_RECORD_FORMAT_VERSION` becomes `2`.
+`encode_worker_compute_controller` writes the trailing value when the record's
+`format_version` is `2`. `decode_worker_compute_controller` decodes the record with
+`postcard::take_from_bytes` and then:
+
+- for version `1`, sets `provider_check` to `None`;
+- for version `2`, decodes the trailing value, which must use the rest of the bytes, or
+  reads `None` when no bytes follow;
+- for any later version, fails with an error that names the version. This is the record's
+  first forward fence.
+
+The in-memory repository holds the struct itself and needs no change. No table, column
+or migration is added (`crates/tokeira-storage/AGENTS.md`).
+
+**Rollback.** An older release decodes the record with `postcard::from_bytes`, which
+ignores bytes after the value, so it reads every record this release writes. When it
+rewrites a record it drops the trailing result. The summary then reports
+`compute_status` unset until the next check, which runs within one sweep of this
+release's return, because a missing result is due. No record becomes unreadable.
+
+**Architecture.** `1.32.0` runs the check in a per-version controller workflow, signals
+the version workflow with the result, and copies it into the deployment workflow's
+summaries. Tokeira has no such workflows (§ Architecture departures, item 1). The
+controller record is the one home, and both read paths take it from there. History is
+not involved. The status is advisory, like the rest of the controller's state
+(`worker_compute/mod.rs:1-6`), so no workflow transition depends on it. The kernel is
+not touched.
 
 ### Conformance setup
 
@@ -347,6 +468,21 @@ changes neither choice unless two change times are equal.
 
 **Validates: Requirements 14.1, 14.2, 14.3**
 
+### Property 11: Compute status
+
+*For any* sequence of operations on one version: stores of compute configurations
+(groups with or without a `nexus_endpoint`, with a `no-sync` or `rate-based` scaler,
+in any key order), removals, validate requests with no changes, endpoint registrations
+and deletions, sweeps, failed result writes and clock advances, the reported
+`compute_status` equals a reference model. The model holds the last recorded check:
+unset until the first, replaced by each check of a configuration with at least one
+group when that check is due, and unchanged by a removal or a failed write. Each
+check's error message names the first group in key order whose endpoint is
+unregistered, whose provider names no endpoint, or whose scaler is `rate-based`, and
+is empty when there is none.
+
+**Validates: Requirements 11.1, 11.2, 11.3, 11.4, 11.5, 11.6, 11.7, 11.8, 11.9**
+
 ## Data models
 
 | Stored data | Change | How existing blobs read | How an older release reads new blobs |
@@ -355,12 +491,17 @@ changes neither choice unless two change times are equal.
 | Notification revisions | one new state-extension section | section absent: both revisions `0` | ignores the section, as the codec allows |
 | `StartChildWorkflowExecutionInitiated` | `versioning_override` field | the shared new history-batch envelope version of the umbrella's stored-history rule; batches in today's layout decode through a frozen copy of the whole pre-change event enum, as `None` (today one type decodes both accepted versions, `codec.rs:694-704`), with frozen-bytes fixture tests. That frozen copy is a sizeable storage change, introduced once for every delta spec. A batch is written in the new version only when one of its initiated events carries an override; every other batch keeps today's layout | refuses a batch in the new version with `BlobFormatError`; reads every batch written in today's layout |
 | `StartChildWorkflow` command | `versioning_override` field | only if the command is persisted: same rule as the event | same |
+| `WorkerComputeControllerRecord` | `provider_check` written after the record; `format_version` `2` | version `1`: no result, so the check is due at once | reads the record and ignores the trailing result; drops it on rewrite |
 
-Reactivation and compute status add no stored data (§ Reactivation, § Compute status).
+Reactivation adds no stored data (§ Reactivation). The provider check result is
+controller state, not run state or history, so the umbrella's rule for stored history
+does not apply to it.
 
 **Rollback.** After a rollback to the previous release, a run that holds a one-time or
 unrecognised pinned override in its state or history fails loudly with a postcard decode
 error, and a run with a batch holding a child start that carried an explicit override is
-refused with `BlobFormatError`. The notification-revision section is dropped when the
+refused with `BlobFormatError`. A controller record keeps its provider check until the
+previous release rewrites it; then the summary reports `compute_status` unset until the
+next check after the release returns. The notification-revision section is dropped when the
 previous release rewrites a run, which falls back to the `1.31.0` behaviour. Every other
 run reads as before. The release note says so.

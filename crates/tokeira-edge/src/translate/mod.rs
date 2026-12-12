@@ -543,6 +543,11 @@ pub struct WorkflowExecutionDescription {
     /// (starts → STARTED, UseExisting attaches → OPTIONS_UPDATED, and enabled
     /// signal backlinks → SIGNALED, possibly buffered).
     pub request_id_infos: std::collections::BTreeMap<String, tokeira_kernel::RequestIdInfo>,
+    /// The run this run was reset into, recorded on the reset's base run
+    /// whether or not the base was the current run
+    /// (`WorkflowExtendedInfo.reset_run_id`,
+    /// `service/history/api/describeworkflow/api.go:149 @ v1.32.0`).
+    pub reset_run_id: Option<RunId>,
     /// Count of external-payload references across the run's history
     /// (`executionStats.ExternalPayloadCount` surfaced by Describe,
     /// describeworkflow/api.go:166 @ v1.31.0).

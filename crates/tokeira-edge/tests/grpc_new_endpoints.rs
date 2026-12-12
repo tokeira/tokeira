@@ -253,6 +253,7 @@ impl StoreExecutionResolver {
                         .as_ref()
                         .and_then(|info| info.most_recent_worker_version_stamp.clone()),
                     request_id_infos: state.request_id_infos.clone(),
+                    reset_run_id: None,
                     external_payload_count: 0,
                     external_payload_size_bytes: 0,
                 }))

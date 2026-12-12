@@ -198,17 +198,51 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - _Requirements: 18.4_
 
 - [ ] 4. Phase D — reset
-  - [ ] 4.1 `reset_run_id` on extended info; deprecated override fields on describe
+  - [x] 4.1 `reset_run_id` on extended info; deprecated override fields on describe
     - _Requirements: 16.1, 16.5_
-  - [ ] 4.2 Chain reapply and missing-current tolerance
+    - DONE: `WorkflowExecutionDescription.reset_run_id`, filled by the engine's describe
+      and emitted on `WorkflowExtendedInfo`; `described_versioning_override` backfills
+      `behavior` (pinned and auto-upgrade) and `pinned_version` on the describe path.
+      Tests: `describe_names_the_reset_run` and the strengthened
+      `versioning_info_projection_fidelity` in `crates/tokeira-edge/src/grpc/translate.rs`.
+  - [x] 4.2 Chain reapply and missing-current tolerance
     - Walk the continue-as-new chain from the base successor; stop at a deleted run;
       new run becomes current.
     - _Requirements: 16.2, 16.3_
-  - [ ] 4.3 Batch reset carries post-reset operations
+    - DONE: the reset's chain walk stops at a run that loads absent; the missing current
+      run was already tolerated. No kernel or storage change. Covered by Property 19.
+  - [x] 4.3 Batch reset carries post-reset operations
     - _Requirements: 16.4_
-  - [ ] 4.4 Property test: Property 19 — reset linkage and chain reapply
+    - DONE: `BatchOperationParams::Reset.post_reset_overrides`, translated by the shared
+      `post_reset_versioning_overrides` and checked per workflow by the shared
+      `resolve_post_reset_overrides`. Tests: `batch_reset_carries_post_reset_operations`
+      (`crates/tokeira-edge/src/translate/batch.rs`) and
+      `run_batch_operation_dispatches_delete_and_reset`
+      (`crates/tokeira-edge/tests/batch_operations.rs`).
+  - [x] 4.6 Batch reset: per-workflow refusal, reapply settings, request id; describe
+    `versioning_info.version`
+    - _Requirements: 16.4, 16.5, 16.6, 16.7_
+    - DONE: a refused post-reset operation is kept as `Err(message)` in
+      `post_reset_overrides` and fails each workflow's reset; the batch carries
+      `reapply_exclude_signal` and `reapply_exclude_update` through the shared
+      `reset_reapply_exclusions`; each reset runs with `deterministic_request_id`'s id;
+      describe backfills `versioning_info.version` from `deployment_version`. Tests:
+      `batch_reset_carries_post_reset_operations` and
+      `batch_reset_forwards_reapply_settings`
+      (`crates/tokeira-edge/src/translate/batch.rs`);
+      `batch_reset_fails_each_workflow_on_a_refused_post_reset_operation`,
+      `deterministic_request_id_matches_the_batcher` and
+      `run_batch_operation_dispatches_delete_and_reset`
+      (`crates/tokeira-edge/tests/batch_operations.rs`); the strengthened
+      `versioning_info_projection_fidelity`
+      (`crates/tokeira-edge/src/grpc/translate.rs`).
+  - [x] 4.4 Property test: Property 19 — reset linkage and chain reapply
     - Tag: `… Property 19: reset linkage and chain reapply`
     - _Requirements: 16.1–16.3_
+    - DONE: `reset_links_the_base_and_reapplies_the_surviving_chain`, 32 cases over
+      chains of one to four runs, in
+      `crates/tokeira-runtime/src/runtime/lifecycle_fidelity_tests.rs`; it fails with
+      the walk's former refusal at a deleted run.
   - [ ] 4.5 Checkpoint: bar green; `TestResetWorkflowTestSuite`,
     `TestWorkflowResetTestSuite` (minus the metric leaf) clean three times; Ledger rows.
     - _Requirements: 18.4_
@@ -530,3 +564,33 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
 - Requirement 6.5 and A5 cite `isNilPayload` at its `v1.32.0` lines
   (`common/payload/payload.go:90-95`). The `api-conformance-multi-operation`
   Requirement 1.6 states the same update-with-start contract.
+
+### Reset linkage, chain reapply and batch reset
+
+- Tasks 4.1–4.4 and 4.6 are complete. The base run already recorded `reset_run_id` in
+  the reset's publication, as `1.31.0` and `1.32.0` do
+  (`service/history/ndc/workflow_resetter.go:132 @ v1.32.0`); describe left it empty.
+  `WorkflowExecutionDescription` now carries it to `WorkflowExtendedInfo`.
+- Only two reset behaviours are new in `1.32.0`, and both are Requirement 16.2–16.3:
+  a reset by run id succeeds with no current run (`1.31.0` answers `NotFound`,
+  `service/history/api/resetworkflow/api.go:73-82 @ v1.31.0`), and the reapply walk
+  stops at a deleted run (`1.31.0` fails the reset,
+  `workflow_resetter.go:732-737 @ v1.31.0`). The runtime already admitted a missing
+  current run; its walk failed on the absent run, which the Property 19 test shows by
+  failing against that refusal.
+- A batch reset forwards `post_reset_operations` and the reapply settings in `1.31.0`
+  and `1.32.0` alike (`service/worker/batcher/activities.go:488-519 @ v1.31.0`,
+  `:718-750 @ v1.32.0`). Tokeira translates the operations once when the batch starts
+  and keeps a refusal for each workflow's reset to report, so the batch starts and
+  every reset fails, as in both releases. The membership check of a pinned version
+  stays per workflow, against each base run's task queue.
+- The batch reset's derived request id is new in `1.32.0`, which `1.31.0` drew at
+  random (`activities.go:513 @ v1.31.0`); Requirement 16.7 states it. The batch engine
+  applies each listed execution once and has no per-item retry, so the derived id
+  shows only when one job lists an execution twice.
+- The describe backfill covers auto-upgrade overrides as well as pinned ones, and the
+  deprecated `versioning_info.version`, as `AddV31VersioningInfoToV32` does
+  (`common/worker_versioning/worker_versioning.go:1115-1144 @ v1.32.0`); Requirement
+  16.5 states all three.
+- `.kiro/specs/workflow-reset/` keeps its `1.31.0` criteria; Requirement 16 extends its
+  Requirement 1 (missing current run) and Requirement 5.1 (chain walk) for `1.32.0`.

@@ -172,6 +172,24 @@ pub struct BatchDispatchContext {
     pub edge_context: EdgeContext,
 }
 
+/// One workflow's reset in a batch reset: what the batch carries for every
+/// workflow, with the fork event and request id resolved for this one.
+#[derive(Debug)]
+pub(crate) struct BatchResetItem<'a> {
+    /// The workflow-task event the reset forks after.
+    pub(crate) fork_event_id: i64,
+    /// The batch's reason, recorded on the reset.
+    pub(crate) reason: String,
+    /// The id the runtime deduplicates this reset by.
+    pub(crate) request_id: String,
+    /// Whether the reset leaves signals out of its reapply.
+    pub(crate) reapply_exclude_signal: bool,
+    /// Whether the reset leaves updates out of its reapply.
+    pub(crate) reapply_exclude_update: bool,
+    /// The batch's post-reset overrides, in request order.
+    pub(crate) post_reset_overrides: &'a [tokeira_runtime::BatchPostResetOverride],
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkflowMutationOutcome {
     /// Completion-specific results from the exact committed image.
@@ -3951,13 +3969,75 @@ impl WorkflowService {
             .map_err(EdgeError::from)
     }
 
+    /// Check a reset's post-reset overrides against its base run, in request
+    /// order, and return the changes the reset applies to its new run with the
+    /// pinned versions to reactivate once it commits. A direct reset and a
+    /// batch reset both come here, so both refuse and apply the same
+    /// overrides (`service/history/api/resetworkflow/api.go:79-84`,
+    /// `service/worker/batcher/activities.go:739-750 @ v1.32.0`).
+    async fn resolve_post_reset_overrides(
+        &self,
+        base_state: &tokeira_kernel::WorkflowState,
+        changes: Vec<(tokeira_kernel::VersioningOverrideChange, bool)>,
+    ) -> EdgeResult<(
+        Vec<tokeira_kernel::VersioningOverrideChange>,
+        Vec<(String, String)>,
+    )> {
+        let mut resolved_post_reset = Vec::new();
+        let mut pinned_versions = Vec::new();
+        for (resolved, membership) in changes {
+            if matches!(
+                resolved,
+                tokeira_kernel::VersioningOverrideChange::SetImpliedPinned
+            ) {
+                // v1.31.0 validates post-reset overrides before the
+                // successor exists; unlike the direct update API, this
+                // surface therefore requires an explicit Version
+                // (`resetworkflow/api.go:225-240 @ v1.31.0`).
+                return Err(EdgeError::BadRequest(
+                    "must provide version if override is pinned.".to_string(),
+                ));
+            }
+            let pinned = self
+                .validate_pinned_override(
+                    base_state.namespace_id,
+                    &base_state.task_queue.0,
+                    match &resolved {
+                        tokeira_kernel::VersioningOverrideChange::Set(override_) => Some(override_),
+                        tokeira_kernel::VersioningOverrideChange::Clear
+                        | tokeira_kernel::VersioningOverrideChange::Unchanged
+                        | tokeira_kernel::VersioningOverrideChange::SetImpliedPinned => None,
+                    },
+                    membership,
+                )
+                .await?;
+            if let Some(pinned) = pinned {
+                pinned_versions.push(pinned);
+            }
+            if !matches!(
+                &resolved,
+                tokeira_kernel::VersioningOverrideChange::Unchanged
+            ) {
+                resolved_post_reset.push(resolved);
+            }
+        }
+        Ok((resolved_post_reset, pinned_versions))
+    }
+
     pub(crate) async fn reset_workflow_batch_internal(
         &self,
         ctx: &BatchDispatchContext,
         workflow_ref: &tokeira_runtime::WorkflowExecutionRef,
-        fork_event_id: i64,
-        reason: String,
+        item: BatchResetItem<'_>,
     ) -> EdgeResult<()> {
+        let BatchResetItem {
+            fork_event_id,
+            reason,
+            request_id,
+            reapply_exclude_signal,
+            reapply_exclude_update,
+            post_reset_overrides,
+        } = item;
         ensure_local(
             self.router
                 .route_workflow(ctx.namespace_id, &workflow_ref.workflow_id)
@@ -3971,6 +4051,24 @@ impl WorkflowService {
             .await
             .map_err(EdgeError::from)?;
         validate_reset_target(&history, fork_event_id)?;
+        let base_state = match self.repo.load_run(run_key).await.map_err(EdgeError::from)? {
+            LoadedRun::Existing(state) => state,
+            LoadedRun::Absent => {
+                return Err(EdgeError::WorkflowNotFound {
+                    namespace: ctx.namespace_name.clone(),
+                    workflow_id: workflow_ref.workflow_id.clone(),
+                });
+            }
+        };
+        let (post_reset_versioning_overrides, pinned_versions) = self
+            .resolve_post_reset_overrides(
+                &base_state,
+                post_reset_overrides
+                    .iter()
+                    .map(|post_reset| (post_reset.change.clone(), post_reset.checks_membership))
+                    .collect(),
+            )
+            .await?;
         let new_run_id = RunId(self.identities().next_uuid());
         let result = self
             .runtime
@@ -3979,19 +4077,27 @@ impl WorkflowService {
                 ResetRequest {
                     fork_event_id,
                     new_run_id,
-                    // Batch reset does not model reapply exclusion yet (UNSUPPORTED_FIELDS).
-                    reapply_exclude_signal: false,
-                    reapply_exclude_update: false,
-                    post_reset_versioning_overrides: Vec::new(),
+                    reapply_exclude_signal,
+                    reapply_exclude_update,
+                    post_reset_versioning_overrides,
                     // The runtime reads the current pointer when it admits the reset.
                     expected_current_run_key: None,
                     reason,
-                    request: batch_request_context(ctx),
+                    // The item's own id, not the batch request's: the runtime
+                    // deduplicates a reset by it.
+                    request: RequestContext {
+                        request_id: RequestId(request_id),
+                        ..batch_request_context(ctx)
+                    },
                     now: self.clock().now(),
                 },
             )
             .await
             .map_err(EdgeError::from)?;
+        for pinned in pinned_versions {
+            self.reactivate_pinned_override(base_state.namespace_id, Some(pinned))
+                .await;
+        }
         self.notify_history_run_key(result.successor_run_key, 0)
             .await;
         Ok(())
@@ -7057,50 +7163,24 @@ impl WorkflowService {
                     workflow_id: tokeira_types::WorkflowId(req.workflow_id.clone()),
                     run_id: base_run_id,
                 };
-                let mut resolved_post_reset = Vec::new();
-                let mut pinned_versions = Vec::new();
-                for change in &req.post_reset_versioning_overrides {
-                    if matches!(change, VersioningOverrideChange::SetImpliedPinned) {
-                        // v1.31.0 validates post-reset overrides before the
-                        // successor exists; unlike the direct update API, this
-                        // surface therefore requires an explicit Version
-                        // (`resetworkflow/api.go:225-240 @ v1.31.0`).
-                        return Err(EdgeError::BadRequest(
-                            "must provide version if override is pinned.".to_string(),
-                        ));
-                    }
-                    let resolved = resolve_versioning_override_change(change);
-                    let pinned = self
-                        .validate_pinned_override(
-                            base_state.namespace_id,
-                            &base_state.task_queue.0,
-                            match &resolved {
-                                tokeira_kernel::VersioningOverrideChange::Set(override_) => {
-                                    Some(override_)
-                                }
-                                tokeira_kernel::VersioningOverrideChange::Clear
-                                | tokeira_kernel::VersioningOverrideChange::Unchanged
-                                | tokeira_kernel::VersioningOverrideChange::SetImpliedPinned => {
-                                    None
-                                }
-                            },
-                            matches!(
-                                change,
-                                VersioningOverrideChange::Set(override_)
-                                    if override_.checks_membership()
-                            ),
-                        )
-                        .await?;
-                    if let Some(pinned) = pinned {
-                        pinned_versions.push(pinned);
-                    }
-                    if !matches!(
-                        &resolved,
-                        tokeira_kernel::VersioningOverrideChange::Unchanged
-                    ) {
-                        resolved_post_reset.push(resolved);
-                    }
-                }
+                let (resolved_post_reset, pinned_versions) = self
+                    .resolve_post_reset_overrides(
+                        &base_state,
+                        req.post_reset_versioning_overrides
+                            .iter()
+                            .map(|change| {
+                                (
+                                    resolve_versioning_override_change(change),
+                                    matches!(
+                                        change,
+                                        VersioningOverrideChange::Set(override_)
+                                            if override_.checks_membership()
+                                    ),
+                                )
+                            })
+                            .collect(),
+                    )
+                    .await?;
                 // The transport reducer cannot resolve implied pinning without
                 // mutable state. Replace its explicit-only reduction with the
                 // state-aware sequence resolved above.

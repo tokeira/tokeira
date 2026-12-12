@@ -21,6 +21,12 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
     /// Return only after the complete reset branch and every affected current/base
     /// mutation are durably published. A retry deduplicates against the current
     /// execution, matching resetworkflow/api.go @ v1.31.0.
+    ///
+    /// A base named by run id resets even when the workflow has no current run
+    /// (the current run was deleted): the publication expects no current run and
+    /// makes the new run current, and the base still records the reset run
+    /// (`service/history/api/resetworkflow/api.go:93-106, 218-231`,
+    /// `service/history/ndc/workflow_resetter.go:379-420 @ v1.32.0`).
     pub async fn reset_workflow(
         &self,
         execution: ExecutionRef,
@@ -190,7 +196,15 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             run = if current.as_ref().is_some_and(|state| state.run_key == key) {
                 current.as_ref().expect("checked current run").clone()
             } else {
-                self.reset_state(key).await?
+                match self.repo.load_run(key).await? {
+                    LoadedRun::Existing(state) => state,
+                    // A deleted run ends the chain: the signals of the runs that
+                    // survive before it are still reapplied, and the reset goes
+                    // on. Any other load failure fails the reset, so a retry can
+                    // reapply the whole surviving chain
+                    // (`service/history/ndc/workflow_resetter.go:802-812 @ v1.32.0`).
+                    LoadedRun::Absent => break,
+                }
             };
             history = self.reset_history(&run).await?;
             after = 0;

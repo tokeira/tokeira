@@ -86,6 +86,16 @@ async fn complete_commands(
     if pending.started_event_id.is_none() {
         state = start_task(repo, state, backlinks).await;
     }
+    commit_command(
+        repo,
+        LoadedRun::Existing(state.clone()),
+        completion(&state, commands),
+        backlinks,
+    )
+    .await
+}
+
+fn completion(state: &WorkflowState, commands: Vec<WorkflowCommand>) -> Command {
     let pending = state.pending_workflow_task.as_ref().unwrap();
     let request = WorkflowTaskCompletedRequest {
         token: WorkflowTaskToken {
@@ -115,13 +125,7 @@ async fn complete_commands(
         request: RequestContext::unattributed(state.started_at),
         now: state.started_at,
     };
-    commit_command(
-        repo,
-        LoadedRun::Existing(state),
-        Command::WorkflowTaskCompleted(request),
-        backlinks,
-    )
-    .await
+    Command::WorkflowTaskCompleted(request)
 }
 
 fn signal(id: &str, now: OffsetDateTime) -> Command {
@@ -822,5 +826,233 @@ proptest! {
             super::lifecycle::recorded_request(&state, &start_id, &probe, dedupe_run),
             expected
         );
+    }
+}
+
+fn continue_as_new_command(start: &StartRequest, new_run_id: RunId) -> WorkflowCommand {
+    WorkflowCommand::ContinueAsNew {
+        new_run_id,
+        workflow_type: start.workflow_type.clone(),
+        task_queue: start.task_queue.clone(),
+        input: Payloads::default(),
+        memo: Default::default(),
+        search_attributes: Default::default(),
+        workflow_execution_timeout: None,
+        workflow_run_timeout: None,
+        workflow_task_timeout: start.workflow_task_timeout,
+        retry_policy: None,
+        header: None,
+        initial_versioning_behavior: Default::default(),
+        successor_versioning_info: None,
+    }
+}
+
+/// Close `state` with a continue-as-new and start its successor, committed
+/// together as the lane commits them.
+async fn continue_as_new(
+    repo: &InMemoryStore,
+    mut state: WorkflowState,
+    start: &StartRequest,
+) -> WorkflowState {
+    if state
+        .pending_workflow_task
+        .as_ref()
+        .is_some_and(|pending| pending.started_event_id.is_none())
+    {
+        state = start_task(repo, state, false).await;
+    }
+    let new_run_id = RunId::new();
+    let closing = BasicKernel
+        .apply(
+            LoadedRun::Existing(state.clone()),
+            completion(&state, vec![continue_as_new_command(start, new_run_id)]),
+        )
+        .unwrap();
+    let mut successor_start = start.clone();
+    successor_start.run_id = new_run_id;
+    successor_start.run_key = RunKey::derive(start.namespace_id, &start.workflow_id, new_run_id);
+    successor_start.request.request_id = RequestId(format!("start-{}", new_run_id.0));
+    let successor = BasicKernel
+        .apply(LoadedRun::Absent, Command::Start(successor_start))
+        .unwrap();
+    let result = repo
+        .commit_transition_pair(
+            state.run_key,
+            closing,
+            successor.next_state.run_key,
+            successor,
+            tokeira_storage::WriteFence::Unfenced,
+        )
+        .await
+        .unwrap();
+    let tokeira_storage::PairCommitResult::Applied {
+        successor_state, ..
+    } = result
+    else {
+        panic!("pair commit: {result:?}")
+    };
+    successor_state
+}
+
+/// Run a continue-as-new chain whose runs receive `signals[i]` signals after
+/// their first workflow task, delete the run at `deleted`, reset the run at
+/// `base` to that first task and check the linkage and the reapplied signals.
+async fn reset_linkage_and_chain_reapply(
+    signals: Vec<usize>,
+    base: usize,
+    deleted: Option<usize>,
+) -> Result<(), TestCaseError> {
+    let repo = Arc::new(InMemoryStore::default());
+    let runtime = deletion_runtime(repo.clone());
+    let mut start = deletion_start_request();
+    start.run_key = RunKey::derive(start.namespace_id, &start.workflow_id, start.run_id);
+    let now = start.now;
+    let mut runs = Vec::new();
+    let mut forks = Vec::new();
+    let mut state = commit_command(
+        &repo,
+        LoadedRun::Absent,
+        Command::Start(start.clone()),
+        false,
+    )
+    .await;
+    for (index, count) in signals.iter().enumerate() {
+        state = complete_commands(&repo, state, Vec::new(), false).await;
+        forks.push(state.last_event_id - 1);
+        for signal_index in 0..*count {
+            let id = format!("run-{index}-signal-{signal_index}");
+            state =
+                commit_command(&repo, LoadedRun::Existing(state), signal(&id, now), false).await;
+        }
+        runs.push(state.clone());
+        if index + 1 < signals.len() {
+            state = continue_as_new(&repo, state, &start).await;
+        }
+    }
+    let fork_kind = repo
+        .read_history(runs[base].run_key, forks[base] - 1, 1)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .map(|event| event.kind);
+    prop_assert!(
+        matches!(
+            fork_kind,
+            Some(HistoryEventKind::WorkflowTaskCompleted { .. })
+        ),
+        "fork {:?}",
+        fork_kind
+    );
+    if let Some(deleted) = deleted {
+        let key = runs[deleted].run_key;
+        runtime
+            .delete_workflow(
+                key,
+                DeleteWorkflowRequest {
+                    request: RequestContext::unattributed(now),
+                    now,
+                    purge_inline: true,
+                },
+            )
+            .await
+            .unwrap();
+        prop_assert!(matches!(
+            repo.load_run(key).await.unwrap(),
+            LoadedRun::Absent
+        ));
+    }
+
+    let new_run_id = RunId::new();
+    runtime
+        .reset_workflow(
+            ExecutionRef {
+                namespace_id: start.namespace_id,
+                workflow_id: start.workflow_id.clone(),
+                run_id: Some(runs[base].run_id),
+            },
+            tokeira_kernel::ResetRequest {
+                fork_event_id: forks[base],
+                new_run_id,
+                reapply_exclude_signal: false,
+                reapply_exclude_update: false,
+                post_reset_versioning_overrides: Vec::new(),
+                expected_current_run_key: None,
+                reason: "reset".into(),
+                request: RequestContext::unattributed(now),
+                now,
+            },
+        )
+        .await
+        .unwrap();
+
+    let reset_key = RunKey::derive(start.namespace_id, &start.workflow_id, new_run_id);
+    let LoadedRun::Existing(base_state) = repo.load_run(runs[base].run_key).await.unwrap() else {
+        panic!("the base run survives")
+    };
+    prop_assert_eq!(base_state.reset_run_id, Some(new_run_id));
+    // The new run is current, so the workflow id alone resolves it, even
+    // where the current run had been deleted.
+    prop_assert_eq!(
+        repo.find_latest_run(start.namespace_id, &start.workflow_id)
+            .await
+            .unwrap(),
+        Some(reset_key)
+    );
+    prop_assert_eq!(
+        repo.resolve_execution(&ExecutionRef {
+            namespace_id: start.namespace_id,
+            workflow_id: start.workflow_id.clone(),
+            run_id: None,
+        })
+        .await
+        .unwrap(),
+        Some(reset_key)
+    );
+    let reapplied: Vec<_> = repo
+        .read_history_to_end(reset_key, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            HistoryEventKind::WorkflowExecutionSignaled { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .collect();
+    let surviving = deleted.unwrap_or(signals.len());
+    let expected: Vec<_> = (base..surviving)
+        .flat_map(|index| {
+            (0..signals[index])
+                .map(move |signal_index| format!("run-{index}-signal-{signal_index}"))
+        })
+        .collect();
+    prop_assert_eq!(reapplied, expected);
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    // Feature: v132-lifecycle-fidelity, Property 19: reset linkage and chain reapply
+    // The base names the reset run, the new run is current, and the reset run
+    // replays the signals of the base after the reset point and of every later
+    // surviving run in order, stopping at a deleted run
+    // (service/history/ndc/workflow_resetter.go:713-812 @ v1.32.0).
+    #[test]
+    fn reset_links_the_base_and_reapplies_the_surviving_chain(
+        signals in prop::collection::vec(0usize..3, 1..5),
+        base_pick in any::<prop::sample::Index>(),
+        deleted_pick in any::<Option<prop::sample::Index>>(),
+    ) {
+        let base = base_pick.index(signals.len());
+        // Only a run after the base can be deleted; the base must survive.
+        let deleted = deleted_pick
+            .filter(|_| base + 1 < signals.len())
+            .map(|pick| base + 1 + pick.index(signals.len() - base - 1));
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(reset_linkage_and_chain_reapply(signals, base, deleted))?;
     }
 }

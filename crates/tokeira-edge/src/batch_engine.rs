@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     errors::{EdgeError, EdgeResult},
     translate::ListWorkflowExecutionsResponse,
-    workflow_service::{BatchDispatchContext, WorkflowService},
+    workflow_service::{BatchDispatchContext, BatchResetItem, WorkflowService},
 };
 
 const DEFAULT_RATE_LIMIT: f32 = 50.0;
@@ -73,6 +73,7 @@ async fn run_batch_operation_inner(
         let result = apply_operation(
             &service,
             &dispatch_ctx,
+            &job_id,
             &workflow_ref,
             &entry.operation_params,
         )
@@ -89,6 +90,93 @@ async fn run_batch_operation_inner(
     }
 
     Ok(())
+}
+
+/// Derive the request id of one batch call from the job id and the fields
+/// that identify the call's target, as the batcher does: the name-based
+/// (version 5, SHA-1) UUID in the nil namespace of `job:part:part...`
+/// (`service/worker/batcher/activities.go:605-615 @ v1.32.0`). The same job
+/// and target always give the same id, so the server's request dedup
+/// collapses a repeated call.
+pub fn deterministic_request_id(job_id: &str, parts: &[&str]) -> String {
+    let mut name = job_id.to_string();
+    for part in parts {
+        name.push(':');
+        name.push_str(part);
+    }
+    // A version 5 UUID hashes the namespace bytes, all zero for the nil
+    // namespace, followed by the name (RFC 9562 section 5.5).
+    let mut input = Vec::with_capacity(16 + name.len());
+    input.extend_from_slice(uuid::Uuid::nil().as_bytes());
+    input.extend_from_slice(name.as_bytes());
+    let digest = sha1(&input);
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).hyphenated().to_string()
+}
+
+/// SHA-1 (FIPS 180-4) of `message`. It exists only to derive the same
+/// version 5 request ids as the batcher; no dependency in the lockfile gives
+/// the edge SHA-1, and an id derivation needs none of its broken collision
+/// resistance.
+fn sha1(message: &[u8]) -> [u8; 20] {
+    let mut state: [u32; 5] = [
+        0x6745_2301,
+        0xefcd_ab89,
+        0x98ba_dcfe,
+        0x1032_5476,
+        0xc3d2_e1f0,
+    ];
+    let bit_length = (message.len() as u64).wrapping_mul(8);
+    let mut padded = message.to_vec();
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_length.to_be_bytes());
+    for block in padded.as_chunks::<64>().0 {
+        let mut schedule = [0_u32; 80];
+        for (word, bytes) in schedule.iter_mut().zip(block.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*bytes);
+        }
+        for index in 16..80 {
+            schedule[index] = (schedule[index - 3]
+                ^ schedule[index - 8]
+                ^ schedule[index - 14]
+                ^ schedule[index - 16])
+                .rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = state;
+        for (round, word) in schedule.iter().enumerate() {
+            let (mix, constant) = match round {
+                0..=19 => ((b & c) | (!b & d), 0x5a82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
+                _ => (b ^ c ^ d, 0xca62_c1d6),
+            };
+            let next = a
+                .rotate_left(5)
+                .wrapping_add(mix)
+                .wrapping_add(e)
+                .wrapping_add(constant)
+                .wrapping_add(*word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = next;
+        }
+        for (value, add) in state.iter_mut().zip([a, b, c, d, e]) {
+            *value = value.wrapping_add(add);
+        }
+    }
+    let mut digest = [0_u8; 20];
+    for (chunk, value) in digest.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *chunk = value.to_be_bytes();
+    }
+    digest
 }
 
 async fn discover_workflows(
@@ -126,6 +214,7 @@ async fn discover_workflows(
 async fn apply_operation(
     service: &WorkflowService,
     ctx: &BatchDispatchContext,
+    job_id: &JobId,
     workflow_ref: &WorkflowExecutionRef,
     params: &BatchOperationParams,
 ) -> EdgeResult<()> {
@@ -165,13 +254,41 @@ async fn apply_operation(
         BatchOperationParams::Reset {
             target,
             reason,
+            post_reset_overrides,
+            reapply_exclude_signal,
+            reapply_exclude_update,
             identity: _,
         } => {
             let fork_event_id = service
                 .resolve_reset_target_batch_internal(ctx, workflow_ref, target)
                 .await?;
+            // The batcher resets with an id derived from the job and the
+            // listed execution, so a repeated reset of the same item
+            // deduplicates against the first instead of resetting again
+            // (`service/worker/batcher/activities.go:740-744 @ v1.32.0`).
+            let request_id = deterministic_request_id(
+                &job_id.0,
+                &[
+                    "reset",
+                    &workflow_ref.workflow_id,
+                    workflow_ref.run_id.as_deref().unwrap_or_default(),
+                ],
+            );
             service
-                .reset_workflow_batch_internal(ctx, workflow_ref, fork_event_id, reason.clone())
+                .reset_workflow_batch_internal(
+                    ctx,
+                    workflow_ref,
+                    BatchResetItem {
+                        fork_event_id,
+                        reason: reason.clone(),
+                        request_id,
+                        reapply_exclude_signal: *reapply_exclude_signal,
+                        reapply_exclude_update: *reapply_exclude_update,
+                        post_reset_overrides: post_reset_overrides
+                            .as_deref()
+                            .map_err(|message| EdgeError::BadRequest(message.clone()))?,
+                    },
+                )
                 .await
         }
         BatchOperationParams::UpdateWorkflowExecutionOptions {

@@ -1074,6 +1074,7 @@ fn arb_description() -> impl Strategy<Value = WorkflowExecutionDescription> {
                 priority: None,
                 most_recent_worker_version_stamp: None,
                 request_id_infos: std::collections::BTreeMap::new(),
+                reset_run_id: None,
                 external_payload_count: 0,
                 external_payload_size_bytes: 0,
             },

@@ -392,23 +392,21 @@ fn valid_non_negative_duration(
         .transpose()
 }
 
-fn time_skipping_requests_behavior(config: &proto_common::TimeSkippingConfig) -> bool {
-    // F1 maps the former bound check onto the new fields while preserving today's
-    // INVALID_ARGUMENT path and acceptance of an empty config. v132-gated-surfaces
-    // owns v1.32.0's rejection of every non-nil config with UNIMPLEMENTED
-    // (service/frontend/workflow_handler.go:713 and errors.go:118 @ v1.32.0).
-    config.enabled
-        || config.disable_propagation
-        || config.fast_forward_config.is_some()
-        || config.max_session_skip_count != 0
-}
+/// The namespace gate precedes even the fast-forward ID check on a poll
+/// (service/frontend/errors.go:118, service/frontend/workflow_handler.go:7620-7625 @ v1.32.0).
+pub(crate) const TIME_SKIPPING_NOT_ENABLED: &str =
+    "The Time-Skipping feature is not enabled for namespace.";
 
-fn reject_behavioral_time_skipping(
+/// With the default gate off, presence alone requests time skipping, even
+/// for an empty message (common/dynamicconfig/constants.go:3639-3643,
+/// service/frontend/workflow_handler.go:705-715 @ v1.32.0).
+pub(crate) fn refuse_time_skipping(
     config: Option<&proto_common::TimeSkippingConfig>,
-    field: &'static str,
 ) -> Result<(), ProtoConversionError> {
-    if config.is_some_and(time_skipping_requests_behavior) {
-        return Err(ProtoConversionError::MissingField(field));
+    if config.is_some() {
+        return Err(ProtoConversionError::Unimplemented(
+            TIME_SKIPPING_NOT_ENABLED.into(),
+        ));
     }
     Ok(())
 }
@@ -1563,8 +1561,9 @@ pub(crate) struct WorkflowExecutionOptionsChange {
     pub(crate) override_fault: Option<String>,
     /// The requested override, when it is sound and complete.
     pub(crate) checked_override: Option<VersioningOverride>,
-    /// The merge's own fault: the two deprecated override fields named apart
-    /// (api.go:189-203 @ v1.31.0).
+    /// Only a running workflow reaches the merge, so a partial update must
+    /// not hide a missing or closed execution
+    /// (service/history/api/updateworkflowoptions/api.go:55-61,153-156,212-287 @ v1.32.0).
     pub(crate) merge_fault: Option<String>,
     pub(crate) versioning_override: VersioningOverrideChange,
     pub(crate) priority: PriorityChange,
@@ -1615,10 +1614,25 @@ pub(crate) fn workflow_execution_options_change(
         named("versioning_override.behavior"),
         named("versioning_override.deployment"),
     );
-    let merge_fault = (behavior_named != deployment_named).then(|| {
-        "error applying update_options: versioning_override fields must be updated together"
-            .to_owned()
-    });
+    // The versioning_override partial-path check belongs between the
+    // deprecated pair and time skipping, regardless of mask order
+    // (service/history/api/updateworkflowoptions/api.go:212-235,282-287 @ v1.32.0).
+    let merge_fault = if behavior_named != deployment_named {
+        Some(
+            "error applying update_options: versioning_override fields must be updated together"
+                .to_owned(),
+        )
+    } else if paths
+        .iter()
+        .any(|path| path.starts_with("time_skipping_config."))
+    {
+        Some(
+            "error applying update_options: time_skipping_config doesn't support partial update"
+                .to_owned(),
+        )
+    } else {
+        None
+    };
     let versioning_named = named("versioning_override") || behavior_named || deployment_named;
     let sound = mask_fault.is_none() && override_fault.is_none() && merge_fault.is_none();
     let versioning_override = if !versioning_named || !sound {
@@ -1668,16 +1682,11 @@ pub(crate) fn workflow_execution_options_change(
     }
 }
 
-/// Translate an `UpdateWorkflowExecutionOptions` call.
-///
-/// The frontend requires the workflow ID, then the mask, then the options,
-/// then that every path of the mask is a path of the options message, and
-/// then checks the priority whatever the mask names; a mask that is present
-/// and empty changes nothing and is accepted
-/// (service/frontend/workflow_handler.go:6805-6824 @ v1.31.0). History's
-/// checks of the override and the merge's own fault come after the workflow
-/// is found running, so their faults travel with the request
-/// (service/history/api/updateworkflowoptions/api.go:35-90 @ v1.31.0).
+/// The frontend checks the priority and time-skipping config whatever
+/// the mask names (service/frontend/workflow_handler.go:7079-7098 @ v1.32.0).
+/// Override and merge faults travel with the request because history checks
+/// them only after finding a running workflow
+/// (service/history/api/updateworkflowoptions/api.go:55-97,148-156 @ v1.32.0).
 pub fn update_workflow_execution_options_request_to_edge(
     req: workflowservice::UpdateWorkflowExecutionOptionsRequest,
 ) -> Result<EdgeUpdateWorkflowExecutionOptionsRequest, ProtoConversionError> {
@@ -1690,10 +1699,11 @@ pub fn update_workflow_execution_options_request_to_edge(
     if req.update_mask.is_none() {
         return Err(invalid_argument("UpdateMask is required"));
     }
-    if req.workflow_execution_options.is_none() {
-        return Err(invalid_argument("WorkflowExecutionOptions is required"));
-    }
-    let change = workflow_execution_options_change(req.workflow_execution_options, req.update_mask);
+    let mut options = req
+        .workflow_execution_options
+        .ok_or_else(|| invalid_argument("WorkflowExecutionOptions is required"))?;
+    let time_skipping = options.time_skipping_config.take();
+    let change = workflow_execution_options_change(Some(options), req.update_mask);
     if let Some(fault) = change.mask_fault {
         return Err(ProtoConversionError::InvalidArgument(format!(
             "error parsing UpdateMask: {fault}"
@@ -1702,6 +1712,9 @@ pub fn update_workflow_execution_options_request_to_edge(
     if let Some(fault) = change.priority_fault {
         return Err(fault);
     }
+    // Presence matters even when the mask selects only other fields
+    // (service/frontend/workflow_handler.go:7089-7098 @ v1.32.0).
+    refuse_time_skipping(time_skipping.as_ref())?;
     Ok(EdgeUpdateWorkflowExecutionOptionsRequest {
         namespace: req.namespace,
         workflow_id: execution.workflow_id,
@@ -1792,19 +1805,10 @@ fn reject_internal_per_ns_task_queue(task_queue: &str) -> Result<(), ProtoConver
     Ok(())
 }
 
-/// Translate a client start, making v1.31.0's request checks in its order
-/// (`prepareStartWorkflowRequest`, service/frontend/workflow_handler.go:593-687
-/// @ v1.31.0): the workflow ID, the retry policy, the start delay, the cron
-/// schedule, the type, the task queue, the three timeouts, the request ID, the
-/// ID policies and on-conflict options, then priority, callbacks and links.
-///
-/// The search attributes are not judged here. v1.31.0 checks them between the
-/// on-conflict options and priority, against the namespace's registered
-/// attributes, which translation cannot read: the request carries them as sent
-/// in `search_attribute_admission`, and the service checks them once the
-/// namespace is admitted. A fault among the checks that follow them is carried
-/// there too when the request has search attributes, so that the service
-/// reports a search attribute fault first, as v1.31.0 does.
+/// The search attribute registry is available only at admission. Carry the
+/// first fault after that check so a bad attribute still takes precedence
+/// over priority, callbacks, links and time skipping
+/// (service/frontend/workflow_handler.go:667-701 @ v1.32.0).
 pub fn start_request_to_edge(
     req: workflowservice::StartWorkflowExecutionRequest,
 ) -> Result<StartWorkflowExecutionRequest, ProtoConversionError> {
@@ -1817,9 +1821,8 @@ struct StagedStart {
     /// The translated request. The fields a faulty stage would have produced
     /// are left empty.
     request: StartWorkflowExecutionRequest,
-    /// The frontend's later checks: priority, callbacks and links, and for
-    /// the start operation of ExecuteMultiOperation its three prohibitions
-    /// (service/frontend/workflow_handler.go:667-687, 803-819 @ v1.31.0).
+    /// The composition's restrictions come after the time-skipping gate
+    /// (service/frontend/workflow_handler.go:688-701,862-875 @ v1.32.0).
     frontend: Option<ProtoConversionError>,
     /// History's checks of a start it is about to make: the input and memo
     /// limits, then the versioning override
@@ -1851,7 +1854,7 @@ impl StagedStart {
             .filter(|admission| !admission.sent.indexed_fields.is_empty())
         {
             Some(admission) => {
-                admission.later_refusal = Some(error.to_string());
+                admission.later_refusal = Some(error);
                 Ok(request)
             }
             None => Err(error),
@@ -1905,6 +1908,9 @@ fn stage_start_request(
             &req.links,
             &req.completion_callbacks,
         ))?;
+        // prepareStartWorkflowRequest ends here, before the composition's
+        // own restrictions (service/frontend/workflow_handler.go:688-701,862-875 @ v1.32.0).
+        refuse_time_skipping(req.time_skipping_config.as_ref())?;
         if multi_operation {
             // The composition's own prohibitions close the frontend's checks
             // of its start (workflow_handler.go:810-819 @ v1.31.0).
@@ -1939,10 +1945,6 @@ fn stage_start_request(
         let eager_worker_deployment_options = worker_deployment_version_from_options(
             req.eager_worker_deployment_options.as_ref(),
             "StartWorkflowExecutionRequest.eager_worker_deployment_options",
-        )?;
-        reject_behavioral_time_skipping(
-            req.time_skipping_config.as_ref(),
-            "StartWorkflowExecutionRequest.time_skipping_config",
         )?;
         if req.continued_failure.is_some() {
             return Err(ProtoConversionError::MissingField(
@@ -3015,7 +3017,7 @@ fn defer_past_search_attributes<T: Default>(
                 T::default(),
                 Some(SearchAttributeAdmission {
                     sent,
-                    later_refusal: Some(error.to_string()),
+                    later_refusal: Some(error),
                 }),
             )),
             None => Err(error),
@@ -5736,9 +5738,16 @@ pub fn reset_request_to_edge(
     validate_request_id_length(&req.request_id)?;
     let (execution, run_id) = validate_execution(req.workflow_execution.as_ref())?;
 
+    // The frontend checks the reapply type after the execution and before
+    // inspecting any post-reset operation, even when there are none
+    // (service/frontend/workflow_handler.go:2405-2414 @ v1.32.0, :2395-2402 @ v1.31.0).
     let (reapply_exclude_signal, reapply_exclude_update) =
-        reset_reapply_exclusions(req.reset_reapply_type, &req.reset_reapply_exclude_types);
+        reset_reapply_exclusions(req.reset_reapply_type, &req.reset_reapply_exclude_types)
+            .map_err(ProtoConversionError::Internal)?;
 
+    // All post-reset configs are checked before history considers even
+    // the first override or mask (service/frontend/workflow_handler.go:2409-2425 @ v1.32.0).
+    refuse_time_skipping(post_reset_time_skipping(&req.post_reset_operations))?;
     let post_reset_versioning_overrides =
         post_reset_versioning_overrides(req.post_reset_operations)?;
 
@@ -5755,20 +5764,23 @@ pub fn reset_request_to_edge(
     })
 }
 
-/// Return whether a reset excludes signals and updates from its reapply, as
-/// `(exclude_signal, exclude_update)`. The deprecated reapply type maps to an
-/// exclude set and the explicit exclude types join it
-/// (`service/history/api/resetworkflow/api.go:233-259 @ v1.32.0`):
-/// ALL_ELIGIBLE(3) and UNSPECIFIED(0) exclude nothing, SIGNAL(1) excludes
-/// updates, NONE(2) excludes both; exclude type SIGNAL is 1, UPDATE is 2.
-/// `ResetWorkflowExecution` and a batch reset share it, because the batcher
-/// forwards its reapply settings into each workflow's reset
-/// (`service/worker/batcher/activities.go:718-747 @ v1.32.0`).
-pub(crate) fn reset_reapply_exclusions(reapply_type: i32, exclude_types: &[i32]) -> (bool, bool) {
-    let (mut exclude_signal, mut exclude_update) = match reapply_type {
-        1 => (false, true),
-        2 => (true, true),
-        _ => (false, false),
+/// Return `(exclude_signal, exclude_update)` or the reset's INTERNAL message.
+/// Only UNSPECIFIED defaults to ALL_ELIGIBLE. Using the generated getter
+/// would also default unknown wire values before the frontend can refuse them
+/// (common/enums/defaults.go:65-69, service/frontend/workflow_handler.go:2409-2412,
+/// service/history/api/resetworkflow/api.go:233-259 @ v1.32.0).
+pub(crate) fn reset_reapply_exclusions(
+    reapply_type: i32,
+    exclude_types: &[i32],
+) -> Result<(bool, bool), String> {
+    let reapply = enums::ResetReapplyType::try_from(reapply_type)
+        .map_err(|_| format!("unknown reset reapply type: {reapply_type}"))?;
+    let (mut exclude_signal, mut exclude_update) = match reapply {
+        enums::ResetReapplyType::Signal => (false, true),
+        enums::ResetReapplyType::None => (true, true),
+        enums::ResetReapplyType::Unspecified | enums::ResetReapplyType::AllEligible => {
+            (false, false)
+        }
     };
     for exclude in exclude_types {
         match exclude {
@@ -5777,7 +5789,27 @@ pub(crate) fn reset_reapply_exclusions(reapply_type: i32, exclude_types: &[i32])
             _ => {}
         }
     }
-    (exclude_signal, exclude_update)
+    Ok((exclude_signal, exclude_update))
+}
+
+/// The first present config is enough to refuse a direct or batch reset.
+/// Missing options and other operations contribute no config
+/// (service/frontend/workflow_handler.go:2414-2423,5831-5840 @ v1.32.0).
+pub(crate) fn post_reset_time_skipping(
+    operations: &[workflow::PostResetOperation],
+) -> Option<&proto_common::TimeSkippingConfig> {
+    operations.iter().find_map(|operation| {
+        let workflow::post_reset_operation::Variant::UpdateWorkflowOptions(update) =
+            operation.variant.as_ref()?
+        else {
+            return None;
+        };
+        update
+            .workflow_execution_options
+            .as_ref()?
+            .time_skipping_config
+            .as_ref()
+    })
 }
 
 /// Translate a reset's `post_reset_operations` into the override changes the
@@ -5846,20 +5878,14 @@ pub fn reset_response_to_proto(
     }
 }
 
-/// Translate a signal-with-start, making v1.31.0's request checks in its order
-/// (service/frontend/workflow_handler.go:2269-2360 @ v1.31.0): the workflow ID,
-/// the signal name, the type, the task queue, the request ID, the three
-/// timeouts, the retry policy, the start delay, the ID policies, the FAIL
-/// conflict policy, the cron schedule, then priority and links. The search
-/// attributes, which v1.31.0 checks after the cron schedule, are carried for
-/// the service to check, as [`start_request_to_edge`] explains.
+/// A signal-with-start checks the cron schedule before the workflow ID.
+/// As in [`start_request_to_edge`], search attribute faults take precedence
+/// over priority, links and time skipping, even for an existing run
+/// (service/frontend/workflow_handler.go:2345-2368,
+/// chasm/lib/workflow/validator.go:148-221 @ v1.32.0).
 pub fn signal_with_start_request_to_edge(
     mut req: workflowservice::SignalWithStartWorkflowExecutionRequest,
 ) -> Result<EdgeSignalWithStartWorkflowExecutionRequest, ProtoConversionError> {
-    // The cron schedule is the call's first check, before the workflow ID
-    // (`service/frontend/workflow_handler.go:2345 @ v1.32.0`); the request
-    // validator's checks follow in its order
-    // (`chasm/lib/workflow/validator.go:148-221 @ v1.32.0`).
     validate_client_cron_schedule(non_empty(req.cron_schedule.clone()).as_deref())?;
     validate_workflow_id(&req.workflow_id)?;
     let task_queue = validate_signal_with_start_names(
@@ -5914,6 +5940,9 @@ pub fn signal_with_start_request_to_edge(
     let after_search_attributes = (|| {
         let priority = priority_to_edge(req.priority.as_ref())?;
         validate_links(&req.links)?;
+        // Even a signal to an open run must pass the frontend gate
+        // (service/frontend/workflow_handler.go:2355-2368 @ v1.32.0).
+        refuse_time_skipping(req.time_skipping_config.as_ref())?;
         // History's limits follow the frontend's checks: the start's input and
         // memo (`signalwithstartworkflow/api.go:68 @ v1.31.0`;
         // `payload-admission-limits` criteria 2.2, 2.3).
@@ -5936,14 +5965,6 @@ pub fn signal_with_start_request_to_edge(
     let signal_refusal = payload_limits::check_blob(
         payload_limits::encoded_size(req.signal_input.as_ref()),
         "SignalWithStartWorkflowExecution",
-    )
-    .err()
-    .map(|error| error.to_string());
-    // Tokeira's own refusal comes after every check v1.31.0 makes and applies
-    // only where a run is about to be started: the runtime makes it.
-    let own_refusal = reject_behavioral_time_skipping(
-        req.time_skipping_config.as_ref(),
-        "SignalWithStartWorkflowExecutionRequest.time_skipping_config",
     )
     .err()
     .map(|error| error.to_string());
@@ -5990,7 +6011,6 @@ pub fn signal_with_start_request_to_edge(
             .map(payloads_to_domain)
             .unwrap_or_default(),
         signal_refusal,
-        own_refusal,
     })
 }
 
@@ -8437,11 +8457,10 @@ pub enum MultiOperationRequestError {
     /// (`workflow_handler.go:718-726 @ v1.31.0`; errors.go:82).
     Shape,
     /// Per-operation validation failed
-    /// (`convertToHistoryMultiOperationRequest`, workflow_handler.go:766-785
-    /// @ v1.31.0): each failing op carries its own `INVALID_ARGUMENT`
-    /// message and a clean sibling aborts. At least one side is `Some`.
+    /// (service/frontend/workflow_handler.go:817-839 @ v1.32.0). Each
+    /// failing operation keeps its status and a clean sibling aborts.
     PerOperation {
-        start: Option<String>,
+        start: Option<ProtoConversionError>,
         update: Option<String>,
     },
     /// The update operation is refused while the start's search attributes
@@ -8457,10 +8476,10 @@ pub enum MultiOperationRequestError {
     },
     /// The update operation asks to wait for ADMITTED. Its entry is a
     /// `PERMISSION_DENIED` with `update` as its message, beside the start's
-    /// own `INVALID_ARGUMENT` or, for a clean start, its abort
+    /// own status or, for a clean start, its abort
     /// (workflow_handler.go:766-785, 837-839, 5277-5279 @ v1.31.0).
     UpdateDenied {
-        start: Option<String>,
+        start: Option<ProtoConversionError>,
         update: String,
     },
 }
@@ -8483,7 +8502,7 @@ pub enum MultiOperationUpdateRefusal {
 impl MultiOperationRequestError {
     /// Complete a [`Self::StartUnsettled`] error with the start's fault, if the
     /// service found one. Any other error is returned unchanged.
-    pub fn settle_start(self, start_fault: Option<String>) -> Self {
+    pub fn settle_start(self, start_fault: Option<ProtoConversionError>) -> Self {
         match self {
             Self::StartUnsettled {
                 update: MultiOperationUpdateRefusal::Denied(update),
@@ -8559,13 +8578,13 @@ pub(crate) fn multi_operation_request_to_edge_with_identities(
     let mut start_new_run_refusal = None;
     let mut start_own_refusal = None;
     if !start_op.namespace.is_empty() && start_op.namespace != namespace {
-        start_error = Some(MULTI_OP_NAMESPACE_MISMATCH.to_owned());
+        start_error = Some(invalid_argument(MULTI_OP_NAMESPACE_MISMATCH));
     } else {
         // The start's own translation runs unchanged up to the search
         // attributes, so parity with StartWorkflowExecution is automatic
         // (Req 1.6); the composition's prohibitions close its frontend stage.
         match stage_start_request(start_op, true) {
-            Err(error) => start_error = Some(error.to_string()),
+            Err(error) => start_error = Some(error),
             Ok(StagedStart {
                 mut request,
                 frontend,
@@ -8589,11 +8608,11 @@ pub(crate) fn multi_operation_request_to_edge_with_identities(
                     .as_mut()
                     .filter(|admission| !admission.sent.indexed_fields.is_empty());
                 match (fault, deferred) {
-                    (Some(error), None) => start_error = Some(error.to_string()),
+                    (Some(error), None) => start_error = Some(error),
                     (fault, deferred) => {
                         // With search attributes the fault waits behind them.
                         if let (Some(error), Some(admission)) = (fault, deferred) {
-                            admission.later_refusal = Some(error.to_string());
+                            admission.later_refusal = Some(error);
                         }
                         // The op-level namespace may be empty (only a non-empty
                         // mismatch rejects); the composition always executes in
@@ -8805,13 +8824,13 @@ pub fn multi_operation_request_error_to_status(error: MultiOperationRequestError
         }
         MultiOperationRequestError::PerOperation { start, update } => {
             multi_operation_execution_failure_status([
-                invalid_argument_leg(start),
+                start_leg(start),
                 invalid_argument_leg(update),
             ])
         }
         MultiOperationRequestError::UpdateDenied { start, update } => {
             multi_operation_execution_failure_status([
-                invalid_argument_leg(start),
+                start_leg(start),
                 MultiOperationLeg::Failed(
                     crate::errors::EdgeError::PermissionDenied {
                         message: update,
@@ -8846,6 +8865,18 @@ pub fn multi_operation_failure_to_status(failure: MultiOperationFailure) -> Stat
                 MultiOperationLeg::Failed(error.into()),
             ])
         }
+    }
+}
+
+// The first failing operation supplies the outer status code. Keeping its
+// conversion error intact also preserves UNIMPLEMENTED inside the detail
+// (go.temporal.io/api@v1.63.5/serviceerror/multi_op.go:38-69).
+fn start_leg(error: Option<ProtoConversionError>) -> MultiOperationLeg {
+    match error {
+        Some(error) => {
+            MultiOperationLeg::Failed(crate::grpc::errors::proto_conversion_status(error))
+        }
+        None => MultiOperationLeg::Aborted,
     }
 }
 
@@ -10186,13 +10217,6 @@ mod tests {
         req.last_completion_result = Some(proto_common::Payloads::default());
         assert!(start_request_to_edge(req).unwrap().own_refusal.is_some());
 
-        let mut req = minimal_start_proto();
-        req.time_skipping_config = Some(proto_common::TimeSkippingConfig {
-            enabled: true,
-            ..Default::default()
-        });
-        assert!(start_request_to_edge(req).unwrap().own_refusal.is_some());
-
         assert_eq!(
             start_request_to_edge(minimal_start_proto())
                 .unwrap()
@@ -10201,40 +10225,27 @@ mod tests {
         );
     }
 
-    // A behavioral config is Tokeira's own refusal: it travels with the
-    // request as the text the start answers where it would start a run.
-    fn assert_behavioral_time_skipping_rejected(config: proto_common::TimeSkippingConfig) {
+    fn assert_time_skipping_rejected(config: proto_common::TimeSkippingConfig) {
         let mut start = minimal_start_proto();
         start.time_skipping_config = Some(config.clone());
-        assert_eq!(
-            start_request_to_edge(start).unwrap().own_refusal.as_deref(),
-            Some(
-                proto_conversion_status(ProtoConversionError::MissingField(
-                    "StartWorkflowExecutionRequest.time_skipping_config",
-                ))
-                .message()
-            ),
-        );
-
         let mut signal = minimal_signal_with_start_proto();
         signal.time_skipping_config = Some(config);
-        assert_eq!(
-            signal_with_start_request_to_edge(signal)
-                .unwrap()
-                .own_refusal
-                .as_deref(),
-            Some(
-                proto_conversion_status(ProtoConversionError::MissingField(
-                    "SignalWithStartWorkflowExecutionRequest.time_skipping_config",
-                ))
-                .message()
-            ),
-        );
+        for error in [
+            start_request_to_edge(start).unwrap_err(),
+            signal_with_start_request_to_edge(signal).unwrap_err(),
+        ] {
+            let status = proto_conversion_status(error);
+            assert_eq!(status.code(), Code::Unimplemented);
+            assert_eq!(
+                status.message(),
+                "The Time-Skipping feature is not enabled for namespace."
+            );
+        }
     }
 
     #[test]
     fn start_and_signal_with_start_reject_fast_forward_config() {
-        assert_behavioral_time_skipping_rejected(proto_common::TimeSkippingConfig {
+        assert_time_skipping_rejected(proto_common::TimeSkippingConfig {
             fast_forward_config: Some(proto_common::FastForwardConfig::default()),
             ..Default::default()
         });
@@ -10243,7 +10254,7 @@ mod tests {
     #[test]
     fn start_and_signal_with_start_reject_nonzero_max_session_skip_count() {
         for count in [i32::MIN, -1, 1, i32::MAX] {
-            assert_behavioral_time_skipping_rejected(proto_common::TimeSkippingConfig {
+            assert_time_skipping_rejected(proto_common::TimeSkippingConfig {
                 max_session_skip_count: count,
                 ..Default::default()
             });
@@ -10251,18 +10262,8 @@ mod tests {
     }
 
     #[test]
-    fn start_and_signal_with_start_keep_accepting_empty_time_skipping_config() {
-        let mut start = minimal_start_proto();
-        start.time_skipping_config = Some(proto_common::TimeSkippingConfig::default());
-        assert_eq!(start_request_to_edge(start).unwrap().own_refusal, None);
-        let mut signal = minimal_signal_with_start_proto();
-        signal.time_skipping_config = Some(proto_common::TimeSkippingConfig::default());
-        assert_eq!(
-            signal_with_start_request_to_edge(signal)
-                .unwrap()
-                .own_refusal,
-            None
-        );
+    fn start_and_signal_with_start_refuse_empty_time_skipping_config() {
+        assert_time_skipping_rejected(Default::default());
     }
 
     #[test]
@@ -10563,25 +10564,11 @@ mod tests {
     }
 
     #[test]
-    fn signal_with_start_rejects_fail_conflict_policy_and_time_skipping() {
+    fn signal_with_start_rejects_fail_conflict_policy_and_invalid_cron() {
         let mut req = minimal_signal_with_start_proto();
         req.workflow_id_conflict_policy = enums::WorkflowIdConflictPolicy::Fail as i32;
         let status = proto_conversion_status(signal_with_start_request_to_edge(req).unwrap_err());
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
-
-        // Time skipping is Tokeira's own refusal: it travels with the
-        // request and is answered only where a run is about to be started.
-        let mut req = minimal_signal_with_start_proto();
-        req.time_skipping_config = Some(proto_common::TimeSkippingConfig {
-            enabled: true,
-            ..Default::default()
-        });
-        assert!(
-            signal_with_start_request_to_edge(req)
-                .unwrap()
-                .own_refusal
-                .is_some()
-        );
 
         let mut req = minimal_signal_with_start_proto();
         req.cron_schedule = "invalid-cron-spec".to_string();
@@ -11419,6 +11406,20 @@ mod tests {
             prop_assert_eq!(&memo_keys, &expected);
             prop_assert_eq!(&search_keys, &expected);
         }
+    }
+
+    // Only stored time-skipping state supplies this field
+    // (service/history/api/describeworkflow/api.go:382-386 @ v1.32.0).
+    #[test]
+    fn describe_omits_time_skipping_info() {
+        let description = description_with_versioning(&VersioningProjectionCase {
+            versioning_info: None,
+            worker_deployment_name: None,
+        });
+        let extended = describe_response_to_proto(description)
+            .workflow_extended_info
+            .unwrap();
+        assert!(extended.time_skipping_info.is_none());
     }
 
     // The base run of a reset names its reset run; any other run names none
@@ -12656,7 +12657,7 @@ mod tests {
             assert_eq!(
                 error,
                 MultiOperationRequestError::PerOperation {
-                    start: Some(expected.to_string()),
+                    start: Some(invalid_argument(expected)),
                     update: None,
                 }
             );
@@ -12784,7 +12785,7 @@ mod tests {
     fn multi_operation_per_op_validation_error_serializes_structured_failure() {
         let status =
             multi_operation_request_error_to_status(MultiOperationRequestError::PerOperation {
-                start: Some("CronSchedule is not allowed.".to_string()),
+                start: Some(invalid_argument("CronSchedule is not allowed.")),
                 update: None,
             });
         assert_eq!(status.code(), Code::InvalidArgument);

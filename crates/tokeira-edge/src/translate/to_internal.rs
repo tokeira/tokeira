@@ -791,7 +791,6 @@ mod tests {
             signal_name: "signal".to_string(),
             signal_input: Payloads::default(),
             signal_refusal: None,
-            own_refusal: None,
         }
     }
 

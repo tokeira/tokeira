@@ -3173,16 +3173,8 @@ mod tests {
         }
     }
 
-    // Conformance guard: `WorkflowExecutionOptionsUpdated` has no SDK `ProcessEvent`
-    // handler, so the worker fails replay with `ErrUnknownHistoryEvent` unless the
-    // event is flagged ignorable. A UseExisting Nexus-caller attach records this
-    // event against the running handler workflow, where it lands in worker-delivered
-    // history. v1.31.0 sets `WorkerMayIgnore = true` on it
-    // (CreateWorkflowExecutionOptionsUpdatedEvent, event_factory.go @ v1.31.0); we
-    // must too, or the handler workflow never completes.
-    #[test]
-    fn options_updated_event_is_worker_ignorable() {
-        let event = HistoryEvent {
+    fn options_updated_event() -> HistoryEvent {
+        HistoryEvent {
             event_id: 4,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionOptionsUpdated {
@@ -3194,7 +3186,19 @@ mod tests {
                 attached_request_id: Some("req-attach".to_string()),
                 priority: tokeira_kernel::command::FieldChange::Unchanged,
             },
-        };
+        }
+    }
+
+    // Conformance guard: `WorkflowExecutionOptionsUpdated` has no SDK `ProcessEvent`
+    // handler, so the worker fails replay with `ErrUnknownHistoryEvent` unless the
+    // event is flagged ignorable. A UseExisting Nexus-caller attach records this
+    // event against the running handler workflow, where it lands in worker-delivered
+    // history. v1.31.0 sets `WorkerMayIgnore = true` on it
+    // (CreateWorkflowExecutionOptionsUpdatedEvent, event_factory.go @ v1.31.0); we
+    // must too, or the handler workflow never completes.
+    #[test]
+    fn options_updated_event_is_worker_ignorable() {
+        let event = options_updated_event();
 
         assert!(
             history_event_to_proto(&event).worker_may_ignore,
@@ -3711,9 +3715,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn child_workflow_golden_example() {
-        let event = HistoryEvent {
+    fn child_initiated_event() -> HistoryEvent {
+        HistoryEvent {
             event_id: 20,
             happened_at: OffsetDateTime::from_unix_timestamp(3000).unwrap(),
             kind: HistoryEventKind::StartChildWorkflowExecutionInitiated {
@@ -3735,7 +3738,12 @@ mod tests {
                 parent_close_policy: ParentClosePolicy::Terminate,
                 priority: None,
             },
-        };
+        }
+    }
+
+    #[test]
+    fn child_workflow_golden_example() {
+        let event = child_initiated_event();
         let proto = history_event_to_proto(&event);
         assert_eq!(
             proto.event_type,
@@ -4249,6 +4257,35 @@ mod tests {
 
     fn arb_opt_payloads() -> impl Strategy<Value = Option<Payloads>> {
         proptest::option::of(arb_payloads())
+    }
+
+    // With no time-skipping state there is nothing to propagate to
+    // successors or children (service/history/workflow/timeskipping.go:132-200 @ v1.32.0).
+    #[test]
+    fn history_omits_time_skipping_state() {
+        let started = make_started_event(None, None, None, 0, None, None, None);
+        for event in [started, child_initiated_event(), options_updated_event()] {
+            let proto = history_event_to_proto(&event);
+            assert_ne!(
+                proto.event_type,
+                tokeira_proto::enums::EventType::WorkflowExecutionTimeSkippingTransitioned as i32
+            );
+            match proto.attributes.unwrap() {
+                Attributes::WorkflowExecutionStartedEventAttributes(attrs) => {
+                    assert!(attrs.time_skipping_config.is_none());
+                    assert!(attrs.time_skipping_state_propagation.is_none());
+                }
+                Attributes::StartChildWorkflowExecutionInitiatedEventAttributes(attrs) => {
+                    assert!(attrs.time_skipping_config.is_none());
+                    assert!(attrs.time_skipping_state_propagation.is_none());
+                }
+                Attributes::WorkflowExecutionOptionsUpdatedEventAttributes(attrs) => {
+                    assert!(attrs.time_skipping_config.is_none());
+                    assert!(!attrs.time_skipping_config_updated);
+                }
+                other => panic!("unexpected attributes: {other:?}"),
+            }
+        }
     }
 
     fn make_started_event(

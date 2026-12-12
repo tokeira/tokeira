@@ -165,7 +165,7 @@ async fn answer(
             .await
             .map(|result| format!("{result:?}")),
         Call::SignalWithStart => runtime
-            .signal_with_start_workflow_refusing_new_run(signal_start(request), None)
+            .signal_with_start_workflow_for_client(signal_start(request))
             .await
             .map(|result| format!("{result:?}")),
         Call::UpdateWithStart => {

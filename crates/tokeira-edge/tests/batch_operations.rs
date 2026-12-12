@@ -1142,8 +1142,7 @@ async fn run_batch_operation_dispatches_delete_and_reset() {
                     ),
                     checks_membership: false,
                 }]),
-                reapply_exclude_signal: true,
-                reapply_exclude_update: false,
+                reapply_exclusions: Ok((true, false)),
             },
             state: BatchOperationState::Running,
             start_time: time::OffsetDateTime::now_utc(),
@@ -1251,6 +1250,29 @@ fn deterministic_request_id_matches_the_batcher() {
 // (service/worker/batcher/activities.go:739-750 @ v1.32.0).
 #[tokio::test]
 async fn batch_reset_fails_each_workflow_on_a_refused_post_reset_operation() {
+    assert_batch_reset_refused(BatchOperationParams::Reset {
+        identity: "starter".to_string(),
+        target: BatchResetTarget::FirstWorkflowTask,
+        reason: "reset reason".to_string(),
+        post_reset_overrides: Err("must provide version if override is pinned.".to_string()),
+        reapply_exclusions: Ok((false, false)),
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn batch_reset_fails_each_workflow_on_an_unknown_reapply_type() {
+    assert_batch_reset_refused(BatchOperationParams::Reset {
+        identity: "starter".to_string(),
+        target: BatchResetTarget::FirstWorkflowTask,
+        reason: "reset reason".to_string(),
+        post_reset_overrides: Ok(Vec::new()),
+        reapply_exclusions: Err("unknown reset reapply type: 42".to_string()),
+    })
+    .await;
+}
+
+async fn assert_batch_reset_refused(operation_params: BatchOperationParams) {
     let repo = Arc::new(InMemoryStore::default());
     let first = seed_workflow(repo.clone(), "wf-reset-a", None, true).await;
     let second = seed_workflow(repo.clone(), "wf-reset-b", None, true).await;
@@ -1261,31 +1283,13 @@ async fn batch_reset_fails_each_workflow_on_a_refused_post_reset_operation() {
     let job_id = JobId("job-refused".to_string());
     let token = tokio_util::sync::CancellationToken::new();
     store
-        .create(BatchOperationEntry {
-            job_id: job_id.clone(),
-            namespace_id,
-            operation_type: BatchOperationType::Reset,
-            operation_params: BatchOperationParams::Reset {
-                identity: "starter".to_string(),
-                target: BatchResetTarget::FirstWorkflowTask,
-                reason: "reset reason".to_string(),
-                post_reset_overrides: Err("must provide version if override is pinned.".to_string()),
-                reapply_exclude_signal: false,
-                reapply_exclude_update: false,
-            },
-            state: BatchOperationState::Running,
-            start_time: time::OffsetDateTime::now_utc(),
-            close_time: None,
-            counters: Arc::new(BatchProgressCounters::default()),
-            visibility_query: None,
-            executions: Some(vec![first, second]),
-            reason: "reason".to_string(),
-            identity: "starter".to_string(),
-            max_operations_per_second: 1000.0,
-            cancellation_token: token.clone(),
-            stop_reason: None,
-            stop_identity: None,
-        })
+        .create(explicit_batch(
+            &job_id,
+            BatchOperationType::Reset,
+            operation_params,
+            vec![first, second],
+            token.clone(),
+        ))
         .expect("create reset batch");
 
     batch_engine::run_batch_operation(

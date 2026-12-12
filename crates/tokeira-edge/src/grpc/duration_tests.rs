@@ -795,7 +795,7 @@ fn schedule_and_multi_operation_starts_validate_and_cap() {
                 assert_eq!(
                     multi.unwrap_err(),
                     MultiOperationRequestError::PerOperation {
-                        start: Some(expected),
+                        start: Some(ProtoConversionError::InvalidArgument(expected)),
                         update: None
                     }
                 );

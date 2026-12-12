@@ -216,10 +216,9 @@ pub struct OnConflictOptions {
 pub struct SearchAttributeAdmission {
     /// The search attributes as the client sent them.
     pub sent: tokeira_proto::public::temporal::api::common::v1::SearchAttributes,
-    /// The first fault among the checks that follow the search attributes, as
-    /// the text of an `InvalidArgument`. When it is set the request's other
-    /// fields are not to be used: the request is refused either way.
-    pub later_refusal: Option<String>,
+    /// Keep the status as well as the message. A valid search attribute
+    /// must not turn a subsequent disabled-feature refusal into a bad request.
+    pub later_refusal: Option<tokeira_proto::conversions::ProtoConversionError>,
 }
 
 /// Edge-facing request for `StartWorkflowExecution`.
@@ -1328,10 +1327,6 @@ pub struct SignalWithStartWorkflowExecutionRequest {
     /// v1.31.0 checks it after the override's pinned version, so the service
     /// answers it there.
     pub signal_refusal: Option<String>,
-    /// A refusal of Tokeira's own, of a field v1.31.0 does not check, as the
-    /// text of an `InvalidArgument`. It is answered only where the call is
-    /// about to start a run, after the ID policies and before any write.
-    pub own_refusal: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

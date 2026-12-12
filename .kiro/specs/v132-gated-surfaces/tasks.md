@@ -7,53 +7,80 @@ has a required property-based test task. Corpus checkpoints run the named suites
 `--features conformance`.
 
 - [ ] 1. Group A — time skipping
-  - [ ] 1.1 One refusal seam
+  - [x] 1.1 One refusal seam
     - Add `ProtoConversionError::Unimplemented(String)` and map it to
       `Status::unimplemented` in `proto_conversion_status`. Add the shared
       `TIME_SKIPPING_NOT_ENABLED` constant and `refuse_time_skipping`. Remove
       `time_skipping_requests_behavior` and `reject_behavioral_time_skipping`.
     - _Requirements: 1.5_
-  - [ ] 1.2 Start and update-with-start
+    - DONE. A present config returns the stock status and message, even when empty.
+      `start_and_signal_with_start_refuse_empty_time_skipping_config` pins both.
+  - [x] 1.2 Start and update-with-start
     - Refuse a present config last among the start translator's checks. Confirm that
       the multi-operation shaping returns the leg's `UNIMPLEMENTED` as the top-level
       code, with the update leg `ABORTED`.
     - _Requirements: 1.1, 1.2, 1.4_
-  - [ ] 1.3 Signal-with-start
+    - DONE. The start keeps its status through search attributes and the multi-operation
+      detail. `time_skipping_is_refused_before_start_or_signal_even_on_an_open_run`
+      checks the outer status and both operations.
+  - [x] 1.3 Signal-with-start
     - Move the refusal into the translator after the search-attribute, priority and
       link checks. Drop the runtime-deferred time-skipping refusal.
     - _Requirements: 1.3, 1.4_
-  - [ ] 1.4 Options update, reset, batch
+    - DONE. The frontend refuses a config before signalling or starting a run.
+      `time_skipping_is_refused_before_start_or_signal_even_on_an_open_run` covers
+      both search attribute outcomes. `each_client_start_on_an_absent_id_is_refused`
+      preserves client start admission.
+  - [x] 1.4 Options update, reset, batch
     - Options: refuse after the priority fault. Reset: a first pass over the post-reset
       options operations before the existing loop. Batch: the options and reset arms,
       after the presence checks.
     - _Requirements: 3.1, 3.2, 3.3, 3.4_
-  - [ ] 1.5 Partial-path merge fault
+    - DONE. Options check priority first. Reset checks every config before any merge.
+      `time_skipping_reset_checks_reapply_before_all_configs_before_any_merge` and
+      `batch_time_skipping_follows_namespace_and_precedes_target_checks` pin the order.
+  - [x] 1.5 Partial-path merge fault
     - Extend `workflow_execution_options_change` so `merge_fault` carries the
       time-skipping partial-update text after the versioning faults. Update
       `request_validation_tests.rs` to move the six `time_skipping_config.*` paths
       from "accepted and unused" to refused.
     - _Requirements: 4.1, 4.2, 4.3, 4.4_
-  - [ ] 1.6 `PollWorkflowExecutionTimeSkipping`
+    - DONE. The merge refuses partial paths after the deprecated pair check.
+      `update_workflow_execution_options_checks_in_v1_31_0_order`,
+      `a_resets_options_operation_is_checked_as_history_checks_it` and
+      `a_batchs_options_operation_reads_the_mask_as_the_call_does` cover the callers.
+  - [x] 1.6 `PollWorkflowExecutionTimeSkipping`
     - Replace the deferred stub: execution checks, namespace resolution, then the
       refusal. Update `FEATURE_MATRIX`, `grpc_deferred_handlers.rs` and the
       behaviour-harness RPC table if it asserts the stub text.
     - _Requirements: 2.1, 2.2, 2.3, 2.4_
-  - [ ] 1.7 Propagation stays empty
+    - DONE. The poll checks execution and namespace before the stock refusal.
+      `time_skipping_poll_checks_execution_then_namespace_then_gate` checks the RPC.
+      `time_skipping_poll_records_the_stock_rejection` checks the catalog.
+  - [x] 1.7 Propagation stays empty
     - A serializer test that a started, child-initiated and options-updated event
       leave every time-skipping field at its default, and that describe leaves
       `time_skipping_info` absent.
     - _Requirements: 5.1, 5.2, 5.3_
-  - [ ] 1.8 Property test: Property 1 — any present time-skipping config is refused at its place in order
+    - DONE. `history_omits_time_skipping_state` checks all three events.
+      `describe_omits_time_skipping_info` checks the extended description.
+  - [x] 1.8 Property test: Property 1 — any present time-skipping config is refused at its place in order
     - Generated requests for the six calls with an optional config (empty or populated)
       and at most one earlier fault from that call's order.
     - Tag: `// Feature: v132-gated-surfaces, Property 1: any present time-skipping config is refused at its place in order`
     - _Requirements: 1.1–1.5, 3.1–3.4_
-  - [ ] 1.9 Property test: Property 2 — the poll answers in three steps
+    - DONE. `time_skipping_refusal_respects_request_order` generates all six calls,
+      including both options and reset batches.
+  - [x] 1.9 Property test: Property 2 — the poll answers in three steps
     - Tag: `// Feature: v132-gated-surfaces, Property 2: the poll answers in three steps`
     - _Requirements: 2.1–2.3_
-  - [ ] 1.10 Property test: Property 3 — partial time-skipping masks are refused after versioning faults
+    - DONE. `time_skipping_poll_checks_execution_then_namespace_then_gate` varies
+      the execution, namespace and fast-forward ID independently.
+  - [x] 1.10 Property test: Property 3 — partial time-skipping masks are refused after versioning faults
     - Tag: `// Feature: v132-gated-surfaces, Property 3: partial time-skipping masks are refused after versioning faults`
     - _Requirements: 4.1–4.4_
+    - DONE. `time_skipping_partial_masks_follow_versioning_faults` generates masks
+      from the options field table and checks the first merge fault.
   - [ ] 1.11 Checkpoint: bar green; `TestTimeSkippingTestSuite/TestTimeSkipping_FeatureDisabled`
     passes, and the time-skipping Registry_Skips are recorded, three clean runs each of
     `TestTimeSkippingTestSuite`, `TestTimeSkippingFastForwardFunctionalSuite` and

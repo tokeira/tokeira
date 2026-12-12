@@ -34,7 +34,7 @@ use tokeira_kernel::{
     WorkflowCommand, WorkflowTaskCompletedRequest,
 };
 use tokeira_proto::{
-    conversions::common::failure_to_payload,
+    conversions::{ProtoConversionError, common::failure_to_payload},
     public::temporal::api::{
         failure::v1 as failure_proto,
         rules::v1::{WorkflowRule, WorkflowRuleSpec},
@@ -671,20 +671,6 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         &self,
         req: SignalWithStartRequest,
     ) -> Result<SignalWithStartResult>;
-
-    /// Signal-with-start with a refusal of the edge's own that applies only
-    /// where the call is about to start a run, as
-    /// [`Self::start_workflow_refusing_new_run`] has it.
-    async fn signal_with_start_workflow_refusing_new_run(
-        &self,
-        req: SignalWithStartRequest,
-        own_refusal: Option<String>,
-    ) -> Result<SignalWithStartResult> {
-        if let Some(message) = own_refusal {
-            return Err(tokeira_runtime::NewRunRefused { message }.into());
-        }
-        self.signal_with_start_workflow(req).await
-    }
 
     async fn signal_workflow(
         &self,
@@ -2640,8 +2626,12 @@ impl WorkflowService {
             Some(&sent),
         )
         .await?;
-        if let Some(text) = later_refusal {
-            return Err(EdgeError::BadRequest(text));
+        if let Some(error) = later_refusal {
+            return Err(match error {
+                ProtoConversionError::Unimplemented(message) => EdgeError::Unimplemented(message),
+                ProtoConversionError::Internal(message) => EdgeError::Internal(message),
+                other => EdgeError::BadRequest(other.to_string()),
+            });
         }
         crate::search_attribute_admission::to_stored(&sent, &lookup)
             .map(Some)
@@ -7416,11 +7406,9 @@ impl WorkflowService {
                     return Err(EdgeError::BadRequest(fault));
                 }
                 let signal_request_id = internal.request.request_id.0.clone();
-                // Tokeira's own refusal applies only where the call is about
-                // to start a run, which the runtime decides.
                 let outcome = self
                     .runtime
-                    .signal_with_start_workflow_refusing_new_run(internal, req.own_refusal.clone())
+                    .signal_with_start_workflow(internal)
                     .await
                     .map_err(EdgeError::from)?;
                 // Only a run this call started reactivates its pinned
@@ -7502,7 +7490,7 @@ impl WorkflowService {
         headers: &HeaderMap,
         namespace: &str,
         admission: crate::translate::SearchAttributeAdmission,
-    ) -> EdgeResult<Option<String>> {
+    ) -> EdgeResult<Option<ProtoConversionError>> {
         self.observe_edge_call(
             headers,
             "execute_multi_operation",
@@ -7523,7 +7511,12 @@ impl WorkflowService {
                     .await
                 {
                     Ok(_) => Ok(None),
-                    Err(EdgeError::BadRequest(text)) => Ok(Some(text)),
+                    Err(EdgeError::BadRequest(text)) => {
+                        Ok(Some(ProtoConversionError::InvalidArgument(text)))
+                    }
+                    Err(EdgeError::Unimplemented(text)) => {
+                        Ok(Some(ProtoConversionError::Unimplemented(text)))
+                    }
                     Err(error) => Err(error),
                 }
             },
@@ -7581,7 +7574,7 @@ impl WorkflowService {
                 {
                     Ok(Some(attributes)) => start.search_attributes = attributes,
                     Ok(None) => {}
-                    Err(error @ EdgeError::BadRequest(_)) => {
+                    Err(error @ (EdgeError::BadRequest(_) | EdgeError::Unimplemented(_))) => {
                         return Ok(ExecuteMultiOperationOutcome::Failed(
                             MultiOperationFailure::Start(error),
                         ));

@@ -19,7 +19,9 @@ use tokeira_runtime::{
     BatchOperationType, BatchPostResetOverride, BatchResetTarget, JobId, WorkflowExecutionRef,
 };
 
-use crate::grpc::translate::FRONTEND_VISIBILITY_MAX_PAGE_SIZE;
+use crate::grpc::translate::{
+    FRONTEND_VISIBILITY_MAX_PAGE_SIZE, post_reset_time_skipping, refuse_time_skipping,
+};
 
 #[derive(Debug, Error)]
 pub enum BatchTranslateError {
@@ -29,6 +31,15 @@ pub enum BatchTranslateError {
     /// `StartBatchOperation`, the text v1.32.0 answers with.
     #[error("{0}")]
     InvalidArgument(String),
+    /// The frontend resolves the namespace before reporting a disabled
+    /// feature. Carry the name only on that error path.
+    #[error("{source}")]
+    AfterNamespace {
+        /// The namespace to resolve before returning the refusal.
+        namespace: String,
+        /// The frontend status, distinct from per-target faults.
+        source: ProtoConversionError,
+    },
     #[error("unsupported batch operation field: {0}")]
     Unsupported(&'static str),
 }
@@ -141,7 +152,7 @@ fn refuse(text: impl Into<String>) -> BatchTranslateError {
 /// `ValidateBatchOperation` (`service/frontend/workflow_handler.go:5745-5763`;
 /// `service/worker/batcher/workflow.go:178-332 @ v1.32.0`). v1.32.0's batch-API
 /// switch comes first and is on by default; Tokeira has no such switch. The
-/// concurrent-batch limit runs after these checks, in the edge handler.
+/// concurrent-batch limit is not enforced by Tokeira.
 ///
 /// The batcher's own repeats of earlier checks (`workflow.go:201-206, 229-234`)
 /// can never fire once the first check has passed, and its "operation is not
@@ -322,6 +333,10 @@ pub fn start_batch_request_to_edge(
         None
     };
 
+    let after_namespace = |source| BatchTranslateError::AfterNamespace {
+        namespace: req.namespace.clone(),
+        source,
+    };
     let (operation_type, operation_params) = match req
         .operation
         .ok_or_else(|| refuse(MISSING_PARAMETERS))?
@@ -373,6 +388,10 @@ pub fn start_batch_request_to_edge(
         ),
         workflowservice::start_batch_operation_request::Operation::ResetOperation(op) => {
             let target = reset_target_from_proto(&op)?;
+            // Unlike a target's merge fault, a disabled feature prevents
+            // the batch itself from starting (service/frontend/workflow_handler.go:5828-5849 @ v1.32.0).
+            refuse_time_skipping(post_reset_time_skipping(&op.post_reset_operations))
+                .map_err(after_namespace)?;
             // The batcher sends these operations with every workflow's reset,
             // which checks them as a direct reset does, so an operation a
             // reset refuses still starts the batch and fails each workflow's
@@ -409,7 +428,7 @@ pub fn start_batch_request_to_edge(
                 ),
                 None => (op.reset_reapply_type, &[][..]),
             };
-            let (reapply_exclude_signal, reapply_exclude_update) =
+            let reapply_exclusions =
                 crate::grpc::translate::reset_reapply_exclusions(
                     reapply_type,
                     reapply_exclude_types,
@@ -421,17 +440,20 @@ pub fn start_batch_request_to_edge(
                     target,
                     reason: req.reason.clone(),
                     post_reset_overrides,
-                    reapply_exclude_signal,
-                    reapply_exclude_update,
+                    reapply_exclusions,
                 },
             )
         }
         workflowservice::start_batch_operation_request::Operation::UpdateWorkflowOptionsOperation(
             op,
         ) => {
-            // v1.32.0's start checks only that the options and the mask are
-            // present (service/worker/batcher/workflow.go:246-252 @ v1.32.0);
-            // each item then calls the options update with them
+            let config = op.workflow_execution_options.as_ref()
+                .and_then(|options| options.time_skipping_config.as_ref());
+            refuse_time_skipping(config)
+                .map_err(after_namespace)?;
+            // The batch validator requires both the options and the mask
+            // (service/worker/batcher/workflow.go:246-252 @ v1.32.0).
+            // Each item then calls the options update with them
             // (service/worker/batcher/activities.go:780-791 @ v1.32.0), which
             // raises any fault in them. The faults are carried to each item,
             // so the batch starts and every item answers as that call would.
@@ -1497,10 +1519,8 @@ mod tests {
                 .operation_params
             {
                 BatchOperationParams::Reset {
-                    reapply_exclude_signal,
-                    reapply_exclude_update,
-                    ..
-                } => (reapply_exclude_signal, reapply_exclude_update),
+                    reapply_exclusions, ..
+                } => reapply_exclusions.expect("known reapply type"),
                 other => panic!("a reset batch, got {other:?}"),
             }
         };
@@ -1548,8 +1568,36 @@ mod tests {
             (false, true)
         );
         let mut ignored = options(enums::ResetReapplyType::AllEligible, vec![]);
-        ignored.reset_reapply_type = enums::ResetReapplyType::None as i32;
+        ignored.reset_reapply_type = 42;
         assert_eq!(reapply(ignored), (false, false));
+    }
+
+    #[test]
+    fn batch_reset_defers_unknown_reapply_type_to_each_reset() {
+        for options in [true, false] {
+            let mut request = batch_reset_request(None);
+            let Some(StartOperation::ResetOperation(op)) = request.operation.as_mut() else {
+                panic!("expected reset");
+            };
+            if options {
+                op.options.as_mut().unwrap().reset_reapply_type = 42;
+            } else {
+                op.options = None;
+                op.reset_type = enums::ResetType::FirstWorkflowTask as i32;
+                op.reset_reapply_type = 42;
+            }
+            let started = start_batch_request_to_edge(request).expect("batch starts");
+            let BatchOperationParams::Reset {
+                reapply_exclusions, ..
+            } = started.operation_params
+            else {
+                panic!("expected reset");
+            };
+            assert_eq!(
+                reapply_exclusions.unwrap_err(),
+                "unknown reset reapply type: 42"
+            );
+        }
     }
 
     // Feature: edge-batch-operations-transport, Property 3: Proto translation round-trip for batch types

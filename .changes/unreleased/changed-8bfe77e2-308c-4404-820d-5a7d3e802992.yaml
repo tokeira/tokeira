@@ -1,0 +1,5 @@
+kind: changed
+body: Tokeira returns UNIMPLEMENTED for time-skipping requests, including empty configs, and rejects partial updates to the config as Temporal v1.32.0 does by default.
+time: 2026-12-12T19:50:44+00:00
+custom:
+    Slice: 8bfe77e2-308c-4404-820d-5a7d3e802992

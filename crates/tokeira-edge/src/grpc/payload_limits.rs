@@ -832,8 +832,8 @@ mod tests {
             .search_attribute_admission
             .expect("search attributes carried as sent");
         assert_eq!(
-            admission.later_refusal.as_deref(),
-            Some(BLOB_SIZE_EXCEEDS_LIMIT)
+            admission.later_refusal.unwrap().to_string(),
+            BLOB_SIZE_EXCEEDS_LIMIT
         );
         assert_eq!(
             crate::search_attribute_admission::validate(

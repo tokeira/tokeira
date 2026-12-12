@@ -593,8 +593,14 @@ fn insert_metadata_value(status: &mut Status, key: &'static str, value: &str) {
     }
 }
 
+/// Preserve the status of frontend checks even when translation delays a
+/// refusal until earlier checks have run.
 pub fn proto_conversion_status(err: ProtoConversionError) -> Status {
-    Status::invalid_argument(err.to_string())
+    match err {
+        ProtoConversionError::Unimplemented(message) => Status::unimplemented(message),
+        ProtoConversionError::Internal(message) => Status::internal(message),
+        other => Status::invalid_argument(other.to_string()),
+    }
 }
 
 #[cfg(test)]

@@ -575,13 +575,19 @@ async fn apply_operation(
             target,
             reason,
             post_reset_overrides,
-            reapply_exclude_signal,
-            reapply_exclude_update,
+            reapply_exclusions,
             identity: _,
         } => {
             let fork_event_id = service
                 .resolve_reset_target_batch_internal(ctx, workflow_ref, target)
                 .await?;
+            // The batcher resolves the target before the reset RPC checks
+            // the type. INTERNAL also keeps the frontend client's retry
+            // behavior (service/worker/batcher/activities.go:718-750,
+            // service/frontend/workflow_handler.go:2405-2414, common/util.go:338-364 @ v1.32.0).
+            let (reapply_exclude_signal, reapply_exclude_update) = reapply_exclusions
+                .as_ref()
+                .map_err(|message| EdgeError::Internal(message.clone()))?;
             // The batcher resets with an id derived from the job and the
             // listed execution, so a repeated reset of the same item
             // deduplicates against the first instead of resetting again
@@ -803,8 +809,7 @@ mod tests {
             target: BatchResetTarget::LastWorkflowTask,
             reason: "r".to_owned(),
             post_reset_overrides: Ok(Vec::new()),
-            reapply_exclude_signal: false,
-            reapply_exclude_update: false,
+            reapply_exclusions: Ok((false, false)),
         };
         let no_task = Err(EdgeError::BadRequest(NO_WORKFLOW_TASK_FOUND.to_owned()));
         assert_eq!(

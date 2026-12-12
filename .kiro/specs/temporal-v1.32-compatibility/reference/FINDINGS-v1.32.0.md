@@ -681,9 +681,12 @@ below. Each belongs to the delta spec named, which states and builds it.
 - **Worker-commands queues on polls.** A workflow or activity poll on a task
   queue of kind `TASK_QUEUE_KIND_WORKER_COMMANDS` is refused with
   `INVALID_ARGUMENT` "worker-commands partitions must have nexus task type,
-  got: <type>. base name: <name>" (`common/tqid/task_queue_id.go:186-194`;
-  `service/matching/matching_engine.go:701, 972, 2744 @ v1.32.0`). Tokeira
-  treats the queue as a normal one.
+  got: <type>. base name: <name>", and a workflow, activity or Nexus poll on a
+  non-root partition of one with "worker-commands partitions cannot have non-zero
+  partition ID. base name: <name>" (`common/tqid/task_queue_id.go:186-194`;
+  `service/matching/matching_engine.go:701, 972` (workflow and activity polls),
+  `:2744` (Nexus poll) `@ v1.32.0`). `v132-batch-operations-and-workers` owns all
+  three polls. Tokeira treats the queue as a normal one.
 
 **`v132-standalone-activities`**
 

@@ -1,5 +1,7 @@
 # Decision note — TemporalNamespaceDivision is a thin field-resolution shim (task 25.2)
 
+> On the public workflow and activity endpoints, `.kiro/specs/v132-visibility-query-converter/` supersedes items 1 and 3 of this note; they still hold for the embedder component query.
+
 **For:** task 25.2 (Req 13.2). **Status:** decided with the user/Kiro.
 
 ## Decision

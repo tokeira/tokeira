@@ -19,8 +19,9 @@ built with `--features conformance`.
       forms on describe and on history events.
     - _Requirements: 1.1, 1.2, 1.3, 1.4, 1.5, 3.1, 3.3_
   - [ ] 1.3 Partial override masks
-    - Add the prefix fault to `workflow_execution_options_change`, ahead of the
-      deprecated-pair check; the batch options path reuses it.
+    - Add the prefix fault to `workflow_execution_options_change`, after the
+      deprecated-pair check (`updateworkflowoptions/api.go:210-235 @ v1.32.0`); a batch
+      options update meets it per workflow, not at batch start.
     - _Requirements: 4.1, 4.2, 4.3_
   - [ ] 1.4 Successor inheritance
     - Continue-as-new, retry and cron inherit `Pinned` only; child inheritance adds
@@ -101,10 +102,11 @@ built with `--features conformance`.
     the design table.
     - _Requirements: 7.3_
 
-- [ ] 4. Compute status, kept answers, conformance setup and evidence
-  - [ ] 4.1 Compute status
-    - Stored field; check on store and every six hours; describe projection.
-    - _Requirements: 11.1, 11.2, 11.3_
+- [ ] 4. Compute status, kept answers, cross-deployment routing, conformance skips and evidence
+  - [ ] 4.1 Compute status stays unset
+    - Pin `compute_status` unset in a translate test; record the difference in the
+      Ledger notes, naming compute configuration as the only case where it shows.
+    - _Requirements: 11.1, 11.2_
   - [ ] 4.2 Property test: Property 8 — registry answers without per-version processes
     - Tag: `// Feature: v132-worker-deployments, Property 8: registry answers without per-version processes`
     - _Requirements: 10.1, 10.2, 10.3_
@@ -113,11 +115,20 @@ built with `--features conformance`.
       `DRAINING` status with the routing change; a test that the V1/V2 APIs keep their
       Stock_Rejection and `server_scaled_provider_cloud_run` stays `false`.
     - _Requirements: 9.2, 12.1, 12.3_
-  - [ ] 4.4 Conformance `SyncDeploymentUserData`
-    - Control-service RPC in the `conformance` build only; Harness_Shim adapter on the
-      fork forwards the fixture's call, and its `GetTaskQueueUserData` answer shows the
-      applied data on every partition.
+  - [ ] 4.4 Skip the two routing-revision tests by name; cover the child override on public paths
+    - Fork registry entries on the conformance branch, with the existing reason, for
+      `TestVersioning3FunctionalSuite/TestChildWorkflowExplicitAutoUpgradeOverrideTakesPrecedence`
+      and `TestVersioning3OneTimeOverrideFunctionalSuite/TestChildWorkflowExplicitOverrideRoutesToTargetAndClears`;
+      a Tokeira integration test that starts a child with an explicit override.
     - _Requirements: 13.1, 13.2_
+  - [ ] 4.4a Choose the current and ramping version across deployments
+    - `choose_current_and_ramping` in `deployment_registry.rs`, used by
+      `task_queue_versioning_view` and `workflow_task_routing_config`; cite
+      `worker_versioning.go:962-1066 @ v1.32.0`.
+    - _Requirements: 14.1, 14.2, 14.3, 14.5_
+  - [ ] 4.4b Property test: Property 10 — current and ramping version across deployments
+    - Tag: `// Feature: v132-worker-deployments, Property 10: current and ramping version across deployments`
+    - _Requirements: 14.1–14.3_
   - [ ] 4.5 Skip registry
     - Skip by name, with a cited reason, each test that injects the
       rolled-back-partition hook; keep `TestVersioningFunctionalSuite` skipped with the
@@ -138,8 +149,9 @@ built with `--features conformance`.
   "2.1": ["1.2"], "2.2": ["2.1"], "2.3": ["1.2"], "2.4": ["2.3"], "2.5": ["2.3"],
   "2.6": ["2.2"], "2.7": ["2.3"],
   "3.1": ["1.1"], "3.2": ["3.1"], "3.3": ["3.1"], "3.4": ["3.2"], "3.5": ["3.2"],
-  "4.1": [], "4.2": [], "4.3": [], "4.4": [], "4.5": ["4.4"],
-  "4.6": ["1.11", "2.7", "3.5", "4.1", "4.2", "4.3", "4.5"]
+  "4.1": [], "4.2": [], "4.3": [], "4.4": ["3.2"], "4.4a": [], "4.4b": ["4.4a"],
+  "4.5": ["4.4"],
+  "4.6": ["1.11", "2.7", "3.5", "4.1", "4.2", "4.3", "4.4b", "4.5"]
 }
 ```
 
@@ -148,6 +160,5 @@ built with `--features conformance`.
 - The kernel changes in groups 1 to 3 only as the design states: two override forms,
   one optional field on the child command and event, two lineage revisions and one
   request field. No transition kind is added.
-- Stored data changes only as design § Data models states: appended override variants, one state-extension section, one history-batch envelope version, and one registry document layout for compute status. There is no DDL.
-- The fourth group's conformance RPC touches `tokeira-conformance-proto` and
-  `tokeira-conformance-control`, both conformance-only crates.
+- Stored data changes only as design § Data models states: appended override variants, one state-extension section, and the child override in the shared history-batch envelope version of the umbrella's § Stored history across the delta specs, written only for batches that need it. Whichever of this spec and `v132-gated-surfaces` lands first introduces that version and its frozen decoder; the other adds its field to it. There is no DDL and no registry layout change.
+- The release note states the runs a rollback can no longer read (design § Data models).

@@ -19,7 +19,7 @@ These are deliberate and are not to be "fixed" toward Temporal's structure.
 | Running a batch | A system workflow on `temporal-sys-per-ns-tq`; its type, reason, query and executions recorded in the memo; progress in activity heartbeats (`service/frontend/workflow_handler.go:5800-5927 @ v1.32.0`) | An edge task over the process-local `BatchOperationStore` entry (`crates/tokeira-runtime/src/batch.rs:181-198`); each item is a fenced transition on its target run | Describe and list read the same facts from the entry that `1.32.0` reads from the memo. History stays the authority for every target run (`AGENTS.md` §3): the batch entry is progress bookkeeping, and each item's effect commits through `commit_transition` on that run. |
 | Batch type | Persisted as a snake-case string and mapped back on read, with dual spellings for older servers (`workflow_handler.go:5972-6006, 7035-7068`) | The runtime's own `BatchOperationType` enum, mapped at the edge | The store is never persisted, so no older spelling can exist. |
 | Listing batches | A visibility query on `TemporalNamespaceDivision = 'TemporalBatcher'` | Iteration over the store, newest first | The page-size rule is the frontend's, applied before either source is read. |
-| Item retries | In-place loop with the batch rate limiter waited on each attempt (`activities.go:886-930`) | In-place loop inside `run_batch_operation_inner`, with the existing per-second pacing slept on each attempt | Counts depend only on the per-attempt outcome sequence. A `1.32.0` attempt also retries its own call; see § Differences from `1.32.0` that remain. |
+| Item retries | In-place loop with the batch rate limiter waited on each attempt (`activities.go:886-930`) | In-place loop inside `run_batch_operation_inner`, with the existing per-second pacing slept on each attempt | Counts depend only on the per-attempt outcome sequence. A `1.32.0` attempt also retries its own call through its client; Tokeira retries the edge call inside the attempt with the same timings (§ Batch operations, Retry inside an attempt). |
 | Worker registry | In-memory buckets on the matching node that owns the namespace (`service/matching/workers/registry_impl.go`) | The process-local `HeartbeatStore` (`crates/tokeira-runtime/src/heartbeat.rs`) | Both are volatile and TTL-evicted; the read rules are the same. |
 | Task-queue statistics | One task tracker per physical partition queue, merged across partitions (`physical_task_queue_manager.go:677-703`; `common/taskqueue/stats.go`) | One tracker per broker queue key; Tokeira has no partitions | Summing per-partition counts over one window gives the queue total, which is what one tracker counts. |
 | Partition names | `tqid.PartitionFromProto` parses `/_sys/<base>/<n>` into a partition | Parsed only to apply the root-partition refusal | Tokeira has one queue per name; only the refusal is observable. |
@@ -126,6 +126,44 @@ job's is not. The loop keeps that ID; it must not mint one per attempt.
 `ITEM_RETRY_LIMIT = 50` carries a comment citing `service/worker/batcher/workflow.go:24,
 339-342 @ v1.32.0`, and explains that a public start never overrides it, so it is a
 ground-truth constant, not configuration.
+
+**Retry inside an attempt.** `1.32.0` makes each attempt through a client that retries
+the call itself, so one attempt can outlast a short refusal. Tokeira calls the edge in
+process, with no client in between, so `apply_operation` is wrapped in one small
+function, `call_with_client_retry(op, deadline, call)`, that reproduces those timings
+with fixed constants:
+
+- **Attempt bound.** `ITEM_ATTEMPT_TIMEOUT = 30 s`, citing `defaultTaskTimeout`
+  (`service/worker/batcher/activities.go:45, 564-575, 634 @ v1.32.0`). The pacing wait
+  runs inside it, as `1.32.0`'s limiter wait runs inside the bounded context.
+- **Terminate and cancel** (the Go SDK client, `activities.go:682, 687 @ v1.32.0`):
+  wait 200 ms, then double, each wait capped at one tenth of the time left before the
+  deadline (and never under 200 ms), until the deadline
+  (`go.temporal.io/sdk@v1.44.0/internal/internal_retry.go:12-41`;
+  `internal/internal_utils.go:101-103`; `internal/common/retry/interceptor.go:114-145`).
+- **Every other operation** (the frontend client, `common/resource/fx.go:292-299
+  @ v1.32.0`): one retry after 200 ms (`common/util.go:42-43, 169-172 @ v1.32.0`).
+
+Only the load refusals of Requirement 5.4 are retried this way; any other answer ends the
+call at once. The SDK adds up to 20% random jitter to each wait
+(`interceptor.go:32 @ sdk v1.44.0`); Tokeira leaves it out, so tests stay deterministic.
+Jitter only spreads retries in time and changes no outcome. The waits read the batch
+engine's existing clock; the function holds no state between items. Every constant
+carries its citation and says it is ground truth, not configuration.
+
+**Terminate reason.** `apply_operation`'s terminate arm passes the batch entry's
+`reason` (already kept, `crates/tokeira-runtime/src/batch.rs:181-198`) in place of the
+fixed "batch terminate" text (`crates/tokeira-edge/src/workflow_service.rs:3841`), as
+`activities.go:682 @ v1.32.0` passes `batchOperation.Request.Reason`.
+
+**Options batches the merge refuses.** The start no longer runs the options merge:
+`translate/batch.rs:184-186` stops refusing a batch whose `merge_fault` is set. The batch
+starts, each item calls the edge's single-workflow options update, and the merge refuses
+it there with `INVALID_ARGUMENT` and the merge's own text. `classify` treats that answer as
+retryable (it is neither the pinned-version text nor a non-retryable application error,
+`activities.go:848-860, 924-930 @ v1.32.0`), so each item spends 51 attempts and counts
+as one failure. The client retry above does not apply: `INVALID_ARGUMENT` is not a load
+refusal.
 
 ### Worker registry (Requirements 6–9)
 
@@ -265,7 +303,18 @@ after cancellation are not counted; `complete + failure <= total` and equals `to
 without cancellation; every attempt for one item carries the same request ID, and no
 two jobs share one.
 
-**Validates: Requirements 5.1–5.6, 5.8**
+**Validates: Requirements 5.1–5.6, 5.8, 16.3**
+
+### Property 5a: Retries inside an attempt follow the client timings
+
+*For any* operation kind, attempt start, scripted sequence of call outcomes (load refusal,
+other error, success) and pacing wait, the calls `call_with_client_retry` makes and the
+waits between them equal the reference: for terminate and cancel, waits of 200 ms
+doubling, each capped at one tenth of the time left and at least 200 ms, and no call after
+the 30-second deadline; for any other operation, at most two calls 200 ms apart; any
+answer other than a load refusal ends the attempt at once.
+
+**Validates: Requirements 5.9**
 
 ### Property 6: System workers are excluded consistently
 
@@ -315,10 +364,11 @@ flag equals the OR; absorbing unversioned statistics into a version obeys the sa
 returns the root-partition text and every other name does not; a workflow or activity
 poll, or a workflow, activity or unspecified-type describe, of kind `WORKER_COMMANDS`
 returns the non-zero-partition text for a partition `n > 0` and otherwise the
-worker-commands text naming its Go short task type and base name, and every other kind
-does not.
+worker-commands text naming its Go short task type and base name; a Nexus poll of kind
+`WORKER_COMMANDS` returns the non-zero-partition text for `n > 0` and is admitted on the
+root partition; and every other kind does not.
 
-**Validates: Requirements 12.1, 12.2, 14.1, 14.2, 14.3, 14.4**
+**Validates: Requirements 12.1, 12.2, 14.1–14.5**
 
 ## Error Handling
 
@@ -331,7 +381,7 @@ does not.
 | Bad visibility query | `INVALID_ARGUMENT` | `invalid visibility query: <error>` |
 | Malformed worker query | `INVALID_ARGUMENT` | `malformed query: <reason>` |
 | Stats on a non-root partition | `INVALID_ARGUMENT` | `DescribeTaskQueue stats are only supported for the root partition` |
-| Workflow/activity poll or describe on a worker-commands partition `n > 0` | `INVALID_ARGUMENT` | `worker-commands partitions cannot have non-zero partition ID. base name: <base>` |
+| Workflow, activity or Nexus poll, or describe, on a worker-commands partition `n > 0` | `INVALID_ARGUMENT` | `worker-commands partitions cannot have non-zero partition ID. base name: <base>` |
 | Workflow/activity poll or describe on a worker-commands queue | `INVALID_ARGUMENT` | `worker-commands partitions must have nexus task type, got: <Workflow\|Activity>. base name: <name>` |
 | Malformed `target_executions` type | `INVALID_ARGUMENT` | uses Go short names: `... has type Activity, but operation <go type> requires Workflow` |
 | Unsupported worker-query form | `INVALID_ARGUMENT` | `operation is not supported: <reason>` |
@@ -344,18 +394,6 @@ does not.
   sets `rate_limiting_active`. Tokeira adopts no dynamic-config rate limits and has no
   such ceiling; it refuses work only on load signals. A queue dispatching faster than
   that ceiling with no user limit reports `true` on `1.32.0` and `false` on Tokeira.
-- **Transport retries inside one attempt.** Each `1.32.0` item attempt is itself a
-  retried call. Terminate and cancel go through the Go SDK client, whose interceptor
-  retries `RESOURCE_EXHAUSTED`, `UNAVAILABLE`, `ABORTED` and `UNKNOWN` with backoff from
-  200 ms, doubling up to 10 s, for up to a minute
-  (`service/worker/batcher/activities.go:682, 687 @ v1.32.0`;
-  `go.temporal.io/sdk@v1.44.0/internal/common/retry/interceptor.go:17-32, 106-108`;
-  `internal/internal_retry.go:13`). Signal, delete, reset and update-options go through
-  the frontend client, which retries transient errors once after 200 ms
-  (`common/resource/fx.go:292-299`; `common/util.go:42-43, 169-172 @ v1.32.0`). Every
-  attempt is bounded at 30 s (`activities.go:568-573`). Tokeira's attempt is one call, so
-  under a refusal that lasts longer than the paced attempts take, `1.32.0` completes an
-  item that Tokeira counts as failed.
 - **Batch durability.** A `1.32.0` batch is a workflow and survives a restart; a Tokeira
   batch entry lives in the process. This spec does not change that; it is recorded for
   the batch transport spec's owner.

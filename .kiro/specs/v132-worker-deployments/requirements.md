@@ -40,13 +40,14 @@ under its name (§ "Request-check differences for the delta specs").
   implement the override transport and the per-run versioning state. This spec adds
   the one-time override and the child override to both.
 - `.kiro/specs/worker-compute-controller/` implements compute configuration; this spec
-  adds the compute status it reports (Requirement 11).
+  records that a version's compute status stays unset (Requirement 11).
 - `.kiro/specs/v132-lifecycle-fidelity/` owns `UpdateWorkflowExecutionOptionsResponse.update_time`
   and the reset paths; this spec supplies only the override rules those paths apply.
 - `.kiro/specs/v132-gated-surfaces/` owns `time_skipping_config` on the same options
   update, including its own "doesn't support partial update" refusal.
 - `.kiro/specs/conformance-config-override/` owns the fork's dynamic-config bridge;
-  this spec adds one conformance-only setup call beside it (Requirement 13).
+  this spec adds nothing to it. The two corpus tests that install internal routing
+  revisions are skipped by name (Requirement 13).
 
 ## Glossary
 
@@ -98,7 +99,11 @@ under its name (§ "Request-check differences for the delta specs").
   a task started without one never clears or re-raises a notification.
 - The options update refuses partial override masks; an Unrecognised_Pinned_Override
   stores a pinned behavior with no Override_Target; the worker-poll text is
-  `1.32.0`'s; a version summary reports its compute status.
+  `1.32.0`'s; a version summary leaves its compute status unset, a difference visible
+  only when compute configuration is in use.
+- A task queue that belongs to versions of several deployments takes its current and
+  ramping versions as `1.32.0` chooses them: the latest-changed one that includes the
+  task queue.
 - The demotion signal, list deduplication, deletion of a missing version, the V1/V2
   posture and the `server_scaled_provider_cloud_run` capability answer as `1.32.0`
   answers, each with a test that pins it.
@@ -284,8 +289,10 @@ refused, so that nobody believes a nested field was updated on its own.
    answers "error applying update_options: versioning_override fields must be updated
    together", and this fault is reported before the partial-update fault of 4.1
    (`api.go:210-235 @ v1.32.0`).
-3. THE refusal SHALL apply to a batch options update, which merges with the same
-   function.
+3. THE refusal SHALL apply to each workflow of a batch options update, which merges
+   with the same function per workflow: the batch starts and each workflow's update
+   fails, as `v132-batch-operations-and-workers` Requirement 16 states
+   (`service/worker/batcher/activities.go:780-791 @ v1.32.0`).
 
 ### Requirement 5: Explicit child versioning override
 
@@ -434,23 +441,30 @@ absence in Tokeira is known to be correct rather than overlooked.
 
 ### Requirement 11: Version compute status
 
-**User Story:** As an operator using compute configuration, I want each version's
-summary to show whether its provider was last reachable, so that I can see a broken
-provider before work stalls.
+**User Story:** As an operator using compute configuration, I want to know what a
+version summary's compute status means in Tokeira, so that I do not read an unset field
+as a healthy provider.
 
 #### Acceptance Criteria
 
-1. WHEN a version has a compute configuration and its provider has been checked, THE
-   `WorkerDeploymentVersionSummary.compute_status.provider_validation` SHALL carry the
-   check time in `last_check_time` and an empty `error_message` on success or the
-   refusal's message on a provider refusal (`compute_util.go:110-123`;
-   `version_workflow.go:231-243 @ v1.32.0`).
-2. THE check SHALL run when a compute configuration is stored and then every six
-   hours, and a transient failure SHALL leave the last status unchanged
-   (`go.temporal.io/auto-scaled-workers@v0.2.0-1.32.0.158.0`,
-   `wci/workflow/workflow.go:32, 224-242, 524-558`).
-3. WHEN a version has no compute configuration or no check has finished, THE field
-   SHALL be unset.
+1. `WorkerDeploymentVersionSummary.compute_status` SHALL stay unset for every version
+   (`crates/tokeira-edge/src/grpc/translate.rs:3327`).
+2. THIS SHALL be recorded as a difference that remains. `1.32.0` fills
+   `compute_status.provider_validation` with the last provider check's time and its
+   error message, a check its worker-controller workflow runs when a compute
+   configuration is stored and then every six hours (`compute_util.go:110-123`;
+   `version_workflow.go:231-243 @ v1.32.0`;
+   `go.temporal.io/auto-scaled-workers@v0.2.0-1.32.0.158.0`,
+   `wci/workflow/workflow.go:32, 224-242, 524-558`). Tokeira has no provider check:
+   `ValidateWorkerDeploymentVersionComputeConfig` checks the configuration's shape only
+   (`crates/tokeira-runtime/src/deployment_registry.rs:1740-1751`). The difference is
+   visible only for a version that has a compute configuration; without one, `1.32.0`
+   leaves the field unset too. No corpus assertion reads it.
+3. A later amendment that adds the provider check SHALL keep the status on the
+   worker-compute controller's own per-version record
+   (`crates/tokeira-storage/src/worker_compute.rs:63`, which already carries a
+   `format_version` and `last_failure_category`), not on the deployment registry
+   document, so it needs no new registry layout.
 
 ### Requirement 12: Final-release posture of Worker Versioning V1/V2
 
@@ -468,25 +482,58 @@ unchanged, so that the campaign does not reverse a decision `1.32.0` kept.
 
 ### Requirement 13: Conformance setup and evidence
 
-**User Story:** As a maintainer, I want the versioning suites to run their own setup,
-so that the one-time override and child override are measured rather than skipped.
+**User Story:** As a maintainer, I want every versioning leaf either run on public paths
+or skipped by name with its reason, so that the suites measure what Tokeira serves.
 
 #### Acceptance Criteria
 
-1. THE conformance control service SHALL accept a conformance-only
-   `SyncDeploymentUserData` call carrying the fields the corpus fixture sends
-   (namespace, task queue, task queue types, deployment name, routing config, upserted
-   version statuses, forgotten versions) and SHALL apply it to the deployment
-   registry, only in a `--features conformance` build
-   (`tests/versioning_test_env.go:585-612 @ v1.32.0`).
-2. THE Harness_Shim's matching-client adapter SHALL forward the fixture's call to it,
-   and the adapter's existing `GetTaskQueueUserData` answer SHALL show the applied
-   routing config and version statuses on every partition, because the fixture waits
-   on that answer before it continues
-   (`tests/versioning_test_env.go:544-563, 1127-1170 @ v1.32.0`).
+1. `TestVersioning3FunctionalSuite/TestChildWorkflowExplicitAutoUpgradeOverrideTakesPrecedence`
+   and `TestVersioning3OneTimeOverrideFunctionalSuite/TestChildWorkflowExplicitOverrideRoutesToTargetAndClears`
+   SHALL be skipped by name in the fork's registry with the existing reason: they
+   install internal task-queue routing revisions through
+   `SyncDeploymentUserData`/`GetTaskQueueUserData`, which have no public API
+   equivalent (`tests/versioning_test_env.go:544-612`; `tests/versioning_3_test.go
+   @ v1.32.0`). No conformance RPC is added for them.
+2. THE explicit child override those two tests reach SHALL be covered by Property 7 and
+   by a Tokeira integration test that starts a child with an explicit override through
+   public paths. The other eleven leaves of the one-time override suite SHALL run on
+   public paths.
 3. Tests that need a routing view no public path can produce, such as a rolled-back
    partition, SHALL be skipped by name with a cited reason.
 4. WHEN this spec lands, `TestDeploymentVersionSuite`, `TestVersioning3FunctionalSuite`,
    `TestVersioning3OneTimeOverrideFunctionalSuite` and `TestWorkerDeploymentSuite`
    SHALL each run clean or classified three times on Conformance_Branch, and their
    Ledger rows SHALL record pass, fail and classified-skip counts.
+
+### Requirement 14: Current and ramping version across deployments
+
+**User Story:** As an operator who moves a task queue between deployments, I want the
+task queue to follow the version `1.32.0` would pick, so that routing does not depend on
+deployment names.
+
+#### Acceptance Criteria
+
+1. WHEN versions of more than one deployment serve a task queue, THE current version
+   the task queue routes to and reports SHALL be the current version of the deployment
+   whose current version serves the task queue and whose `current_version_changed_time`
+   is latest. WHEN no deployment's current version serves the task queue, THE task
+   queue's current version SHALL be unversioned
+   (`common/worker_versioning/worker_versioning.go:962-1066 @ v1.32.0`).
+2. THE ramping version SHALL be chosen the same way, independently, by
+   `ramping_version_changed_time`: the latest-changed ramping version that serves the
+   task queue; otherwise the latest-changed deployment with no ramping version, whose
+   ramp (to unversioned, or none) and percentage apply
+   (`worker_versioning.go:1023-1048 @ v1.32.0`).
+3. A deployment whose current or ramping version does not serve the task queue SHALL
+   not take part in that choice, however recently it changed.
+4. `1.32.0` changed this from `1.31.0`, where map order could let an unversioned
+   routing config win over a versioned one that changed earlier (commit `440142497`,
+   "Worker-Versioning: Bug fix … for fetching the right current/ramping version", in
+   `v1.31.0..v1.32.0`).
+5. Today Tokeira resolves against the lexicographically first deployment that has any
+   version polling the task queue
+   (`crates/tokeira-runtime/src/deployment_registry.rs:859-935`, and the same order in
+   `workflow_task_routing_config` at `:943`), which differs whenever two deployments
+   serve one task queue. Example: deployment `a` has current version `a.v1` set at
+   10:00 and deployment `b` has current version `b.v1` set at 11:00, and both versions
+   serve queue `q`. `1.32.0` routes `q` to `b.v1`; Tokeira today routes it to `a.v1`.

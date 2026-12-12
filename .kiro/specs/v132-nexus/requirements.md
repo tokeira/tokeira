@@ -128,6 +128,14 @@ In scope:
   time and on the Nexus HTTP surface.
 - Standalone Nexus operation RPCs as their Stock_Rejection, the
   `standalone_nexus_operation` capability, and the `state_size_bytes` fields.
+- Standalone `user_metadata` checks, behind the Stock_Rejection. A standalone start's
+  `user_metadata` is checked only after the Standalone_Gate, which refuses first
+  (`chasm/lib/nexusoperation/frontend.go:62-68 @ v1.32.0`), so Tokeira's answer to a
+  standalone start with any `user_metadata` is the refusal of Requirement 7.
+- `callback.maxPerExecution` as the start cap. `history.enableCHASMCallbacks` is on by
+  default at `1.32.0` (`common/dynamicconfig/constants.go:3211-3216 @ v1.32.0`; it was
+  `false` at `1.31.0`), so a start's callbacks are created by the CHASM callback
+  component and capped by `callback.maxPerExecution` (Requirement 2).
 - The `nexus_request_errors` counter, the label set of `nexus_requests` on a missing
   namespace, and the caller-side operation metrics the corpus reads.
 - Update completion callbacks attached to an update the run already knows, with
@@ -151,9 +159,7 @@ Out of scope, each with the answer Tokeira still returns:
   `1.32.0` as in `1.31.0` (`common/dynamicconfig/constants.go:144-146 @ v1.32.0`); no
   change.
 - **Payload encodings, payload metadata and Nexus headers** belong to the concurrent
-  payload change. A standalone start's `user_metadata` checks are behind the
-  Standalone_Gate, which refuses first (`chasm/lib/nexusoperation/frontend.go:62-68
-  @ v1.32.0`), so no metadata check is reachable through this spec's surface.
+  payload change.
 - **Temporal's internal representations.** Tests that inspect Temporal's completion
   token, its HSM and CHASM trees, its persistence tables or its MatchingService are
   Registry_Skips (Requirement 10).

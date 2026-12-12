@@ -240,7 +240,7 @@ The four deprecated RPCs `PauseActivity`, `UnpauseActivity`, `ResetActivity`,
 | `NamespaceInfo.Capabilities.standalone_activity_batch_operations` (16) | `frontend.enableBatchOperationsForStandaloneActivities` default `false` | advertise `false` | D1 |
 | `NamespaceInfo.Capabilities.standalone_activity_operator_commands` (17) | `history.enableStandaloneActivityOperatorCommands` default `false` | advertise `false` | D1 |
 | `GetSystemInfoResponse.Capabilities.server_scaled_provider_cloud_run` (13) | Cloud Run compute provider validation | advertise `false` | D4 |
-| namespace limit `workflow_task_completion_size_limit_error` (3) | populated with the pagination buffer limit | emit protobuf default | D7 |
+| namespace limit `workflow_task_completion_size_limit_error` (3) | `41943040`, the `history.workflowTaskCompletionBufferSizeLimit` default, advertised whether or not pagination is on (`service/frontend/namespace_handler.go:921`; `common/dynamicconfig/constants.go:1821-1826 @ v1.32.0`) | emit protobuf default until `v132-gated-surfaces` lands | D7 |
 
 ### Breaking wire shapes at Target_API
 
@@ -248,10 +248,10 @@ The four deprecated RPCs `PauseActivity`, `UnpauseActivity`, `ResetActivity`,
 |---|---|---|---|
 | `TimeSkippingConfig` | Moved `temporal.api.workflow.v1` → `temporal.api.common.v1`; fields `max_skipped_duration`, `max_elapsed_duration`, `max_target_time` removed; `fast_forward_config` (2) and `max_session_skip_count` (4) added; `disable_propagation` moved from tag 2 to 3; new `TimeSkippingStatePropagation`, `TimeSkippingInfo`, `TimeSkippingFastForwardInfo`, `enums/v1/time_skipping.proto` | Compile against the new path; keep today's `INVALID_ARGUMENT` rejection of behavioural requests, mapping the removed bound to present `fast_forward_config` or nonzero `max_session_skip_count`; preserve execution-options mask validation. D7 owns the target stock rejection | D7 |
 | `BatchOperationType` | Values 1–6 deprecated; 13–18 `*_WORKFLOW` added; 10–12 `*_ACTIVITY` added | Generated enum gains the values; the edge keeps emitting what it emits today | D2 |
-| `StartBatchOperationRequest.executions` (5) | Deprecated for `target_executions` (22) of `common.Execution` (`ExecutionType`, `business_id`, `run_id`) | Ignore the new request field until D2 | D2 |
+| `StartBatchOperationRequest.executions` (5) | Deprecated for `target_executions` (22) of `common.Execution` (`ExecutionType`, `business_id`, `run_id`) | Refused as missing a selector until `v132-batch-operations-and-workers` lands | D2 |
 | `poller_group_infos` (four messages) | Deprecated for `PollerGroupsInfo { version, poller_groups }` | Emit protobuf default for the new field; deprecated field unchanged | D2 |
 | `WorkerHeartbeat.environment` (25) | New `EnvironmentInfo` with runtime, hosting, platform enums | Preserved inside the lossless heartbeat image (existing design) | D2 |
-| `Command.event_group_markers` (302), `HistoryEvent.event_group_markers` (304) | New repeated `sdk.v1.EventGroupMarker` | Dropped at the edge; documented in `UNSUPPORTED_FIELDS.md` | D7 |
+| `Command.event_group_markers` (302), `HistoryEvent.event_group_markers` (304) | New repeated `sdk.v1.EventGroupMarker` | Stored and served: v1.32.0 copies a command's markers onto its event with no gate (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:385-387`; `components/nexusoperations/workflow/commands.go:237, 307 @ v1.32.0`); stored under the design's § Stored history across the delta specs | D7 |
 
 ## Requirements
 
@@ -472,14 +472,17 @@ cluster and nothing lands as an unreviewed side effect of the campaign.
    - `v132-batch-operations-and-workers` (D2) — `BatchOperationType` migration;
      `target_executions`; `ListWorkers` system-worker exclusion; `CountWorkers`;
      `PollerGroupsInfo`; `TaskQueueStats.rate_limiting_active`; `EnvironmentInfo`;
-     poller auto-enroll capability.
+     poller auto-enroll capability; the worker-commands partition and task-type checks
+     on workflow, activity and Nexus polls.
    - `v132-visibility-query-converter` (D3) — unified query converter semantics.
    - `v132-worker-deployments` (D4) — one-time override; child versioning override;
      reactivation signals stock-on; demotion signal; dedup, delete-missing, trampolining
      fixes; error-text change; V1/V2 final-release posture verified unchanged.
    - `v132-nexus` (D5) — callback routing by URL scheme; `callback.allowedAddresses`;
      standalone Nexus operations as Stock_Rejection; SignalWithStart system endpoint;
-     endpoint-not-found; metadata validation; `state_size_bytes`.
+     endpoint-not-found; standalone `user_metadata` checks (behind the Stock_Rejection);
+     `callback.maxPerExecution` as the start cap (`history.enableCHASMCallbacks`
+     stock-on); `state_size_bytes`.
    - `v132-lifecycle-fidelity` (D6) — start-child conflict policy; reuse-policy
      migration; pause bypass fix; `StartedClock` on retry; eager activity execution
      stock-on; error-message truncation; `first_execution_run_id`; response `link`s;
@@ -577,8 +580,10 @@ stays true across the bump.
 - Decisions taken by the integration seat on 2026-09-14: target the GA tag, not
   upstream `main`; split the pins and add the Target_Pin; Empty_Configuration follows
   the `1.32.0` stock defaults; one umbrella plus seven delta specs; Codex implements
-  slices, Claude orchestrates; the in-flight time-skipping session is paused until
-  Requirement 1 lands and then rebased onto the `common.v1` shape as D7's implementation.
+  slices, Claude orchestrates. A paused in-flight time-skipping session is not
+  `v132-gated-surfaces`' implementation: time skipping is off by default at `1.32.0`,
+  so under this spec's out-of-scope rule `v132-gated-surfaces` builds only its
+  Stock_Rejection.
 - The Reference_Fork was synced on 2026-09-14 (tags `v1.31.1`, `v1.31.2`, `v1.32.0`;
   `upstream` remote added).
 - The `api-go` sibling checkout is not used: the Proto_Sync_Tool exports from

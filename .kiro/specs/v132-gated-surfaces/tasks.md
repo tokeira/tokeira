@@ -74,9 +74,10 @@ has a required property-based test task. Corpus checkpoints run the named suites
     - Tag: `// Feature: v132-gated-surfaces, Property 4: paginated completions leave the run unchanged`
     - _Requirements: 6.1–6.5_
   - [ ] 2.4 Completion size limit
-    - Add `WORKFLOW_TASK_COMPLETION_SIZE_LIMIT_ERROR` with its citation, emit it, and
-      pin all three values in `capability_policy.rs`.
-    - _Requirements: 7.1, 7.2, 7.3_
+    - Add `WORKFLOW_TASK_COMPLETION_SIZE_LIMIT_ERROR` with its citation and emit it;
+      emit the kernel's blob and memo limits, `poller_autoscaling = true` and
+      `supports_schedules = true`; pin every value in `capability_policy.rs`.
+    - _Requirements: 7.1–7.6_
   - [ ] 2.5 Worker config stock texts
     - Replace the two deferred stubs with the stock refusals. Move their matrix
       entries to this spec.
@@ -87,7 +88,7 @@ has a required property-based test task. Corpus checkpoints run the named suites
       and owner. Remove the four rows from `UNSUPPORTED_FIELDS.md` and add the
       external-storage sentence, restate the two `time_skipping_config` rows, and record
       the old-layout `TimeSkippingConfig` and options-batch differences.
-    - _Requirements: 11.3, 11.4, 12.1, 12.2_
+    - _Requirements: 11.3, 11.4, 12.1_
   - [ ] 2.7 Checkpoint: bar green; `TestWorkflowCompletionPaginationTestSuite/TestPaginationDisabledRejected`
     passes; the pagination and worker-command Registry_Skips are recorded; three clean
     runs each of `TestWorkflowCompletionPaginationTestSuite`, `TestWorkerCommandsTaskSuite`
@@ -95,40 +96,47 @@ has a required property-based test task. Corpus checkpoints run the named suites
     - _Requirements: 11.1, 11.2, 11.5_
 
 - [ ] 3. Group C — event-group markers and the external-storage cause
-  - [ ] 3.1 Kernel marker type and envelope field
-    - `EventGroupMarker`, `HistoryEvent.event_group_markers` (appended last) and
-      `WorkflowTaskCompletedRequest.event_group_markers`. Every `HistoryEvent`
+  - [ ] 3.1 Kernel marker type and envelope fields
+    - `EventGroupMarker`, `HistoryEvent.event_group_markers` and
+      `HistoryEvent.user_metadata` (appended last), and
+      `WorkflowTaskCompletedRequest.command_annotations`. Every `HistoryEvent`
       literal in the workspace gains the field.
-    - _Requirements: 9.4, 9.6_
-  - [ ] 3.2 History-batch envelope version
-    - In `crates/tokeira-storage/src/codec.rs`, move `HISTORY_BATCH_ENVELOPE_VERSION`
-      to a new magic. Decode `"TKH2"` and `"TKHB"` through a private mirror of the old
-      event layout and set empty markers; update the module docs' frozen-layout
-      statement. Read `crates/tokeira-storage/AGENTS.md` first.
+    - _Requirements: 9.4, 9.6, 9.7_
+  - [ ] 3.2 History-batch envelope version, written only when needed
+    - Follow the umbrella's § Stored history across the delta specs. If
+      `v132-worker-deployments` has not yet introduced the shared new version, introduce
+      it here: a new magic, a frozen decoder for today's layout (`"TKH2"` and `"TKHB"`)
+      that sets empty markers and no metadata, and frozen-bytes fixtures. If it has, add
+      these two fields to that same version. Write the new version only for a batch
+      with a marker or command metadata, in `encode_history_events` and in
+      `reset_history_batches`' size arithmetic; update the module docs' frozen-layout
+      statement; fix the raw `Vec<HistoryEvent>` fixtures at `codec.rs:307`.
+    - Release note: the runs a rollback can no longer read (design § Data Models).
     - _Requirements: 9.6_
   - [ ] 3.3 Kernel attaches markers to the recording event
-    - For the sixteen marker-bearing command kinds, put the command's markers on the
-      first event it records; ignore them for every other kind.
-    - _Requirements: 9.1, 9.2, 9.3_
+    - For the sixteen marker-bearing command kinds, put the command's markers and
+      `user_metadata` on the first event it records; ignore them for every other kind.
+    - _Requirements: 9.1, 9.2, 9.3, 9.7_
   - [ ] 3.4 Edge in and out
-    - The command translator collects markers per command index; the history
-      serializer writes them for every event.
+    - The command translator collects markers and `user_metadata` per command index;
+      the history serializer writes them for every event.
     - _Requirements: 9.4, 9.5_
   - [ ] 3.5 Property test: Property 5 — markers land on the recording event, unchanged
     - Tag: `// Feature: v132-gated-surfaces, Property 5: markers land on the recording event, unchanged`
     - _Requirements: 9.1–9.6_
-  - [ ] 3.6 Property test: Property 6 — batches under the previous envelope still read
-    - Generated batches encoded under the previous envelope and under the new one.
-    - Tag: `// Feature: v132-gated-surfaces, Property 6: batches under the previous envelope still read`
+  - [ ] 3.6 Property test: Property 6 — each batch is written in the oldest layout that holds it, and every layout reads
+    - Generated batches with and without markers or metadata, plus the frozen fixtures.
+    - Tag: `// Feature: v132-gated-surfaces, Property 6: each batch is written in the oldest layout that holds it, and every layout reads`
     - _Requirements: 9.6_
-  - [ ] 3.7 External-storage cause
-    - `WorkflowTaskFailedCause::ExternalStorageFailure`, appended as the last
-      variant, mapped in and out.
-    - _Requirements: 10.1, 10.2, 10.3_
+  - [ ] 3.7 Reported causes recorded verbatim
+    - `WorkflowTaskFailedCause::Reported(i32)`, appended as the last variant; every
+      cause number without a named variant maps to it and back; cause 36 keeps
+      terminating the run.
+    - _Requirements: 10.1, 10.2, 10.2a, 10.3_
   - [ ] 3.8 gRPC round trip
     - A start-timer command with a label marker reads back from
-      `GetWorkflowExecutionHistory`; a workflow task failed with cause 38 reads back
-      as 38.
+      `GetWorkflowExecutionHistory`, with its command's `user_metadata`; workflow tasks
+      failed with causes 38 and 7 read back as 38 and 7.
     - _Requirements: 9.5, 10.2_
   - [ ] 3.9 Checkpoint: bar green; three clean runs each of `TestTimeSkippingTestSuite`,
     `TestTimeSkippingFastForwardFunctionalSuite`, `TestTimeSkippingPropagationTestSuite`,

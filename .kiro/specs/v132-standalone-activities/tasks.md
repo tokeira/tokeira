@@ -11,8 +11,8 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
     - `CompatibilityConfig` default and serde default, `ActivityConfig::default`; doc
       comments cite `chasm/lib/activity/config.go:11-15 @ v1.32.0`; update the
       edge module docs that describe the switch as off by default; Denominator row for
-      `activity.enableStandalone`; the `activity-executions` Feature_Matrix entry and
-      disabled reason, `config.example.toml` and the behavioural ledger rows; the
+      `activity.enableStandalone`; the `activity-executions` Feature_Matrix entry moves
+      from `Experimental` to `Implemented`, with its disabled reason, `config.example.toml` and the behavioural ledger rows; the
       start handler's bridge-absent `UNIMPLEMENTED` text stops naming the absorbed spec
       (`crates/tokeira-edge/src/grpc/workflow_service.rs:3789-3791`).
     - _Requirements: 1.1, 1.2, 1.4, 1.5, 1.6, 2.1_

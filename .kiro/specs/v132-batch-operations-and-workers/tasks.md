@@ -18,7 +18,7 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
   - [ ] 1.3 Accept `target_executions` and validate in the `1.32.0` order
     - One ordered validator in `translate/batch.rs`; bare `1.32.0` texts; Go type-name
       table for the target-type text; query syntax check through the existing visibility
-      parser; both execution selectors land in `executions: Option<Vec<WorkflowExecutionRef>>`.
+      check that is syntax only (it resolves no search attribute); both execution selectors land in `executions: Option<Vec<WorkflowExecutionRef>>`.
     - Order the edge handler so the batch-API gate and the activity-operation gate run
       first and the concurrent-batch limit last.
     - _Requirements: 2.1–2.8_
@@ -47,14 +47,32 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       NOT_FOUND counts as complete; reset with no workflow task is non-retryable; stop
       retrying on cancellation; every attempt keeps the job's request ID.
     - _Requirements: 5.1–5.8_
+  - [ ] 1.9a Retry a load refusal inside one attempt
+    - `call_with_client_retry` with `ITEM_ATTEMPT_TIMEOUT = 30 s` and the two client
+      timings (terminate and cancel: 200 ms doubling, capped at a tenth of the time
+      left, until the deadline; others: one retry after 200 ms); each constant cites
+      its v1.32.0 source and says it is not configuration; no jitter.
+    - _Requirements: 5.9_
+  - [ ] 1.9b Property test: Property 5a — retries inside an attempt follow the client timings
+    - Scripted call outcomes on a test clock.
+    - Tag: `// Feature: v132-batch-operations-and-workers, Property 5a: retries inside an attempt follow the client timings`
+    - _Requirements: 5.9_
+  - [ ] 1.9c Send the batch's reason on terminate; start options batches the merge refuses
+    - The terminate arm passes the entry's `reason`; remove the start-time `merge_fault`
+      refusal in `translate/batch.rs`, so the item's own options update refuses; update
+      the `v132-gated-surfaces` and `v132-worker-deployments` tests that expected a
+      start-time refusal.
+    - _Requirements: 16.1, 16.2, 16.3_
   - [ ] 1.10 Property test: Property 5 — item counts follow the attempt outcomes
     - Scripted `apply_operation` outcome sequences and cancellation points; the script
-      records each attempt's request ID.
+      records each attempt's request ID; include items whose every attempt answers the
+      options merge's `INVALID_ARGUMENT`.
     - Tag: `// Feature: v132-batch-operations-and-workers, Property 5: item counts follow the attempt outcomes`
-    - _Requirements: 5.1–5.6, 5.8_
+    - _Requirements: 5.1–5.6, 5.8, 16.3_
   - [ ] 1.11 Changelog fragment and transport-spec cross-reference
-    - One `fixed` fragment for the batch types, selector, echo, texts, paging and retries.
-    - _Requirements: 1.1, 2.1, 3.1, 4.1, 5.1_
+    - One `fixed` fragment for the batch types, selector, echo, texts, paging and retries;
+      one `fixed` fragment for the terminate reason and the options-batch start.
+    - _Requirements: 1.1, 2.1, 3.1, 4.1, 5.1, 5.9, 16.1, 16.2_
   - [ ] 1.12 Checkpoint: bar green; `TestWorkflowAPIBatchCancelClientTestSuite`,
     `TestWorkflowAPIBatchDeleteClientTestSuite`, `TestWorkflowAPIBatchResetClientTestSuite`,
     `TestWorkflowAPIBatchSignalClientTestSuite`, `TestWorkflowAPIBatchTerminateClientTestSuite`,
@@ -100,7 +118,7 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
 
 - [ ] 3. Task-queue statistics and poll refusals
   - [ ] 3.1 `TaskEventWindow`
-    - Pure ring of six 5-second buckets over 30 seconds; caller-supplied monotonic
+    - Pure ring of seven 5-second buckets over 30 seconds; caller-supplied monotonic
       instants; module docs citing `task_tracker.go` and `matching_engine.go:3820-3822`.
     - _Requirements: 11.1, 11.2, 11.7_
   - [ ] 3.2 Property test: Property 9 — window arithmetic
@@ -123,11 +141,11 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
   - [ ] 3.6 Root-partition refusal and worker-commands refusals
     - One function for the worker-commands branch (non-root partition first, then task
       type, Go short type names), called by the workflow and activity polls and by
-      `DescribeTaskQueue`.
-    - _Requirements: 12.1, 12.2, 14.1–14.4_
+      `DescribeTaskQueue`; the Nexus poll calls the partition check only.
+    - _Requirements: 12.1, 12.2, 14.1–14.5_
   - [ ] 3.7 Property test: Property 11 — refusals on partition names and worker-commands queues
     - Tag: `// Feature: v132-batch-operations-and-workers, Property 11: refusals on partition names and worker-commands queues`
-    - _Requirements: 12.1, 12.2, 14.1–14.4_
+    - _Requirements: 12.1, 12.2, 14.1–14.5_
   - [ ] 3.8 Poller groups and auto-enroll stay stock
     - Reword the owner comments on `poller_group_infos` to the current contract; a test
       that `poller_group_id` on a poll is ignored; keep `capability_policy.rs`

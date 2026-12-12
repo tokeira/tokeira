@@ -48,8 +48,9 @@ structures.
 - `v132-worker-deployments` owns versioning semantics; this spec only reads the
   version-absorbed backlog it already reports.
 - `v132-gated-surfaces` owns worker commands (`NamespaceInfo.Capabilities.worker_commands`)
-  and Nexus polls on worker-commands queues; this spec owns only the refusal of
-  workflow and activity polls on those queues.
+  and what a Nexus poll on a worker-commands queue may receive; this spec owns the
+  partition and task-type checks on all three polls (workflow, activity and Nexus) on
+  those queues.
 
 ## Glossary
 
@@ -102,7 +103,8 @@ defined there. This spec adds:
    with; the other is empty.
 4. `ListBatchOperations` with `page_size` 0 returns up to 1000 jobs.
 5. A failed Batch_Item is retried in place up to the Item_Attempt_Limit before it
-   counts as a failure; a NOT_FOUND answer counts as a success. A refusal under load is
+   counts as a failure; a NOT_FOUND answer counts as a success. Inside each attempt, a
+   load refusal is retried with `1.32.0`'s client timings. A refusal under load is
    therefore a normal, retried answer.
 6. `ListWorkers` and `CountWorkers` leave out System_Workers by default. `CountWorkers`
    answers instead of returning its Deferred_Stub.
@@ -111,7 +113,10 @@ defined there. This spec adds:
    `rate_limiting_active` over the Stats_Window.
 9. `PollerGroupsInfo` and the poller auto-enroll capability keep their stock values.
 10. A workflow or activity poll, or a non-Nexus `DescribeTaskQueue`, on a
-    worker-commands queue is refused.
+    worker-commands queue is refused, and so is a Nexus poll on a non-root partition of
+    one.
+11. A batch terminate sends the batch's `reason` to each workflow, and an options batch
+    whose options the merge refuses starts and fails each workflow, as `1.32.0` does.
 
 ## Evidence From Current Code
 
@@ -298,6 +303,26 @@ transient reason, so that a short spell of load does not mark items failed.
    not apply the signal or reset twice, and two batch jobs signalling the same run both
    deliver (`activities.go:608-615, 698-699, 743-744 @ v1.32.0`;
    `tests/workflow_api_batch_signal_test.go:56-85`).
+9. WHEN one attempt is refused with a load refusal of criterion 4, THE batch SHALL retry
+   that call inside the same attempt, as `1.32.0`'s clients retry it, with fixed
+   ground-truth timings and no configuration. The attempt lasts at most 30 seconds
+   (`defaultTaskTimeout`, `service/worker/batcher/activities.go:45, 564-575, 634 @ v1.32.0`):
+   - a terminate or cancel attempt goes through the Go SDK client
+     (`activities.go:682, 687 @ v1.32.0`), which retries after 200 ms, doubling each
+     time, with no wait longer than one tenth of the time left in the attempt, until the
+     attempt's 30 seconds are spent
+     (`go.temporal.io/sdk@v1.44.0/internal/internal_retry.go:12-41`;
+     `internal/internal_utils.go:101-103`;
+     `internal/common/retry/interceptor.go:114-145`). Example: a terminate refused with
+     `RESOURCE_EXHAUSTED` `BUSY_WORKFLOW` for 5 seconds is retried after about 200 ms,
+     400 ms, 800 ms and 1.6 s, then after about 2.7 s (one tenth of the time left),
+     succeeds within that one attempt, and counts as
+     complete;
+   - every other workflow operation goes through the frontend client, which retries once
+     after 200 ms (`common/resource/fx.go:292-299`; `common/util.go:42-43, 169-172
+     @ v1.32.0`).
+
+   Only when those calls are spent does the attempt fail and criterion 1 apply.
 
 ### Requirement 6: System workers in the registry
 
@@ -489,9 +514,16 @@ queue refused, as the targeted release refuses it.
    workflow), THE call SHALL fail with the texts of criteria 1 and 2
    (`service/frontend/workflow_handler.go:3373-3375`;
    `client/matching/client_gen.go:199-202`; `matching_engine.go:1593-1596 @ v1.32.0`).
-4. Polls and describes of other kinds SHALL be unchanged. `v132-gated-surfaces` owns
-   Nexus polls and Nexus-type describes on these queues, where `1.32.0` applies only the
-   non-zero partition check of criterion 2 (`matching_engine.go:2744 @ v1.32.0`).
+4. WHEN `PollNexusTaskQueue` names a task queue of kind
+   `TASK_QUEUE_KIND_WORKER_COMMANDS` and a non-root partition `/_sys/<base>/<n>` with
+   `n` > 0, THE call SHALL fail with the text of criterion 2. A Nexus poll on the root
+   partition passes both checks, because the task type is Nexus
+   (`service/matching/matching_engine.go:2744`; `common/tqid/task_queue_id.go:186-192
+   @ v1.32.0`). Example: a Nexus poll on `/_sys/wc/2` of kind worker-commands is refused
+   with "worker-commands partitions cannot have non-zero partition ID. base name: wc";
+   a Nexus poll on `wc` is served as a normal Nexus poll. `v132-gated-surfaces` owns
+   what such a poll may receive: with worker commands off, no command is ever dispatched.
+5. Polls and describes of other kinds SHALL be unchanged.
 
 ### Requirement 15: Registry, ledger and kept-clean suites
 
@@ -514,3 +546,31 @@ every skip recorded where the campaign records them.
    SHALL be appended to `docs/readiness/functional-test-order.md` as tiers naming this
    spec. The activity-operation leaves of the batch suites, if any enable stock-disabled
    activity batches, SHALL be registry skips naming `v132-standalone-activities`.
+
+### Requirement 16: What each item receives
+
+**User Story:** As an operator, I want each workflow in a batch to receive what the
+targeted release sends it, so that its history and the batch's counts read the same.
+
+#### Acceptance Criteria
+
+1. WHEN a terminate batch applies its operation to a workflow, THE termination SHALL carry
+   the batch request's `reason` as its reason, as `1.32.0` passes
+   `batchOperation.Request.Reason` to `TerminateWorkflow`
+   (`service/worker/batcher/activities.go:680-684 @ v1.32.0`); `1.31.0` did the same.
+   Example: a terminate batch started with reason "cleanup after deploy" terminates each
+   workflow with reason "cleanup after deploy", not a fixed text.
+2. WHEN an update-options batch carries options and a mask that the single-workflow
+   options merge refuses (for example the deprecated-pair fault, a partial
+   `versioning_override` path, or a path inside `time_skipping_config`), THE edge SHALL
+   start the batch, not refuse it. `1.32.0`'s start checks only that the options and the
+   mask are present (`service/worker/batcher/workflow.go:246-252 @ v1.32.0`); each item
+   then calls `UpdateWorkflowExecutionOptions` with the batch's options and mask
+   (`activities.go:780-791 @ v1.32.0`), which answers `INVALID_ARGUMENT` with the merge's
+   text.
+3. THAT refusal SHALL be a Retryable_Item_Error, because it is neither a non-retryable
+   application error nor in the Non_Retryable_Set (`activities.go:848-860, 924-930
+   @ v1.32.0`). Each item therefore spends the Item_Attempt_Limit and counts as one
+   failure. Example: an options batch over three workflows with mask
+   `versioning_override.pinned` starts, and `DescribeBatchOperation` reports three
+   failures and no completions once it finishes.

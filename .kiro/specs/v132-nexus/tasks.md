@@ -32,6 +32,13 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
       equivalence`, `… Property 3: callback check order`, `… Property 4: execution
       cap`, `… Property 5: worker handlers receive the system callback URL`
     - _Requirements: 1.2–1.6, 1.8, 2.1, 2.3, 3.1, 3.5_
+  - [ ] 1.5a Amend `nexus-async-completion` in the same PR as task 1.3
+    - Rewrite `.kiro/specs/nexus-async-completion/design.md:17-27` and the record at
+      `tasks.md:281-284` to state the current contract: a worker handler receives
+      `temporal://system`, as `1.32.0` sends it; drop the statement that a Worker SDK
+      rejects that URL. Replace the matching comment in
+      `crates/tokeira-runtime/src/publisher/outbound/nexus.rs:235-249`.
+    - _Requirements: 3.1_
   - [ ] 1.6 Checkpoint: bar green; corpus `TestCallbacksSuiteHSM`,
     `TestCallbacksSuiteCHASM` (minus the token-migration leaf) and
     `TestCallbacksMigrationSuite` clean three times; Ledger rows updated.
@@ -95,10 +102,12 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
       fork bridge mapping.
     - _Requirements: 8.2, 8.3_
   - [ ] 3.4 Record update-callback attachments
-    - Kernel: `workflow_update_options` on `WorkflowExecutionOptionsUpdated` and
-      `held_callbacks` on `PendingUpdate`. Storage: a new history-batch envelope
-      version with the previous one read as legacy, and a state-extension section for
-      the held callbacks, with round-trip and legacy-read tests. Attach on an
+    - Kernel: `HistoryEventKind::WorkflowUpdateCallbacksAttached`, appended as the last
+      variant under the umbrella's § Stored history across the delta specs (no envelope
+      change), and `held_callbacks` on `PendingUpdate`. Storage: a state-extension
+      section for the held callbacks; a frozen-bytes test that a batch the current
+      release wrote still decodes; round-trip tests. Release note: the runs a rollback
+      can no longer read (design § Where the design touches §2, §3 and storage). Attach on an
       accepted update, hold on a sent one, flush after acceptance, dedupe by request
       id; register nothing. Edge: serialize the field.
     - _Requirements: 9.1–9.5_
@@ -149,6 +158,6 @@ runs after `v132-lifecycle-fidelity`'s update `request_id` precondition has land
   concurrent payload change, so it lands after that change.
 - The signal-with-start leaves of `TestLinksTestSuite` in checkpoint 2.8 also need
   `v132-lifecycle-fidelity`'s signal backlinks; they come out clean only after both.
-- No task changes a table, a column or a migration. Task 3.4 changes the stored
-  format of history batches and adds a state-extension section (`design.md`
+- No task changes a table, a column or a migration. Task 3.4 appends an event kind,
+  which leaves the history-batch envelope unchanged, and adds a state-extension section (`design.md`
   § Where the design touches §2, §3 and storage).

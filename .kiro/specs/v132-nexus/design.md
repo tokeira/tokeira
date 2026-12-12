@@ -8,8 +8,8 @@ answers Temporal server `1.32.0` gives. Most of the work is at the compatibility
 and in the runtime's outbound Nexus publisher (the callback URL a worker handler
 receives, the reserved endpoint, the not-found failures). Two changes reach the kernel:
 a command sentinel that carries an edge-side Nexus refusal into the workflow-task
-failure, and a field on the existing `WorkflowExecutionOptionsUpdated` event kind for
-update-callback attachment. Both are pure data; neither adds I/O to the kernel.
+failure, and a new event kind, appended last, that records an update-callback
+attachment and is served as a `WORKFLOW_EXECUTION_OPTIONS_UPDATED` event. Both are pure data; neither adds I/O to the kernel.
 
 ## Dependencies and Non-Goals
 
@@ -82,20 +82,24 @@ flowchart LR
   endpoint registry and the SWS gate are read only by the edge and the runtime.
 - **History is authority (§3).** Every new outcome is a kernel transition: the
   workflow-task failure, the caller's `NexusOperationCompleted` or `NexusOperationFailed`,
-  the target's signal-with-start, and each `WorkflowExecutionOptionsUpdated`. Metrics
+  the target's signal-with-start, and each update-callback attachment event. Metrics
   are derived.
-- **Storage.** No table, column or migration changes, but the stored format does.
-  Kernel values are stored with postcard, which is positional
-  (`crates/tokeira-storage/src/codec.rs:1-11`), so a field appended to a
-  `HistoryEventKind` variant leaves every older batch short. The
-  `workflow_update_options` field therefore comes with a new history-batch envelope
-  version beside `HISTORY_BATCH_ENVELOPE_VERSION` (`codec.rs:106-110`), the previous
-  version kept as an explicit legacy read that fills the field empty, as the earlier
-  bump to `TKH2` did. The held callbacks are not part of `WorkflowState`'s positional
-  layout: they go in a new state-extension section (`codec.rs:13-27`), which a
-  release that does not know the tag skips. A release without this change cannot read
-  a history batch written with the new envelope; that holds during a rolling upgrade
-  as after going back, and follows `crates/tokeira-storage/AGENTS.md`.
+- **Storage.** No table, column or migration changes, but the stored format does,
+  under the umbrella's shared rule (`.kiro/specs/temporal-v1.32-compatibility/design.md`
+  § Stored history across the delta specs). This spec adds an event kind, so it follows
+  that rule's first point: `HistoryEventKind::WorkflowUpdateCallbacksAttached` is
+  appended as the last variant. Postcard writes a variant's index
+  (`crates/tokeira-storage/src/codec.rs:1-11`), so every stored batch reads unchanged
+  and the history-batch envelope version does not move. The existing
+  `WorkflowExecutionOptionsUpdated` variant keeps its layout. The held callbacks are
+  not part of `WorkflowState`'s positional layout: they go in a new state-extension
+  section (`codec.rs:13-27`), which a release that does not know the tag skips.
+- **Rollback.** The previous release cannot read a run whose history holds the new
+  event: it fails on that batch with a postcard decode error, loudly and without
+  misreading. Only runs that attached completion callbacks to an update the run had
+  accepted or sent hold it. Every other run reads as before. On such a rollback the
+  previous release also drops the held-callback section when it rewrites a run, so a
+  request held for a sent update is forgotten. The release note says both.
 
 ## Components and Interfaces
 
@@ -218,7 +222,7 @@ the namespace check every `WorkflowService` call runs, then return `UNIMPLEMENTE
 
 In the kernel's update admission, after `v132-lifecycle-fidelity`'s `request_id` precondition:
 
-- accepted update → append `WorkflowExecutionOptionsUpdated` with only
+- accepted update → append `WorkflowUpdateCallbacksAttached` with
   `workflow_update_options = [{update_id, attached_request_id, attached_completion_callbacks}]`
   unless `request_id_infos` already holds the id; record the id;
 - sent, not accepted → push `{request_id, callbacks}` onto the update's
@@ -235,7 +239,7 @@ op is produced.
 | Type | Change | Wire counterpart |
 |---|---|---|
 | `tokeira_kernel::WorkflowCommand` | `+ InvalidNexusOperation { message: String }` | `WorkflowTaskFailedEventAttributes` with cause `BAD_SCHEDULE_NEXUS_OPERATION_ATTRIBUTES` |
-| `HistoryEventKind::WorkflowExecutionOptionsUpdated` | `+ workflow_update_options: Vec<WorkflowUpdateOptionsUpdate>`, under a new history-batch envelope version | `WorkflowExecutionOptionsUpdatedEventAttributes.workflow_update_options` (8) |
+| `HistoryEventKind::WorkflowUpdateCallbacksAttached` | new variant, appended last: `{ workflow_update_options: Vec<WorkflowUpdateOptionsUpdate> }`; the envelope version does not change; the serializer writes it as event type `WORKFLOW_EXECUTION_OPTIONS_UPDATED` with only field 8 set | `WorkflowExecutionOptionsUpdatedEventAttributes.workflow_update_options` (8) |
 | `WorkflowUpdateOptionsUpdate` (kernel) | new: `update_id`, `attached_request_id`, `attached_completion_callbacks` | `WorkflowExecutionOptionsUpdatedEventAttributes.WorkflowUpdateOptionsUpdate` |
 | `PendingUpdate` | `+ held_callbacks: Vec<(String, Vec<CompletionCallback>)>`, `#[serde(skip)]` in the positional layout and stored in a state-extension section | none |
 | edge constants | `MAX_CALLBACKS_PER_EXECUTION = 2000`; keys renamed | `callback.maxPerExecution`, `callback.allowedAddresses` |
@@ -364,7 +368,8 @@ cancel outcome other than `success`.
 
 *For any* interleaving of update requests carrying callbacks and request ids with the
 update's send, accept and complete steps, the run writes exactly one
-`WorkflowExecutionOptionsUpdated` per distinct request id that arrives while the update
+`WorkflowUpdateCallbacksAttached` event (served as `WORKFLOW_EXECUTION_OPTIONS_UPDATED`)
+per distinct request id that arrives while the update
 is sent or accepted and that the run does not already hold, each after the update's
 accepted event; a request arriving before the update is sent, or after it completes,
 writes nothing; and no callback is registered.

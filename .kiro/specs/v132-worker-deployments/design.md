@@ -5,7 +5,8 @@
 `1.32.0` changes Worker Versioning in five places a client can see: a one-time
 override, an explicit child override, reactivation on by default with a revision-keyed
 skip, a revision rule for target-change notification, and two request checks. It also
-adds a version's compute status. This design maps each onto Tokeira's existing seams:
+chooses a task queue's current and ramping version across deployments as `1.32.0`
+does, and records that a version's compute status stays unset. This design maps each onto Tokeira's existing seams:
 the edge override translation, the kernel's per-run versioning state, the runtime's
 child and start paths, and the single-document deployment registry.
 
@@ -44,8 +45,10 @@ stated so it is not mistaken for an oversight.
    A field appended to a stored struct leaves older blobs short, so this design adds
    stored data only in the three ways the codec allows, listed in § Data models:
    enum variants appended at the end, a state-extension section whose absence means
-   the `1.31.0` behaviour, and one new history-batch envelope version for the child
-   override on the initiated event. No table, column or migration is added.
+   the `1.31.0` behaviour, and the child override on the initiated event, which follows
+   the umbrella's shared rule for stored history (`.kiro/specs/temporal-v1.32-compatibility/design.md` § Stored history across the delta specs): it joins the one new
+   history-batch envelope version shared with `v132-gated-surfaces`. No table, column or
+   migration is added.
 
 ## Dependencies and non-goals
 
@@ -193,29 +196,47 @@ again is moved again. No stored field is added.
 
 ### Compute status
 
-The stored version gains the last check's time and error message. The registry
-document is bare positional postcard with no layout marker
-(`crates/tokeira-storage/src/dsql/codec.rs:106-113`), so a new layout also needs a way
-to tell the two layouts apart, under `crates/tokeira-storage/AGENTS.md`; it is the one
-storage-layout change of this spec that the owner decides. Tokeira has no provider
-check today: `ValidateWorkerDeploymentVersionComputeConfig` checks the configuration's
-shape only and never contacts a provider
-(`crates/tokeira-runtime/src/deployment_registry.rs:1740-1751`;
-`crates/tokeira-runtime/src/worker_compute/config.rs:158`). The worker-compute
-controller therefore needs a provider check, run when a compute configuration is
-stored and then every six hours, a constant taken from `1.32.0`'s default
-(`auto-scaled-workers wci/workflow/workflow.go:32`). A provider refusal records its
-message; a transient error records nothing. The describe projection
-(`translate.rs:3327`) maps the stored value.
+`compute_status` stays unset (Requirement 11). Tokeira has no provider check today:
+`ValidateWorkerDeploymentVersionComputeConfig` checks the configuration's shape only
+and never contacts a provider (`crates/tokeira-runtime/src/deployment_registry.rs:1740-1751`;
+`crates/tokeira-runtime/src/worker_compute/config.rs:158`). Building one would add
+provider-facing behaviour to the worker-compute controller for a field no corpus
+assertion reads and that differs only when compute configuration is in use. If that
+changes, an amendment adds the check, run when a configuration is stored and then every
+six hours (`auto-scaled-workers wci/workflow/workflow.go:32`), and keeps its result on
+`WorkerComputeControllerRecord` (`crates/tokeira-storage/src/worker_compute.rs:63`),
+the per-version record that already carries a `format_version`, where `1.32.0` keeps it
+on its per-version controller (`version_activities.go:203-214 @ v1.32.0`). That home
+needs no new registry document layout.
 
 ### Conformance setup
 
-A conformance-only `SyncDeploymentUserData` RPC on the control service
-(`proto/tokeira/conformance/v1/control.proto`) applies the fixture's routing config and
-version statuses to the registry record of the named deployment and registers the task
-queue on each upserted version. The Harness_Shim's matching adapter forwards the
-fixture's internal call to it. Tests that inject the matching hook for a rolled-back
-partition are skipped by name: no public path can produce a stale partition in Tokeira.
+No conformance RPC is added. The two corpus tests that install internal routing
+revisions through `SyncDeploymentUserData` are skipped by name with the fork's existing
+reason, "these topology mutations have no public API equivalent". The explicit child
+override they reach is covered by Property 7 and a Tokeira integration test on public
+paths. Tests that inject the matching hook for a rolled-back partition are skipped by
+name: no public path can produce a stale partition in Tokeira.
+
+### Task queues in several deployments
+
+`task_queue_versioning_view` and `workflow_task_routing_config`
+(`crates/tokeira-runtime/src/deployment_registry.rs:849-935, 943`) stop resolving
+against the lexicographically first deployment. One pure function,
+`choose_current_and_ramping(records, task_queue)`, takes every deployment record with a
+version serving the task queue and picks, independently:
+
+- the current version: among records whose current version serves the queue, the one
+  with the latest `current_version_changed_time`; if there is none, unversioned;
+- the ramping version: among records whose ramping version serves the queue, the one
+  with the latest `ramping_version_changed_time`; if there is none, the latest-changed
+  record with no ramping version, whose unversioned ramp and percentage apply.
+
+This is `CalculateTaskQueueVersioningInfo`'s rule
+(`common/worker_versioning/worker_versioning.go:962-1066 @ v1.32.0`). Equal times fall
+back to the deployment name, so the answer stays deterministic; `1.32.0` keeps the
+first seen on a tie, and its map order is not specified. The registry read is
+unchanged: the records come from the same `list_all_for_namespace` call.
 
 ## Existing criteria this spec changes
 
@@ -315,14 +336,31 @@ one of the two is empty.
 
 **Validates: Requirements 8.1, 8.2**
 
+### Property 10: Current and ramping version across deployments
+
+*For any* set of deployment records, each with a current and ramping version, change
+times and the task queues each version serves, and any task queue, the chosen current
+version is the latest-changed current version that serves the queue, or unversioned if
+none does; the chosen ramp is the latest-changed ramping version that serves the queue,
+or else the latest-changed record with no ramping version; and renaming the deployments
+changes neither choice unless two change times are equal.
+
+**Validates: Requirements 14.1, 14.2, 14.3**
+
 ## Data models
 
 | Stored data | Change | How existing blobs read | How an older release reads new blobs |
 |-------------|--------|-------------------------|--------------------------------------|
 | Kernel `VersioningOverride` | variants `OneTime`, `PinnedUnrecognised` appended | unchanged: no old blob holds them | fails loudly on a run that holds one; reads every other run |
 | Notification revisions | one new state-extension section | section absent: both revisions `0` | ignores the section, as the codec allows |
-| `StartChildWorkflowExecutionInitiated` | `versioning_override` field | new history-batch envelope version; older versions decode through a frozen copy of the event layout, as `None` (today one type decodes both accepted versions, `codec.rs:694-704`) | refuses the new envelope with `BlobFormatError` |
+| `StartChildWorkflowExecutionInitiated` | `versioning_override` field | the shared new history-batch envelope version of the umbrella's stored-history rule; batches in today's layout decode through a frozen copy of the whole pre-change event enum, as `None` (today one type decodes both accepted versions, `codec.rs:694-704`), with frozen-bytes fixture tests. That frozen copy is a sizeable storage change, introduced once for every delta spec. A batch is written in the new version only when one of its initiated events carries an override; every other batch keeps today's layout | refuses a batch in the new version with `BlobFormatError`; reads every batch written in today's layout |
 | `StartChildWorkflow` command | `versioning_override` field | only if the command is persisted: same rule as the event | same |
-| Registry `StoredVersion` | compute check time and message | new registry document layout, with a marker the current bare document lacks | refuses the new layout |
 
-Reactivation adds no stored data (§ Reactivation).
+Reactivation and compute status add no stored data (§ Reactivation, § Compute status).
+
+**Rollback.** After a rollback to the previous release, a run that holds a one-time or
+unrecognised pinned override in its state or history fails loudly with a postcard decode
+error, and a run with a batch holding a child start that carried an explicit override is
+refused with `BlobFormatError`. The notification-revision section is dropped when the
+previous release rewrites a run, which falls back to the `1.31.0` behaviour. Every other
+run reads as before. The release note says so.

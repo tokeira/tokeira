@@ -129,6 +129,22 @@ the same refusal:
   pause-requested and reset-requested states are therefore not built; the status
   `ACTIVITY_EXECUTION_STATUS_PAUSED` is carried on the wire but never produced
   (Requirement 11).
+  - *Cost.* The corpus tests that turn the setting on are skipped by name
+    (Requirement 14.1): about 100–105 leaves of `tests/activity_standalone_test.go
+    @ v1.32.0` (`TestPauseActivityExecution` 33, `TestResetActivityExecution` 29,
+    `TestUpdateActivityExecutionOptions` 21, `TestUnpauseActivityExecution` 13,
+    `TestStartDelay` up to 7, `TestListActivityExecutions` 1–3), a few parity leaves
+    (`activity_parity_test.go:290-300`) and the positive batch tests.
+  - *How the refusal would be replaced.* Building the commands means the component's
+    paused, pause-requested and reset-requested states (`1.32.0` adds nine transitions
+    for them, `chasm/lib/activity/statemachine.go:463-620 @ v1.32.0`), the
+    Standalone_Path of Requirement 5 served instead of refused, the
+    `standalone_activity_operator_commands` capability read from the switch, and the
+    registry entries removed. The suite turns the setting on with two namespace
+    constraints (`activity_standalone_test.go:108-118 @ v1.32.0`), so those leaves pass
+    only once `.kiro/specs/conformance-config-override/` delivers two-constraint
+    values. Nothing else in this spec waits on that choice: every other surface here
+    is built now.
 - Batch cancel, terminate and delete of standalone activities
   (`frontend.enableBatchOperationsForStandaloneActivities` default `false`,
   `common/dynamicconfig/constants.go:1140-1144 @ v1.32.0`).
@@ -252,7 +268,9 @@ returns `started = true` and a run id.
 5. THE Denominator classification row for `activity.enableStandalone` SHALL record
    that Tokeira follows the `1.32.0` default.
 6. THE Feature_Matrix entry `activity-executions`
-   (`crates/tokeira-compatibility/src/matrix.rs:895-912`), its disabled reason
+   (`crates/tokeira-compatibility/src/matrix.rs:895-912`) SHALL move from
+   `FeatureState::Experimental` to `FeatureState::Implemented`, because `1.32.0` ships
+   standalone activities on by default. That entry, its disabled reason
    (`crates/tokeira-compatibility/src/dispatch.rs:129-135`), `config.example.toml`
    and the behavioural ledger's `*ActivityExecution` rows SHALL state the default
    `true` and cite `1.32.0`.

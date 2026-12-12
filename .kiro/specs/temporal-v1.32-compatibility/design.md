@@ -320,7 +320,7 @@ Target_Release and by Tokeira.
 | Field | `NamespaceInfo.Capabilities.standalone_activity_start_delay` (15) | v1.63.4 | Capability | Advertise `false` until D1 implements start delay (Target_Release stock `true`) | `v132-standalone-activities` |
 | Field | `NamespaceInfo.Capabilities.standalone_activity_batch_operations` (16) | v1.63.4 | Capability | Advertise `false` (`frontend.enableBatchOperationsForStandaloneActivities` default `false`) | `v132-standalone-activities` |
 | Field | `NamespaceInfo.Capabilities.standalone_activity_operator_commands` (17) | v1.63.4 | Capability | Advertise `false` (`history.enableStandaloneActivityOperatorCommands` default `false`) | `v132-standalone-activities` |
-| Field | `NamespaceInfo.Limits.workflow_task_completion_size_limit_error` (3) | v1.63.5 | Capability | Emit `0`; populated by D7 from the pagination buffer limit | `v132-gated-surfaces` |
+| Field | `NamespaceInfo.Limits.workflow_task_completion_size_limit_error` (3) | v1.63.5 | Capability | Emit `0` until `v132-gated-surfaces` lands; then `41943040`, the `history.workflowTaskCompletionBufferSizeLimit` default, advertised whether or not pagination is on (`namespace_handler.go:921 @ v1.32.0`) | `v132-gated-surfaces` |
 | Field | `GetSystemInfoResponse.Capabilities.server_scaled_provider_cloud_run` (13) | v1.63.2 | Capability | Advertise `false` | `v132-worker-deployments` |
 
 ### Re-typed and deprecated shapes
@@ -332,7 +332,7 @@ Target_Release and by Tokeira.
 | Message | `temporal.api.common.v1.TimeSkippingStatePropagation` (`initial_skipped_duration`, `fast_forward_target_time`, `initial_skip_count`) | v1.63.0 | Deferred | History and child-start carriers below | `v132-gated-surfaces` |
 | Message | `temporal.api.common.v1.TimeSkippingInfo` / `TimeSkippingFastForwardInfo` | v1.63.5 | Deferred | Carried on `WorkflowExecutionExtendedInfo.time_skipping_info` (9); emit default | `v132-gated-surfaces` |
 | Enum | `BatchOperationType` 1–6 `[deprecated]`; 13–18 `*_WORKFLOW`; 10–12 `*_ACTIVITY` | v1.63.4 | Deferred | Edge keeps today's values on responses and today's acceptance on requests; D2 migrates per `1.32.0` (release-note compatibility note) | `v132-batch-operations-and-workers` |
-| Field | `StartBatchOperationRequest.executions` (5) `[deprecated]` → `target_executions` (22, `common.Execution`) | v1.63.4 | Deferred | Read the deprecated field under `#[allow(deprecated)]`; ignore `target_executions` until D2 | `v132-batch-operations-and-workers` |
+| Field | `StartBatchOperationRequest.executions` (5) `[deprecated]` → `target_executions` (22, `common.Execution`) | v1.63.4 | Deferred | Read the deprecated field under `#[allow(deprecated)]`; a request carrying only `target_executions` is refused as missing a selector until `v132-batch-operations-and-workers` lands | `v132-batch-operations-and-workers` |
 | Message | `temporal.api.common.v1.Execution` (`type`, `business_id`, `run_id`) + enum `ExecutionType` | v1.63.4 | Deferred | Batch target addressing across workflows and activities | `v132-batch-operations-and-workers` |
 | Field | `DescribeNamespaceResponse.poller_group_infos` (7), `PollWorkflowTaskQueueResponse.poller_group_infos` (18), `PollActivityTaskQueueResponse.poller_group_infos` (21), `PollNexusTaskQueueResponse.poller_group_infos` (5) `[deprecated]` | v1.63.2 | No-op | The namespace field is added already deprecated; the three poll fields become deprecated. Emit empty lists under `#[allow(deprecated)]` | `v132-batch-operations-and-workers` |
 | Message | `temporal.api.taskqueue.v1.PollerGroupsInfo` (`version`, `poller_groups`) on `DescribeNamespaceResponse` (8), `PollWorkflowTaskQueueResponse` (19), `PollActivityTaskQueueResponse` (22), `PollNexusTaskQueueResponse` (6) | v1.63.2 | Deferred | Emit default | `v132-batch-operations-and-workers` |
@@ -353,7 +353,7 @@ Target_Release and by Tokeira.
 | Message | `PollWorkflowExecutionTimeSkippingRequest` / `Response` | v1.63.5 | Deferred | Behind the D7 stub | `v132-gated-surfaces` |
 | Field | `temporal.api.update.v1.Request.request_id` (3), `.completion_callbacks` (4), `.links` (5) | v1.62.13 | Deferred | D6 carries all three as sent on the worker's update request and in the update's accepted and admitted events, and owns the validation shape; callbacks are not registered, since update callbacks are off in stock `1.32.0` | `v132-lifecycle-fidelity` |
 | Field | `StartChildWorkflowExecutionCommandAttributes.versioning_override` (19) | v1.63.4 | Deferred | Child versioning override; `INVALID_VERSIONING_OVERRIDE` cause | `v132-worker-deployments` |
-| Field | `Command.event_group_markers` (302) | v1.62.14 | Deferred | Dropped; documented in `UNSUPPORTED_FIELDS.md` | `v132-gated-surfaces` |
+| Field | `Command.event_group_markers` (302) | v1.62.14 | Deferred | Stored and served once `v132-gated-surfaces` lands: v1.32.0 copies a command's markers onto its event with no gate (`workflow_task_completed_handler.go:385-387 @ v1.32.0`); dropped until then | `v132-gated-surfaces` |
 | Field | `temporal.api.activity.v1.ActivityOptions.start_delay` (8) | v1.63.2 | Deferred | Standalone start delay | `v132-standalone-activities` |
 
 ### Wire-through field additions on response and info messages (emit default until owned)
@@ -365,7 +365,7 @@ Target_Release and by Tokeira.
 | Field | `UpdateWorkflowExecutionOptionsResponse.update_time` (2) | v1.63.x | Deferred | Emit default | `v132-lifecycle-fidelity` |
 | Field | `WorkflowExecutionStartedEventAttributes.time_skipping_state_propagation` (43), `StartChildWorkflowExecutionInitiatedEventAttributes.time_skipping_config` (21, re-typed), `.time_skipping_state_propagation` (23), `WorkflowExecutionOptionsUpdatedEventAttributes.time_skipping_config_updated` (9) | v1.63.0 | Deferred | History serializer never emits them | `v132-gated-surfaces` |
 | Field | `WorkflowExecutionStartedEventAttributes.initial_skipped_duration` (42), `StartChildWorkflowExecutionInitiatedEventAttributes.initial_skipped_duration` (22) removed and reserved | v1.63.0 | No-op | The history serializer never populated either field; propagation now has the separate fields in the preceding row | `v132-gated-surfaces` |
-| Field | `StartChildWorkflowExecutionInitiatedEventAttributes.versioning_override` (24) | v1.63.4 | Deferred | History serializer emits default until D4 | `v132-worker-deployments` |
+| Field | `StartChildWorkflowExecutionInitiatedEventAttributes.versioning_override` (24) | v1.63.4 | Deferred | History serializer emits default until `v132-worker-deployments` lands | `v132-worker-deployments` |
 | Field | `WorkflowExecutionOptionsUpdatedEventAttributes.workflow_update_options` (8) + nested `WorkflowUpdateOptionsUpdate` (`update_id`, `attached_request_id`, `attached_completion_callbacks`) | v1.62.13 | Deferred | Update callbacks | `v132-lifecycle-fidelity` |
 | Field | `HistoryEvent.event_group_markers` (304) | v1.62.14 | Deferred | History serializer emits default | `v132-gated-surfaces` |
 | Field | `CallbackInfo.Trigger.update_workflow_execution_completed` (2) + nested `UpdateWorkflowExecutionCompleted` (`update_id`) | v1.62.13 | Deferred | Update callbacks | `v132-lifecycle-fidelity` |
@@ -414,7 +414,7 @@ Target_Release and by Tokeira.
 | `BatchOperationType` new values | none | none | none | none | **Classified Deferred**. Migration semantics need `1.32.0` batch-handler ground truth; D2 |
 | `StartBatchOperationRequest.target_executions` | none | none | none | none | **Classified Deferred**. Cross-execution-type addressing; D2 |
 | `StartChildWorkflowExecutionCommandAttributes.versioning_override` | none | existing transition field would need a new attribute | none | none | **Classified Deferred**. Kernel command attribute; D4 |
-| `Command.event_group_markers` / `HistoryEvent.event_group_markers` | none | history event shape | none | none | **Classified Deferred**. Kernel event field; D7 |
+| `Command.event_group_markers` / `HistoryEvent.event_group_markers` | none | history event shape | none | none | **Classified Deferred**. Stored and served, as v1.32.0 stores them with no gate: a kernel event field under § Stored history across the delta specs; owned by `v132-gated-surfaces` |
 | `update.v1.Request.{request_id,completion_callbacks,links}` | update request gains callbacks and links | update events carry the admitted request | update registry holds the admitted request | none | **Classified Deferred**. Kernel history events; D6 carries the three fields as sent and leaves callback registration to D5 |
 | `StartWorkflowExecutionResponse.first_execution_run_id` | none | none | chain first-run lookup | none | **Classified Deferred**. Runtime lineage read; D6 |
 | `RespondWorkflowTaskCompletedRequest.{page_number,intermediate_page}` | none | none | completion buffering | none | **Classified Deferred**. Gated off in stock; D7 |
@@ -516,6 +516,49 @@ directory yields no diff against the checked-in tree.
 *For any* request to a gated RPC under Empty_Configuration, the status and message equal
 Target_Release's Stock_Rejection. Each delta spec states and tests this for the surfaces
 it owns; this spec only records the citations (Target State).
+
+## Stored history across the delta specs
+
+Three delta specs change what a run's stored history holds. `v132-nexus` adds an event
+kind. `v132-worker-deployments` adds the child workflow's `versioning_override` to the
+existing start-child initiated event. `v132-gated-surfaces` adds event-group markers and
+command `user_metadata` to every event a command records. History batches are postcard,
+which is positional, read through a versioned envelope
+(`crates/tokeira-storage/src/codec.rs:1-45, 106-113, 694-704`). Every delta spec that
+changes stored history follows these four rules, so the campaign has one mechanism.
+
+1. **A new event kind** is appended as the last variant of `HistoryEventKind`. Postcard
+   writes a variant's index, so batches stored before it read unchanged, and the envelope
+   version does not change. Delta specs that append variants append them in the order
+   they land.
+2. **A new field on an existing event kind, or on every event,** goes into one new
+   history-batch envelope version shared by every delta spec. Whichever spec lands first
+   introduces it: a new magic, one frozen decoder for the current layout (a private copy
+   of today's `HistoryEvent` and `HistoryEventKind`), and frozen-bytes fixture tests that
+   decode batches the current release wrote. (`crates/tokeira-storage/AGENTS.md` governs
+   DSQL migrations and says nothing of blob layouts; the binding text for those is the
+   codec's module docs, `codec.rs:42-48`.) A spec that lands later, before any release ships that
+   version, adds its field to the same version and extends its fixtures. Once a release
+   has shipped it, the next field introduces another version, with its own frozen
+   decoder.
+3. **The new version is written only for a batch that needs it**: a batch in which some
+   event holds a value the current layout cannot express, such as a marker, command user
+   metadata, or a child override. Every other batch is written in the current layout
+   under the current magic, and the reader accepts both. So a run that uses none of the
+   new fields stays readable by the previous release, and its History Size does not
+   change. Example: a workflow whose SDK never sends markers or a child override writes
+   exactly the bytes it writes today.
+4. **Rollback.** Each spec states which runs a rollback to the previous release can no
+   longer read, and the release note says so. The previous release refuses a batch under
+   the new magic with `BlobFormatError`, and fails on a batch holding an appended variant
+   with a postcard decode error. Both failures are loud; neither misreads. The same holds
+   for a node still on the previous release during a rolling upgrade.
+
+None of this changes the DSQL schema or adds a migration. The kernel gains only data
+(AGENTS.md §2), and the history batch stays the authority (AGENTS.md §3). The codec's
+module docs, which say positional state and history layouts stay frozen
+(`codec.rs:45-46`), change with the
+first spec to land, to say that each envelope version's layout is frozen.
 
 ## Error Handling
 

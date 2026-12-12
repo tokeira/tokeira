@@ -66,7 +66,7 @@ differs, the observable answer is the same:
   that doesn't know the section treats every pause as having no request id, which is
   how every release before the id behaves, and a stored run without the section reads
   the same way. The envelope version does not change. The activity's visibility row
-  fills the existing `execution_time` column, which workflow rows already use.
+  fills the existing `execution_time` column, which workflow rows already use. On a rollback, the previous release ignores the section and drops it when it rewrites a run, so after a later roll-forward a paused activity has forgotten its id and a retried pause with the original id is refused; the release note says so. The pause request id adds nothing to a history batch, so the umbrella's § Stored history across the delta specs does not apply to it.
 
 ## Components and Interfaces
 

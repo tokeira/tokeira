@@ -191,7 +191,9 @@ Steps, in the order requirements Requirement 1.5 fixes:
   runs the rollup counts that have no division.
   Making the rollup itself skip divided runs would change what the rollup stores and is
   out of scope. Task 2.3 measures both the list path and this count against a namespace
-  with no divided runs.
+  with no divided runs. If the list path's cost is material, the owner takes the
+  fallback task 2.3 states: the stored attribute and `GROUP BY` support without the
+  `IS NULL` default, recorded as a difference that remains.
 - The `WorkflowType` and `TaskQueue` rollup arms (`query_service.rs:103-120,189-198`)
   become unreachable from the public endpoints, because the converter refuses those
   `GROUP BY` fields.

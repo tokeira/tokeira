@@ -30,10 +30,10 @@ which it records as reported. Tokeira serves both.
   through the kernel and refuses a Paginated_Completion before it commits the
   transition. The kernel is unchanged for this; history stays the authority because
   nothing is written (AGENTS.md §3).
-- **Markers on the event envelope.** `1.32.0` sets `EventGroupMarkers` on the history
-  event proto after the command handler returns it. Tokeira's kernel authors events,
-  so the markers become an envelope field of the kernel `HistoryEvent`, set when the
-  kernel records a command's event. This is the only kernel change in this spec apart
+- **Markers and command metadata on the event envelope.** `1.32.0` sets
+  `EventGroupMarkers` and `UserMetadata` on the history event proto after the command
+  handler returns it. Tokeira's kernel authors events, so both become envelope fields of
+  the kernel `HistoryEvent`, set when the kernel records a command's event. This is the only kernel change in this spec apart
   from one failure-cause variant. Both are pure data (AGENTS.md §2) and both are
   stored-format changes (see Data Models).
 
@@ -91,8 +91,10 @@ merge_fault = pair fault                                   (today)
               if any path starts with "time_skipping_config."
 ```
 
-The reset and batch paths read `merge_fault` already, so Requirement 4.4 follows from
-the shared reducer. The test at `request_validation_tests.rs:1822-1870` drops the six
+The reset path reads `merge_fault` already, so Requirement 4.4 follows from the shared
+reducer there. An options batch no longer reads it at start: under
+`v132-batch-operations-and-workers` Requirement 16, the batch starts and each target's
+options update meets the same fault, as `1.32.0` does. The test at `request_validation_tests.rs:1822-1870` drops the six
 `time_skipping_config.*` paths from its "accepted and unused" list and gains a refusal
 case.
 
@@ -146,7 +148,11 @@ const WORKFLOW_TASK_COMPLETION_SIZE_LIMIT_ERROR: i64 = 40 * 1024 * 1024;
 ```
 
 This copies `1.32.0`'s advertised number. It is not a limit Tokeira enforces: with
-pagination off, `1.32.0` enforces none either. `capability_policy.rs` pins the value.
+pagination off, `1.32.0` enforces none either. The blob and memo limits read the kernel
+constants Tokeira already enforces (`BLOB_SIZE_LIMIT_ERROR`, `MEMO_SIZE_LIMIT_ERROR`,
+`crates/tokeira-kernel/src/limits.rs:15, 19`), `poller_autoscaling` and
+`supports_schedules` become `true` (`translate.rs:5180-5195`), and
+`capability_policy.rs` pins every value.
 
 **Worker config.** The two deferred stubs (`workflow_service.rs:3724-3736`) become
 handlers that return the stock texts. The matrix entry moves from
@@ -174,48 +180,66 @@ pub struct HistoryEvent {
     pub event_id: i64,
     pub happened_at: OffsetDateTime,
     pub kind: HistoryEventKind,
-    /// Appended last: postcard is positional, so the history-batch envelope
-    /// version changes with this field (see Data Models).
+    /// Appended last, with `user_metadata`: postcard is positional, so these two
+    /// fields live only in the shared new history-batch envelope version (see Data
+    /// Models).
     pub event_group_markers: Vec<EventGroupMarker>,
+    /// A command's user metadata, copied as sent (workflow_task_completed_handler.go:382-384
+    /// @ v1.32.0). The started event keeps its own metadata inside its kind.
+    pub user_metadata: Option<UserMetadata>,
 }
 ```
 
 `WorkflowTaskCompletedRequest` (`crates/tokeira-kernel/src/command.rs:1652`) gains
-`event_group_markers: BTreeMap<usize, Vec<EventGroupMarker>>`, keyed by command index
-with only non-empty entries. Kernel commands are not persisted, so this field changes
+`command_annotations: BTreeMap<usize, CommandAnnotations>`, keyed by command index with
+only non-empty entries, where `CommandAnnotations { event_group_markers, user_metadata }`
+carries both values the same way. `UserMetadata` is the kernel type the started event
+already uses (`command.rs:575`). Kernel commands are not persisted, so this field changes
 no stored format. When the kernel applies command `i` of
-a marker-bearing kind (Requirement 9.1), it puts the entry on the first event it
-records for that command. Other kinds ignore their entry. The kernel stays a pure
+a marker-bearing kind (Requirement 9.1), it puts the entry's markers and metadata on the
+first event it records for that command. Other kinds ignore their entry. The kernel stays a pure
 function of its input.
 
-**Edge out.** The history serializer writes `event_group_markers` from the envelope for
-every event (`crates/tokeira-edge/src/translate/history_serializer.rs:240-260`), so the
+**Edge out.** The history serializer writes `event_group_markers` and, where the envelope
+holds it, `user_metadata` for every event (`crates/tokeira-edge/src/translate/history_serializer.rs:240-260`), so the
 history call, the reverse history call and poll responses all carry them.
 
-**External-storage cause.** `WorkflowTaskFailedCause` (`command.rs:252`) gains
-`ExternalStorageFailure`. `wft_failed_cause_from_proto` (`translate.rs:1745`) maps
-38 to it and `wft_failed_cause_i32` (`history_serializer.rs:2268`) maps it back.
+**Reported causes.** `WorkflowTaskFailedCause` (`command.rs:252`) gains one variant,
+`Reported(i32)`, appended last, which holds the number of any cause the kernel does not
+name: 38 (`EXTERNAL_STORAGE_FAILURE`), the other unmodelled causes such as 7, 9, 11, 16,
+34, 35, 37 and 40, and numbers the API does not define. `wft_failed_cause_from_proto`
+(`translate.rs:1745`) maps every number without a named variant to it, in place of the
+fallback to `WORKFLOW_WORKER_UNHANDLED_FAILURE`, and `wft_failed_cause_i32`
+(`history_serializer.rs:2268`) writes the number back. One variant covers every cause a
+worker can report, so a future API cause needs no kernel change.
 
 ## Data Models
 
 Kernel values are stored with postcard, which is positional: a field appended to a
-stored struct leaves every older blob short (`crates/tokeira-storage/src/codec.rs:1-40`).
-The history-batch blob carries a versioned envelope for exactly this case.
+stored struct leaves every older blob short (`crates/tokeira-storage/src/codec.rs:1-45`).
+This spec follows the umbrella's shared rule for stored history (`.kiro/specs/temporal-v1.32-compatibility/design.md` § Stored history across the delta specs).
 
 | Change | Where | Stored-format effect |
 |---|---|---|
-| `HistoryEvent.event_group_markers` | kernel event envelope | Changes the event layout. `HISTORY_BATCH_ENVELOPE_VERSION` (`codec.rs:108`) moves to a new magic. The current magic `"TKH2"` and the previous `"TKHB"` both mean the old layout today (`codec.rs:694-704` decodes them with one type), so the reader decodes both through a private mirror of the old event (`event_id`, `happened_at`, `kind`) and sets every event's markers empty. The module docs' statement that history layouts stay frozen (`codec.rs:44-45`) changes with it. Every stored event grows by one byte, the empty list's length, so the History Size of new batches grows by one byte per event (`history_batch_encoded_len`) |
-| `WorkflowTaskCompletedRequest.event_group_markers` | kernel command | None: commands are not persisted |
-| `WorkflowTaskFailedCause::ExternalStorageFailure` | kernel enum, appended as the last variant | Older blobs decode unchanged, because postcard writes a variant's index. The cause is stored in two places: the `WorkflowTaskFailed` event in a history batch, and `WorkflowTaskProblem::Failed` in the run's hot state (`crates/tokeira-kernel/src/state.rs:26`). A binary without the variant cannot read either. The history batch is refused by the envelope move above; the hot-state envelope does not move, so an older binary fails on that run's state with a postcard decode error rather than `BlobFormatError` |
+| `HistoryEvent.event_group_markers`, `HistoryEvent.user_metadata` | kernel event envelope | New fields on every event: the umbrella rule's second point. They go into the one new history-batch envelope version shared with `v132-worker-deployments`; whichever spec lands first introduces it, with a frozen decoder for today's layout (a private copy of today's `HistoryEvent`) that sets both fields empty, and frozen-bytes fixtures of batches the current release wrote. Under the rule's third point, a batch is written in the new version only when some event in it holds a marker or command metadata; every other batch keeps today's layout and magic, byte for byte, so its History Size (`history_batch_encoded_len`) does not change. In a batch that uses the new version, each event costs two more bytes (the empty list's length and the absent option) |
+| `WorkflowTaskCompletedRequest.command_annotations` | kernel command | None: commands are not persisted |
+| `WorkflowTaskFailedCause::Reported(i32)` | kernel enum, appended as the last variant | Older blobs decode unchanged, because postcard writes a variant's index; no envelope moves. The cause is stored in two places: the `WorkflowTaskFailed` event in a history batch, and `WorkflowTaskProblem::Failed` in the run's hot state (`crates/tokeira-kernel/src/state.rs:26`). The hot-state envelope does not move for it |
 
-There is no DSQL schema change and no migration. The change is confined to the storage
-codec's envelope version and its reader for the previous version, and it follows
-`crates/tokeira-storage/AGENTS.md`. A release without this change cannot read a batch
-written with the new envelope, so a rollback across it is refused loudly with
-`BlobFormatError`, the same as earlier envelope moves. The same holds during a rolling
-upgrade: a node still on the older release that loads a run a newer node has written
-refuses its new batches until it is upgraded. The reader and the writer land in one
-release, as in the earlier envelope moves.
+There is no DSQL schema change and no migration. The kernel gains only data
+(AGENTS.md §2).
+
+**Rollback.** After a rollback to the previous release:
+
+- a run with a history batch that holds a marker or command metadata cannot be read:
+  the previous release refuses that batch with `BlobFormatError`;
+- a run that recorded a workflow-task failure with a cause the previous release does not
+  name cannot be read: the previous release fails on that event, and on the run's hot
+  state while that failure is its latest problem, with a postcard decode error rather
+  than `BlobFormatError`;
+- every other run reads as before.
+
+Both failures are loud; neither misreads. The same holds for a node still on the
+previous release during a rolling upgrade. The release note states both cases.
 
 ## Wire notes
 
@@ -283,11 +307,13 @@ them byte for byte.
 
 **Validates: Requirements 9.1–9.6**
 
-### Property 6: Batches under the previous envelope still read
+### Property 6: Each batch is written in the oldest layout that holds it, and every layout reads
 
-*For any* generated history batch encoded under the previous history-batch envelope,
-the reader decodes it to the same events with empty markers. *For any* batch encoded
-under the new envelope, decoding returns the encoded events exactly.
+*For any* generated batch of events, the writer uses the new envelope version if and
+only if some event holds a marker or command metadata; a batch without them encodes to
+exactly the bytes the previous layout would write. *For any* batch encoded in either
+layout, and *for any* frozen fixture the current release wrote, decoding returns the
+encoded events, with empty markers and no metadata for the previous layout.
 
 **Validates: Requirement 9.5 for batches stored before the change; Data Models**
 
@@ -296,7 +322,7 @@ under the new envelope, decoding returns the encoded events exactly.
 - Property tests in `tokeira-edge` (Properties 1–3) drive the translators directly,
   and in `tokeira-runtime` (Property 4) through the in-memory store. Kernel tests cover
   Property 5. `tokeira-storage` codec tests cover Property 6, with batches encoded
-  under the previous envelope.
+  in both layouts and the frozen fixtures.
 - Unit tests pin each exact text: Time_Skipping_Refusal, the partial-update text, the
   pagination text with the namespace name, the two worker-config texts, the multi-op
   failure shape and the limit constant.

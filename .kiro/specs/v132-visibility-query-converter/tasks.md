@@ -71,6 +71,10 @@ has a required property-based test task. Corpus checkpoints run the named suites
       `KeywordList`/`Text` `!=` as `NOT EXISTS` (`dsql_store.rs:1579-1587`). One
       way that gives SQL's answer: push each `NOT` down to the comparisons
       (De Morgan), and let a negated comparison also require the field to be present.
+    - This changes answers Tokeira gives today to queries it already accepts: `NOT
+      STARTS_WITH` on a custom attribute, `!=` on `KeywordList` and `Text`, and `NOT`
+      over nullable system columns in the in-memory store no longer return runs that
+      lack the field. The group's PR carries a `fixed` changelog fragment that says so.
     - _Requirements: 4.6_
   - [ ] 1.12 Property test: Property 8 — three-valued negation
     - Differential: DSQL-compiled predicate vs in-memory evaluator vs a three-valued
@@ -109,6 +113,13 @@ has a required property-based test task. Corpus checkpoints run the named suites
       workflow `GROUP BY ExecutionStatus` count as the rollup minus the grouped count
       of runs with a division (design, "Query service"); measure on DSQL the list and
       count paths with the condition present, and report the numbers in the PR.
+    - Fallback, decided by the owner at review of this group's PR from the measured
+      numbers: if the absence test's cost on the DSQL list path is material, take the
+      narrower reading instead. Keep the stored division attribute and `GROUP BY
+      TemporalNamespaceDivision`, drop the `IS NULL` default and the rollup
+      subtraction, amend Requirement 8 and Property 5 to match, and record as a
+      difference that remains that a run started with a caller-set division appears
+      in queries that do not name the division. The corpus passes either way.
     - _Requirements: 1.3, 8.1–8.6_
   - [ ] 2.4 Property test: Property 5 — the default division condition
     - Tag: `// Feature: v132-visibility-query-converter, Property 5: the default division condition`

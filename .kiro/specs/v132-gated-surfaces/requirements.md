@@ -35,7 +35,8 @@ assigns this spec these new suites: `TestTimeSkippingTestSuite` (1 / 14 / 0 / 0)
 
 This spec adds no crate, no dependency and no configuration option. It adds one kernel
 event field and one kernel failure cause (Requirements 9 and 10); the design states
-both as stored-format changes, one of which moves the history-batch envelope version.
+both as stored-format changes under the umbrella's shared rule for stored history
+(`.kiro/specs/temporal-v1.32-compatibility/design.md` § Stored history across the delta specs).
 
 ### Sibling work this spec depends on or defers to
 
@@ -95,8 +96,11 @@ its default dynamic configuration:
 - `FetchWorkerConfig` and `UpdateWorkerConfig` answer their stock `UNIMPLEMENTED` texts.
 - Event-group markers on a command reach the event that command records, and every
   history read returns them.
-- A worker-reported `WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE` is recorded
-  as that cause.
+- Every workflow-task-failed cause a worker reports, including
+  `WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE`, is recorded as that cause.
+- A command's `user_metadata` reaches the event that command records, as its markers do.
+- `DescribeNamespace` also advertises the stock blob and memo size limits,
+  `poller_autoscaling = true` and `supports_schedules = true`.
 
 ## Evidence From Current Code
 
@@ -125,7 +129,9 @@ its default dynamic configuration:
   completes the task as if it were whole.
 - **Capabilities and limits.** `worker_commands` and
   `workflow_task_completion_pagination` are `false`, matching `1.32.0`;
-  `workflow_task_completion_size_limit_error` is `0`, which differs
+  `workflow_task_completion_size_limit_error`, `blob_size_limit_error` and
+  `memo_size_limit_error` are `0`, `poller_autoscaling` is `false` and
+  `supports_schedules` is `false`, which all differ
   (`translate.rs:5181-5194`; `crates/tokeira-edge/tests/capability_policy.rs:30-58`).
 - **Worker config.** `FetchWorkerConfig` and `UpdateWorkerConfig` are deferred stubs
   that answer `UNIMPLEMENTED` with Tokeira's own text
@@ -273,7 +279,8 @@ config refused as `1.32.0` refuses it.
 4. THE same refusal SHALL apply to a reset's post-reset options operation, which
    `1.32.0` merges with the same function (`service/history/ndc/workflow_resetter.go:1399
    @ v1.32.0`), and to an options batch, through the seam those paths share with the
-   call. Requirement 12.2 records where the batch answer differs.
+   call. An options batch reaches it once per target, not at batch start, as
+   `v132-batch-operations-and-workers` Requirement 16 states.
 
 ### Requirement 5: Time-skipping state is never produced
 
@@ -331,7 +338,24 @@ advertises, so that I size and page completions the same way.
 2. `DescribeNamespace` SHALL return `limits.workflow_task_completion_size_limit_error =
    41943040`, the stock Completion_Buffer_Limit, written as a named constant that cites
    its source (`namespace_handler.go:919-922 @ v1.32.0`).
-3. THE capability-policy test SHALL pin all three values.
+3. `DescribeNamespace` SHALL return `limits.blob_size_limit_error = 2097152` and
+   `limits.memo_size_limit_error = 2097152`, the stock `limit.blobSize.error` and
+   `limit.memoSize.error` (`2*1024*1024`) (`namespace_handler.go:918-922`;
+   `common/dynamicconfig/constants.go:387-391, 397-401 @ v1.32.0`). These are the limits
+   Tokeira already enforces (`crates/tokeira-kernel/src/limits.rs:15, 19`), so the edge
+   SHALL read those constants rather than add new ones. `1.31.0` advertised the same
+   values (`namespace_handler.go:873-874`; `constants.go:317-318, 327-328 @ v1.31.0`).
+4. `DescribeNamespace` SHALL return `supports_schedules = true`, as `1.32.0` returns
+   `frontend.enableSchedules`, whose stock value is `true` (`namespace_handler.go:923`;
+   `constants.go:984-987 @ v1.32.0`), and Tokeira serves the schedule RPCs. `1.31.0` did
+   the same (`namespace_handler.go:876 @ v1.31.0`).
+5. `DescribeNamespace` SHALL return `capabilities.poller_autoscaling = true`, which
+   `1.32.0` sets unconditionally (`namespace_handler.go:914 @ v1.32.0`), as `1.31.0` did
+   (`namespace_handler.go:870 @ v1.31.0`).
+6. THE capability-policy test SHALL pin every value of this requirement. Example: a
+   `DescribeNamespace` on a new namespace returns limits `{blob_size_limit_error:
+   2097152, memo_size_limit_error: 2097152, workflow_task_completion_size_limit_error:
+   41943040}`, `supports_schedules: true` and `poller_autoscaling: true`.
 
 ### Requirement 8: Worker commands, stock posture
 
@@ -384,6 +408,16 @@ appear on the event that command records, as `1.32.0` stores them.
 5. `GetWorkflowExecutionHistory`, its reverse form, and the history on a workflow-task
    poll SHALL return each event's markers in field 304.
 6. Events that no command records SHALL carry no markers.
+7. WHEN a command of a kind in criterion 1 carries `user_metadata`, THE kernel SHALL
+   record it, unchanged, on the same event that receives the command's markers, and every
+   history read SHALL return it on that event. `1.32.0` copies it next to the markers,
+   with no gate and no check (`workflow_task_completed_handler.go:382-384`;
+   `components/nexusoperations/workflow/commands.go:236, 306 @ v1.32.0`). Today Tokeira
+   writes `user_metadata` only on the started event
+   (`crates/tokeira-edge/src/translate/history_serializer.rs:309-317`). Example: a
+   start-timer command with `user_metadata.summary` "wait for payment" yields a
+   `TIMER_STARTED` event whose `user_metadata.summary` is that payload. The protocol-message
+   rule of criterion 3 applies to it too.
 
 ### Requirement 10: External storage
 
@@ -395,10 +429,18 @@ storage failures handled as `1.32.0` handles them.
 1. THE server SHALL treat an `ExternalStorageReference` as payload content: it has no
    carrier in the API, and `1.32.0` neither reads nor validates it. Tokeira SHALL keep
    payload bytes and metadata as sent, as it does today.
-2. WHEN `RespondWorkflowTaskFailed` reports cause
-   `WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE` (38), THE
-   `WORKFLOW_TASK_FAILED` event SHALL record cause 38
-   (`service/history/api/respondworkflowtaskfailed/api.go:84-130 @ v1.32.0`).
+2. WHEN `RespondWorkflowTaskFailed` reports any cause other than
+   `WORKFLOW_TASK_FAILED_CAUSE_GRPC_MESSAGE_TOO_LARGE`, THE `WORKFLOW_TASK_FAILED` event
+   SHALL record that cause's number verbatim, including causes Tokeira's kernel does not
+   name and numbers the API does not define. `1.32.0` passes `request.GetCause()` to the
+   event unchanged (`service/history/api/respondworkflowtaskfailed/api.go:84-130
+   @ v1.32.0`). Today Tokeira records every cause it does not model as
+   `WORKFLOW_WORKER_UNHANDLED_FAILURE` (`crates/tokeira-edge/src/grpc/translate.rs:1738-1776`).
+   Example: a worker reporting `WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE` (38),
+   or `WORKFLOW_TASK_FAILED_CAUSE_RESET_STICKY_TASK_QUEUE` (7), gets a
+   `WORKFLOW_TASK_FAILED` event with cause 38, or 7.
+2a. `WORKFLOW_TASK_FAILED_CAUSE_GRPC_MESSAGE_TOO_LARGE` SHALL keep terminating the run,
+   as `1.32.0` does (`api.go:88-101 @ v1.32.0`) and Tokeira already does.
 3. THE server SHALL never itself produce cause 38, cause 40
    (`REQUEST_TOO_LARGE`) or a `WorkflowTaskCompletionBufferLostFailure`; in `1.32.0`
    all three need pagination or an SDK report
@@ -449,9 +491,3 @@ where the campaign records them.
    `INTERNAL` before any handler runs
    (`google.golang.org/protobuf/internal/impl/codec_field.go:175-178`,
    `decode.go:216-224`).
-2. An options batch whose mask names a path under `time_skipping_config.` SHALL be
-   recorded as a remaining difference: Tokeira refuses the batch start with the
-   partial-update text through its existing merge-fault seam
-   (`crates/tokeira-edge/src/translate/batch.rs:184-186`), while `1.32.0` starts the
-   batch and fails the update on each target, because its batch start makes no merge
-   check (`ValidateBatchOperation`, `service/worker/batcher/workflow.go:178 @ v1.32.0`).

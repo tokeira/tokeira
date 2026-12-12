@@ -49,16 +49,59 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
       schedule-activity check (update the kernel property test's expected text);
       user-metadata limits after the input-size check; callbacks refused when off.
     - _Requirements: 4.1, 4.2, 4.3, 4.4, 4.5_
-  - [ ] 1.7 Paused status keyword
+  - [ ] 1.7 Standalone start task-queue checks
+    - `crates/tokeira-edge/src/grpc/translate.rs`: make `validate_user_task_queue`
+      `pub(crate)`; its doc cites `common/tqid/task_queue_validator.go:74-149` and
+      `common/primitives/task_queues.go:45-72 @ v1.32.0`.
+    - `crates/tokeira-edge/src/grpc/workflow_service.rs` `start_activity_execution`:
+      resolve the namespace before any field check; then the start-delay check of
+      task 1.3; then `validate_user_task_queue(req.task_queue.as_ref())`, gated on
+      `bridge.is_enabled()`; then `validate_sa_request_metadata` and the checks that
+      follow it today. Whichever of tasks 1.3 and 1.7 lands second keeps this order.
+    - The reserved-queue refusal that `v132-lifecycle-fidelity` adds at the top of the
+      same handler (an inline `is_internal_per_ns_task_queue` test between the request
+      metadata check and the input check) moves into this one call: delete the inline test, since
+      `validate_user_task_queue` already ends with `reject_internal_per_ns_task_queue`.
+      Whichever of the two changes lands second makes the edit, so the handler has a
+      single queue check and the length check precedes the reserved check.
+    - `crates/tokeira-chasm-activity/src/validator.rs` `validate_and_normalize`: test
+      `task_queue.is_empty()`, not `trim().is_empty()`, with the text "missing task
+      queue name"; update the module docs to cite `1.32.0`.
+    - Example tests in `crates/tokeira-edge/src/grpc/workflow_service/tests/standalone.rs`,
+      one per row of Requirement 16's table, each failing on the code before this
+      task: an absent queue answers "taskQueue is not set" (today "task queue is not
+      set"); `{name: ""}` answers "missing task queue name" (today "task queue is not
+      set"); `{name: "  "}` is admitted (today refused); a 1001-byte name, a
+      `/_sys/orders` name and a sticky queue with a 1001-byte normal name are refused
+      with their texts (today admitted); a 1010-byte name beginning
+      `temporal-sys-per-ns-` answers "taskQueue length exceeds limit" (today admitted
+      on this branch, and the reserved-queue text with the reserved check of
+      `v132-lifecycle-fidelity` at the top of the handler); an empty name with a
+      1001-byte `request_id`, and an empty name with an input over the blob limit,
+      answer "missing task queue name" (today the request-id and input texts).
+    - In `validator.rs`, `missing_task_queue_is_rejected` asserts the refusal of `""`
+      with "missing task queue name" and the admission of `"  "` (it asserts today
+      that `"  "` is refused).
+    - _Requirements: 16.1, 16.2, 16.3, 16.4, 16.5, 16.6, 16.7, 16.8_
+  - [ ] 1.8 Property test: Property 15 — standalone task-queue check order
+    - Generated `task_queue` values (absent, empty, spaces, lengths around 1000
+      bytes, the `/_sys/` and `temporal-sys-per-ns-` prefixes, normal and sticky
+      kinds with any normal name) crossed with valid or faulty request id, activity
+      id and input, against the edge handler with the switch on; the answer is the
+      first fault in Requirement 16's order with its exact text.
+    - Tag: `// Feature: v132-standalone-activities, Property 15: standalone task-queue check order`
+    - _Requirements: 16.1, 16.2, 16.3, 16.4, 16.5, 16.6, 16.7_
+  - [ ] 1.9 Paused status keyword
     - `activity_status_to_proto` maps `Paused`; a query on `ExecutionStatus =
       'Paused'` is accepted.
     - _Requirements: 11.1, 11.2, 11.3_
-  - [ ] 1.8 Checkpoint: `TestStandaloneActivityTestSuite` and
+  - [ ] 1.10 Checkpoint: `TestStandaloneActivityTestSuite` and
     `TestActivityParityTestSuite` give identical counts three runs in a row, with the
     operator-command, batch and callback tests skipped by name (task 3.4); the Ledger
     row for Tier 6.33 and a new row for `TestActivityParityTestSuite` record the
-    counts.
-    - _Requirements: 2.5, 14.1, 14.3_
+    counts. No corpus test asserts the task-queue texts of Requirement 16; tasks 1.7
+    and 1.8 pin them, and the checkpoint confirms the suites stay at their counts.
+    - _Requirements: 2.5, 14.1, 14.3, 16.1_
 
 - [ ] 2. Group 2 — operator RPCs and workflow-activity operations
   - [ ] 2.1 Standalone_Path refusal
@@ -170,13 +213,14 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
 ```json
 {
   "1.1": [], "1.2": ["1.1"], "1.3": [], "1.4": ["1.3"], "1.5": ["1.4"],
-  "1.6": [], "1.7": [], "1.8": ["1.2", "1.5", "1.6", "1.7", "3.4"],
+  "1.6": [], "1.7": [], "1.8": ["1.7"], "1.9": [],
+  "1.10": ["1.2", "1.5", "1.6", "1.8", "1.9", "3.4"],
   "2.1": ["1.1"], "2.2": ["2.1"], "2.3": ["2.2"], "2.4": [], "2.5": ["2.4"],
   "2.6": [], "2.7": ["2.4"], "2.8": [], "2.9": ["2.6", "2.7", "2.8"],
   "2.10": ["2.3", "2.5", "2.9"],
   "3.1": [], "3.2": ["3.1"], "3.3.1": [], "3.3.2": ["1.1"], "3.3.3": ["1.1"],
   "3.3.4": ["3.3.1", "3.3.2", "3.3.3"], "3.4": [],
-  "3.5": ["1.8", "2.10", "3.2", "3.3.4", "3.4"]
+  "3.5": ["1.10", "2.10", "3.2", "3.3.4", "3.4"]
 }
 ```
 

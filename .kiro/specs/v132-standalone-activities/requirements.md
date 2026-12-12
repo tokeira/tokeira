@@ -17,6 +17,7 @@ differences between Temporal server `1.31.0` and `1.32.0` that the public
   activity API suites measure;
 - batch cancel, terminate and delete of standalone activities, which `1.32.0` refuses
   by default (a Stock_Rejection);
+- the order and texts of the standalone start's task-queue checks;
 - the open tasks of `.kiro/specs/activity-executions-first-class/`, which this spec
   absorbs (umbrella Requirement 9.1).
 
@@ -66,8 +67,10 @@ state-extension section of the run's stored state, and changes no storage schema
 - `v132-nexus` owns the completion-callback cap and callback routing. This spec
   owns only the refusal of callbacks on a standalone start while
   `activity.enableCallbacks` is at its default.
-- Refusing reserved per-namespace task queues on the standalone start and on the
-  options update is covered by a separate change and is not stated here.
+- `.kiro/specs/v132-lifecycle-fidelity/` states the refusal of reserved per-namespace
+  task queues on the activity surfaces, the standalone start among them. This spec
+  states where that refusal sits among the standalone start's other task-queue checks
+  (Requirement 16).
 
 ## Glossary
 
@@ -105,6 +108,10 @@ Denominator, Delta_Spec.
 - An empty `tokeirad` configuration serves standalone activities and delayed
   standalone starts in every namespace, as `1.32.0` does with its default dynamic
   configuration (`chasm/lib/activity/config.go:11-15, 31-35 @ v1.32.0`).
+- A standalone start checks its task queue right after the start delay, with the
+  checks and texts a client's workflow start uses: presence, name, the 1000-byte
+  length limit, the `/_sys/` prefix, a sticky queue's normal name, then the reserved
+  per-namespace queues.
 - The four Operator_RPCs are real handlers. The Embedded_Path validates the request
   as `1.32.0` does and acts on the Workflow_Activity through the Legacy_RPC
   machinery; the Standalone_Path answers the Stock_Rejection.
@@ -200,6 +207,17 @@ the same refusal:
 - **Timeout text is the `1.31.0` text** in both the standalone validator
   (`crates/tokeira-chasm-activity/src/validator.rs:161-165`) and the kernel's
   schedule-activity check (`crates/tokeira-kernel/src/kernel.rs:5677-5685`).
+- **The standalone start checks its task queue late, with one test and one text.**
+  The only check is the activity validator's: a name that is empty after trimming
+  answers "task queue is not set"
+  (`crates/tokeira-chasm-activity/src/validator.rs:74-78`). It runs after the request
+  id and identity lengths, the input size, the search attributes and the ID policies
+  (`crates/tokeira-edge/src/grpc/workflow_service.rs:3794-3830`). An absent queue and
+  an empty name both get that text, a name of spaces is refused, and nothing checks
+  the length, the `/_sys/` prefix or a sticky queue's normal name. The workflow start
+  already makes `1.32.0`'s checks with `validate_user_task_queue`
+  (`crates/tokeira-edge/src/grpc/translate.rs:2962-2990`), against the same 1000-byte
+  limit (`translate.rs:2809`; `crates/tokeira-engine/src/lib.rs:3181`).
 - **No user-metadata limit on the standalone start.** No check names
   `user_metadata.summary` anywhere in the edge or the activity crate.
 - **All_Selectors answer not-found.** `activity_control_target` maps `MatchAll` to
@@ -655,3 +673,67 @@ describe shows `sdk_name = "temporal-go"`; an activity that ran out of attempts 
 3. WHEN an activity closes with a failure, THE outcome SHALL carry the retry state the
    activity recorded when it closed (`activity.go:2002-2007`), in describe and in poll.
 
+
+### Requirement 16: Standalone start task-queue checks
+
+**User Story:** As an SDK user, I want a standalone start with a bad task queue refused
+with the message and in the order Temporal `1.32.0` uses, so that client code matching
+the message keeps working and a request with two faults names the same one.
+
+A standalone start checks its task queue right after the start delay and before any
+other field of the request. The name may be at most 1000 bytes, `1.32.0`'s default ID
+length limit (`limit.maxIDLength`, `common/dynamicconfig/constants.go:494-499 @
+v1.32.0`). Every refusal is `INVALID_ARGUMENT`, and no activity is created.
+
+| `task_queue` sent | Answer |
+|---|---|
+| absent | "taskQueue is not set" |
+| `{name: ""}` | "missing task queue name" |
+| `{name: "  "}` | accepted: a name of spaces is not empty |
+| `{name: <1001 bytes>}` | "taskQueue length exceeds limit" |
+| `{name: "/_sys/orders"}` | "task queue name cannot start with reserved prefix /_sys/" |
+| `{name: "orders", kind: STICKY, normal_name: <1001 bytes>}` | "taskQueue length exceeds limit" |
+| `{name: "temporal-sys-per-ns-tq"}` | "cannot use internal per-namespace task queue:temporal-sys-per-ns-tq" |
+| `{name: "temporal-sys-per-ns-" + 990 × "x"}` (1010 bytes) | "taskQueue length exceeds limit", not the reserved-queue refusal |
+| `{name: ""}` with a 1001-byte `request_id` | "missing task queue name": the queue is checked before the request id |
+| `{name: ""}` with an empty `activity_id` | "missing task queue name": the queue is checked before the activity id |
+
+#### Acceptance Criteria
+
+1. THE standalone start SHALL make its checks in this order and answer the first that
+   fails: the Standalone_Switch, the namespace lookup, the start delay (Requirement
+   3.1), the task-queue checks of criteria 2 to 7 in their order, and only then the
+   activity id and type, the retry policy, the priority, the timeouts (Requirement
+   4.1), the request
+   id and identity lengths, the ID reuse and conflict policies, the input size, the
+   user metadata (Requirement 4.3), the search attributes and the callbacks
+   (Requirement 4.5) (`chasm/lib/activity/frontend.go:97-108, 383-419`;
+   `chasm/lib/activity/validator.go:28-50, 92-130, 367-415 @ v1.32.0`).
+2. WHEN `task_queue` is absent, THE start SHALL answer "taskQueue is not set"
+   (`common/tqid/task_queue_validator.go:93-95 @ v1.32.0`).
+3. WHEN `task_queue.name` is empty, THE start SHALL answer "missing task queue name";
+   a standalone start has no default queue to fall back on
+   (`task_queue_validator.go:99-104`; `chasm/lib/activity/validator.go:39`). A name
+   that is not empty SHALL pass this check whatever characters it holds.
+4. WHEN `task_queue.name` is longer than 1000 bytes, THE start SHALL answer "taskQueue
+   length exceeds limit" (`task_queue_validator.go:106-108, 140-142`). The limit SHALL
+   be the ID length limit the standalone start already uses for its other ids, and the
+   length SHALL be counted in bytes.
+5. WHEN `task_queue.name` begins `/_sys/`, THE start SHALL answer "task queue name
+   cannot start with reserved prefix /_sys/" (`task_queue_validator.go:144-146`).
+6. WHEN `task_queue.kind` is `TASK_QUEUE_KIND_STICKY` and `task_queue.normal_name` is
+   not empty, THE start SHALL check `normal_name` against criterion 4's limit and
+   answer "taskQueue length exceeds limit" when it is longer; the normal name SHALL NOT
+   be checked for the `/_sys/` prefix (`task_queue_validator.go:110-118`).
+7. WHEN `task_queue.name` names a queue reserved for a per-namespace system worker, THE
+   start SHALL answer "cannot use internal per-namespace task queue:<name>"
+   (`NormalizeAndValidateUserDefined`, `task_queue_validator.go:74-85`;
+   `common/primitives/task_queues.go:45-72 @ v1.32.0`). This check SHALL run after
+   criteria 2 to 6, so a reserved name longer than 1000 bytes answers criterion 4's
+   message. The refusal itself and its text are stated by
+   `.kiro/specs/v132-lifecycle-fidelity/` (reserved per-namespace task queues on the
+   activity surfaces); this criterion fixes its place in the order.
+8. THE task-queue checks and their texts SHALL be the same as those a client's
+   `StartWorkflowExecution` makes on its task queue, because `1.32.0` judges both with
+   `NormalizeAndValidateUserDefined` and no parent queue
+   (`service/frontend/workflow_handler.go:645 @ v1.32.0`).

@@ -9,7 +9,8 @@ for a standalone activity they answer a fixed refusal. The release also changes 
 a workflow's activity is paused, reset, unpaused and updated.
 
 Tokeira already serves the standalone activity surface behind a switch that is off.
-This design turns the switch on, adds start delay to the activity component, wires
+This design turns the switch on, adds start delay to the activity component, checks
+a standalone start's task queue as the workflow start already does, wires
 the four RPCs onto the workflow-activity machinery Tokeira already has, refuses what
 `1.32.0` refuses, and brings the workflow-activity operations to `1.32.0`.
 
@@ -123,6 +124,43 @@ differs, the observable answer is the same:
   configuration.
 - With callbacks off, a non-empty `completion_callbacks` is refused instead of
   dropped.
+
+### Standalone start task-queue checks (Requirement 16)
+
+`1.32.0` judges a standalone start's queue with the same function a client's workflow
+start uses, `NormalizeAndValidateUserDefined` with no default name and no parent
+queue (`chasm/lib/activity/validator.go:28-40`; `service/frontend/workflow_handler.go:645
+@ v1.32.0`). Tokeira already mirrors that function for the workflow start, so the
+standalone start reuses it rather than growing a second copy.
+
+- **One check, at the edge, in `1.32.0`'s place.** `start_activity_execution` calls
+  `translate::validate_user_task_queue` (made `pub(crate)`; today it is private to
+  `crates/tokeira-edge/src/grpc/translate.rs:2971`) on `req.task_queue`. The handler's
+  order becomes: the admission and bridge gates as today; the namespace resolution,
+  moved up from after the input check; the start-delay check of Requirement 3.1; the
+  task-queue check; then the request id and identity lengths and every check that
+  follows them today. The call is gated on `bridge.is_enabled()`, like the request
+  metadata and input checks, so a start with the switch off still answers "Standalone
+  activity is disabled" whatever its queue.
+- **The reserved-queue refusal joins the same call.** `validate_user_task_queue` ends
+  with `reject_internal_per_ns_task_queue` (`translate.rs:1786`), after the length,
+  prefix and sticky checks. The reserved check that `v132-lifecycle-fidelity` places
+  in the standalone handler, between the request-metadata and input checks, is therefore removed, not kept beside this
+  call: one call makes the whole sequence, and the length check precedes the reserved
+  check as `task_queue_validator.go:74-85` requires.
+- **The limit is the one constant both paths already share.** The helper checks
+  against `translate::MAX_ID_LENGTH_LIMIT` (1000), the same value the bridge is
+  built with (`DEFAULT_MAX_ID_LENGTH`, `crates/tokeira-engine/src/lib.rs:3181`) and
+  `1.32.0`'s default `limit.maxIDLength`. Tokeira adopts no dynamic configuration, so
+  no option is added; the edge's request-metadata check keeps reading the bridge's
+  copy of the same number.
+- **The activity validator keeps a guard, not a second opinion.**
+  `validate_and_normalize` still refuses an empty queue, because the runtime's start
+  executor calls it without the edge. Its test becomes `is_empty()` with the text
+  "missing task queue name": with `trim()` it would refuse a name of spaces that the
+  edge has just accepted, and `1.32.0` accepts it (`task_queue_validator.go:136-149`).
+- **Nothing else moves.** No kernel change, no stored field, no history event: the
+  refusal is answered before the activity exists.
 
 ### Operator RPCs (Requirements 5, 6)
 
@@ -342,13 +380,23 @@ same state encoded without the section decodes every id as `""`.
 
 **Validates: Requirements 7.1, 7.2, 7.6**
 
+### Property 15: Standalone task-queue check order
+
+*For any* standalone start whose `task_queue` is absent, has an empty name, a name of
+any length up to 1100 bytes built from ordinary characters, the `/_sys/` prefix or a
+reserved per-namespace prefix, with any kind and normal name, and whose request id,
+activity id and input are each valid or faulty, the answer is the first fault in
+Requirement 16's order with its exact text, and a start with no fault is admitted.
+
+**Validates: Requirements 16.1, 16.2, 16.3, 16.4, 16.5, 16.6, 16.7**
+
 ## Testing Strategy
 
 - Property tests use `proptest` beside the code they exercise: Properties 1, 2 and
-  11 in `tokeira-chasm-activity` and `tokeira-edge`; 3, 4, 5, 9, 10 and 13 in
+  11 in `tokeira-chasm-activity` and `tokeira-edge`; 3, 4, 5, 9, 10, 13 and 15 in
   `tokeira-edge`; 6, 7, 8 and 12 in `tokeira-kernel` (pure models, no I/O); 14 in
   `tokeira-storage`. Each
   carries `// Feature: v132-standalone-activities, Property N: <title>`.
-- Example tests pin the exact texts of Requirements 4, 5, 6.1, 7.2 and 12.1.
+- Example tests pin the exact texts of Requirements 4, 5, 6.1, 7.2, 12.1 and 16.
 - Corpus checkpoints run on Conformance_Branch against `tokeirad --features
   conformance`, three times each.

@@ -1,0 +1,5 @@
+kind: fixed
+body: A schedule with nothing left to do is now removed seven days after its last event, as in v1.32.0.
+time: 2026-12-12T15:28:18+00:00
+custom:
+    Slice: 1d0e753f-f3e0-4cac-a3d1-30c8f317d444

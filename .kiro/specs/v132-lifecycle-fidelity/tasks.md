@@ -298,6 +298,19 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       pins the text, the dropped spellings, a registered custom attribute and the
       order against reserved names and malformed predicates.
     - _Requirements: 14.4, 14.5, 15.6, 15.7_
+  - [x] 3.11 Remove a schedule after its idle retention
+    - DONE 2026-12-12. `ScheduleStore::remove_expired`, `schedule_last_event` and
+      `SCHEDULE_RETENTION` in `crates/tokeira-runtime/src/schedule.rs`, called by
+      `evaluate_all_schedules` after each tick's actions.
+      `an_exhausted_schedule_expires_seven_days_after_its_last_action`,
+      `used_up_limited_actions_expire_seven_days_after_the_last_action`,
+      `a_schedule_that_can_still_fire_or_is_paused_never_expires`,
+      `an_update_before_the_expiration_moves_it`,
+      `a_backfilled_action_is_a_fresh_last_event`,
+      `a_passed_calendar_date_expires_seven_days_later`,
+      `a_calendar_without_a_year_bound_is_not_proven_exhausted` and
+      `the_engine_removes_an_expired_schedule_after_a_restart` pin the rule.
+    - _Requirements: 15.8_
   - [ ] 3.9 Checkpoint: bar green; `TestScheduleV1`, `TestScheduleCHASM`,
     `TestScheduleCountsVisibility`, `TestScheduleNextActionTimeVisibility`,
     `TestScheduleManyCalendars`, `TestScheduleFarFutureActionTimes` clean or classified

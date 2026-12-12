@@ -850,6 +850,22 @@ state size described as `1.32.0` describes them.
    `*/6`, THE calendar SHALL span the field's whole range (0–59, 0–59, 0–23); an empty
    field means 0 (`service/worker/scheduler/calendar.go:226-228 @ v1.32.0`). For
    example, `{second: "7", minute: "*", hour: "*"}` fires at second 7 of every minute.
+8. WHEN a schedule has been idle for 7 days since its last event, THE schedule SHALL be
+   removed: describe answers `NOT_FOUND` `schedule not found`, list and count leave it
+   out, and its ID is free for a new schedule. A schedule is idle unless it is paused,
+   or it may still take a scheduled action (it is not out of remaining actions) and its
+   spec has a time still to come. Its last event is the latest of its newest recent
+   action's actual time, its create time and its update time; an update moves it, a
+   trigger or a backfill moves it through the action it takes, and a pause or unpause
+   on its own does not. A buffered action or a running workflow does not keep it, and
+   a running workflow keeps running. The retention is a constant of 7 days, and a
+   restart neither loses nor moves the expiration
+   (`getRetentionExpiration`, `getLastEvent`,
+   `service/worker/scheduler/workflow.go:148, 203, 371-374, 806-809, 1027, 1679-1704`;
+   `service/frontend/workflow_handler.go:3692-3693, 4465-4472`;
+   `service/worker/scheduler/fx.go:32-36 @ v1.32.0`). For example, a schedule whose
+   only calendar date, 10:00 on 1 May, has passed and fired is described until 09:59:59
+   on 8 May and answers `NOT_FOUND` `schedule not found` from 10:00 on 8 May.
 
 ### Requirement 16: Reset linkage and chain reapply
 

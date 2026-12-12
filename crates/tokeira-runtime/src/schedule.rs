@@ -144,6 +144,73 @@ pub const DEFAULT_CATCHUP_WINDOW: Duration = Duration::days(365);
 /// (`chasm/lib/scheduler/config.go:89 @ v1.32.0`).
 pub const MIN_CATCHUP_WINDOW: Duration = Duration::seconds(10);
 
+/// How long a schedule with nothing left to do outlives its last event before
+/// it is removed. v1.32.0's default scheduler is the workflow-backed one
+/// (`history.enableCHASMSchedulerCreation` is off,
+/// `common/dynamicconfig/constants.go:3159-3163 @ v1.32.0`), whose
+/// `RetentionTime` is 7 days (`service/worker/scheduler/workflow.go:148, 203
+/// @ v1.32.0`). Tokeira keeps it as a constant rather than a setting.
+pub const SCHEDULE_RETENTION: Duration = Duration::days(7);
+
+/// How far ahead the idle check looks for a schedule's next spec time. It is
+/// the ceiling [`compute_next_times`] already searches to, so the check never
+/// scans further than describe does.
+const NEXT_TIME_HORIZON: Duration = Duration::days(366);
+
+/// The time of the last event that happened to a schedule: its creation, its
+/// last update, or its newest recent action
+/// (`getLastEvent`, `service/worker/scheduler/workflow.go:1694-1704 @ v1.32.0`).
+///
+/// It is derived from the stored create time, update time and recent actions
+/// rather than kept as a deadline of its own, so a reloaded schedule computes
+/// the same retention expiration and a restart can neither lose nor advance it.
+pub fn schedule_last_event(info: &ScheduleInfo) -> OffsetDateTime {
+    info.recent_actions
+        .last()
+        .map_or(info.create_time, |action| action.actual_time)
+        .max(info.create_time)
+        .max(info.update_time)
+}
+
+/// Whether no time of `spec` can fall after `horizon_end`, so that a search
+/// up to `horizon_end` that found none proves the spec exhausted.
+///
+/// This is deliberately conservative: removing a schedule cannot be undone, so
+/// a spec is treated as exhausted only when its end time or the years its
+/// calendars allow rule out every later time. An interval repeats until the
+/// end time, and a calendar without a year bound repeats every year (a 29
+/// February calendar can go more than a year between matches), so either
+/// keeps the schedule.
+fn spec_ends_by(spec: &ScheduleSpec, horizon_end: OffsetDateTime) -> bool {
+    if spec.end_time.is_some_and(|end| end <= horizon_end) {
+        return true;
+    }
+    if spec
+        .intervals
+        .iter()
+        .any(|interval| interval.interval > Duration::ZERO)
+    {
+        return false;
+    }
+    spec.structured_calendars.iter().all(|calendar| {
+        let Some(last_year) = calendar
+            .year
+            .iter()
+            .map(|range| range.start.max(range.end))
+            .max()
+        else {
+            return false;
+        };
+        // A calendar matches in the schedule's local time, which runs at most a
+        // day ahead of UTC, so its last possible time falls before 2 January
+        // of the following year in UTC.
+        last_year
+            .checked_add(1)
+            .and_then(|year| time::Date::from_calendar_date(year, Month::January, 2).ok())
+            .is_some_and(|date| date.midnight().assume_utc() <= horizon_end)
+    })
+}
+
 /// Resolve a requested catchup window to the one the schedule uses and
 /// describe reports.
 ///
@@ -319,6 +386,14 @@ pub enum ScheduleError {
 pub struct ScheduleStore {
     schedules: DashMap<(NamespaceId, ScheduleId), ScheduleEntry>,
     next_start: tokio::sync::Mutex<HashMap<NamespaceId, tokio::time::Instant>>,
+    /// The idle check's memo: for a schedule found able to fire again, the
+    /// conflict token it was checked at and the time until which that answer
+    /// holds. Calendar specs are matched second by second, so searching an
+    /// idle schedule's next time on every tick would cost up to a year's scan
+    /// each second; the answer cannot change until the schedule changes (its
+    /// token moves) or the time found arrives. It is a cache only: losing it
+    /// on restart repeats one search, never changes an expiration.
+    next_time_holds: DashMap<(NamespaceId, ScheduleId), (Vec<u8>, OffsetDateTime)>,
 }
 
 #[derive(Debug, Error)]
@@ -340,6 +415,9 @@ impl ScheduleStore {
         match self.schedules.entry(key) {
             dashmap::mapref::entry::Entry::Occupied(_) => Err(ScheduleError::AlreadyExists),
             dashmap::mapref::entry::Entry::Vacant(slot) => {
+                // A recreated schedule starts at the same token as the one it
+                // replaces, so a memo left from that one must not answer for it.
+                self.next_time_holds.remove(slot.key());
                 let token = entry.conflict_token.clone();
                 slot.insert(entry);
                 Ok(token)
@@ -392,10 +470,93 @@ impl ScheduleStore {
         namespace_id: NamespaceId,
         schedule_id: &ScheduleId,
     ) -> Result<(), ScheduleError> {
+        let key = (namespace_id, schedule_id.clone());
+        self.next_time_holds.remove(&key);
         self.schedules
-            .remove(&(namespace_id, schedule_id.clone()))
+            .remove(&key)
             .map(|_| ())
             .ok_or(ScheduleError::NotFound)
+    }
+
+    /// Remove every schedule whose retention has expired by `now`, and return
+    /// the ones removed.
+    ///
+    /// A schedule expires [`SCHEDULE_RETENTION`] after its last event
+    /// ([`schedule_last_event`]) once nothing holds it open. A paused schedule,
+    /// and one that may still take a scheduled action and has a next spec
+    /// time, never expire (`getRetentionExpiration`,
+    /// `service/worker/scheduler/workflow.go:1679-1691 @ v1.32.0`); v1.32.0's
+    /// scheduler exits once the expiration has passed (`:371-374, 806-809`).
+    /// Its third hold, an allow-all backfill still being worked through, has
+    /// no counterpart here: a backfill's actions are all processed before the
+    /// patch that requests it returns. Buffered actions and running workflows
+    /// hold nothing open, as in v1.32.0, and a running workflow keeps running.
+    ///
+    /// Removal is the same map removal [`Self::delete`] makes, so describe
+    /// answers `NOT_FOUND` `schedule not found` and list and count leave the
+    /// schedule out, as v1.32.0's frontend treats a closed scheduler
+    /// (`service/frontend/workflow_handler.go:4465-4472`,
+    /// `service/worker/scheduler/fx.go:32-36 @ v1.32.0`). It removes only the
+    /// version it judged: a request that changed the schedule meanwhile moved
+    /// its conflict token, and that schedule is left for the next tick to
+    /// judge again.
+    pub fn remove_expired(&self, now: OffsetDateTime) -> Vec<(NamespaceId, ScheduleId)> {
+        let mut removed = Vec::new();
+        for entry in self.all_active_schedules() {
+            if !self.retention_expired(&entry, now) {
+                continue;
+            }
+            let key = (entry.namespace_id, entry.schedule_id.clone());
+            if self
+                .schedules
+                .remove_if(&key, |_, current| {
+                    current.conflict_token == entry.conflict_token
+                })
+                .is_some()
+            {
+                self.next_time_holds.remove(&key);
+                removed.push(key);
+            }
+        }
+        removed
+    }
+
+    fn retention_expired(&self, entry: &ScheduleEntry, now: OffsetDateTime) -> bool {
+        if entry.state.paused
+            || deadline_after(schedule_last_event(&entry.info), SCHEDULE_RETENTION) > now
+        {
+            return false;
+        }
+        let can_take_scheduled_action =
+            !entry.state.limited_actions || entry.state.remaining_actions > 0;
+        !(can_take_scheduled_action && self.may_fire_after(entry, now))
+    }
+
+    /// Whether `entry`'s spec has a time after `now`, searched no further
+    /// than [`NEXT_TIME_HORIZON`] and remembered in `next_time_holds` until
+    /// the schedule changes or the time found arrives. Finding none within
+    /// the horizon proves exhaustion only when [`spec_ends_by`] says so;
+    /// otherwise the schedule is held for another horizon.
+    fn may_fire_after(&self, entry: &ScheduleEntry, now: OffsetDateTime) -> bool {
+        let key = (entry.namespace_id, entry.schedule_id.clone());
+        if let Some(hold) = self.next_time_holds.get(&key)
+            && hold.0 == entry.conflict_token
+            && now < hold.1
+        {
+            return true;
+        }
+        let horizon_end = deadline_after(now, NEXT_TIME_HORIZON);
+        let hold_until = match compute_next_times(&entry.spec, now, 1, &entry.schedule_id).first() {
+            Some(next) => *next,
+            None if spec_ends_by(&entry.spec, horizon_end) => {
+                self.next_time_holds.remove(&key);
+                return false;
+            }
+            None => horizon_end,
+        };
+        self.next_time_holds
+            .insert(key, (entry.conflict_token.clone(), hold_until));
+        true
     }
 
     /// List a namespace's schedules that satisfy `query`, ordered by schedule
@@ -1171,6 +1332,18 @@ pub async fn evaluate_all_schedules<R>(
             )
             .await;
         }
+    }
+    // Judged after this tick's actions, as v1.32.0 judges retention after a
+    // wake-up's actions (`service/worker/scheduler/workflow.go:360-374
+    // @ v1.32.0`): an action taken now is a fresh last event. Checking every
+    // tick is what wakes a schedule at its expiration, as the tick already
+    // wakes it for its next action.
+    for (namespace_id, schedule_id) in store.remove_expired(now) {
+        tracing::info!(
+            namespace_id = ?namespace_id,
+            schedule_id = %schedule_id.0,
+            "removed schedule: it had nothing left to do for the 7-day retention after its last event"
+        );
     }
 }
 
@@ -2460,6 +2633,281 @@ mod tests {
             .describe(namespace_id, &schedule_id)
             .expect("describe");
         assert_eq!(stored.info.action_count, 0);
+        shutdown(&mut runtime).await;
+    }
+
+    fn day(n: i64) -> OffsetDateTime {
+        OffsetDateTime::UNIX_EPOCH + Duration::days(n)
+    }
+
+    /// An interval schedule whose spec ended at day 1, with its one action
+    /// taken then.
+    fn exhausted_entry(id: &str) -> ScheduleEntry {
+        let mut entry = sample_entry(id);
+        entry.spec.end_time = Some(day(1));
+        entry.info.recent_actions.push(ScheduleActionResult {
+            schedule_time: day(1),
+            actual_time: day(1),
+            start_workflow_result: None,
+            start_workflow_status: WorkflowExecutionStatus::Completed,
+        });
+        entry
+    }
+
+    fn keys(entry: &ScheduleEntry) -> (NamespaceId, ScheduleId) {
+        (entry.namespace_id, entry.schedule_id.clone())
+    }
+
+    #[test]
+    fn an_exhausted_schedule_expires_seven_days_after_its_last_action() {
+        let store = ScheduleStore::new();
+        let entry = exhausted_entry("exhausted");
+        let (namespace_id, schedule_id) = keys(&entry);
+        store.create(entry).expect("create");
+
+        assert!(
+            store
+                .remove_expired(day(8) - Duration::seconds(1))
+                .is_empty()
+        );
+        assert_eq!(
+            store.remove_expired(day(8)),
+            vec![(namespace_id, schedule_id.clone())]
+        );
+
+        let error = store
+            .describe(namespace_id, &schedule_id)
+            .expect_err("expired");
+        assert_eq!(error, ScheduleError::NotFound);
+        assert_eq!(error.to_string(), "schedule not found");
+        let (listed, _) = store
+            .list(namespace_id, 10, &[], None, day(8))
+            .expect("list");
+        assert!(listed.is_empty());
+        assert_eq!(
+            store
+                .count_schedules(&namespace_id, None, day(8))
+                .expect("count"),
+            0
+        );
+        store
+            .create(exhausted_entry("exhausted"))
+            .expect("the ID is free again");
+    }
+
+    #[test]
+    fn used_up_limited_actions_expire_seven_days_after_the_last_action() {
+        let store = ScheduleStore::new();
+        let mut entry = sample_entry("limited-idle");
+        entry.state.limited_actions = true;
+        entry.state.remaining_actions = 0;
+        entry.info.recent_actions.push(ScheduleActionResult {
+            schedule_time: day(2),
+            actual_time: day(2),
+            start_workflow_result: None,
+            start_workflow_status: WorkflowExecutionStatus::Completed,
+        });
+        let (namespace_id, schedule_id) = keys(&entry);
+        store.create(entry).expect("create");
+
+        assert!(
+            store
+                .remove_expired(day(9) - Duration::seconds(1))
+                .is_empty()
+        );
+        assert_eq!(
+            store.remove_expired(day(9)),
+            vec![(namespace_id, schedule_id)]
+        );
+    }
+
+    #[test]
+    fn a_schedule_that_can_still_fire_or_is_paused_never_expires() {
+        let store = ScheduleStore::new();
+        let open = sample_entry("open-interval");
+        let mut paused = exhausted_entry("paused");
+        paused.state.paused = true;
+        store.create(open).expect("create");
+        store.create(paused).expect("create");
+
+        assert!(store.remove_expired(day(400)).is_empty());
+        assert!(store.remove_expired(day(800)).is_empty());
+    }
+
+    #[test]
+    fn an_update_before_the_expiration_moves_it() {
+        let store = ScheduleStore::new();
+        let entry = exhausted_entry("updated");
+        let (namespace_id, schedule_id) = keys(&entry);
+        let token = store.create(entry).expect("create");
+        store
+            .update(namespace_id, &schedule_id, &token, |entry| {
+                entry.info.update_time = day(4);
+            })
+            .expect("update");
+
+        assert!(store.remove_expired(day(8)).is_empty());
+        assert!(
+            store
+                .remove_expired(day(11) - Duration::seconds(1))
+                .is_empty()
+        );
+        assert_eq!(
+            store.remove_expired(day(11)),
+            vec![(namespace_id, schedule_id)]
+        );
+    }
+
+    // The spec's example: a schedule whose only calendar date passed at 10:00
+    // on 1 May is gone at 10:00 on 8 May.
+    #[test]
+    fn a_passed_calendar_date_expires_seven_days_later() {
+        let at = |month: Month, day: u8, hour: u8| {
+            time::Date::from_calendar_date(2026, month, day)
+                .expect("date")
+                .with_hms(hour, 0, 0)
+                .expect("time")
+                .assume_utc()
+        };
+        let only = |value: i32| {
+            vec![Range {
+                start: value,
+                end: value,
+                step: 1,
+            }]
+        };
+        let store = ScheduleStore::new();
+        let mut entry = sample_entry("first-of-may");
+        entry.spec = ScheduleSpec {
+            structured_calendars: vec![StructuredCalendarSpec {
+                second: only(0),
+                minute: only(0),
+                hour: only(10),
+                day_of_month: only(1),
+                month: only(5),
+                year: only(2026),
+                day_of_week: Vec::new(),
+                comment: String::new(),
+            }],
+            ..Default::default()
+        };
+        entry.info = ScheduleInfo::new(at(Month::April, 30, 9));
+        entry.info.recent_actions.push(ScheduleActionResult {
+            schedule_time: at(Month::May, 1, 10),
+            actual_time: at(Month::May, 1, 10),
+            start_workflow_result: None,
+            start_workflow_status: WorkflowExecutionStatus::Completed,
+        });
+        let (namespace_id, schedule_id) = keys(&entry);
+        store.create(entry).expect("create");
+
+        assert!(
+            store
+                .remove_expired(at(Month::May, 8, 10) - Duration::seconds(1))
+                .is_empty()
+        );
+        assert_eq!(
+            store.remove_expired(at(Month::May, 8, 10)),
+            vec![(namespace_id, schedule_id)]
+        );
+    }
+
+    #[test]
+    fn a_calendar_without_a_year_bound_is_not_proven_exhausted() {
+        let calendar = |year: Vec<Range>| ScheduleSpec {
+            structured_calendars: vec![StructuredCalendarSpec {
+                second: Vec::new(),
+                minute: Vec::new(),
+                hour: Vec::new(),
+                day_of_month: vec![Range {
+                    start: 29,
+                    end: 29,
+                    step: 1,
+                }],
+                month: vec![Range {
+                    start: 2,
+                    end: 2,
+                    step: 1,
+                }],
+                year,
+                day_of_week: Vec::new(),
+                comment: String::new(),
+            }],
+            ..Default::default()
+        };
+        let horizon_end = time::Date::from_calendar_date(2029, Month::March, 1)
+            .expect("date")
+            .midnight()
+            .assume_utc();
+        assert!(!spec_ends_by(&calendar(Vec::new()), horizon_end));
+        let bounded = |year: i32| {
+            calendar(vec![Range {
+                start: year,
+                end: year,
+                step: 1,
+            }])
+        };
+        assert!(spec_ends_by(&bounded(2028), horizon_end));
+        assert!(!spec_ends_by(&bounded(2029), horizon_end));
+    }
+
+    #[tokio::test]
+    async fn a_backfilled_action_is_a_fresh_last_event() {
+        let store = ScheduleStore::new();
+        let entry = exhausted_entry("backfilled");
+        let (namespace_id, schedule_id) = keys(&entry);
+        store.create(entry).expect("create");
+        let mut runtime = make_runtime(Arc::new(InMemoryStore::default()));
+
+        handle_due_action(
+            &store,
+            &runtime,
+            namespace_id,
+            &schedule_id,
+            day(1) - Duration::minutes(1),
+            Some(OverlapPolicy::AllowAll),
+            ActionOrigin::Manual,
+            day(6),
+        )
+        .await;
+
+        assert!(
+            store
+                .remove_expired(day(13) - Duration::seconds(1))
+                .is_empty()
+        );
+        assert_eq!(
+            store.remove_expired(day(13)),
+            vec![(namespace_id, schedule_id)]
+        );
+        shutdown(&mut runtime).await;
+    }
+
+    #[tokio::test]
+    async fn the_engine_removes_an_expired_schedule_after_a_restart() {
+        let before = ScheduleStore::new();
+        let entry = exhausted_entry("restarted");
+        let (namespace_id, schedule_id) = keys(&entry);
+        before.create(entry).expect("create");
+        let after = ScheduleStore::new();
+        for entry in before.all_schedules() {
+            after.create(entry).expect("reload");
+        }
+        let mut runtime = make_runtime(Arc::new(InMemoryStore::default()));
+
+        evaluate_all_schedules(
+            &after,
+            &runtime,
+            day(8) - Duration::seconds(2),
+            day(8) - Duration::seconds(1),
+        )
+        .await;
+        assert!(after.describe(namespace_id, &schedule_id).is_ok());
+        evaluate_all_schedules(&after, &runtime, day(8) - Duration::seconds(1), day(8)).await;
+        assert_eq!(
+            after.describe(namespace_id, &schedule_id),
+            Err(ScheduleError::NotFound)
+        );
         shutdown(&mut runtime).await;
     }
 

@@ -484,6 +484,23 @@ whatever the mode, as Requirement 14 asks.
   The running set and the recent action keep the started run's ID, so the action
   completes with the chain's last run (`service/worker/scheduler/activities.go:116-147,
   workflow.go:1609, 1636 @ v1.32.0`).
+- *Idle retention.* Each engine tick, after the tick's actions,
+  `ScheduleStore::remove_expired` in `crates/tokeira-runtime/src/schedule.rs` removes
+  every unpaused schedule whose last event (`schedule_last_event`: the newest recent
+  action's actual time, the create time and the update time) is at least
+  `SCHEDULE_RETENTION`, 7 days, old and that cannot fire again: it is out of remaining
+  actions, or its spec has no time still to come. The removal is the map removal delete
+  makes, guarded by the conflict token the schedule was judged at, so a request that
+  changes the schedule meanwhile keeps it. The expiration is derived from stored
+  fields, never stored itself, so a restart computes the same one. The next-time
+  search covers the 366 days describe's future action times cover; finding none proves
+  the spec exhausted only when its end time or its calendars' year bounds rule out
+  every later time, so a spec without a year bound, such as 29 February, is kept.
+  The answer is remembered per conflict token until the time found arrives, so an idle
+  calendar schedule is searched once rather than every tick. v1.32.0's third hold, an
+  allow-all backfill still in progress (`service/worker/scheduler/workflow.go:874-877
+  @ v1.32.0`), has no counterpart: Tokeira finishes a backfill's actions inside the
+  patch request.
 
 ### Phase D — reset
 

@@ -4731,7 +4731,6 @@ impl WorkflowService {
                 if entry.info.recent_actions.len() > 10 {
                     entry.info.recent_actions.remove(0);
                 }
-                entry.info.update_time = actual_time;
             })
             .map_err(|err| EdgeError::BadRequest(err.to_string()))?;
         Ok(())

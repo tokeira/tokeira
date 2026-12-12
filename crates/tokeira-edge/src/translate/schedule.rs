@@ -859,7 +859,7 @@ pub fn schedule_info_to_proto(info: &domain::ScheduleInfo) -> proto_schedule::Sc
             .map(to_proto_timestamp)
             .collect(),
         create_time: Some(to_proto_timestamp(info.create_time)),
-        update_time: Some(to_proto_timestamp(info.update_time)),
+        update_time: info.update_time.map(to_proto_timestamp),
         invalid_schedule_error: String::new(),
     };
     info
@@ -1197,6 +1197,22 @@ fn retry_policy_from_domain(value: &RetryPolicy) -> common::RetryPolicy {
 mod tests {
     use super::*;
     use tokeira_proto::taskqueue;
+
+    #[test]
+    fn describe_reports_an_update_time_only_after_an_update() {
+        let created = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(5);
+        let mut info = domain::ScheduleInfo::new(created);
+        let proto = schedule_info_to_proto(&info);
+        assert_eq!(proto.create_time, Some(to_proto_timestamp(created)));
+        assert_eq!(proto.update_time, None);
+
+        let updated = created + time::Duration::seconds(10);
+        info.update_time = Some(updated);
+        assert_eq!(
+            schedule_info_to_proto(&info).update_time,
+            Some(to_proto_timestamp(updated))
+        );
+    }
 
     #[test]
     fn a_wildcard_time_field_spans_its_whole_range() {

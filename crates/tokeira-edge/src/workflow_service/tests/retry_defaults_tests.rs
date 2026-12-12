@@ -557,6 +557,10 @@ async fn scheduled_retry_defaults(updated: bool, engine: bool) {
             .schedule_store
             .describe(tokeira_types::DEFAULT_NAMESPACE_ID, &id)
             .unwrap();
+        // Neither trigger path moves the update time; only an applied
+        // update does (`service/worker/scheduler/workflow.go:1027 @ v1.32.0`),
+        // and the update above replaces the action without setting it.
+        assert_eq!(entry.info.update_time, None);
         let stored = entry.action.start_workflow.retry_policy;
         assert_eq!(
             stored.as_ref().map(|p| p.backoff_coefficient),

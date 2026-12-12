@@ -2746,7 +2746,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 if replace_search_attributes {
                     entry.search_attributes = replacement.search_attributes;
                 }
-                entry.info.update_time = self.inner.clock().now();
+                entry.info.update_time = Some(self.inner.clock().now());
             })
             .map_err(schedule_error_status)?;
         Ok(Response::new(workflowservice::UpdateScheduleResponse {}))

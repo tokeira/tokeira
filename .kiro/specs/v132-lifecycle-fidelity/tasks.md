@@ -309,8 +309,17 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `a_backfilled_action_is_a_fresh_last_event`,
       `a_passed_calendar_date_expires_seven_days_later`,
       `a_calendar_without_a_year_bound_is_not_proven_exhausted` and
-      `the_engine_removes_an_expired_schedule_after_a_restart` pin the rule.
+      `the_engine_removes_a_loaded_schedule_on_its_first_tick_past_the_expiration` pin
+      the rule.
     - _Requirements: 15.8_
+  - [x] 3.12 Set a schedule's update time only on an update
+    - DONE 2026-12-12. `ScheduleInfo::update_time` is `Option<OffsetDateTime>`, `None`
+      at creation; `trigger_schedule_action` and the edge's `trigger_scheduled_workflow`
+      no longer write it, and describe emits it only when set.
+      `an_action_leaves_the_update_time_alone`, `update_sets_update_time`,
+      `create_initializes_info`, `describe_reports_an_update_time_only_after_an_update`
+      and the scheduled retry-defaults tests pin it.
+    - _Requirements: 15.9_
   - [ ] 3.9 Checkpoint: bar green; `TestScheduleV1`, `TestScheduleCHASM`,
     `TestScheduleCountsVisibility`, `TestScheduleNextActionTimeVisibility`,
     `TestScheduleManyCalendars`, `TestScheduleFarFutureActionTimes` clean or classified

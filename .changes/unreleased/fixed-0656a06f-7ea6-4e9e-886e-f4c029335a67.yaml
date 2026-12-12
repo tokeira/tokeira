@@ -1,0 +1,5 @@
+kind: fixed
+body: A schedule's update time now moves only on an update, as in v1.32.0; a schedule triggered but never updated describes with no update time.
+time: 2026-12-12T00:00:00+00:00
+custom:
+    Slice: 0656a06f-7ea6-4e9e-886e-f4c029335a67

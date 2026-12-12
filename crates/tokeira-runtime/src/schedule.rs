@@ -162,14 +162,16 @@ const NEXT_TIME_HORIZON: Duration = Duration::days(366);
 /// (`getLastEvent`, `service/worker/scheduler/workflow.go:1694-1704 @ v1.32.0`).
 ///
 /// It is derived from the stored create time, update time and recent actions
-/// rather than kept as a deadline of its own, so a reloaded schedule computes
-/// the same retention expiration and a restart can neither lose nor advance it.
+/// rather than kept as a deadline of its own: the retention expiration is
+/// never stored, so a store loaded with a schedule computes it from those
+/// fields alone. A never-updated schedule has no update time, which v1.32.0
+/// reads as the zero time and so leaves the maximum to the other two.
 pub fn schedule_last_event(info: &ScheduleInfo) -> OffsetDateTime {
     info.recent_actions
         .last()
         .map_or(info.create_time, |action| action.actual_time)
         .max(info.create_time)
-        .max(info.update_time)
+        .max(info.update_time.unwrap_or(info.create_time))
 }
 
 /// Whether no time of `spec` can fall after `horizon_end`, so that a search
@@ -259,7 +261,13 @@ pub struct ScheduleInfo {
     pub recent_actions: Vec<ScheduleActionResult>,
     pub future_action_times: Vec<OffsetDateTime>,
     pub create_time: OffsetDateTime,
-    pub update_time: OffsetDateTime,
+    /// When an update was last applied, or `None` for a schedule never
+    /// updated. Only an update sets it: creation sets `CreateTime` alone
+    /// (`service/worker/scheduler/workflow.go:276-278 @ v1.32.0`) and
+    /// `processUpdate` is the one writer of `UpdateTime` (`workflow.go:1027`),
+    /// so actions, triggers, backfills, pauses and unpauses leave it alone and
+    /// describe omits it until the first update.
+    pub update_time: Option<OffsetDateTime>,
 }
 
 impl ScheduleInfo {
@@ -275,7 +283,7 @@ impl ScheduleInfo {
             recent_actions: Vec::new(),
             future_action_times: Vec::new(),
             create_time: now,
-            update_time: now,
+            update_time: None,
         }
     }
 }
@@ -1859,7 +1867,6 @@ where
         if current.info.recent_actions.len() > 10 {
             current.info.recent_actions.remove(0);
         }
-        current.info.update_time = actual_time;
     });
     Ok(())
 }
@@ -2028,7 +2035,7 @@ mod tests {
             .expect("describe");
         assert_eq!(token, encode_token(1));
         assert_eq!(stored.info.create_time, create_time);
-        assert_eq!(stored.info.update_time, create_time);
+        assert_eq!(stored.info.update_time, None);
         assert_eq!(stored.info.action_count, 0);
         assert_eq!(stored.info.missed_catchup_window, 0);
         assert_eq!(stored.info.overlap_skipped, 0);
@@ -2178,11 +2185,11 @@ mod tests {
 
         let updated = store
             .update(namespace_id, &schedule_id, &token, |entry| {
-                entry.info.update_time = updated_at;
+                entry.info.update_time = Some(updated_at);
             })
             .expect("update");
 
-        assert_eq!(updated.info.update_time, updated_at);
+        assert_eq!(updated.info.update_time, Some(updated_at));
     }
 
     #[test]
@@ -2552,6 +2559,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_action_leaves_the_update_time_alone() {
+        let store = ScheduleStore::new();
+        let entry = sample_entry("action-update-time");
+        let namespace_id = entry.namespace_id;
+        let schedule_id = entry.schedule_id.clone();
+        store.create(entry).expect("create");
+        let mut runtime = make_runtime(Arc::new(InMemoryStore::default()));
+        let fire = |at: i64| {
+            trigger_schedule_action(
+                &store,
+                &runtime,
+                namespace_id,
+                &schedule_id,
+                OffsetDateTime::UNIX_EPOCH + Duration::seconds(at),
+                OffsetDateTime::UNIX_EPOCH + Duration::seconds(at),
+                true,
+            )
+        };
+
+        fire(10).await.expect("trigger");
+        let stored = store
+            .describe(namespace_id, &schedule_id)
+            .expect("describe");
+        assert_eq!(stored.info.action_count, 1);
+        assert_eq!(stored.info.update_time, None);
+
+        let updated_at = OffsetDateTime::UNIX_EPOCH + Duration::seconds(20);
+        store
+            .update(
+                namespace_id,
+                &schedule_id,
+                &stored.conflict_token,
+                |entry| {
+                    entry.info.update_time = Some(updated_at);
+                },
+            )
+            .expect("update");
+        fire(30).await.expect("trigger");
+        let stored = store
+            .describe(namespace_id, &schedule_id)
+            .expect("describe");
+        assert_eq!(stored.info.action_count, 2);
+        assert_eq!(stored.info.update_time, Some(updated_at));
+        shutdown(&mut runtime).await;
+    }
+
+    #[tokio::test]
     async fn engine_uses_start_workflow_path() {
         let store = ScheduleStore::new();
         let entry = sample_entry("engine-start");
@@ -2615,7 +2669,6 @@ mod tests {
         let mut entry = sample_entry("created-between-ticks");
         entry.spec.intervals[0].interval = Duration::seconds(5);
         entry.info.create_time = OffsetDateTime::UNIX_EPOCH + Duration::seconds(3);
-        entry.info.update_time = entry.info.create_time;
         let namespace_id = entry.namespace_id;
         let schedule_id = entry.schedule_id.clone();
         store.create(entry).expect("create");
@@ -2742,7 +2795,7 @@ mod tests {
         let token = store.create(entry).expect("create");
         store
             .update(namespace_id, &schedule_id, &token, |entry| {
-                entry.info.update_time = day(4);
+                entry.info.update_time = Some(day(4));
             })
             .expect("update");
 
@@ -2884,9 +2937,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_engine_removes_an_expired_schedule_after_a_restart() {
+    async fn the_engine_removes_a_loaded_schedule_on_its_first_tick_past_the_expiration() {
         let before = ScheduleStore::new();
-        let entry = exhausted_entry("restarted");
+        let entry = exhausted_entry("loaded");
         let (namespace_id, schedule_id) = keys(&entry);
         before.create(entry).expect("create");
         let after = ScheduleStore::new();

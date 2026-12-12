@@ -491,8 +491,8 @@ whatever the mode, as Requirement 14 asks.
   `SCHEDULE_RETENTION`, 7 days, old and that cannot fire again: it is out of remaining
   actions, or its spec has no time still to come. The removal is the map removal delete
   makes, guarded by the conflict token the schedule was judged at, so a request that
-  changes the schedule meanwhile keeps it. The expiration is derived from stored
-  fields, never stored itself, so a restart computes the same one. The next-time
+  changes the schedule meanwhile keeps it. The expiration is derived from the stored
+  create time, update time and recent actions, and is never stored itself. The next-time
   search covers the 366 days describe's future action times cover; finding none proves
   the spec exhausted only when its end time or its calendars' year bounds rule out
   every later time, so a spec without a year bound, such as 29 February, is kept.
@@ -501,6 +501,32 @@ whatever the mode, as Requirement 14 asks.
   allow-all backfill still in progress (`service/worker/scheduler/workflow.go:874-877
   @ v1.32.0`), has no counterpart: Tokeira finishes a backfill's actions inside the
   patch request.
+- *Update time.* `ScheduleInfo::update_time` in `crates/tokeira-runtime/src/schedule.rs`
+  is `None` until an update applies, and only `UpdateSchedule` sets it. Neither action
+  path, `trigger_schedule_action` nor the edge's `trigger_scheduled_workflow`, writes
+  it, so describe omits it for a schedule never updated and keeps the update's time
+  across later actions, as v1.32.0 does (`service/worker/scheduler/workflow.go:276-278,
+  1027 @ v1.32.0`). The idle retention's last event reads the actions' own times, so
+  it does not depend on the update time moving with them.
+- *Backfills, a difference that remains.* Tokeira works through a backfill's whole
+  range inside the PatchSchedule request: it lists every matching time, then takes each
+  one's overlap decision in turn, one store read and one store write per time, so the
+  request's time grows with the range. Under `BUFFER_ALL` no buffer limit applies and
+  nothing is counted in `buffer_dropped`. v1.32.0 queues the request and works through
+  it incrementally: past 1,000 queued backfill requests one is dropped and counted in
+  `BufferDropped` (`service/worker/scheduler/workflow.go:487-494 @ v1.32.0`); each pass
+  takes at most 10 actions, and only while fewer than 500 starts, half of the 1,000
+  `MaxBufferSize`, are buffered (`workflow.go:212-213, 847-872`); a start past 1,000
+  buffered is dropped and counted (`addStart`, `workflow.go:1354-1361`). For example,
+  one backfill of the hour from 09:00:00 to 10:00:00 on a 1-second schedule under
+  `BUFFER_ALL`, whose workflow never completes, matches 3,601 times. Tokeira starts one
+  run and buffers the other 3,600 before PatchSchedule answers, with `buffer_dropped`
+  0. v1.32.0 answers at once, then adds 10 of the backfill's times each time the
+  scheduler wakes, every second for this schedule: it starts one run, stops adding at
+  500 buffered starts and leaves the rest of the range queued until the buffer
+  drains, with `BufferDropped` 0. In both, the schedule's own firings keep buffering
+  behind the running workflow; v1.32.0 drops and counts each one past 1,000
+  buffered, and Tokeira buffers them all.
 
 ### Phase D — reset
 

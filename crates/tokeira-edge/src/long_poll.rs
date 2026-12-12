@@ -15,8 +15,10 @@
 //!
 //! Each task poll's wait cap is cut by a random amount, so polls that began together
 //! do not all end, and reconnect, together (`jittered_task_poll_timeout`). The gate
-//! draws the cut once per poll (`LongPollGate::task_poll_timeout`), and a test pins
-//! the draw ([`LongPollGate::with_pinned_poll_jitter`]).
+//! draws the cut for each wait a poll makes (`LongPollGate::task_poll_timeout`): once
+//! when it is admitted, and again each time a task it was handed is discarded
+//! (`LongPollGate::task_poll_wait`). A test pins the draw
+//! ([`LongPollGate::with_pinned_poll_jitter`]).
 
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
@@ -89,9 +91,9 @@ impl PollJitter {
     fn draw(self) -> f64 {
         match self {
             // The top 53 bits of a random UUID, scaled as Go's `rand.Float64` scales its
-            // 53 bits. The top 48 are random; of the five below them four are the
-            // UUID's fixed version and one is random, so the fixed bits weigh under
-            // 2^-48 of the draw. The edge already depends on `uuid` for its randomness;
+            // 53 bits. Only 49 of them are random: the top 48, and the lowest, while
+            // the four between are the UUID's fixed version. The fixed bits weigh
+            // under 2^-48 of the draw. The edge already depends on `uuid` for its randomness;
             // the draw only spreads poll expiries, so it needs no stronger source.
             Self::Random => (Uuid::new_v4().as_u128() >> 75) as f64 / (1u64 << 53) as f64,
             Self::Pinned(draw) => draw,
@@ -251,11 +253,31 @@ impl LongPollGate {
         self
     }
 
-    /// The wait cap of one task poll: `timeout` after this poll's jitter draw
-    /// ([`jittered_task_poll_timeout`]). Each call draws again, so a poll handler calls
-    /// it once, where it builds the poll's deadline.
+    /// The wait cap of one task poll: `timeout` after a fresh jitter draw
+    /// ([`jittered_task_poll_timeout`]). Each call draws again, as v1.32.0's
+    /// `pollTask` does each time it is called.
     pub(crate) fn task_poll_timeout(&self, timeout: Duration) -> Duration {
         jittered_task_poll_timeout(timeout, self.jitter.draw())
+    }
+
+    /// How long a task poll waits again, from now, after the task it was handed is
+    /// discarded: the wait cap and its jitter computed afresh, ending
+    /// [`TASK_POLL_TAIL_ROOM`] before the caller's deadline, and zero once no more than
+    /// that remains. v1.32.0's matching loops back into `pollTask` for a discarded
+    /// task, which computes the interval, draws the jitter and bounds the wait by the
+    /// caller's deadline each time
+    /// (`service/matching/matching_engine.go:3036-3050`;
+    /// `contextutil.WithDeadlineBuffer`, `common/contextutil/deadline.go @ v1.32.0`).
+    pub(crate) fn task_poll_wait(
+        &self,
+        caller_deadline: Option<Instant>,
+        timeout: Duration,
+    ) -> Duration {
+        let now = Instant::now();
+        task_poll_deadline(caller_deadline, now, self.task_poll_timeout(timeout))
+            .map_or(Duration::ZERO, |deadline| {
+                deadline.saturating_duration_since(now)
+            })
     }
 
     /// Take a place for one task poll, without waiting.
@@ -566,6 +588,34 @@ mod tests {
 
     fn deadline_after(now: Instant, millis: u64) -> Option<Instant> {
         Some(now + Duration::from_millis(millis))
+    }
+
+    // After a discarded task the wait is computed afresh from the moment of the
+    // discard: the jittered cap, ending a second before the caller's deadline, and
+    // nothing once only the tail room is left
+    // (service/matching/matching_engine.go:3036-3050 @ v1.32.0).
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_waits_afresh_after_a_discarded_task() {
+        let gate = LongPollGate::new(None).with_pinned_poll_jitter(0.5);
+        let caller = Instant::now() + Duration::from_secs(70);
+        assert_eq!(
+            gate.task_poll_wait(Some(caller), TASK_POLL_TIMEOUT),
+            Duration::from_secs(55)
+        );
+        assert_eq!(
+            gate.task_poll_wait(None, TASK_POLL_TIMEOUT),
+            Duration::from_secs(55)
+        );
+        tokio::time::advance(Duration::from_secs(40)).await;
+        assert_eq!(
+            gate.task_poll_wait(Some(caller), TASK_POLL_TIMEOUT),
+            Duration::from_secs(29)
+        );
+        tokio::time::advance(Duration::from_secs(29)).await;
+        assert_eq!(
+            gate.task_poll_wait(Some(caller), TASK_POLL_TIMEOUT),
+            Duration::ZERO
+        );
     }
 
     #[test]

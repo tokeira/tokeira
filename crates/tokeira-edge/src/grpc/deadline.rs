@@ -71,7 +71,7 @@ fn grpc_timeout(headers: &HeaderMap) -> Option<Duration> {
 /// Whether `request` is a gRPC call of the public Temporal API. gRPC's content type is
 /// `application/grpc`, alone or followed by `+` or `;`; gRPC-Web's
 /// `application/grpc-web` is a different protocol and is left to its own layer.
-fn is_public_grpc_call<B>(request: &Request<B>) -> bool {
+pub(crate) fn is_public_grpc_call<B>(request: &Request<B>) -> bool {
     if !request.uri().path().starts_with(PUBLIC_API_PATH_PREFIX) {
         return false;
     }

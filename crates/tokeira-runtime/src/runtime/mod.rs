@@ -206,6 +206,16 @@ fn polled_task_start_deadline(
     caller_deadline.map_or(budget, |caller| caller.min(budget))
 }
 
+/// A poll's wait after a discarded task for a caller with no wait of its own to
+/// compute: whatever remains of `timeout_after` from now, so every iteration ends
+/// together.
+fn fixed_poll_wait(
+    timeout_after: std::time::Duration,
+) -> impl Fn() -> std::time::Duration + Send + Sync {
+    let deadline = tokio::time::Instant::now() + timeout_after;
+    move || deadline.saturating_duration_since(tokio::time::Instant::now())
+}
+
 #[cfg(not(feature = "conformance"))]
 #[inline]
 fn cancel_worker_polls_on_shutdown() -> bool {

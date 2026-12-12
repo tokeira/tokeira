@@ -261,6 +261,7 @@ where
         worker_identity: tokeira_types::WorkerIdentity,
         timeout: std::time::Duration,
         caller_deadline: Option<tokio::time::Instant>,
+        rewait: &(dyn Fn() -> std::time::Duration + Send + Sync),
     ) -> Result<Option<tokeira_runtime::WorkflowActivation>> {
         self.runtime
             .poll_workflow_activation_within(
@@ -270,6 +271,7 @@ where
                 worker_identity,
                 timeout,
                 caller_deadline,
+                rewait,
             )
             .await
     }
@@ -351,9 +353,10 @@ where
         worker_identity: tokeira_types::WorkerIdentity,
         timeout: std::time::Duration,
         caller_deadline: Option<tokio::time::Instant>,
+        rewait: &(dyn Fn() -> std::time::Duration + Send + Sync),
     ) -> Result<Option<StartedActivityTask>> {
         self.runtime
-            .poll_activity_task_within(queue, worker_identity, timeout, caller_deadline)
+            .poll_activity_task_within(queue, worker_identity, timeout, caller_deadline, rewait)
             .await
     }
 
@@ -363,10 +366,18 @@ where
         worker_identity: tokeira_types::WorkerIdentity,
         timeout: std::time::Duration,
         caller_deadline: Option<tokio::time::Instant>,
+        rewait: &'a (dyn Fn() -> std::time::Duration + Send + Sync),
         wake: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>,
     ) -> Result<Option<StartedActivityTask>> {
         self.runtime
-            .poll_activity_task_until_woken(queue, worker_identity, timeout, caller_deadline, wake)
+            .poll_activity_task_until_woken(
+                queue,
+                worker_identity,
+                timeout,
+                caller_deadline,
+                rewait,
+                wake,
+            )
             .await
     }
 

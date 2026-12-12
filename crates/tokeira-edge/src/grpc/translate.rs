@@ -3835,7 +3835,16 @@ fn resolve_protocol_message_body(
             // (`validateResponseMsg`, `update/validation.go:80-88 @ v1.32.0`).
             let meta_update_id = response.meta.as_ref().map(|meta| meta.update_id.clone());
             let identity = response.meta.map(|meta| meta.identity).unwrap_or_default();
-            match response.outcome.and_then(|o| o.value) {
+            // A response without an outcome reaches the run, which fails the
+            // workflow task after the update's state and meta checks
+            // (`update/validation.go:80-88 @ v1.32.0`).
+            let Some(outcome) = response.outcome else {
+                return Ok(tokeira_kernel::UpdateProtocolBody::ResponseWithoutOutcome {
+                    update_id: protocol_instance_id,
+                    meta_update_id,
+                });
+            };
+            match outcome.value {
                 Some(
                     tokeira_proto::public::temporal::api::update::v1::outcome::Value::Success(
                         payloads,
@@ -3858,6 +3867,8 @@ fn resolve_protocol_message_body(
                     identity,
                     meta_update_id,
                 }),
+                // An outcome that is set but holds neither a success nor a
+                // failure has no form a completed event can record.
                 None => Err(ProtoConversionError::MissingField(
                     "update.v1.Response missing outcome",
                 )),
@@ -6187,10 +6198,19 @@ fn invalid_command_duration(
             WorkflowTaskFailedCause::BadStartTimerAttributes,
             invalid_timer_duration(attrs),
         ),
-        Attributes::ScheduleActivityTaskCommandAttributes(attrs) => (
-            WorkflowTaskFailedCause::BadScheduleActivityAttributes,
-            invalid_activity_duration(attrs),
-        ),
+        Attributes::ScheduleActivityTaskCommandAttributes(attrs) => {
+            // The kernel checks the queue ahead of this fault, against the run's
+            // own queue, which the edge does not hold.
+            task_queue = attrs
+                .task_queue
+                .as_ref()
+                .map(|queue| queue.name.clone())
+                .unwrap_or_default();
+            (
+                WorkflowTaskFailedCause::BadScheduleActivityAttributes,
+                invalid_activity_duration(attrs),
+            )
+        }
         Attributes::StartChildWorkflowExecutionCommandAttributes(attrs) => (
             WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
             invalid_child_workflow_duration(attrs),

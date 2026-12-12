@@ -2862,6 +2862,33 @@ fn update_activity_options_happy_path() {
     assert_eq!(activity.heartbeat_timeout, Some(Duration::seconds(30)));
 }
 
+// An options update may not move an activity onto a queue reserved for a
+// per-namespace system worker unless the run's own queue is reserved; the run is
+// left unchanged (service/history/api/updateactivityoptions/api.go:215, 223-241;
+// common/primitives/task_queues.go:57-72 @ v1.32.0).
+#[test]
+fn update_activity_options_refuses_a_reserved_queue() {
+    let reserved = |own: &str| {
+        let mut state = make_open_state_with_activity("activity-1");
+        state.task_queue = TaskQueueName(own.into());
+        let mut request = make_update_activity_options_request("activity-1");
+        request.task_queue = FieldChange::Set(TaskQueueName("temporal-sys-per-ns-tq".into()));
+        kernel().apply(
+            LoadedRun::Existing(state),
+            Command::UpdateActivityOptions(request),
+        )
+    };
+    assert_eq!(
+        reserved("queue").unwrap_err(),
+        Reject::InvalidActivityOptions(
+            "cannot use internal per-namespace task queue:temporal-sys-per-ns-tq (in parent \
+             component task queue: queue)"
+                .into()
+        )
+    );
+    assert!(reserved("temporal-sys-per-ns-own").is_ok());
+}
+
 #[test]
 fn update_activity_options_unknown_activity() {
     let reject = kernel()

@@ -915,6 +915,7 @@ where
             worker_identity,
             timeout_after,
             None,
+            &super::fixed_poll_wait(timeout_after),
         )
         .await
     }
@@ -923,7 +924,12 @@ where
     ///
     /// The wait and the start have separate budgets, as in v1.31.0: the wait ends
     /// at `timeout_after`, and a task matched before then gets
-    /// `POLLED_TASK_START_BUDGET` to start, capped at `caller_deadline`.
+    /// `POLLED_TASK_START_BUDGET` to start, capped at `caller_deadline`. When a
+    /// matched task turns out stale and is discarded, the poll waits again for
+    /// `rewait()`, which the caller computes afresh each time, as v1.32.0's
+    /// matching computes each `pollTask`'s wait and jitter anew
+    /// (`service/matching/matching_engine.go:3036-3050 @ v1.32.0`).
+    #[allow(clippy::too_many_arguments)]
     pub async fn poll_workflow_activation_within(
         &self,
         queue: QueueKey,
@@ -932,12 +938,13 @@ where
         worker_identity: WorkerIdentity,
         timeout_after: tokio::time::Duration,
         caller_deadline: Option<tokio::time::Instant>,
+        rewait: &(dyn Fn() -> tokio::time::Duration + Send + Sync),
     ) -> Result<Option<WorkflowActivation>> {
         // Polls create demand before the first take, even if no publication ever
         // reached matching. Sticky polls retain their notification/timer path.
         self.ready().await?;
         let _demand = (!is_sticky).then(|| self.register_workflow_poll(&queue));
-        let deadline = tokio::time::Instant::now() + timeout_after;
+        let mut deadline = tokio::time::Instant::now() + timeout_after;
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let polled = match self
@@ -1009,6 +1016,7 @@ where
                                 ?error,
                                 "discarded superseded workflow task from broker; re-polling"
                             );
+                            deadline = tokio::time::Instant::now() + rewait();
                             continue;
                         }
                         Err(error) if error.is::<crate::RetryableWorkflowTaskStart>() => {

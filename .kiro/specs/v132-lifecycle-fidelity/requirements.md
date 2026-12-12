@@ -959,9 +959,16 @@ that replay, reset and history readers see the update that ran.
     (`validateResponseMsg`, `service/history/workflow/update/validation.go:9-32,
     80-88`; `service/history/workflow/update/update.go:771-784`;
     `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:425-428
-    @ v1.32.0`). A response without an `outcome` is refused before the completion
-    reaches the run, as an invalid request, where `1.32.0` fails the workflow task with
-    `invalid *update.Response: outcome is not set`.
+    @ v1.32.0`). A response without an `outcome` SHALL fail the workflow task the same
+    way, with `invalid *update.Response: outcome is not set`, after the meta checks
+    (`validation.go:80-88 @ v1.32.0`). For example, a worker that accepts update `u1`
+    and answers it with a response whose meta names `u1` and which has no outcome gets
+    `BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE` with that message, and history records no
+    completed event; with no meta as well, the message is `invalid *update.Response:
+    meta is not set`. Difference from `1.32.0` that remains: a response whose outcome
+    is present but holds neither a success nor a failure is refused before it reaches
+    the run, as an invalid request, because Tokeira's completed event has no form
+    without one; `1.32.0` passes the check and records the empty outcome.
 
 ### Requirement 21: Start deduplication against the run's request ids
 
@@ -979,15 +986,22 @@ reused id never starts a second run.
 2. WHEN a `StartWorkflowExecution` carries a request id that the workflow's current
    run records, whether that run is running or closed, THE start SHALL be answered
    from that run before any conflict or reuse policy applies, and SHALL start nothing.
-   IF the id started the run, THEN the response SHALL be `started = true` with the
-   run's status and a link to its start event. Otherwise the response SHALL be
+   The run's entry for the id decides, as `1.32.0`'s does: IF the entry is the start
+   event's, THEN the response SHALL be `started = true` with the run's status and a
+   link to its start event. Otherwise the response SHALL be
    `started = false`, the run's id, first execution run id and status, a link that
    names the request id with event type `WORKFLOW_EXECUTION_OPTIONS_UPDATED`, and no
    eager workflow task (`service/history/api/startworkflow/api.go:338-359, 877-885
    @ v1.32.0`). For example, after an update with request id `u1` is accepted by a
    running workflow, a start with request id `u1` and conflict policy `FAIL` answers
    `started = false` and `RUNNING`, where a start with an unrecorded id answers
-   already-started.
+   already-started. An update whose request id equals the id that started the run
+   replaces the start's entry, since `1.32.0` keeps one entry for each id
+   (`AttachRequestID`, `service/history/workflow/mutable_state_impl.go:2584-2601 @
+   v1.32.0`): after a start with request id `s1` and an accepted update with request
+   id `s1`, a retried start with `s1` answers `started = false` with the request-id
+   link. A signal's entry stands aside: the run's start event then answers for the id
+   that started it.
 3. Signal-with-start SHALL signal a running workflow and otherwise start a run,
    without looking its request id up among a run's request ids, and SHALL answer
    `started = true` only for the run it created
@@ -1000,13 +1014,21 @@ reused id never starts a second run.
 
 Differences from `1.32.0` that remain:
 
-- With `history.enableCHASMSignalBacklinks` on, which is off by default, Tokeira keeps
-  a signal's request id in the same record as the ids above, for Describe, one entry
-  for each id. A signal that reuses an attached or update request id replaces that
-  id's entry, and a later start with the id then meets the ID policies. An attach or
-  an update that reuses a signal's request id replaces the signal's entry, where
-  `1.32.0`'s Describe shows the signal for a shared id
-  (`service/history/api/describeworkflow/api.go:173-181, 295-306 @ v1.32.0`).
+- Signal request ids. With `history.enableCHASMSignalBacklinks` on, which is off by
+  default and takes effect only with CHASM on
+  (`common/dynamicconfig/constants.go:3224-3227 @ v1.32.0`), `1.32.0` keeps
+  each signal's request id in the workflow's own record of incoming signals, apart
+  from the run's other request ids, and Describe lists both, the signal's entry
+  winning for an id held in both
+  (`service/history/workflow/mutable_state_impl.go:707-710`;
+  `service/history/api/describeworkflow/api.go:173-181, 295-306 @ v1.32.0`). Tokeira
+  keeps a signal's request id in the same record as the ids above, one entry for
+  each id, so a signal and another request that share an id replace each other's
+  entry. For example, with the switch on, after an update with request id `u1` is
+  accepted and a signal is then sent with request id `u1`, a start with request id
+  `u1` and conflict policy `FAIL` answers `started = false` from `1.32.0`, which still
+  holds the update's entry, and already-started from Tokeira, whose entry for `u1`
+  is now the signal's.
 - A run holds no entry for an update whose stored accepted or admitted event carries
   no request, which is every such event written by a release without the request
   forms. A state rebuilt from history cannot recover those ids, because the events
@@ -1018,17 +1040,110 @@ Differences from `1.32.0` that remain:
   `service/history/workflow/mutable_state_impl.go:5911-5917 @ v1.32.0`), with
   `history.enableUpdateCallbacks` on, which is off by default. Tokeira writes no such
   entry.
-- An update, or an update-with-start's update, whose request id equals the id that
-  started the run: `1.32.0` replaces the start's entry, so a retried start with that
-  id answers `started = false` (`service/history/api/startworkflow/api.go:340-358
-  @ v1.32.0`). Tokeira compares the start's own id first and answers
-  `started = true`.
 - A signal-with-start whose create loses a race to a run that holds its request id
   only as an update's request id: `1.32.0` reads the winning run's request ids and,
   finding its own, answers `started = false` without signalling
   (`signal_with_start_workflow.go:291-305 @ v1.32.0`). Tokeira signals that run. A
   winner that holds the id from its start or from an attach is not signalled again
   by either.
+
+### Requirement 22: Reserved per-namespace task queues on the activity surfaces
+
+**User Story:** As an operator, I want a workflow or a client unable to put an
+activity on a task queue reserved for a per-namespace system worker, so that only
+the system worker polls that queue.
+
+A reserved queue is any name that begins `temporal-sys-per-ns-`, and
+`temporal-sys-worker-controller-per-ns-tq` (`IsInternalPerNsTaskQueue`,
+`common/primitives/task_queues.go:45-49 @ v1.32.0`).
+
+#### Acceptance Criteria
+
+1. WHEN a workflow task schedules an activity on a reserved queue and the run's own
+   queue is not reserved, THE workflow task SHALL fail with
+   `BAD_SCHEDULE_ACTIVITY_ATTRIBUTES` and the message `cannot use internal
+   per-namespace task queue:<queue> (in parent component task queue: <run's queue>)`.
+   The check SHALL come before the activity's other attribute checks, the retry
+   policy and the timeouts among them, and before the duplicate activity id check
+   (`ValidateAndNormalizeEmbeddedActivity`, `chasm/lib/activity/validator.go:54-67`;
+   `service/history/api/command_attr_validator.go:117-127`;
+   `CheckInternalPerNsTaskQueueAllowed`, `common/primitives/task_queues.go:57-72 @
+   v1.32.0`). For example, a run on `orders` that schedules an activity on
+   `temporal-sys-per-ns-tq` has its workflow task failed with `cannot use internal
+   per-namespace task queue:temporal-sys-per-ns-tq (in parent component task queue:
+   orders)`, as `TestActivityAPIBatchSecurityTestSuite/TestScheduleActivityOnPerNSTQ_Blocked`
+   expects (`tests/activity_api_batch_security_test.go @ v1.32.0`). A run whose own
+   queue is reserved may schedule an activity on a reserved queue.
+2. WHEN `UpdateActivityOptions` leaves an activity on a reserved queue and the run's
+   own queue is not reserved, THE call SHALL be refused with `INVALID_ARGUMENT` and
+   the message of criterion 1, and SHALL change nothing
+   (`adjustActivityOptions`, `service/history/api/updateactivityoptions/api.go:215,
+   223-241 @ v1.32.0`). For example, an update of activity `a1`'s task queue to
+   `temporal-sys-per-ns-tq` on a run on `orders` answers `INVALID_ARGUMENT` `cannot
+   use internal per-namespace task queue:temporal-sys-per-ns-tq (in parent component
+   task queue: orders)`.
+3. WHEN `StartActivityExecution` names a reserved queue, THE call SHALL be refused
+   with `INVALID_ARGUMENT` and `cannot use internal per-namespace task
+   queue:<queue>`, with no parent named, before the activity's other checks and its
+   input size (`ValidateAndNormalizeStandaloneActivity`,
+   `chasm/lib/activity/validator.go:28-40 @ v1.32.0`). For example, a standalone
+   activity on `temporal-sys-per-ns-tq` answers `INVALID_ARGUMENT` `cannot use
+   internal per-namespace task queue:temporal-sys-per-ns-tq`.
+4. A continue-as-new or a child workflow on a reserved queue SHALL fail the workflow
+   task with `1.32.0`'s texts: `error validating ContinueAsNewWorkflowExecutionCommand
+   TaskQueue: <refusal>. WorkflowType=<type> TaskQueue=<queue as protobuf text>` and
+   `invalid TaskQueue on StartChildWorkflowExecutionCommand: <refusal>.
+   WorkflowId=<id> WorkflowType=<type> Namespace=<namespace> TaskQueue=<queue as
+   protobuf text>`, where the refusal is criterion 1's
+   (`service/history/api/command_attr_validator.go:418-421, 543-546 @ v1.32.0`).
+
+Difference from `1.32.0` that remains: `UpdateActivityExecutionOptions` for a
+standalone activity answers `UNIMPLEMENTED`, so its reserved-queue refusal
+(`chasm/lib/activity/validator.go:560-566 @ v1.32.0`) belongs to the standalone
+activity specification.
+
+### Requirement 23: Resource-exhausted cause and scope headers
+
+**User Story:** As an operator or client library, I want a resource-exhausted
+answer to name its cause and scope in response headers, as `1.32.0` does, so that a
+proxy or client can act on them without decoding the status.
+
+#### Acceptance Criteria
+
+1. WHEN a public `WorkflowService` or `OperatorService` call over gRPC answers
+   `RESOURCE_EXHAUSTED` with a `ResourceExhaustedFailure` cause and scope, THE answer
+   SHALL carry the response headers `x-resource-exhausted-cause` and
+   `x-resource-exhausted-scope`, whose values are the enum value names, in a header
+   frame ahead of the trailers that carry the status
+   (`NewFrontendServiceErrorInterceptor`,
+   `common/rpc/interceptor/frontend_service_error.go:15-55`; installed in
+   `service/frontend/fx.go:291 @ v1.32.0`). For example, a start refused under load
+   answers `RESOURCE_EXHAUSTED` with the headers `x-resource-exhausted-cause:
+   RESOURCE_EXHAUSTED_CAUSE_SYSTEM_OVERLOADED` and `x-resource-exhausted-scope:
+   RESOURCE_EXHAUSTED_SCOPE_SYSTEM`, and an update over the in-flight limit answers
+   with `RESOURCE_EXHAUSTED_CAUSE_CONCURRENT_LIMIT` and
+   `RESOURCE_EXHAUSTED_SCOPE_NAMESPACE`.
+2. A `RESOURCE_EXHAUSTED` answer without that detail, such as a transport's frame
+   limit, SHALL carry neither header, and no other status SHALL carry them.
+3. THE HTTP API SHALL send neither header: `1.32.0`'s HTTP error handler writes only
+   the content type, the status code and the body
+   (`service/frontend/http_api_server.go:290-317 @ v1.32.0`).
+
+### Requirement 24: A task poll's wait after a discarded task
+
+**User Story:** As a worker, I want a poll that is handed a task it cannot start to
+wait again as long as a new poll would, so that its wait matches `1.32.0`'s.
+
+#### Acceptance Criteria
+
+1. WHEN a workflow or activity task poll is handed a task that the run's owner
+   refuses as stale, THE poll SHALL discard it and wait again for the wait cap and a
+   random cut computed afresh, ending one second before the caller's deadline, and
+   SHALL answer empty at once when no more than that second remains
+   (`pollTask`, `service/matching/matching_engine.go:75-82, 3036-3050`;
+   `contextutil.WithDeadlineBuffer`, `common/contextutil/deadline.go:16-39 @ v1.32.0`).
+   For example, a poll with a 70-second deadline that discards a task 40 seconds in
+   waits up to 29 more seconds, not until the end of the wait it began with.
 
 ## Iteration and Feedback Notes
 

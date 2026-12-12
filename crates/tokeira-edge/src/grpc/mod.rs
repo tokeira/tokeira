@@ -5,6 +5,7 @@ pub mod errors;
 pub mod metadata;
 pub mod operator_service;
 pub(crate) mod payload_limits;
+pub mod resource_exhausted;
 pub mod runtime_adapter;
 pub mod status_limit;
 pub mod tracing_interceptor;

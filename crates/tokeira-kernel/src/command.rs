@@ -2267,6 +2267,17 @@ pub enum UpdateProtocolBody {
     /// InvalidArgument "…referenced absent message ID", Req 6.1;
     /// workflow_task_completed_handler.go @ v1.31.0).
     UnresolvedMessage { message_id: String },
+    /// A worker's response with no `outcome`. The kernel makes the checks a
+    /// [`Self::Completed`] gets, then fails the workflow task, as `1.32.0`
+    /// checks the outcome last (`validateResponseMsg`,
+    /// `service/history/workflow/update/validation.go:80-88 @ v1.32.0`). No
+    /// stored type holds this enum; the variant still comes last, so that no
+    /// other variant's index in an index-based serialization can move.
+    ResponseWithoutOutcome {
+        update_id: String,
+        /// As [`Self::Completed`]'s `meta_update_id`.
+        meta_update_id: Option<String>,
+    },
 }
 
 /// Request from the timer scanner when a timer's deadline
@@ -2485,6 +2496,9 @@ pub enum WorkflowCommand {
     /// Preserve proto-only duration errors until the kernel can atomically fail
     /// and reschedule the workflow task. Continue-as-new context is resolved
     /// against the authoritative run, because omitted names inherit its values.
+    /// An activity schedule carries its task queue too, because `1.32.0` checks
+    /// the queue before the retry policy and the timeouts, and only the run
+    /// knows whether its own queue exempts a reserved one.
     InvalidDuration {
         cause: WorkflowTaskFailedCause,
         message: String,

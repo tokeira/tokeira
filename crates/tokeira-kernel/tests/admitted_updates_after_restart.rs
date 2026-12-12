@@ -867,6 +867,56 @@ fn a_response_must_name_its_update() {
     assert_eq!(respond(Some("update")), Ok(()));
 }
 
+/// A response without an outcome reaches the run, which fails the workflow
+/// task after the update's state and meta checks
+/// (`validateResponseMsg`, `update/validation.go:80-88 @ v1.32.0`).
+#[test]
+fn a_response_without_an_outcome_fails_the_task_after_its_meta() {
+    let id = BTreeSet::from(["update".to_string()]);
+    let respond = |accept: bool, meta_update_id: Option<&str>| {
+        let state = with_task(
+            with_updates(open_state(), &id, &BTreeSet::new(), 0),
+            WorkflowTaskType::Normal,
+            true,
+        );
+        let response = UpdateProtocolBody::ResponseWithoutOutcome {
+            update_id: "update".into(),
+            meta_update_id: meta_update_id.map(str::to_string),
+        };
+        let messages = if accept {
+            vec![message(0, accepted("update")), message(1, response)]
+        } else {
+            vec![message(0, response)]
+        };
+        BasicKernel
+            .apply(
+                LoadedRun::Existing(state.clone()),
+                completion(&state, messages, vec!["update".into()], usize::MAX),
+            )
+            .map(|_| ())
+            .unwrap_err()
+    };
+    let refused = |message: &str| Reject::BadUpdateMessage {
+        message: message.into(),
+        not_found: false,
+    };
+    assert_eq!(
+        respond(true, Some("update")),
+        refused("invalid *update.Response: outcome is not set")
+    );
+    assert_eq!(
+        respond(true, None),
+        refused("invalid *update.Response: meta is not set")
+    );
+    assert_eq!(
+        respond(false, Some("update")),
+        refused(
+            "invalid state transition attempted for Update update: received \
+             *update.Response message while in state Sent"
+        )
+    );
+}
+
 /// The update's state is checked before the response's content: a response
 /// for an update the worker never accepted answers the state error, whatever
 /// its `meta` holds (`update/update.go:771-784 @ v1.32.0`).

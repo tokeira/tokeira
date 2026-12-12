@@ -447,6 +447,10 @@ none of these. The departures are:
 2. **Where a start is refused.** v1.32.0's cache can refuse any start that needs the execution, including one
    that would return an existing run. Tokeira refuses only at the new-run point, after the policies, so a
    deduplicated or `USE_EXISTING` start is never refused. The refusal itself has `ErrCacheFull`'s shape.
+   Update-with-Start takes at most one place across its two attempts: when a closing run aborts the update,
+   the second attempt does not ask again if the first was admitted. v1.32.0 builds a fresh starter for that
+   attempt, so its cache check runs again (`service/history/api/multioperation/api.go:137-141`;
+   `service/history/api/startworkflow/api.go:198-201, 235-250 @ v1.32.0`).
 3. **How polls are counted.** v1.32.0 counts open polls per namespace and per method. Tokeira's emergency cap
    counts every task poll together. The refusal still has `ErrNamespaceCountLimitServerBusy`'s shape, scope
    `NAMESPACE`, so an SDK treats it as it treats v1.32.0's.

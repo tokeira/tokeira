@@ -737,8 +737,9 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         worker_identity: tokeira_types::WorkerIdentity,
         timeout: std::time::Duration,
         caller_deadline: Option<tokio::time::Instant>,
+        rewait: &(dyn Fn() -> std::time::Duration + Send + Sync),
     ) -> Result<Option<WorkflowActivation>> {
-        let _ = caller_deadline;
+        let _ = (caller_deadline, rewait);
         self.poll_workflow_activation_with_kind(
             queue,
             normal_queue,
@@ -815,8 +816,9 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         worker_identity: tokeira_types::WorkerIdentity,
         timeout: std::time::Duration,
         caller_deadline: Option<tokio::time::Instant>,
+        rewait: &(dyn Fn() -> std::time::Duration + Send + Sync),
     ) -> Result<Option<StartedActivityTask>> {
-        let _ = caller_deadline;
+        let _ = (caller_deadline, rewait);
         self.poll_activity_task(queue, worker_identity, timeout)
             .await
     }
@@ -830,10 +832,11 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         worker_identity: tokeira_types::WorkerIdentity,
         timeout: std::time::Duration,
         caller_deadline: Option<tokio::time::Instant>,
+        rewait: &'a (dyn Fn() -> std::time::Duration + Send + Sync),
         wake: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
     ) -> Result<Option<StartedActivityTask>> {
         drop(wake);
-        self.poll_activity_task_within(queue, worker_identity, timeout, caller_deadline)
+        self.poll_activity_task_within(queue, worker_identity, timeout, caller_deadline, rewait)
             .await
     }
 
@@ -5300,6 +5303,11 @@ impl WorkflowService {
                 };
                 let is_sticky = req.is_sticky;
                 let caller_deadline = req.caller_deadline;
+                let poll_timeout = req.timeout;
+                let rewait = || {
+                    self.long_polls
+                        .task_poll_wait(caller_deadline, poll_timeout)
+                };
                 let internal = to_internal::poll_request(req, &ctx)?;
                 let scaling_queue = internal.queue.clone();
                 if internal.queue.deployment.is_some() {
@@ -5323,6 +5331,7 @@ impl WorkflowService {
                             internal.worker_identity.clone(),
                             poll_deadline.saturating_duration_since(tokio::time::Instant::now()),
                             caller_deadline,
+                            &rewait,
                         ),
                     )
                     .await;
@@ -7792,6 +7801,20 @@ impl WorkflowService {
                     namespace_id,
                 );
                 let caller_deadline = req.caller_deadline;
+                let poll_timeout = req.timeout;
+                // A discarded task restarts the wait, and the end of that fresh wait is
+                // kept here: a standalone wake that finds no work re-enters the poll,
+                // which must resume the wait it is in, not the one it began with.
+                let wait_ends = std::sync::Mutex::new(deadline);
+                let wait_end = || *wait_ends.lock().expect("poll wait end lock poisoned");
+                let rewait = || {
+                    let wait = self
+                        .long_polls
+                        .task_poll_wait(caller_deadline, poll_timeout);
+                    *wait_ends.lock().expect("poll wait end lock poisoned") =
+                        tokio::time::Instant::now() + wait;
+                    wait
+                };
                 let internal = to_internal::poll_activity_request(req, &ctx)?;
                 let scaling_queue = internal.queue.clone();
                 if internal.queue.deployment.is_some() {
@@ -7849,8 +7872,10 @@ impl WorkflowService {
                                 .poll_activity_task_until_woken(
                                     internal.queue.clone(),
                                     internal.worker_identity.clone(),
-                                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                                    wait_end()
+                                        .saturating_duration_since(tokio::time::Instant::now()),
                                     caller_deadline,
+                                    &rewait,
                                     Box::pin(async {
                                         wake_result = Some(
                                             bridge
@@ -7868,8 +7893,10 @@ impl WorkflowService {
                                 .poll_activity_task_within(
                                     internal.queue.clone(),
                                     internal.worker_identity.clone(),
-                                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                                    wait_end()
+                                        .saturating_duration_since(tokio::time::Instant::now()),
                                     caller_deadline,
+                                    &rewait,
                                 )
                                 .await
                         }
@@ -7889,7 +7916,7 @@ impl WorkflowService {
                         break started;
                     };
                     wake_result?;
-                    if tokio::time::Instant::now() >= deadline {
+                    if tokio::time::Instant::now() >= wait_end() {
                         break Ok(None);
                     }
                     if let Some(bridge) = standalone
@@ -7905,7 +7932,7 @@ impl WorkflowService {
                         return Ok(ActivityPollResult::Standalone(task));
                     }
                     // Another poller or a stale dispatch can consume the wake. Keep
-                    // this poll's original deadline, admission, rate slot and permit.
+                    // this poll's current wait, admission, rate slot and permit.
                 };
                 // A normal empty result is the long-poll timeout path and must
                 // refresh, while client cancellation drops the future before

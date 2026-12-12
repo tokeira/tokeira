@@ -1259,6 +1259,31 @@ fn is_server_failure(failure: &tokeira_proto::failure::Failure, message: &str) -
         )
 }
 
+// A standalone activity has no parent component, so a queue reserved for a
+// per-namespace system worker is refused, ahead of the input's size
+// (chasm/lib/activity/validator.go:28-40; common/primitives/task_queues.go:57-72
+// @ v1.32.0).
+#[tokio::test]
+async fn a_standalone_activity_on_a_reserved_queue_is_refused() {
+    let h = Harness::new();
+    let limit = 2 * 1024 * 1024;
+    let mut request = start_activity_request("reserved", payloads_encoding_to(limit + 1), None);
+    request.task_queue = Some(tokeira_proto::taskqueue::TaskQueue {
+        name: "temporal-sys-per-ns-tq".into(),
+        ..Default::default()
+    });
+    let error = h
+        .grpc
+        .start_activity_execution(Request::new(request))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(
+        error.message(),
+        "cannot use internal per-namespace task queue:temporal-sys-per-ns-tq"
+    );
+}
+
 // `payload-admission-limits` criterion 2.9.
 #[tokio::test]
 async fn standalone_inputs_and_reasons_over_the_blob_size_limit_are_refused() {

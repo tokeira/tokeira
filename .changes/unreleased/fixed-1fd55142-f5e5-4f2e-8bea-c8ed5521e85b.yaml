@@ -1,0 +1,5 @@
+kind: fixed
+body: A RESOURCE_EXHAUSTED gRPC answer now carries the x-resource-exhausted-cause and x-resource-exhausted-scope response headers.
+time: 2026-12-12T00:00:00+00:00
+custom:
+    Slice: 1fd55142-f5e5-4f2e-8bea-c8ed5521e85b

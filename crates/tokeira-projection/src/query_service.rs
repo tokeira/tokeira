@@ -18,16 +18,41 @@ use tokeira_types::{ArchetypeId, NamespaceId};
 use uuid::Uuid;
 
 use crate::{
-    filter::compile_filter,
+    filter::{QueryRefusal, QuerySurface, compile_query},
     store::VisibilityStore,
-    types::{GroupByField, PageBounds, PageToken, RollupDimension, SortOrder, SystemField},
+    types::{
+        CompiledFilter, GroupByField, PageBounds, PageToken, RollupDimension, SortOrder,
+        SystemField,
+    },
 };
 
 /// A caller-supplied visibility expression that cannot be parsed, typed, or
-/// resolved against the namespace search-attribute registry.
+/// resolved against the namespace search-attribute registry. It displays as the
+/// whole `INVALID_ARGUMENT` message `1.32.0` sends, `invalid query: ` followed by the
+/// converter's text (`ConverterError.ToInvalidArgument`,
+/// `common/persistence/visibility/store/query/errors.go:34-36 @ v1.32.0`); the field
+/// holds the converter's text alone.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
+#[error("invalid query: {0}")]
 pub struct InvalidVisibilityQuery(pub String);
+
+/// Compile a public query for `surface`. A refusal becomes [`InvalidVisibilityQuery`];
+/// a registry that cannot be read stays a store error, so it never reaches the
+/// caller as a query refusal.
+async fn compile_public_query<S: VisibilityStore + ?Sized>(
+    store: &S,
+    query: Option<&str>,
+    namespace_id: NamespaceId,
+    surface: QuerySurface,
+) -> Result<CompiledFilter> {
+    compile_query(query, namespace_id, store, surface)
+        .await
+        .map(|compiled| compiled.filter)
+        .map_err(|error| match error.downcast::<QueryRefusal>() {
+            Ok(refusal) => InvalidVisibilityQuery(refusal.0).into(),
+            Err(other) => other,
+        })
+}
 
 #[derive(Debug)]
 pub struct VisibilityQueryService<S> {
@@ -50,9 +75,13 @@ where
         req: ListWorkflowExecutionsRequest,
     ) -> Result<ListWorkflowExecutionsResponse> {
         let namespace_id = parse_namespace(&req.namespace)?;
-        let mut filter = compile_filter(req.query.as_deref(), namespace_id, &self.store)
-            .await
-            .map_err(|error| InvalidVisibilityQuery(error.to_string()))?;
+        let mut filter = compile_public_query(
+            &self.store,
+            req.query.as_deref(),
+            namespace_id,
+            QuerySurface::Workflow,
+        )
+        .await?;
         // Scope to the workflow archetype so the shared index never lists
         // activities (or other archetypes) through the workflow endpoint
         // (Requirement 13.1). Set after compiling the user query — no escape.
@@ -80,9 +109,13 @@ where
         req: CountWorkflowExecutionsRequest,
     ) -> Result<CountWorkflowExecutionsResponse> {
         let namespace_id = parse_namespace(&req.namespace)?;
-        let mut filter = compile_filter(req.query.as_deref(), namespace_id, &self.store)
-            .await
-            .map_err(|error| InvalidVisibilityQuery(error.to_string()))?;
+        let mut filter = compile_public_query(
+            &self.store,
+            req.query.as_deref(),
+            namespace_id,
+            QuerySurface::Workflow,
+        )
+        .await?;
         // Workflow-scoped count: the unfiltered grouped paths below already pin
         // `ArchetypeId::WORKFLOW` on the rollup; pin it on the filtered path too so
         // a query-filtered count never spans archetypes (Requirement 13.1).
@@ -143,9 +176,13 @@ where
         req: ListActivityExecutionsRequest,
     ) -> Result<ListActivityExecutionsResponse> {
         let namespace_id = parse_namespace(&req.namespace)?;
-        let mut filter = compile_filter(req.query.as_deref(), namespace_id, &self.store)
-            .await
-            .map_err(|error| InvalidVisibilityQuery(error.to_string()))?;
+        let mut filter = compile_public_query(
+            &self.store,
+            req.query.as_deref(),
+            namespace_id,
+            QuerySurface::Activity(archetype_id),
+        )
+        .await?;
         // Force the activity archetype the edge resolved; no caller escape (Req 13.1).
         filter.archetype = Some(archetype_id);
         let page = PageBounds {
@@ -172,9 +209,13 @@ where
         req: CountActivityExecutionsRequest,
     ) -> Result<CountActivityExecutionsResponse> {
         let namespace_id = parse_namespace(&req.namespace)?;
-        let mut filter = compile_filter(req.query.as_deref(), namespace_id, &self.store)
-            .await
-            .map_err(|error| InvalidVisibilityQuery(error.to_string()))?;
+        let mut filter = compile_public_query(
+            &self.store,
+            req.query.as_deref(),
+            namespace_id,
+            QuerySurface::Activity(archetype_id),
+        )
+        .await?;
         filter.archetype = Some(archetype_id);
         let group_by = parse_group_by(req.group_by.as_deref(), namespace_id, &self.store).await?;
         let result = match (&filter.expr, &group_by) {

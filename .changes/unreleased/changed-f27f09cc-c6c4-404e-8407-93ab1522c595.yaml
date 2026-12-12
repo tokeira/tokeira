@@ -1,0 +1,5 @@
+kind: changed
+body: Visibility queries are read as v1.32.0's query converter reads them, accepting NOT, NOT IN, IS NOT NULL, <> and signed numbers, and refusals carry its invalid query texts.
+time: 2026-12-12T15:27:11+00:00
+custom:
+    Slice: f27f09cc-c6c4-404e-8407-93ab1522c595

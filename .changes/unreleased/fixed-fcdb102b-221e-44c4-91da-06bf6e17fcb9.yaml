@@ -1,0 +1,5 @@
+kind: fixed
+body: A workflow whose Text search attribute is an empty string now has that value on DSQL, so TextField != 'a' returns it and IS NULL does not, as in v1.32.0.
+time: 2026-12-12T15:55:17+00:00
+custom:
+    Slice: fcdb102b-221e-44c4-91da-06bf6e17fcb9

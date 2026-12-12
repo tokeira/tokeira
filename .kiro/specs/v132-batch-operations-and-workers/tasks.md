@@ -115,12 +115,24 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
     - DONE 2026-12-12. Two `fixed` fragments; `.kiro/specs/edge-batch-operations-transport/`
       points to this spec for retries and page sizes and lists `operation_type` on each
       listed batch.
-  - [ ] 1.12 Checkpoint: bar green; `TestWorkflowAPIBatchCancelClientTestSuite`,
+  - [x] 1.12 Checkpoint: bar green; `TestWorkflowAPIBatchCancelClientTestSuite`,
     `TestWorkflowAPIBatchDeleteClientTestSuite`, `TestWorkflowAPIBatchResetClientTestSuite`,
     `TestWorkflowAPIBatchSignalClientTestSuite`, `TestWorkflowAPIBatchTerminateClientTestSuite`,
     `TestWorkflowAPIBatchUpdateOptionsClientTestSuite` and `TestClientMiscTestSuite` clean
     three times; Ledger rows added or updated.
     - _Requirements: 15.4, 15.5_
+    - DONE: the bar passed on Linux at the batch change `cc14738f` (rustfmt check; all
+      `--locked`: `cargo lint` with no warnings, `cargo check --workspace`, nextest 5,616
+      passed and 11 skipped, doctests, rustdoc with `-D warnings`). Three fresh-process
+      runs each, all clean: `TestWorkflowAPIBatchCancelClientTestSuite` 3 / 0 / 0,
+      `TestWorkflowAPIBatchDeleteClientTestSuite` 3 / 0 / 0,
+      `TestWorkflowAPIBatchResetClientTestSuite` 3 / 0 / 0,
+      `TestWorkflowAPIBatchSignalClientTestSuite` 5 / 0 / 0,
+      `TestWorkflowAPIBatchTerminateClientTestSuite` 4 / 0 / 0,
+      `TestWorkflowAPIBatchUpdateOptionsClientTestSuite` 3 / 0 / 0 and
+      `TestClientMiscTestSuite` 22 / 0 / 0; every test the recorded `1.32.0` run failed
+      now passes. Ledger rows added under "Batch operations checkpoint" in
+      `docs/readiness/conformance.md`.
 
 - [ ] 2. Worker registry
   - [ ] 2.1 Classify system workers at ingest

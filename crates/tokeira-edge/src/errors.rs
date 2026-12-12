@@ -742,6 +742,21 @@ mod tests {
     }
 
     #[test]
+    fn visibility_query_refusal_reaches_the_wire_with_the_invalid_query_prefix() {
+        // `ConverterError.ToInvalidArgument`
+        // (`common/persistence/visibility/store/query/errors.go:34-36 @ v1.32.0`).
+        let error = anyhow::Error::new(tokeira_projection::InvalidVisibilityQuery(
+            "invalid search attribute: Bogus".to_owned(),
+        ));
+        let status = tonic::Status::from(EdgeError::from(error));
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            status.message(),
+            "invalid query: invalid search attribute: Bogus"
+        );
+    }
+
+    #[test]
     fn pending_successor_publication_is_retryable() {
         let error = anyhow::Error::new(tokeira_storage::RecoveryError::SuccessorReserved {
             successor: tokeira_types::RunKey(uuid::Uuid::from_u128(71)),

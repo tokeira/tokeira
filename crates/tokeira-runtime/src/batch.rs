@@ -64,6 +64,17 @@ pub enum BatchOperationParams {
         identity: String,
         target: BatchResetTarget,
         reason: String,
+        /// Overrides applied to each reset run, in request order, as a direct
+        /// reset with the same `post_reset_operations` applies them. An
+        /// operation any reset would refuse is kept as its refusal message:
+        /// the batch still starts and each workflow's reset fails with it, as
+        /// each reset the batcher sends fails
+        /// (`service/worker/batcher/activities.go:739-750 @ v1.32.0`).
+        post_reset_overrides: Result<Vec<BatchPostResetOverride>, String>,
+        /// Whether each reset leaves signals out of its reapply.
+        reapply_exclude_signal: bool,
+        /// Whether each reset leaves updates out of its reapply.
+        reapply_exclude_update: bool,
     },
     /// Workflow-execution options mutation carried by a batch.
     UpdateWorkflowExecutionOptions {
@@ -94,6 +105,18 @@ pub enum BatchOperationParams {
         /// Fully validated patch, without per-run request context.
         patch: BatchActivityOptionsPatch,
     },
+}
+
+/// One post-reset override a batch reset applies to each reset run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BatchPostResetOverride {
+    /// The override change, translated once when the batch starts.
+    pub change: VersioningOverrideChange,
+    /// Whether a pinned version must be present in the base run's task queue.
+    /// The kernel override cannot tell a pin from one asked for with the
+    /// deprecated deployment form, which the membership check skips, so the
+    /// edge records the answer when it translates the request.
+    pub checks_membership: bool,
 }
 
 /// Priority mask intent retained by a process-local batch operation.

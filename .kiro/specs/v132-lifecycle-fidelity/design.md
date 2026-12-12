@@ -403,13 +403,51 @@ the running-workflow set follows continue-as-new and reset successors by workflo
 
 ### Phase D — reset
 
-**D1. Linkage and chain (Req 16).** `workflow_extended_info_to_proto` emits
-`reset_run_id` from the base run's state. The lane's reapply walks the
-continue-as-new chain from the base run's successor forward, collecting signals in
-event order, and stops at a missing run. Batch reset translation carries
-`post_reset_operations` into the same reset path the direct RPC uses. Describe emits
-`behavior = PINNED` and `pinned_version = "<deployment>.<build>"` alongside `pinned`
-(`worker_versioning.go:1141`).
+**D1. Linkage and chain (Req 16).** The base run's state already records
+`reset_run_id` in the reset's own publication, closed base or not; describe now
+carries it into `WorkflowExtendedInfo.reset_run_id` (`WorkflowExecutionDescription`
+gains the field, filled by the engine's describe). The runtime's reset
+(`crates/tokeira-runtime/src/runtime/reset.rs`) already tolerates a missing current
+run: `find_latest_run` answers none, the publication expects no current run and makes
+the new run current. Its reapply walk follows each run's continue-as-new event from the
+base's events after the reset point, collecting signals in event order, and now stops
+at a run that loads absent instead of failing the reset; any other load error still
+fails it (`workflow_resetter.go:802-812 @ v1.32.0`). No kernel or storage change.
+
+A batch reset carries `post_reset_operations` in `BatchOperationParams::Reset` as
+`BatchPostResetOverride` values (the kernel override change plus whether its pinned
+version needs a task-queue membership check, which the kernel override cannot tell
+from the deprecated deployment form). The batch translation and the direct reset share
+`post_reset_versioning_overrides` (`crates/tokeira-edge/src/grpc/translate.rs`), and
+each workflow's reset and the direct reset share `resolve_post_reset_overrides`
+(`crates/tokeira-edge/src/workflow_service.rs`), which checks the overrides against the
+base run and returns the pinned versions to reactivate after the reset commits. The
+translation runs once, when the batch starts; an operation it refuses is kept in
+`post_reset_overrides` as `Err(message)`, so the batch starts and each workflow's
+reset fails with `InvalidArgument(message)` and counts as failed, as each reset the
+batcher sends fails (`activities.go:739-750 @ v1.32.0`).
+
+The batch also carries `reapply_exclude_signal` and `reapply_exclude_update`, read
+from `options` when it is set and otherwise from the deprecated top-level
+`reset_reapply_type`, through `reset_reapply_exclusions`, the mapping the direct reset
+uses (`activities.go:718-747`, `resetworkflow/api.go:233-259 @ v1.32.0`). Each
+workflow's reset runs with the request id `deterministic_request_id` derives from the
+job id, `reset`, the workflow id and the listed run id
+(`crates/tokeira-edge/src/batch_engine.rs`; `activities.go:605-615, 740-744
+@ v1.32.0`), in place of the batch request's id. The runtime's reset deduplicates by
+that id against the current run and the reset's prepared run, so a repeated reset of
+one execution in one job returns the first reset's run. The batch engine applies each
+listed execution once and does not retry an item; the derived id makes a repeat
+harmless all the same. The id is a version 5 UUID, and the edge computes its SHA-1
+itself because no dependency in the lockfile gives the edge one. The parameters are
+process-local, so no stored format changes.
+
+Describe emits the deprecated `behavior` beside every override, and for a pinned one
+`pinned_version = "<deployment>.<build>"`, through `described_versioning_override`
+(`worker_versioning.go:1131-1144 @ v1.32.0`). Other responses that carry an override
+keep the stored override alone. Describe's versioning info also carries the deprecated
+`version` as `<deployment>.<build>` of its `deployment_version`, empty when there is
+none (`worker_versioning.go:1115-1123 @ v1.32.0`).
 
 ### Phase E — registry, ledger, kept-clean suites
 
@@ -435,7 +473,7 @@ basics after the fork's synchronized read; Ledger rows.
 | Schedule record (runtime) | resolved `catchup_window`; `state_size_bytes` derived | `spec_processor.go:243-249`, `scheduler.go:745` |
 | Pause gate (edge consult site) | production `false`; conformance override `frontend.WorkflowPauseEnabled` | `constants.go:3634-3638` |
 | Backlinks policy (config) | conformance override `history.enableCHASMSignalBacklinks`, default `false` | `constants.go:3224-3231` |
-| Batch reset operation (edge DTO) | `+ post_reset_operations` | `BatchOperationReset.post_reset_operations` |
+| Batch reset operation (`BatchOperationParams::Reset`) | `+ post_reset_overrides: Result<Vec<BatchPostResetOverride>, String>`, `+ reapply_exclude_signal: bool`, `+ reapply_exclude_update: bool` | `BatchOperationReset.post_reset_operations`, `options.reset_reapply_type`, `options.reset_reapply_exclude_types`, `reset_reapply_type` |
 
 ## Replay signatures (2026-09-15, engine `d019b605`, fork `4d71235ef`)
 
@@ -627,9 +665,11 @@ and a closed scheduled run pauses the schedule iff `pause_on_failure` and the st
 
 ### Property 19: Reset linkage and chain reapply
 
-*For any* continue-as-new chain and reset of any run in it, the base run's
-`reset_run_id` names the new run, and the reset run replays the signals of every
-surviving later run in order, stopping at a deleted run.
+*For any* continue-as-new chain, any run of it deleted after the base (the current
+run included) or none, and a reset of the base by run id, the base run's
+`reset_run_id` names the new run, the new run is current, and the reset run replays
+the base's signals after the reset point and those of every later run in order,
+stopping at the deleted run.
 
 **Validates: Requirements 16.1, 16.2, 16.3**
 

@@ -6053,6 +6053,7 @@ where
                     auto_reset_points: state.auto_reset_points.clone(),
                     most_recent_worker_version_stamp,
                     request_id_infos: state.request_id_infos.clone(),
+                    reset_run_id: state.reset_run_id,
                     external_payload_count,
                     external_payload_size_bytes,
                 }))

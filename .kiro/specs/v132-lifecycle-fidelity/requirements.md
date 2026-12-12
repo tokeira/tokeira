@@ -762,23 +762,78 @@ signals from the whole surviving chain, so that reset semantics match `1.32.0`.
 #### Acceptance Criteria
 
 1. WHEN a run is reset, THE base run's `WorkflowExtendedInfo.reset_run_id` SHALL name
-   the new run (`tests/reset_workflow_test.go:1136-1141 @ v1.32.0`).
-2. WHEN a reset targets an explicit base run and the current run has been deleted, THE
-   reset SHALL succeed, the new run SHALL become current, and `DescribeWorkflowExecution`
-   by workflow id SHALL resolve it (`resetworkflow/api.go:86-99, 218-231`;
-   `tests/reset_workflow_test.go:1093-1148`).
-3. WHEN a reset reapplies events, THE signals recorded on every later run of the
-   continue-as-new chain SHALL be reapplied in order, and a deleted run SHALL truncate
-   the chain (`workflow_resetter.go:644 @ v1.31.0` and the `1.32.0` diff;
-   `tests/reset_workflow_test.go:1150-1160`).
+   the new run, whether or not the base was the current run, and a run that was never
+   reset as a base SHALL describe it empty
+   (`service/history/ndc/workflow_resetter.go:132`,
+   `service/history/api/describeworkflow/api.go:149`,
+   `tests/reset_workflow_test.go:1136-1141 @ v1.32.0`). `1.31.0` records and describes
+   the field the same way (`describeworkflow/api.go:145 @ v1.31.0`). For example, after
+   run A is reset into run R, describing A by its run id answers `reset_run_id = R`.
+2. WHEN a reset names its base run by run id and the workflow has no current run (the
+   current run was deleted), THE reset SHALL succeed, THE base SHALL record the reset
+   run, THE new run SHALL become current, and `DescribeWorkflowExecution` by workflow id
+   alone SHALL resolve it (`service/history/api/resetworkflow/api.go:93-106, 218-231`;
+   `service/history/ndc/workflow_resetter.go:139-160, 379-420`;
+   `tests/reset_workflow_test.go:1093-1148 @ v1.32.0`). A reset that names no run id
+   still answers `NotFound` when there is no current run. This is new in `1.32.0`:
+   `1.31.0` answers `NotFound` whenever the current run is missing
+   (`resetworkflow/api.go:73-82 @ v1.31.0`). For example, with the chain A → B → C and
+   C deleted, a reset of A by run id returns the new run R, and a describe of the
+   workflow id answers R.
+3. WHEN a reset reapplies events, THE signals the base recorded after the reset point
+   and those recorded on every later run of the continue-as-new chain SHALL be reapplied
+   in order; THE walk SHALL stop at the first run that no longer exists and the reset
+   SHALL still succeed, while any other failure to load a run SHALL fail the reset
+   (`service/history/ndc/workflow_resetter.go:713-830 @ v1.32.0`;
+   `tests/reset_workflow_test.go:1150-1160 @ v1.32.0`). Stopping at a deleted run is new
+   in `1.32.0`: `1.31.0` fails the reset there
+   (`workflow_resetter.go:732-737 @ v1.31.0`). For example, with A → B → C where B
+   received signal `reapply-me` and C was deleted, the run reset from A carries
+   `reapply-me`.
 4. WHEN `StartBatchOperation` carries a reset operation with `post_reset_operations`,
-   THE options SHALL be applied to each reset run and a
-   `WorkflowExecutionOptionsUpdated` event SHALL be written
-   (`tests/workflow_reset_test.go:318-437`).
-5. WHEN a pinned versioning override is described, THE deprecated `behavior` and
-   `pinned_version` fields SHALL be populated alongside `pinned`
-   (`worker_versioning.go:1141`; `tests/workflow_reset_test.go:310-316`); the rule
-   is D4's and D6 applies it on the describe path only.
+   THE operations SHALL go with each workflow's reset, which checks them against that
+   workflow's base run and applies them to its new run as a direct reset does, writing a
+   `WorkflowExecutionOptionsUpdated` event (`service/worker/batcher/activities.go:739-750
+   @ v1.32.0`, `:509-519 @ v1.31.0`; `tests/workflow_reset_test.go:318-437 @ v1.32.0`).
+   An operation that every reset would refuse (an unsupported variant, a malformed mask
+   or a pinned override with no version) SHALL NOT refuse `StartBatchOperation`: THE
+   batch SHALL start, and each workflow's reset SHALL fail with the refusal a direct
+   reset gives and count as a failed operation, with no reset made. For example, a batch
+   reset of workflows `a` and `b` whose post-reset operation pins with no version starts,
+   and its describe answers two operations, both failed. A version's presence in a
+   workflow's task queue is checked per workflow too.
+5. WHEN `DescribeWorkflowExecution` reports a versioning override, THE deprecated
+   `behavior` SHALL be populated beside it, `PINNED` for a pinned override and
+   `AUTO_UPGRADE` for an auto-upgrade one, and a pinned override SHALL also carry the
+   deprecated `pinned_version` as `<deployment>.<build>`; and WHEN it reports versioning
+   info with a `deployment_version`, THE deprecated `versioning_info.version` SHALL carry
+   that version as `<deployment>.<build>`, and SHALL stay empty when there is none
+   (`common/worker_versioning/worker_versioning.go:1115-1144, 1210-1215`,
+   `service/frontend/workflow_handler.go:3335`; `tests/workflow_reset_test.go:310-316
+   @ v1.32.0`). `1.31.0` backfills the same fields (`workflow_handler.go:3227`,
+   `worker_versioning.go:992-995 @ v1.31.0`). Only the describe path backfills; the rule
+   is D4's and D6 applies it on the describe path only. For example, a run on deployment
+   `d`, build `b` and pinned there describes `versioning_info.version = "d.b"`, and
+   `behavior = PINNED`, `pinned_version = "d.b"` beside `pinned`.
+6. WHEN `StartBatchOperation` carries a reset operation, THE reapply settings SHALL go
+   with each workflow's reset and be applied as a direct reset applies them: those of
+   `options` (`reset_reapply_type` and `reset_reapply_exclude_types`) when `options` is
+   set, and otherwise the deprecated top-level `reset_reapply_type` alone
+   (`service/worker/batcher/activities.go:718-747 @ v1.32.0`, `:488-516 @ v1.31.0`;
+   `service/history/api/resetworkflow/api.go:233-259 @ v1.32.0`). For example, a batch
+   reset whose `options` exclude `SIGNAL` makes reset runs that carry none of the base's
+   later signals, as `ResetWorkflowExecution` with the same exclusion does.
+7. WHEN a batch reset resets one workflow, THE reset's request id SHALL be the version 5
+   (SHA-1) UUID, in the nil namespace, of the job id, `reset`, the workflow id and the
+   run id as the batch lists them, joined by `:`; an execution listed without a run id
+   contributes an empty run id (`deterministicRequestID`,
+   `service/worker/batcher/activities.go:605-615, 740-744 @ v1.32.0`). THE same job and
+   execution SHALL always give the same id, so a repeated reset of that execution
+   deduplicates against the first instead of resetting again. This is new in `1.32.0`:
+   `1.31.0` draws a random id for each reset (`activities.go:513 @ v1.31.0`). For
+   example, job `job`, workflow `workflow-id`, run `run-id` resets with request id
+   `9e78d350-ac50-5576-9831-42d0410c5fe7`, and listing that execution twice resets it
+   once.
 
 ### Requirement 17: Suites kept clean
 

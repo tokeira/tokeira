@@ -10,12 +10,13 @@ use proto_batch::{
 };
 use thiserror::Error;
 use tokeira_proto::{
-    common as proto_common, common::reset_options::Target as ProtoResetTarget, enums,
-    public::temporal::api::batch::v1 as proto_batch, workflowservice,
+    common as proto_common, common::reset_options::Target as ProtoResetTarget,
+    conversions::ProtoConversionError, enums, public::temporal::api::batch::v1 as proto_batch,
+    workflowservice,
 };
 use tokeira_runtime::{
     BatchOperationInfo, BatchOperationParams, BatchOperationSnapshot, BatchOperationState,
-    BatchOperationType, BatchResetTarget, JobId, WorkflowExecutionRef,
+    BatchOperationType, BatchPostResetOverride, BatchResetTarget, JobId, WorkflowExecutionRef,
 };
 
 #[derive(Debug, Error)]
@@ -143,12 +144,56 @@ pub fn start_batch_request_to_edge(
         ),
         workflowservice::start_batch_operation_request::Operation::ResetOperation(op) => {
             let target = reset_target_from_proto(&op)?;
+            // The batcher sends these operations with every workflow's reset,
+            // which checks them as a direct reset does, so an operation a
+            // reset refuses still starts the batch and fails each workflow's
+            // reset (`service/worker/batcher/activities.go:739-750 @ v1.32.0`).
+            // Tokeira translates them once here and keeps a refusal for each
+            // workflow to report.
+            let post_reset_overrides =
+                crate::grpc::translate::post_reset_versioning_overrides(op.post_reset_operations)
+                    .map(|changes| {
+                        changes
+                            .into_iter()
+                            .map(|change| BatchPostResetOverride {
+                                checks_membership: matches!(
+                                    &change,
+                                    crate::translate::VersioningOverrideChange::Set(override_)
+                                        if override_.checks_membership()
+                                ),
+                                change: kernel_override_change(change),
+                            })
+                            .collect()
+                    })
+                    .map_err(|error| match error {
+                        ProtoConversionError::InvalidArgument(message) => message,
+                        other => other.to_string(),
+                    });
+            // The batcher forwards the reapply settings of `options`, or the
+            // deprecated reapply type alone when `options` is unset, into each
+            // reset (`service/worker/batcher/activities.go:718-747 @ v1.32.0`).
+            #[allow(deprecated)]
+            let (reapply_type, reapply_exclude_types) = match &op.options {
+                Some(options) => (
+                    options.reset_reapply_type,
+                    options.reset_reapply_exclude_types.as_slice(),
+                ),
+                None => (op.reset_reapply_type, &[][..]),
+            };
+            let (reapply_exclude_signal, reapply_exclude_update) =
+                crate::grpc::translate::reset_reapply_exclusions(
+                    reapply_type,
+                    reapply_exclude_types,
+                );
             (
                 BatchOperationType::Reset,
                 BatchOperationParams::Reset {
                     identity: op.identity,
                     target,
                     reason: req.reason.clone(),
+                    post_reset_overrides,
+                    reapply_exclude_signal,
+                    reapply_exclude_update,
                 },
             )
         }
@@ -185,22 +230,7 @@ pub fn start_batch_request_to_edge(
             {
                 return Err(BatchTranslateError::InvalidArgument(fault));
             }
-            let versioning_override = match update.versioning_override {
-                crate::translate::VersioningOverrideChange::Unchanged => {
-                    tokeira_kernel::VersioningOverrideChange::Unchanged
-                }
-                crate::translate::VersioningOverrideChange::Set(override_) => {
-                    tokeira_kernel::VersioningOverrideChange::Set(
-                        crate::translate::to_internal::versioning_override_to_kernel(&override_),
-                    )
-                }
-                crate::translate::VersioningOverrideChange::Clear => {
-                    tokeira_kernel::VersioningOverrideChange::Clear
-                }
-                crate::translate::VersioningOverrideChange::SetImpliedPinned => {
-                    tokeira_kernel::VersioningOverrideChange::SetImpliedPinned
-                }
-            };
+            let versioning_override = kernel_override_change(update.versioning_override);
             let priority = match update.priority {
                 crate::translate::PriorityChange::Unchanged => {
                     tokeira_runtime::BatchPriorityChange::Unchanged
@@ -469,6 +499,27 @@ fn batch_info_to_proto(value: BatchOperationInfo) -> proto_batch::BatchOperation
     }
 }
 
+fn kernel_override_change(
+    change: crate::translate::VersioningOverrideChange,
+) -> tokeira_kernel::VersioningOverrideChange {
+    match change {
+        crate::translate::VersioningOverrideChange::Unchanged => {
+            tokeira_kernel::VersioningOverrideChange::Unchanged
+        }
+        crate::translate::VersioningOverrideChange::Set(override_) => {
+            tokeira_kernel::VersioningOverrideChange::Set(
+                crate::translate::to_internal::versioning_override_to_kernel(&override_),
+            )
+        }
+        crate::translate::VersioningOverrideChange::Clear => {
+            tokeira_kernel::VersioningOverrideChange::Clear
+        }
+        crate::translate::VersioningOverrideChange::SetImpliedPinned => {
+            tokeira_kernel::VersioningOverrideChange::SetImpliedPinned
+        }
+    }
+}
+
 // v1.62-sync: reads deprecated `BatchOperationReset.reset_type` for wire-compat
 // with v0.4-era SDK batch operation clients. v1.62 replaces the flat enum with
 // the nested `options.target` oneof; the code above prefers the new shape and
@@ -576,6 +627,176 @@ mod tests {
                 Err(BatchTranslateError::MissingField("operation"))
             ));
         }
+    }
+
+    fn batch_reset_request(
+        version: Option<
+            tokeira_proto::public::temporal::api::deployment::v1::WorkerDeploymentVersion,
+        >,
+    ) -> workflowservice::StartBatchOperationRequest {
+        use tokeira_proto::public::temporal::api::workflow::v1 as workflow;
+        let pinned = workflow::VersioningOverride {
+            r#override: Some(workflow::versioning_override::Override::Pinned(
+                workflow::versioning_override::PinnedOverride {
+                    behavior: workflow::versioning_override::PinnedOverrideBehavior::Pinned as i32,
+                    version,
+                },
+            )),
+            ..Default::default()
+        };
+        workflowservice::StartBatchOperationRequest {
+            namespace: "default".to_string(),
+            job_id: "batch".to_string(),
+            visibility_query: "WorkflowType = 'example'".to_string(),
+            operation: Some(
+                workflowservice::start_batch_operation_request::Operation::ResetOperation(
+                    proto_batch::BatchOperationReset {
+                        options: Some(proto_common::ResetOptions {
+                            target: Some(ProtoResetTarget::FirstWorkflowTask(())),
+                            ..Default::default()
+                        }),
+                        post_reset_operations: vec![workflow::PostResetOperation {
+                            variant: Some(
+                                workflow::post_reset_operation::Variant::UpdateWorkflowOptions(
+                                    workflow::post_reset_operation::UpdateWorkflowOptions {
+                                        workflow_execution_options: Some(
+                                            workflow::WorkflowExecutionOptions {
+                                                versioning_override: Some(pinned),
+                                                ..Default::default()
+                                            },
+                                        ),
+                                        update_mask: Some(prost_types::FieldMask {
+                                            paths: vec!["versioning_override".to_string()],
+                                        }),
+                                    },
+                                ),
+                            ),
+                        }],
+                        ..Default::default()
+                    },
+                ),
+            ),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn batch_reset_carries_post_reset_operations() {
+        let request = batch_reset_request(Some(
+            tokeira_proto::public::temporal::api::deployment::v1::WorkerDeploymentVersion {
+                deployment_name: "deployment".to_string(),
+                build_id: "build".to_string(),
+            },
+        ));
+        let translated = start_batch_request_to_edge(request).expect("valid batch reset");
+        let BatchOperationParams::Reset {
+            post_reset_overrides,
+            ..
+        } = translated.operation_params
+        else {
+            panic!("a reset batch");
+        };
+        assert_eq!(
+            post_reset_overrides,
+            Ok(vec![BatchPostResetOverride {
+                change: tokeira_kernel::VersioningOverrideChange::Set(
+                    tokeira_kernel::VersioningOverride::Pinned {
+                        version: tokeira_kernel::WorkerDeploymentVersionRef {
+                            deployment_name: "deployment".to_string(),
+                            build_id: "build".to_string(),
+                        },
+                    },
+                ),
+                checks_membership: true,
+            }])
+        );
+
+        // A pin without a version still starts the batch, and each
+        // workflow's reset fails with the refusal a direct reset gives.
+        let started = start_batch_request_to_edge(batch_reset_request(None))
+            .expect("a refused operation still starts the batch");
+        let BatchOperationParams::Reset {
+            post_reset_overrides,
+            ..
+        } = started.operation_params
+        else {
+            panic!("a reset batch");
+        };
+        assert_eq!(
+            post_reset_overrides,
+            Err("must provide version if override is pinned.".to_string())
+        );
+    }
+
+    // The batcher forwards the reapply settings of `options`, or the
+    // deprecated reapply type alone (activities.go:718-747 @ v1.32.0).
+    #[test]
+    fn batch_reset_forwards_reapply_settings() {
+        let reapply = |operation: proto_batch::BatchOperationReset| {
+            let mut request = batch_reset_request(None);
+            request.operation = Some(
+                workflowservice::start_batch_operation_request::Operation::ResetOperation(
+                    operation,
+                ),
+            );
+            match start_batch_request_to_edge(request)
+                .expect("valid batch reset")
+                .operation_params
+            {
+                BatchOperationParams::Reset {
+                    reapply_exclude_signal,
+                    reapply_exclude_update,
+                    ..
+                } => (reapply_exclude_signal, reapply_exclude_update),
+                other => panic!("a reset batch, got {other:?}"),
+            }
+        };
+        let options = |reapply_type: enums::ResetReapplyType, excludes: Vec<i32>| {
+            proto_batch::BatchOperationReset {
+                options: Some(proto_common::ResetOptions {
+                    target: Some(ProtoResetTarget::FirstWorkflowTask(())),
+                    reset_reapply_type: reapply_type as i32,
+                    reset_reapply_exclude_types: excludes,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        };
+        assert_eq!(
+            reapply(options(enums::ResetReapplyType::Unspecified, vec![])),
+            (false, false)
+        );
+        assert_eq!(
+            reapply(options(enums::ResetReapplyType::None, vec![])),
+            (true, true)
+        );
+        assert_eq!(
+            reapply(options(
+                enums::ResetReapplyType::AllEligible,
+                vec![enums::ResetReapplyExcludeType::Signal as i32],
+            )),
+            (true, false)
+        );
+        assert_eq!(
+            reapply(options(
+                enums::ResetReapplyType::Unspecified,
+                vec![enums::ResetReapplyExcludeType::Update as i32],
+            )),
+            (false, true)
+        );
+        // Without `options`, the deprecated reapply type applies; the
+        // top-level one is ignored once `options` is set.
+        assert_eq!(
+            reapply(proto_batch::BatchOperationReset {
+                reset_type: enums::ResetType::FirstWorkflowTask as i32,
+                reset_reapply_type: enums::ResetReapplyType::Signal as i32,
+                ..Default::default()
+            }),
+            (false, true)
+        );
+        let mut ignored = options(enums::ResetReapplyType::AllEligible, vec![]);
+        ignored.reset_reapply_type = enums::ResetReapplyType::None as i32;
+        assert_eq!(reapply(ignored), (false, false));
     }
 
     // Feature: edge-batch-operations-transport, Property 3: Proto translation round-trip for batch types

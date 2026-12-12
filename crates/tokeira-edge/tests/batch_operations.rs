@@ -54,6 +54,10 @@ enum RecordedCall {
         execution: ExecutionRef,
         fork_event_id: i64,
         reason: String,
+        post_reset_versioning_overrides: Vec<tokeira_kernel::VersioningOverrideChange>,
+        request_id: String,
+        reapply_exclude_signal: bool,
+        reapply_exclude_update: bool,
     },
 }
 
@@ -285,6 +289,10 @@ impl WorkflowRuntimeApi for RecordingRuntime {
             execution,
             fork_event_id: req.fork_event_id,
             reason: req.reason,
+            post_reset_versioning_overrides: req.post_reset_versioning_overrides,
+            request_id: req.request.request_id.0,
+            reapply_exclude_signal: req.reapply_exclude_signal,
+            reapply_exclude_update: req.reapply_exclude_update,
         })
         .await;
         Ok(ResetWorkflowResult {
@@ -1105,13 +1113,23 @@ async fn run_batch_operation_dispatches_delete_and_reset() {
                 identity: "starter".to_string(),
                 target: BatchResetTarget::FirstWorkflowTask,
                 reason: "reset reason".to_string(),
+                post_reset_overrides: Ok(vec![tokeira_runtime::BatchPostResetOverride {
+                    change: tokeira_kernel::VersioningOverrideChange::Set(
+                        tokeira_kernel::VersioningOverride::AutoUpgrade,
+                    ),
+                    checks_membership: false,
+                }]),
+                reapply_exclude_signal: true,
+                reapply_exclude_update: false,
             },
             state: BatchOperationState::Running,
             start_time: time::OffsetDateTime::now_utc(),
             close_time: None,
             counters: Arc::new(BatchProgressCounters::default()),
             visibility_query: None,
-            executions: Some(vec![reset_wf]),
+            // The same execution twice: both resets carry one request id,
+            // so the second deduplicates against the first.
+            executions: Some(vec![reset_wf.clone(), reset_wf.clone()]),
             reason: "reason".to_string(),
             identity: "starter".to_string(),
             max_operations_per_second: 1000.0,
@@ -1142,7 +1160,138 @@ async fn run_batch_operation_dispatches_delete_and_reset() {
             .iter()
             .any(|call| matches!(call, RecordedCall::Terminate { .. }))
     );
-    assert!(calls.iter().any(|call| matches!(call, RecordedCall::Reset { fork_event_id, reason, .. } if *fork_event_id > 0 && reason == "reset reason")));
+    // Each workflow's reset carries the batch's post-reset operations, as a
+    // direct reset with the same operations does.
+    assert!(calls.iter().any(|call| matches!(call, RecordedCall::Reset { fork_event_id, reason, post_reset_versioning_overrides, .. } if *fork_event_id > 0 && reason == "reset reason" && *post_reset_versioning_overrides == [tokeira_kernel::VersioningOverrideChange::Set(tokeira_kernel::VersioningOverride::AutoUpgrade)])));
+    // Each reset forwards the batch's reapply settings and resets with the id
+    // the batcher derives from the job and the listed execution.
+    let expected_request_id = batch_engine::deterministic_request_id(
+        "job-reset",
+        &[
+            "reset",
+            &reset_wf.workflow_id,
+            reset_wf.run_id.as_deref().unwrap_or_default(),
+        ],
+    );
+    let resets: Vec<_> = calls
+        .iter()
+        .filter_map(|call| match call {
+            RecordedCall::Reset {
+                request_id,
+                reapply_exclude_signal,
+                reapply_exclude_update,
+                ..
+            } => Some((
+                request_id.clone(),
+                *reapply_exclude_signal,
+                *reapply_exclude_update,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        resets,
+        [
+            (expected_request_id.clone(), true, false),
+            (expected_request_id, true, false),
+        ]
+    );
+}
+
+// The batcher's request id is the version 5 UUID of `job:part:...` in the
+// nil namespace (service/worker/batcher/activities.go:605-615 @ v1.32.0).
+// The expected ids are `uuid.uuid5(uuid.UUID(int=0), name)`, computed apart
+// from this crate.
+#[test]
+fn deterministic_request_id_matches_the_batcher() {
+    assert_eq!(
+        batch_engine::deterministic_request_id("job", &["reset", "workflow-id", "run-id"]),
+        "9e78d350-ac50-5576-9831-42d0410c5fe7"
+    );
+    assert_eq!(
+        batch_engine::deterministic_request_id("job-reset", &["reset", "wf-reset", ""]),
+        "929cb502-bde1-50d8-8c6e-d50611f62a2b"
+    );
+    // A name longer than one SHA-1 block.
+    assert_eq!(
+        batch_engine::deterministic_request_id(&"x".repeat(200), &[]),
+        "bf1f4819-bdb3-5d7f-ab57-08f303afeb7c"
+    );
+    assert_ne!(
+        batch_engine::deterministic_request_id("job-a", &["reset", "workflow-id", "run-id"]),
+        batch_engine::deterministic_request_id("job-b", &["reset", "workflow-id", "run-id"])
+    );
+}
+
+// A post-reset operation every reset refuses still starts the batch; each
+// workflow's reset fails with it and no reset is made
+// (service/worker/batcher/activities.go:739-750 @ v1.32.0).
+#[tokio::test]
+async fn batch_reset_fails_each_workflow_on_a_refused_post_reset_operation() {
+    let repo = Arc::new(InMemoryStore::default());
+    let first = seed_workflow(repo.clone(), "wf-reset-a", None, true).await;
+    let second = seed_workflow(repo.clone(), "wf-reset-b", None, true).await;
+    let runtime = Arc::new(RecordingRuntime::default());
+    let service = build_service(runtime.clone(), Arc::new(EmptyVisibilityApi), repo).await;
+    let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;
+    let store = service.batch_store();
+    let job_id = JobId("job-refused".to_string());
+    let token = tokio_util::sync::CancellationToken::new();
+    store
+        .create(BatchOperationEntry {
+            job_id: job_id.clone(),
+            namespace_id,
+            operation_type: BatchOperationType::Reset,
+            operation_params: BatchOperationParams::Reset {
+                identity: "starter".to_string(),
+                target: BatchResetTarget::FirstWorkflowTask,
+                reason: "reset reason".to_string(),
+                post_reset_overrides: Err("must provide version if override is pinned.".to_string()),
+                reapply_exclude_signal: false,
+                reapply_exclude_update: false,
+            },
+            state: BatchOperationState::Running,
+            start_time: time::OffsetDateTime::now_utc(),
+            close_time: None,
+            counters: Arc::new(BatchProgressCounters::default()),
+            visibility_query: None,
+            executions: Some(vec![first, second]),
+            reason: "reason".to_string(),
+            identity: "starter".to_string(),
+            max_operations_per_second: 1000.0,
+            cancellation_token: token.clone(),
+            stop_reason: None,
+            stop_identity: None,
+        })
+        .expect("create reset batch");
+
+    batch_engine::run_batch_operation(
+        store.clone(),
+        service.clone(),
+        BatchDispatchContext {
+            namespace_id,
+            namespace_name: "default".to_string(),
+            identity: "starter".to_string(),
+            edge_context: edge_context(),
+        },
+        namespace_id,
+        job_id.clone(),
+        token,
+    )
+    .await;
+
+    let snapshot = store.describe(namespace_id, &job_id).expect("snapshot");
+    assert_eq!(snapshot.state, BatchOperationState::Completed);
+    assert_eq!(snapshot.total_operation_count, 2);
+    assert_eq!(snapshot.failure_operation_count, 2);
+    assert_eq!(snapshot.complete_operation_count, 0);
+    assert!(
+        !runtime
+            .calls()
+            .await
+            .iter()
+            .any(|call| matches!(call, RecordedCall::Reset { .. }))
+    );
 }
 
 #[test]

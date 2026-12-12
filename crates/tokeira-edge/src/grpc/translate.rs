@@ -5725,25 +5725,60 @@ pub fn reset_request_to_edge(
     validate_request_id_length(&req.request_id)?;
     let (execution, run_id) = validate_execution(req.workflow_execution.as_ref())?;
 
-    // Map the deprecated ResetReapplyType to the exclude set and union any explicit
-    // ResetReapplyExcludeTypes (resetworkflow/api.go:199-219 @ v1.31.0):
-    // ALL_ELIGIBLE(3)/UNSPECIFIED(0) -> {}, SIGNAL(1) -> {UPDATE}, NONE(2) ->
-    // {SIGNAL,UPDATE}; exclude-type SIGNAL=1, UPDATE=2.
-    let (mut reapply_exclude_signal, mut reapply_exclude_update) = match req.reset_reapply_type {
+    let (reapply_exclude_signal, reapply_exclude_update) =
+        reset_reapply_exclusions(req.reset_reapply_type, &req.reset_reapply_exclude_types);
+
+    let post_reset_versioning_overrides =
+        post_reset_versioning_overrides(req.post_reset_operations)?;
+
+    Ok(EdgeResetWorkflowExecutionRequest {
+        namespace: req.namespace,
+        workflow_id: execution.workflow_id.clone(),
+        run_id,
+        reason: req.reason,
+        workflow_task_finish_event_id: req.workflow_task_finish_event_id,
+        request_id: non_empty(req.request_id),
+        reapply_exclude_signal,
+        reapply_exclude_update,
+        post_reset_versioning_overrides,
+    })
+}
+
+/// Return whether a reset excludes signals and updates from its reapply, as
+/// `(exclude_signal, exclude_update)`. The deprecated reapply type maps to an
+/// exclude set and the explicit exclude types join it
+/// (`service/history/api/resetworkflow/api.go:233-259 @ v1.32.0`):
+/// ALL_ELIGIBLE(3) and UNSPECIFIED(0) exclude nothing, SIGNAL(1) excludes
+/// updates, NONE(2) excludes both; exclude type SIGNAL is 1, UPDATE is 2.
+/// `ResetWorkflowExecution` and a batch reset share it, because the batcher
+/// forwards its reapply settings into each workflow's reset
+/// (`service/worker/batcher/activities.go:718-747 @ v1.32.0`).
+pub(crate) fn reset_reapply_exclusions(reapply_type: i32, exclude_types: &[i32]) -> (bool, bool) {
+    let (mut exclude_signal, mut exclude_update) = match reapply_type {
         1 => (false, true),
         2 => (true, true),
         _ => (false, false),
     };
-    for exclude in &req.reset_reapply_exclude_types {
+    for exclude in exclude_types {
         match exclude {
-            1 => reapply_exclude_signal = true,
-            2 => reapply_exclude_update = true,
+            1 => exclude_signal = true,
+            2 => exclude_update = true,
             _ => {}
         }
     }
+    (exclude_signal, exclude_update)
+}
 
+/// Translate a reset's `post_reset_operations` into the override changes the
+/// reset applies to its new run, in request order. `ResetWorkflowExecution`
+/// and a batch reset share it: the batcher sends the batch's operations with
+/// each workflow's reset (`service/worker/batcher/activities.go:739-750
+/// @ v1.32.0`).
+pub(crate) fn post_reset_versioning_overrides(
+    operations: Vec<workflow::PostResetOperation>,
+) -> Result<Vec<VersioningOverrideChange>, ProtoConversionError> {
     let mut post_reset_versioning_overrides = Vec::new();
-    for operation in req.post_reset_operations {
+    for operation in operations {
         let Some(variant) = operation.variant else {
             return Err(ProtoConversionError::InvalidArgument(
                 "unsupported post reset operation: unspecified".to_string(),
@@ -5789,17 +5824,7 @@ pub fn reset_request_to_edge(
         }
     }
 
-    Ok(EdgeResetWorkflowExecutionRequest {
-        namespace: req.namespace,
-        workflow_id: execution.workflow_id.clone(),
-        run_id,
-        reason: req.reason,
-        workflow_task_finish_event_id: req.workflow_task_finish_event_id,
-        request_id: non_empty(req.request_id),
-        reapply_exclude_signal,
-        reapply_exclude_update,
-        post_reset_versioning_overrides,
-    })
+    Ok(post_reset_versioning_overrides)
 }
 
 pub fn reset_response_to_proto(
@@ -7200,8 +7225,10 @@ fn workflow_extended_info_to_proto(
                 )
             })
             .collect(),
-        // Reset history linkage is not retained yet, so that field
-        // remains default rather than fabricating reset metadata.
+        reset_run_id: value
+            .reset_run_id
+            .map(|run_id| run_id.0.to_string())
+            .unwrap_or_default(),
         pause_info: value
             .pause_info
             .as_ref()
@@ -7248,11 +7275,23 @@ fn workflow_execution_info_from_summary(
     }
 }
 
+/// The versioning info as `DescribeWorkflowExecution` reports it. The run
+/// stores only the structured `deployment_version`; the frontend backfills
+/// the deprecated `version` from it in its `<deployment>.<build>` form when
+/// the run has one, and leaves it empty when the run has none
+/// (`common/worker_versioning/worker_versioning.go:1115-1123, 1210-1215`,
+/// `service/frontend/workflow_handler.go:3335 @ v1.32.0`).
+#[allow(deprecated)]
 fn workflow_versioning_info_from_edge(
     value: &tokeira_kernel::state::WorkflowVersioningInfo,
 ) -> workflow::WorkflowExecutionVersioningInfo {
     workflow::WorkflowExecutionVersioningInfo {
         behavior: versioning_behavior_to_proto(value.behavior),
+        version: value
+            .deployment_version
+            .as_ref()
+            .map(|version| format!("{}.{}", version.deployment_name, version.build_id))
+            .unwrap_or_default(),
         deployment_version: value
             .deployment_version
             .as_ref()
@@ -7260,7 +7299,7 @@ fn workflow_versioning_info_from_edge(
         versioning_override: value
             .versioning_override
             .as_ref()
-            .map(versioning_override_from_edge),
+            .map(described_versioning_override),
         version_transition: value
             .version_transition
             .as_ref()
@@ -7271,6 +7310,27 @@ fn workflow_versioning_info_from_edge(
         ),
         ..Default::default()
     }
+}
+
+/// The override as `DescribeWorkflowExecution` reports it. The frontend
+/// backfills the deprecated `behavior`, and for a pinned override the
+/// deprecated `pinned_version` in its `<deployment>.<build>` form, beside the
+/// override the run stores (`common/worker_versioning/worker_versioning.go:1131-1144,
+/// 1210-1215`, `service/frontend/workflow_handler.go:3335 @ v1.32.0`). Only the
+/// describe path backfills; other responses carry the stored override alone.
+#[allow(deprecated)]
+fn described_versioning_override(value: &KernelVersioningOverride) -> workflow::VersioningOverride {
+    let mut described = versioning_override_from_edge(value);
+    match value {
+        KernelVersioningOverride::Pinned { version } => {
+            described.behavior = enums::VersioningBehavior::Pinned as i32;
+            described.pinned_version = format!("{}.{}", version.deployment_name, version.build_id);
+        }
+        KernelVersioningOverride::AutoUpgrade => {
+            described.behavior = enums::VersioningBehavior::AutoUpgrade as i32;
+        }
+    }
+    described
 }
 
 fn deployment_version_transition_from_edge(
@@ -11173,6 +11233,21 @@ mod tests {
                         actual.deployment_version.as_ref(),
                         expected.deployment_version.as_ref(),
                     )?;
+                    // Describe backfills the deprecated `version` from the
+                    // deployment version (worker_versioning.go:1115-1123 @ v1.32.0).
+                    #[allow(deprecated)]
+                    let described_version = &actual.version;
+                    prop_assert_eq!(
+                        described_version,
+                        &expected
+                            .deployment_version
+                            .as_ref()
+                            .map(|version| format!(
+                                "{}.{}",
+                                version.deployment_name, version.build_id
+                            ))
+                            .unwrap_or_default()
+                    );
                     assert_optional_deployment_transition(
                         actual.version_transition.as_ref(),
                         expected.version_transition.as_ref(),
@@ -11326,6 +11401,26 @@ mod tests {
         }
     }
 
+    // The base run of a reset names its reset run; any other run names none
+    // (service/history/api/describeworkflow/api.go:149 @ v1.32.0).
+    #[test]
+    fn describe_names_the_reset_run() {
+        let mut description = description_with_versioning(&VersioningProjectionCase {
+            versioning_info: None,
+            worker_deployment_name: None,
+        });
+        let extended = describe_response_to_proto(description.clone())
+            .workflow_extended_info
+            .expect("extended info");
+        assert_eq!(extended.reset_run_id, "");
+        let reset = RunId::new();
+        description.reset_run_id = Some(reset);
+        let extended = describe_response_to_proto(description)
+            .workflow_extended_info
+            .expect("extended info");
+        assert_eq!(extended.reset_run_id, reset.0.to_string());
+    }
+
     fn description_with_versioning(
         case: &VersioningProjectionCase,
     ) -> WorkflowExecutionDescription {
@@ -11375,6 +11470,7 @@ mod tests {
             auto_reset_points: Vec::new(),
             most_recent_worker_version_stamp: None,
             request_id_infos: std::collections::BTreeMap::new(),
+            reset_run_id: None,
             external_payload_count: 0,
             external_payload_size_bytes: 0,
         }
@@ -11423,23 +11519,41 @@ mod tests {
         }
     }
 
+    // Describe backfills the deprecated `behavior` and `pinned_version`
+    // beside the override (common/worker_versioning/worker_versioning.go:1131-1144 @ v1.32.0).
+    #[allow(deprecated)]
     fn assert_versioning_override(
-        actual: Option<&workflow::VersioningOverride>,
+        described: Option<&workflow::VersioningOverride>,
         expected: Option<&KernelVersioningOverride>,
     ) -> Result<(), TestCaseError> {
-        match (actual.and_then(|value| value.r#override.as_ref()), expected) {
+        match (
+            described.and_then(|value| value.r#override.as_ref()),
+            expected,
+        ) {
             (None, None) => Ok(()),
             (
                 Some(workflow::versioning_override::Override::AutoUpgrade(actual)),
                 Some(KernelVersioningOverride::AutoUpgrade),
             ) => {
                 prop_assert!(*actual);
+                let described = described.expect("override present");
+                prop_assert_eq!(
+                    described.behavior,
+                    enums::VersioningBehavior::AutoUpgrade as i32
+                );
+                prop_assert_eq!(&described.pinned_version, "");
                 Ok(())
             }
             (
                 Some(workflow::versioning_override::Override::Pinned(actual)),
                 Some(KernelVersioningOverride::Pinned { version }),
             ) => {
+                let described = described.expect("override present");
+                prop_assert_eq!(described.behavior, enums::VersioningBehavior::Pinned as i32);
+                prop_assert_eq!(
+                    &described.pinned_version,
+                    &format!("{}.{}", version.deployment_name, version.build_id)
+                );
                 prop_assert_eq!(
                     actual.behavior,
                     workflow::versioning_override::PinnedOverrideBehavior::Pinned as i32

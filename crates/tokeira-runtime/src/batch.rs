@@ -84,6 +84,13 @@ pub enum BatchOperationParams {
         versioning_override: VersioningOverrideChange,
         /// Validated Priority mutation selected by the update mask.
         priority: BatchPriorityChange,
+        /// Faults the single-workflow options update would raise for these
+        /// options and this mask. A start checks only that the options and the
+        /// mask are present, so each item meets these faults through its own
+        /// update, in the order that update checks them
+        /// (`service/worker/batcher/workflow.go:246-252`;
+        /// `service/worker/batcher/activities.go:780-791 @ v1.32.0`).
+        faults: BatchOptionsFaults,
     },
     /// Workflow-scoped activity-unpause parameters carried by a batch.
     UnpauseActivity {
@@ -117,6 +124,30 @@ pub struct BatchPostResetOverride {
     /// deprecated deployment form, which the membership check skips, so the
     /// edge records the answer when it translates the request.
     pub checks_membership: bool,
+}
+
+/// The faults one workflow's options update raises for a batch's options and
+/// mask, each kept where that update checks it. Every field holds the whole
+/// text the update answers with `INVALID_ARGUMENT`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BatchOptionsFaults {
+    /// A fault the frontend raises before it looks up the workflow: a mask
+    /// path that is not a path of the options message, or a malformed
+    /// priority.
+    pub request: Option<String>,
+    /// The requested override's own fault, which history raises once it has
+    /// found the workflow open.
+    pub versioning_override: Option<String>,
+    /// The merge's fault, raised last: the two deprecated override fields
+    /// named apart.
+    pub merge: Option<String>,
+}
+
+impl BatchOptionsFaults {
+    /// Whether the update can apply these options at all.
+    pub fn is_empty(&self) -> bool {
+        self.request.is_none() && self.versioning_override.is_none() && self.merge.is_none()
+    }
 }
 
 /// Priority mask intent retained by a process-local batch operation.
@@ -233,11 +264,19 @@ pub struct BatchOperationSnapshot {
     pub failure_operation_count: u64,
     pub identity: String,
     pub reason: String,
+    /// The query the batch was started with, echoed by describe.
+    pub visibility_query: Option<String>,
+    /// The executions the batch was started with, in request order, echoed by
+    /// describe. Both execution selectors land here: every target of a
+    /// workflow batch is a workflow, so the echo is rebuilt from the refs.
+    pub executions: Option<Vec<WorkflowExecutionRef>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BatchOperationInfo {
     pub job_id: JobId,
+    /// Reported on every listed batch, as describe reports it.
+    pub operation_type: BatchOperationType,
     pub state: BatchOperationState,
     pub start_time: OffsetDateTime,
     pub close_time: Option<OffsetDateTime>,
@@ -376,12 +415,15 @@ fn snapshot_from_entry(entry: &BatchOperationEntry) -> BatchOperationSnapshot {
             .stop_reason
             .clone()
             .unwrap_or_else(|| entry.reason.clone()),
+        visibility_query: entry.visibility_query.clone(),
+        executions: entry.executions.clone(),
     }
 }
 
 fn info_from_entry(entry: &BatchOperationEntry) -> BatchOperationInfo {
     BatchOperationInfo {
         job_id: entry.job_id.clone(),
+        operation_type: entry.operation_type,
         state: entry.state,
         start_time: entry.start_time,
         close_time: entry.close_time,

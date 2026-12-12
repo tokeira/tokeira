@@ -98,7 +98,7 @@ Currently all 4 handler stubs exist in `tokeira-edge/src/grpc/workflow_service.r
 6. WHEN the operation type is `Delete`, THE BatchExecutionEngine SHALL call `WorkflowService::delete_workflow_batch_internal` for each matching workflow, passing the exact `WorkflowExecutionRef`.
 7. WHEN the operation type is `Reset`, THE BatchExecutionEngine SHALL resolve the concrete `fork_event_id` for each matching workflow by reading that exact workflow execution's history (including `run_id` when present), then call `WorkflowService::reset_workflow_batch_internal` with the exact `WorkflowExecutionRef`, resolved `fork_event_id`, and `reason`.
 8. WHEN an individual operation succeeds, THE BatchExecutionEngine SHALL increment `complete_operation_count` in the store entry.
-9. WHEN an individual operation fails, THE BatchExecutionEngine SHALL increment `failure_operation_count` in the store entry and continue processing remaining workflows.
+9. WHEN an individual operation fails, THE BatchExecutionEngine SHALL increment `failure_operation_count` in the store entry and continue processing remaining workflows. Which failures are retried first, and which answers count as success, is specified in `.kiro/specs/v132-batch-operations-and-workers/` (Requirement 5).
 10. THE BatchExecutionEngine SHALL update `total_operation_count` in the store entry to reflect the total number of workflows discovered (from visibility query pagination or explicit list length).
 
 ### Requirement 5: Batch Execution Engine — Completion and Rate Limiting
@@ -155,8 +155,8 @@ Currently all 4 handler stubs exist in `tokeira-edge/src/grpc/workflow_service.r
 #### Acceptance Criteria
 
 1. WHEN the `list_batch_operations` endpoint is called with a namespace, THE handler SHALL return a paginated list of `BatchOperationInfo` items for all batch operations in that namespace.
-2. EACH `BatchOperationInfo` SHALL include `job_id`, `state`, `start_time`, and `close_time`.
-3. WHEN the request includes `page_size`, THE handler SHALL return at most that many entries per page.
+2. EACH `BatchOperationInfo` SHALL include `job_id`, `operation_type`, `state`, `start_time`, and `close_time`.
+3. WHEN the request includes `page_size`, THE handler SHALL return at most that many entries per page. A zero, negative or oversized `page_size` is replaced as `.kiro/specs/v132-batch-operations-and-workers/` (Requirement 4) specifies.
 4. WHEN more entries exist beyond the page, THE handler SHALL return a `next_page_token` that can be used to fetch the next page.
 5. WHEN the request includes a `next_page_token`, THE handler SHALL return the next page of results starting after the previous page's last entry.
 6. WHEN no batch operations exist in the namespace, THE handler SHALL return an empty list with no next_page_token.

@@ -1,0 +1,5 @@
+kind: fixed
+body: A terminate batch sends its own reason, a cancel batch sends none, and an options batch whose options each update refuses now starts and fails each item, as v1.32.0 does.
+time: 2026-12-12T15:16:02+00:00
+custom:
+    Slice: 9ef598f3-8242-4505-beb8-09cc1b765e39

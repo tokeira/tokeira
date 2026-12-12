@@ -2149,13 +2149,15 @@ fn a_resets_options_operation_is_checked_as_history_checks_it() {
     );
 }
 
-/// A batch's options operation requires the options and the mask
-/// (service/worker/batcher/workflow.go:188-195 @ v1.31.0) and reads the mask
-/// as the call does.
+/// A batch's options operation requires only the options and the mask when it
+/// starts (service/worker/batcher/workflow.go:246-252 @ v1.32.0). Every other
+/// fault is carried to each item, which meets it as the call would, with the
+/// call's own text (service/worker/batcher/activities.go:780-791 @ v1.32.0).
 #[test]
 fn a_batchs_options_operation_reads_the_mask_as_the_call_does() {
     use crate::translate::batch::{BatchTranslateError, start_batch_request_to_edge};
     use tokeira_proto::public::temporal::api::batch::v1 as batch;
+    use tokeira_runtime::{BatchOperationParams, BatchOptionsFaults};
 
     let start = |options: Option<workflow::WorkflowExecutionOptions>, paths: Option<&[&str]>| {
         start_batch_request_to_edge(workflowservice::StartBatchOperationRequest {
@@ -2178,9 +2180,6 @@ fn a_batchs_options_operation_reads_the_mask_as_the_call_does() {
         })
     };
     // What a client receives: the call's status code and its whole message.
-    // v1.31.0 answers the two presence faults with plain errors, which are
-    // not `INVALID_ARGUMENT`; Tokeira answers every fault here as one, with
-    // its own prefix.
     let refused = |result: Result<_, BatchTranslateError>| match result {
         Err(error @ BatchTranslateError::InvalidArgument(_)) => {
             let status = crate::grpc::workflow_service::batch_translate_error_status(error);
@@ -2193,37 +2192,51 @@ fn a_batchs_options_operation_reads_the_mask_as_the_call_does() {
             other.map(|_: crate::translate::batch::StartBatchOperationRequest| ())
         ),
     };
-    let received = |text: &str| format!("invalid batch operation request: {text}");
+    let carried =
+        |result: Result<crate::translate::batch::StartBatchOperationRequest, _>| match result
+            .expect("the batch starts")
+            .operation_params
+        {
+            BatchOperationParams::UpdateWorkflowExecutionOptions { faults, .. } => faults,
+            other => panic!("expected an options batch, got {other:?}"),
+        };
 
     assert_eq!(
         refused(start(None, Some(&[]))),
-        received("must provide UpdateOptions")
+        "must provide UpdateOptions"
     );
     assert_eq!(
         refused(start(Some(Default::default()), None)),
-        received("must provide UpdateMask")
+        "must provide UpdateMask"
     );
     assert_eq!(
-        refused(start(
+        carried(start(
             Some(Default::default()),
             Some(&["priority.priorityKey"])
         )),
-        received(&invalid_mask_path(
-            "error parsing UpdateMask",
-            r#""priority.priorityKey""#
-        ))
+        BatchOptionsFaults {
+            request: Some(invalid_mask_path(
+                "error parsing UpdateMask",
+                r#""priority.priorityKey""#
+            )),
+            ..Default::default()
+        }
     );
     assert_eq!(
-        refused(start(
+        carried(start(
             Some(Default::default()),
             Some(&["versioning_override.deployment"])
         )),
-        received(
-            "error applying update_options: versioning_override fields must be updated together"
-        )
+        BatchOptionsFaults {
+            merge: Some(
+                "error applying update_options: versioning_override fields must be updated together"
+                    .to_owned()
+            ),
+            ..Default::default()
+        }
     );
     assert_eq!(
-        refused(start(
+        carried(start(
             Some(workflow::WorkflowExecutionOptions {
                 priority: Some(proto_common::Priority {
                     priority_key: -1,
@@ -2233,25 +2246,31 @@ fn a_batchs_options_operation_reads_the_mask_as_the_call_does() {
             }),
             Some(&[])
         )),
-        received("priority key can't be negative")
+        BatchOptionsFaults {
+            request: Some("priority key can't be negative".to_owned()),
+            ..Default::default()
+        }
     );
     assert_eq!(
-        refused(start(
+        carried(start(
             Some(workflow::WorkflowExecutionOptions {
                 versioning_override: Some(workflow::VersioningOverride::default()),
                 ..Default::default()
             }),
             Some(&[])
         )),
-        received("override behavior is required")
+        BatchOptionsFaults {
+            versioning_override: Some("override behavior is required".to_owned()),
+            ..Default::default()
+        }
     );
-    assert!(start(Some(Default::default()), Some(&[])).is_ok());
+    assert!(carried(start(Some(Default::default()), Some(&[]))).is_empty());
     assert!(
-        start(
+        carried(start(
             Some(Default::default()),
             Some(&["versioning_override.pinned", "priority.priority_key"])
-        )
-        .is_ok()
+        ))
+        .is_empty()
     );
 }
 

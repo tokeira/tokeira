@@ -118,11 +118,14 @@ loop:
 queue`, and a reset by type that finds no workflow task, are non-retryable; everything
 else retries.
 
-Every attempt for one item reuses one request ID. The signal and reset paths today pass
-the batch start's edge request ID (`batch_request_context`,
-`crates/tokeira-edge/src/workflow_service.rs:10477-10484`), which is unique to the job
-and stable across attempts, so a retried signal or reset is deduplicated and a second
-job's is not. The loop keeps that ID; it must not mint one per attempt.
+Every attempt for one item reuses one request ID. The signal path passes the batch
+start's edge request ID (`batch_request_context` in
+`crates/tokeira-edge/src/workflow_service.rs`), which is unique to the job and stable
+across attempts. The reset path derives its ID from the job ID, `reset`, the workflow ID
+and the run ID (`deterministic_request_id` in `batch_engine.rs`), as the batcher does
+(`service/worker/batcher/activities.go:605-615, 740-744 @ v1.32.0`), so every attempt
+computes the same ID. Either way a retried signal or reset is deduplicated and a second
+job's is not. The loop never mints an ID per attempt.
 `ITEM_RETRY_LIMIT = 50` carries a comment citing `service/worker/batcher/workflow.go:24,
 339-342 @ v1.32.0`, and explains that a public start never overrides it, so it is a
 ground-truth constant, not configuration.
@@ -137,15 +140,23 @@ with fixed constants:
   (`service/worker/batcher/activities.go:45, 564-575, 634 @ v1.32.0`). The pacing wait
   runs inside it, as `1.32.0`'s limiter wait runs inside the bounded context.
 - **Terminate and cancel** (the Go SDK client, `activities.go:682, 687 @ v1.32.0`):
-  wait 200 ms, then double, each wait capped at one tenth of the time left before the
-  deadline (and never under 200 ms), until the deadline
+  retry every load refusal of Requirement 5.4 and any other `UNAVAILABLE` answer, but not
+  `INTERNAL`, which the SDK leaves out once the server advertises
+  `InternalErrorDifferentiation` (`service/frontend/workflow_handler.go:3488 @ v1.32.0`;
+  `internal/internal_workflow_client.go:1607` at sdk v1.44.0); wait 200 ms × 2ⁿ before the n-th retry
+  (so 400 ms first), each wait capped at one tenth of the time left before the deadline
+  when the call began (and never under 200 ms), until the deadline
   (`go.temporal.io/sdk@v1.44.0/internal/internal_retry.go:12-41`;
-  `internal/internal_utils.go:101-103`; `internal/common/retry/interceptor.go:114-145`).
+  `internal/internal_utils.go:101-103`; `internal/common/retry/interceptor.go:105-165`;
+  `go-grpc-middleware/v2@v2.3.3/interceptors/retry/retry.go:38-39, 255-259`).
 - **Every other operation** (the frontend client, `common/resource/fx.go:292-299
-  @ v1.32.0`): one retry after 200 ms (`common/util.go:42-43, 169-172 @ v1.32.0`).
+  @ v1.32.0`): one retry after 200 ms, for an `INTERNAL` or `UNAVAILABLE` answer or a
+  `RESOURCE_EXHAUSTED` answer scoped to the system only: `Internal`, `LaneOverloaded`,
+  `PersistenceLimitExceeded` and `ServiceUnavailable` (`common/util.go:42-43, 169-172,
+  204-209, 338-374 @ v1.32.0`).
 
-Only the load refusals of Requirement 5.4 are retried this way; any other answer ends the
-call at once. The SDK adds up to 20% random jitter to each wait
+Only those answers are retried this way; any other answer ends the call at once.
+A call already in flight at the deadline is not cut short. The SDK adds up to 20% random jitter to each wait
 (`interceptor.go:32 @ sdk v1.44.0`); Tokeira leaves it out, so tests stay deterministic.
 Jitter only spreads retries in time and changes no outcome. The waits read the batch
 engine's existing clock; the function holds no state between items. Every constant
@@ -309,10 +320,11 @@ two jobs share one.
 
 *For any* operation kind, attempt start, scripted sequence of call outcomes (load refusal,
 other error, success) and pacing wait, the calls `call_with_client_retry` makes and the
-waits between them equal the reference: for terminate and cancel, waits of 200 ms
-doubling, each capped at one tenth of the time left and at least 200 ms, and no call after
-the 30-second deadline; for any other operation, at most two calls 200 ms apart; any
-answer other than a load refusal ends the attempt at once.
+waits between them equal the reference: for terminate and cancel, a wait of 200 ms × 2ⁿ
+before the n-th retry, each capped at one tenth of the time left when the call began and
+at least 200 ms, and no call at or after the 30-second deadline; for any other operation,
+at most two calls 200 ms apart; any answer the client does not retry ends the attempt at
+once.
 
 **Validates: Requirements 5.9**
 
@@ -377,7 +389,7 @@ root partition; and every other kind does not.
 | Missing operation, reason, namespace or selector | `INVALID_ARGUMENT` | `must provide required parameters: BatchType,Reason,Namespace, AND one of (Query OR Executions OR TargetExecutions)` |
 | Missing job ID | `INVALID_ARGUMENT` | `JobId is not set on request.` |
 | Two selectors | `INVALID_ARGUMENT` | `visibility query, executions, and target executions are mutually exclusive` |
-| Wrong target type | `INVALID_ARGUMENT` | `target_executions[<i>] has type <TYPE>, but operation <go type> requires EXECUTION_TYPE_WORKFLOW` |
+| Wrong target type | `INVALID_ARGUMENT` | `target_executions[<i>] has type <TYPE>, but operation <go type> requires Workflow` |
 | Bad visibility query | `INVALID_ARGUMENT` | `invalid visibility query: <error>` |
 | Malformed worker query | `INVALID_ARGUMENT` | `malformed query: <reason>` |
 | Stats on a non-root partition | `INVALID_ARGUMENT` | `DescribeTaskQueue stats are only supported for the root partition` |
@@ -394,6 +406,22 @@ root partition; and every other kind does not.
   sets `rate_limiting_active`. Tokeira adopts no dynamic-config rate limits and has no
   such ceiling; it refuses work only on load signals. A queue dispatching faster than
   that ceiling with no user limit reports `true` on `1.32.0` and `false` on Tokeira.
+- **Concurrent batches.** `1.32.0` refuses a start while
+  `frontend.MaxConcurrentBatchOperationPerNamespace` batches are open (1 by default) with
+  `RESOURCE_EXHAUSTED` `CONCURRENT_LIMIT`, scope `NAMESPACE`, "Max concurrent batch
+  operations is reached" (`service/frontend/workflow_handler.go:5773-5791 @ v1.32.0`).
+  Tokeira configures none of `1.32.0`'s dynamic-config limits and refuses work only on
+  its own load signals (`.kiro/specs/load-driven-admission/requirements.md`), so two
+  terminate batches started one after the other in one namespace both start; on `1.32.0`
+  the second is refused while the first runs (Requirement 2.10).
+- **Blank query text.** Both refuse a start whose only selector is a whitespace query;
+  Tokeira answers the missing-parameters text where `1.32.0` answers "invalid visibility
+  query: <parse error>" (`workflow_handler.go:5764-5771 @ v1.32.0`; Requirement 2.9).
+- **Unknown namespace on an invalid start.** `1.32.0`'s namespace interceptor answers
+  `NOT_FOUND` for an unknown namespace before any request check. Tokeira's gRPC batch
+  handlers translate, and so validate, before the shared interceptor pipeline resolves
+  the namespace, so a start that is both invalid and aimed at an unknown namespace gets
+  the validation refusal.
 - **Batch durability.** A `1.32.0` batch is a workflow and survives a restart; a Tokeira
   batch entry lives in the process. This spec does not change that; it is recorded for
   the batch transport spec's owner.

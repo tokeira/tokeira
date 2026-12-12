@@ -7,14 +7,19 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
 `tokeirad` built with `--features conformance`.
 
 - [ ] 1. Batch operations
-  - [ ] 1.1 Emit the workflow batch types
+  - [x] 1.1 Emit the workflow batch types
     - `batch_operation_type_to_proto` maps the six workflow variants to values 13–18 and
       keeps the two activity variants; drop the `#[allow(deprecated)]` and the
       owner comment.
     - _Requirements: 1.1, 1.2, 1.3_
-  - [ ] 1.2 Property test: Property 1 — workflow batch types are total and never legacy
+    - DONE 2026-12-12. Describe and list both report the type (the list entry gained it);
+      pinned by `property_workflow_batch_types_are_total_and_never_legacy` and
+      `a_list_reports_each_batch_type`.
+  - [x] 1.2 Property test: Property 1 — workflow batch types are total and never legacy
     - Tag: `// Feature: v132-batch-operations-and-workers, Property 1: workflow batch types are total and never legacy`
     - _Requirements: 1.1–1.3_
+    - DONE 2026-12-12. `property_workflow_batch_types_are_total_and_never_legacy` in
+      `translate/batch.rs`.
   - [ ] 1.3 Accept `target_executions` and validate in the `1.32.0` order
     - One ordered validator in `translate/batch.rs`; bare `1.32.0` texts; Go type-name
       table for the target-type text; query syntax check through the existing visibility
@@ -22,57 +27,94 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
     - Order the edge handler so the batch-API gate and the activity-operation gate run
       first and the concurrent-batch limit last.
     - _Requirements: 2.1–2.8_
-  - [ ] 1.4 Property test: Property 2 — start validation agrees with the reference order
+    - PARTLY DONE. `validate_start_batch_request` applies the activity-operation gate
+      and every `ValidateBatchOperation` check in order, with the bare texts and the Go
+      type-name table; both selectors land in `executions`. Remaining: the syntax-only
+      query check of Requirement 2.7, which needs the parser of
+      `.kiro/specs/v132-visibility-query-converter/`. Until it lands, a whitespace-only
+      query counts toward the mutual-exclusion check and, when it passes every other
+      check, is refused as missing where the syntax check would refuse it
+      (Requirement 2.9). Tokeira enforces no concurrent-batch limit (Requirement 2.10),
+      so nothing runs after these checks.
+  - [x] 1.4 Property test: Property 2 — start validation agrees with the reference order
     - Generated requests over every operation, selector subset and `ExecutionType`.
     - Tag: `// Feature: v132-batch-operations-and-workers, Property 2: start validation agrees with the reference order`
     - _Requirements: 2.1–2.8_
-  - [ ] 1.5 Echo the selector on describe
+    - DONE 2026-12-12. `property_start_validation_agrees_with_the_reference_order` and
+      `an_activity_target_on_a_termination_batch_is_refused` in `translate/batch.rs`; the
+      model covers every check except the syntax check left open under 1.3.
+  - [x] 1.5 Echo the selector on describe
     - `BatchOperationSnapshot` gains `visibility_query` and `executions`;
       `describe_batch_response_to_proto` renders refs as `EXECUTION_TYPE_WORKFLOW`
       executions.
     - _Requirements: 3.1–3.4_
-  - [ ] 1.6 Property test: Property 3 — the selector echo round-trips
+    - DONE 2026-12-12. Pinned by `property_the_selector_echo_round_trips`.
+  - [x] 1.6 Property test: Property 3 — the selector echo round-trips
     - Tag: `// Feature: v132-batch-operations-and-workers, Property 3: the selector echo round-trips`
     - _Requirements: 3.1–3.3_
-  - [ ] 1.7 Normalise the list page size
+    - DONE 2026-12-12. `property_the_selector_echo_round_trips` in `translate/batch.rs`.
+  - [x] 1.7 Normalise the list page size
     - Zero, negative or above 1000 becomes `FRONTEND_VISIBILITY_MAX_PAGE_SIZE` (made
       `pub(crate)`).
     - _Requirements: 4.1, 4.2_
-  - [ ] 1.8 Property test: Property 4 — a default list returns every job up to the cap
+    - DONE 2026-12-12. `list_batch_request_to_edge` maps the page size; pinned by
+      `property_a_default_list_returns_every_job_up_to_the_cap`.
+  - [x] 1.8 Property test: Property 4 — a default list returns every job up to the cap
     - Tag: `// Feature: v132-batch-operations-and-workers, Property 4: a default list returns every job up to the cap`
     - _Requirements: 4.1_
-  - [ ] 1.9 Retry a failed item before counting it
+    - DONE 2026-12-12. `property_a_default_list_returns_every_job_up_to_the_cap` in
+      `translate/batch.rs`.
+  - [x] 1.9 Retry a failed item before counting it
     - Pure `classify` over `(EdgeResult<()>, &BatchOperationParams)`; in-place loop with
       pacing on every attempt; `ITEM_RETRY_LIMIT = 50` with its ground-truth comment;
       NOT_FOUND counts as complete; reset with no workflow task is non-retryable; stop
-      retrying on cancellation; every attempt keeps the job's request ID.
+      retrying on cancellation; every attempt for one item keeps one request ID.
     - _Requirements: 5.1–5.8_
-  - [ ] 1.9a Retry a load refusal inside one attempt
+    - DONE 2026-12-12. `classify`, `run_item` and `run_items` in `batch_engine.rs`; pinned by
+      `classify_follows_the_batcher`, `property_item_counts_follow_the_attempt_outcomes`
+      and, through the service, `a_busy_signal_is_retried_with_the_same_request_id`.
+  - [x] 1.9a Retry a load refusal inside one attempt
     - `call_with_client_retry` with `ITEM_ATTEMPT_TIMEOUT = 30 s` and the two client
       timings (terminate and cancel: 200 ms doubling, capped at a tenth of the time
       left, until the deadline; others: one retry after 200 ms); each constant cites
       its v1.32.0 source and says it is not configuration; no jitter.
     - _Requirements: 5.9_
-  - [ ] 1.9b Property test: Property 5a — retries inside an attempt follow the client timings
+    - DONE 2026-12-12. `call_with_client_retry` with the SDK and frontend-client timings as
+      Requirement 5.9 states them; pinned by
+      `a_busy_terminate_is_retried_inside_one_attempt`.
+  - [x] 1.9b Property test: Property 5a — retries inside an attempt follow the client timings
     - Scripted call outcomes on a test clock.
     - Tag: `// Feature: v132-batch-operations-and-workers, Property 5a: retries inside an attempt follow the client timings`
     - _Requirements: 5.9_
-  - [ ] 1.9c Send the batch's reason on terminate; start options batches the merge refuses
+    - DONE 2026-12-12. `property_retries_inside_an_attempt_follow_the_client_timings` in
+      `batch_engine.rs`.
+  - [x] 1.9c Send the batch's reason on terminate; start options batches the merge refuses
     - The terminate arm passes the entry's `reason`; remove the start-time `merge_fault`
       refusal in `translate/batch.rs`, so the item's own options update refuses; update
       the `v132-gated-surfaces` and `v132-worker-deployments` tests that expected a
       start-time refusal.
     - _Requirements: 16.1, 16.2, 16.3_
-  - [ ] 1.10 Property test: Property 5 — item counts follow the attempt outcomes
+    - DONE 2026-12-12. The options faults travel with the batch as `BatchOptionsFaults` and each
+      item raises them in the update's order. Pinned by
+      `a_terminate_batch_sends_its_reason`,
+      `a_batchs_options_operation_reads_the_mask_as_the_call_does` and
+      `an_options_batch_the_merge_refuses_fails_each_item_after_51_attempts`.
+  - [x] 1.10 Property test: Property 5 — item counts follow the attempt outcomes
     - Scripted `apply_operation` outcome sequences and cancellation points; the script
       records each attempt's request ID; include items whose every attempt answers the
       options merge's `INVALID_ARGUMENT`.
     - Tag: `// Feature: v132-batch-operations-and-workers, Property 5: item counts follow the attempt outcomes`
     - _Requirements: 5.1–5.6, 5.8, 16.3_
-  - [ ] 1.11 Changelog fragment and transport-spec cross-reference
+    - DONE 2026-12-12. `property_item_counts_follow_the_attempt_outcomes` in
+      `batch_engine.rs`; the request ID is pinned through the service by
+      `a_busy_signal_is_retried_with_the_same_request_id`.
+  - [x] 1.11 Changelog fragment and transport-spec cross-reference
     - One `fixed` fragment for the batch types, selector, echo, texts, paging and retries;
       one `fixed` fragment for the terminate reason and the options-batch start.
     - _Requirements: 1.1, 2.1, 3.1, 4.1, 5.1, 5.9, 16.1, 16.2_
+    - DONE 2026-12-12. Two `fixed` fragments; `.kiro/specs/edge-batch-operations-transport/`
+      points to this spec for retries and page sizes and lists `operation_type` on each
+      listed batch.
   - [ ] 1.12 Checkpoint: bar green; `TestWorkflowAPIBatchCancelClientTestSuite`,
     `TestWorkflowAPIBatchDeleteClientTestSuite`, `TestWorkflowAPIBatchResetClientTestSuite`,
     `TestWorkflowAPIBatchSignalClientTestSuite`, `TestWorkflowAPIBatchTerminateClientTestSuite`,

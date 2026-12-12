@@ -3847,6 +3847,7 @@ impl WorkflowService {
         workflow_ref: &tokeira_runtime::WorkflowExecutionRef,
         details: Option<Payloads>,
         identity: String,
+        reason: String,
     ) -> EdgeResult<()> {
         ensure_local(
             self.router
@@ -3859,7 +3860,10 @@ impl WorkflowService {
             .terminate_workflow(
                 run_key,
                 TerminateRequest {
-                    reason: "batch terminate".to_string(),
+                    // The batch's own reason, as v1.32.0 passes
+                    // `batchOperation.Request.Reason` to each termination
+                    // (service/worker/batcher/activities.go:680-684 @ v1.32.0).
+                    reason,
                     details,
                     identity,
                     links: Vec::new(),
@@ -3890,7 +3894,12 @@ impl WorkflowService {
             .cancel_workflow(
                 run_key,
                 CancelRequest {
-                    reason: "batch cancel".to_string(),
+                    // v1.32.0's batch cancel goes through the SDK's
+                    // `CancelWorkflow`, whose request carries no reason
+                    // (service/worker/batcher/activities.go:687 @ v1.32.0;
+                    // internal/internal_workflow_client.go:2568-2582 at sdk
+                    // v1.44.0), so the cancel-requested event has none either.
+                    reason: String::new(),
                     external_initiator: None,
                     external_initiated_event_id: 0,
                     links: Vec::new(),
@@ -4149,11 +4158,23 @@ impl WorkflowService {
         workflow_ref: &tokeira_runtime::WorkflowExecutionRef,
         versioning_override: tokeira_kernel::VersioningOverrideChange,
         priority: tokeira_runtime::BatchPriorityChange,
+        faults: &tokeira_runtime::BatchOptionsFaults,
     ) -> EdgeResult<()> {
-        if matches!(
-            &versioning_override,
-            tokeira_kernel::VersioningOverrideChange::Unchanged
-        ) && matches!(priority, tokeira_runtime::BatchPriorityChange::Unchanged)
+        // The options update's order for one workflow: the frontend's request
+        // faults before any lookup; then, once the workflow is found open,
+        // the override's fault and then the merge's
+        // (service/frontend/workflow_handler.go:7070-7104;
+        // service/history/api/updateworkflowoptions/api.go:35-90, 189-203
+        // @ v1.32.0). A fault never commits anything.
+        if let Some(fault) = faults.request.clone() {
+            return Err(EdgeError::BadRequest(fault));
+        }
+        if faults.is_empty()
+            && matches!(
+                &versioning_override,
+                tokeira_kernel::VersioningOverrideChange::Unchanged
+            )
+            && matches!(priority, tokeira_runtime::BatchPriorityChange::Unchanged)
         {
             return Ok(());
         }
@@ -4172,6 +4193,17 @@ impl WorkflowService {
                 });
             }
         };
+        if !state.is_open() {
+            return Err(EdgeError::NotFound(
+                "workflow execution already completed".to_string(),
+            ));
+        }
+        if let Some(fault) = faults.versioning_override.clone() {
+            return Err(EdgeError::BadRequest(fault));
+        }
+        if let Some(fault) = faults.merge.clone() {
+            return Err(EdgeError::BadRequest(fault));
+        }
         let priority = resolve_batch_priority_change(state.priority.as_ref(), priority);
         let pinned = self
             .validate_pinned_override(

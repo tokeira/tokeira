@@ -135,7 +135,7 @@ const CALLBACK_HEADER_MAX_SIZE: usize = 8 * 1024;
 const MAX_CALLBACKS_PER_WORKFLOW: usize = 32;
 // `FrontendVisibilityMaxPageSize` in `common/dynamicconfig/constants.go @
 // v1.31.0`; standalone activities reuse it in `chasm/lib/activity/config.go`.
-const FRONTEND_VISIBILITY_MAX_PAGE_SIZE: usize = 1000;
+pub(crate) const FRONTEND_VISIBILITY_MAX_PAGE_SIZE: usize = 1000;
 #[cfg(feature = "conformance")]
 const CALLBACK_URL_MAX_LENGTH_KEY: &str = "frontend.callbackURLMaxLength";
 #[cfg(feature = "conformance")]

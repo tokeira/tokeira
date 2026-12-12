@@ -1,0 +1,5 @@
+kind: fixed
+body: Batch operations report the workflow batch types, accept target executions, echo their selector, list up to 1000 jobs and retry failed items, as v1.32.0 does.
+time: 2026-12-12T15:16:02+00:00
+custom:
+    Slice: af1dce9c-388d-4c48-b033-4c22aeccc303

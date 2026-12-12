@@ -19,11 +19,15 @@ use tokeira_runtime::{
     BatchOperationType, BatchPostResetOverride, BatchResetTarget, JobId, WorkflowExecutionRef,
 };
 
+use crate::grpc::translate::FRONTEND_VISIBILITY_MAX_PAGE_SIZE;
+
 #[derive(Debug, Error)]
 pub enum BatchTranslateError {
     #[error("missing required field: {0}")]
     MissingField(&'static str),
-    #[error("invalid batch operation request: {0}")]
+    /// A refusal whose text is the whole message the client receives: on
+    /// `StartBatchOperation`, the text v1.32.0 answers with.
+    #[error("{0}")]
     InvalidArgument(String),
     #[error("unsupported batch operation field: {0}")]
     Unsupported(&'static str),
@@ -62,40 +66,265 @@ pub struct ListBatchOperationsRequest {
     pub next_page_token: Vec<u8>,
 }
 
-// v132-batch-operations-and-workers owns migration off deprecated executions.
+type StartOperation = workflowservice::start_batch_operation_request::Operation;
+
+/// The refusal v1.32.0 gives a request missing its operation, reason,
+/// namespace or every target selector
+/// (`service/worker/batcher/workflow.go:178-196 @ v1.32.0`).
+pub(crate) const MISSING_PARAMETERS: &str = "must provide required parameters: BatchType,Reason,Namespace, AND one of (Query OR Executions OR TargetExecutions)";
+
+/// The Go type name of an operation's oneof wrapper, as `%T` prints it in
+/// v1.32.0's refusals (`workflowservice/v1/request_response.pb.go @ api
+/// v1.63.5`).
+fn operation_go_type(operation: &StartOperation) -> &'static str {
+    match operation {
+        StartOperation::TerminationOperation(_) => {
+            "*workflowservice.StartBatchOperationRequest_TerminationOperation"
+        }
+        StartOperation::SignalOperation(_) => {
+            "*workflowservice.StartBatchOperationRequest_SignalOperation"
+        }
+        StartOperation::CancellationOperation(_) => {
+            "*workflowservice.StartBatchOperationRequest_CancellationOperation"
+        }
+        StartOperation::DeletionOperation(_) => {
+            "*workflowservice.StartBatchOperationRequest_DeletionOperation"
+        }
+        StartOperation::ResetOperation(_) => {
+            "*workflowservice.StartBatchOperationRequest_ResetOperation"
+        }
+        StartOperation::UpdateWorkflowOptionsOperation(_) => {
+            "*workflowservice.StartBatchOperationRequest_UpdateWorkflowOptionsOperation"
+        }
+        StartOperation::UnpauseActivitiesOperation(_) => {
+            "*workflowservice.StartBatchOperationRequest_UnpauseActivitiesOperation"
+        }
+        StartOperation::ResetActivitiesOperation(_) => {
+            "*workflowservice.StartBatchOperationRequest_ResetActivitiesOperation"
+        }
+        StartOperation::UpdateActivityOptionsOperation(_) => {
+            "*workflowservice.StartBatchOperationRequest_UpdateActivityOptionsOperation"
+        }
+        StartOperation::CancelActivitiesOperation(_) => {
+            "*workflowservice.StartBatchOperationRequest_CancelActivitiesOperation"
+        }
+        StartOperation::TerminateActivitiesOperation(_) => {
+            "*workflowservice.StartBatchOperationRequest_TerminateActivitiesOperation"
+        }
+        StartOperation::DeleteActivitiesOperation(_) => {
+            "*workflowservice.StartBatchOperationRequest_DeleteActivitiesOperation"
+        }
+    }
+}
+
+/// An enum value as the Go API's `String()` prints it: the short name for a
+/// value the API defines, the number otherwise
+/// (`enums/v1/common.pb.go:698-708`; `enums/v1/reset.pb.go:203-215 @ api
+/// v1.63.5`).
+fn go_enum_name(value: i32, names: &[&'static str]) -> String {
+    usize::try_from(value)
+        .ok()
+        .and_then(|index| names.get(index))
+        .map_or_else(|| value.to_string(), |name| (*name).to_owned())
+}
+
+const EXECUTION_TYPE_GO_NAMES: &[&str] = &["Unspecified", "Workflow", "Activity"];
+const RESET_TYPE_GO_NAMES: &[&str] = &["Unspecified", "FirstWorkflowTask", "LastWorkflowTask"];
+
+fn refuse(text: impl Into<String>) -> BatchTranslateError {
+    BatchTranslateError::InvalidArgument(text.into())
+}
+
+/// Apply v1.32.0's start checks in its order and return the first refusal.
+///
+/// The order is the frontend's: the standalone-activity operation gate, then
+/// `ValidateBatchOperation` (`service/frontend/workflow_handler.go:5745-5763`;
+/// `service/worker/batcher/workflow.go:178-332 @ v1.32.0`). v1.32.0's batch-API
+/// switch comes first and is on by default; Tokeira has no such switch. The
+/// concurrent-batch limit runs after these checks, in the edge handler.
+///
+/// The batcher's own repeats of earlier checks (`workflow.go:201-206, 229-234`)
+/// can never fire once the first check has passed, and its "operation is not
+/// set" texts cannot arise because a decoded oneof always carries its message;
+/// none of them is reproduced.
+///
+/// A visibility query counts as a selector whenever it is non-empty, as in
+/// v1.32.0, so a blank query beside `executions` is refused as mutually
+/// exclusive. A blank query that passes every other check is refused last,
+/// where v1.32.0 refuses it as invalid SQL (`workflow_handler.go:5764-5771`);
+/// only that refusal's text differs.
+#[allow(deprecated)]
+pub(crate) fn validate_start_batch_request(
+    req: &workflowservice::StartBatchOperationRequest,
+) -> Result<(), BatchTranslateError> {
+    if let Some(
+        operation @ (StartOperation::TerminateActivitiesOperation(_)
+        | StartOperation::DeleteActivitiesOperation(_)
+        | StartOperation::CancelActivitiesOperation(_)),
+    ) = &req.operation
+    {
+        // `frontend.enableBatchOperationsForStandaloneActivities` is off by
+        // default (workflow_handler.go:5749-5759 @ v1.32.0).
+        return Err(refuse(format!(
+            "The operation type {} is not supported for this namespace",
+            operation_go_type(operation)
+        )));
+    }
+
+    let selectors = usize::from(!req.visibility_query.is_empty())
+        + usize::from(!req.executions.is_empty())
+        + usize::from(!req.target_executions.is_empty());
+    let Some(operation) = req
+        .operation
+        .as_ref()
+        .filter(|_| !req.reason.is_empty() && !req.namespace.is_empty() && selectors != 0)
+    else {
+        return Err(refuse(MISSING_PARAMETERS));
+    };
+    if req.job_id.is_empty() {
+        return Err(refuse("JobId is not set on request."));
+    }
+    if selectors > 1 {
+        return Err(refuse(
+            "visibility query, executions, and target executions are mutually exclusive",
+        ));
+    }
+    // Every operation left after the gate above targets workflows.
+    let workflow = enums::ExecutionType::Workflow as i32;
+    if let Some((index, target)) = req
+        .target_executions
+        .iter()
+        .enumerate()
+        .find(|(_, target)| target.r#type != workflow)
+    {
+        return Err(refuse(format!(
+            "target_executions[{index}] has type {}, but operation {} requires Workflow",
+            go_enum_name(target.r#type, EXECUTION_TYPE_GO_NAMES),
+            operation_go_type(operation)
+        )));
+    }
+
+    const EITHER_TYPE_OR_MATCH_ALL: &str =
+        "Either activity type must be set, or match all should be set to true";
+    match operation {
+        StartOperation::SignalOperation(op) if op.signal.is_empty() => {
+            Err(refuse("must provide signal name"))
+        }
+        StartOperation::UpdateWorkflowOptionsOperation(op)
+            if op.workflow_execution_options.is_none() =>
+        {
+            Err(refuse("must provide UpdateOptions"))
+        }
+        StartOperation::UpdateWorkflowOptionsOperation(op) if op.update_mask.is_none() => {
+            Err(refuse("must provide UpdateMask"))
+        }
+        StartOperation::ResetOperation(op) => match &op.options {
+            Some(options) if options.target.is_none() => Err(refuse("batch reset missing target")),
+            Some(_) => Ok(()),
+            None if matches!(
+                enums::ResetType::try_from(op.reset_type),
+                Ok(enums::ResetType::FirstWorkflowTask | enums::ResetType::LastWorkflowTask)
+            ) =>
+            {
+                Ok(())
+            }
+            None => Err(refuse(format!(
+                "unknown batch reset type {}",
+                go_enum_name(op.reset_type, RESET_TYPE_GO_NAMES)
+            ))),
+        },
+        StartOperation::UnpauseActivitiesOperation(op) => match &op.activity {
+            None => Err(refuse("activity filter must be set")),
+            Some(BatchUnpauseActivity::Type(activity_type)) if activity_type.is_empty() => {
+                Err(refuse(EITHER_TYPE_OR_MATCH_ALL))
+            }
+            Some(BatchUnpauseActivity::MatchAll(false)) => Err(refuse(EITHER_TYPE_OR_MATCH_ALL)),
+            Some(_) => Ok(()),
+        },
+        StartOperation::ResetActivitiesOperation(op) => {
+            match &op.activity {
+                // `GetMatchAll()` reads the same oneof, so an absent selector is
+                // always refused here.
+                None => Err(refuse("must provide ActivityType or MatchAll")),
+                Some(proto_batch::batch_operation_reset_activities::Activity::Type(
+                    activity_type,
+                )) if activity_type.is_empty() => Err(refuse(EITHER_TYPE_OR_MATCH_ALL)),
+                Some(proto_batch::batch_operation_reset_activities::Activity::MatchAll(false)) => {
+                    Err(refuse(EITHER_TYPE_OR_MATCH_ALL))
+                }
+                _ => Ok(()),
+            }
+        }
+        StartOperation::UpdateActivityOptionsOperation(op) => {
+            match (op.activity_options.is_some(), op.restore_original) {
+                (true, true) => {
+                    return Err(refuse(
+                        "cannot set both activity options and restore original",
+                    ));
+                }
+                (false, false) => {
+                    return Err(refuse(
+                        "Either activity type must be set, or restore original should be set to true",
+                    ));
+                }
+                _ => {}
+            }
+            match &op.activity {
+                Some(BatchUpdateActivity::Type(activity_type)) if activity_type.is_empty() => {
+                    Err(refuse(EITHER_TYPE_OR_MATCH_ALL))
+                }
+                Some(BatchUpdateActivity::MatchAll(false)) => Err(refuse(EITHER_TYPE_OR_MATCH_ALL)),
+                _ => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    }?;
+
+    // v1.32.0's last check here is the query's syntax, which a blank query
+    // fails (`workflow_handler.go:5764-5771 @ v1.32.0`). Tokeira has no
+    // syntax-only check yet, and its filter reads a blank query as "every
+    // workflow", so a blank query is refused at the same point, as missing.
+    if !req.visibility_query.is_empty() && req.visibility_query.trim().is_empty() {
+        return Err(refuse(MISSING_PARAMETERS));
+    }
+    Ok(())
+}
+
 #[allow(deprecated)]
 pub fn start_batch_request_to_edge(
     req: workflowservice::StartBatchOperationRequest,
 ) -> Result<StartBatchOperationRequest, BatchTranslateError> {
-    if req.namespace.trim().is_empty() {
-        return Err(BatchTranslateError::MissingField("namespace"));
-    }
-    if req.job_id.trim().is_empty() {
-        return Err(BatchTranslateError::MissingField("job_id"));
-    }
-    if !req.visibility_query.trim().is_empty() && !req.executions.is_empty() {
-        return Err(BatchTranslateError::InvalidArgument(
-            "visibility_query and executions are mutually exclusive".to_string(),
-        ));
-    }
-    if req.visibility_query.trim().is_empty() && req.executions.is_empty() {
-        return Err(BatchTranslateError::MissingField(
-            "visibility_query or executions",
-        ));
-    }
+    validate_start_batch_request(&req)?;
 
     let visibility_query =
         (!req.visibility_query.trim().is_empty()).then(|| req.visibility_query.clone());
-    let executions = (!req.executions.is_empty()).then(|| {
-        req.executions
-            .iter()
-            .map(workflow_execution_to_ref)
-            .collect::<Vec<_>>()
-    });
+    // The deprecated `executions` and `target_executions` both name workflow
+    // runs once validation has passed, so both land in the same refs, in
+    // request order (service/worker/batcher/activities.go:257-283 @ v1.32.0).
+    let executions = if !req.executions.is_empty() {
+        Some(
+            req.executions
+                .iter()
+                .map(workflow_execution_to_ref)
+                .collect(),
+        )
+    } else if !req.target_executions.is_empty() {
+        Some(
+            req.target_executions
+                .iter()
+                .map(|target| WorkflowExecutionRef {
+                    workflow_id: target.business_id.clone(),
+                    run_id: (!target.run_id.is_empty()).then(|| target.run_id.clone()),
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
 
     let (operation_type, operation_params) = match req
         .operation
-        .ok_or(BatchTranslateError::MissingField("operation"))?
+        .ok_or_else(|| refuse(MISSING_PARAMETERS))?
     {
         workflowservice::start_batch_operation_request::Operation::TerminationOperation(
             op,
@@ -200,36 +429,24 @@ pub fn start_batch_request_to_edge(
         workflowservice::start_batch_operation_request::Operation::UpdateWorkflowOptionsOperation(
             op,
         ) => {
-            // v1.31.0 requires the options and the mask when the batch is
-            // started (service/worker/batcher/workflow.go:188-195 @ v1.31.0)
-            // and makes every other check per target, through the call
-            // itself (service/worker/batcher/activities.go:549-561
-            // @ v1.31.0). Tokeira makes those checks here, once, with the
-            // call's reducer, so a batch and a call accept the same masks
-            // and override forms.
-            if op.workflow_execution_options.is_none() {
-                return Err(BatchTranslateError::InvalidArgument(
-                    "must provide UpdateOptions".to_string(),
-                ));
-            }
-            if op.update_mask.is_none() {
-                return Err(BatchTranslateError::InvalidArgument(
-                    "must provide UpdateMask".to_string(),
-                ));
-            }
+            // v1.32.0's start checks only that the options and the mask are
+            // present (service/worker/batcher/workflow.go:246-252 @ v1.32.0);
+            // each item then calls the options update with them
+            // (service/worker/batcher/activities.go:780-791 @ v1.32.0), which
+            // raises any fault in them. The faults are carried to each item,
+            // so the batch starts and every item answers as that call would.
             let update = crate::grpc::translate::workflow_execution_options_change(
                 op.workflow_execution_options,
                 op.update_mask,
             );
-            if let Some(fault) = update
-                .mask_fault
-                .map(|fault| format!("error parsing UpdateMask: {fault}"))
-                .or(update.priority_fault.map(|fault| fault.to_string()))
-                .or(update.override_fault)
-                .or(update.merge_fault)
-            {
-                return Err(BatchTranslateError::InvalidArgument(fault));
-            }
+            let faults = tokeira_runtime::BatchOptionsFaults {
+                request: update
+                    .mask_fault
+                    .map(|fault| format!("error parsing UpdateMask: {fault}"))
+                    .or(update.priority_fault.map(|fault| fault.to_string())),
+                versioning_override: update.override_fault,
+                merge: update.merge_fault,
+            };
             let versioning_override = kernel_override_change(update.versioning_override);
             let priority = match update.priority {
                 crate::translate::PriorityChange::Unchanged => {
@@ -260,6 +477,7 @@ pub fn start_batch_request_to_edge(
                     identity: op.identity,
                     versioning_override,
                     priority,
+                    faults,
                 },
             )
         }
@@ -272,7 +490,7 @@ pub fn start_batch_request_to_edge(
                     "BatchOperationUnpauseActivities.activity",
                 ))?
             {
-                BatchUnpauseActivity::Type(activity_type) if !activity_type.trim().is_empty() => {
+                BatchUnpauseActivity::Type(activity_type) if !activity_type.is_empty() => {
                     tokeira_kernel::ActivityControlTarget::Type(activity_type)
                 }
                 BatchUnpauseActivity::MatchAll(true) => {
@@ -352,12 +570,14 @@ pub fn start_batch_request_to_edge(
                 },
             )
         }
-        // v132-standalone-activities owns these new oneof tags. The old
-        // decoder saw no operation, so retain the existing missing-field error.
-        workflowservice::start_batch_operation_request::Operation::CancelActivitiesOperation(_)
-        | workflowservice::start_batch_operation_request::Operation::TerminateActivitiesOperation(_)
-        | workflowservice::start_batch_operation_request::Operation::DeleteActivitiesOperation(_) => {
-            return Err(BatchTranslateError::MissingField("operation"));
+        // Refused by the operation gate in `validate_start_batch_request`.
+        operation @ (StartOperation::CancelActivitiesOperation(_)
+        | StartOperation::TerminateActivitiesOperation(_)
+        | StartOperation::DeleteActivitiesOperation(_)) => {
+            return Err(refuse(format!(
+                "The operation type {} is not supported for this namespace",
+                operation_go_type(&operation)
+            )));
         }
     };
 
@@ -413,7 +633,13 @@ pub fn list_batch_request_to_edge(
     }
     Ok(ListBatchOperationsRequest {
         namespace: req.namespace,
-        page_size: req.page_size.max(1) as usize,
+        // The frontend replaces a page size of zero, below zero, or above
+        // `frontend.visibilityMaxPageSize` with that maximum
+        // (service/frontend/workflow_handler.go:6229-6232 @ v1.32.0).
+        page_size: usize::try_from(req.page_size)
+            .ok()
+            .filter(|size| (1..=FRONTEND_VISIBILITY_MAX_PAGE_SIZE).contains(size))
+            .unwrap_or(FRONTEND_VISIBILITY_MAX_PAGE_SIZE),
         next_page_token: req.next_page_token,
     })
 }
@@ -421,9 +647,21 @@ pub fn list_batch_request_to_edge(
 pub fn describe_batch_response_to_proto(
     snapshot: BatchOperationSnapshot,
 ) -> workflowservice::DescribeBatchOperationResponse {
+    // The echo of the start's selector: the query, or each target as a
+    // workflow execution in request order
+    // (service/frontend/workflow_handler.go:6008-6031, 6146-6155 @ v1.32.0).
     workflowservice::DescribeBatchOperationResponse {
-        executions: Vec::new(),
-        query: String::new(),
+        executions: snapshot
+            .executions
+            .unwrap_or_default()
+            .into_iter()
+            .map(|execution| proto_common::Execution {
+                r#type: enums::ExecutionType::Workflow as i32,
+                business_id: execution.workflow_id,
+                run_id: execution.run_id.unwrap_or_default(),
+            })
+            .collect(),
+        query: snapshot.visibility_query.unwrap_or_default(),
         operation_type: batch_operation_type_to_proto(snapshot.operation_type) as i32,
         job_id: snapshot.job_id.0,
         state: batch_operation_state_to_proto(snapshot.state) as i32,
@@ -451,17 +689,20 @@ pub fn list_batch_response_to_proto(
     }
 }
 
-// v132-batch-operations-and-workers owns migration to the *_WORKFLOW values.
-#[allow(deprecated)]
+/// The wire type of a batch. Every workflow operation reports its
+/// `*_WORKFLOW` value (service/frontend/workflow_handler.go:7035-7068
+/// @ v1.32.0). The deprecated values 1-6 are never emitted: they exist in
+/// v1.32.0 only to read batches recorded by older servers, and Tokeira's batch
+/// store is process-local, so no such batch exists.
 pub fn batch_operation_type_to_proto(value: BatchOperationType) -> enums::BatchOperationType {
     match value {
-        BatchOperationType::Terminate => enums::BatchOperationType::Terminate,
-        BatchOperationType::Cancel => enums::BatchOperationType::Cancel,
-        BatchOperationType::Signal => enums::BatchOperationType::Signal,
-        BatchOperationType::Delete => enums::BatchOperationType::Delete,
-        BatchOperationType::Reset => enums::BatchOperationType::Reset,
+        BatchOperationType::Terminate => enums::BatchOperationType::TerminateWorkflow,
+        BatchOperationType::Cancel => enums::BatchOperationType::CancelWorkflow,
+        BatchOperationType::Signal => enums::BatchOperationType::SignalWorkflow,
+        BatchOperationType::Delete => enums::BatchOperationType::DeleteWorkflow,
+        BatchOperationType::Reset => enums::BatchOperationType::ResetWorkflow,
         BatchOperationType::UpdateWorkflowExecutionOptions => {
-            enums::BatchOperationType::UpdateExecutionOptions
+            enums::BatchOperationType::UpdateWorkflowExecutionOptions
         }
         BatchOperationType::UnpauseActivity => enums::BatchOperationType::UnpauseActivity,
         BatchOperationType::UpdateActivityOptions => {
@@ -487,7 +728,7 @@ fn workflow_execution_to_ref(value: &proto_common::WorkflowExecution) -> Workflo
 
 fn batch_info_to_proto(value: BatchOperationInfo) -> proto_batch::BatchOperationInfo {
     proto_batch::BatchOperationInfo {
-        operation_type: 0,
+        operation_type: batch_operation_type_to_proto(value.operation_type) as i32,
         job_id: value.job_id.0,
         state: batch_operation_state_to_proto(value.state) as i32,
         start_time: Some(tokeira_proto::conversions::common::to_proto_timestamp(
@@ -552,7 +793,7 @@ fn reset_target_from_proto(
 }
 
 #[cfg(test)]
-// v132-batch-operations-and-workers preserves deprecated executions until its migration.
+// The deprecated `executions` selector is still a valid start selector.
 #[allow(deprecated)]
 mod tests {
     use proptest::prelude::*;
@@ -577,6 +818,8 @@ mod tests {
             failure_operation_count: 3,
             identity: "starter".to_string(),
             reason: "reason".to_string(),
+            visibility_query: None,
+            executions: None,
         }
     }
 
@@ -602,31 +845,540 @@ mod tests {
     }
 
     #[test]
-    fn activity_batch_variants_retain_unknown_operation_error() {
+    fn standalone_activity_operations_are_refused_first() {
         let operations = [
-            workflowservice::start_batch_operation_request::Operation::CancelActivitiesOperation(
-                proto_batch::BatchOperationCancelActivities::default(),
+            (
+                workflowservice::start_batch_operation_request::Operation::CancelActivitiesOperation(
+                    proto_batch::BatchOperationCancelActivities::default(),
+                ),
+                "CancelActivitiesOperation",
             ),
-            workflowservice::start_batch_operation_request::Operation::TerminateActivitiesOperation(
-                proto_batch::BatchOperationTerminateActivities::default(),
+            (
+                workflowservice::start_batch_operation_request::Operation::TerminateActivitiesOperation(
+                    proto_batch::BatchOperationTerminateActivities::default(),
+                ),
+                "TerminateActivitiesOperation",
             ),
-            workflowservice::start_batch_operation_request::Operation::DeleteActivitiesOperation(
-                proto_batch::BatchOperationDeleteActivities::default(),
+            (
+                workflowservice::start_batch_operation_request::Operation::DeleteActivitiesOperation(
+                    proto_batch::BatchOperationDeleteActivities::default(),
+                ),
+                "DeleteActivitiesOperation",
             ),
         ];
-        for operation in operations {
+        for (operation, name) in operations {
+            // Nothing else is set: the gate answers before any other check.
             let request = workflowservice::StartBatchOperationRequest {
-                namespace: "default".to_string(),
-                job_id: "batch".to_string(),
-                visibility_query: "WorkflowType = 'example'".to_string(),
                 operation: Some(operation),
                 ..Default::default()
             };
-            assert!(matches!(
-                start_batch_request_to_edge(request),
-                Err(BatchTranslateError::MissingField("operation"))
+            let error = start_batch_request_to_edge(request).expect_err("refused");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "The operation type *workflowservice.StartBatchOperationRequest_{name} is not supported for this namespace"
+                )
+            );
+        }
+    }
+
+    // Feature: v132-batch-operations-and-workers, Property 1: workflow batch types are total and never legacy
+    proptest! {
+        #[test]
+        fn property_workflow_batch_types_are_total_and_never_legacy(
+            operation_type in arb_operation_type(),
+        ) {
+            let wire = batch_operation_type_to_proto(operation_type);
+            let expected = match operation_type {
+                BatchOperationType::Terminate => enums::BatchOperationType::TerminateWorkflow,
+                BatchOperationType::Cancel => enums::BatchOperationType::CancelWorkflow,
+                BatchOperationType::Signal => enums::BatchOperationType::SignalWorkflow,
+                BatchOperationType::Delete => enums::BatchOperationType::DeleteWorkflow,
+                BatchOperationType::Reset => enums::BatchOperationType::ResetWorkflow,
+                BatchOperationType::UpdateWorkflowExecutionOptions => {
+                    enums::BatchOperationType::UpdateWorkflowExecutionOptions
+                }
+                BatchOperationType::UnpauseActivity => enums::BatchOperationType::UnpauseActivity,
+                BatchOperationType::UpdateActivityOptions => {
+                    enums::BatchOperationType::UpdateActivityOptions
+                }
+            };
+            prop_assert_eq!(wire, expected);
+            prop_assert!(!(1..=6).contains(&(wire as i32)));
+        }
+    }
+
+    /// Generated parts of a start request; every operation's own fields are
+    /// drawn from their refused and admitted shapes.
+    fn arb_operation() -> impl Strategy<Value = Option<StartOperation>> {
+        let activity_type = prop_oneof![Just(String::new()), Just("act".to_owned())];
+        prop_oneof![
+            Just(None),
+            Just(Some(StartOperation::TerminationOperation(
+                Default::default()
+            ))),
+            Just(Some(StartOperation::CancellationOperation(
+                Default::default()
+            ))),
+            Just(Some(StartOperation::DeletionOperation(Default::default()))),
+            prop_oneof![Just(String::new()), Just("sig".to_owned())].prop_map(|signal| {
+                Some(StartOperation::SignalOperation(
+                    proto_batch::BatchOperationSignal {
+                        signal,
+                        ..Default::default()
+                    },
+                ))
+            }),
+            (any::<bool>(), any::<bool>()).prop_map(|(options, mask)| {
+                Some(StartOperation::UpdateWorkflowOptionsOperation(
+                    proto_batch::BatchOperationUpdateWorkflowExecutionOptions {
+                        workflow_execution_options: options.then(Default::default),
+                        update_mask: mask.then(Default::default),
+                        ..Default::default()
+                    },
+                ))
+            }),
+            (0u8..3, -1i32..5).prop_map(|(shape, reset_type)| {
+                let options = match shape {
+                    0 => None,
+                    1 => Some(proto_common::ResetOptions::default()),
+                    _ => Some(proto_common::ResetOptions {
+                        target: Some(ProtoResetTarget::FirstWorkflowTask(())),
+                        ..Default::default()
+                    }),
+                };
+                Some(StartOperation::ResetOperation(
+                    proto_batch::BatchOperationReset {
+                        options,
+                        reset_type,
+                        ..Default::default()
+                    },
+                ))
+            }),
+            (0u8..4, activity_type.clone()).prop_map(|(shape, activity_type)| {
+                let activity = match shape {
+                    0 => None,
+                    1 => Some(BatchUnpauseActivity::Type(activity_type)),
+                    2 => Some(BatchUnpauseActivity::MatchAll(false)),
+                    _ => Some(BatchUnpauseActivity::MatchAll(true)),
+                };
+                Some(StartOperation::UnpauseActivitiesOperation(
+                    proto_batch::BatchOperationUnpauseActivities {
+                        activity,
+                        ..Default::default()
+                    },
+                ))
+            }),
+            (0u8..4, activity_type.clone()).prop_map(|(shape, activity_type)| {
+                use proto_batch::batch_operation_reset_activities::Activity;
+                let activity = match shape {
+                    0 => None,
+                    1 => Some(Activity::Type(activity_type)),
+                    2 => Some(Activity::MatchAll(false)),
+                    _ => Some(Activity::MatchAll(true)),
+                };
+                Some(StartOperation::ResetActivitiesOperation(
+                    proto_batch::BatchOperationResetActivities {
+                        activity,
+                        ..Default::default()
+                    },
+                ))
+            }),
+            (0u8..4, activity_type, any::<bool>(), any::<bool>()).prop_map(
+                |(shape, activity_type, options, restore_original)| {
+                    let activity = match shape {
+                        0 => None,
+                        1 => Some(BatchUpdateActivity::Type(activity_type)),
+                        2 => Some(BatchUpdateActivity::MatchAll(false)),
+                        _ => Some(BatchUpdateActivity::MatchAll(true)),
+                    };
+                    Some(StartOperation::UpdateActivityOptionsOperation(
+                        proto_batch::BatchOperationUpdateActivityOptions {
+                            activity,
+                            activity_options: options.then(Default::default),
+                            restore_original,
+                            ..Default::default()
+                        },
+                    ))
+                }
+            ),
+            Just(Some(StartOperation::TerminateActivitiesOperation(
+                Default::default()
+            ))),
+            Just(Some(StartOperation::CancelActivitiesOperation(
+                Default::default()
+            ))),
+            Just(Some(StartOperation::DeleteActivitiesOperation(
+                Default::default()
+            ))),
+        ]
+    }
+
+    fn arb_text() -> impl Strategy<Value = String> {
+        prop_oneof![Just(String::new()), Just("x".to_owned())]
+    }
+
+    fn arb_start_request() -> impl Strategy<Value = workflowservice::StartBatchOperationRequest> {
+        (
+            arb_operation(),
+            arb_text(),
+            arb_text(),
+            arb_text(),
+            prop_oneof![
+                Just(String::new()),
+                Just("   ".to_owned()),
+                Just("WorkflowType = 'w'".to_owned())
+            ],
+            0usize..3,
+            proptest::collection::vec(-1i32..4, 0..3),
+        )
+            .prop_map(
+                |(operation, reason, namespace, job_id, visibility_query, executions, targets)| {
+                    workflowservice::StartBatchOperationRequest {
+                        operation,
+                        reason,
+                        namespace,
+                        job_id,
+                        visibility_query,
+                        executions: (0..executions)
+                            .map(|index| proto_common::WorkflowExecution {
+                                workflow_id: format!("wf-{index}"),
+                                run_id: String::new(),
+                            })
+                            .collect(),
+                        target_executions: targets
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, r#type)| proto_common::Execution {
+                                r#type,
+                                business_id: format!("wf-{index}"),
+                                run_id: String::new(),
+                            })
+                            .collect(),
+                        ..Default::default()
+                    }
+                },
+            )
+    }
+
+    /// The v1.32.0 start checks, written from `workflow_handler.go:5745-5763`
+    /// and `service/worker/batcher/workflow.go:178-332 @ v1.32.0` in their
+    /// order. A whitespace-only query counts as no selector, the one documented
+    /// departure in `validate_start_batch_request`.
+    fn reference_refusal(req: &workflowservice::StartBatchOperationRequest) -> Option<String> {
+        let go_type = |name: &str| format!("*workflowservice.StartBatchOperationRequest_{name}");
+        let name = req.operation.as_ref().map(|operation| match operation {
+            StartOperation::TerminationOperation(_) => "TerminationOperation",
+            StartOperation::SignalOperation(_) => "SignalOperation",
+            StartOperation::CancellationOperation(_) => "CancellationOperation",
+            StartOperation::DeletionOperation(_) => "DeletionOperation",
+            StartOperation::ResetOperation(_) => "ResetOperation",
+            StartOperation::UpdateWorkflowOptionsOperation(_) => "UpdateWorkflowOptionsOperation",
+            StartOperation::UnpauseActivitiesOperation(_) => "UnpauseActivitiesOperation",
+            StartOperation::ResetActivitiesOperation(_) => "ResetActivitiesOperation",
+            StartOperation::UpdateActivityOptionsOperation(_) => "UpdateActivityOptionsOperation",
+            StartOperation::CancelActivitiesOperation(_) => "CancelActivitiesOperation",
+            StartOperation::TerminateActivitiesOperation(_) => "TerminateActivitiesOperation",
+            StartOperation::DeleteActivitiesOperation(_) => "DeleteActivitiesOperation",
+        });
+        if let Some(
+            name @ ("CancelActivitiesOperation"
+            | "TerminateActivitiesOperation"
+            | "DeleteActivitiesOperation"),
+        ) = name
+        {
+            return Some(format!(
+                "The operation type {} is not supported for this namespace",
+                go_type(name)
             ));
         }
+        let selectors = [
+            !req.visibility_query.is_empty(),
+            !req.executions.is_empty(),
+            !req.target_executions.is_empty(),
+        ]
+        .into_iter()
+        .filter(|set| *set)
+        .count();
+        if name.is_none() || req.reason.is_empty() || req.namespace.is_empty() || selectors == 0 {
+            return Some(MISSING_PARAMETERS.to_owned());
+        }
+        if req.job_id.is_empty() {
+            return Some("JobId is not set on request.".to_owned());
+        }
+        if selectors > 1 {
+            return Some(
+                "visibility query, executions, and target executions are mutually exclusive"
+                    .to_owned(),
+            );
+        }
+        for (index, target) in req.target_executions.iter().enumerate() {
+            let type_name = match target.r#type {
+                0 => "Unspecified".to_owned(),
+                1 => continue,
+                2 => "Activity".to_owned(),
+                other => other.to_string(),
+            };
+            return Some(format!(
+                "target_executions[{index}] has type {type_name}, but operation {} requires Workflow",
+                go_type(name.expect("checked above"))
+            ));
+        }
+        let either = "Either activity type must be set, or match all should be set to true";
+        let blank_query =
+            !req.visibility_query.is_empty() && req.visibility_query.trim().is_empty();
+        let operation_refusal = match req.operation.as_ref().expect("checked above") {
+            StartOperation::SignalOperation(op) if op.signal.is_empty() => {
+                Some("must provide signal name".to_owned())
+            }
+            StartOperation::UpdateWorkflowOptionsOperation(op) => {
+                if op.workflow_execution_options.is_none() {
+                    Some("must provide UpdateOptions".to_owned())
+                } else if op.update_mask.is_none() {
+                    Some("must provide UpdateMask".to_owned())
+                } else {
+                    None
+                }
+            }
+            StartOperation::ResetOperation(op) => match &op.options {
+                Some(options) => options
+                    .target
+                    .is_none()
+                    .then(|| "batch reset missing target".to_owned()),
+                None => match op.reset_type {
+                    1 | 2 => None,
+                    0 => Some("unknown batch reset type Unspecified".to_owned()),
+                    other => Some(format!("unknown batch reset type {other}")),
+                },
+            },
+            StartOperation::UnpauseActivitiesOperation(op) => match &op.activity {
+                None => Some("activity filter must be set".to_owned()),
+                Some(BatchUnpauseActivity::Type(t)) if t.is_empty() => Some(either.to_owned()),
+                Some(BatchUnpauseActivity::MatchAll(false)) => Some(either.to_owned()),
+                Some(_) => None,
+            },
+            StartOperation::ResetActivitiesOperation(op) => {
+                use proto_batch::batch_operation_reset_activities::Activity;
+                match &op.activity {
+                    None => Some("must provide ActivityType or MatchAll".to_owned()),
+                    Some(Activity::Type(t)) if t.is_empty() => Some(either.to_owned()),
+                    Some(Activity::MatchAll(false)) => Some(either.to_owned()),
+                    Some(_) => None,
+                }
+            }
+            StartOperation::UpdateActivityOptionsOperation(op) => {
+                if op.activity_options.is_some() && op.restore_original {
+                    Some("cannot set both activity options and restore original".to_owned())
+                } else if op.activity_options.is_none() && !op.restore_original {
+                    Some(
+                        "Either activity type must be set, or restore original should be set to true"
+                            .to_owned(),
+                    )
+                } else {
+                    match &op.activity {
+                        Some(BatchUpdateActivity::Type(t)) if t.is_empty() => {
+                            Some(either.to_owned())
+                        }
+                        Some(BatchUpdateActivity::MatchAll(false)) => Some(either.to_owned()),
+                        _ => None,
+                    }
+                }
+            }
+            _ => None,
+        };
+        operation_refusal.or_else(|| blank_query.then(|| MISSING_PARAMETERS.to_owned()))
+    }
+
+    // Feature: v132-batch-operations-and-workers, Property 2: start validation agrees with the reference order
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+        #[test]
+        fn property_start_validation_agrees_with_the_reference_order(
+            request in arb_start_request(),
+        ) {
+            let expected = reference_refusal(&request);
+            let validated = validate_start_batch_request(&request).err().map(|error| error.to_string());
+            prop_assert_eq!(&validated, &expected);
+            if let Some(expected) = expected {
+                let translated = start_batch_request_to_edge(request).err().map(|error| error.to_string());
+                prop_assert_eq!(translated, Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn an_activity_target_on_a_termination_batch_is_refused() {
+        let request = workflowservice::StartBatchOperationRequest {
+            namespace: "default".to_owned(),
+            job_id: "job".to_owned(),
+            reason: "reason".to_owned(),
+            target_executions: vec![proto_common::Execution {
+                r#type: enums::ExecutionType::Activity as i32,
+                business_id: "act".to_owned(),
+                run_id: String::new(),
+            }],
+            operation: Some(StartOperation::TerminationOperation(Default::default())),
+            ..Default::default()
+        };
+        assert_eq!(
+            start_batch_request_to_edge(request)
+                .expect_err("refused")
+                .to_string(),
+            "target_executions[0] has type Activity, but operation *workflowservice.StartBatchOperationRequest_TerminationOperation requires Workflow"
+        );
+    }
+
+    fn arb_selector() -> impl Strategy<Value = (Option<String>, Vec<(String, String)>, bool)> {
+        let refs = proptest::collection::vec(
+            (
+                "[a-z0-9-]{1,12}",
+                prop_oneof![Just(String::new()), "[a-f0-9]{8}"],
+            ),
+            1..5,
+        );
+        prop_oneof![
+            "[A-Za-z]{1,10} = '[a-z]{1,6}'".prop_map(|query| (Some(query), Vec::new(), false)),
+            (refs, any::<bool>()).prop_map(|(refs, deprecated)| (None, refs, deprecated)),
+        ]
+    }
+
+    // Feature: v132-batch-operations-and-workers, Property 3: the selector echo round-trips
+    proptest! {
+        #[test]
+        fn property_the_selector_echo_round_trips(
+            (query, refs, deprecated) in arb_selector(),
+        ) {
+            let mut request = workflowservice::StartBatchOperationRequest {
+                namespace: "default".to_owned(),
+                job_id: "job".to_owned(),
+                reason: "reason".to_owned(),
+                visibility_query: query.clone().unwrap_or_default(),
+                operation: Some(StartOperation::CancellationOperation(Default::default())),
+                ..Default::default()
+            };
+            for (workflow_id, run_id) in &refs {
+                if deprecated {
+                    request.executions.push(proto_common::WorkflowExecution {
+                        workflow_id: workflow_id.clone(),
+                        run_id: run_id.clone(),
+                    });
+                } else {
+                    request.target_executions.push(proto_common::Execution {
+                        r#type: enums::ExecutionType::Workflow as i32,
+                        business_id: workflow_id.clone(),
+                        run_id: run_id.clone(),
+                    });
+                }
+            }
+            let admitted = start_batch_request_to_edge(request).expect("admitted");
+            let mut snapshot =
+                sample_snapshot(admitted.operation_type, BatchOperationState::Running);
+            snapshot.visibility_query = admitted.visibility_query;
+            snapshot.executions = admitted.executions;
+            let describe = describe_batch_response_to_proto(snapshot);
+            prop_assert_eq!(describe.query, query.unwrap_or_default());
+            let echoed: Vec<_> = describe
+                .executions
+                .into_iter()
+                .map(|execution| {
+                    (
+                        execution.r#type,
+                        execution.business_id,
+                        execution.run_id,
+                    )
+                })
+                .collect();
+            let expected: Vec<_> = refs
+                .into_iter()
+                .map(|(workflow_id, run_id)| {
+                    (enums::ExecutionType::Workflow as i32, workflow_id, run_id)
+                })
+                .collect();
+            prop_assert_eq!(echoed, expected);
+        }
+    }
+
+    fn store_with_jobs(count: usize) -> tokeira_runtime::BatchOperationStore {
+        let store = tokeira_runtime::BatchOperationStore::new();
+        for index in 0..count {
+            store
+                .create(tokeira_runtime::BatchOperationEntry {
+                    job_id: JobId(format!("job-{index:04}")),
+                    namespace_id: tokeira_types::NamespaceId(Uuid::nil()),
+                    operation_type: BatchOperationType::Cancel,
+                    operation_params: BatchOperationParams::Cancel {
+                        identity: String::new(),
+                    },
+                    state: BatchOperationState::Completed,
+                    start_time: OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(index as i64),
+                    close_time: None,
+                    counters: Default::default(),
+                    visibility_query: None,
+                    executions: None,
+                    reason: "reason".to_owned(),
+                    identity: String::new(),
+                    max_operations_per_second: 0.0,
+                    cancellation_token: Default::default(),
+                    stop_reason: None,
+                    stop_identity: None,
+                })
+                .expect("create");
+        }
+        store
+    }
+
+    // Feature: v132-batch-operations-and-workers, Property 4: a default list returns every job up to the cap
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        #[test]
+        fn property_a_default_list_returns_every_job_up_to_the_cap(
+            count in prop_oneof![0usize..20, 995usize..1010],
+            page_size in prop_oneof![Just(0i32), Just(-1), Just(i32::MIN), Just(i32::MAX), 1i32..1500],
+        ) {
+            let store = store_with_jobs(count);
+            let request = |token: Vec<u8>| {
+                list_batch_request_to_edge(workflowservice::ListBatchOperationsRequest {
+                    namespace: "default".to_owned(),
+                    page_size,
+                    next_page_token: token,
+                })
+                .expect("translated")
+            };
+            let effective = if (1..=1000).contains(&page_size) { page_size as usize } else { 1000 };
+            let first = request(Vec::new());
+            prop_assert_eq!(first.page_size, effective);
+            let namespace_id = tokeira_types::NamespaceId(Uuid::nil());
+            let (page, mut next) = store.list(namespace_id, first.page_size, &first.next_page_token);
+            prop_assert_eq!(page.len(), count.min(effective));
+            let mut seen: Vec<_> = page.into_iter().map(|info| info.job_id).collect();
+            while let Some(token) = next {
+                let following = request(token);
+                let (page, token) = store.list(namespace_id, following.page_size, &following.next_page_token);
+                seen.extend(page.into_iter().map(|info| info.job_id));
+                next = token;
+            }
+            seen.sort();
+            seen.dedup();
+            prop_assert_eq!(seen.len(), count);
+        }
+    }
+
+    #[test]
+    fn a_list_reports_each_batch_type() {
+        let list = list_batch_response_to_proto(
+            vec![BatchOperationInfo {
+                job_id: JobId("job".to_owned()),
+                operation_type: BatchOperationType::Cancel,
+                state: BatchOperationState::Running,
+                start_time: OffsetDateTime::UNIX_EPOCH,
+                close_time: None,
+            }],
+            None,
+        );
+        assert_eq!(
+            list.operation_info[0].operation_type,
+            enums::BatchOperationType::CancelWorkflow as i32
+        );
     }
 
     fn batch_reset_request(
@@ -647,6 +1399,7 @@ mod tests {
         workflowservice::StartBatchOperationRequest {
             namespace: "default".to_string(),
             job_id: "batch".to_string(),
+            reason: "reset".to_string(),
             visibility_query: "WorkflowType = 'example'".to_string(),
             operation: Some(
                 workflowservice::start_batch_operation_request::Operation::ResetOperation(
@@ -820,6 +1573,7 @@ mod tests {
             let list = list_batch_response_to_proto(
                 vec![BatchOperationInfo {
                     job_id: snapshot.job_id.clone(),
+                    operation_type,
                     state,
                     start_time: snapshot.start_time,
                     close_time: snapshot.close_time,

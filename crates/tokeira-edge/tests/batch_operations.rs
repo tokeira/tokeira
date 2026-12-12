@@ -42,13 +42,16 @@ enum RecordedCall {
     Terminate {
         run_key: RunKey,
         identity: String,
+        reason: String,
     },
     Cancel {
         run_key: RunKey,
+        reason: String,
     },
     Signal {
         run_key: RunKey,
         signal_name: String,
+        request_id: String,
     },
     Reset {
         execution: ExecutionRef,
@@ -65,6 +68,8 @@ enum RecordedCall {
 struct RecordingRuntime {
     calls: Mutex<Vec<RecordedCall>>,
     block_mutations: bool,
+    /// Signals refused as busy before one is accepted.
+    busy_signals: std::sync::atomic::AtomicUsize,
     started: Notify,
     release: Notify,
 }
@@ -131,8 +136,20 @@ impl WorkflowRuntimeApi for RecordingRuntime {
         self.record(RecordedCall::Signal {
             run_key,
             signal_name: req.signal_name,
+            request_id: req.request.request_id.0.clone(),
         })
         .await;
+        let refuse = self
+            .busy_signals
+            .try_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |left| left.checked_sub(1),
+            )
+            .is_ok();
+        if refuse {
+            return Err(anyhow::Error::new(tokeira_runtime::WorkflowBusy));
+        }
         Ok(outcome())
     }
 
@@ -200,6 +217,7 @@ impl WorkflowRuntimeApi for RecordingRuntime {
         self.record(RecordedCall::Terminate {
             run_key,
             identity: req.identity,
+            reason: req.reason,
         })
         .await;
         Ok(outcome())
@@ -213,6 +231,7 @@ impl WorkflowRuntimeApi for RecordingRuntime {
         self.record(RecordedCall::Terminate {
             run_key,
             identity: "history-service".to_string(),
+            reason: String::new(),
         })
         .await;
         let run_id = RunId::new();
@@ -258,9 +277,13 @@ impl WorkflowRuntimeApi for RecordingRuntime {
     async fn cancel_workflow(
         &self,
         run_key: RunKey,
-        _req: CancelRequest,
+        req: CancelRequest,
     ) -> Result<WorkflowMutationOutcome> {
-        self.record(RecordedCall::Cancel { run_key }).await;
+        self.record(RecordedCall::Cancel {
+            run_key,
+            reason: req.reason,
+        })
+        .await;
         Ok(outcome())
     }
 
@@ -1300,4 +1323,178 @@ fn compute_sleep_duration_defaults_to_fifty_ops_per_second() {
         batch_engine::compute_sleep_duration(0.0),
         Duration::from_millis(20)
     );
+}
+
+fn explicit_batch(
+    job_id: &JobId,
+    operation_type: BatchOperationType,
+    operation_params: BatchOperationParams,
+    executions: Vec<WorkflowExecutionRef>,
+    cancellation: tokio_util::sync::CancellationToken,
+) -> BatchOperationEntry {
+    BatchOperationEntry {
+        job_id: job_id.clone(),
+        namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
+        operation_type,
+        operation_params,
+        state: BatchOperationState::Running,
+        start_time: time::OffsetDateTime::now_utc(),
+        close_time: None,
+        counters: Arc::new(BatchProgressCounters::default()),
+        visibility_query: None,
+        executions: Some(executions),
+        reason: "cleanup after deploy".to_string(),
+        identity: "starter".to_string(),
+        max_operations_per_second: 1000.0,
+        cancellation_token: cancellation,
+        stop_reason: None,
+        stop_identity: None,
+    }
+}
+
+fn dispatch_context() -> BatchDispatchContext {
+    BatchDispatchContext {
+        namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
+        namespace_name: "default".to_string(),
+        identity: "starter".to_string(),
+        edge_context: edge_context(),
+    }
+}
+
+/// A terminate batch sends its own reason to each workflow
+/// (service/worker/batcher/activities.go:680-684 @ v1.32.0).
+#[tokio::test]
+async fn a_terminate_batch_sends_its_reason() {
+    let repo = Arc::new(InMemoryStore::default());
+    let workflow = seed_workflow(repo.clone(), "wf-terminate-reason", None, false).await;
+    let runtime = Arc::new(RecordingRuntime::default());
+    let service = build_service(runtime.clone(), Arc::new(EmptyVisibilityApi), repo).await;
+    let store = service.batch_store();
+    let job_id = JobId("job-terminate-reason".to_string());
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    store
+        .create(explicit_batch(
+            &job_id,
+            BatchOperationType::Terminate,
+            BatchOperationParams::Terminate {
+                details: None,
+                identity: "starter".to_string(),
+            },
+            vec![workflow],
+            cancellation.clone(),
+        ))
+        .expect("create batch");
+
+    batch_engine::run_batch_operation(
+        store,
+        service,
+        dispatch_context(),
+        tokeira_types::DEFAULT_NAMESPACE_ID,
+        job_id,
+        cancellation,
+    )
+    .await;
+
+    let calls = runtime.calls().await;
+    assert!(matches!(
+        calls.as_slice(),
+        [RecordedCall::Terminate { reason, .. }] if reason == "cleanup after deploy"
+    ));
+}
+
+/// A cancel batch sends no reason, as the SDK's `CancelWorkflow` builds its
+/// request without one (service/worker/batcher/activities.go:687 @ v1.32.0;
+/// internal/internal_workflow_client.go:2568-2582 at sdk v1.44.0).
+#[tokio::test]
+async fn a_cancel_batch_sends_no_reason() {
+    let repo = Arc::new(InMemoryStore::default());
+    let workflow = seed_workflow(repo.clone(), "wf-cancel-reason", None, false).await;
+    let runtime = Arc::new(RecordingRuntime::default());
+    let service = build_service(runtime.clone(), Arc::new(EmptyVisibilityApi), repo).await;
+    let store = service.batch_store();
+    let job_id = JobId("job-cancel-reason".to_string());
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    store
+        .create(explicit_batch(
+            &job_id,
+            BatchOperationType::Cancel,
+            BatchOperationParams::Cancel {
+                identity: "starter".to_string(),
+            },
+            vec![workflow],
+            cancellation.clone(),
+        ))
+        .expect("create batch");
+
+    batch_engine::run_batch_operation(
+        store,
+        service,
+        dispatch_context(),
+        tokeira_types::DEFAULT_NAMESPACE_ID,
+        job_id,
+        cancellation,
+    )
+    .await;
+
+    let calls = runtime.calls().await;
+    assert!(matches!(
+        calls.as_slice(),
+        [RecordedCall::Cancel { reason, .. }] if reason.is_empty()
+    ));
+}
+
+/// A signal refused as busy is retried in place, every attempt with the job's
+/// one request ID, and the item counts once as complete
+/// (service/worker/batcher/activities.go:608-615, 886-930 @ v1.32.0).
+#[tokio::test]
+async fn a_busy_signal_is_retried_with_the_same_request_id() {
+    let repo = Arc::new(InMemoryStore::default());
+    let workflow = seed_workflow(repo.clone(), "wf-busy-signal", None, false).await;
+    let runtime = Arc::new(RecordingRuntime {
+        busy_signals: std::sync::atomic::AtomicUsize::new(3),
+        ..Default::default()
+    });
+    let service = build_service(runtime.clone(), Arc::new(EmptyVisibilityApi), repo).await;
+    let store = service.batch_store();
+    let job_id = JobId("job-busy-signal".to_string());
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    store
+        .create(explicit_batch(
+            &job_id,
+            BatchOperationType::Signal,
+            BatchOperationParams::Signal {
+                signal_name: "poke".to_string(),
+                input: None,
+                identity: "starter".to_string(),
+            },
+            vec![workflow],
+            cancellation.clone(),
+        ))
+        .expect("create batch");
+
+    batch_engine::run_batch_operation(
+        store.clone(),
+        service,
+        dispatch_context(),
+        tokeira_types::DEFAULT_NAMESPACE_ID,
+        job_id.clone(),
+        cancellation,
+    )
+    .await;
+
+    let snapshot = store
+        .describe(tokeira_types::DEFAULT_NAMESPACE_ID, &job_id)
+        .expect("snapshot");
+    assert_eq!(snapshot.complete_operation_count, 1);
+    assert_eq!(snapshot.failure_operation_count, 0);
+    let request_ids: Vec<_> = runtime
+        .calls()
+        .await
+        .into_iter()
+        .map(|call| match call {
+            RecordedCall::Signal { request_id, .. } => request_id,
+            other => panic!("expected a signal, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(request_ids, vec!["req-batch".to_string(); 4]);
 }

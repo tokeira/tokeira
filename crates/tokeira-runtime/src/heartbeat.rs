@@ -333,6 +333,7 @@ mod tests {
             namespace_id,
             worker_instance_key: WorkerInstanceKey(key.to_string()),
             task_queue: TaskQueueName("queue".to_string()),
+            system_worker: false,
             worker_identity: WorkerIdentity(format!("worker-{key}")),
             last_seen,
             status: WorkerHeartbeatStatus(1),

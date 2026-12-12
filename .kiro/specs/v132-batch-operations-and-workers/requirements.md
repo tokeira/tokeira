@@ -396,8 +396,9 @@ workers and not the server's own, unless I ask for them.
 
 ### Requirement 8: Worker query evaluation
 
-**User Story:** As an operator, I want a worker query naming a field the server cannot
-evaluate to match nothing, as the targeted release does.
+**User Story:** As an operator, I want a worker query that names a field the server
+cannot evaluate to answer as the targeted release does: the call succeeds, and a worker
+whose evaluation reaches that field does not match.
 
 #### Acceptance Criteria
 
@@ -406,15 +407,43 @@ evaluate to match nothing, as the targeted release does.
    form the engine refuses before evaluation, for example a `limit` clause, THE call
    SHALL fail with `INVALID_ARGUMENT` "operation is not supported: <reason>"
    (`service/matching/workers/worker_query_engine.go:32-33, 84-95, 156-181 @ v1.32.0`).
-2. WHEN a query parses but a predicate cannot be evaluated for a worker, for example it
-   names an unknown field, THE worker SHALL not match and the call SHALL succeed
-   (`registry_impl.go:413-426`; `worker_query_engine.go:150-153, 290-295 @ v1.32.0`).
+2. WHEN a query parses but evaluating it for a worker fails, for example the evaluation
+   reaches a predicate that names an unknown field, THE worker SHALL not match and the
+   call SHALL succeed (`registry_impl.go:413-426`;
+   `worker_query_engine.go:150-153, 290-295, 341 @ v1.32.0`).
    Example: `InvalidField='foo'` counts 0, not an error.
-3. THE supported fields SHALL remain `WorkerInstanceKey`, `WorkerIdentity`, `HostName`,
+3. THE evaluation SHALL run left to right and stop as soon as the result is decided or a
+   predicate fails: `AND` stops at a false or failed left side, `OR` at a true or failed
+   left side, and a failure ends that worker's evaluation with no match
+   (`worker_query_engine.go:238-259 @ v1.32.0`). So the order of the two sides matters.
+   Example, for one worker on task queue `q1`: `InvalidField='foo' OR TaskQueue='q1'`
+   counts 0, and `TaskQueue='q1' OR InvalidField='foo'` counts 1.
+4. THE supported fields SHALL remain `WorkerInstanceKey`, `WorkerIdentity`, `HostName`,
    `TaskQueue`, `DeploymentName`, `BuildId`, `SdkName`, `SdkVersion`, `StartTime`,
    `HeartbeatTime`, `WorkerStatus` and `status` (`worker_query_engine.go:15-28`).
-4. This rule is unchanged from `1.31.0`; Tokeira's parse-time refusal differed from both
+5. This rule is unchanged from `1.31.0`; Tokeira's parse-time refusal differed from both
    releases.
+6. WHEN a query's parsed expression is nested 1000 levels or deeper, counted as the
+   `1.32.0` parser counts from the statement the query is wrapped in, or its
+   parentheses nest 200 deep, THE call SHALL fail with `INVALID_ARGUMENT`
+   "malformed query: <reason>", and the server SHALL stay up
+   (`github.com/temporalio/sqlparser` `v0.1.0`, `ast.go:44-48, 113-129` and
+   `sql.go:22-28`).
+   - Example: `TaskQueue='a' OR ` repeated 20,000 times, then `TaskQueue='b'` → that
+     refusal.
+7. THE engine SHALL compare a string field with the literal as the `1.32.0` parser
+   prints it back, without its outer quotes and without unescaping it
+   (`common/sqlquery/query.go:35-40`; `worker_query_engine.go:316 @ v1.32.0`).
+   - Example: `TaskQueue='it''s'` matches no worker on task queue `it's`.
+8. WHEN a query starts with `where ` or `select `, in any case, THE call SHALL fail with
+   `UNKNOWN`, its message masked as the frontend masks unknown errors by default:
+   "something went wrong, please retry (<hash>)"
+   (`worker_query_engine.go:192-200`;
+   `common/rpc/interceptor/mask_internal_error.go:67-88`;
+   `common/dynamicconfig/constants.go:864-868 @ v1.32.0`).
+9. THE engine SHALL accept any whitespace between the tokens of a query, including tabs
+   and newlines, and SHALL accept and ignore an `ORDER BY` clause
+   (`worker_query_engine.go:169-186 @ v1.32.0`).
 
 ### Requirement 9: Environment info in heartbeats
 

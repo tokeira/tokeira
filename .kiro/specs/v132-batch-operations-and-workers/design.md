@@ -197,11 +197,17 @@ with the same read classification) and replaces the `deferred_unary!` block
 (`grpc/workflow_service.rs:3679-3686`).
 
 **Evaluate-time unknown fields.** `Field::parse` (`worker_inventory.rs:63-81`) gains an
-`Unknown(String)` outcome instead of an error. `Predicate::matches` returns `false` for any
-predicate on `Unknown`, and for a type mismatch that `1.32.0` reports at evaluation time
-(for example a string operator on a time field). The parse step keeps refusing what
-`1.32.0` refuses before evaluation: malformed syntax, with the text
-`malformed query: <reason>`.
+`Unknown(String)` outcome instead of an error. Evaluating a query for one worker has three
+outcomes, so it returns `Option<bool>`: `None` for a predicate on `Unknown`, and for a type
+mismatch that `1.32.0` reports at evaluation time (for example a string operator on a time
+field). `AND` and `OR` evaluate their left side first and return a `None` from it at once;
+otherwise `AND` stops at `Some(false)` and `OR` at `Some(true)`, as `evaluateAnd` and
+`evaluateOr` do (`worker_query_engine.go:238-259 @ v1.32.0`). A worker is selected only on
+`Some(true)`, as `buildQueryPredicate` keeps `err == nil && result`
+(`registry_impl.go:413-426 @ v1.32.0`). Plain `false` for an unknown predicate would be
+wrong: `InvalidField='foo' OR TaskQueue='q1'` would then match workers on `q1`, where
+`1.32.0` matches none. The parse step keeps refusing what `1.32.0` refuses before
+evaluation: malformed syntax, with the text `malformed query: <reason>`.
 
 **Environment.** No code change; a property test pins the round trip through the
 lossless image.
@@ -338,13 +344,15 @@ System_Worker under Requirement 6.1–6.2; `DescribeWorker` finds every worker.
 
 **Validates: Requirements 6.1–6.5, 7.1, 7.2**
 
-### Property 7: Unknown fields match nothing and never fail
+### Property 7: Unknown fields end a worker's evaluation, never the call
 
 *For any* parseable query built from known and unknown field names joined by `AND`/`OR`,
-evaluation never returns an error, and the matched set equals a reference evaluator in
-which every predicate on an unknown field is false.
+the call never returns an error, and the matched set equals a reference evaluator with
+three outcomes (true, false, failed) that evaluates the left side first, returns a failed
+left side at once, stops `AND` at false and `OR` at true, treats every predicate on an
+unknown field as failed, and selects a worker only on true.
 
-**Validates: Requirements 8.1, 8.2, 8.3**
+**Validates: Requirements 8.1, 8.2, 8.3, 8.4**
 
 ### Property 8: Environment round-trips
 

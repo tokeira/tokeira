@@ -2868,6 +2868,7 @@ impl WorkflowService {
                             namespace_id,
                             proto,
                             context.received_at,
+                            context.auth_principal.as_ref(),
                         )
                     })
                     .collect::<Vec<_>>();

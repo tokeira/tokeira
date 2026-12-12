@@ -168,6 +168,28 @@ impl WorkflowServiceGrpc {
         self
     }
 
+    // Resolve and authorize the namespace before parsing the query for either
+    // read (service/frontend/workflow_handler.go:7391-7435 @ v1.32.0).
+    async fn matching_workers(
+        &self,
+        headers: &http::HeaderMap,
+        namespace: &str,
+        action: Action,
+        query: &str,
+        include_system: bool,
+    ) -> Result<Vec<worker_v1::WorkerHeartbeat>, Status> {
+        let context = self
+            .inner
+            .admit_request(headers, Some(namespace), action, false)
+            .await?;
+        let heartbeats = self
+            .inner
+            .heartbeat_store()
+            .list_workers(&context.namespace_id()?)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        crate::worker_inventory::select_workers(heartbeats, query, include_system)
+    }
+
     async fn workflow_reply_client(
         &self,
         headers: &http::HeaderMap,
@@ -2489,6 +2511,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                     namespace_id,
                     proto,
                     context.received_at,
+                    context.auth_principal.as_ref(),
                 )
             })
             .collect::<Vec<_>>();
@@ -2549,7 +2572,12 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .map(|namespace| namespace.namespace_id)
             .ok_or_else(|| Status::internal("worker shutdown admitted without namespace"))?;
         let shutdown_heartbeat = req.worker_heartbeat.map(|proto| {
-            worker_heartbeat::worker_heartbeat_from_proto(namespace_id, proto, context.received_at)
+            worker_heartbeat::worker_heartbeat_from_proto(
+                namespace_id,
+                proto,
+                context.received_at,
+                context.auth_principal.as_ref(),
+            )
         });
         if let Some(heartbeat) = shutdown_heartbeat.as_ref() {
             self.inner
@@ -3428,6 +3456,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         }))
     }
 
+    // Both list representations are populated in service/matching/handler.go:629-642 @ v1.32.0.
     #[allow(deprecated)]
     async fn list_workers(
         &self,
@@ -3435,28 +3464,15 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::ListWorkersResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        let context = self
-            .inner
-            .admit_request(&headers, Some(&req.namespace), Action::ListWorkers, false)
-            .await?;
-        let namespace_id = context
-            .namespace
-            .as_ref()
-            .map(|namespace| namespace.namespace_id)
-            .ok_or_else(|| Status::internal("worker list admitted without namespace"))?;
         let heartbeats = self
-            .inner
-            .heartbeat_store()
-            .list_workers(&namespace_id)
-            .map_err(|error| Status::internal(error.to_string()))?
-            .into_iter()
-            .map(|heartbeat| {
-                worker_heartbeat::worker_heartbeat_to_proto(&heartbeat).map_err(|error| {
-                    Status::internal(format!("stored worker heartbeat is invalid: {error}"))
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let heartbeats = crate::worker_inventory::filter_workers(heartbeats, &req.query)?;
+            .matching_workers(
+                &headers,
+                &req.namespace,
+                Action::ListWorkers,
+                &req.query,
+                req.include_system_workers,
+            )
+            .await?;
         let (heartbeats, next_page_token) = crate::worker_inventory::paginate_workers(
             heartbeats,
             req.page_size,
@@ -3477,6 +3493,26 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             workers_info,
             workers,
             next_page_token,
+        }))
+    }
+
+    async fn count_workers(
+        &self,
+        request: Request<workflowservice::CountWorkersRequest>,
+    ) -> Result<Response<workflowservice::CountWorkersResponse>, Status> {
+        let headers = metadata_to_header_map(request.metadata());
+        let req = request.into_inner();
+        let workers = self
+            .matching_workers(
+                &headers,
+                &req.namespace,
+                Action::CountWorkers,
+                &req.query,
+                req.include_system_workers,
+            )
+            .await?;
+        Ok(Response::new(workflowservice::CountWorkersResponse {
+            count: workers.len() as i64,
         }))
     }
     // === End Worker Deployments block ===
@@ -3689,15 +3725,6 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             },
         ))
     }
-    // === Batch operations and workers — deferred to v132-batch-operations-and-workers spec ===
-    deferred_unary!(
-        count_workers,
-        CountWorkersRequest,
-        CountWorkersResponse,
-        "v132-batch-operations-and-workers"
-    );
-    // === End Batch operations and workers block ===
-
     // === Standalone activity operators — deferred to v132-standalone-activities spec ===
     deferred_unary!(
         pause_activity_execution,
@@ -4377,6 +4404,7 @@ mod tests {
     #![allow(deprecated)]
 
     mod standalone;
+    mod worker_inventory;
 
     use tokeira_storage::WriteFence;
 
@@ -5376,11 +5404,29 @@ mod tests {
 
     async fn worker_heartbeat_test_service()
     -> (WorkflowServiceGrpc, tokeira_runtime::InMemoryBroker) {
+        worker_heartbeat_service_with_claims(None).await
+    }
+
+    async fn worker_heartbeat_service_with_claims(
+        claims: Option<Claims>,
+    ) -> (WorkflowServiceGrpc, tokeira_runtime::InMemoryBroker) {
         let cache = Arc::new(InMemoryNamespaceCache::new());
         cache
             .insert(ResolvedNamespace::default())
             .await
             .expect("default namespace should seed");
+        let interceptors = match claims {
+            None => EdgeInterceptors::permissive(cache.clone()),
+            Some(claims) => EdgeInterceptors::configured(
+                cache.clone(),
+                Arc::new(PolicyAuthenticator::new(
+                    Arc::new(FixedClaimsMapper(claims)),
+                    Arc::new(DefaultAuthorizer),
+                    false,
+                )),
+                true,
+            ),
+        };
         let operator_api = Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001"));
         let broker = tokeira_runtime::InMemoryBroker::default();
         let service = WorkflowService::new_with_buffered_queries_and_history_wait_registry(
@@ -5389,8 +5435,8 @@ mod tests {
             Arc::new(EmptyVisibilityApi),
             Arc::new(tokeira_storage::InMemoryStore::default()),
             operator_api,
-            cache.clone(),
-            Arc::new(EdgeInterceptors::permissive(cache)),
+            cache,
+            Arc::new(interceptors),
             PollerRegistry::default(),
             crate::PendingQueryStore::default(),
             tokeira_runtime::BufferedQueryRegistry::default(),
@@ -9381,6 +9427,7 @@ mod tests {
     async fn poll_nexus_task_queue_wakes_on_publish() {
         let (grpc, broker) = nexus_test_service(Arc::new(PollNoneRuntime));
         let mut heartbeat = test_worker_heartbeat("nexus-worker");
+        heartbeat.task_queue = "temporal-sys-nexus".to_owned();
         heartbeat.total_sticky_cache_hit = 55;
 
         let task = tokio::spawn({
@@ -9457,6 +9504,7 @@ mod tests {
             )
             .expect("heartbeat store read should succeed")
             .expect("Nexus poll should record its piggyback heartbeat");
+        assert!(stored.system_worker);
         assert_eq!(
             worker_heartbeat::worker_heartbeat_to_proto(&stored)
                 .expect("stored Nexus heartbeat should decode")

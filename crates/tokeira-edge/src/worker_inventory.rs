@@ -1,13 +1,14 @@
 //! Worker-inventory filtering and pagination at the compatibility edge.
 //!
-//! The runtime owns only a process-local heartbeat observation store. This
-//! module supplies the public `ListWorkers` read semantics: it evaluates the
-//! bounded v1.31.0 worker-query grammar over decoded heartbeat protos, projects
-//! list summaries, and applies a worker-key cursor. It performs no I/O and owns
-//! no state.
+//! List and count share the same selection over a namespace snapshot. Only
+//! list applies a cursor. A malformed query fails the read, but an evaluation
+//! failure excludes just that worker.
 
+mod query;
+
+use query::Filter;
 use serde::{Deserialize, Serialize};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::OffsetDateTime;
 use tokeira_proto::{
     enums::WorkerStatus,
     public::temporal::api::worker::v1::{WorkerHeartbeat, WorkerListInfo},
@@ -15,14 +16,8 @@ use tokeira_proto::{
 use tonic::Status;
 
 #[derive(Clone, Debug, PartialEq)]
-enum Filter {
-    And(Box<Self>, Box<Self>),
-    Or(Box<Self>, Box<Self>),
-    Predicate(Predicate),
-}
-
-#[derive(Clone, Debug, PartialEq)]
 enum Predicate {
+    Failed,
     Compare {
         field: Field,
         op: CompareOp,
@@ -45,8 +40,9 @@ enum Predicate {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Field {
+    Unknown(String),
     WorkerInstanceKey,
     WorkerIdentity,
     HostName,
@@ -62,7 +58,13 @@ enum Field {
 
 impl Field {
     fn parse(input: &str) -> Result<Self, Status> {
-        match input.trim().trim_matches('`') {
+        let input = input.trim();
+        let name = match input.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+            Some(name) if !name.is_empty() && !name.contains('`') => name,
+            _ if is_identifier(input) => input,
+            _ => return Err(malformed("expected a field name")),
+        };
+        match name {
             "WorkerInstanceKey" => Ok(Self::WorkerInstanceKey),
             "WorkerIdentity" => Ok(Self::WorkerIdentity),
             "HostName" => Ok(Self::HostName),
@@ -73,19 +75,20 @@ impl Field {
             "SdkVersion" => Ok(Self::SdkVersion),
             "StartTime" => Ok(Self::StartTime),
             "HeartbeatTime" => Ok(Self::HeartbeatTime),
-            "WorkerStatus" | "Status" | "status" => Ok(Self::WorkerStatus),
-            other => Err(Status::invalid_argument(format!(
-                "unknown or unsupported worker heartbeat search field: {other}"
-            ))),
+            // The SQL tokenizer lowercases unquoted keywords such as Status
+            // (service/matching/workers/worker_query_engine.go:25-28,134-139 @ v1.32.0).
+            "WorkerStatus" | "status" => Ok(Self::WorkerStatus),
+            _ if input.eq_ignore_ascii_case("status") => Ok(Self::WorkerStatus),
+            other => Ok(Self::Unknown(other.to_owned())),
         }
     }
 
-    const fn is_time(self) -> bool {
+    const fn is_time(&self) -> bool {
         matches!(self, Self::StartTime | Self::HeartbeatTime)
     }
 
-    fn string_value(self, heartbeat: &WorkerHeartbeat) -> String {
-        match self {
+    fn string_value(&self, heartbeat: &WorkerHeartbeat) -> Option<String> {
+        Some(match self {
             Self::WorkerInstanceKey => heartbeat.worker_instance_key.clone(),
             Self::WorkerIdentity => heartbeat.worker_identity.clone(),
             Self::HostName => heartbeat
@@ -107,11 +110,11 @@ impl Field {
             Self::SdkName => heartbeat.sdk_name.clone(),
             Self::SdkVersion => heartbeat.sdk_version.clone(),
             Self::WorkerStatus => worker_status_name(heartbeat.status),
-            Self::StartTime | Self::HeartbeatTime => String::new(),
-        }
+            Self::StartTime | Self::HeartbeatTime | Self::Unknown(_) => return None,
+        })
     }
 
-    fn time_value(self, heartbeat: &WorkerHeartbeat) -> Option<OffsetDateTime> {
+    fn time_value(&self, heartbeat: &WorkerHeartbeat) -> Option<OffsetDateTime> {
         let timestamp = match self {
             Self::StartTime => heartbeat.start_time.as_ref(),
             Self::HeartbeatTime => heartbeat.heartbeat_time.as_ref(),
@@ -140,129 +143,34 @@ enum Value {
     Time(OffsetDateTime),
 }
 
-impl Filter {
-    fn parse(input: &str) -> Result<Self, Status> {
-        let input = strip_enclosing_parentheses(input.trim());
-        if input.is_empty()
-            || starts_with_ascii_case(input, "WHERE ")
-            || starts_with_ascii_case(input, "SELECT ")
-        {
-            return Err(Status::invalid_argument(format!("invalid filter: {input}")));
-        }
-        if let Some((left, right)) = split_boolean(input, " OR ", false) {
-            return Ok(Self::Or(
-                Box::new(Self::parse(left)?),
-                Box::new(Self::parse(right)?),
-            ));
-        }
-        if let Some((left, right)) = split_boolean(input, " AND ", true) {
-            return Ok(Self::And(
-                Box::new(Self::parse(left)?),
-                Box::new(Self::parse(right)?),
-            ));
-        }
-        Ok(Self::Predicate(Predicate::parse(input)?))
-    }
-
-    fn matches(&self, heartbeat: &WorkerHeartbeat) -> bool {
-        match self {
-            Self::And(left, right) => left.matches(heartbeat) && right.matches(heartbeat),
-            Self::Or(left, right) => left.matches(heartbeat) || right.matches(heartbeat),
-            Self::Predicate(predicate) => predicate.matches(heartbeat),
-        }
-    }
-}
-
 impl Predicate {
-    fn parse(input: &str) -> Result<Self, Status> {
-        if let Some(field) = strip_suffix_ascii_case(input, " IS NOT NULL") {
-            return Ok(Self::IsNull {
-                field: Field::parse(field)?,
-                negated: true,
-            });
-        }
-        if let Some(field) = strip_suffix_ascii_case(input, " IS NULL") {
-            return Ok(Self::IsNull {
-                field: Field::parse(field)?,
-                negated: false,
-            });
-        }
-        if let Some((field, value)) = split_top_level(input, " NOT STARTS_WITH ") {
-            let field = Field::parse(field)?;
-            ensure_string_field(field, "NOT STARTS_WITH")?;
-            return Ok(Self::StartsWith {
-                field,
-                prefix: parse_non_empty_string(value)?,
-                negated: true,
-            });
-        }
-        if let Some((field, value)) = split_top_level(input, " STARTS_WITH ") {
-            let field = Field::parse(field)?;
-            ensure_string_field(field, "STARTS_WITH")?;
-            return Ok(Self::StartsWith {
-                field,
-                prefix: parse_non_empty_string(value)?,
-                negated: false,
-            });
-        }
-        for (phrase, negated) in [(" NOT BETWEEN ", true), (" BETWEEN ", false)] {
-            if let Some((field, bounds)) = split_top_level(input, phrase) {
-                let field = Field::parse(field)?;
-                if !field.is_time() {
-                    return Err(Status::invalid_argument(format!(
-                        "invalid expression: operation BETWEEN is not supported for {} column",
-                        field_name(field)
-                    )));
-                }
-                let (low, high) = split_top_level(bounds, " AND ").ok_or_else(|| {
-                    Status::invalid_argument("invalid expression: BETWEEN requires two values")
-                })?;
-                return Ok(Self::Between {
-                    field,
-                    low: parse_time(low)?,
-                    high: parse_time(high)?,
-                    negated,
-                });
-            }
-        }
-        let (field, op, value) =
-            split_comparison(input).ok_or_else(|| Status::invalid_argument("malformed query"))?;
-        let field = Field::parse(field)?;
-        let value = if field.is_time() {
-            Value::Time(parse_time(value)?)
-        } else {
-            if !matches!(op, CompareOp::Eq | CompareOp::Ne) {
-                return Err(Status::invalid_argument(format!(
-                    "invalid expression: operation {} is not supported for {} column",
-                    op_name(op),
-                    field_name(field)
-                )));
-            }
-            Value::String(parse_non_empty_string(value)?)
-        };
-        Ok(Self::Compare { field, op, value })
-    }
-
-    fn matches(&self, heartbeat: &WorkerHeartbeat) -> bool {
-        match self {
+    fn matches(&self, heartbeat: &WorkerHeartbeat) -> Option<bool> {
+        Some(match self {
+            Self::Failed => return None,
             Self::Compare { field, op, value } => match value {
                 Value::String(expected) => {
-                    let actual = field.string_value(heartbeat);
+                    let actual = field.string_value(heartbeat)?;
                     match op {
                         CompareOp::Eq => actual == *expected,
                         CompareOp::Ne => actual != *expected,
-                        _ => false,
+                        _ => return None,
                     }
                 }
-                Value::Time(expected) => field
-                    .time_value(heartbeat)
-                    .is_some_and(|actual| compare_time(actual, *expected, *op)),
+                Value::Time(expected) => {
+                    // Direct comparisons use Timestamp.AsTime(), which treats
+                    // absence as the epoch. Range and null tests check presence
+                    // (service/matching/workers/worker_query_engine.go:325-342,367-375,411-428 @ v1.32.0).
+                    let actual = field
+                        .time_value(heartbeat)
+                        .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+                    compare_time(actual, *expected, *op)
+                }
             },
             Self::StartsWith {
                 field,
                 prefix,
                 negated,
-            } => field.string_value(heartbeat).starts_with(prefix) != *negated,
+            } => field.string_value(heartbeat)?.starts_with(prefix) != *negated,
             Self::Between {
                 field,
                 low,
@@ -275,28 +183,44 @@ impl Predicate {
                 let is_null = if field.is_time() {
                     field.time_value(heartbeat).is_none()
                 } else {
-                    field.string_value(heartbeat).is_empty()
+                    field.string_value(heartbeat)?.is_empty()
                 };
                 is_null != *negated
             }
-        }
+        })
     }
 }
 
-/// Filter decoded heartbeats using Temporal's v1.31.0 worker-query grammar.
-pub(crate) fn filter_workers(
-    workers: Vec<WorkerHeartbeat>,
+/// Validate the query even for an empty namespace. Skip excluded workers
+/// before inspecting their images, and apply paging only after selection
+/// (service/matching/workers/registry_impl.go:145-167,413-444 @ v1.32.0).
+pub(crate) fn select_workers(
+    heartbeats: Vec<tokeira_types::WorkerHeartbeat>,
     query: &str,
+    include_system: bool,
 ) -> Result<Vec<WorkerHeartbeat>, Status> {
-    let query = query.trim();
-    if query.is_empty() {
-        return Ok(workers);
+    let filter = if query.is_empty() {
+        None
+    } else {
+        Some(Filter::parse(query)?)
+    };
+    let mut selected = Vec::new();
+    for observation in heartbeats {
+        if observation.system_worker && !include_system {
+            continue;
+        }
+        let heartbeat = crate::translate::worker_heartbeat::worker_heartbeat_to_proto(&observation)
+            .map_err(|error| {
+                Status::internal(format!("stored worker heartbeat is invalid: {error}"))
+            })?;
+        if filter
+            .as_ref()
+            .is_none_or(|filter| filter.matches(&heartbeat) == Some(true))
+        {
+            selected.push(heartbeat);
+        }
     }
-    let filter = Filter::parse(query)?;
-    Ok(workers
-        .into_iter()
-        .filter(|worker| filter.matches(worker))
-        .collect())
+    Ok(selected)
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -387,222 +311,26 @@ fn compare_time(actual: OffsetDateTime, expected: OffsetDateTime, op: CompareOp)
 }
 
 fn worker_status_name(status: i32) -> String {
-    WorkerStatus::try_from(status)
-        .map(|value| value.as_str_name().to_owned())
-        // Protobuf's generated String method renders unknown enum values as
-        // their decimal representation; retaining that behavior prevents an
-        // unknown future value from matching UNSPECIFIED accidentally.
-        .unwrap_or_else(|_| status.to_string())
-}
-
-fn ensure_string_field(field: Field, operator: &str) -> Result<(), Status> {
-    if field.is_time() {
-        return Err(Status::invalid_argument(format!(
-            "invalid expression: operation {operator} is not supported for {} column",
-            field_name(field)
-        )));
-    }
-    Ok(())
-}
-
-fn field_name(field: Field) -> &'static str {
-    match field {
-        Field::WorkerInstanceKey => "WorkerInstanceKey",
-        Field::WorkerIdentity => "WorkerIdentity",
-        Field::HostName => "HostName",
-        Field::TaskQueue => "TaskQueue",
-        Field::DeploymentName => "DeploymentName",
-        Field::BuildId => "BuildId",
-        Field::SdkName => "SdkName",
-        Field::SdkVersion => "SdkVersion",
-        Field::StartTime => "StartTime",
-        Field::HeartbeatTime => "HeartbeatTime",
-        Field::WorkerStatus => "WorkerStatus",
+    // Queries see Go's short names (service/matching/workers/worker_query_engine.go:134-139
+    // @ v1.32.0 and enums/v1/common.pb.go:635-646 @ API v1.63.5).
+    match WorkerStatus::try_from(status) {
+        Ok(WorkerStatus::Unspecified) => "Unspecified".to_owned(),
+        Ok(WorkerStatus::Running) => "Running".to_owned(),
+        Ok(WorkerStatus::ShuttingDown) => "ShuttingDown".to_owned(),
+        Ok(WorkerStatus::Shutdown) => "Shutdown".to_owned(),
+        Err(_) => status.to_string(),
     }
 }
 
-fn op_name(op: CompareOp) -> &'static str {
-    match op {
-        CompareOp::Eq => "=",
-        CompareOp::Ne => "!=",
-        CompareOp::Gt => ">",
-        CompareOp::Ge => ">=",
-        CompareOp::Lt => "<",
-        CompareOp::Le => "<=",
-    }
+fn malformed(reason: &str) -> Status {
+    Status::invalid_argument(format!("malformed query: {reason}"))
 }
 
-fn parse_non_empty_string(input: &str) -> Result<String, Status> {
-    let input = input.trim();
-    let Some(quote) = input
-        .chars()
-        .next()
-        .filter(|value| matches!(value, '\'' | '"'))
-    else {
-        return Err(Status::invalid_argument(format!("invalid value: {input}")));
-    };
-    if input.len() < 2 || !input.ends_with(quote) {
-        return Err(Status::invalid_argument(format!("invalid value: {input}")));
-    }
-    let value = &input[quote.len_utf8()..input.len() - quote.len_utf8()];
-    if value.is_empty() {
-        return Err(Status::invalid_argument("query value cannot be empty"));
-    }
-    Ok(value.replace("''", "'"))
-}
-
-fn parse_time(input: &str) -> Result<OffsetDateTime, Status> {
-    let value = parse_non_empty_string(input)?;
-    OffsetDateTime::parse(&value, &Rfc3339)
-        .map_err(|error| Status::invalid_argument(format!("invalid time value: {error}")))
-}
-
-fn split_comparison(input: &str) -> Option<(&str, CompareOp, &str)> {
-    for (operator, op) in [
-        (">=", CompareOp::Ge),
-        ("<=", CompareOp::Le),
-        ("!=", CompareOp::Ne),
-        ("=", CompareOp::Eq),
-        (">", CompareOp::Gt),
-        ("<", CompareOp::Lt),
-    ] {
-        if let Some((left, right)) = split_top_level(input, operator) {
-            return Some((left.trim(), op, right.trim()));
-        }
-    }
-    None
-}
-
-fn split_boolean<'a>(
-    input: &'a str,
-    phrase: &str,
-    skip_between_and: bool,
-) -> Option<(&'a str, &'a str)> {
-    let mut quote = None;
-    let mut depth = 0usize;
-    let mut between_pending = false;
-    for (index, ch) in input.char_indices() {
-        if matches!(ch, '\'' | '"') {
-            quote = if quote == Some(ch) {
-                None
-            } else if quote.is_none() {
-                Some(ch)
-            } else {
-                quote
-            };
-            continue;
-        }
-        if quote.is_some() {
-            continue;
-        }
-        match ch {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        if depth != 0 {
-            continue;
-        }
-        let rest = &input[index..];
-        if skip_between_and && starts_with_ascii_case(rest, " BETWEEN ") {
-            between_pending = true;
-            continue;
-        }
-        if starts_with_ascii_case(rest, phrase) {
-            if skip_between_and && between_pending {
-                between_pending = false;
-                continue;
-            }
-            return Some((&input[..index], &input[index + phrase.len()..]));
-        }
-    }
-    None
-}
-
-fn split_top_level<'a>(input: &'a str, phrase: &str) -> Option<(&'a str, &'a str)> {
-    let mut quote = None;
-    let mut depth = 0usize;
-    for (index, ch) in input.char_indices() {
-        if matches!(ch, '\'' | '"') {
-            quote = if quote == Some(ch) {
-                None
-            } else if quote.is_none() {
-                Some(ch)
-            } else {
-                quote
-            };
-            continue;
-        }
-        if quote.is_some() {
-            continue;
-        }
-        match ch {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        if depth == 0 && starts_with_ascii_case(&input[index..], phrase) {
-            return Some((&input[..index], &input[index + phrase.len()..]));
-        }
-    }
-    None
-}
-
-fn strip_enclosing_parentheses(mut input: &str) -> &str {
-    loop {
-        let Some(inner) = input
-            .strip_prefix('(')
-            .and_then(|value| value.strip_suffix(')'))
-        else {
-            return input;
-        };
-        let mut quote = None;
-        let mut depth = 0usize;
-        let mut encloses_all = true;
-        for (index, ch) in input.char_indices() {
-            if matches!(ch, '\'' | '"') {
-                quote = if quote == Some(ch) {
-                    None
-                } else if quote.is_none() {
-                    Some(ch)
-                } else {
-                    quote
-                };
-                continue;
-            }
-            if quote.is_some() {
-                continue;
-            }
-            match ch {
-                '(' => depth += 1,
-                ')' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 && index + ch.len_utf8() != input.len() {
-                        encloses_all = false;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !encloses_all || depth != 0 || quote.is_some() {
-            return input;
-        }
-        input = inner.trim();
-    }
-}
-
-fn starts_with_ascii_case(input: &str, prefix: &str) -> bool {
-    input
-        .get(..prefix.len())
-        .is_some_and(|value| value.eq_ignore_ascii_case(prefix))
-}
-
-fn strip_suffix_ascii_case<'a>(input: &'a str, suffix: &str) -> Option<&'a str> {
-    input
-        .get(input.len().checked_sub(suffix.len())?..)
-        .filter(|value| value.eq_ignore_ascii_case(suffix))
-        .map(|_| &input[..input.len() - suffix.len()])
+fn is_identifier(input: &str) -> bool {
+    input.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && input
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
 }
 
 #[cfg(test)]
@@ -614,6 +342,24 @@ mod tests {
         deployment::v1::WorkerDeploymentVersion,
         worker::v1::{WorkerHostInfo, WorkerInfo},
     };
+
+    fn filter_workers(
+        workers: Vec<WorkerHeartbeat>,
+        query: &str,
+    ) -> Result<Vec<WorkerHeartbeat>, Status> {
+        let heartbeats = workers
+            .into_iter()
+            .map(|worker| {
+                crate::translate::worker_heartbeat::worker_heartbeat_from_proto(
+                    tokeira_types::DEFAULT_NAMESPACE_ID,
+                    worker,
+                    OffsetDateTime::UNIX_EPOCH,
+                    None,
+                )
+            })
+            .collect();
+        select_workers(heartbeats, query, false)
+    }
 
     fn heartbeat(key: &str, queue: &str) -> WorkerHeartbeat {
         WorkerHeartbeat {
@@ -644,6 +390,105 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn worker_query_depth_counts_the_statement_and_column_qualifier() {
+        let worker = heartbeat("a", "q");
+        for (op, queue, expected) in [("AND", "q", true), ("OR", "other", false)] {
+            let comparison = format!("TaskQueue='{queue}'");
+            let term = format!("{comparison} {op} ");
+            let accepted = term.repeat(994) + &comparison;
+            let filter = Filter::parse(&accepted).unwrap();
+            assert_eq!(filter.matches(&worker), Some(expected));
+            for refused in [term + &accepted, format!("({accepted})")] {
+                let error = Filter::parse(&refused).unwrap_err();
+                assert_eq!(error.code(), tonic::Code::InvalidArgument);
+                assert_eq!(error.message(), "malformed query: max ast depth reached");
+            }
+        }
+        let two_branches = "TaskQueue='q' AND ".repeat(993) + "TaskQueue='q'";
+        let balanced = format!("{two_branches} OR {two_branches}");
+        assert_eq!(
+            Filter::parse(&balanced).unwrap().matches(&worker),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn very_long_worker_filter_is_refused_without_exhausting_the_stack() {
+        let query = "TaskQueue='a' OR ".repeat(20_000) + "TaskQueue='b'";
+        let error = select_workers(Vec::new(), &query, false).unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(error.message(), "malformed query: max ast depth reached");
+    }
+
+    #[test]
+    fn worker_query_nesting_counts_parentheses_and_prefix_not() {
+        let nested = |n| format!("{}TaskQueue='q'{}", "(".repeat(n), ")".repeat(n));
+        let filter = Filter::parse(&nested(199)).unwrap();
+        assert_eq!(filter.matches(&heartbeat("a", "q")), Some(true));
+        for query in [nested(200), format!("NOT {}", nested(199))] {
+            let error = Filter::parse(&query).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert_eq!(
+                error.message(),
+                "malformed query: max nesting level reached"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_query_compares_the_printed_sql_literal() {
+        for (query, unescaped, printed) in [
+            ("TaskQueue='it''s'", "it's", r"it\'s"),
+            (r"TaskQueue='a\'b'", "a'b", r"a\'b"),
+            (r"TaskQueue='a\' OR b'", "a' OR b", r"a\' OR b"),
+            (r"TaskQueue='a\\b'", r"a\b", r"a\\b"),
+            ("TaskQueue='a\nb'", "a\nb", r"a\nb"),
+            (r#"TaskQueue="a""b""#, "a\"b", r#"a\"b"#),
+        ] {
+            let workers = vec![heartbeat("raw", unescaped), heartbeat("printed", printed)];
+            assert_eq!(
+                filter_workers(workers, query).unwrap(),
+                [heartbeat("printed", printed)],
+                "{query}"
+            );
+        }
+        assert!(Filter::parse(r"TaskQueue='missing\'").is_err());
+    }
+
+    #[test]
+    fn worker_query_whitespace_and_order_by_do_not_change_selection() {
+        let workers = vec![heartbeat("b", "a b"), heartbeat("a", "a b")];
+        let query = "TaskQueue\t=\n'a b'\nAND\tHostName IS\r\n NOT \tNULL \
+            AND StartTime BETWEEN\t0\nAND 1800000000000000000 \
+            ORDER\nBY\tWorkerInstanceKey ASC, InvalidField DESC";
+        assert_eq!(filter_workers(workers.clone(), query).unwrap(), workers);
+        for invalid in [
+            " \t\n",
+            "TaskQueue='a b' ORDER BY",
+            "TaskQueue='a b' ORDER BY HostName,",
+        ] {
+            let error = Filter::parse(invalid).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert!(error.message().starts_with("malformed query: "));
+        }
+        let limit = Filter::parse("TaskQueue='q' ORDER BY HostName LIMIT\t1").unwrap_err();
+        assert_eq!(
+            limit.message(),
+            "operation is not supported: 'limit' clause"
+        );
+    }
+
+    #[test]
+    fn and_binds_more_tightly_than_or_in_worker_queries() {
+        let workers = vec![heartbeat("a", "q1"), heartbeat("b", "q2")];
+        let query = "TaskQueue='q1' OR TaskQueue='q2' AND WorkerInstanceKey='missing'";
+        assert_eq!(
+            filter_workers(workers, query).unwrap(),
+            [heartbeat("a", "q1")]
+        );
     }
 
     #[test]
@@ -679,6 +524,65 @@ mod tests {
     }
 
     #[test]
+    fn evaluation_errors_stop_only_the_worker_that_reaches_them() {
+        for condition in [
+            "Unknown IS NULL",
+            "Unknown",
+            "NOT (TaskQueue='q1')",
+            "TaskQueue IS TRUE",
+            "TaskQueue <=> 'q2'",
+            "TaskQueue LIKE 'q%'",
+            "TaskQueue NOT REGEXP 'q'",
+            "TaskQueue IN ('q1', 'q2')",
+            "Unknown IS NOT NULL",
+            "Unknown != 'x'",
+            "Unknown NOT STARTS_WITH 'x'",
+            "Unknown NOT BETWEEN 1 AND 2",
+            "TaskQueue > 'x'",
+            "TaskQueue = 1",
+            "TaskQueue != ''",
+            "TaskQueue BETWEEN 'a' AND 'z'",
+            "StartTime NOT STARTS_WITH 'x'",
+            "HeartbeatTime = 'not a timestamp'",
+        ] {
+            let workers = vec![heartbeat("a", "q1"), heartbeat("b", "q2")];
+            let query = format!("TaskQueue='q1' OR {condition} OR TaskQueue='q2'");
+            assert_eq!(
+                filter_workers(workers, &query).unwrap(),
+                [heartbeat("a", "q1")],
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_fields_keep_their_public_values() {
+        let worker = heartbeat("a", "q");
+        for (query, expected) in [
+            ("WorkerStatus='WORKER_STATUS_RUNNING'", false),
+            ("TaskQueue <> 'other'", true),
+            ("StartTime <> 1700000000000000000", false),
+            ("StartTime = 1700000000000000000", true),
+        ] {
+            assert_eq!(
+                Filter::parse(query).unwrap().matches(&worker),
+                Some(expected)
+            );
+        }
+        let query = "WorkerInstanceKey='a' AND WorkerIdentity='identity-a' AND HostName='host-a' \
+            AND TaskQueue='q' AND DeploymentName='deployment' AND BuildId='build' \
+            AND SdkName='sdk' AND SdkVersion='1.0' AND StartTime=1700000000000000000 \
+            AND HeartbeatTime > '2023-11-14T22:13:20Z' AND WorkerStatus='Running' \
+            AND status='Running' AND STATUS='Running'";
+        assert_eq!(
+            filter_workers(vec![heartbeat("a", "q")], query)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn deleted_cursor_resumes_at_first_greater_key() {
         let token = serde_json::to_vec(&PageToken {
             l: "worker-b".to_owned(),
@@ -707,6 +611,54 @@ mod tests {
             .worker_heartbeat,
             Some(source)
         );
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Outcome {
+        True,
+        False,
+        Failed,
+    }
+
+    fn query_and_outcomes() -> impl Strategy<Value = (String, [Outcome; 2])> {
+        prop_oneof![
+            Just(("TaskQueue='q1'".to_owned(), [Outcome::True, Outcome::False])),
+            Just((
+                "WorkerInstanceKey='b'".to_owned(),
+                [Outcome::False, Outcome::True]
+            )),
+            "Missing[a-z]{1,8}".prop_map(|name| (format!("{name}='foo'"), [Outcome::Failed; 2])),
+        ]
+        .prop_recursive(4, 32, 2, |inner| {
+            (inner.clone(), any::<bool>(), inner).prop_map(|((left, lhs), and, (right, rhs))| {
+                let op = if and { "AND" } else { "OR" };
+                let outcomes = std::array::from_fn(|i| match (lhs[i], and) {
+                    (Outcome::Failed, _) => Outcome::Failed,
+                    (Outcome::False, true) => Outcome::False,
+                    (Outcome::True, false) => Outcome::True,
+                    _ => rhs[i],
+                });
+                (format!("({left} {op} {right})"), outcomes)
+            })
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        // Feature: v132-batch-operations-and-workers, Property 7: unknown fields end a worker's evaluation, never the call
+        // Only a true result selects the worker, even inside nested expressions.
+        #[test]
+        fn property_unknown_fields_end_only_the_workers_evaluation(
+            (query, outcomes) in query_and_outcomes(),
+        ) {
+            let workers = vec![heartbeat("a", "q1"), heartbeat("b", "q2")];
+            let actual = filter_workers(workers.clone(), &query).unwrap();
+            let expected: Vec<_> = workers.into_iter().zip(outcomes)
+                .filter_map(|(worker, outcome)| matches!(outcome, Outcome::True).then_some(worker))
+                .collect();
+            prop_assert_eq!(actual, expected);
+        }
     }
 
     proptest! {

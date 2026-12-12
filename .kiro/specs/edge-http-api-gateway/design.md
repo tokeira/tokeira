@@ -273,7 +273,9 @@ deserialization. On output it first obtains canonical JSON, then contracts eligi
 
 The transform applies these rules:
 
-- `null` becomes `binary/null` with empty data;
+- `null` becomes `binary/null` with empty data, and a `binary/null` payload, or `json/plain` data
+  `null`, is emitted as the canonical `binary/null` payload, as v1.32.0 emits it
+  (Requirement 6.6);
 - ordinary JSON becomes compact `json/plain` data;
 - an object with string `_protoMessageType` becomes `json/protobuf`, with that member removed from
   compact data and copied to `messageType` metadata;
@@ -284,7 +286,25 @@ The transform applies these rules:
   keeps that payload canonical instead (Requirement 6.7);
 - a payload in any other encoding has no shorthand and is emitted canonically, as v1.32.0 emits
   it, rather than failing the response (Requirement 6.9);
-- if one member is ineligible, the whole `Payloads` value remains canonical.
+- `json/protobuf` data `null` is emitted as `{}` (Requirement 6.6);
+- the members of a canonical `{"payloads":[...]}` object are each read as shorthand
+  (Requirement 6.5);
+- if one member is ineligible, the `Payloads` value is the canonical object and each eligible
+  member in it is still shorthand (Requirement 6.8);
+- data an eligible payload can't be decoded from fails the response with code 2 and v1.32.0's
+  message, Go's `encoding/json` error text reproduced by a scanner that walks the data as Go's
+  does (Requirement 6.11).
+
+Three differences from v1.32.0's shorthand writer remain, each recorded in Requirement 6:
+
+- an empty array in eligible data stays `[]`, where v1.32.0 writes `null`, so `{"a":[]}` is not
+  emitted as `{"a":null}` (Requirement 6.12);
+- numbers are written as the JSON decoder reads them, where v1.32.0 writes each through a
+  `float64`, so `9007199254740993` keeps its value and `1.0` stays `1.0` (Requirement 6.12);
+- object members follow the order of serde_json's map, sorted unless the `preserve_order` feature
+  is in the build, where v1.32.0 sorts shorthand keys and writes message fields in declaration
+  order; the writer goes through that map for every message, so matching Go's field order means
+  writing messages by descriptor, which this design doesn't do (Requirement 6.13).
 
 The transform walks a message's fields by descriptor. For a list it visits each element. For a
 map it visits each value by the kind of the map entry's value field, so `Memo.fields`,

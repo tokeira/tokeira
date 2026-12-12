@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus calls read content types as Go does, send unknown/nexus-content as headers and keep every Content-* header of a received result, as Temporal does.
+time: 2026-12-12T14:34:24+00:00
+custom:
+    Slice: 11c0c49a-7dc5-4d79-a427-5cf29420eef8

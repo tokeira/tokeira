@@ -68,7 +68,7 @@ owns transport translation only.
 | HTTP routes | WorkflowService/OperatorService `google.api.http` annotations from the API module used by v1.31.0; generated handlers registered in `http_api_server.go` | Discover the equivalent bindings from the pinned vendored descriptor set; individual RPC support remains governed by the compatibility matrix |
 | Listener topology | `NewHTTPAPIServer` derives a separate HTTP port from the frontend gRPC listener | Deliberate mechanism difference: multiplex on Tokeira's existing public listener |
 | Four JSON modes | `newTemporalProtoMarshaler` in `protojson_marshaler.go @ v1.31.0` | Preserve all four media types and query overrides |
-| Payload shorthand | `go.temporal.io/api/common/v1/payload_json.go` at the API version used by v1.31.0 | Apply the same eligible-encoding and whole-`Payloads` fallback rules |
+| Payload shorthand | `go.temporal.io/api/internal/temporalcommonv1/payload_json.go` at the API version v1.32.0 builds against | Apply the same eligible-encoding, `Payloads` list and failure rules |
 | Host validation | `allowedHostsMiddleware` and `frontend.httpAllowedHosts` in `http_api_server.go` / `common/dynamicconfig/constants.go @ v1.31.0` | Static production policy plus a live conformance-only override; default allow-all |
 | Header forwarding | `incomingHeaderMatcher` and `defaultForwardedHeaders` in `http_api_server.go @ v1.31.0` | Default gRPC-Gateway headers plus exact/prefix operator additions; inject HTTP client identity |
 | Call deadline | `annotateContext` and `timeoutDecode` in `runtime/context.go` @ grpc-gateway v2.27.1; `http_api_server.go @ v1.31.0` sets no default timeout | Read `Grpc-Timeout` by gRPC-Gateway's rules before any other header; hand what remains of it to the in-process service as gRPC's `grpc-timeout`; forwarded `grpc-timeout` metadata sets nothing |
@@ -249,9 +249,21 @@ so that I do not need to construct encoding metadata and base64 data manually.
 4. WHEN a shorthand object is already a valid canonical Payload object, THE HTTP_API_Gateway SHALL
    preserve its decoded metadata and data instead of re-encoding it as `json/plain`.
 5. WHEN a `Payloads` field is shorthand-enabled, THE HTTP_API_Gateway SHALL represent it as a JSON
-   array and SHALL accept JSON `null` as an empty payload list.
-6. WHEN emitting shorthand, THE HTTP_API_Gateway SHALL directly emit `binary/null`, eligible
-   `json/plain`, and eligible `json/protobuf` payloads.
+   array and SHALL accept JSON `null` as an empty payload list. It SHALL also accept the canonical
+   `{"payloads":[...]}` object and read each member as a `Payload` under criteria 1-4, as v1.32.0
+   does: a value that isn't an array is decoded as the `Payloads` message, and each member takes
+   the shorthand (`Payloads.MaybeUnmarshalProtoJSON` and `Payload.MaybeUnmarshalProtoJSON`,
+   `internal/temporalcommonv1/payload_json.go:284-287, 334-348` in `go.temporal.io/api@v1.63.5`).
+   For example, `{"payloads":[1,"two",{"a":1}]}` is three `json/plain` payloads holding `1`,
+   `"two"` and `{"a":1}`.
+6. WHEN emitting shorthand, THE HTTP_API_Gateway SHALL directly emit eligible `json/plain` and
+   eligible `json/protobuf` payloads, and SHALL emit these as v1.32.0 emits them
+   (`toJSONShorthand` and `marshal`, `internal/temporalcommonv1/payload_json.go:164-220, 350-385`
+   in `go.temporal.io/api@v1.63.5`):
+   - a `binary/null` payload, whatever other metadata or data it holds, and a `json/plain`
+     payload whose data is `null` are emitted as the canonical `binary/null` payload
+     `{"metadata":{"encoding":"YmluYXJ5L251bGw="}}`, not as `null`;
+   - a `json/protobuf` payload whose data is `null` is emitted as `{}`, without its message type.
 7. IF a `json/plain` payload carries metadata beyond `encoding`, or a `json/protobuf` payload lacks
    exactly `encoding` plus a non-empty `messageType`, or that `messageType` is not UTF-8, THEN that
    payload SHALL NOT be shorthand-eligible. The UTF-8 condition is a deliberate difference that
@@ -264,8 +276,15 @@ so that I do not need to construct encoding metadata and base64 data manually.
    example, a payload with data `{"value":1}` and the `messageType` bytes `pkg.` `ff` `Msg` is
    emitted as its canonical object, whose base64 keeps the type's bytes, where v1.32.0 writes
    `{"_protoMessageType":"pkg.,"value":1}`.
-8. IF any member of one `Payloads` value is not shorthand-eligible, THEN THE HTTP_API_Gateway SHALL
-   emit the complete `Payloads` value canonically rather than mixing shorthand and canonical members.
+8. IF a member of one `Payloads` value is not shorthand-eligible, THEN THE HTTP_API_Gateway SHALL
+   emit the `Payloads` value as the canonical `{"payloads":[...]}` object, and SHALL emit each
+   member that is eligible as shorthand and each other member canonically, as v1.32.0 does: the
+   list is unhandled, and the protobuf-JSON encoder then writes each member as its own `Payload`
+   (`Payloads.MaybeMarshalProtoJSON`, `internal/temporalcommonv1/payload_json.go:240-262`, and
+   `marshalMessage`, `internal/protojson/json_marshal.go:184-191`, in
+   `go.temporal.io/api@v1.63.5`). For example, a `json/plain` `1` beside a `binary/plain` payload
+   holding `abc` is emitted as
+   `{"payloads":[1,{"metadata":{"encoding":"YmluYXJ5L3BsYWlu"},"data":"YWJj"}]}`.
 9. WHEN a payload's `encoding` is none of `binary/null`, `json/plain` and `json/protobuf`, THE
    HTTP_API_Gateway SHALL emit that payload in its canonical form rather than fail the response,
    as v1.32.0 does: `toJSONShorthand` reports such a payload unhandled, and an unhandled payload
@@ -275,12 +294,70 @@ so that I do not need to construct encoding metadata and base64 data manually.
    v1.62.8). A `Payloads` value holding one is emitted as criterion 8 states. For example, a memo
    field whose payload is `binary/protobuf` is returned as that payload's canonical object.
 10. WHEN a map field's values are `Payload` or `Payloads` messages, or messages that hold them,
-    THE HTTP_API_Gateway SHALL apply criteria 1-9 to each value of the map, on input and on
+    THE HTTP_API_Gateway SHALL apply criteria 1-9 and 11 to each value of the map, on input and on
     output, as Temporal's protobuf-JSON codec does
     (`go.temporal.io/api@v1.63.5/internal/protojson/json_marshal.go:321-336`,
     `json_unmarshal.go:601-604`). For example, a start whose `memo.fields` is
     `{"note": "hello"}` stores the memo value as a `json/plain` payload holding `"hello"`, and
     a header's `fields` are read the same way. A map whose values are scalars is left as it is.
+
+11. IF an eligible payload's data can't be decoded for the shorthand, a `json/plain` payload whose
+    data isn't JSON or a `json/protobuf` payload whose data isn't a JSON object or `null`, THEN THE
+    HTTP_API_Gateway SHALL fail the response with HTTP `500`, code `2` (Unknown) and the message
+    `MaybeMarshalProtoJSON impl for *common.Payload failed: ` followed by the error Go's
+    `encoding/json` gives for that data, as v1.32.0 does. The protobuf-JSON encoder wraps the
+    decoder's error with the Go type of the message that failed, and the frontend answers that
+    plain error with code 2 (`toJSONShorthand`, `internal/temporalcommonv1/payload_json.go:353-381`,
+    and `marshalMessage`, `internal/protojson/json_marshal.go:185-187`, in
+    `go.temporal.io/api@v1.63.5`; `errorHandler`, `service/frontend/http_api_server.go:287-317
+    @ v1.32.0`; `ToStatus`, `serviceerror/convert.go:17-46` in `go.temporal.io/api@v1.63.5`).
+    - The message names `*common.Payloads` when the failing payload is in a `Payloads` value whose
+      members before it all have a shorthand, and `*common.Payload` otherwise, including a member
+      after one without a shorthand, which v1.32.0 writes on its own.
+    - The error text is Go 1.26.8's (`src/encoding/json/scanner.go:159-612` and
+      `decode.go:135-140, 516, 838-847, 922, 944, 989` in the toolchain v1.32.0 builds with):
+      a syntax error names the byte and where it stands, such as `invalid character 'o' looking
+      for beginning of object key string`; data that ends early is `unexpected end of JSON
+      input`; a value that isn't an object is `json: cannot unmarshal array into Go value of type
+      map[string]interface {}`, with `string`, `number` or `bool` for those kinds; and a number too
+      large for a `float64` is `json: cannot unmarshal number 1e400 into Go value of type float64`.
+    - For example, a query whose result is a `json/plain` payload holding `not json` is answered
+      `500` with
+      `{"code":2,"message":"MaybeMarshalProtoJSON impl for *common.Payloads failed: invalid character 'o' in literal null (expecting 'u')"}`.
+    - Data that Go's decoder reads and Tokeira's doesn't keeps the code and the prefix but ends
+      with Tokeira's decoder error, where v1.32.0 answers `200`: a string holding bytes that
+      aren't UTF-8 or an escaped surrogate without its pair, which Go reads as U+FFFD, and nesting
+      deeper than 128 levels, which Go reads up to 10,000.
+12. WHEN emitting eligible `json/plain` or `json/protobuf` data as shorthand, THE HTTP_API_Gateway
+    SHALL write the data as its JSON decoder reads it, without v1.32.0's rewriting of empty arrays
+    and numbers. These are recorded differences, kept because v1.32.0's output holds different data
+    from the payload's:
+    - v1.32.0 writes an empty array anywhere in the data as `null` (`marshalValue`,
+      `internal/temporalcommonv1/payload_json.go:152-156` in `go.temporal.io/api@v1.63.5`). For
+      example, the data `{"a":[]}` is emitted by v1.32.0 as `{"a":null}` and by Tokeira as
+      `{"a":[]}`.
+    - v1.32.0 reads every number as a `float64` and writes it back in the shortest form that reads
+      back as that `float64` (`toJSONShorthand` and `marshalSingular`,
+      `internal/temporalcommonv1/payload_json.go:34-56, 365`; `appendFloat`,
+      `internal/protojson/json/encode.go:147-175`). So an integer beyond 2^53 loses precision and a
+      number written with a fraction of zero loses it: `{"n":9007199254740993}` is emitted by
+      v1.32.0 as `{"n":9007199254740992}`, and `1.0` as `1`. Tokeira keeps an integer that fits in
+      64 bits exactly and writes `1.0` as `1.0`.
+13. THE HTTP_API_Gateway SHALL write the members of a JSON object in the order its JSON map holds
+    them, which is a recorded difference from v1.32.0's order:
+    - v1.32.0 sorts the keys of shorthand data (`marshalMap`,
+      `internal/temporalcommonv1/payload_json.go:102-148` in `go.temporal.io/api@v1.63.5`) and
+      writes a message's fields in their declaration order (`marshalMessage`,
+      `internal/protojson/json_marshal.go:180-215`), so a canonical payload is
+      `{"metadata":{...},"data":"..."}`.
+    - Tokeira writes every response through one JSON map type, whose order depends on whether
+      serde_json's `preserve_order` feature is part of the build. Without it, as when `tokeirad` is
+      built on its own, every object's keys are sorted, so shorthand data `{"b":1,"a":2}` is
+      `{"a":2,"b":1}`, as in v1.32.0, and a canonical payload is `{"data":"...","metadata":{...}}`.
+      With it, shorthand data keeps the order it was written in, and a message's fields follow the
+      protobuf-JSON writer's order.
+    - JSON readers don't depend on member order, and a clean fix means writing each message by its
+      descriptor rather than through the map, so the order is left as it stands.
 
 ### Requirement 7: Header and caller-context forwarding
 

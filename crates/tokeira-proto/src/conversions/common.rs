@@ -274,6 +274,28 @@ pub fn search_attr_value_to_payload(value: &SearchAttrValue) -> common::Payload 
     }
 }
 
+/// The search attribute type a payload's `type` metadata names, by its short
+/// name, such as `Keyword`. The value is read as v1.32.0 reads it: the short
+/// name or the enum name, such as `INDEXED_VALUE_TYPE_KEYWORD`, compared byte
+/// for byte (`GetMetadataType`, `common/searchattribute/sadefs/util.go:14-20
+/// @ v1.32.0`; `IndexedValueTypeFromString`,
+/// `enums/v1/common.go-helpers.pb.go:42-49` in `go.temporal.io/api` v1.63.5).
+/// `None` for no metadata, `Unspecified`, or any other value, a value that isn't
+/// UTF-8 included, all of which v1.32.0 reads as unspecified.
+#[must_use]
+pub fn search_attr_payload_type(value: &common::Payload) -> Option<&'static str> {
+    match value.metadata.get("type").map(Vec::as_slice)? {
+        b"Text" | b"INDEXED_VALUE_TYPE_TEXT" => Some("Text"),
+        b"Keyword" | b"INDEXED_VALUE_TYPE_KEYWORD" => Some("Keyword"),
+        b"Int" | b"INDEXED_VALUE_TYPE_INT" => Some("Int"),
+        b"Double" | b"INDEXED_VALUE_TYPE_DOUBLE" => Some("Double"),
+        b"Bool" | b"INDEXED_VALUE_TYPE_BOOL" => Some("Bool"),
+        b"Datetime" | b"INDEXED_VALUE_TYPE_DATETIME" => Some("Datetime"),
+        b"KeywordList" | b"INDEXED_VALUE_TYPE_KEYWORD_LIST" => Some("KeywordList"),
+        _ => None,
+    }
+}
+
 /// Decode the standard Temporal search-attribute wire payload: bare JSON data
 /// (`payload.EncodeString` writes `encoding=json/plain` + the JSON value with
 /// NO type metadata, `common/payload/payload.go:19-23 @ v1.31.0`), with the
@@ -287,37 +309,32 @@ pub fn search_attr_payload_to_domain(
 ) -> Result<SearchAttrValue, ProtoConversionError> {
     let invalid = |_| ProtoConversionError::MissingField("SearchAttributes: invalid payload data");
     let json: serde_json::Value = serde_json::from_slice(&value.data).map_err(invalid)?;
-    // The type name is compared byte for byte, as v1.32.0 compares
-    // `string(p.Metadata["type"])` (`common/searchattribute/sadefs/util.go:15
-    // @ v1.32.0`): a value that is not UTF-8 names no type.
-    let type_name = value.metadata.get("type").map(Vec::as_slice);
-
     let type_mismatch =
         || ProtoConversionError::MissingField("SearchAttributes: invalid payload data");
-    match type_name {
-        Some(b"Keyword") => Ok(SearchAttrValue::Keyword(
+    match search_attr_payload_type(value) {
+        Some("Keyword") => Ok(SearchAttrValue::Keyword(
             json.as_str().ok_or_else(type_mismatch)?.to_string(),
         )),
-        Some(b"Text") => Ok(SearchAttrValue::Text(
+        Some("Text") => Ok(SearchAttrValue::Text(
             json.as_str().ok_or_else(type_mismatch)?.to_string(),
         )),
-        Some(b"Int") => Ok(SearchAttrValue::Int(
+        Some("Int") => Ok(SearchAttrValue::Int(
             json.as_i64().ok_or_else(type_mismatch)?,
         )),
-        Some(b"Double") => Ok(SearchAttrValue::Double(
+        Some("Double") => Ok(SearchAttrValue::Double(
             json.as_f64().ok_or_else(type_mismatch)?,
         )),
-        Some(b"Bool") => Ok(SearchAttrValue::Bool(
+        Some("Bool") => Ok(SearchAttrValue::Bool(
             json.as_bool().ok_or_else(type_mismatch)?,
         )),
-        Some(b"Datetime") => {
+        Some("Datetime") => {
             let text = json.as_str().ok_or_else(type_mismatch)?;
             let parsed =
                 OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
                     .map_err(|_| type_mismatch())?;
             Ok(SearchAttrValue::Datetime(parsed))
         }
-        Some(b"KeywordList") => keyword_list_from_json(&json).ok_or_else(type_mismatch),
+        Some("KeywordList") => keyword_list_from_json(&json).ok_or_else(type_mismatch),
         // No (or unrecognised) type metadata: infer from the JSON shape.
         _ => match &json {
             serde_json::Value::String(text) => Ok(SearchAttrValue::Keyword(text.clone())),
@@ -495,6 +512,45 @@ mod tests {
             search_attr_payload_to_domain(&text).expect("untyped"),
             SearchAttrValue::Keyword("words".to_string())
         );
+    }
+
+    // A type is named by its short name or its enum name, as v1.32.0's
+    // `IndexedValueTypeFromString` reads it; any other name is unspecified.
+    #[test]
+    fn search_attribute_type_is_read_by_either_name() {
+        for (name, data, expected) in [
+            (
+                &b"INDEXED_VALUE_TYPE_TEXT"[..],
+                &br#""words""#[..],
+                SearchAttrValue::Text("words".to_string()),
+            ),
+            (
+                b"INDEXED_VALUE_TYPE_DOUBLE",
+                b"3",
+                SearchAttrValue::Double(3.0),
+            ),
+            (
+                b"INDEXED_VALUE_TYPE_KEYWORD_LIST",
+                br#"["a"]"#,
+                SearchAttrValue::KeywordList(vec!["a".to_string()]),
+            ),
+            (b"Double", b"3", SearchAttrValue::Double(3.0)),
+            (
+                b"INDEXED_VALUE_TYPE_UNSPECIFIED",
+                b"3",
+                SearchAttrValue::Int(3),
+            ),
+            (b"indexed_value_type_double", b"3", SearchAttrValue::Int(3)),
+        ] {
+            let mut payload = json_payload(data);
+            payload.metadata.insert("type".to_string(), name.to_vec());
+            assert_eq!(
+                search_attr_payload_to_domain(&payload).expect("decodes"),
+                expected,
+                "{}",
+                String::from_utf8_lossy(name)
+            );
+        }
     }
 
     #[test]

@@ -37,6 +37,7 @@ use opentelemetry::KeyValue;
 use percent_encoding::percent_decode_str;
 use prost::Message as _;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 #[cfg(feature = "test-support")]
 use std::sync::{
     OnceLock,
@@ -197,13 +198,11 @@ impl NexusHttpClient for HttpNexusClient {
             .pop_if_empty()
             .extend([service, operation]);
 
-        let (body, request_content_type) = nexus_payload_to_body(input);
+        let (body, content) = nexus_payload_to_body(input);
 
         let mut request = self.http.post(url);
         request = request.header(HEADER_REQUEST_ID, operation_id);
-        if let Some(ct) = &request_content_type {
-            request = request.header(reqwest::header::CONTENT_TYPE, ct);
-        }
+        request = with_content_headers(request, &content);
         // Per-request timeout, DECOUPLED from the operation deadline. A single Nexus request
         // gets RequestTimeout (10s), capped by the remaining schedule-to-close, mirroring
         // v1.31.0's executor (`components/nexusoperations/executors.go:222-275 @ v1.31.0`).
@@ -260,23 +259,18 @@ impl NexusHttpClient for HttpNexusClient {
         // non-workflow-event link is skipped, never an error) because dropping an
         // observability link must not strand an otherwise-successful operation.
         let links = parse_response_links(response.headers())?;
-        // Capture the response content-type before the body is consumed; it drives
-        // how the result bytes decode into a `Payload` (`payload_serializer.go`).
-        // The value becomes payload metadata, so one that is UTF-8 but not
-        // ASCII is kept (`to_str` takes visible ASCII only); v1.32.0 keeps any
-        // value's bytes (`setUnknownNexusContent`,
-        // `common/nexus/payload_serializer.go:92-97 @ v1.32.0`), and a value
-        // that isn't UTF-8 is read here as no content type.
-        let response_content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
-            .map(str::to_owned);
+        // Capture the response's `Content-*` headers before the body is
+        // consumed; they drive how the result bytes decode into a `Payload`,
+        // and each value keeps its bytes (`payload_serializer.go`).
+        let response_content = nexus_content_headers(response.headers());
+        let response_content_type = response_content
+            .get("type")
+            .map(|value| String::from_utf8_lossy(value).into_owned());
 
         if status.as_u16() == 200 {
             let bytes =
                 read_response_body_limited(response, "nexus start: reading 200 body").await?;
-            let result = body_to_payloads(&bytes, response_content_type.as_deref());
+            let result = body_to_payloads(&bytes, &response_content);
             ensure_successful_payload_size(&result)?;
             return Ok(NexusStartResult::SyncCompleted { result, links });
         }
@@ -507,7 +501,7 @@ fn handler_error_type_for_status(status: u16) -> &'static str {
 fn completion_error_detail(status: u16, content_type: Option<&str>, body: &str) -> String {
     let mapped_type = handler_error_type_for_status(status);
     let is_json = content_type
-        .map(parse_media_type)
+        .and_then(parse_media_type)
         .is_some_and(|(media_type, _)| media_type == CONTENT_TYPE_JSON);
 
     if mapped_handler_error_retryable(status).is_some() {
@@ -570,18 +564,16 @@ impl NexusCompletionClient for HttpNexusCompletionClient {
             .header(NEXUS_OPERATION_TOKEN_HEADER, operation_token)
             .header(reqwest::header::USER_AGENT, NEXUS_USER_AGENT);
 
-        let (bytes, content_type) = match completion {
-            // Reuse the exact payload→body content-type mapping the start path uses
-            // (`payloadSerializer.Serialize @ v1.31.0`).
+        let (bytes, content) = match completion {
+            // Reuse the exact payload→body mapping the start path uses
+            // (`payloadSerializer.Serialize @ v1.32.0`).
             NexusCompletion::Succeeded(payloads) => nexus_payload_to_body(&payloads),
             // failed/canceled both carry a JSON Nexus failure body.
             NexusCompletion::Failed(json) | NexusCompletion::Canceled(json) => {
-                (json, Some(CONTENT_TYPE_JSON.to_owned()))
+                (json, nexus_content_type_header(Some(CONTENT_TYPE_JSON)))
             }
         };
-        if let Some(content_type) = &content_type {
-            request = request.header(reqwest::header::CONTENT_TYPE, content_type);
-        }
+        request = with_content_headers(request, &content);
         request = request.body(bytes);
 
         let response = match request.send().await {
@@ -694,20 +686,74 @@ fn format_duration_ms(d: Duration) -> String {
     format!("{}ms", d.whole_milliseconds())
 }
 
-/// Serialize a Nexus operation input into an HTTP body + optional content-type,
-/// mirroring `payloadSerializer.Serialize @ v1.31.0`. Nexus operations take a
-/// single input, so only the first payload is sent; an empty `Payloads` is the
-/// nil body (no content-type), matching the SDK's nil serializer.
+/// A Nexus payload's `Content-*` headers as the Nexus SDK holds them: each name
+/// lower-cased and without its `Content-` prefix, so `Content-Type` is `type`,
+/// with the first value of each as bytes (`prefixStrippedHTTPHeaderToNexusHeader`
+/// and `addContentHeaderToHTTPHeader`,
+/// `common/nexus/nexusrpc/api.go:53-70 @ v1.32.0`).
+pub type NexusContentHeaders = BTreeMap<String, Vec<u8>>;
+
+/// The `Content-*` headers of a request or response, as [`NexusContentHeaders`].
+/// A value keeps its bytes whether or not it is UTF-8, as v1.32.0 keeps them
+/// (`setUnknownNexusContent`, `common/nexus/payload_serializer.go:92-97
+/// @ v1.32.0`).
+#[must_use]
+pub fn nexus_content_headers(headers: &reqwest::header::HeaderMap) -> NexusContentHeaders {
+    let mut content = NexusContentHeaders::new();
+    for (name, value) in headers {
+        // `HeaderName` is lower-case already.
+        if let Some(name) = name.as_str().strip_prefix("content-") {
+            content
+                .entry(name.to_owned())
+                .or_insert_with(|| value.as_bytes().to_vec());
+        }
+    }
+    content
+}
+
+/// The `Content-*` headers a content type alone gives.
+#[must_use]
+pub fn nexus_content_type_header(content_type: Option<&str>) -> NexusContentHeaders {
+    content_type
+        .map(|value| NexusContentHeaders::from([("type".to_owned(), value.as_bytes().to_vec())]))
+        .unwrap_or_default()
+}
+
+/// Write each of `content` as a `Content-*` header on `request`.
+///
+/// [`nexus_payload_to_body`] returns only headers a `HeaderValue` holds, so
+/// none is skipped here.
+fn with_content_headers(
+    mut request: reqwest::RequestBuilder,
+    content: &NexusContentHeaders,
+) -> reqwest::RequestBuilder {
+    for (name, value) in content {
+        if let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(format!("content-{name}").as_bytes()),
+            reqwest::header::HeaderValue::from_bytes(value),
+        ) {
+            request = request.header(name, value);
+        }
+    }
+    request
+}
+
+/// Serialize a Nexus operation input or a completion's result into an HTTP body
+/// and its `Content-*` headers, as v1.32.0's `payloadSerializer.Serialize` does
+/// (`common/nexus/payload_serializer.go:99-161 @ v1.32.0`). Nexus operations take
+/// a single input, so only the first payload is sent; an empty `Payloads` is the
+/// nil body with no headers, matching the SDK's nil serializer.
 ///
 /// The mapping is keyed on the Temporal payload `encoding` metadata. The common
 /// SDK cases (`json/plain`, `binary/plain`, the protobuf encodings, `binary/null`)
-/// map to their wire content-types verbatim; anything else (including a payload
-/// with no metadata) falls back to `application/x-temporal-payload` carrying the
-/// proto-marshalled `Payload`, exactly as the Go serializer does. This is what
-/// lets a handler reconstruct the original payload byte-for-byte.
-pub fn nexus_payload_to_body(input: &Payloads) -> (Vec<u8>, Option<String>) {
+/// map to their wire content types, and `unknown/nexus-content` writes its
+/// metadata back as the headers it was read from; anything else (including a
+/// payload with no metadata) falls back to `application/x-temporal-payload`
+/// carrying the proto-marshalled `Payload`, exactly as the Go serializer does.
+/// This is what lets a handler reconstruct the original payload byte-for-byte.
+pub fn nexus_payload_to_body(input: &Payloads) -> (Vec<u8>, NexusContentHeaders) {
     let Some(payload) = input.0.first() else {
-        return (Vec::new(), None);
+        return (Vec::new(), NexusContentHeaders::new());
     };
 
     // The encoding is compared byte for byte, as v1.32.0 switches on
@@ -723,40 +769,77 @@ pub fn nexus_payload_to_body(input: &Payloads) -> (Vec<u8>, Option<String>) {
         .get("messageType")
         .map(Vec::as_slice)
         .filter(|value| !value.is_empty());
+    let typed = |content_type: String| {
+        (
+            payload.data.clone(),
+            nexus_content_type_header(Some(&content_type)),
+        )
+    };
 
     match encoding {
+        // Each metadata value but the encoding goes back into the header it
+        // came from, its bytes as they are (`payload_serializer.go:125-130`).
+        // `Content-Length` is left out because Go's request writer leaves a
+        // caller's `Content-Length` header out of the request
+        // (`reqWriteExcludeHeader`, `src/net/http/request.go:99-105` in Go
+        // 1.26.8).
+        // Where Go's transport refuses a name or value as a header, a control
+        // byte for one, the request fails in v1.32.0 (`roundTrip`,
+        // `src/net/http/transport.go:579`); Tokeira sends such a payload as
+        // `application/x-temporal-payload` instead, which keeps it whole, as
+        // `.kiro/specs/runtime-nexus-http-client/` records.
+        Some(b"unknown/nexus-content") => {
+            let headers: Option<NexusContentHeaders> = payload
+                .metadata
+                .iter()
+                .filter(|(name, _)| !matches!(name.as_str(), "encoding" | "length"))
+                .map(|(name, value)| {
+                    let valid = reqwest::header::HeaderName::from_bytes(
+                        format!("content-{name}").as_bytes(),
+                    )
+                    .is_ok()
+                        && reqwest::header::HeaderValue::from_bytes(value).is_ok();
+                    valid.then(|| (name.clone(), value.clone()))
+                })
+                .collect();
+            match headers {
+                Some(headers) => (payload.data.clone(), headers),
+                None => x_temporal_payload(payload),
+            }
+        }
         // Metadata besides the encoding has no place in an `application/json`
         // body, so such a payload goes proto-marshalled, which keeps it; this
         // is new in v1.32.0 (`common/nexus/payload_serializer.go:141-145
         // @ v1.32.0`).
-        Some(b"json/plain") if payload.metadata.len() == 1 => {
-            (payload.data.clone(), Some("application/json".to_owned()))
+        Some(b"json/plain") if payload.metadata.len() == 1 => typed("application/json".to_owned()),
+        Some(b"binary/plain") if payload.metadata.len() == 1 => {
+            typed("application/octet-stream".to_owned())
         }
-        Some(b"binary/plain") if payload.metadata.len() == 1 => (
-            payload.data.clone(),
-            Some("application/octet-stream".to_owned()),
-        ),
         // Unset type: a null payload carries no content-type and no body.
-        Some(b"binary/null") if payload.metadata.len() == 1 => (payload.data.clone(), None),
-        Some(b"json/protobuf") if payload.metadata.len() == 2 && message_type.is_some() => (
-            payload.data.clone(),
-            Some(format!(
+        Some(b"binary/null") if payload.metadata.len() == 1 => {
+            (payload.data.clone(), NexusContentHeaders::new())
+        }
+        Some(b"json/protobuf") if payload.metadata.len() == 2 && message_type.is_some() => {
+            typed(format!(
                 "application/json; format=protobuf; message-type={}",
                 go_quote_bytes(message_type.expect("guarded by is_some in this match arm"))
-            )),
-        ),
-        Some(b"binary/protobuf") if payload.metadata.len() == 2 && message_type.is_some() => (
-            payload.data.clone(),
-            Some(format!(
+            ))
+        }
+        Some(b"binary/protobuf") if payload.metadata.len() == 2 && message_type.is_some() => {
+            typed(format!(
                 "application/x-protobuf; message-type={}",
                 go_quote_bytes(message_type.expect("guarded by is_some in this match arm"))
-            )),
-        ),
-        _ => (
-            x_temporal_payload_bytes(payload),
-            Some("application/x-temporal-payload".to_owned()),
-        ),
+            ))
+        }
+        _ => x_temporal_payload(payload),
     }
+}
+
+fn x_temporal_payload(payload: &Payload) -> (Vec<u8>, NexusContentHeaders) {
+    (
+        x_temporal_payload_bytes(payload),
+        nexus_content_type_header(Some("application/x-temporal-payload")),
+    )
 }
 
 /// Proto-marshal a tokeira `Payload` as a `temporal.api.common.v1.Payload` — the
@@ -802,70 +885,93 @@ fn ensure_successful_payload_size(result: &Payloads) -> Result<()> {
     Ok(())
 }
 
-/// Decode a sync (200) result body into `Payloads`, mirroring
-/// `payloadSerializer.Deserialize @ v1.31.0`: the content-type media type and its
-/// params select the Temporal `encoding` metadata; `application/x-temporal-payload`
-/// is the proto-encoded `Payload` and is decoded back directly.
+/// Decode a sync (200) result body or a succeeded completion's body into
+/// `Payloads` from its `Content-*` headers, as v1.32.0's
+/// `payloadSerializer.Deserialize` does (`common/nexus/payload_serializer.go:19-90
+/// @ v1.32.0`). The result is always a single-element `Payloads` (a Nexus result
+/// is one value).
 ///
-/// An empty body with no content-type is `binary/null` (the SDK's nil shape). The
-/// result is always a single-element `Payloads` (a Nexus result is one value).
+/// - `Content-Encoding` and `Content-Length` are ignored. Any other header
+///   besides the content type, an unreadable content type, a content type with
+///   parameters its media type doesn't take, or an unknown media type holds the
+///   body as `unknown/nexus-content`, every remaining header copied into the
+///   metadata: `application/json; charset=utf-8` reads as that encoding with
+///   `type` set to the content type.
+/// - No content type: an empty body with no other header is `binary/null`, and
+///   anything else is `unknown/nexus-content`.
+/// - `application/x-temporal-payload` is the proto-encoded `Payload`, decoded
+///   back whole. One that doesn't decode fails the call in v1.32.0
+///   (`payload_serializer.go:59-62`); Tokeira holds it as
+///   `unknown/nexus-content`.
 ///
-/// Reused by the inbound `/nexus/callback` handler (tokeira-edge, Wave 5) to decode a
+/// Reused by the inbound `/nexus/callback` handler (tokeira-edge) to decode a
 /// `succeeded` completion body — one serializer for both the sync-result and
 /// async-completion paths.
-pub fn body_to_payloads(body: &[u8], content_type: Option<&str>) -> Payloads {
-    let Some(content_type) = content_type.map(str::trim).filter(|s| !s.is_empty()) else {
-        // No content-type: nil result iff body is also empty, else opaque bytes.
-        let mut metadata = std::collections::BTreeMap::new();
-        if body.is_empty() {
-            metadata.insert("encoding".to_owned(), b"binary/null".to_vec());
-        } else {
-            metadata.insert("encoding".to_owned(), b"binary/plain".to_vec());
-        }
-        return Payloads(vec![Payload {
-            data: body.to_vec(),
-            metadata,
-            external_payloads: Vec::new(),
-        }]);
+pub fn body_to_payloads(body: &[u8], content: &NexusContentHeaders) -> Payloads {
+    let mut headers = content.clone();
+    headers.remove("encoding");
+    headers.remove("length");
+    let unknown = |headers: NexusContentHeaders| {
+        let mut metadata = headers;
+        metadata.insert("encoding".to_owned(), b"unknown/nexus-content".to_vec());
+        metadata
+    };
+    let with_encoding =
+        |encoding: &str| BTreeMap::from([("encoding".to_owned(), encoding.as_bytes().to_vec())]);
+    let with_message_type = |encoding: &str, message_type: &str| {
+        let mut metadata = with_encoding(encoding);
+        metadata.insert("messageType".to_owned(), message_type.as_bytes().to_vec());
+        metadata
     };
 
-    let (media_type, params) = parse_media_type(content_type);
-    let mut metadata = std::collections::BTreeMap::new();
-    match media_type.as_str() {
-        "application/x-temporal-payload" => {
-            if let Some(p) = decode_x_temporal_payload(body) {
-                return Payloads(vec![p]);
-            }
-            metadata.insert("encoding".to_owned(), b"unknown/nexus-content".to_vec());
+    let content_type = headers.get("type").filter(|value| !value.is_empty());
+    let metadata = if headers.len() > 1 {
+        unknown(headers)
+    } else if let Some(content_type) = content_type {
+        // Go reads the header as a string, so bytes that aren't UTF-8 inside a
+        // quoted parameter would reach its value; Tokeira reads such a content
+        // type as unreadable, as `.kiro/specs/runtime-nexus-http-client/` records.
+        match std::str::from_utf8(content_type)
+            .ok()
+            .and_then(parse_media_type)
+        {
+            None => unknown(headers),
+            Some((media_type, params)) => match media_type.as_str() {
+                "application/x-temporal-payload" => {
+                    if let Some(payload) = decode_x_temporal_payload(body) {
+                        return Payloads(vec![payload]);
+                    }
+                    unknown(headers)
+                }
+                "application/json" if params.is_empty() => with_encoding("json/plain"),
+                "application/json"
+                    if params.len() == 2
+                        && params
+                            .get("format")
+                            .is_some_and(|value| value == "protobuf")
+                        && params
+                            .get("message-type")
+                            .is_some_and(|value| !value.is_empty()) =>
+                {
+                    with_message_type("json/protobuf", &params["message-type"])
+                }
+                "application/x-protobuf"
+                    if params.len() == 1
+                        && params
+                            .get("message-type")
+                            .is_some_and(|value| !value.is_empty()) =>
+                {
+                    with_message_type("binary/protobuf", &params["message-type"])
+                }
+                "application/octet-stream" if params.is_empty() => with_encoding("binary/plain"),
+                _ => unknown(headers),
+            },
         }
-        "application/json" => {
-            if let (Some(format), Some(mt)) = (params.get("format"), params.get("message-type"))
-                && format == "protobuf"
-                && !mt.is_empty()
-            {
-                metadata.insert("encoding".to_owned(), b"json/protobuf".to_vec());
-                metadata.insert("messageType".to_owned(), mt.as_bytes().to_vec());
-            } else {
-                metadata.insert("encoding".to_owned(), b"json/plain".to_vec());
-            }
-        }
-        "application/x-protobuf" => match params.get("message-type") {
-            Some(mt) if !mt.is_empty() => {
-                metadata.insert("encoding".to_owned(), b"binary/protobuf".to_vec());
-                metadata.insert("messageType".to_owned(), mt.as_bytes().to_vec());
-            }
-            _ => {
-                metadata.insert("encoding".to_owned(), b"unknown/nexus-content".to_vec());
-            }
-        },
-        "application/octet-stream" => {
-            metadata.insert("encoding".to_owned(), b"binary/plain".to_vec());
-        }
-        _ => {
-            metadata.insert("encoding".to_owned(), b"unknown/nexus-content".to_vec());
-            metadata.insert("type".to_owned(), content_type.as_bytes().to_vec());
-        }
-    }
+    } else if headers.is_empty() && body.is_empty() {
+        with_encoding("binary/null")
+    } else {
+        unknown(headers)
+    };
     Payloads(vec![Payload {
         data: body.to_vec(),
         metadata,
@@ -883,22 +989,97 @@ fn decode_x_temporal_payload(body: &[u8]) -> Option<Payload> {
     ))
 }
 
-/// Split `type; key=value; key="value"` into a lower-cased media type and its
-/// params (RFC 2045-ish; we do not need full MIME grammar here).
-fn parse_media_type(content_type: &str) -> (String, std::collections::HashMap<String, String>) {
-    let mut parts = content_type.split(';');
-    let media_type = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-    let mut params = std::collections::HashMap::new();
-    for part in parts {
-        if let Some((k, v)) = part.split_once('=') {
-            let v = v.trim();
-            let v = read_quoted_media_parameter(v)
-                .map(|(value, _)| value)
-                .unwrap_or_else(|| v.trim_matches('"').to_owned());
-            params.insert(k.trim().to_ascii_lowercase(), v);
+/// Read a content type as Go's `mime.ParseMediaType` does: the lower-cased
+/// media type and its parameters, each name lower-cased, or `None` where Go
+/// returns an error (`ParseMediaType`, `checkMediaTypeDisposition`,
+/// `consumeMediaParam` and `consumeToken`, `src/mime/mediatype.go:98-235,
+/// 265-343` in Go 1.26.8, the toolchain v1.32.0 builds with).
+///
+/// A parameter is `;`, a token, `=` and a token or a quoted string, with space
+/// allowed around each; a quoted value is read whole by
+/// [`read_quoted_media_parameter`], so `message-type="a;b"` is `a;b`. An
+/// unclosed quote, a missing `=`, a media type that isn't `type/subtype`, text
+/// after it, or the same name twice with different values is an error. One
+/// trailing `;` is allowed. A parameter whose name holds `*` takes RFC 2231's
+/// extended form, which Go decodes; Tokeira leaves it out of the result, as
+/// `.kiro/specs/runtime-nexus-http-client/` records, but still refuses it
+/// repeated with a different value, as Go does.
+pub fn parse_media_type(value: &str) -> Option<(String, BTreeMap<String, String>)> {
+    let base = value.split(';').next().unwrap_or_default();
+    let media_type = base.to_lowercase().trim().to_owned();
+    let (main, rest) = consume_token(&media_type);
+    if main.is_empty() {
+        return None;
+    }
+    if !rest.is_empty() {
+        let (sub, rest) = consume_token(rest.strip_prefix('/')?);
+        if sub.is_empty() || !rest.is_empty() {
+            return None;
         }
     }
-    (media_type, params)
+
+    let mut params = BTreeMap::new();
+    // Go keeps the extended parameters apart, under each name as written, and
+    // refuses one repeated with a different value just as it refuses a plain
+    // one (`src/mime/mediatype.go:176-190` in Go 1.26.8), so they're held
+    // here for that check though their values aren't decoded.
+    let mut extended = BTreeMap::new();
+    let mut rest = &value[base.len()..];
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let Some((name, parameter, after)) = consume_media_parameter(rest) else {
+            if rest.trim() == ";" {
+                break;
+            }
+            return None;
+        };
+        let held = if name.contains('*') {
+            &mut extended
+        } else {
+            &mut params
+        };
+        if held
+            .get(&name)
+            .is_some_and(|existing| *existing != parameter)
+        {
+            return None;
+        }
+        held.insert(name, parameter);
+        rest = after;
+    }
+    Some((media_type, params))
+}
+
+fn consume_media_parameter(value: &str) -> Option<(String, String, &str)> {
+    let rest = value.trim_start().strip_prefix(';')?.trim_start();
+    let (name, rest) = consume_token(rest);
+    if name.is_empty() {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix('=')?.trim_start();
+    let (parameter, rest) = if rest.starts_with('"') {
+        read_quoted_media_parameter(rest)?
+    } else {
+        let (token, rest) = consume_token(rest);
+        if token.is_empty() {
+            return None;
+        }
+        (token.to_owned(), rest)
+    };
+    Some((name.to_ascii_lowercase(), parameter, rest))
+}
+
+/// Split `value` after its leading MIME token: printable ASCII but space and
+/// MIME's special characters (`isTokenChar`, `src/mime/grammar.go:40-71`).
+fn consume_token(value: &str) -> (&str, &str) {
+    let end = value
+        .bytes()
+        .position(|byte| !(0x21..0x7f).contains(&byte) || is_mime_special(char::from(byte)))
+        .unwrap_or(value.len());
+    value.split_at(end)
 }
 
 /// Read a media-type parameter value that opens with a double quote as Go's
@@ -1146,9 +1327,9 @@ mod tests {
             metadata: BTreeMap::from([("encoding".to_owned(), b"json/plain".to_vec())]),
             external_payloads: Vec::new(),
         }]);
-        let (body, content_type) = nexus_payload_to_body(&input);
+        let (body, content) = nexus_payload_to_body(&input);
         assert_eq!(body, b"\"input\"");
-        assert_eq!(content_type.as_deref(), Some("application/json"));
+        assert_eq!(content, nexus_content_type_header(Some("application/json")));
     }
 
     #[test]
@@ -1172,15 +1353,12 @@ mod tests {
                 ("key", &[0xff, 0x00, 0xfe]),
             ]),
         ] {
-            let (body, content_type) = nexus_payload_to_body(&Payloads(vec![sent.clone()]));
+            let (body, content) = nexus_payload_to_body(&Payloads(vec![sent.clone()]));
             assert_eq!(
-                content_type.as_deref(),
-                Some("application/x-temporal-payload")
+                content,
+                nexus_content_type_header(Some("application/x-temporal-payload"))
             );
-            assert_eq!(
-                body_to_payloads(&body, content_type.as_deref()),
-                Payloads(vec![sent])
-            );
+            assert_eq!(body_to_payloads(&body, &content), Payloads(vec![sent]));
         }
     }
 
@@ -1216,9 +1394,9 @@ mod tests {
             ),
         ] {
             let (body, written) = nexus_payload_to_body(&Payloads(vec![sent.clone()]));
-            assert_eq!(written.as_deref(), Some(content_type));
+            assert_eq!(written, nexus_content_type_header(Some(content_type)));
             assert_eq!(body, sent.data);
-            let read = body_to_payloads(&body, written.as_deref());
+            let read = body_to_payloads(&body, &written);
             assert_eq!(read.0[0].metadata["encoding"], sent.metadata["encoding"]);
             assert_eq!(read.0[0].metadata["messageType"], received);
         }
@@ -1245,16 +1423,208 @@ mod tests {
         }
     }
 
+    // A content type is read as `mime.ParseMediaType` reads it: a quoted value
+    // whole, and an unclosed quote, a missing value or a repeated name with a
+    // different value as an error.
+    #[test]
+    fn a_content_type_is_read_as_go_parses_it() {
+        let parsed = |value: &str| {
+            parse_media_type(value).map(|(media_type, params)| {
+                (
+                    media_type,
+                    params.into_iter().collect::<Vec<(String, String)>>(),
+                )
+            })
+        };
+        let some = |media_type: &str, params: &[(&str, &str)]| {
+            Some((
+                media_type.to_owned(),
+                params
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        assert_eq!(
+            parsed(r#"application/x-protobuf; message-type="a;b""#),
+            some("application/x-protobuf", &[("message-type", "a;b")])
+        );
+        assert_eq!(
+            parsed(r#" Application/JSON ;Format = protobuf;  MESSAGE-TYPE="x" ; "#),
+            some(
+                "application/json",
+                &[("format", "protobuf"), ("message-type", "x")]
+            )
+        );
+        assert_eq!(parsed("text/plain;"), some("text/plain", &[]));
+        assert_eq!(parsed("text"), some("text", &[]));
+        assert_eq!(
+            parsed(r#"text/plain; a="""#),
+            some("text/plain", &[("a", "")])
+        );
+        assert_eq!(
+            parsed("text/plain; a=1; a=1"),
+            some("text/plain", &[("a", "1")])
+        );
+        assert_eq!(
+            parsed("application/json; a*=x; a*=x"),
+            some("application/json", &[])
+        );
+        for invalid in [
+            r#"application/x-protobuf; message-type="abc"#,
+            "text/plain; a=1; a=2",
+            "application/json; a*=x; a*=y",
+            "application/json; a*0=x; a*0=y",
+            "text/plain; charset",
+            "text/plain; charset=",
+            "text/plain; a=1 b=2",
+            "text/plain; ;",
+            "text/",
+            "/plain",
+            "text/plain extra",
+            "",
+            "t\u{e9}xt/plain",
+        ] {
+            assert_eq!(parsed(invalid), None, "{invalid:?}");
+        }
+    }
+
+    // A received result keeps every `Content-*` header but its encoding and
+    // length: a header besides the content type, or a content type the known
+    // media types don't take, holds the body as `unknown/nexus-content` with
+    // each header in its metadata, bytes that aren't UTF-8 included.
+    #[test]
+    fn a_received_result_keeps_its_content_headers() {
+        let headers = |pairs: &[(&str, &[u8])]| -> NexusContentHeaders {
+            pairs
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), value.to_vec()))
+                .collect()
+        };
+        let unknown = |pairs: &[(&str, &[u8])]| {
+            let mut metadata = headers(pairs);
+            metadata.insert("encoding".to_owned(), b"unknown/nexus-content".to_vec());
+            metadata
+        };
+        for (content, metadata) in [
+            (
+                headers(&[("type", b"application/json"), ("language", b"fr\xff")]),
+                unknown(&[("type", b"application/json"), ("language", b"fr\xff")]),
+            ),
+            (
+                headers(&[("type", b"application/json; charset=utf-8")]),
+                unknown(&[("type", b"application/json; charset=utf-8")]),
+            ),
+            (
+                headers(&[(
+                    "type",
+                    br#"application/json; format=protobuf; message-type="a;b"; x=1"#,
+                )]),
+                unknown(&[(
+                    "type",
+                    br#"application/json; format=protobuf; message-type="a;b"; x=1"#,
+                )]),
+            ),
+            (
+                headers(&[("type", b"application/x-protobuf; message-type=\"abc")]),
+                unknown(&[("type", b"application/x-protobuf; message-type=\"abc")]),
+            ),
+            (
+                headers(&[("type", b"application/octet-stream; a=1")]),
+                unknown(&[("type", b"application/octet-stream; a=1")]),
+            ),
+            (headers(&[]), unknown(&[])),
+            (
+                headers(&[
+                    ("type", b"application/json"),
+                    ("length", b"4"),
+                    ("encoding", b"gzip"),
+                ]),
+                headers(&[("encoding", b"json/plain")]),
+            ),
+            (
+                headers(&[("type", br#"application/x-protobuf; message-type="a;b""#)]),
+                headers(&[("encoding", b"binary/protobuf"), ("messageType", b"a;b")]),
+            ),
+        ] {
+            let read = body_to_payloads(b"body", &content);
+            assert_eq!(read.0[0].metadata, metadata, "{content:?}");
+            assert_eq!(read.0[0].data, b"body");
+        }
+        assert_eq!(
+            body_to_payloads(b"", &headers(&[("length", b"0")])).0[0].metadata,
+            headers(&[("encoding", b"binary/null")])
+        );
+    }
+
+    // An `unknown/nexus-content` payload is written back as the headers it was
+    // read from, each value's bytes as they are, and reads back whole; one a
+    // header can't hold goes as `application/x-temporal-payload`.
+    #[test]
+    fn unknown_nexus_content_is_written_as_headers() {
+        let payload = |metadata: &[(&str, &[u8])]| Payload {
+            data: b"body".to_vec(),
+            metadata: metadata
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), value.to_vec()))
+                .collect(),
+            external_payloads: Vec::new(),
+        };
+        let sent = payload(&[
+            ("encoding", b"unknown/nexus-content"),
+            ("type", b"text/plain; charset=\"latin-1\""),
+            ("language", b"caf\xe9"),
+        ]);
+        let (body, content) = nexus_payload_to_body(&Payloads(vec![sent.clone()]));
+        assert_eq!(body, b"body");
+        assert_eq!(
+            content,
+            NexusContentHeaders::from([
+                (
+                    "type".to_owned(),
+                    b"text/plain; charset=\"latin-1\"".to_vec()
+                ),
+                ("language".to_owned(), b"caf\xe9".to_vec()),
+            ])
+        );
+        assert_eq!(body_to_payloads(&body, &content), Payloads(vec![sent]));
+
+        // Go's request writer leaves out a caller's `Content-Length`.
+        let (_, content) = nexus_payload_to_body(&Payloads(vec![payload(&[
+            ("encoding", b"unknown/nexus-content"),
+            ("length", b"99"),
+        ])]));
+        assert!(content.is_empty());
+
+        for unheaderable in [
+            payload(&[("encoding", b"unknown/nexus-content"), ("type", b"a\nb")]),
+            payload(&[("encoding", b"unknown/nexus-content"), ("bad name", b"x")]),
+        ] {
+            let (body, content) = nexus_payload_to_body(&Payloads(vec![unheaderable.clone()]));
+            assert_eq!(
+                content,
+                nexus_content_type_header(Some("application/x-temporal-payload"))
+            );
+            assert_eq!(
+                body_to_payloads(&body, &content),
+                Payloads(vec![unheaderable])
+            );
+        }
+    }
+
     #[test]
     fn empty_input_is_nil_body() {
-        let (body, content_type) = nexus_payload_to_body(&Payloads(Vec::new()));
+        let (body, content) = nexus_payload_to_body(&Payloads(Vec::new()));
         assert!(body.is_empty());
-        assert!(content_type.is_none());
+        assert!(content.is_empty());
     }
 
     #[test]
     fn application_json_body_decodes_to_json_plain() {
-        let payloads = body_to_payloads(b"\"result\"", Some("application/json"));
+        let payloads = body_to_payloads(
+            b"\"result\"",
+            &nexus_content_type_header(Some("application/json")),
+        );
         assert_eq!(payloads.0.len(), 1);
         assert_eq!(payloads.0[0].data, b"\"result\"");
         assert_eq!(
@@ -1380,6 +1750,41 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(error.to_string(), "http: response body too large");
+    }
+
+    // A synchronous result carries its `Content-*` headers into the payload:
+    // with a header besides the content type it is `unknown/nexus-content`,
+    // as v1.32.0 reads it.
+    #[tokio::test]
+    async fn start_sync_result_keeps_its_content_headers() {
+        let base = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Language: fr\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .await;
+        let started = HttpNexusClient::new()
+            .start_operation(
+                &base,
+                "req-headers",
+                "service",
+                "operation",
+                &empty_input(),
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+        let NexusStartResult::SyncCompleted { result, .. } = started else {
+            panic!("expected a synchronous result: {started:?}");
+        };
+        assert_eq!(
+            result.0[0].metadata,
+            BTreeMap::from([
+                ("encoding".to_owned(), b"unknown/nexus-content".to_vec()),
+                ("language".to_owned(), b"fr".to_vec()),
+                ("type".to_owned(), b"application/json".to_vec()),
+            ])
+        );
+        assert_eq!(result.0[0].data, b"{}");
     }
 
     #[tokio::test]
@@ -1646,6 +2051,40 @@ mod tests {
         assert!(lower.contains("user-agent: temporalio/server"));
         assert!(lower.contains("content-type: application/json"));
         assert!(req.contains("\"r\""), "result payload is the body: {req}");
+    }
+
+    // An `unknown/nexus-content` result is posted with its metadata as the
+    // `Content-*` headers it was read from, not as a proto-marshalled payload.
+    #[tokio::test]
+    async fn completion_posts_unknown_nexus_content_as_headers() {
+        let (base, rx) = serve_once_capture("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+        let outcome = HttpNexusCompletionClient::new()
+            .complete_operation(
+                &base,
+                "tok-abc",
+                "operation-token",
+                NexusCompletion::Succeeded(Payloads(vec![Payload {
+                    data: b"plain text".to_vec(),
+                    metadata: BTreeMap::from([
+                        ("encoding".to_owned(), b"unknown/nexus-content".to_vec()),
+                        ("type".to_owned(), b"text/plain; charset=utf-8".to_vec()),
+                        ("language".to_owned(), b"fr".to_vec()),
+                    ]),
+                    external_payloads: Vec::new(),
+                }])),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, CompletionDeliveryOutcome::Delivered);
+
+        let lower = rx.await.unwrap().to_lowercase();
+        assert!(
+            lower.contains("content-type: text/plain; charset=utf-8"),
+            "{lower}"
+        );
+        assert!(lower.contains("content-language: fr"), "{lower}");
+        assert!(lower.ends_with("plain text"), "{lower}");
     }
 
     #[tokio::test]

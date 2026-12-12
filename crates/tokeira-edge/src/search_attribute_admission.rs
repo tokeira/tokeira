@@ -225,8 +225,8 @@ fn untyped_value(
 ) -> Result<Option<SearchAttrValue>, String> {
     let mut value = value.clone();
     let scalar_type = matches!(
-        value.metadata.get("type").map(Vec::as_slice),
-        Some(b"Keyword" | b"Text" | b"Int" | b"Double" | b"Bool" | b"Datetime")
+        tokeira_proto::conversions::common::search_attr_payload_type(&value),
+        Some("Keyword" | "Text" | "Int" | "Double" | "Bool" | "Datetime")
     );
     if scalar_type
         && encoding(&value) == Some(b"json/plain")
@@ -668,18 +668,58 @@ fn undecodable_payload_text(value: &proto_common::Payload) -> String {
         .map(|(key, bytes)| {
             format!(
                 "metadata:{{key:{} value:{}}}",
-                tokeira_runtime::go_quote::go_quote(key),
-                tokeira_runtime::go_quote::go_quote(&String::from_utf8_lossy(bytes))
+                prototext_quote(key.as_bytes()),
+                prototext_quote(bytes)
             )
         })
         .collect();
     if !value.data.is_empty() {
-        fields.push(format!(
-            "data:{}",
-            tokeira_runtime::go_quote::go_quote(&String::from_utf8_lossy(&value.data))
-        ));
+        fields.push(format!("data:{}", prototext_quote(&value.data)));
     }
     format!("value from <{}>", fields.join(" "))
+}
+
+/// Quote a string or bytes field as the protobuf text format writes it in a
+/// message's `String()`, which is how v1.32.0 prints the payload
+/// (`common/searchattribute/validator.go:159, 179 @ v1.32.0`; `appendString`,
+/// `internal/encoding/text/encode.go:118-164` in google.golang.org/protobuf
+/// v1.36.11, the version v1.32.0 builds with, `go.mod:85 @ v1.32.0`; its
+/// `Format` leaves ASCII-only output off).
+///
+/// A quote, a backslash, a line feed, a carriage return and a tab take a
+/// backslash; any other control character, delete, and each byte that isn't
+/// part of a well-formed UTF-8 character are `\x` and two lower-case hex
+/// digits; a character from U+0080 to U+009F is `\u` and four; every other
+/// character, non-ASCII included, stands for itself. So the bytes `caf` `e9`
+/// are `"caf\xe9"` and `café` is `"café"`. Go decodes each byte of a malformed
+/// sequence on its own, as Rust's UTF-8 chunks split them, so the escapes
+/// match byte for byte.
+fn prototext_quote(bytes: &[u8]) -> String {
+    let mut quoted = String::with_capacity(bytes.len() + 2);
+    quoted.push('"');
+    for chunk in bytes.utf8_chunks() {
+        for character in chunk.valid().chars() {
+            match character {
+                '"' => quoted.push_str("\\\""),
+                '\\' => quoted.push_str("\\\\"),
+                '\n' => quoted.push_str("\\n"),
+                '\r' => quoted.push_str("\\r"),
+                '\t' => quoted.push_str("\\t"),
+                '\0'..='\u{1f}' | '\u{7f}' => {
+                    quoted.push_str(&format!("\\x{:02x}", u32::from(character)));
+                }
+                '\u{80}'..='\u{9f}' => {
+                    quoted.push_str(&format!("\\u{:04x}", u32::from(character)));
+                }
+                character => quoted.push(character),
+            }
+        }
+        for byte in chunk.invalid() {
+            quoted.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// Go's `%v` of a value `json.Unmarshal` decoded into an `any`: `<nil>`, a

@@ -200,6 +200,15 @@ that operation handlers receive the same inputs they would under Temporal v1.31.
    `400` with `invalid input`.
 8. IF the converted payload exceeds 2 MiB, THEN THE Nexus_HTTP_Handler SHALL return `400` with
    `input exceeds size limit`.
+9. THE Nexus_HTTP_Handler SHALL read the input's content type as Go's `mime.ParseMediaType` reads
+   it, using the runtime's reader (`.kiro/specs/runtime-nexus-http-client/requirements.md`,
+   Requirement 6.3): a quoted parameter is read whole, so
+   `application/json; format=protobuf; message-type="a;b"` is a `json/protobuf` payload of message
+   type `a;b`, and a content type it can't read, such as one with an unclosed quote, holds the body
+   as `unknown/nexus-content` with the content type in its `type` metadata, as v1.32.0 does
+   (`common/nexus/payload_serializer.go:52-55 @ v1.32.0`). A request header value that isn't UTF-8
+   is dropped before the payload is built, where v1.32.0 keeps its bytes as metadata
+   (`:31-40, 92-97`).
 9. IF a `Nexus-Link` value is invalid, THEN THE Nexus_HTTP_Handler SHALL return `400` with
    `invalid "nexus-link" header`.
 10. IF `Request-Timeout` is invalid, THEN THE Nexus_HTTP_Handler SHALL return `400` with

@@ -28,7 +28,10 @@
 //! [`CallbackResponse`] status onto the wire.
 
 use tokeira_kernel::{NexusCompletionOutcome, NexusResolution};
-use tokeira_runtime::{NexusCompletionFailureBody, NexusCompletionToken, body_to_payloads};
+use tokeira_runtime::{
+    NexusCompletionFailureBody, NexusCompletionToken, NexusContentHeaders, body_to_payloads,
+    parse_media_type,
+};
 
 use crate::workflow_service::WorkflowRuntimeApi;
 
@@ -76,16 +79,17 @@ impl CallbackResponse {
 
 /// Handle an inbound Nexus completion `POST`, resolving the originator's pending operation.
 ///
-/// `callback_token_header` / `operation_token_header` / `operation_state_header` /
-/// `content_type_header` are the extracted values of `Temporal-Callback-Token`,
-/// `Nexus-Operation-Token`, `nexus-operation-state`, and `Content-Type`; `body` is the
-/// raw request body. See the module docs for the status taxonomy.
+/// `callback_token_header` / `operation_token_header` / `operation_state_header`
+/// are the extracted values of `Temporal-Callback-Token`, `Nexus-Operation-Token` and
+/// `nexus-operation-state`; `content_headers` are the request's `Content-*` headers,
+/// which a succeeded completion's result is read from; `body` is the raw request body.
+/// See the module docs for the status taxonomy.
 pub async fn handle_nexus_callback(
     runtime: &dyn WorkflowRuntimeApi,
     callback_token_header: Option<&str>,
     operation_token_header: Option<&str>,
     operation_state_header: Option<&str>,
-    content_type_header: Option<&str>,
+    content_headers: &NexusContentHeaders,
     body: &[u8],
 ) -> CallbackResponse {
     // Decode and version-check the callback token. A missing, malformed, or
@@ -120,7 +124,7 @@ pub async fn handle_nexus_callback(
 
     let outcome = match state {
         "succeeded" => NexusCompletionOutcome::Succeeded {
-            result: body_to_payloads(body, content_type_header),
+            result: body_to_payloads(body, content_headers),
             // Nexus-Link parsing is deferred to `nexus-multi-cluster` (design "Out of
             // Scope"); a single-cluster loopback carries no inbound links.
             links: Vec::new(),
@@ -130,7 +134,7 @@ pub async fn handle_nexus_callback(
             // (completion.go:257-268). We validate identically; `canceled` discards the
             // decoded failure (`NexusResolution::Canceled` carries none) but a malformed
             // body is still a bad request, matching the server's strictness.
-            if !content_type_is_json(content_type_header) {
+            if !content_type_is_json(content_headers) {
                 return CallbackResponse::bad_request(format!(
                     "{state} completion requires Content-Type: application/json"
                 ));
@@ -198,12 +202,14 @@ pub async fn handle_nexus_callback(
     }
 }
 
-/// Whether a `Content-Type` value's media type is `application/json`, ignoring parameters
-/// (e.g. `application/json; charset=utf-8`) and ASCII case — mirrors v1.31.0's
-/// `isMediaTypeJSON` (`common/nexus/nexusrpc/completion.go`).
-fn content_type_is_json(content_type: Option<&str>) -> bool {
-    content_type
-        .and_then(|value| value.split(';').next())
-        .map(str::trim)
-        .is_some_and(|media_type| media_type.eq_ignore_ascii_case("application/json"))
+/// Whether the `Content-Type` value's media type is `application/json`, read as
+/// `mime.ParseMediaType` reads it, so parameters such as `charset=utf-8` and
+/// case don't matter and an unreadable value isn't JSON (`isMediaTypeJSON`,
+/// `common/nexus/nexusrpc/api.go:45-51 @ v1.32.0`).
+fn content_type_is_json(content_headers: &NexusContentHeaders) -> bool {
+    content_headers
+        .get("type")
+        .and_then(|value| std::str::from_utf8(value).ok())
+        .and_then(parse_media_type)
+        .is_some_and(|(media_type, _)| media_type == "application/json")
 }

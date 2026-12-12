@@ -1,0 +1,5 @@
+kind: fixed
+body: Search attribute payloads accept enum type names, and invalid-value errors quote payload fields as Temporal does.
+time: 2026-12-12T14:34:24+00:00
+custom:
+    Slice: fd6e1afa-95d5-4f76-aca3-84117c6636b1

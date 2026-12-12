@@ -254,6 +254,49 @@ fn a_value_with_another_encoding_is_refused() {
     );
 }
 
+// A value that doesn't decode is printed as the payload's protobuf text, each
+// string and bytes field quoted as protobuf-go's text encoder quotes it: a
+// byte that isn't UTF-8 as `\x`, a C1 control character as `\u`, and other
+// non-ASCII text as it is.
+#[test]
+fn an_undecodable_value_is_printed_as_protobuf_text() {
+    let mut value = json("{");
+    value.metadata.insert(
+        "k".to_owned(),
+        b"caf\xe9 \xc2\x85\x07\x00\xc3\xa9\"\\'\xc2\xa0\x7f\n".to_vec(),
+    );
+    assert_eq!(
+        check_one(SearchAttrType::Int, value),
+        Err(
+            "invalid value for search attribute Custom of type Int: value from \
+             <metadata:{key:\"encoding\" value:\"json/plain\"} \
+             metadata:{key:\"k\" value:\"caf\\xe9 \\u0085\\x07\\x00é\\\"\\\\'\u{a0}\\x7f\\n\"} \
+             data:\"{\">"
+                .to_owned()
+        )
+    );
+}
+
+// An enum type name is a scalar type too, so a list of one value is that value.
+#[test]
+fn an_enum_type_name_types_an_unregistered_value() {
+    let mut value = json("[\"a\"]");
+    value
+        .metadata
+        .insert("type".to_owned(), b"INDEXED_VALUE_TYPE_KEYWORD".to_vec());
+    let stored = to_stored(
+        &attributes(&[("Custom", value)]),
+        &SearchAttributeLookup::Unavailable,
+    );
+    assert_eq!(
+        stored.map(|stored| stored.0),
+        Ok(BTreeMap::from([(
+            "Custom".to_owned(),
+            SearchAttrValue::Keyword("a".to_owned())
+        )]))
+    );
+}
+
 #[test]
 fn faults_are_reported_in_order() {
     let limit = 100;

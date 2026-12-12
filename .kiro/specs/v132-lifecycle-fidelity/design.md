@@ -746,6 +746,18 @@ arguments, origin `REAPPLY`, an empty completed identity.
 
 **Validates: Requirements 20.8**
 
+### Property 26: Start deduplication follows the recorded entry
+
+*For any* run with any set of recorded request ids, signals' among them, and any
+start request id, a start whose id has an entry other than a signal's is answered
+`started = true` when that entry is the start event's and `started = false`
+otherwise, including for the id that started the run once an update has replaced
+its entry; an id whose only entry is a signal's, or none, is a retry of the start
+when it is the id that started the run, and is otherwise left to the policies.
+Signal-with-start recognises only the run it is itself creating.
+
+**Validates: Requirements 21.1, 21.2**
+
 ## Error Handling
 
 | Condition | Internal error | External status / message |

@@ -879,6 +879,57 @@ fn a_child_or_continue_as_new_on_a_reserved_per_namespace_queue_fails_the_task()
     }
 }
 
+// An activity scheduled on a queue reserved for a per-namespace system worker
+// fails the task with `BAD_SCHEDULE_ACTIVITY_ATTRIBUTES` and the refusal alone,
+// ahead of the duplicate id and of a timeout the edge found invalid, unless the
+// run's own queue is reserved (chasm/lib/activity/validator.go:54-67;
+// service/history/api/command_attr_validator.go:117-127 @ v1.32.0;
+// TestActivityAPIBatchSecurityTestSuite/TestScheduleActivityOnPerNSTQ_Blocked).
+#[test]
+fn an_activity_on_a_reserved_per_namespace_queue_fails_the_task() {
+    let on = |queue: &str| {
+        let mut command = schedule_activity(1);
+        if let WorkflowCommand::ScheduleActivity { task_queue, .. } = &mut command {
+            *task_queue = TaskQueueName(queue.into());
+        }
+        command
+    };
+    let refused = |queue: &str| Reject::InvalidCommandAttributes {
+        cause: WorkflowTaskFailedCause::BadScheduleActivityAttributes,
+        message: Some(format!(
+            "cannot use internal per-namespace task queue:{queue} (in parent component task \
+             queue: queue)"
+        )),
+    };
+    let state = started(open_state());
+    for queue in [
+        "temporal-sys-per-ns-tq",
+        "temporal-sys-worker-controller-per-ns-tq",
+    ] {
+        assert_eq!(
+            apply(&state, vec![on(queue)], Vec::new()).unwrap_err(),
+            refused(queue),
+            "{queue}"
+        );
+        let invalid_duration = WorkflowCommand::InvalidDuration {
+            cause: WorkflowTaskFailedCause::BadScheduleActivityAttributes,
+            message: "invalid ScheduleToCloseTimeout".into(),
+            workflow_type: String::new(),
+            task_queue: queue.into(),
+        };
+        assert_eq!(
+            apply(&state, vec![invalid_duration], Vec::new()).unwrap_err(),
+            refused(queue),
+            "{queue}"
+        );
+    }
+    let mut own = open_state();
+    own.task_queue = TaskQueueName("temporal-sys-per-ns-own".into());
+    let own = started(own);
+    assert!(apply(&own, vec![on("temporal-sys-per-ns-tq")], Vec::new()).is_ok());
+    assert!(apply(&state, vec![on("temporal-sys-per-ns")], Vec::new()).is_ok());
+}
+
 // A run whose own queue is reserved may continue, and start a child, on a
 // reserved queue: the one it inherits when the command names none, or another
 // reserved name (common/primitives/task_queues.go:57-72 @ v1.32.0).

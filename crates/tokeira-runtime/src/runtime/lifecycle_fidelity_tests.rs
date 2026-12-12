@@ -778,11 +778,15 @@ async fn a_start_is_deduplicated_against_an_attached_request_id() {
 }
 
 proptest! {
+    // Feature: v132-lifecycle-fidelity, Property 26: start deduplication follows the recorded entry
     // A start's request ID is looked up among every ID the run records except
-    // its signals': the ID that authored the start event makes the call a
-    // retry of the start, and any other recorded ID answers it as not started
-    // (startworkflow/api.go:338-359 @ v1.32.0). Signal-with-start recognises
-    // only the run it is itself creating, by that run's start request ID.
+    // its signals': an entry of the start event's type makes the call a retry
+    // of the start, and any other entry answers it as not started, even for the
+    // ID that started the run once an update has reused it and replaced its
+    // entry (startworkflow/api.go:338-359; mutable_state_impl.go:2584-2601
+    // @ v1.32.0). A signal's entry stands aside for the start event's ID.
+    // Signal-with-start recognises only the run it is itself creating, by that
+    // run's start request ID.
     #[test]
     fn start_deduplication_reads_every_recorded_request_id(
         recorded in proptest::collection::btree_map(
@@ -801,24 +805,23 @@ proptest! {
             .unwrap()
             .next_state;
         for (id, event_type) in &recorded {
-            if *id != start_id {
-                state.request_id_infos.insert(
-                    id.clone(),
-                    tokeira_kernel::RequestIdInfo { event_id: 5, event_type: *event_type, buffered: false },
-                );
-            }
+            state.request_id_infos.insert(
+                id.clone(),
+                tokeira_kernel::RequestIdInfo { event_id: 5, event_type: *event_type, buffered: false },
+            );
         }
         let dedupe_run = match dedupe {
             0 => None,
             1 => Some(state.run_key),
             _ => Some(RunKey::new()),
         };
+        let entry = recorded.get(&probe).filter(|event_type| **event_type != 26);
         let expected = if probe.is_empty() || dedupe == 2 {
             None
+        } else if dedupe == 0 && entry.is_some() {
+            Some(false)
         } else if probe == start_id {
             Some(true)
-        } else if dedupe == 0 && recorded.get(&probe).is_some_and(|event_type| *event_type != 26) {
-            Some(false)
         } else {
             None
         };

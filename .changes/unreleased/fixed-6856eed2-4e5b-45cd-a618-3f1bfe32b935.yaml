@@ -1,0 +1,5 @@
+kind: fixed
+body: A workflow task that schedules an activity on a reserved per-namespace task queue now fails, and so do such activity options updates and standalone starts.
+time: 2026-12-12T00:00:00+00:00
+custom:
+    Slice: 6856eed2-4e5b-45cd-a618-3f1bfe32b935

@@ -17,6 +17,7 @@ use tonic::{
 
 use tokeira_storage::NamespaceState;
 
+use super::resource_exhausted::{CAUSE_HEADER, SCOPE_HEADER};
 use crate::errors::{EdgeError, namespace_invalid_state_message};
 
 impl From<EdgeError> for Status {
@@ -276,26 +277,6 @@ pub(crate) fn namespace_already_exists_status(message: String) -> Status {
     )
 }
 
-/// Build the typed `WorkflowExecutionAlreadyStarted` gRPC status.
-///
-/// v1.31.0 returns an id-conflict (`WORKFLOW_ID_CONFLICT_POLICY_FAIL` / a non-reusable
-/// id-reuse policy) as code `AlreadyExists` carrying a `WorkflowExecutionAlreadyStartedFailure`
-/// detail (`go.temporal.io/api serviceerror/workflow_execution_already_started.go`). The
-/// client reconstructs the typed `serviceerror.WorkflowExecutionAlreadyStarted` by reading the
-/// `google.rpc.Status` from the `grpc-status-details-bin` trailer and matching code ==
-/// AlreadyExists AND the first detail's type (`serviceerror/convert.go`). That typed error is
-/// what lets a Nexus `WorkflowRunOperation` handler surface a `WorkflowExecutionAlreadyStarted`
-/// application error to the caller (`TestNexusAsyncOperationWithMultipleCallers`); a bare
-/// `AlreadyExists` would reconstruct as a generic error and lose the type. See
-/// [`activity_already_started_status`] for the hand-encoded `Status`/`Any` wrapper rationale.
-///
-/// `start_request_id` is left empty: the `WorkflowAlreadyStarted` edge error does not carry
-/// it, and SDK type reconstruction keys on the detail's *type*, not its fields.
-/// Build v1.31.0's `consts.ErrWorkflowClosing` gRPC status: code
-/// RESOURCE_EXHAUSTED carrying a `ResourceExhaustedFailure` detail with cause
-/// BUSY_WORKFLOW and scope NAMESPACE (consts/const.go:62-67 @ v1.31.0). The Go
-/// SDK reconstructs `serviceerror.ResourceExhausted` — including the Cause the
-/// corpus asserts — from the `google.rpc.Status` detail in the trailer.
 /// Build v1.31.0's `serviceerror.WorkflowNotReady` status: FAILED_PRECONDITION
 /// with an empty `WorkflowNotReadyFailure` detail so the SDK reconstructs the
 /// typed error (`serviceerror/workflow_not_ready.go` @ go.temporal.io/api v1.62).
@@ -351,6 +332,11 @@ fn query_failed_status(message: String, failure: Option<tokeira_types::Payload>)
     )
 }
 
+/// Build v1.31.0's `consts.ErrWorkflowClosing` gRPC status: code
+/// RESOURCE_EXHAUSTED carrying a `ResourceExhaustedFailure` detail with cause
+/// BUSY_WORKFLOW and scope NAMESPACE (consts/const.go:62-67 @ v1.31.0). The Go
+/// SDK reconstructs `serviceerror.ResourceExhausted` — including the Cause the
+/// corpus asserts — from the `google.rpc.Status` detail in the trailer.
 fn workflow_closing_status() -> Status {
     busy_workflow_resource_exhausted_status(
         "workflow operation can not be applied because workflow is closing".to_owned(),
@@ -395,14 +381,36 @@ fn resource_exhausted_status(
         message: message.clone(),
         details: vec![detail],
     };
+    // v1.32.0 names the cause and scope in response headers too; the server's
+    // `ResourceExhaustedHeadersLayer` sends these two entries as headers ahead of the
+    // status (`common/rpc/interceptor/frontend_service_error.go:45-49 @ v1.32.0`).
+    let mut metadata = MetadataMap::new();
+    for (key, value) in [
+        (CAUSE_HEADER, cause.as_str_name()),
+        (SCOPE_HEADER, scope.as_str_name()),
+    ] {
+        metadata.insert(key, MetadataValue::from_static(value));
+    }
     Status::with_details_and_metadata(
         Code::ResourceExhausted,
         message,
         rpc_status.encode_to_vec().into(),
-        MetadataMap::new(),
+        metadata,
     )
 }
 
+/// Build the typed `WorkflowExecutionAlreadyStarted` gRPC status.
+///
+/// v1.31.0 returns an id-conflict (`WORKFLOW_ID_CONFLICT_POLICY_FAIL` / a non-reusable
+/// id-reuse policy) as code `AlreadyExists` carrying a `WorkflowExecutionAlreadyStartedFailure`
+/// detail (`go.temporal.io/api serviceerror/workflow_execution_already_started.go`). The
+/// client reconstructs the typed `serviceerror.WorkflowExecutionAlreadyStarted` by reading the
+/// `google.rpc.Status` from the `grpc-status-details-bin` trailer and matching code ==
+/// AlreadyExists AND the first detail's type (`serviceerror/convert.go`). That typed error is
+/// what lets a Nexus `WorkflowRunOperation` handler surface a `WorkflowExecutionAlreadyStarted`
+/// application error to the caller (`TestNexusAsyncOperationWithMultipleCallers`); a bare
+/// `AlreadyExists` would reconstruct as a generic error and lose the type. See
+/// [`activity_already_started_status`] for the hand-encoded `Status`/`Any` wrapper rationale.
 pub(crate) fn workflow_already_started_status(
     message: String,
     run_id: String,
@@ -829,6 +837,16 @@ mod tests {
             ResourceExhaustedCause::ConcurrentLimit as i32
         );
         assert_eq!(failure.scope, ResourceExhaustedScope::Namespace as i32);
+        // The same cause and scope by name, for the response headers
+        // (`common/rpc/interceptor/frontend_service_error.go:45-49 @ v1.32.0`).
+        assert_eq!(
+            status.metadata().get(CAUSE_HEADER).unwrap(),
+            "RESOURCE_EXHAUSTED_CAUSE_CONCURRENT_LIMIT"
+        );
+        assert_eq!(
+            status.metadata().get(SCOPE_HEADER).unwrap(),
+            "RESOURCE_EXHAUSTED_SCOPE_NAMESPACE"
+        );
     }
 
     #[test]

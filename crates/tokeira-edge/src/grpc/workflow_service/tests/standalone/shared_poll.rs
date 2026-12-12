@@ -323,6 +323,7 @@ impl WorkflowRuntimeApi for SharedPollRuntime {
         _worker_identity: tokeira_types::WorkerIdentity,
         timeout: std::time::Duration,
         _caller_deadline: Option<tokio::time::Instant>,
+        _rewait: &'a (dyn Fn() -> std::time::Duration + Send + Sync),
         wake: Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
     ) -> Result<Option<tokeira_runtime::StartedActivityTask>> {
         self.poll_with_wake(timeout, wake).await

@@ -1355,10 +1355,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         // Answer empty at once when the caller's deadline leaves no more than the tail
         // room, after admission (service/frontend/workflow_handler.go:1313-1315
         // @ v1.31.0). With standalone activities on, standalone availability and
-        // workflow offers share this deadline, so the poll's jitter is drawn once,
+        // workflow offers share this deadline, so the poll's first jitter is drawn
         // here (`pollTask`, `service/matching/matching_engine.go:3036-3050 @ v1.32.0`).
         // With them off, this deadline decides only the answer below, and the
-        // workflow-activity poll draws again for its own wait.
+        // workflow-activity poll draws again for its own wait. Either way, a task the
+        // poll is handed and then discards draws again for the wait that follows.
         let entered = tokio::time::Instant::now();
         let Some(poll_deadline) = crate::long_poll::task_poll_deadline(
             edge_req.caller_deadline,
@@ -3801,6 +3802,21 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             &req.request_id,
             &req.identity,
         )?;
+        // A standalone activity has no parent component, so a queue reserved
+        // for a per-namespace system worker is refused outright, ahead of the
+        // rest of the activity's validation and of its input
+        // (`ValidateAndNormalizeStandaloneActivity`,
+        // chasm/lib/activity/validator.go:28-40;
+        // common/primitives/task_queues.go:57-72 @ v1.32.0).
+        if bridge.is_enabled()
+            && let Some(task_queue) = req.task_queue.as_ref()
+            && tokeira_kernel::is_internal_per_ns_task_queue(&task_queue.name)
+        {
+            return Err(Status::invalid_argument(format!(
+                "cannot use internal per-namespace task queue:{}",
+                task_queue.name
+            )));
+        }
         // The input, then the search attributes, which close v1.31.0's
         // validator: un-aliased, then validated and sized
         // (`chasm/lib/activity/validator.go:248-271, 344-363 @ v1.31.0`;

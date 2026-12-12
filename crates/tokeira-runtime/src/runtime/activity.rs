@@ -411,8 +411,14 @@ where
         worker_identity: WorkerIdentity,
         timeout_after: tokio::time::Duration,
     ) -> Result<Option<StartedActivityTask>> {
-        self.poll_activity_task_within(queue, worker_identity, timeout_after, None)
-            .await
+        self.poll_activity_task_within(
+            queue,
+            worker_identity,
+            timeout_after,
+            None,
+            &super::fixed_poll_wait(timeout_after),
+        )
+        .await
     }
 
     /// Long-poll for an activity task for up to `timeout_after`, then atomically
@@ -421,19 +427,24 @@ where
     /// The wait and the start have separate budgets, as in v1.31.0: the wait ends
     /// at `timeout_after`, and a task matched before then gets
     /// `POLLED_TASK_START_BUDGET` to start, capped at `caller_deadline`. A start
-    /// that needs a fresh offer goes back to waiting only while the wait lasts.
+    /// that needs a fresh offer goes back to waiting for `rewait()`, which the
+    /// caller computes afresh each time, as v1.32.0's matching computes each
+    /// `pollTask`'s wait and jitter anew
+    /// (`service/matching/matching_engine.go:3036-3050 @ v1.32.0`).
     pub async fn poll_activity_task_within(
         &self,
         queue: QueueKey,
         worker_identity: WorkerIdentity,
         timeout_after: tokio::time::Duration,
         caller_deadline: Option<tokio::time::Instant>,
+        rewait: &(dyn Fn() -> tokio::time::Duration + Send + Sync),
     ) -> Result<Option<StartedActivityTask>> {
         self.poll_activity_task_until_woken(
             queue,
             worker_identity,
             timeout_after,
             caller_deadline,
+            rewait,
             std::future::pending(),
         )
         .await
@@ -449,10 +460,11 @@ where
         worker_identity: WorkerIdentity,
         timeout_after: tokio::time::Duration,
         caller_deadline: Option<tokio::time::Instant>,
+        rewait: &(dyn Fn() -> tokio::time::Duration + Send + Sync),
         wake: impl std::future::Future<Output = ()> + Send,
     ) -> Result<Option<StartedActivityTask>> {
         tokio::pin!(wake);
-        let deadline = tokio::time::Instant::now() + timeout_after;
+        let mut deadline = tokio::time::Instant::now() + timeout_after;
         loop {
             let now = tokio::time::Instant::now();
             if now >= deadline {
@@ -515,8 +527,13 @@ where
             // Keep the offer lease through every ambiguous attempt. A replacement
             // poll must use a different request identity, never recover this one.
             drop(offer);
-            if let Some(task) = outcome.and_then(ActivityStartOutcome::into_task) {
-                return Ok(Some(task));
+            match outcome.map(ActivityStartOutcome::into_task) {
+                Some(Some(task)) => return Ok(Some(task)),
+                // The owner discarded the task, so the poll waits afresh.
+                Some(None) => deadline = tokio::time::Instant::now() + rewait(),
+                // Every owner attempt was ambiguous: the poll goes on within the
+                // wait it already had.
+                None => {}
             }
         }
     }

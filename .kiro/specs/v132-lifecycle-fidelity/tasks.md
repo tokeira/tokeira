@@ -151,6 +151,40 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       `a_requestless_acceptance_meets_the_total_limit_before_not_found` pins the
       answer at the limit and one under it.
     - _Requirements: 20.11_
+  - [x] 1.28 Reserved per-namespace queues are refused on the activity surfaces
+    - The kernel fails a workflow task that schedules an activity on a reserved
+      queue, ahead of its other attribute checks and the duplicate id, and refuses
+      an options update that leaves an activity on one; the edge refuses a
+      standalone activity start on one.
+    - DONE. `an_activity_on_a_reserved_per_namespace_queue_fails_the_task`,
+      `update_activity_options_refuses_a_reserved_queue` and
+      `a_standalone_activity_on_a_reserved_queue_is_refused` pin the texts, the
+      order and the parent exemption.
+    - _Requirements: 22.1, 22.2, 22.3, 22.4_
+  - [x] 1.29 A response without an outcome fails the workflow task
+    - The edge passes a response with no outcome to the run, which fails the
+      workflow task after the update's state and meta checks.
+    - DONE. `a_response_without_an_outcome_fails_the_task_after_its_meta` pins the
+      text and the order; the update-request property decodes the response.
+    - _Requirements: 20.12_
+  - [x] 1.30 Start deduplication follows the recorded entry's event type
+    - DONE. `start_deduplication_reads_every_recorded_request_id` (Property 26)
+      covers an update that replaced the start's entry and a signal that did.
+    - _Requirements: 21.1, 21.2_
+  - [x] 1.31 Resource-exhausted cause and scope headers
+    - A resource-exhausted status carries the cause and scope names, and a server
+      layer sends them as response headers ahead of the status.
+    - DONE. `concurrent_limit_status_carries_its_cause_and_scope`,
+      `cause_and_scope_are_headers_and_the_status_is_in_the_trailers` and
+      `other_answers_and_calls_are_left_alone` pin the names, the frames and the
+      answers left alone.
+    - _Requirements: 23.1, 23.2, 23.3_
+  - [x] 1.32 A task poll waits afresh after a discarded task
+    - The runtime's workflow and activity poll loops ask the edge for a new wait
+      after a stale task; the edge draws a new cut and bounds it by the caller's
+      deadline.
+    - DONE. `a_poll_waits_afresh_after_a_discarded_task` pins the wait.
+    - _Requirements: 24.1_
 
 - [x] 2. Phase B — workflow pause gate and validation order
   - [x] 2.1 Gate and validation order
@@ -300,8 +334,10 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
 - Slices: Phase A = tasks 1.x; Phase B = 2.x; Phase C = 3.x plus 5.3; Phase D+E =
   4.x plus 5.1, 5.2, 5.4, 5.5. The kernel changes only for the continue-as-new
   backoff (the envelope in Phase A, task 1.4, and the pure lifetime function a Phase B
-  review correction adds beside it) and for the update callback check that a Phase B
-  review correction places after the update limits.
+  review correction adds beside it), for the update callback check that a Phase B
+  review correction places after the update limits, and for two refusals in existing
+  validation: a reserved queue on an activity's schedule or options update, and an
+  update response without an outcome (tasks 1.28 and 1.29).
 - Task 3.7 does not depend on Phase B: the schedule pause-interaction suites, the
   only ones that needed the pause override, are outside this campaign
   (Requirement 11).

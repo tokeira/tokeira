@@ -2077,7 +2077,9 @@ where
 /// 5717-5721, 5897-5917 @ v1.32.0`). A signal's request ID is not among them:
 /// Tokeira keeps signal IDs in the same map for Describe, so entries of the
 /// signaled event type are passed over. A signal that reused an attached ID
-/// has replaced that entry, and the start is then not deduplicated.
+/// has replaced that entry, and the start is then not deduplicated. An update
+/// that reused the start's own ID has replaced the start's entry, so that ID
+/// then answers `Some(false)`, as v1.32.0's does.
 ///
 /// `dedupe_run` is signal-with-start's, and names the run that call is itself
 /// creating. v1.32.0's signal-with-start signals a running workflow and
@@ -2105,20 +2107,24 @@ pub(super) fn recorded_request(
     if request_id.is_empty() || dedupe_run.is_some_and(|expected| expected != state.run_key) {
         return None;
     }
-    if start_request_id == request_id {
-        return Some(true);
-    }
     if dedupe_run.is_some() {
-        return None;
+        return (start_request_id == request_id).then_some(true);
     }
-    state
+    // The entry's event type decides, as in v1.32.0, so an update that reused
+    // the start's ID, and so replaced its entry, answers `started = false`
+    // (`AttachRequestID`, mutable_state_impl.go:2584-2601;
+    // startworkflow/api.go:340-358 @ v1.32.0). A signal's entry is passed over,
+    // and the run's start event then stands in for an entry the signal replaced.
+    match state
         .request_id_infos
         .get(request_id)
-        .filter(|info| {
-            info.event_type != tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED
-                && info.event_type != tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_STARTED
-        })
-        .map(|_| false)
+        .filter(|info| info.event_type != tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED)
+    {
+        Some(info) => {
+            Some(info.event_type == tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_STARTED)
+        }
+        None => (start_request_id == request_id).then_some(true),
+    }
 }
 
 impl<R> TokeiraRuntime<R>

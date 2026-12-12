@@ -310,6 +310,7 @@ impl Engine {
             connection::apply_client_limits(Server::builder(), connection::FRONTEND_HTTP2_LIMITS)
                 // Outermost, so its deadline is never later than tonic's own.
                 .layer(tokeira_edge::grpc::deadline::CallDeadlineLayer)
+                .layer(tokeira_edge::grpc::resource_exhausted::ResourceExhaustedHeadersLayer)
                 .layer(ResetOnStopLayer { stop: reset })
                 .add_routes(routes)
                 .add_service(reflection_v1)

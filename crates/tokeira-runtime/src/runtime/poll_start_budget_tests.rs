@@ -67,7 +67,13 @@ async fn activity_matched_as_the_wait_ends_still_starts() {
     let (repo, runtime, queue) = scheduled_activity().await;
     repo.slow(Point::Load, SLOW_START);
     let polled = runtime
-        .poll_activity_task_within(queue, WorkerIdentity("worker".into()), WAIT, None)
+        .poll_activity_task_within(
+            queue,
+            WorkerIdentity("worker".into()),
+            WAIT,
+            None,
+            &super::fixed_poll_wait(WAIT),
+        )
         .await;
     let task = polled
         .expect("the start has its own budget past the wait")
@@ -86,6 +92,7 @@ async fn activity_start_never_runs_past_the_caller_deadline() {
             WorkerIdentity("worker".into()),
             WAIT,
             Some(caller_deadline),
+            &super::fixed_poll_wait(WAIT),
         )
         .await;
     assert!(
@@ -107,6 +114,7 @@ async fn workflow_task_matched_as_the_wait_ends_still_starts() {
             WorkerIdentity("worker".into()),
             WAIT,
             None,
+            &super::fixed_poll_wait(WAIT),
         )
         .await;
     let Some(WorkflowActivation::WorkflowTask(task)) =
@@ -130,6 +138,7 @@ async fn workflow_task_start_never_runs_past_the_caller_deadline() {
             WorkerIdentity("worker".into()),
             WAIT,
             Some(caller_deadline),
+            &super::fixed_poll_wait(WAIT),
         )
         .await;
     assert!(
@@ -145,11 +154,13 @@ async fn activity_empty_offer_wait_can_be_woken_without_a_claim() {
     queue.task_kind = TaskKind::Activity;
     let wake = tokio::sync::Notify::new();
     let entered = tokio::time::Instant::now();
+    let rewait = super::fixed_poll_wait(WAIT);
     let poll = runtime.poll_activity_task_until_woken(
         queue.clone(),
         WorkerIdentity("worker".into()),
         WAIT,
         None,
+        &rewait,
         wake.notified(),
     );
     tokio::pin!(poll);
@@ -178,11 +189,13 @@ async fn activity_wake_during_start_keeps_the_acquired_offer() {
     let (repo, runtime, queue) = scheduled_activity().await;
     let (entered, release) = repo.pause(Point::Load);
     let wake = tokio::sync::Notify::new();
+    let rewait = super::fixed_poll_wait(WAIT);
     let poll = runtime.poll_activity_task_until_woken(
         queue.clone(),
         WorkerIdentity("worker".into()),
         WAIT,
         None,
+        &rewait,
         wake.notified(),
     );
     let arrival = async {

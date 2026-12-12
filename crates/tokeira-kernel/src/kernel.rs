@@ -1455,6 +1455,7 @@ impl BasicKernel {
         builder.request_dedupe_ops.push(RequestDedupeOp {
             request_id: req.request.request_id.clone(),
         });
+        let run_task_queue = builder.state.task_queue.clone();
 
         for activity_id in activity_ids {
             let activity = builder
@@ -1500,6 +1501,20 @@ impl BasicKernel {
                     .apply_to(&mut activity.retry_policy)
                     .map_err(|reason| Reject::InvalidActivityOptions(reason.to_string()))?;
                 req.priority.apply_to(&mut activity.priority);
+            }
+            // The merged options are validated as a schedule command's are, with
+            // the run's queue as the parent, so an update may not move an activity
+            // onto a reserved queue that its schedule could not have named
+            // (`adjustActivityOptions`,
+            // service/history/api/updateactivityoptions/api.go:215, 223-241 @
+            // v1.32.0). A refusal leaves the run unchanged, as the transition is
+            // abandoned whole.
+            if is_internal_per_ns_task_queue(&activity.task_queue.0)
+                && !is_internal_per_ns_task_queue(&run_task_queue.0)
+            {
+                return Err(Reject::InvalidActivityOptions(
+                    internal_per_ns_task_queue_refusal(&activity.task_queue.0, &run_task_queue.0),
+                ));
             }
             activity.stamp += 1;
             if activity.started_at.is_none()
@@ -5774,6 +5789,11 @@ fn apply_workflow_command(
             heartbeat_timeout,
             priority,
         } => {
+            // Attribute validation, the queue first, comes before the duplicate-id
+            // check, which `1.32.0` makes only when it adds the scheduled event
+            // (`ValidateActivityScheduleAttributes`,
+            // service/history/api/command_attr_validator.go:117-127 @ v1.32.0).
+            reject_reserved_activity_task_queue(&builder.state, &task_queue.0)?;
             if builder.state.activities.contains_key(&activity_id) {
                 return Err(Reject::DuplicateActivityId(activity_id));
             }
@@ -5984,6 +6004,13 @@ fn apply_workflow_command(
             workflow_type,
             task_queue,
         } => {
+            // The task queue comes first in `1.32.0`'s activity validation, ahead
+            // of the retry policy and the timeouts this command reports
+            // (`ValidateAndNormalizeEmbeddedActivity`,
+            // chasm/lib/activity/validator.go:54-79 @ v1.32.0).
+            if cause == WorkflowTaskFailedCause::BadScheduleActivityAttributes {
+                reject_reserved_activity_task_queue(&builder.state, &task_queue)?;
+            }
             if cause == WorkflowTaskFailedCause::BadContinueAsNewAttributes {
                 let workflow_type = if workflow_type.is_empty() {
                     &builder.state.workflow_type.0
@@ -7186,6 +7213,25 @@ fn apply_workflow_command(
                         },
                     );
                 }
+                UpdateProtocolBody::ResponseWithoutOutcome {
+                    update_id,
+                    meta_update_id,
+                } => {
+                    // `validateResponseMsg` checks the outcome last, after the
+                    // update's state and its meta, and fails the workflow task
+                    // the same way (update/validation.go:80-88;
+                    // update/update.go:771-784 @ v1.32.0).
+                    check_update_response(
+                        builder,
+                        &update_id,
+                        meta_update_id.as_deref(),
+                        limits.total_updates,
+                    )?;
+                    return Err(Reject::BadUpdateMessage {
+                        message: "invalid *update.Response: outcome is not set".to_owned(),
+                        not_found: false,
+                    });
+                }
                 UpdateProtocolBody::Completed {
                     update_id,
                     result,
@@ -7193,58 +7239,12 @@ fn apply_workflow_command(
                     identity,
                     meta_update_id,
                 } => {
-                    if !builder.state.pending_updates.contains_key(&update_id) {
-                        // v1.31.0 splits the not-accepted cases: an update the
-                        // task DELIVERED but the worker never accepted is in
-                        // state Sent — `checkStateSet` renders the
-                        // invalid-state-transition error (update/update.go:
-                        // 611-615,648-656; corpus "complete-without-accept");
-                        // an id the server never admitted is not in the
-                        // registry and a Response is NOT a resurrect source
-                        // (`TryResurrect` handles only Acceptance/Rejection,
-                        // update/registry.go:254-262) → NotFound
-                        // (workflow_task_completed_handler.go:381 @ v1.31.0).
-                        if builder.state.admitted_updates.contains(&update_id) {
-                            return Err(Reject::BadUpdateMessage {
-                                message: format!(
-                                    "invalid state transition attempted for Update {update_id}: \
-                                     received *update.Response message while in state Sent"
-                                ),
-                                not_found: false,
-                            });
-                        }
-                        if builder.state.completed_updates.contains(&update_id) {
-                            return Err(completed_update_message(builder, &update_id, "Response"));
-                        }
-                        // `TryResurrect` still makes its total check before it
-                        // finds no request in a Response (criterion 2.13).
-                        builder.check_resurrection(limits.total_updates)?;
-                        return Err(update_not_found(&update_id));
-                    }
-                    // The response must name the update it completes. v1.32.0
-                    // validates the message once the update's state allows a
-                    // response: `meta` must be present, its `update_id` set,
-                    // and that id the update's own; a failed check fails the
-                    // workflow task with `BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE`
-                    // and the texts below, where `%T` of `*updatepb.Response`
-                    // prints `*update.Response` and the last check names the
-                    // update's id (`validateResponseMsg`,
-                    // update/validation.go:9-32, 80-88; update/update.go:775-784;
-                    // workflow_task_completed_handler.go:425-428 @ v1.32.0).
-                    let invalid_response = |problem: String| Reject::BadUpdateMessage {
-                        message: format!("invalid *update.Response: {problem}"),
-                        not_found: false,
-                    };
-                    match meta_update_id.as_deref() {
-                        None => return Err(invalid_response("meta is not set".to_string())),
-                        Some("") => {
-                            return Err(invalid_response("meta.update_id is not set".to_string()));
-                        }
-                        Some(named) if named != update_id => {
-                            return Err(invalid_response(format!("meta.update_id != {update_id}")));
-                        }
-                        Some(_) => {}
-                    }
+                    check_update_response(
+                        builder,
+                        &update_id,
+                        meta_update_id.as_deref(),
+                        limits.total_updates,
+                    )?;
                     let (accepted_event_id, update_name) = builder
                         .state
                         .pending_updates
@@ -7358,6 +7358,67 @@ fn attach_update_request_id(
             buffered: false,
         },
     );
+}
+
+/// The checks `1.32.0` makes on a worker's update response before it reads the
+/// outcome: the update's state must allow a response, then the response's meta
+/// must name the update. Each failure fails the workflow task.
+fn check_update_response(
+    builder: &TransitionBuilder,
+    update_id: &str,
+    meta_update_id: Option<&str>,
+    total_updates: usize,
+) -> Result<(), Reject> {
+    if !builder.state.pending_updates.contains_key(update_id) {
+        // v1.31.0 splits the not-accepted cases: an update the
+        // task DELIVERED but the worker never accepted is in
+        // state Sent — `checkStateSet` renders the
+        // invalid-state-transition error (update/update.go:
+        // 611-615,648-656; corpus "complete-without-accept");
+        // an id the server never admitted is not in the
+        // registry and a Response is NOT a resurrect source
+        // (`TryResurrect` handles only Acceptance/Rejection,
+        // update/registry.go:254-262) → NotFound
+        // (workflow_task_completed_handler.go:381 @ v1.31.0).
+        if builder.state.admitted_updates.contains(update_id) {
+            return Err(Reject::BadUpdateMessage {
+                message: format!(
+                    "invalid state transition attempted for Update {update_id}: \
+                     received *update.Response message while in state Sent"
+                ),
+                not_found: false,
+            });
+        }
+        if builder.state.completed_updates.contains(update_id) {
+            return Err(completed_update_message(builder, update_id, "Response"));
+        }
+        // `TryResurrect` still makes its total check before it
+        // finds no request in a Response (criterion 2.13).
+        builder.check_resurrection(total_updates)?;
+        return Err(update_not_found(update_id));
+    }
+    // The response must name the update it completes. v1.32.0
+    // validates the message once the update's state allows a
+    // response: `meta` must be present, its `update_id` set,
+    // and that id the update's own; a failed check fails the
+    // workflow task with `BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE`
+    // and the texts below, where `%T` of `*updatepb.Response`
+    // prints `*update.Response` and the last check names the
+    // update's id (`validateResponseMsg`,
+    // update/validation.go:9-32, 80-88; update/update.go:775-784;
+    // workflow_task_completed_handler.go:425-428 @ v1.32.0).
+    let invalid_response = |problem: String| Reject::BadUpdateMessage {
+        message: format!("invalid *update.Response: {problem}"),
+        not_found: false,
+    };
+    match meta_update_id {
+        None => Err(invalid_response("meta is not set".to_string())),
+        Some("") => Err(invalid_response("meta.update_id is not set".to_string())),
+        Some(named) if named != update_id => {
+            Err(invalid_response(format!("meta.update_id != {update_id}")))
+        }
+        Some(_) => Ok(()),
+    }
 }
 
 /// The refusal of an update message that names an update the server cannot
@@ -7502,10 +7563,35 @@ fn internal_per_ns_task_queue_refusal(target: &str, parent: &str) -> String {
     )
 }
 
+/// Fail an activity schedule whose `task_queue` is reserved for a per-namespace
+/// system worker while the run's own queue is not, with
+/// `BAD_SCHEDULE_ACTIVITY_ATTRIBUTES` and `1.32.0`'s text, which here is the
+/// refusal alone (`ValidateAndNormalizeEmbeddedActivity` passes the run's queue
+/// as the parent, chasm/lib/activity/validator.go:54-67;
+/// `CheckInternalPerNsTaskQueueAllowed`, common/primitives/task_queues.go:57-72
+/// @ v1.32.0). An empty queue is the run's own, so it is never refused.
+fn reject_reserved_activity_task_queue(
+    state: &WorkflowState,
+    task_queue: &str,
+) -> Result<(), Reject> {
+    if is_internal_per_ns_task_queue(task_queue)
+        && !is_internal_per_ns_task_queue(&state.task_queue.0)
+    {
+        return Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::BadScheduleActivityAttributes,
+            message: Some(internal_per_ns_task_queue_refusal(
+                task_queue,
+                &state.task_queue.0,
+            )),
+        });
+    }
+    Ok(())
+}
+
 /// Whether `task_queue` is reserved for a per-namespace system worker, which a
-/// caller's start, schedule action, child workflow or continue-as-new may not
-/// name: any name that begins `temporal-sys-per-ns-`, and
-/// `temporal-sys-worker-controller-per-ns-tq` exactly
+/// caller's start, schedule action, child workflow, continue-as-new, activity
+/// schedule or activity options update may not name: any name that begins
+/// `temporal-sys-per-ns-`, and `temporal-sys-worker-controller-per-ns-tq` exactly
 /// (`IsInternalPerNsTaskQueue`, common/primitives/task_queues.go:45-49 @
 /// v1.32.0). The comparison is case-sensitive, as v1.32.0's is.
 #[must_use]

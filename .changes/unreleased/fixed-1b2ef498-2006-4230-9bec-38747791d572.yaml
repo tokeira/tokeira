@@ -1,0 +1,5 @@
+kind: fixed
+body: A worker's update response without an outcome fails the workflow task with "outcome is not set" instead of being refused as an invalid request.
+time: 2026-12-12T00:00:00+00:00
+custom:
+    Slice: 1b2ef498-2006-4230-9bec-38747791d572

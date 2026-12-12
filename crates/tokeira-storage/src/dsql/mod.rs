@@ -17,17 +17,16 @@ pub mod chasm_node;
 pub mod codec;
 pub mod config;
 pub mod connection;
-pub(crate) mod connection_coordinator;
 pub mod connection_factory;
 pub mod control_lease;
 #[cfg(any(test, feature = "dsql-integration"))]
 pub mod control_lease_state_for_tests;
 pub(crate) mod convert;
-pub mod distributed_bucket;
 pub(crate) mod embedded_reservoir;
 pub(crate) mod key_codec;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod large_value_tests;
+pub(crate) mod ledger;
 pub mod migration;
 pub mod namespace;
 pub mod operation;
@@ -35,6 +34,7 @@ pub(crate) mod projection_image_parts;
 pub mod projection_log;
 #[cfg(any(test, feature = "dsql-integration"))]
 pub mod query_plan_for_tests;
+pub(crate) mod quota;
 pub mod reservoir;
 pub mod run_repository;
 pub mod schema_compatibility;
@@ -53,7 +53,6 @@ pub use config::*;
 pub use connection::*;
 pub use connection_factory::*;
 pub use control_lease::*;
-pub use distributed_bucket::*;
 pub use embedded_reservoir::WarmupDeadline;
 pub use migration::*;
 pub use namespace::*;
@@ -122,8 +121,8 @@ impl From<config::EmbeddedDsqlPoolConfig> for StoreFoundationConfig {
 impl DsqlStore {
     /// Construct the foundational DSQL components from IAM auth settings.
     ///
-    /// The full startup sequence is internal: DynamoDB coordination validation,
-    /// distributed rate limiting, and reservoir warmup.
+    /// The full startup sequence is internal: the fleet's connection ledger,
+    /// then reservoir warmup.
     pub async fn connect(
         auth: config::DsqlAuthConfig,
         config: config::DsqlPoolConfig,
@@ -150,21 +149,22 @@ impl DsqlStore {
             &auth.endpoint,
             &region,
         )?);
-        // The rate limiter table must be reachable for a node to start: nodes
-        // that start together share the cluster's connection burst through it.
-        // Once running, a node rides out a DynamoDB failure on its fallback
-        // limiter. The client is injected by the caller (a runtime resource,
-        // not config) so config defaults never construct an SDK/TLS stack.
-        let bucket = Arc::new(distributed_bucket::DistributedTokenBucket::new(
+        // Every node of the fleet books its connects from one ledger in the
+        // coordination table, so the fleet keeps within the cluster's limits
+        // however many nodes it runs. A table that does not answer does not
+        // stop the start: the node opens nothing until it does, the ledger
+        // says why, naming the table, and warmup says how far it filled. The
+        // client is injected by the caller (a runtime resource, not config) so
+        // config defaults never construct an SDK/TLS stack.
+        let ledger = ledger::Ledger::in_dynamodb(
             ddb_client,
-            config.coordination.rate_limiter_table.clone(),
+            &config.coordination.rate_limiter_table,
             &auth.endpoint,
-            config.connection_rate_per_second,
-            config.burst_capacity,
-        ));
-        bucket.validate_table().await?;
+            &region,
+        )
+        .await;
         let reservoir =
-            reservoir::Reservoir::start(config.reservoir.clone(), factory, bucket).await?;
+            reservoir::Reservoir::start(config.reservoir.clone(), factory, ledger).await?;
         Self::from_reservoir(reservoir, config).await
     }
 
@@ -172,7 +172,8 @@ impl DsqlStore {
     ///
     /// The caller owns the end-to-end startup deadline. This path constructs
     /// only IAM authentication, the embedded raw-connection reservoir, five
-    /// operation-class budgets, and process-local connection admission.
+    /// operation-class budgets, and a connection ledger in memory: the
+    /// engine's owner claim makes it the cluster's only engine.
     pub async fn connect_embedded(
         auth: config::DsqlAuthConfig,
         config: config::EmbeddedDsqlPoolConfig,
@@ -188,17 +189,15 @@ impl DsqlStore {
             &region,
         )?);
         let reservoir_config = config.reservoir_config();
-        let coordinator: Arc<dyn connection_coordinator::EmbeddedConnectionCoordinator> = Arc::new(
-            connection_coordinator::ProcessLocalConnectionCoordinator::new(
-                config.max_connections,
-                config.connection_rate_per_second,
-                config.connection_burst,
-            )?,
+        let slots: Arc<dyn embedded_reservoir::EmbeddedSlots> = Arc::new(
+            embedded_reservoir::ProcessLocalSlots::new(config.max_connections)?,
         );
+        let ledger = ledger::Ledger::in_memory(&auth.endpoint, &region).await;
         let reservoir = embedded_reservoir::EmbeddedReservoir::start_with_deadline(
             reservoir_config,
             factory,
-            coordinator,
+            slots,
+            ledger,
             warmup_deadline.instant(),
         )
         .await?;
@@ -209,7 +208,8 @@ impl DsqlStore {
     ///
     /// This path deliberately bypasses IAM and DynamoDB so unit/integration
     /// tests can exercise repository behavior against a local PostgreSQL-like
-    /// endpoint without requiring AWS credentials.
+    /// endpoint without requiring AWS credentials: its connection ledger is
+    /// in memory, and reads DSQL's published limit.
     #[cfg(any(test, feature = "dsql-integration"))]
     pub async fn from_database_url_for_tests(
         url: impl Into<String>,
@@ -217,12 +217,8 @@ impl DsqlStore {
     ) -> anyhow::Result<Self> {
         config.validate()?;
         let factory = Arc::new(connection_factory::DatabaseUrlConnectionFactory::new(url));
-        let bucket = Arc::new(distributed_bucket::DistributedTokenBucket::local_for_tests(
-            config.connection_rate_per_second,
-            config.burst_capacity,
-        ));
         let reservoir =
-            reservoir::Reservoir::start(config.reservoir.clone(), factory, bucket).await?;
+            reservoir::Reservoir::start_alone_for_tests(config.reservoir.clone(), factory).await?;
         Self::from_reservoir(reservoir, config).await
     }
 

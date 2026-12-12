@@ -52,18 +52,33 @@ the engine's `WallClock` and run on Tokio's paused time.
       compute (Decision 1), and the statement cache stays at 100 (Decision 7). If a result says otherwise,
       amend the spec before task 3 starts.
     - _Requirements: 2.10, 4.3, 5.9, 7.1, 10.1_
+    - MEASURED SO FAR — The probes in `tests/dsql_connection_limits_live.rs` ran on two throwaway clusters and
+      a scratch DynamoDB table, all deleted afterwards. An idle cluster accepted 1,500 connects in 1.2 s with
+      none refused, more than the published burst of 1,000. Right after, it refused almost everything for
+      several seconds: 25 of 1,000 connected after 5 s quiet. Its enforcement lags and charges the overage
+      back, which the pause and the stepped burst assume. Whether a refused connect costs a token is
+      inconclusive: after 5 s of refused connects at 300 a second, 479 of 1,000 connected after 5 s quiet, and
+      the run cannot separate that from the earlier over-admission. DSQL closed an idle and a pinged
+      connection at 60 minutes; the client saw it only on the next use, as an unexpected EOF within about 5
+      ms. A `Sync` costs at most about 3×10⁻⁶ DPU (1,000 a second showed 0.05–0.17 DPU a minute); opening a
+      connection costs about 0.01 DPU. A conditional DynamoDB update took 17.7 ms at p50 and 25.6 ms at p99
+      from outside the cluster's Region, and one item sustained about 1,000 writes a second, throttling the
+      rest. Not yet measured: what a `53300` refusal costs (it needs a cluster's whole 10,000 connections),
+      and memory per connection (both probes were refused for the rate on a cluster just drained; Decision 7
+      waits on a rerun). No result contradicts the design.
 
-- [ ] 2. The Service Quotas client
+- [x] 2. The Service Quotas client
   - Add `aws-sdk-servicequotas` to `tokeira-storage`, under its `dsql` feature, as the design names it. This
     waits on approval of the design's new dependencies.
   - Commit `Cargo.lock` in the same commit. Check `git status` and a `--locked` build before committing.
   - _Requirements: 2.1_
+  - DONE — `aws-sdk-servicequotas` under the `dsql` feature, with `Cargo.lock`, in a commit of its own.
 
-- [ ] 3. The ledger's rate policy
+- [x] 3. The ledger's rate policy
   - The policy lives in `crates/tokeira-storage/src/dsql/ledger/policy.rs`, and its property tests in
     `ledger/policy_tests.rs`. It reads no clock and does no I/O: the time and the items' state are
     arguments.
-  - [ ] 3.1 Property test: Property 5 — the learned rate never exceeds its start
+  - [x] 3.1 Property test: Property 5 — the learned rate never exceeds its start
     - Generate sequences of `53400` refusals and elapsed times. Assert that:
       - the rate and burst never exceed 90 a second and 900;
       - a refusal raises the level by one, at most once a second, and the rate and burst never fall below
@@ -71,19 +86,22 @@ the engine's `WallClock` and run on Tokio's paused time.
       - the level falls by one only after `LEVEL_RECOVERY` with no `53400`.
     - Tag: `// Feature: dsql-healthy-connections, Property 5: The learned rate never exceeds its start`
     - _Requirements: 2.10, 2.11, 2.12_
-  - [ ] 3.2 Property test: Property 6 — the fleet stays within the learned rate
+    - DONE — In `ledger/policy_tests.rs`, tagged.
+  - [x] 3.2 Property test: Property 6 — the fleet stays within the learned rate
     - Generate several nodes that agree on the time, and any interleaving of their admission requests at
       any priority against one rate item. Assert that in every window of length W, the admissions number at
       most `learned rate × W + open burst`.
     - Tag: `// Feature: dsql-healthy-connections, Property 6: The fleet stays within the learned rate`
     - _Requirements: 5.1, 5.4, 5.5_
-  - [ ] 3.3 Property test: Property 7 — lower priorities leave headroom
+    - DONE — In `ledger/policy_tests.rs`, tagged. Each node keeps its own place in the lines.
+  - [x] 3.3 Property test: Property 7 — lower priorities leave headroom
     - For any rate item, assert that a `Refill` admission leaves at least a tenth of the open burst and a
       `Rotation` admission at least half, and that a `Needed` admission is granted whenever the learned rate
       allows one.
     - Tag: `// Feature: dsql-healthy-connections, Property 7: Lower priorities leave headroom`
     - _Requirements: 8.1, 8.2, 8.3_
-  - [ ] 3.4 Property test: Property 8 — nodes waiting at one priority take turns
+    - DONE — In `ledger/policy_tests.rs`, tagged.
+  - [x] 3.4 Property test: Property 8 — nodes waiting at one priority take turns
     - Generate two to five nodes asking at one priority, each with at most one booking at a time, and any of
       these: nodes that stop asking, crash or ask again; bookings at another priority; a pause; and the order
       in which the store applies their updates. Assert that:
@@ -93,7 +111,10 @@ the engine's `WallClock` and run on Tokio's paused time.
       - every node that waits while it keeps asking books in the end.
     - Tag: `// Feature: dsql-healthy-connections, Property 8: Nodes waiting at one priority take turns`
     - _Requirements: 8.4_
-  - [ ] 3.5 Property test: Property 14 — a refusal pauses the fleet, and one probe ends the pause
+    - DONE — In `ledger/policy_tests.rs`, tagged: two to five nodes that stop, crash and come back, with
+      bookings at another priority, pauses and any store order. `spec/tla/50_connection_turns.tla` and
+      `52_connection_line.tla` check the line's rules, each with a counterexample for every rule dropped.
+  - [x] 3.5 Property test: Property 14 — a refusal pauses the fleet, and one probe ends the pause
     - Generate refusals (`53400`, `53300`, and failures before DSQL answers), probe outcomes (connected,
       refused, timed out, failed before DSQL answered, the probing node gone) and elapsed times. Assert that:
       - only a `53400` or `53300` starts a pause, a refusal within a pause that is not the probe's leaves the
@@ -105,7 +126,9 @@ the engine's `WallClock` and run on Tokio's paused time.
       - after a probe connects, the bucket is empty at the first step and the arrival time has not fallen.
     - Tag: `// Feature: dsql-healthy-connections, Property 14: A refusal pauses the fleet, and one probe ends the pause`
     - _Requirements: 7.1, 7.2, 7.3, 7.4, 7.5_
-  - [ ] 3.6 Property test: Property 15 — after a quiet second, the burst reopens in steps
+    - DONE — In `ledger/policy_tests.rs`, tagged. It also asserts that a probe that connects empties every
+      line.
+  - [x] 3.6 Property test: Property 15 — after a quiet second, the burst reopens in steps
     - Generate admission histories that include a quiet second, a gap of exactly one second included, or
       that start with no rate item. Assert that:
       - at most `FIRST_STEP` admissions follow at once;
@@ -114,7 +137,8 @@ the engine's `WallClock` and run on Tokio's paused time.
       - a refusal or a quiet second sets the step back to the first.
     - Tag: `// Feature: dsql-healthy-connections, Property 15: After a quiet second, the burst reopens in steps`
     - _Requirements: 7.6_
-  - [ ] 3.7 Implement the rate policy
+    - DONE — In `ledger/policy_tests.rs`, tagged.
+  - [x] 3.7 Implement the rate policy
     - `Priority`, `Refusal`, the rate item's state as the design's data model lists it, and the rate
       constants.
     - Admission: the generic cell rate algorithm on `tat_us`, at one interval of the learned rate per
@@ -126,9 +150,10 @@ the engine's `WallClock` and run on Tokio's paused time.
       probe's success starting every line afresh.
     - Refusals, the pause and probe, the stepped burst and the learned level.
     - _Requirements: 2.10, 2.11, 2.12, 5.4, 5.5, 7.1, 7.2, 7.3, 7.4, 7.5, 7.6, 8.1, 8.2, 8.3, 8.4_
+    - DONE — `ledger/policy.rs` and `ledger/policy/rate.rs`, with `FRONT_GRACE` 1 s and `PLACE_TIME` 5 ms.
 
-- [ ] 4. The ledger's count policy
-  - [ ] 4.1 Property test: Property 3 — the limit in use follows the latest successful read
+- [x] 4. The ledger's count policy
+  - [x] 4.1 Property test: Property 3 — the limit in use follows the latest successful read
     - Generate sequences of quota reads, each a cluster's value, an account's value with no cluster value,
       or a failure. Assert that:
       - the limit is 10,000 until a read succeeds;
@@ -136,7 +161,8 @@ the engine's `WallClock` and run on Tokio's paused time.
       - exactly one warning is logged per run of failures.
     - Tag: `// Feature: dsql-healthy-connections, Property 3: The limit in use follows the latest successful read`
     - _Requirements: 2.1, 2.2, 2.3, 2.4, 2.5_
-  - [ ] 4.2 Property test: Property 4 — the ceiling stays within nine tenths and moves as refusals say
+    - DONE — In `ledger/policy_tests.rs`, tagged.
+  - [x] 4.2 Property test: Property 4 — the ceiling stays within nine tenths and moves as refusals say
     - Generate sequences of limits, `53300` refusals with the fleet's held count, and elapsed times. Assert
       that:
       - the ceiling never exceeds nine tenths of the limit in use;
@@ -144,29 +170,35 @@ the engine's `WallClock` and run on Tokio's paused time.
       - the ceiling rises only after `CEILING_RECOVERY` with no `53300`, by at most one step each time.
     - Tag: `// Feature: dsql-healthy-connections, Property 4: The ceiling stays within nine tenths and moves as refusals say`
     - _Requirements: 2.7, 2.8, 2.9_
-  - [ ] 4.3 Property test: Property 9 — the fleet stays within the ceiling
+    - DONE — In `ledger/policy_tests.rs`, tagged.
+  - [x] 4.3 Property test: Property 9 — the fleet stays within the ceiling
     - Generate growths, releases, lapses and ceiling changes. Include processes that stop between allocating
       and recording their allocation. Assert the property's three clauses after every step.
     - Tag: `// Feature: dsql-healthy-connections, Property 9: The fleet stays within the ceiling`
     - _Requirements: 3.5, 5.6, 5.7_
-  - [ ] 4.4 Property test: Property 10 — every node reaches its fair share
+    - DONE — In `ledger/policy_tests.rs`, tagged.
+  - [x] 4.4 Property test: Property 10 — every node reaches its fair share
     - Generate fleets in which one node holds less than its fair share. Assert that within three refresh
       intervals after other nodes hold unused connections above their fair share, the refresh decisions
       let the node allocate up to its fair share.
     - Tag: `// Feature: dsql-healthy-connections, Property 10: Every node reaches its fair share`
     - _Requirements: 3.1, 3.3_
-  - [ ] 4.5 Property test: Property 11 — demand moves only spare connections
+    - DONE — In `ledger/policy_tests.rs`, tagged.
+  - [x] 4.5 Property test: Property 11 — demand moves only spare connections
     - Generate fleet states: allocations, held, in use, callers waiting, recent peaks, the `short_until_us`
       and `want_until_us` marks and `unallocated`. Assert the property's four clauses for every node's
       decision.
     - Tag: `// Feature: dsql-healthy-connections, Property 11: Demand moves only spare connections`
     - _Requirements: 3.2, 3.4, 3.6, 3.7_
-  - [ ] 4.6 Property test: Property 12 — a lapsed entry's allocation is released once
+    - DONE — In `ledger/policy_tests.rs`, tagged.
+  - [x] 4.6 Property test: Property 12 — a lapsed entry's allocation is released once
     - Generate interleavings of several nodes sweeping the same lapsed entry, each sweep conditional on the
       entry's expiry. Assert that its allocation is added to `unallocated` exactly once.
     - Tag: `// Feature: dsql-healthy-connections, Property 12: A lapsed entry's allocation is released once`
     - _Requirements: 5.6_
-  - [ ] 4.7 Property test: Property 13 — out of reach, a node keeps to its share
+    - DONE — In `ledger/policy_tests.rs`, tagged. `spec/tla/51_connection_allocation.tla` checks the same
+      through stalls and crashes, and keeps the counterexample of a release that keeps its expiry.
+  - [x] 4.7 Property test: Property 13 — out of reach, a node keeps to its share
     - Generate store outages, with and without an earlier read, and the connections opened during them.
       Assert that:
       - a node that has read the fleet admits no more than its fair share of the learned rate and burst,
@@ -175,12 +207,14 @@ the engine's `WallClock` and run on Tokio's paused time.
       - when the store answers, the rate item is charged one interval for each connection opened.
     - Tag: `// Feature: dsql-healthy-connections, Property 13: Out of reach, a node keeps to its share`
     - _Requirements: 6.1, 6.2, 6.3, 6.4_
-  - [ ] 4.8 Property test: Property 24 — item writes stay under DynamoDB's per-item limit
+    - DONE — In `ledger/policy_tests.rs`, tagged.
+  - [x] 4.8 Property test: Property 24 — item writes stay under DynamoDB's per-item limit
     - Generate fleet sizes from 1 to 1,000 nodes and any demand. From the refresh interval, the learned rate
       and four attempts per admission, assert that each item's writes stay under 1,000 a second.
     - Tag: `// Feature: dsql-healthy-connections, Property 24: Item writes stay under DynamoDB's per-item limit`
     - _Requirements: 5.9_
-  - [ ] 4.9 Implement the count policy
+    - DONE — In `ledger/policy_tests.rs`, tagged.
+  - [x] 4.9 Implement the count policy
     - The count and shard items' state, `LimitSource`, `LedgerView`, `NodeUse` and the remaining constants.
     - The limit in use and its warning; the ceiling's fall on `53300` and its stepped rise.
     - The fair share, and the refresh table's decisions: allocate, mark short or wanting, release.
@@ -188,10 +222,11 @@ the engine's `WallClock` and run on Tokio's paused time.
     - The out-of-reach limiter, at the node's fair share of the learned rate and burst and within its last
       allocation, and the charge when the store answers again.
     - _Requirements: 2.1, 2.2, 2.3, 2.4, 2.5, 2.7, 2.8, 2.9, 3.1, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 5.6, 5.7,
+    - DONE — `ledger/policy/count.rs`. A release renews the node's entry with a new expiry.
       5.9, 6.1, 6.2, 6.3, 6.4_
 
-- [ ] 5. The ledger's stores
-  - [ ] 5.1 Store contract tests
+- [x] 5. The ledger's stores
+  - [x] 5.1 Store contract tests
     - In `ledger/store_tests.rs`, write one suite of cases. It runs against `InProcessLedgerStore` in the
       default suite, and against `DynamoDbLedgerStore` on a scratch table under `dsql-integration`. The
       cases:
@@ -204,7 +239,9 @@ the engine's `WallClock` and run on Tokio's paused time.
       - a missing count item is created as the ceiling less the entries' allocations;
       - one batch read returns the rate item, the count item and the 64 shard items.
     - _Requirements: 5.2, 5.3, 5.6, 5.7_
-  - [ ] 5.2 Implement `LedgerStore`, `DynamoDbLedgerStore` and `InProcessLedgerStore`
+    - DONE — `ledger/store_tests.rs`. The in-process run is in the default suite. The DynamoDB run is written
+      under `dsql-integration` and has not yet run against a table.
+  - [x] 5.2 Implement `LedgerStore`, `DynamoDbLedgerStore` and `InProcessLedgerStore`
     - `DynamoDbLedgerStore` works over the table at `infrastructure.dsql.rate_limiter_table`:
       - the rate item keeps the key `dsql_connect_gcra#{endpoint}` and its `tat_us`, so old and new nodes
         share one arrival time during a rolling upgrade;
@@ -214,9 +251,10 @@ the engine's `WallClock` and run on Tokio's paused time.
         the next refresh.
     - `InProcessLedgerStore` applies each operation atomically, with the same conditions and results.
     - _Requirements: 5.2, 5.3, 5.6, 5.7, 5.9_
+    - DONE — `ledger/store.rs` and `ledger/item.rs`.
 
-- [ ] 6. The quota reader
-  - [ ] 6.1 Example tests
+- [x] 6. The quota reader
+  - [x] 6.1 Example tests
     - The account is read first. The cluster's ARN is built from the endpoint's first label and Region, with
       the partition and account taken from the account read's quota ARN.
     - A cluster with no value of its own (`NoSuchResourceException`) gives the account's value, with source
@@ -228,13 +266,15 @@ the engine's `WallClock` and run on Tokio's paused time.
     - Feed the reader recorded `GetServiceQuota` results through a seam over its two calls, so no mocking
       dependency is added. The live test in task 18 covers the calls themselves.
     - _Requirements: 2.1, 2.2, 2.3, 2.4, 2.5_
-  - [ ] 6.2 Implement `QuotaReader` and `ServiceQuotasReader` in `crates/tokeira-storage/src/dsql/quota.rs`
+    - DONE — Six example tests in `quota.rs`, over a seam on the reader's two calls.
+  - [x] 6.2 Implement `QuotaReader` and `ServiceQuotasReader` in `crates/tokeira-storage/src/dsql/quota.rs`
     - The reader signs with the default credentials chain in the cluster's Region. Each read must answer
       within `QUOTA_CALL_TIMEOUT`.
     - _Requirements: 2.1, 2.2, 2.3, 2.4, 2.5_
+    - DONE — `quota.rs`. The calls themselves wait for task 18's live test.
 
-- [ ] 7. `Ledger`
-  - [ ] 7.1 Example tests over `InProcessLedgerStore`, on paused time
+- [x] 7. `Ledger`
+  - [x] 7.1 Example tests over `InProcessLedgerStore`, on paused time
     - `admit` waits at most its lead (1 s for `Needed`, 100 ms otherwise), and a node holds at most one
       booking per priority.
     - A failed condition is retried up to four times, and the item it returns corrects the node's view.
@@ -243,7 +283,9 @@ the engine's `WallClock` and run on Tokio's paused time.
     - A node that never read the store starts, opens nothing and warns once, naming the table.
     - The view is published on every refresh and every change.
     - _Requirements: 5.1, 6.2, 6.4, 6.5, 7.4, 7.5_
-  - [ ] 7.2 Implement `Ledger` in `ledger/mod.rs`
+    - DONE — `ledger/tests.rs`, on paused time. It also checks that a node waiting on a probe asks again
+      within a refresh interval.
+  - [x] 7.2 Implement `Ledger` in `ledger/mod.rs`
     - `in_dynamodb`, `in_memory`, `start`, `view`, `admit`, `grow`, `report_use` and `leave`, and
       `Admission`'s `succeeded` and `refused`.
     - The refresh loop: one batch read, the lapse sweeps, the entry's renewal and the refresh table's
@@ -254,10 +296,11 @@ the engine's `WallClock` and run on Tokio's paused time.
     - One log line for each change of the ceiling or the learned rate, naming the new value and what changed
       it.
     - _Requirements: 2.1, 2.2, 2.3, 2.4, 2.5, 5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 6.1, 6.2, 6.3, 6.4, 6.5,
+    - DONE — `ledger/mod.rs`; the gauges and counters in `metrics.rs`.
       7.1, 7.2, 7.3, 7.4, 7.5, 8.1, 8.2, 8.3, 8.4, 13.3, 13.4, 13.5, 13.6_
 
-- [ ] 8. Both reservoirs book from the ledger
-  - [ ] 8.1 Fleet simulations
+- [x] 8. Both reservoirs book from the ledger
+  - [x] 8.1 Fleet simulations
     - In `crates/tokeira-storage/src/dsql/reservoir/fleet_tests.rs`, extend the simulated cluster with its
       limit, burst and rate, refused probes, connections outside the ledger, and store outages.
     - Nodes run the production `Ledger` over one `InProcessLedgerStore`. At ten and at a hundred nodes,
@@ -268,7 +311,10 @@ the engine's `WallClock` and run on Tokio's paused time.
       - Tag: `// Feature: dsql-healthy-connections, Property 14: A refusal pauses the fleet, and one probe ends the pause`
       - Tag: `// Feature: dsql-healthy-connections, Property 16: Connections survive pauses and refusals`
     - _Requirements: 5.4, 5.5, 6.1, 6.3, 7.1, 7.2, 7.3, 7.4, 7.7, 8.4_
-  - [ ] 8.2 Wire the ledger into both reservoirs
+    - DONE — Five simulations, each at 10 and 100 nodes. Taking turns runs 80 s: a long line moves on about
+      120 places a second, faster than the learned rate but slower than the burst, so bookings wait only once
+      the burst is spent.
+  - [x] 8.2 Wire the ledger into both reservoirs
     - The refiller asks at `Needed` while callers wait or while the node holds fewer than its starting
       connections, and at `Refill` otherwise.
     - It reports a `53400` or `53300` through the connect's `Admission`, with the node's held count. The
@@ -290,11 +336,17 @@ the engine's `WallClock` and run on Tokio's paused time.
       and `tests/dsql_reservoir_live.rs`.
     - Every connect still mints its token from the one shared credential cache.
     - _Requirements: 5.1, 5.2, 5.3, 5.5, 5.8, 7.1, 7.7, 8.1_
+    - DONE — Both reservoirs book every connect from the ledger, and the old bucket, its tests and the
+      coordinator are gone. `tests/dsql_reservoir_live.rs` compiles against the ledger and has not run on a
+      live cluster since.
 
-- [ ] 9. Checkpoint: first PR green
+- [x] 9. Checkpoint: first PR green
   - Run the §10.4 bar. Add a hand-written `changed` changie fragment: a refusal from DSQL now pauses every
     node's new connections until one probe connects.
   - Tick tasks 1–9 with DONE records in this PR.
+  - DONE — The full bar is green: 5,458 tests passed and 11 skipped. Three fragments: the refusal's pause,
+    the table's new `GetItem` and `BatchGetItem` permissions, and the quota read. Task 1 stays open until a
+    `53300` refusal's cost and memory per connection are measured.
 
 - [ ] 10. Process limits
   - [ ] 10.1 Property test: Property 21 — process limits are respected
@@ -470,6 +522,9 @@ the engine's `WallClock` and run on Tokio's paused time.
       delivered design: the ledger in place of the rate limiter, fleet capacity, the admission path,
       startup, the embedded engine, lifetimes, liveness, settling, demand, process limits and metrics.
     - _Requirements: 13.1, 13.2, 13.3, 13.4, 13.5_
+    - IN THE LEDGER PR: the ledger in place of the rate limiter, fleet capacity, startup, the embedded engine,
+      lifetimes, shutdown and the ledger's metrics, as delivered there. Liveness, settling, demand, process
+      limits and the second PR's gauges remain.
   - [ ] 17.3 The sibling specs' texts
     - Take a §6 snapshot first. Each amended clause names the requirement of this spec that replaces it.
     - Amend every clause the requirements' Contract Policy lists, in
@@ -483,12 +538,15 @@ the engine's `WallClock` and run on Tokio's paused time.
       `infrastructure.dsql.rate_limiter_table`, state what the operator provides, as the design lists it:
       - the ledger's table: its key, on-demand billing, time to live on `ttl_epoch`, the cluster's Region,
         and its name when the key is unset;
-      - the permissions on it: `GetItem`, `PutItem`, `UpdateItem` and `BatchGetItem`;
+      - the permissions on it: `GetItem`, `UpdateItem` and `BatchGetItem`;
       - `servicequotas:GetServiceQuota` on the DSQL connection quota;
       - an open-file hard limit of at least 65,536, and how to raise it.
     - The warnings for a table the engine cannot read, a refused quota read and a process limit point to
       that section.
     - _Requirements: 2.6, 4.8, 5.10_
+    - IN THE LEDGER PR: the table, its three permissions and the quota permission, in 060's "What the Engine
+      Needs Where It Runs" and the configuration entry. The open-file limit and the warnings' pointers to the
+      section remain.
 
 - [ ] 18. Live tests of the new code
   - Under `dsql-integration`, on an ephemeral cluster and a scratch table:

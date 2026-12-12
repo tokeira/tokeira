@@ -369,7 +369,7 @@ open ──refusal──▶ paused(until = now + 1 s × 2^n) ──until passes�
   result again.
 - A probe that connects also starts every line afresh: it sets each line's done count to its end count, and
   every node then holding a place takes a new one. A node told to wait for a probe learns that it connected
-  only at its next ask, up to `PROBE_TIMEOUT` later. Kept, its place would lapse first and be skipped while
+  only at its next ask, up to a refresh interval later. Kept, its place could lapse first and be skipped while
   the node still asks. No line changes during a pause, because bookings, joins and skips all check that none
   is under way. The update checks each line's end count it read, so it empties exactly the places handed
   out.
@@ -380,6 +380,11 @@ open ──refusal──▶ paused(until = now + 1 s × 2^n) ──until passes�
 - A probe that times out, or fails before DSQL answers, frees the probe at once. The next node that asks takes
   it, and the pause does not double.
 - A node that dies while probing leaves the probe to the first node that asks after `PROBE_TIMEOUT`.
+- A node told to wait for another node's probe asks again within a refresh interval, not at the probe's
+  deadline. The deadline bounds only a hung connect, and a probe normally ends within one connect's time.
+  Waiting it out would hold every node's new connections for up to `PROBE_TIMEOUT` after a probe that
+  connected at once. Each waiting node reads the rate item at most once a refresh interval for it, the pace
+  its refresh already reads the store at.
 - While paused, every node keeps its connections (7.7). The pause stops only new connections.
 
 **Stepped burst** (7.6). A second with no admission is quiet; a gap of exactly one second counts. After a
@@ -726,8 +731,8 @@ connection-management architecture document and the configuration guide's entry 
   and no sort key, on-demand billing, and time to live on `ttl_epoch`. The engine creates its items on first
   use. The configuration key names the table. Unset, it is `{cluster_name}-dsql-rate-limiter`, from
   `infrastructure.cluster_name`.
-- **Permissions on the table** (5.10): `dynamodb:GetItem`, `dynamodb:PutItem`, `dynamodb:UpdateItem` and
-  `dynamodb:BatchGetItem`.
+- **Permissions on the table** (5.10): `dynamodb:GetItem`, `dynamodb:UpdateItem` and `dynamodb:BatchGetItem`.
+  An `UpdateItem` creates an item that is missing, so the engine never needs `PutItem`.
   - Each refresh reads every item in one `BatchGetItem`, which is an IAM action of its own.
   - A lapse sweep is a `TransactWriteItems` of two updates. That operation has no IAM action of its own: IAM
     checks each operation inside it, here `UpdateItem`
@@ -848,6 +853,8 @@ large the fleet. Each node reads all 66 items in one `BatchGetItem` per refresh.
 | `ADMISSION_ATTEMPTS` | 4 | Two suffice unless other nodes keep changing the item; keeps the rate item's writes bounded |
 | `REFILL_HEADROOM`, `ROTATION_HEADROOM` | 1/10, 1/2 of the open burst | Requirement 8.3 |
 | `NEEDED_LEAD`, `OTHER_LEAD` | 1 s, 100 ms | `CHECKOUT_WAIT`; short enough that callers' needs are not queued behind refills |
+| `FRONT_GRACE` | 1 s | Longer than a front that keeps asking takes to ask; a stopped front holds its line about as long as a caller waits |
+| `PLACE_TIME` | 5 ms | About one store round trip: the least time one place in a line takes to book |
 | `NODE_SHARDS` | 64 | Shard items stay about 1 KB up to 1,000 nodes |
 | `REFRESH_INTERVAL` | `max(1 s, nodes ÷ 200 s)` | Requirement 5.9 |
 | `LAPSE` | `max(30 s, 3 refreshes)` | A paused process is not taken for dead |

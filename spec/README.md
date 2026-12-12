@@ -406,6 +406,7 @@ It checks that neither node of a pair books three times in a row after waiting w
 `next_ask` holds for two nodes and fails from four.
 A node told to wait asks one lead before the next free slot, but so does a node coming back from its last booking, which is told to wait in the same instant.
 They ask together, the store's order decides, and the returning node can win every time while one node waits for ever.
+The 100-node fleet simulation in `reservoir/fleet_tests.rs` failed the same way under `next_ask`, because nodes told the same instant wake in the same millisecond.
 
 Aging holds only while the longest wait in a fair rotation fits under its cap; past the cap every waiting node asks at once again.
 The cap must stay under the 900 ms between a refill's lead and a caller's, or a waiting refill would overtake a caller's need.
@@ -420,6 +421,14 @@ The line holds at any size. Nodes that stop, crash or sit out a pause while in t
 | `negative/50_connection_turns_next_ask.cfg` | `next_ask`, four nodes | `EveryWaitEnds` fails |
 | `negative/50_connection_turns_next_ask_turns.cfg` | `next_ask`, four nodes | `TurnsTaken` fails |
 | `negative/50_connection_turns_aging_cap.cfg` | aging, six nodes, a cap shorter than the rotation | `BoundedWait` fails |
+
+Code anchors below are in `crates/tokeira-storage/src/dsql/` unless stated otherwise.
+
+| Action/property | Code and test anchor |
+|---|---|
+| `Book`, `Wait` under `line` | `ledger/policy/rate.rs::plan_admission`, which joins, books from the front or an empty line, or waits, and `behind`; `next_ask_us`; `ledger/mod.rs::Shared::admit` and `admit_fleet` |
+| `TurnsTaken` | `ledger/policy_tests.rs::nodes_waiting_at_one_priority_take_turns` (two to five nodes); `reservoir/fleet_tests.rs::nodes_asking_at_one_priority_take_turns` (10 and 100 nodes) |
+| `next_ask`, `aging` | Rules the ledger does not use |
 
 TLC 1.7.4 and tla-rs 0.24.11 agree on every configuration.
 
@@ -458,6 +467,15 @@ The ledger gives the lowered entry a new expiry, as a renewal does (`fresh`), an
 | `negative/51_connection_allocation_keep_expiry.cfg` | a release keeping the expiry | `AllocationConserved` fails |
 | `negative/51_connection_allocation_count_first.cfg` | a release that adds to `unallocated` before lowering the entry | `AllocationConserved` fails |
 | `negative/51_connection_allocation_unchecked.cfg` | a sweep that ignores the expiry | `AllocationConserved` fails |
+
+Code anchors below are in `crates/tokeira-storage/src/dsql/ledger/`.
+
+| Action/property | Code and test anchor |
+|---|---|
+| `Allocate`, `Renew` | `mod.rs::Shared::allocate`, then `renew` at the end of the refresh or after `grow`; `policy/count.rs::plan_allocate`; `store_tests.rs::connections_are_allocated_only_while_unallocated_covers_them`, `only_an_existing_entry_is_renewed` |
+| `ReleaseFirst`, `ReleaseSecond` | `mod.rs::Shared::release`, which renews the entry with a new expiry and then applies `plan_release` |
+| `RegisterCount`, `RegisterEntry` | `mod.rs::Shared::register`, `policy/count.rs::plan_register` |
+| `PlanSweep`, `Sweep`, `Leave` | `policy/count.rs::plan_sweeps` and `EntryUpdate::Remove`; `store.rs`, a transaction in both stores; `mod.rs::Shared::leave`; `store_tests.rs::a_lapse_sweep_releases_the_allocation_once_and_only_for_the_expiry_it_read` |
 
 TLC 1.7.4 and tla-rs 0.24.11 agree on every configuration.
 
@@ -502,6 +520,17 @@ Each negative drops one rule:
 | `negative/52_connection_line_keep_line.cfg` | `keep_line`, a node that learns of the probe late | `NoLiveSkip` fails |
 | `negative/52_connection_line_at_lapse.cfg` | `at_lapse`, with the short configuration | `NoLiveSkip` fails |
 | `negative/52_connection_line_short_grace.cfg` | the design with a `Grace` of one tick | `NoLiveSkip` fails |
+
+Code anchors below are in `crates/tokeira-storage/src/dsql/ledger/`.
+
+| Action/property | Code and test anchor |
+|---|---|
+| `Join` | `policy/rate.rs::plan_admission`, `AdmissionPlan::Join`; `mod.rs::Shared::admit_fleet`, which keeps the place in `Asking` |
+| `Book`, `WaitFront` | `policy/rate.rs::plan_admission`, with `front_deadline_us`, from the latest arrival time a busy booking can leave |
+| `WaitBehind`, `Skip` | `policy/rate.rs::behind` and `Line::lapses_at_us` |
+| The probe's success | `policy/rate.rs::plan_probe_result`, which sets every line's done count to its end |
+| `Crash`, `Quit`, `Return` | `mod.rs::Shared::admit`, which forgets a place older than the item's idle expiry |
+| `NoLiveSkip`, `TurnsTaken`, `EveryWaitEnds` | `policy_tests.rs::nodes_waiting_at_one_priority_take_turns`; `a_refusal_pauses_the_fleet_and_one_probe_ends_the_pause` for the probe's success |
 
 TLC 1.7.4 and tla-rs 0.24.11 agree on every configuration.
 

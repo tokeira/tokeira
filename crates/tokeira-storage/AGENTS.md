@@ -67,8 +67,8 @@ legacy pointers; new starts and deletes use `chasm_current_execution`.
 
 `max_idle_conns` MUST equal `max_conns` (root file). Idle decay under DSQL's
 cluster-wide 100 conn/sec rate limit causes rate-limit storms. The reservoir, its live
-count, and the arrival-time rate limiter (`src/dsql/`) exist to respect 100/sec and
-10k-concurrent; do not bypass them with ad-hoc `driver.Open()`-style connection
+count, and the fleet-wide connection ledger (`src/dsql/ledger/`) exist to respect
+100/sec and 10k-concurrent; do not bypass them with ad-hoc `driver.Open()`-style connection
 creation.
 
 ## Determinism in tests

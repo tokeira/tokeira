@@ -22,6 +22,7 @@ async-trait.workspace = true
 aurora-dsql-sqlx-connector = { version = "=0.2.2", optional = true }
 aws-config = { version = "1", features = ["behavior-version-latest"], optional = true }
 aws-sdk-dynamodb = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
+aws-sdk-servicequotas = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 aws-smithy-runtime-api = { version = "1", features = ["client"], optional = true }
 metrics.workspace = true
 postcard = { version = "1.0", default-features = false, features = ["alloc"] }
@@ -50,6 +51,7 @@ dsql = [
     "dep:aurora-dsql-sqlx-connector",
     "dep:aws-config",
     "dep:aws-sdk-dynamodb",
+    "dep:aws-sdk-servicequotas",
     "dep:aws-smithy-runtime-api",
     "dep:rand",
     "dep:sqlx",

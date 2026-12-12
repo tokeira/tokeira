@@ -31,6 +31,8 @@ use sqlx::{
 use thiserror::Error;
 use tokio::sync::{Mutex, OnceCell};
 
+use super::ledger::Refusal;
+
 /// The front of every connection's `application_name`, which names Tokeira and
 /// its release to the cluster. Database Insights attributes load and plans by
 /// `application_name`, so an operator can tell Tokeira's statements from every
@@ -220,8 +222,13 @@ pub enum ConnectionFactoryError {
     Database(String),
     /// The cluster refused the connection: its connection rate is exceeded
     /// (SQLSTATE `53400`) or it is at its connection limit (`53300`).
-    #[error("DSQL refused the connection: {0}")]
-    Refused(String),
+    #[error("DSQL refused the connection: SQLSTATE {sqlstate}: {detail}")]
+    Refused {
+        /// [`SQLSTATE_CONNECTION_RATE_EXCEEDED`] or
+        /// [`SQLSTATE_TOO_MANY_CONNECTIONS`], read from the server's response.
+        sqlstate: &'static str,
+        detail: String,
+    },
     /// The attempt did not finish within the connect timeout.
     #[error("DSQL connection attempt did not finish within {0:?}")]
     Timeout(Duration),
@@ -241,8 +248,11 @@ impl ConnectionFactoryError {
         // The SQLSTATE leads the message, so an operator (and a log query)
         // can tell a rate refusal from a full cluster without parsing the
         // connector's wording.
-        if let Some(code) = refusal_sqlstate(&error) {
-            return Self::Refused(format!("SQLSTATE {code}: {error}"));
+        if let Some(sqlstate) = refusal_sqlstate(&error) {
+            return Self::Refused {
+                sqlstate,
+                detail: error.to_string(),
+            };
         }
         match error {
             DsqlError::ConfigError(error) => Self::Config(error.to_string()),
@@ -264,8 +274,25 @@ impl ConnectionFactoryError {
             Self::Token(_) => "token",
             Self::Connection(_) => "connection",
             Self::Database(_) => "database",
-            Self::Refused(_) => "refused",
+            Self::Refused { .. } => "refused",
             Self::Timeout(_) => "timeout",
+        }
+    }
+
+    /// Which of DSQL's limits refused the connect, if one did. Only these
+    /// count against the fleet's connection ledger: a DNS failure, a transport
+    /// error or a timeout says nothing about the cluster's limits.
+    pub(crate) fn refusal(&self) -> Option<Refusal> {
+        match self {
+            Self::Refused {
+                sqlstate: SQLSTATE_CONNECTION_RATE_EXCEEDED,
+                ..
+            } => Some(Refusal::Rate),
+            Self::Refused {
+                sqlstate: SQLSTATE_TOO_MANY_CONNECTIONS,
+                ..
+            } => Some(Refusal::Count),
+            _ => None,
         }
     }
 }

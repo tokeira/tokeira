@@ -429,9 +429,10 @@ scoped, and SDK/UI-compatible.
    plane with the archetype forced to `activity`, AND SHALL force the archetype to `workflow` for
    `ListWorkflowExecutions` / `CountWorkflowExecutions`, such that a caller cannot widen its endpoint's
    archetype scope.
-2. WHERE a visibility query references `TemporalNamespaceDivision`, THE Edge_Bridge SHALL treat it as a
-   virtual system search attribute that compiles to `archetype_id`, AND SHALL NOT store or resolve it as
-   a generic string search attribute.
+2. WHERE a visibility query references `TemporalNamespaceDivision` on the embedder component query,
+   THE Edge_Bridge SHALL treat it as a virtual system search attribute that compiles to `archetype_id`;
+   on the public workflow and activity endpoints it SHALL resolve as
+   `v132-visibility-query-converter` Requirement 8 states.
 3. THE Edge_Bridge SHALL translate projected activity rows into the `ActivityExecutionListInfo` wire
    shape the targeted release returns.
 4. THE namespace capability `standalone_activities` SHALL be reported from the effective

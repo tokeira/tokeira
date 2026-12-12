@@ -1,0 +1,417 @@
+# Design Document: v132 Batch Operations and Workers
+
+## Overview
+
+Every change in this spec sits on a request path that already exists: the batch
+translation and engine in `tokeira-edge`, the process-local batch store and heartbeat
+store in `tokeira-runtime`, and the task broker's backlog statistics. The design adds
+one boolean to the heartbeat observation, one pure sliding-window counter to the broker,
+and replaces one Deferred_Stub. It touches no kernel code, no stored format and no
+configuration.
+
+## Architecture departures
+
+Tokeira reaches the same observable answers as `1.32.0` through different mechanisms.
+These are deliberate and are not to be "fixed" toward Temporal's structure.
+
+| Concern | `1.32.0` mechanism | Tokeira mechanism | Why the answer is the same |
+|---|---|---|---|
+| Running a batch | A system workflow on `temporal-sys-per-ns-tq`; its type, reason, query and executions recorded in the memo; progress in activity heartbeats (`service/frontend/workflow_handler.go:5800-5927 @ v1.32.0`) | An edge task over the process-local `BatchOperationStore` entry (`crates/tokeira-runtime/src/batch.rs:181-198`); each item is a fenced transition on its target run | Describe and list read the same facts from the entry that `1.32.0` reads from the memo. History stays the authority for every target run (`AGENTS.md` §3): the batch entry is progress bookkeeping, and each item's effect commits through `commit_transition` on that run. |
+| Batch type | Persisted as a snake-case string and mapped back on read, with dual spellings for older servers (`workflow_handler.go:5972-6006, 7035-7068`) | The runtime's own `BatchOperationType` enum, mapped at the edge | The store is never persisted, so no older spelling can exist. |
+| Listing batches | A visibility query on `TemporalNamespaceDivision = 'TemporalBatcher'` | Iteration over the store, newest first | The page-size rule is the frontend's, applied before either source is read. |
+| Item retries | In-place loop with the batch rate limiter waited on each attempt (`activities.go:886-930`) | In-place loop inside `run_batch_operation_inner`, with the existing per-second pacing slept on each attempt | Counts depend only on the per-attempt outcome sequence. A `1.32.0` attempt also retries its own call through its client; Tokeira retries the edge call inside the attempt with the same timings (§ Batch operations, Retry inside an attempt). |
+| Worker registry | In-memory buckets on the matching node that owns the namespace (`service/matching/workers/registry_impl.go`) | The process-local `HeartbeatStore` (`crates/tokeira-runtime/src/heartbeat.rs`) | Both are volatile and TTL-evicted; the read rules are the same. |
+| Task-queue statistics | One task tracker per physical partition queue, merged across partitions (`physical_task_queue_manager.go:677-703`; `common/taskqueue/stats.go`) | One tracker per broker queue key; Tokeira has no partitions | Summing per-partition counts over one window gives the queue total, which is what one tracker counts. |
+| Partition names | `tqid.PartitionFromProto` parses `/_sys/<base>/<n>` into a partition | Parsed only to apply the root-partition refusal | Tokeira has one queue per name; only the refusal is observable. |
+
+The three binding constraints:
+
+- **History is authority (`AGENTS.md` §3).** No batch, registry or statistics fact is
+  read by correctness code. Batch item effects are ordinary fenced transitions.
+- **The kernel stays pure (`AGENTS.md` §2).** No kernel file changes.
+- **Storage (`crates/tokeira-storage/AGENTS.md`).** No migration, table or stored type
+  changes. `tokeira_types::WorkerHeartbeat` derives `Serialize` but is never persisted.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    SDK[SDK / corpus] --> EDGE
+    subgraph EDGE["tokeira-edge"]
+        B1["R1 batch type → *_WORKFLOW"]
+        B2["R2 selector + start validation texts"]
+        B3["R3 describe echo"]
+        B4["R4 list page size"]
+        B5["R5 item retry loop (batch_engine)"]
+        W6["R6 system-worker classification at ingest"]
+        W7["R7 CountWorkers handler"]
+        W8["R8 evaluate-time unknown-field rule"]
+        T11["R11 stats → proto (rates, flag)"]
+        T12["R12 root-partition refusal"]
+        T14["R14 worker-commands poll refusal"]
+    end
+    EDGE --> RT
+    subgraph RT["tokeira-runtime (volatile)"]
+        S1["BatchOperationStore entry (unchanged shape)"]
+        S2["HeartbeatStore + system_worker flag"]
+        S3["Broker: TaskEventWindow per queue key"]
+    end
+```
+
+## Components and Interfaces
+
+### Batch operations (Requirements 1–5)
+
+**Type mapping.** `batch_operation_type_to_proto`
+(`crates/tokeira-edge/src/translate/batch.rs:424-441`) maps the six workflow variants to
+the Workflow_Batch_Type values and keeps `UnpauseActivity` and `UpdateActivityOptions`.
+The `#[allow(deprecated)]` and the comment that names this spec go away with the legacy
+values.
+
+**Start translation.** `start_batch_request_to_edge`
+(`translate/batch.rs:65-100`) gains `target_executions`. Validation runs as one ordered
+function that mirrors `service/worker/batcher/workflow.go:178-332 @ v1.32.0`, returning
+`BatchTranslateError::InvalidArgument` whose `Display` is the bare `1.32.0` text. The
+`"invalid batch operation request: "` prefix and `MissingField` texts are dropped from the
+batch path, since every batch refusal is now one of the `1.32.0` texts. The Go type name in
+the target-type text comes from a fixed table keyed on the operation oneof, for example
+`TerminationOperation` → `*workflowservice.StartBatchOperationRequest_TerminationOperation`.
+The visibility-query check is syntax only, as `1.32.0`'s `sqlparser.Parse` over
+`select * from dummy where <query>` is (`common/sqlquery/query.go:14 @ v1.32.0`): it
+must not resolve search attributes, so a query naming an unknown attribute is admitted
+here. It reports the parser's error after `invalid visibility query: `.
+
+Both execution selectors land in the existing
+`executions: Option<Vec<WorkflowExecutionRef>>`. A `target_executions` entry maps
+`business_id` → `workflow_id` and a non-empty `run_id` → `Some(run_id)`. No new field is
+needed: every workflow target is `EXECUTION_TYPE_WORKFLOW` after criterion 2.5, so the
+echo can be rebuilt from the refs.
+
+**Describe echo.** `describe_batch_response_to_proto`
+(`translate/batch.rs:391-412`) reads `visibility_query` and `executions` from the
+snapshot (`BatchOperationSnapshot` gains the two fields, copied from the entry in
+`snapshot_from_entry`, `crates/tokeira-runtime/src/batch.rs:340-355`) and renders each
+ref as `Execution { type: WORKFLOW, business_id, run_id }`.
+
+**List paging.** `list_batch_request_to_edge` (`translate/batch.rs:380-389`) maps
+`page_size <= 0 || page_size > FRONTEND_VISIBILITY_MAX_PAGE_SIZE` to
+`FRONTEND_VISIBILITY_MAX_PAGE_SIZE`. That constant moves from private to `pub(crate)`.
+
+**Item retry.** `run_batch_operation_inner` (`crates/tokeira-edge/src/batch_engine.rs:51-92`)
+wraps `apply_operation` in a loop:
+
+```text
+attempts = 1
+loop:
+    sleep(pacing)                        # every attempt is paced
+    result = apply_operation(...)
+    match classify(result, params):
+        Complete            -> complete += 1; break     # Ok or NotFound
+        Retry if attempts <= ITEM_RETRY_LIMIT && !cancelled -> attempts += 1
+        _                   -> failure += 1; break
+```
+
+`classify` is a pure function of `(EdgeResult<()>, &BatchOperationParams)`:
+`Ok(())` and `EdgeError::NotFound` are complete (`NamespaceNotFound` is not, as
+`common.IsNotFoundError` matches only `*serviceerror.NotFound`, `common/util.go:404-407
+@ v1.32.0`); an update-options error whose message contains `is not present in task
+queue`, and a reset by type that finds no workflow task, are non-retryable; everything
+else retries.
+
+Every attempt for one item reuses one request ID. The signal and reset paths today pass
+the batch start's edge request ID (`batch_request_context`,
+`crates/tokeira-edge/src/workflow_service.rs:10477-10484`), which is unique to the job
+and stable across attempts, so a retried signal or reset is deduplicated and a second
+job's is not. The loop keeps that ID; it must not mint one per attempt.
+`ITEM_RETRY_LIMIT = 50` carries a comment citing `service/worker/batcher/workflow.go:24,
+339-342 @ v1.32.0`, and explains that a public start never overrides it, so it is a
+ground-truth constant, not configuration.
+
+**Retry inside an attempt.** `1.32.0` makes each attempt through a client that retries
+the call itself, so one attempt can outlast a short refusal. Tokeira calls the edge in
+process, with no client in between, so `apply_operation` is wrapped in one small
+function, `call_with_client_retry(op, deadline, call)`, that reproduces those timings
+with fixed constants:
+
+- **Attempt bound.** `ITEM_ATTEMPT_TIMEOUT = 30 s`, citing `defaultTaskTimeout`
+  (`service/worker/batcher/activities.go:45, 564-575, 634 @ v1.32.0`). The pacing wait
+  runs inside it, as `1.32.0`'s limiter wait runs inside the bounded context.
+- **Terminate and cancel** (the Go SDK client, `activities.go:682, 687 @ v1.32.0`):
+  wait 200 ms, then double, each wait capped at one tenth of the time left before the
+  deadline (and never under 200 ms), until the deadline
+  (`go.temporal.io/sdk@v1.44.0/internal/internal_retry.go:12-41`;
+  `internal/internal_utils.go:101-103`; `internal/common/retry/interceptor.go:114-145`).
+- **Every other operation** (the frontend client, `common/resource/fx.go:292-299
+  @ v1.32.0`): one retry after 200 ms (`common/util.go:42-43, 169-172 @ v1.32.0`).
+
+Only the load refusals of Requirement 5.4 are retried this way; any other answer ends the
+call at once. The SDK adds up to 20% random jitter to each wait
+(`interceptor.go:32 @ sdk v1.44.0`); Tokeira leaves it out, so tests stay deterministic.
+Jitter only spreads retries in time and changes no outcome. The waits read the batch
+engine's existing clock; the function holds no state between items. Every constant
+carries its citation and says it is ground truth, not configuration.
+
+**Terminate reason.** `apply_operation`'s terminate arm passes the batch entry's
+`reason` (already kept, `crates/tokeira-runtime/src/batch.rs:181-198`) in place of the
+fixed "batch terminate" text (`crates/tokeira-edge/src/workflow_service.rs:3841`), as
+`activities.go:682 @ v1.32.0` passes `batchOperation.Request.Reason`.
+
+**Options batches the merge refuses.** The start no longer runs the options merge:
+`translate/batch.rs:184-186` stops refusing a batch whose `merge_fault` is set. The batch
+starts, each item calls the edge's single-workflow options update, and the merge refuses
+it there with `INVALID_ARGUMENT` and the merge's own text. `classify` treats that answer as
+retryable (it is neither the pinned-version text nor a non-retryable application error,
+`activities.go:848-860, 924-930 @ v1.32.0`), so each item spends 51 attempts and counts
+as one failure. The client retry above does not apply: `INVALID_ARGUMENT` is not a load
+refusal.
+
+### Worker registry (Requirements 6–9)
+
+**Classification at ingest.** `tokeira_types::WorkerHeartbeat`
+(`crates/tokeira-types/src/worker_heartbeat.rs:20-45`) gains
+`pub system_worker: bool`. The edge sets it in `worker_heartbeat_from_proto` from the
+admitted request context: when the context carries a propagated principal, `system_worker
+= principal.type == "temporal"`; otherwise `task_queue.starts_with("temporal-sys-")`.
+Both heartbeat paths (`record_worker_heartbeat`,
+`crates/tokeira-edge/src/grpc/workflow_service.rs:2458-2500`, and the Nexus-poll
+piggyback) use the same function. The store's upsert already replaces the whole
+observation, so re-classification on each heartbeat is free.
+
+**Read rules.** One pure helper in `crates/tokeira-edge/src/worker_inventory.rs`,
+`select_workers(heartbeats, query, include_system) -> Result<Vec<_>, Status>`, drops
+System_Workers unless asked, then applies the filter. `list_workers` calls it before
+`paginate_workers`; the new `count_workers` handler calls it and returns the length.
+`count_workers` admits with `Action::CountWorkers` (added beside `Action::ListWorkers`
+with the same read classification) and replaces the `deferred_unary!` block
+(`grpc/workflow_service.rs:3679-3686`).
+
+**Evaluate-time unknown fields.** `Field::parse` (`worker_inventory.rs:63-81`) gains an
+`Unknown(String)` outcome instead of an error. `Predicate::matches` returns `false` for any
+predicate on `Unknown`, and for a type mismatch that `1.32.0` reports at evaluation time
+(for example a string operator on a time field). The parse step keeps refusing what
+`1.32.0` refuses before evaluation: malformed syntax, with the text
+`malformed query: <reason>`.
+
+**Environment.** No code change; a property test pins the round trip through the
+lossless image.
+
+### Task-queue statistics (Requirements 10–14)
+
+**`TaskEventWindow`.** A pure struct in a new module
+`crates/tokeira-runtime/src/task_event_window.rs`, with a ring of seven 5-second buckets
+(`30s / 5s + 1`, as `newTaskTracker` sizes it, `task_tracker.go:51-66 @ v1.32.0`), a start
+instant and a bucket-start instant, all monotonic `Duration`s supplied by the caller.
+Methods: `inc(now, n)` and `rate(now) -> f32`, where `rate` is total events over
+`min(now - bucket_start + 30s, now - start)` seconds, and zero when that span is not
+positive. It owns no clock and no lock, so it is deterministic under test.
+
+**Broker wiring.** Each broker queue state (`crates/tokeira-runtime/src/broker.rs`) holds
+`added: BTreeMap<i32, TaskEventWindow>`, `dispatched: BTreeMap<i32, TaskEventWindow>`
+keyed by effective priority, and one `rate_limited: TaskEventWindow`.
+
+- `added[pri].inc` where a task enters the broker.
+- `dispatched[pri].inc` where a task is handed to a poller: in both the workflow
+  broker's and the activity broker's take (`broker.rs:2371`, `broker.rs:3728`). Only the
+  activity take calls `DispatchRateLimits::consume`, so that call is not the counting
+  point; `tests/task_queue_stats_test.go:682 @ v1.32.0` asserts a workflow dispatch rate.
+- `rate_limited.inc` where the activity take, made for a waiting poller, finds a ready
+  task whose `DispatchRateLimits::inspect` is `At(_)` or `Blocked`, and where the edge's
+  worker-rate limiter (`crates/tokeira-edge/src/workflow_service.rs:7802-7836`) makes a
+  poller wait while the queue holds a ready task. Both are the Rate_Limited_Match of
+  `matcher_data.go:530-548 @ v1.32.0`. The edge records its event through a broker
+  method, so the window stays in one place.
+
+`BrokerBacklogStats` gains `add_rate: f32`, `dispatch_rate: f32` and
+`rate_limiting_active: bool`; `backlog_stats` and `backlog_stats_by_priority` fill them.
+The queue total sums the per-priority rates and copies the flag, as `MergeStats` does.
+
+**Proto mapping.** `broker_backlog_stats_to_proto` and `task_queue_stats_to_proto`
+(`crates/tokeira-edge/src/grpc/translate.rs:3405-3417, 5574-5586`) copy the three fields.
+The version-absorption merge in `runtime_adapter.rs:974-1010` adds rates and ORs the flag.
+
+**Root partition.** The `DescribeTaskQueue` handler, when `report_stats` is set, parses the
+name with the `/_sys/<base>/<n>` form and refuses `n > 0` with the `1.32.0` text before
+reading the broker.
+
+**Worker-commands queues.** One edge function mirrors `tqid.PartitionFromProto`'s
+worker-commands branch (`common/tqid/task_queue_id.go:186-194 @ v1.32.0`): a non-root
+partition name is refused first, then a task type other than Nexus. The workflow and
+activity poll translators call it before long-poll admission, and `DescribeTaskQueue`
+calls it with the request's type after the frontend's unspecified-to-workflow default.
+The type is rendered with the Go short names `Workflow` and `Activity`.
+
+**Auto-enroll and poller groups.** No code change: `poller_autoscaling_auto_enroll` stays
+`false` and `poller_groups_info` stays `None`. The `#[allow(deprecated)]` comments that
+name this spec as the owner of `poller_group_infos` migration are reworded to state the
+current contract: `1.32.0` never populates either field.
+
+## Data Models
+
+| Type | Change | Persisted? |
+|---|---|---|
+| `tokeira_types::WorkerHeartbeat` | `+ system_worker: bool` | No (process-local) |
+| `tokeira_runtime::BatchOperationSnapshot` | `+ visibility_query`, `+ executions` (copied from the entry) | No |
+| `tokeira_runtime::BrokerBacklogStats` | `+ add_rate`, `+ dispatch_rate`, `+ rate_limiting_active` | No |
+| `tokeira_runtime::TaskEventWindow` | new, pure | No |
+
+Two new named types or fields beyond existing structs: `TaskEventWindow` and
+`Action::CountWorkers`.
+
+## Correctness Properties
+
+### Property 1: Workflow batch types are total and never legacy
+
+*For any* batch operation variant, the proto `operation_type` is the Workflow_Batch_Type
+listed in Requirement 1.1 or, for the two activity variants, `UNPAUSE_ACTIVITY` or
+`UPDATE_ACTIVITY_OPTIONS`; it is never a value in 1–6.
+
+**Validates: Requirements 1.1, 1.2, 1.3**
+
+### Property 2: Start validation agrees with the reference order
+
+*For any* generated `StartBatchOperationRequest` (operation present or absent, empty or
+non-empty reason, namespace, job ID, any subset of the three selectors, target types
+drawn from all `ExecutionType` values, and each operation's own fields), the edge's
+result equals a reference model that applies the `1.32.0` checks in the order of
+Requirement 2.8 and returns the first failing text, or admits.
+
+**Validates: Requirements 2.1–2.8**
+
+### Property 3: The selector echo round-trips
+
+*For any* admitted batch started with a query, `executions`, or `target_executions`,
+describe returns exactly that query with empty executions, or exactly the executions as
+`EXECUTION_TYPE_WORKFLOW` entries in order with an empty query.
+
+**Validates: Requirements 3.1, 3.2, 3.3**
+
+### Property 4: A default list returns every job up to the cap
+
+*For any* store of `n` jobs in a namespace and any `page_size` in `i32`, the first page has
+`min(n, effective)` jobs where `effective` is `page_size` when `1 <= page_size <= 1000` and
+1000 otherwise, and paging through all pages yields every job exactly once.
+
+**Validates: Requirements 4.1**
+
+### Property 5: Item counts follow the attempt outcomes
+
+*For any* batch of items, each with a generated outcome sequence over {Ok, NotFound,
+load refusal, other error, non-retryable update-options error}, and any cancellation
+point, the final counters equal the reference: an item is complete if its first
+non-retryable outcome within 51 attempts is Ok or NotFound, failed otherwise; items
+after cancellation are not counted; `complete + failure <= total` and equals `total`
+without cancellation; every attempt for one item carries the same request ID, and no
+two jobs share one.
+
+**Validates: Requirements 5.1–5.6, 5.8, 16.3**
+
+### Property 5a: Retries inside an attempt follow the client timings
+
+*For any* operation kind, attempt start, scripted sequence of call outcomes (load refusal,
+other error, success) and pacing wait, the calls `call_with_client_retry` makes and the
+waits between them equal the reference: for terminate and cancel, waits of 200 ms
+doubling, each capped at one tenth of the time left and at least 200 ms, and no call after
+the 30-second deadline; for any other operation, at most two calls 200 ms apart; any
+answer other than a load refusal ends the attempt at once.
+
+**Validates: Requirements 5.9**
+
+### Property 6: System workers are excluded consistently
+
+*For any* set of heartbeats with generated task queues (some `temporal-sys-…`), optional
+principals of type `temporal` or another type, and any query, `CountWorkers` equals the
+number of workers an unpaged `ListWorkers` returns for the same `query` and
+`include_system_workers`; a worker appears with the flag false exactly when it is not a
+System_Worker under Requirement 6.1–6.2; `DescribeWorker` finds every worker.
+
+**Validates: Requirements 6.1–6.5, 7.1, 7.2**
+
+### Property 7: Unknown fields match nothing and never fail
+
+*For any* parseable query built from known and unknown field names joined by `AND`/`OR`,
+evaluation never returns an error, and the matched set equals a reference evaluator in
+which every predicate on an unknown field is false.
+
+**Validates: Requirements 8.1, 8.2, 8.3**
+
+### Property 8: Environment round-trips
+
+*For any* `EnvironmentInfo`, including unknown enum values and several hosting
+environments, `DescribeWorker` and `ListWorkers.workers_info` return it byte-for-byte
+after re-encoding.
+
+**Validates: Requirements 9.1**
+
+### Property 9: Window arithmetic
+
+*For any* timeline of `inc` and `rate` calls at generated monotonic instants, `rate`
+equals a reference that keeps every event with its instant and divides the events whose
+bucket lies within the last seven buckets by `min(now - bucket_start + 30s, now - start)`;
+`rate > 0` exactly when such an event exists.
+
+**Validates: Requirements 11.1, 11.2, 11.3, 11.7**
+
+### Property 10: Merging adds rates and ORs the flag
+
+*For any* set of per-priority statistics, the queue total's rates equal the sum and its
+flag equals the OR; absorbing unversioned statistics into a version obeys the same law.
+
+**Validates: Requirements 11.5, 11.6**
+
+### Property 11: Refusals on partition names and worker-commands queues
+
+*For any* task queue name and kind, a stats describe on `/_sys/<base>/<n>` with `n > 0`
+returns the root-partition text and every other name does not; a workflow or activity
+poll, or a workflow, activity or unspecified-type describe, of kind `WORKER_COMMANDS`
+returns the non-zero-partition text for a partition `n > 0` and otherwise the
+worker-commands text naming its Go short task type and base name; a Nexus poll of kind
+`WORKER_COMMANDS` returns the non-zero-partition text for `n > 0` and is admitted on the
+root partition; and every other kind does not.
+
+**Validates: Requirements 12.1, 12.2, 14.1–14.5**
+
+## Error Handling
+
+| Condition | Status | Text |
+|---|---|---|
+| Missing operation, reason, namespace or selector | `INVALID_ARGUMENT` | `must provide required parameters: BatchType,Reason,Namespace, AND one of (Query OR Executions OR TargetExecutions)` |
+| Missing job ID | `INVALID_ARGUMENT` | `JobId is not set on request.` |
+| Two selectors | `INVALID_ARGUMENT` | `visibility query, executions, and target executions are mutually exclusive` |
+| Wrong target type | `INVALID_ARGUMENT` | `target_executions[<i>] has type <TYPE>, but operation <go type> requires EXECUTION_TYPE_WORKFLOW` |
+| Bad visibility query | `INVALID_ARGUMENT` | `invalid visibility query: <error>` |
+| Malformed worker query | `INVALID_ARGUMENT` | `malformed query: <reason>` |
+| Stats on a non-root partition | `INVALID_ARGUMENT` | `DescribeTaskQueue stats are only supported for the root partition` |
+| Workflow, activity or Nexus poll, or describe, on a worker-commands partition `n > 0` | `INVALID_ARGUMENT` | `worker-commands partitions cannot have non-zero partition ID. base name: <base>` |
+| Workflow/activity poll or describe on a worker-commands queue | `INVALID_ARGUMENT` | `worker-commands partitions must have nexus task type, got: <Workflow\|Activity>. base name: <name>` |
+| Malformed `target_executions` type | `INVALID_ARGUMENT` | uses Go short names: `... has type Activity, but operation <go type> requires Workflow` |
+| Unsupported worker-query form | `INVALID_ARGUMENT` | `operation is not supported: <reason>` |
+
+## Differences from `1.32.0` that remain
+
+- **System dispatch ceiling.** `1.32.0` caps each task-queue partition at a stock
+  1000 dispatches per second (`common/dynamicconfig/constants.go:37-41`;
+  `service/matching/ratelimit_manager.go:140-167 @ v1.32.0`), and a match it holds back
+  sets `rate_limiting_active`. Tokeira adopts no dynamic-config rate limits and has no
+  such ceiling; it refuses work only on load signals. A queue dispatching faster than
+  that ceiling with no user limit reports `true` on `1.32.0` and `false` on Tokeira.
+- **Batch durability.** A `1.32.0` batch is a workflow and survives a restart; a Tokeira
+  batch entry lives in the process. This spec does not change that; it is recorded for
+  the batch transport spec's owner.
+
+## Testing Strategy
+
+- Each property has a `proptest` test with at least 100 cases, tagged
+  `// Feature: v132-batch-operations-and-workers, Property N: <title>`.
+- Properties 1–5 live in `crates/tokeira-edge` (`translate/batch.rs` tests and a
+  `batch_engine` test module that drives `classify` and the loop with a scripted
+  `apply_operation`). Properties 6–8 live beside `worker_inventory.rs`. Property 9 lives
+  in `task_event_window.rs`; Properties 10–11 in the edge translation tests.
+- Example tests pin the corpus examples cited in the requirements: the three-batch list,
+  the `CountWorkers` five answers, the rate-limited queue.
+- Corpus checkpoints run on Conformance_Branch against `tokeirad --features
+  conformance`, three times each.
+
+## Migration and Rollout
+
+No stored data changes, so no migration. The `compat/temporal-1.32` branch carries the
+change; `main` keeps `1.31.0` behaviour until the umbrella's claim flip.

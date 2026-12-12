@@ -1,0 +1,146 @@
+# Implementation Plan
+
+Groups A–C land as three PRs on `compat/temporal-1.32` after this spec is approved,
+in order. Every task cites the requirement it implements, and every design property
+has a required property-based test task. Corpus checkpoints run the named suites on
+`tokeira/conformance-v1.32.0` three times against `tokeirad` built with
+`--features conformance`.
+
+- [ ] 1. Group A — time skipping
+  - [ ] 1.1 One refusal seam
+    - Add `ProtoConversionError::Unimplemented(String)` and map it to
+      `Status::unimplemented` in `proto_conversion_status`. Add the shared
+      `TIME_SKIPPING_NOT_ENABLED` constant and `refuse_time_skipping`. Remove
+      `time_skipping_requests_behavior` and `reject_behavioral_time_skipping`.
+    - _Requirements: 1.5_
+  - [ ] 1.2 Start and update-with-start
+    - Refuse a present config last among the start translator's checks. Confirm that
+      the multi-operation shaping returns the leg's `UNIMPLEMENTED` as the top-level
+      code, with the update leg `ABORTED`.
+    - _Requirements: 1.1, 1.2, 1.4_
+  - [ ] 1.3 Signal-with-start
+    - Move the refusal into the translator after the search-attribute, priority and
+      link checks. Drop the runtime-deferred time-skipping refusal.
+    - _Requirements: 1.3, 1.4_
+  - [ ] 1.4 Options update, reset, batch
+    - Options: refuse after the priority fault. Reset: a first pass over the post-reset
+      options operations before the existing loop. Batch: the options and reset arms,
+      after the presence checks.
+    - _Requirements: 3.1, 3.2, 3.3, 3.4_
+  - [ ] 1.5 Partial-path merge fault
+    - Extend `workflow_execution_options_change` so `merge_fault` carries the
+      time-skipping partial-update text after the versioning faults. Update
+      `request_validation_tests.rs` to move the six `time_skipping_config.*` paths
+      from "accepted and unused" to refused.
+    - _Requirements: 4.1, 4.2, 4.3, 4.4_
+  - [ ] 1.6 `PollWorkflowExecutionTimeSkipping`
+    - Replace the deferred stub: execution checks, namespace resolution, then the
+      refusal. Update `FEATURE_MATRIX`, `grpc_deferred_handlers.rs` and the
+      behaviour-harness RPC table if it asserts the stub text.
+    - _Requirements: 2.1, 2.2, 2.3, 2.4_
+  - [ ] 1.7 Propagation stays empty
+    - A serializer test that a started, child-initiated and options-updated event
+      leave every time-skipping field at its default, and that describe leaves
+      `time_skipping_info` absent.
+    - _Requirements: 5.1, 5.2, 5.3_
+  - [ ] 1.8 Property test: Property 1 — any present time-skipping config is refused at its place in order
+    - Generated requests for the six calls with an optional config (empty or populated)
+      and at most one earlier fault from that call's order.
+    - Tag: `// Feature: v132-gated-surfaces, Property 1: any present time-skipping config is refused at its place in order`
+    - _Requirements: 1.1–1.5, 3.1–3.4_
+  - [ ] 1.9 Property test: Property 2 — the poll answers in three steps
+    - Tag: `// Feature: v132-gated-surfaces, Property 2: the poll answers in three steps`
+    - _Requirements: 2.1–2.3_
+  - [ ] 1.10 Property test: Property 3 — partial time-skipping masks are refused after versioning faults
+    - Tag: `// Feature: v132-gated-surfaces, Property 3: partial time-skipping masks are refused after versioning faults`
+    - _Requirements: 4.1–4.4_
+  - [ ] 1.11 Checkpoint: bar green; `TestTimeSkippingTestSuite/TestTimeSkipping_FeatureDisabled`
+    passes, and the time-skipping Registry_Skips are recorded, three clean runs each of
+    `TestTimeSkippingTestSuite`, `TestTimeSkippingFastForwardFunctionalSuite` and
+    `TestTimeSkippingPropagationTestSuite`; Ledger rows added.
+    - _Requirements: 11.1, 11.2, 11.5_
+
+- [ ] 2. Group B — completion pagination, capabilities, worker config
+  - [ ] 2.1 Carry `paginated` from the edge to the runtime
+    - Set it from `intermediate_page || page_number > 0` on the edge request.
+    - _Requirements: 6.1, 6.4_
+  - [ ] 2.2 Refuse after the kernel's validation, before commit
+    - In the runtime's completion path, after the kernel accepts the completion,
+      refuse a paginated one with a typed error and drop the transition. Map the error
+      to `FAILED_PRECONDITION` with the namespace name in `crates/tokeira-edge/src/errors.rs`.
+      In the edge, skip the `query_results` hand-over for a paginated completion.
+    - _Requirements: 6.1, 6.2, 6.3, 6.5_
+  - [ ] 2.3 Property test: Property 4 — paginated completions leave the run unchanged
+    - Tag: `// Feature: v132-gated-surfaces, Property 4: paginated completions leave the run unchanged`
+    - _Requirements: 6.1–6.5_
+  - [ ] 2.4 Completion size limit
+    - Add `WORKFLOW_TASK_COMPLETION_SIZE_LIMIT_ERROR` with its citation and emit it;
+      emit the kernel's blob and memo limits, `poller_autoscaling = true` and
+      `supports_schedules = true`; pin every value in `capability_policy.rs`.
+    - _Requirements: 7.1–7.6_
+  - [ ] 2.5 Worker config stock texts
+    - Replace the two deferred stubs with the stock refusals. Move their matrix
+      entries to this spec.
+    - _Requirements: 8.1, 8.2, 8.3_
+  - [ ] 2.6 Ledger and documentation
+    - Keep the seven keys of the Contract Policy table as pinned behavioural constants
+      owned by this spec; update `frontend.WorkerCommandsEnabled`'s treatment text
+      and owner. Remove the four rows from `UNSUPPORTED_FIELDS.md` and add the
+      external-storage sentence, restate the two `time_skipping_config` rows, and record
+      the old-layout `TimeSkippingConfig` and options-batch differences.
+    - _Requirements: 11.3, 11.4, 12.1_
+  - [ ] 2.7 Checkpoint: bar green; `TestWorkflowCompletionPaginationTestSuite/TestPaginationDisabledRejected`
+    passes; the pagination and worker-command Registry_Skips are recorded; three clean
+    runs each of `TestWorkflowCompletionPaginationTestSuite`, `TestWorkerCommandsTaskSuite`
+    and `TestDispatchCancelToWorkerWithEagerActivity`; Ledger rows added.
+    - _Requirements: 11.1, 11.2, 11.5_
+
+- [ ] 3. Group C — event-group markers and the external-storage cause
+  - [ ] 3.1 Kernel marker type and envelope fields
+    - `EventGroupMarker`, `HistoryEvent.event_group_markers` and
+      `HistoryEvent.user_metadata` (appended last), and
+      `WorkflowTaskCompletedRequest.command_annotations`. Every `HistoryEvent`
+      literal in the workspace gains the field.
+    - _Requirements: 9.4, 9.6, 9.7_
+  - [ ] 3.2 History-batch envelope version, written only when needed
+    - Follow the umbrella's § Stored history across the delta specs. If
+      `v132-worker-deployments` has not yet introduced the shared new version, introduce
+      it here: a new magic, a frozen decoder for today's layout (`"TKH2"` and `"TKHB"`)
+      that sets empty markers and no metadata, and frozen-bytes fixtures. If it has, add
+      these two fields to that same version. Write the new version only for a batch
+      with a marker or command metadata, in `encode_history_events` and in
+      `reset_history_batches`' size arithmetic; update the module docs' frozen-layout
+      statement; fix the raw `Vec<HistoryEvent>` fixtures at `codec.rs:307`.
+    - Release note: the runs a rollback can no longer read (design § Data Models).
+    - _Requirements: 9.6_
+  - [ ] 3.3 Kernel attaches markers to the recording event
+    - For the sixteen marker-bearing command kinds, put the command's markers and
+      `user_metadata` on the first event it records; ignore them for every other kind.
+    - _Requirements: 9.1, 9.2, 9.3, 9.7_
+  - [ ] 3.4 Edge in and out
+    - The command translator collects markers and `user_metadata` per command index;
+      the history serializer writes them for every event.
+    - _Requirements: 9.4, 9.5_
+  - [ ] 3.5 Property test: Property 5 — markers land on the recording event, unchanged
+    - Tag: `// Feature: v132-gated-surfaces, Property 5: markers land on the recording event, unchanged`
+    - _Requirements: 9.1–9.6_
+  - [ ] 3.6 Property test: Property 6 — each batch is written in the oldest layout that holds it, and every layout reads
+    - Generated batches with and without markers or metadata, plus the frozen fixtures.
+    - Tag: `// Feature: v132-gated-surfaces, Property 6: each batch is written in the oldest layout that holds it, and every layout reads`
+    - _Requirements: 9.6_
+  - [ ] 3.7 Reported causes recorded verbatim
+    - `WorkflowTaskFailedCause::Reported(i32)`, appended as the last variant; every
+      cause number without a named variant maps to it and back; cause 36 keeps
+      terminating the run.
+    - _Requirements: 10.1, 10.2, 10.2a, 10.3_
+  - [ ] 3.8 gRPC round trip
+    - A start-timer command with a label marker reads back from
+      `GetWorkflowExecutionHistory`, with its command's `user_metadata`; workflow tasks
+      failed with causes 38 and 7 read back as 38 and 7.
+    - _Requirements: 9.5, 10.2_
+  - [ ] 3.9 Checkpoint: bar green; three clean runs each of `TestTimeSkippingTestSuite`,
+    `TestTimeSkippingFastForwardFunctionalSuite`, `TestTimeSkippingPropagationTestSuite`,
+    `TestWorkflowCompletionPaginationTestSuite`, `TestWorkerCommandsTaskSuite` and
+    `TestDispatchCancelToWorkerWithEagerActivity` stay at their Group A and Group B
+    outcomes; Ledger rows confirmed.
+    - _Requirements: 11.5_

@@ -253,7 +253,7 @@ Sanctioned exceptions, each returning exactly what `1.32.0` returns:
 | `history.maxTotalUpdates` | `2000` | conformance-only override, `Wired` | enforce at admission |
 | `history.enableCHASMSignalBacklinks` | `false` | pinned-behavioral-constant | change to conformance-only override, `Wired`; gates signal `request_id_infos` |
 | `history.enableUpdateCallbacks` | `false` | pinned false | unchanged; request-id precondition only |
-| `history.enableSignalWithStartFromWorkflow` | `false` | pinned false | unchanged (D5) |
+| `history.enableSignalWithStartFromWorkflow` | `false` | pinned false | change to conformance-only override, `Wired` (owned by `v132-nexus`) |
 | `history.enableUpdateWithStartRetryOnClosedWorkflowAbort`, `…RetryableErrorOnClosedWorkflowAbort` | `true` | pinned | behave as `true` |
 | `system.enableActivityEagerExecution` | `true` | pinned true | behave as `true` |
 | `system.maxServiceErrorMessageLength` | `4000` | pinned | implement at the edge |

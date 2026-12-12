@@ -7,17 +7,9 @@
 //! and maps [`ChasmError`] to the edge's [`EdgeError`]. It does **not** implement
 //! activity semantics.
 //!
-//! ## The gate (Requirement 11.10)
-//!
-//! Standalone activities are ahead of the `v1.31.0` baseline behavioural claim, so
-//! they are gated off by default. When disabled, every operation returns
-//! [`EdgeError::Unimplemented`] carrying the targeted-release message
-//! ("Standalone activity is disabled"), ground-truthed to
-//! `chasm/lib/activity/frontend.go:36 @ v1.31.0`
-//! (`serviceerror.NewUnimplemented("Standalone activity is disabled")`). With the
-//! gate off the wire answer is `UNIMPLEMENTED`, which matches the conformance
-//! matrix; the feature only serves once an operator enables it (the
-//! conformance-override gate declares that deviation — a separate finish-line item).
+//! Standalone activities default to enabled (chasm/lib/activity/config.go:11-15 @ v1.32.0).
+//! An explicit opt-out refuses calls before validation with "Standalone activity is disabled"
+//! (chasm/lib/activity/frontend.go:41,97-100 @ v1.32.0).
 //!
 //! ## Surface
 //!
@@ -53,6 +45,10 @@ use tokeira_chasm_activity::{
     next_callback_retry_deadline, next_timeout_deadline, retry_decision, timeout_event,
     validate_and_normalize,
 };
+use tokeira_proto::{
+    enums::TimeoutType,
+    failure::{Failure, failure::FailureInfo},
+};
 use tokeira_runtime::{
     StartLimit, StartRefusedForLoad,
     admission::StartCall,
@@ -67,8 +63,7 @@ use crate::{
 
 /// Temporal's namespace-scoped standalone-activity admission setting.
 ///
-/// `chasm/lib/activity/config.go @ v1.31.0` defines the false default and
-/// `chasm/lib/activity/frontend.go @ v1.31.0` consults it on every request.
+/// The default is true (chasm/lib/activity/config.go:11-15 @ v1.32.0).
 #[cfg(feature = "conformance")]
 const STANDALONE_ACTIVITIES_KEY: &str = "activity.enableStandalone";
 #[cfg(feature = "conformance")]
@@ -119,6 +114,8 @@ fn activity_long_poll_buffer(configured: std::time::Duration) -> std::time::Dura
 /// handler translates the proto request into).
 #[derive(Debug, Clone)]
 pub struct StartActivity {
+    /// Capped delay before the first dispatch. Preserve an explicit zero on Describe.
+    pub start_delay_nanos: Option<i64>,
     /// Validated completion destinations; Internal destinations are authored by executors.
     pub callbacks: Vec<CallbackSpec>,
     /// Exact worker release for internally staged work; public starts leave it absent.
@@ -199,6 +196,16 @@ pub struct StartActivityOutcome {
 /// responses).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActivityDescription {
+    /// Delay supplied at creation, absent for an immediate start without a delay.
+    pub start_delay_nanos: Option<i64>,
+    /// First dispatch remains fixed across retries.
+    pub execution_time_nanos: i64,
+    /// Worker client name at the most recent pickup, empty if absent.
+    pub sdk_name: String,
+    /// Worker client version at the most recent pickup, empty if absent.
+    pub sdk_version: String,
+    /// Terminal retry decision or the unspecified wire value for older executions.
+    pub retry_state: i32,
     /// Persisted callback state in attach order; the wire gate controls disclosure.
     pub callbacks: Vec<ActivityCallback>,
     /// Current status.
@@ -215,10 +222,10 @@ pub struct ActivityDescription {
     pub result: Vec<u8>,
     /// Failure message (set on a terminal failure).
     pub failure: String,
-    /// Full encoded `Failure` proto recorded on a worker failure (empty unless the
-    /// activity failed with a structured failure) — the source for the describe
-    /// outcome's `failure`.
+    /// Explicit terminal failure, also used for the attempt on legacy records.
     pub failure_payload: Vec<u8>,
+    /// A present empty payload means the schedule expired without a failed attempt.
+    pub attempt_failure_payload: Option<Vec<u8>>,
     /// Schedule-to-close timeout in nanoseconds (`0` = unset).
     pub schedule_to_close_nanos: i64,
     /// Schedule-to-start timeout in nanoseconds (`0` = unset).
@@ -227,7 +234,7 @@ pub struct ActivityDescription {
     pub start_to_close_nanos: i64,
     /// Heartbeat timeout in nanoseconds (`0` = unset).
     pub heartbeat_nanos: i64,
-    /// Last scheduled time in Unix nanoseconds.
+    /// Original schedule time before any delay or backoff.
     pub scheduled_time_nanos: i64,
     /// Scheduled time of the current attempt, including retry backoff.
     pub attempt_scheduled_time_nanos: i64,
@@ -425,6 +432,19 @@ impl ActivityTaskToken {
         Some((task, component_ref))
     }
 
+    fn check_namespace(&self, request_namespace_id: &str) -> EdgeResult<()> {
+        // The interceptor checks the outer namespace before the handler
+        // consults the switch. The component reference belongs to the handler
+        // (common/rpc/interceptor/namespace_validator.go:244-249,355-363 and
+        // service/frontend/workflow_handler.go:1445-1458 @ v1.32.0).
+        if self.namespace_id != request_namespace_id {
+            return Err(EdgeError::BadRequest(
+                "Operation requested with a token from a different namespace.".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     fn execution_key(&self) -> ExecutionKey {
         ExecutionKey::new(
             self.ref_namespace_id.clone(),
@@ -486,10 +506,8 @@ pub(crate) struct DispatchEntry {
     pub(crate) stamp: i64,
     /// Exact scoped release; absent targets admit only unscoped workers.
     pub(crate) target: Option<DeploymentVersionTarget>,
-    /// Earliest Unix-nanosecond time this dispatch may be handed to a worker. A
-    /// retry stages this at `now + backoff` so the new attempt is not pollable until
-    /// its backoff elapses (`statemachine.go:119 @ v1.31.0`); the first attempt
-    /// carries `None` (immediate).
+    /// Start delay and retry backoff both defer matching until this absolute time.
+    /// An immediate first attempt has no deadline (chasm/lib/activity/statemachine.go:76-83 @ v1.32.0).
     pub(crate) fire_at: Option<i64>,
 }
 
@@ -572,6 +590,14 @@ impl ActivityDispatchQueue {
                 })
             })
             .collect()
+    }
+
+    /// Rebuild can skip the component read for a known attempt. A concurrent
+    /// miss is harmless because enqueue checks again under the queue lock.
+    pub(crate) fn contains_attempt(&self, key: &ExecutionKey, stamp: i64) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| state.seen.contains(&(key.clone(), stamp)))
     }
 
     pub(crate) fn enqueue(&self, task_queue: String, entry: DispatchEntry) {
@@ -801,9 +827,16 @@ impl ActivityBridge {
         ActivityTaskToken::decode_proto(task_token).is_some()
     }
 
+    /// Oversized heartbeats enter failure handling, where the namespace and
+    /// switch errors must precede failure validation too.
+    pub(crate) fn admit_failure_token(&self, token: &[u8], namespace_id: &str) -> EdgeResult<()> {
+        ActivityTaskToken::decode(token)?.check_namespace(namespace_id)?;
+        self.ensure_enabled()
+    }
+
     /// The enable gate (Requirement 11.10): when off, every operation is rejected
     /// with the targeted-release `Unimplemented` status.
-    fn ensure_enabled(&self) -> EdgeResult<()> {
+    pub(crate) fn ensure_enabled(&self) -> EdgeResult<()> {
         if self.is_enabled() {
             Ok(())
         } else {
@@ -1034,11 +1067,18 @@ impl ActivityBridge {
         self.apply_event(
             key,
             ActivityEvent::Started {
+                sdk_name: None,
+                sdk_version: None,
                 started_time_nanos,
                 identity,
             },
         )
         .await
+    }
+
+    /// Compare future dispatch times with the same clock that scheduled them.
+    pub(crate) fn now(&self) -> i64 {
+        self.engine.now()
     }
 
     /// Worker-facing: record successful completion.
@@ -1070,27 +1110,46 @@ impl ActivityBridge {
         let reference = self.activity_ref(key);
         let typed = TypedEngine::<ActivityExecution>::new(self.engine.clone());
         // The retry-vs-terminal decision is made INSIDE the fenced closure so it runs
-        // against the committed live state and re-runs on a conflict. A worker failure
-        // is retryable iff it carries an `ApplicationFailureInfo` that is not marked
-        // non-retryable and whose type is not in the policy's non-retryable list
-        // (`HandleFailed @ v1.31.0`); a retryable failure then defers to the pure
-        // `retry_decision` (`shouldRetry`), honouring `NextRetryDelay` as the
-        // override interval. Non-retryable, or no retry budget, goes terminal.
+        // against the committed live state and re-runs on a conflict. Classify
+        // the full failure before limiting what a retry retains so the worker's
+        // type and NextRetryDelay still govern the decision
+        // (chasm/lib/activity/activity.go:626-653,1374-1378 @ v1.32.0).
         let (_, committed) = typed
             .update(&reference, move |activity, ctx| {
                 let state = activity.activity_state().cloned().unwrap_or_default();
                 let now = ctx.now_unix_nanos();
                 let (retryable, override_nanos) =
                     classify_worker_failure(&failure_payload, &state.retry_policy);
-                let event = match retryable.then(|| retry_decision(&state, now, override_nanos)) {
-                    Some(RetryOutcome::Reschedule(interval)) => ActivityEvent::Rescheduled {
-                        failure: failure.clone(),
-                        identity: identity.clone(),
-                        last_heartbeat_details: last_heartbeat_details.clone(),
-                        interval_nanos: interval,
-                    },
-                    // Not retryable, or retryable but out of attempts/budget: terminal.
-                    _ => ActivityEvent::Failed {
+                // Cancellation wins over a non-retryable failure, which itself
+                // wins over an exhausted budget (chasm/lib/activity/activity.go:1430-1441 @ v1.32.0).
+                let decision = if retryable || state.status() == ActivityStatus::CancelRequested {
+                    retry_decision(&state, now, override_nanos)
+                } else {
+                    RetryOutcome::Terminal(tokeira_proto::enums::RetryState::NonRetryableFailure)
+                };
+                let event = match decision {
+                    RetryOutcome::Reschedule(interval) => {
+                        let retained = tokeira_runtime::retained_activity_failure(
+                            tokeira_types::Payload::new(failure_payload.clone()),
+                        );
+                        // The message is stored separately too. Keep it in sync
+                        // without decoding the common, unchanged payload again.
+                        let message = if retained.data == failure_payload {
+                            failure.clone()
+                        } else {
+                            tokeira_proto::conversions::common::payload_to_failure(&retained)
+                                .message
+                        };
+                        ActivityEvent::Rescheduled {
+                            failure_payload: retained.data,
+                            failure: message,
+                            identity: identity.clone(),
+                            last_heartbeat_details: last_heartbeat_details.clone(),
+                            interval_nanos: interval,
+                        }
+                    }
+                    RetryOutcome::Terminal(retry_state) => ActivityEvent::Failed {
+                        retry_state,
                         failure: failure.clone(),
                         failure_payload: failure_payload.clone(),
                         identity: identity.clone(),
@@ -1121,7 +1180,6 @@ impl ActivityBridge {
         request_namespace_id: &str,
         details: Vec<u8>,
     ) -> EdgeResult<bool> {
-        self.ensure_enabled()?;
         let token = ActivityTaskToken::decode(task_token)?;
         self.validate_token(&token, request_namespace_id).await?;
         let key = token.execution_key();
@@ -1148,6 +1206,24 @@ impl ActivityBridge {
         task_queue: &str,
         worker_identity: &str,
         admitted: Option<&DeploymentVersionTarget>,
+    ) -> EdgeResult<Option<PolledActivityTask>> {
+        self.poll_activity_task_with_headers(
+            task_queue,
+            worker_identity,
+            admitted,
+            &http::HeaderMap::new(),
+        )
+        .await
+    }
+
+    /// Both immediate and waiting polls must record the SDK on the fenced pickup
+    /// (chasm/lib/activity/statemachine.go:148-151 @ v1.32.0).
+    pub(crate) async fn poll_activity_task_with_headers(
+        &self,
+        task_queue: &str,
+        worker_identity: &str,
+        admitted: Option<&DeploymentVersionTarget>,
+        headers: &http::HeaderMap,
     ) -> EdgeResult<Option<PolledActivityTask>> {
         self.ensure_enabled()?;
         let queue = self
@@ -1196,8 +1272,22 @@ impl ActivityBridge {
             // pickup even if the worker never responds (the start-to-close timer
             // then fences the lost attempt).
             let started_at = self.engine.now();
+            let header = |key: &str| {
+                headers
+                    .get(key)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned)
+            };
             if let Err(error) = self
-                .record_started(entry.key.clone(), started_at, worker_identity.to_owned())
+                .apply_event(
+                    entry.key.clone(),
+                    ActivityEvent::Started {
+                        started_time_nanos: started_at,
+                        identity: worker_identity.to_owned(),
+                        sdk_name: header("client-name"),
+                        sdk_version: header("client-version"),
+                    },
+                )
                 .await
             {
                 queue.retry_pickup(task_queue, entry);
@@ -1228,7 +1318,7 @@ impl ActivityBridge {
                 scheduled_time_nanos: state.scheduled_time_nanos,
                 attempt_scheduled_time_nanos: state.attempt_scheduled_time_nanos,
                 // The pickup time this poll just recorded (state was read pre-start,
-                // so use the value handed to record_started, not state).
+                // so use the time passed into the transition).
                 started_time_nanos: started_at,
                 priority: state.priority,
                 header: state.header,
@@ -1242,7 +1332,7 @@ impl ActivityBridge {
     ///
     /// The shared activity poll may cancel this wait, but never a pickup. Rechecking
     /// after registration closes the empty-check/enqueue race, including a queue's
-    /// first dispatch. Delayed retries wake only at their CHASM release time.
+    /// first dispatch. Both start delay and retry backoff use the CHASM clock.
     pub(crate) async fn wait_for_pollable_activity(
         &self,
         task_queue: &str,
@@ -1287,7 +1377,6 @@ impl ActivityBridge {
         result: Vec<u8>,
         identity: String,
     ) -> EdgeResult<()> {
-        self.ensure_enabled()?;
         let token = ActivityTaskToken::decode(task_token)?;
         self.validate_token(&token, request_namespace_id).await?;
         self.record_completed(token.execution_key(), result, identity)
@@ -1308,7 +1397,6 @@ impl ActivityBridge {
         last_heartbeat_details: Vec<u8>,
         identity: String,
     ) -> EdgeResult<()> {
-        self.ensure_enabled()?;
         let token = ActivityTaskToken::decode(task_token)?;
         self.validate_token(&token, request_namespace_id).await?;
         self.record_failed(
@@ -1335,7 +1423,6 @@ impl ActivityBridge {
         request_namespace_id: &str,
         details: Vec<u8>,
     ) -> EdgeResult<()> {
-        self.ensure_enabled()?;
         let token = ActivityTaskToken::decode(task_token)?;
         self.validate_token(&token, request_namespace_id).await?;
         self.apply_event(token.execution_key(), ActivityEvent::Canceled { details })
@@ -1533,14 +1620,8 @@ impl ActivityBridge {
         token: &ActivityTaskToken,
         request_namespace_id: &str,
     ) -> EdgeResult<()> {
-        // Check 1 — the namespace-validator interceptor: the request namespace must
-        // match the token's top-level namespace (`errTaskTokenNamespaceMismatch`,
-        // `common/rpc/interceptor/namespace_validator.go:354 @ v1.31.0`).
-        if token.namespace_id != request_namespace_id {
-            return Err(EdgeError::BadRequest(
-                "Operation requested with a token from a different namespace.".to_owned(),
-            ));
-        }
+        token.check_namespace(request_namespace_id)?;
+        self.ensure_enabled()?;
         // Check 2 — `validateActivityTaskToken`: the request namespace must also
         // match the *component ref's* namespace. This is what catches a token whose
         // ref was swapped to another namespace while the top-level namespace still
@@ -1804,6 +1885,7 @@ pub(crate) async fn start_activity(
         req.run_id.clone(),
     );
     let state = ActivityState {
+        start_delay_nanos: req.start_delay_nanos,
         version_target: req.version_target,
         activity_id: req.activity_id,
         activity_type: req.activity_type,
@@ -1899,6 +1981,11 @@ fn description_from(
         .map_err(|e| EdgeError::Internal(format!("decode activity state: {e}")))?;
     Ok(ActivityDescription {
         status: state.status(),
+        execution_time_nanos: state.first_dispatch_nanos(),
+        start_delay_nanos: state.start_delay_nanos,
+        sdk_name: state.sdk_name.unwrap_or_default(),
+        sdk_version: state.sdk_version.unwrap_or_default(),
+        retry_state: state.retry_state.unwrap_or_default(),
         callbacks: state.callbacks,
         attempt: state.attempt,
         activity_type: state.activity_type,
@@ -1907,6 +1994,7 @@ fn description_from(
         result: state.result,
         failure: state.failure,
         failure_payload: state.failure_payload,
+        attempt_failure_payload: state.attempt_failure_payload,
         schedule_to_close_nanos: state.schedule_to_close_nanos,
         schedule_to_start_nanos: state.schedule_to_start_nanos,
         start_to_close_nanos: state.start_to_close_nanos,
@@ -1992,45 +2080,49 @@ fn map_chasm_err(error: ChasmError) -> EdgeError {
     }
 }
 
-/// Classify a worker-reported failure for retry, returning `(retryable,
-/// override_nanos)`. Mirrors the retryability test in `HandleFailed @ v1.31.0`: a
-/// failure is retryable only if it carries an `ApplicationFailureInfo` that is not
-/// `non_retryable` and whose `type` is not in the policy's `non_retryable_error_types`.
-/// `override_nanos` is the failure's `NextRetryDelay` (0 when unset), which overrides
-/// the exponential interval. Decoding the failure and the retry policy is the edge's
-/// job (the pure crate stays proto-free), so this lives here.
+/// Standalone failures use the outer failure kind, including synthetic
+/// failures accepted by ID. A wrapper does not inherit its cause's decision
+/// (chasm/lib/activity/activity.go:626-643 and
+/// common/retrypolicy/retry_policy.go:21-63 @ v1.32.0).
 fn classify_worker_failure(failure_payload: &[u8], retry_policy_bytes: &[u8]) -> (bool, i64) {
-    use tokeira_proto::failure::{Failure, failure::FailureInfo};
-    if failure_payload.is_empty() {
-        // No structured failure → only ApplicationFailureInfo retries, so terminal.
-        return (false, 0);
-    }
     let Ok(failure) = Failure::decode(failure_payload) else {
         return (false, 0);
     };
-    let Some(FailureInfo::ApplicationFailureInfo(app)) = failure.failure_info else {
-        // Timeout/cancellation/etc. failures are not application-retryable here.
-        return (false, 0);
+    let excluded = |name: &str| {
+        tokeira_proto::common::RetryPolicy::decode(retry_policy_bytes)
+            .is_ok_and(|policy| policy.non_retryable_error_types.iter().any(|t| t == name))
     };
-    if app.non_retryable {
-        return (false, 0);
+    match failure.failure_info {
+        Some(FailureInfo::TerminatedFailureInfo(_) | FailureInfo::CanceledFailureInfo(_)) => {
+            (false, 0)
+        }
+        Some(FailureInfo::TimeoutFailureInfo(info)) => {
+            let name = match info.timeout_type() {
+                TimeoutType::StartToClose => "TemporalTimeout:StartToClose",
+                TimeoutType::Heartbeat => "TemporalTimeout:Heartbeat",
+                _ => return (false, 0),
+            };
+            (!excluded(name), 0)
+        }
+        Some(FailureInfo::ServerFailureInfo(info)) => (!info.non_retryable, 0),
+        Some(FailureInfo::ApplicationFailureInfo(info)) => {
+            if info.non_retryable || excluded(&info.r#type) {
+                return (false, 0);
+            }
+            let delay = info
+                .next_retry_delay
+                .map(|d| {
+                    d.seconds
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(i64::from(d.nanos))
+                })
+                .unwrap_or_default();
+            (true, delay)
+        }
+        // A nil failure decodes as an empty proto, with the same default
+        // decision as an unknown failure or a wrapper.
+        _ => (true, 0),
     }
-    // An empty policy blob decodes to an empty `RetryPolicy` (no excluded types).
-    let excluded = tokeira_proto::common::RetryPolicy::decode(retry_policy_bytes)
-        .map(|p| p.non_retryable_error_types)
-        .unwrap_or_default();
-    if excluded.iter().any(|t| t == &app.r#type) {
-        return (false, 0);
-    }
-    let override_nanos = app
-        .next_retry_delay
-        .map(|d| {
-            d.seconds
-                .saturating_mul(1_000_000_000)
-                .saturating_add(i64::from(d.nanos))
-        })
-        .unwrap_or(0);
-    (true, override_nanos)
 }
 
 /// The bridge is the runtime sweeper's [`TimeoutEvaluator`]: it owns the activity
@@ -2092,6 +2184,7 @@ mod tests {
     }
 
     mod extension_properties;
+    mod worker_failure;
     use super::*;
     use tokeira_chasm::{Library, Registry};
 
@@ -2204,6 +2297,7 @@ mod tests {
 
     fn start_request() -> StartActivity {
         StartActivity {
+            start_delay_nanos: None,
             callbacks: Vec::new(),
             version_target: None,
             namespace_id: uuid::Uuid::new_v4().to_string(),
@@ -2241,6 +2335,7 @@ mod tests {
         policy: BusinessIdPolicy,
     ) -> StartActivity {
         StartActivity {
+            start_delay_nanos: None,
             callbacks: Vec::new(),
             version_target: None,
             namespace_id: namespace_id.to_owned(),
@@ -2518,6 +2613,41 @@ mod tests {
     }
 
     #[cfg(feature = "conformance")]
+    proptest::proptest! {
+        // Feature: v132-standalone-activities, Property 10: the switch under overrides
+        // Each read sees the last set since a clear or the configured value.
+        #[test]
+        fn standalone_switch_under_overrides(operations in proptest::collection::vec(0u8..4, 1..80)) {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                let _guard = CONFORMANCE_OVERRIDE_TEST_LOCK.lock().await;
+                crate::conformance::overrides::install_registry_reads();
+                let overrides = tokeira_conformance::overrides();
+                for configured in [true, false] {
+                    let activity = bridge(configured);
+                    overrides.clear(STANDALONE_ACTIVITIES_KEY);
+                    let mut expected = configured;
+                    assert_eq!(activity.is_enabled(), expected);
+                    for &operation in &operations {
+                        match operation {
+                            0 | 1 => {
+                                expected = operation == 1;
+                                overrides.set(STANDALONE_ACTIVITIES_KEY, tokeira_conformance::OverrideValue::Bool(expected)).unwrap();
+                            }
+                            2 => {
+                                overrides.clear(STANDALONE_ACTIVITIES_KEY);
+                                expected = configured;
+                            }
+                            _ => {}
+                        }
+                        assert_eq!(activity.is_enabled(), expected);
+                    }
+                    overrides.clear(STANDALONE_ACTIVITIES_KEY);
+                }
+            });
+        }
+    }
+
+    #[cfg(feature = "conformance")]
     #[tokio::test]
     async fn conformance_overrides_control_activity_policy_live() {
         let _override_guard = CONFORMANCE_OVERRIDE_TEST_LOCK.lock().await;
@@ -2688,7 +2818,8 @@ mod tests {
         // @ v1.31.0; standalone_activity_test.go:4908). A fail without details leaves
         // the field empty (the `details != nil` guard).
         let bridge = bridge(true);
-        let req = start_request();
+        let mut req = start_request();
+        req.maximum_attempts = 1;
         let key = key_of(&req);
         bridge.start(req).await.expect("start");
         bridge

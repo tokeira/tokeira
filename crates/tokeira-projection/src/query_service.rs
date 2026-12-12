@@ -291,6 +291,7 @@ fn map_activity_summary(row: crate::types::ExecutionRow) -> ActivityExecutionSum
         // the `ActivityExecutionStatus` wire enum.
         status_keyword: row.status_keyword,
         schedule_time: Some(row.start_time),
+        execution_time: row.execution_time,
         close_time: row.close_time,
         // `transition_count` → `state_transition_count` (Requirement 10.14).
         state_transition_count: row.transition_count,
@@ -497,6 +498,7 @@ mod tests {
         act.context.archetype_id = activity;
         act.context.workflow_type = WorkflowType("MyActivity".to_string());
         act.context.transition_count = 5;
+        act.context.execution_time = Some(act.context.start_time + time::Duration::seconds(10));
         sink.apply(&act, 0).await.unwrap();
 
         let service = VisibilityQueryService::new(store);
@@ -520,6 +522,20 @@ mod tests {
         assert_eq!(a.activity_type, "MyActivity"); // execution_type, not the workflow type
         assert_eq!(a.task_queue, "act-q");
         assert_eq!(a.status_keyword, "Running");
+        assert_eq!(a.execution_time, act.context.execution_time);
+        let paused = service
+            .list_activities(
+                activity,
+                ListActivityExecutionsRequest {
+                    namespace: namespace_id.0.to_string(),
+                    query: Some("ExecutionStatus = 'Paused'".into()),
+                    page_size: 10,
+                    next_page_token: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(paused.executions.is_empty());
         assert_eq!(a.state_transition_count, 5); // generic transition_count (Req 10.14)
 
         // The workflow endpoint excludes the activity (the leak fix, end to end).

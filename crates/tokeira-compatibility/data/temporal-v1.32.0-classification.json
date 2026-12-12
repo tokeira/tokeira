@@ -19,7 +19,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "deployment-policy",
-      "tokeira_treatment": "Target false -> true. Tokeira still defaults policy.compatibility.enable_standalone_activities to false; the standalone-activity delta owns the behavior/default change. No production raw-key control is added.",
+      "tokeira_treatment": "Tokeira defaults policy.compatibility.enable_standalone_activities to true, matching chasm/lib/activity/config.go:11-15 @ v1.32.0. No production raw-key control is added.",
       "owner": ".kiro/specs/v132-standalone-activities",
       "conformance_override": "wired",
       "evidence": [
@@ -29,7 +29,7 @@
         ".kiro/specs/v132-standalone-activities"
       ],
       "default_changed_from": "false",
-      "change_notes": "Target false -> true. Tokeira still defaults policy.compatibility.enable_standalone_activities to false; the standalone-activity delta owns the behavior/default change."
+      "change_notes": "Tokeira defaults policy.compatibility.enable_standalone_activities to true, matching chasm/lib/activity/config.go:11-15 @ v1.32.0."
     },
     {
       "temporal_key": "activity.longPollBuffer",

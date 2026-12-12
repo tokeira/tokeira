@@ -1,4 +1,4 @@
-//! New campaign capability fields stay disabled until their owning delta specs land.
+//! Namespace capabilities reflect the effective standalone policy and each supported operation.
 
 use std::collections::BTreeMap;
 
@@ -47,7 +47,7 @@ fn capability_literals_match_policy_table() {
         assert!(!caps.workflow_update_callbacks);
         assert!(!caps.poller_autoscaling_auto_enroll);
         assert!(!caps.workflow_task_completion_pagination);
-        assert!(!caps.standalone_activity_start_delay);
+        assert_eq!(caps.standalone_activity_start_delay, standalone);
         assert!(!caps.standalone_activity_batch_operations);
         assert!(!caps.standalone_activity_operator_commands);
         assert_eq!(caps.standalone_activities, standalone);

@@ -86,6 +86,8 @@ pub struct VisibilitySnapshot {
     pub task_queue: Option<String>,
     /// When the execution started, in unix nanoseconds, if known.
     pub start_time_unix_nanos: Option<i64>,
+    /// Earliest execution time, which may follow creation when dispatch is delayed.
+    pub execution_time_unix_nanos: Option<i64>,
     /// When the execution closed, in unix nanoseconds; `None` while open.
     pub close_time_unix_nanos: Option<i64>,
     /// Typed **user** search attributes (range/order/parse correctness needs types,

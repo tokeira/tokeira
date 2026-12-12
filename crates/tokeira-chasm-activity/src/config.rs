@@ -1,9 +1,6 @@
 //! The activity configuration (config-as-constant).
 //!
-//! Ground truth: `chasm/lib/activity/config.go @ v1.31.0`. Per `AGENTS`
-//! Configuration, these are config-as-constant values with no env vars: defaults
-//! characterized by behaviour, `serde(deny_unknown_fields)` so typos fail at parse
-//! time, and a lossless round-trip (Requirement 11.11, 11.12).
+//! The edge reads admission on each request and uses these long-poll bounds when waiting for changes.
 
 use std::time::Duration;
 
@@ -13,6 +10,10 @@ use serde::{Deserialize, Serialize};
 const DEFAULT_LONG_POLL_TIMEOUT: Duration = Duration::from_secs(20);
 /// Default long-poll buffer (`activity.longPollBuffer = 1s @ v1.31.0`).
 const DEFAULT_LONG_POLL_BUFFER: Duration = Duration::from_secs(1);
+
+fn default_enable_standalone() -> bool {
+    true
+}
 
 fn default_long_poll_timeout() -> Duration {
     DEFAULT_LONG_POLL_TIMEOUT
@@ -27,11 +28,7 @@ fn default_max_callbacks_per_execution() -> usize {
     2000
 }
 
-/// Standalone-activity configuration.
-///
-/// `enable_standalone` defaults to `false` per namespace (the edge gate consults
-/// it — Requirement 11.10, 11.11); the long-poll values feed the engine's
-/// monotonic long-poll. Unknown fields are rejected (Requirement 11.12).
+/// Defaults apply equally to an absent configuration and to omitted fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActivityConfig {
@@ -39,9 +36,8 @@ pub struct ActivityConfig {
     /// (`chasm/lib/callback/config.go @ v1.32.0`); includes existing ids before upsert.
     #[serde(default = "default_max_callbacks_per_execution")]
     pub max_callbacks_per_execution: usize,
-    /// Whether standalone activities are admitted for the namespace. Default
-    /// `false`.
-    #[serde(default)]
+    /// Admit standalone activities by default (chasm/lib/activity/config.go:11-15 @ v1.32.0).
+    #[serde(default = "default_enable_standalone")]
     pub enable_standalone: bool,
     /// Expose standalone completion callbacks (`activity.enableCallbacks`,
     /// `chasm/lib/activity/config.go:37–40 @ v1.32.0`). Default false preserves
@@ -60,7 +56,7 @@ impl Default for ActivityConfig {
     fn default() -> Self {
         Self {
             max_callbacks_per_execution: default_max_callbacks_per_execution(),
-            enable_standalone: false,
+            enable_standalone: default_enable_standalone(),
             enable_callbacks: false,
             long_poll_timeout: DEFAULT_LONG_POLL_TIMEOUT,
             long_poll_buffer: DEFAULT_LONG_POLL_BUFFER,
@@ -73,9 +69,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_match_v1_31_0() {
+    fn defaults_match_v1_32_0() {
         let config = ActivityConfig::default();
-        assert!(!config.enable_standalone);
+        assert!(config.enable_standalone);
         assert!(!config.enable_callbacks);
         assert_eq!(config.max_callbacks_per_execution, 2000);
         assert_eq!(config.long_poll_timeout, Duration::from_secs(20));

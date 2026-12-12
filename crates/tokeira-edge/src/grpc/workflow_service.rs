@@ -50,7 +50,7 @@ use crate::{
         translate,
     },
     translate::{batch, nexus, schedule, worker_heartbeat},
-    workflow_service::WorkflowService,
+    workflow_service::{WorkflowService, decode_json_task_token, query_task_namespace_id},
 };
 
 const DEPRECATED_DEPLOYMENTS_UNIMPLEMENTED: &str =
@@ -325,6 +325,24 @@ impl WorkflowServiceGrpc {
             .map_err(namespace_resolution_status)
     }
 
+    // Reject unreadable bytes before a payload limit can redirect the reply
+    // to RespondActivityTaskFailed. Both routes still authorize the original
+    // bytes, including when standalone activities are disabled
+    // (common/rpc/interceptor/namespace_validator.go:233-238,324-353 and
+    // service/frontend/workflow_handler.go:1445-1458 @ v1.32.0).
+    fn activity_task_bridge(
+        &self,
+        task_token: &[u8],
+    ) -> Result<Option<&crate::chasm_activity::ActivityBridge>, Status> {
+        if let Some(bridge) = self.chasm_activity.as_deref()
+            && bridge.owns_task_token(task_token)
+        {
+            return Ok(Some(bridge));
+        }
+        decode_json_task_token::<tokeira_types::ActivityTaskToken>(task_token)?;
+        Ok(None)
+    }
+
     /// RespondActivityTaskFailed's routing: a standalone activity's token goes
     /// to the CHASM bridge, a workflow activity's through translation to
     /// `WorkflowService`. The payload limits reuse it to fail an activity whose
@@ -339,13 +357,12 @@ impl WorkflowServiceGrpc {
     /// failing the activity with a server failure passes `false`.
     async fn fail_activity_task(
         &self,
+        bridge: Option<&crate::chasm_activity::ActivityBridge>,
         headers: &http::HeaderMap,
         req: workflowservice::RespondActivityTaskFailedRequest,
         non_application_failure: bool,
     ) -> Result<(), Status> {
-        if let Some(bridge) = &self.chasm_activity
-            && bridge.owns_task_token(&req.task_token)
-        {
+        if let Some(bridge) = bridge {
             let context = self
                 .inner
                 .admit_worker_request(
@@ -363,13 +380,14 @@ impl WorkflowServiceGrpc {
                     &req.task_token,
                 )
                 .await?;
+            let namespace_id = context.namespace_id()?.0.to_string();
+            bridge.admit_failure_token(&req.task_token, &namespace_id)?;
             if non_application_failure {
                 return Err(Status::invalid_argument(
                     translate::FAILURE_MUST_HAVE_APPLICATION_FAILURE_INFO,
                 ));
             }
             translate::validate_identity_length(&req.identity).map_err(proto_conversion_status)?;
-            let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
             let failure = req
                 .failure
                 .as_ref()
@@ -389,7 +407,7 @@ impl WorkflowServiceGrpc {
             bridge
                 .respond_activity_task_failed(
                     &req.task_token,
-                    &namespace_id.0.to_string(),
+                    &namespace_id,
                     failure,
                     failure_payload,
                     heartbeat_details,
@@ -483,6 +501,9 @@ impl WorkflowServiceGrpc {
         activity_id: String,
         run_id: String,
     ) -> Result<tokeira_chasm::ExecutionKey, Status> {
+        // Even a bare id with no matching execution must observe an explicit
+        // opt-out before lookup (chasm/lib/activity/frontend.go:126-134,155-163 @ v1.32.0).
+        bridge.ensure_enabled()?;
         let namespace_id = self.resolve_namespace_id(namespace).await?;
         let resolved_run_id = if run_id.is_empty() {
             // Bare-id request: resolve the current run via the authoritative
@@ -676,16 +697,9 @@ fn decode_echo<T: prost::Message + Default>(bytes: &[u8]) -> Option<T> {
     T::decode(bytes).ok()
 }
 
-/// The terminal outcome (`ActivityExecutionOutcome`) for a closed activity, or
-/// `None` while it is still running. Mirrors the v1.31.0 outcomes
-/// (`chasm/lib/activity/statemachine.go @ v1.31.0`):
-/// - `Completed` → the result `Payloads`.
-/// - `Failed` → the worker's full `Failure` (round-tripped from the stored payload;
-///   falls back to a message-only failure if none was captured).
-/// - `Terminated` → a `Failure` carrying `TerminatedFailureInfo` (`TransitionTerminated`).
-/// - `Canceled` → a `Failure` carrying `CanceledFailureInfo` (`TransitionCanceled`).
-/// - `TimedOut` → a `Failure` carrying `TimeoutFailureInfo` with the fired timeout
-///   type (built when the timeout fired; `chasm-activity-timeouts-and-retry`).
+/// Describe and Poll share the terminal outcome. An explicit schedule timeout
+/// wins over the attempt failure. Pending retries have no outcome
+/// (chasm/lib/activity/activity.go:2002-2022 @ v1.32.0).
 fn chasm_activity_outcome(
     description: &crate::chasm_activity::ActivityDescription,
 ) -> Option<activity_v1::ActivityExecutionOutcome> {
@@ -698,18 +712,14 @@ fn chasm_activity_outcome(
             tokeira_proto::common::Payloads::decode(description.result.as_slice())
                 .unwrap_or_default(),
         ),
-        // The worker reported a structured Failure; round-trip it verbatim. An empty
-        // or corrupt payload degrades to a message-only failure.
-        ActivityStatus::Failed => {
-            let failure = (!description.failure_payload.is_empty())
-                .then(|| Failure::decode(description.failure_payload.as_slice()).ok())
-                .flatten()
+        ActivityStatus::Failed | ActivityStatus::TimedOut => Value::Failure(
+            decode_echo(&description.failure_payload)
+                .or_else(|| chasm_last_failure(description))
                 .unwrap_or_else(|| Failure {
                     message: description.failure.clone(),
                     ..Default::default()
-                });
-            Value::Failure(failure)
-        }
+                }),
+        ),
         ActivityStatus::Terminated => Value::Failure(Failure {
             message: description.failure.clone(),
             failure_info: Some(FailureInfo::TerminatedFailureInfo(TerminatedFailureInfo {
@@ -725,37 +735,26 @@ fn chasm_activity_outcome(
             })),
             ..Default::default()
         }),
-        // A timeout records a structured `Failure` (with `TimeoutFailureInfo`) as its
-        // failure_payload, built when the timeout fired; round-trip it so the outcome
-        // carries the timeout type (`standalone_activity_test.go:4509`). An empty or
-        // corrupt payload degrades to a message-only failure.
-        ActivityStatus::TimedOut => {
-            let failure = (!description.failure_payload.is_empty())
-                .then(|| Failure::decode(description.failure_payload.as_slice()).ok())
-                .flatten()
-                .unwrap_or_else(|| Failure {
-                    message: description.failure.clone(),
-                    ..Default::default()
-                });
-            Value::Failure(failure)
-        }
         _ => return None,
     };
     Some(activity_v1::ActivityExecutionOutcome {
-        retry_state: 0,
+        // Both Describe and Poll use the decision made at close, even when
+        // read after the deadline (chasm/lib/activity/activity.go:2002-2007 @ v1.32.0).
+        retry_state: description.retry_state,
         value: Some(value),
     })
 }
 
-/// The `info.last_failure` for a closed-with-failure activity: the worker's full
-/// `Failure` when one was captured, else a message-only failure, else `None` for an
-/// activity that has not recorded a failure. Keeps `last_failure` consistent with
-/// the outcome's failure (Req 5).
+/// Only the failed attempt is visible here, even when expiration changes
+/// the outcome type (chasm/lib/activity/activity.go:1882-1884 @ v1.32.0).
 fn chasm_last_failure(
     description: &crate::chasm_activity::ActivityDescription,
 ) -> Option<tokeira_proto::failure::Failure> {
-    // Termination/cancellation have terminal outcome failures but are not failed
-    // attempts, so v1.31.0 leaves `info.last_failure` unset.
+    if let Some(bytes) = &description.attempt_failure_payload {
+        return decode_echo(bytes);
+    }
+    // In legacy records, the only message on cancellation or termination
+    // describes the close reason and cannot identify a failed attempt.
     if matches!(
         description.status,
         ActivityStatus::Terminated | ActivityStatus::Canceled
@@ -776,12 +775,17 @@ fn chasm_last_failure(
 
 /// Build the `ActivityExecutionInfo` projection of an activity description.
 fn chasm_activity_info(
-    activity_id: String,
+    request: &workflowservice::DescribeActivityExecutionRequest,
     run_id: String,
     description: &crate::chasm_activity::ActivityDescription,
+    now: i64,
 ) -> activity_v1::ActivityExecutionInfo {
+    // Only a future dispatch has a next schedule time. Its interval is
+    // populated for retries alone (chasm/lib/activity/activity.go:396-418 @ v1.32.0).
+    let waiting = description.status == ActivityStatus::Scheduled
+        && description.attempt_scheduled_time_nanos > now;
     activity_v1::ActivityExecutionInfo {
-        activity_id,
+        activity_id: request.activity_id.clone(),
         run_id,
         activity_type: Some(tokeira_proto::common::ActivityType {
             name: description.activity_type.clone(),
@@ -795,19 +799,23 @@ fn chasm_activity_info(
         heartbeat_timeout: timeout_to_proto_duration(description.heartbeat_nanos),
         attempt: description.attempt,
         schedule_time: nanos_to_proto_timestamp(description.scheduled_time_nanos),
-        // schedule_time + schedule_to_close_timeout, populated only when that timeout
-        // is set (`chasm/lib/activity/activity.go:656-658 @ v1.31.0`; FullResponse
-        // asserts it, `standalone_activity_test.go:2846`).
+        // Expiration stays anchored to the first dispatch even during backoff
+        // (chasm/lib/activity/activity.go:1669-1675,1849-1870 @ v1.32.0).
+        start_delay: description
+            .start_delay_nanos
+            .and_then(timeout_to_proto_duration),
+        execution_time: nanos_to_proto_timestamp(description.execution_time_nanos),
         expiration_time: (description.schedule_to_close_nanos > 0)
             .then(|| {
                 nanos_to_proto_timestamp(
                     description
-                        .scheduled_time_nanos
-                        .checked_add(description.schedule_to_close_nanos)
-                        .unwrap_or(i64::MAX),
+                        .execution_time_nanos
+                        .saturating_add(description.schedule_to_close_nanos),
                 )
             })
             .flatten(),
+        sdk_name: description.sdk_name.clone(),
+        sdk_version: description.sdk_version.clone(),
         last_started_time: nanos_to_proto_timestamp(description.started_time_nanos),
         close_time: nanos_to_proto_timestamp(description.close_time_nanos),
         // Populated only when the activity is closed: close − schedule, including all
@@ -821,21 +829,28 @@ fn chasm_activity_info(
                 .close_time_nanos
                 .saturating_sub(description.scheduled_time_nanos),
         ),
-        last_failure: chasm_last_failure(description),
-        // The worker's last heartbeat details, captured on a fail request and echoed
-        // verbatim (`activity.go:215 @ v1.31.0`; `standalone_activity_test.go:4908`).
-        heartbeat_details: decode_echo(&description.heartbeat_details),
+        // The two opt-ins are independent of outcome disclosure
+        // (chasm/lib/activity/activity.go:1879-1884 @ v1.32.0).
+        last_failure: request
+            .include_last_failure
+            .then(|| chasm_last_failure(description))
+            .flatten(),
+        heartbeat_details: request
+            .include_heartbeat_details
+            .then(|| decode_echo(&description.heartbeat_details))
+            .flatten(),
         // The reason recorded on the cancel request (`ActivityCancelState.reason`),
         // echoed on a CANCEL_REQUESTED describe (`standalone_activity_test.go:1313`).
         canceled_reason: description.cancel_reason.clone(),
         state_transition_count: description.execution_vt.transition_count,
         last_worker_identity: description.worker_identity.clone(),
-        current_retry_interval: nanos_to_proto_duration(description.current_retry_interval_nanos),
+        current_retry_interval: waiting
+            .then(|| nanos_to_proto_duration(description.current_retry_interval_nanos))
+            .flatten(),
         last_attempt_complete_time: nanos_to_proto_timestamp(
             description.last_attempt_complete_time_nanos,
         ),
-        next_attempt_schedule_time: (description.status == ActivityStatus::Scheduled
-            && description.attempt > 1)
+        next_attempt_schedule_time: waiting
             .then(|| nanos_to_proto_timestamp(description.attempt_scheduled_time_nanos))
             .flatten(),
         // Describe-echo fields stored opaque at Start and returned verbatim (Req 5).
@@ -1012,23 +1027,23 @@ fn parse_grpc_deadline(metadata: &tonic::metadata::MetadataMap) -> Option<tokio:
 /// `run_id` is the resolved run (a bare-id describe echoes the current run id).
 /// `input`/`outcome` are populated only when the request asked for them.
 fn chasm_describe_response(
-    activity_id: String,
+    request: &workflowservice::DescribeActivityExecutionRequest,
     run_id: String,
-    include_input: bool,
-    include_outcome: bool,
+    now: i64,
     description: crate::chasm_activity::ActivityDescription,
     long_poll_token: Vec<u8>,
     callbacks_enabled: bool,
 ) -> workflowservice::DescribeActivityExecutionResponse {
-    let input = include_input
+    let input = request
+        .include_input
         .then(|| tokeira_proto::common::Payloads::decode(description.input.as_slice()).ok())
         .flatten();
-    let outcome = if include_outcome {
+    let outcome = if request.include_outcome {
         chasm_activity_outcome(&description)
     } else {
         None
     };
-    let info = chasm_activity_info(activity_id, run_id.clone(), &description);
+    let info = chasm_activity_info(request, run_id.clone(), &description, now);
     workflowservice::DescribeActivityExecutionResponse {
         run_id,
         info: Some(info),
@@ -1261,9 +1276,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::RespondWorkflowTaskCompletedRequest>,
     ) -> Result<Response<workflowservice::RespondWorkflowTaskCompletedResponse>, Status> {
+        decode_json_task_token::<tokeira_types::WorkflowTaskToken>(&request.get_ref().task_token)?;
         let headers = metadata_to_header_map(request.metadata());
-        // The identity's length is this call's first check, ahead of the task
-        // token (service/frontend/workflow_handler.go:1164-1166 @ v1.31.0).
         translate::validate_identity_length(&request.get_ref().identity)
             .map_err(proto_conversion_status)?;
         // Temporal forwards the original completion/failure to its history
@@ -1465,6 +1479,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::RespondActivityTaskCompletedRequest>,
     ) -> Result<Response<workflowservice::RespondActivityTaskCompletedResponse>, Status> {
+        let bridge = self.activity_task_bridge(&request.get_ref().task_token)?;
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
         // `payload-admission-limits` criterion 2.5.
@@ -1473,6 +1488,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             "RespondActivityTaskCompleted",
         ) {
             self.fail_activity_task(
+                bridge,
                 &headers,
                 workflowservice::RespondActivityTaskFailedRequest {
                     namespace: req.namespace,
@@ -1490,11 +1506,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 translate::respond_activity_completed_to_proto(),
             ));
         }
-        // Route to the CHASM path only when the token is one the bridge issued; a
-        // workflow-activity token falls through unchanged.
-        if let Some(bridge) = &self.chasm_activity
-            && bridge.owns_task_token(&req.task_token)
-        {
+        if let Some(bridge) = bridge {
             let context = self
                 .inner
                 .admit_worker_request(
@@ -1549,6 +1561,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::RespondActivityTaskFailedRequest>,
     ) -> Result<Response<workflowservice::RespondActivityTaskFailedResponse>, Status> {
+        let bridge = self.activity_task_bridge(&request.get_ref().task_token)?;
         let headers = metadata_to_header_map(request.metadata());
         let mut req = request.into_inner();
         // Judged on the failure the worker sent, before an oversized one is
@@ -1561,7 +1574,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             &mut req.failure,
             "RespondActivityTaskFailed",
         );
-        self.fail_activity_task(&headers, req, non_application_failure)
+        self.fail_activity_task(bridge, &headers, req, non_application_failure)
             .await?;
         Ok(Response::new(
             workflowservice::RespondActivityTaskFailedResponse { failures },
@@ -1572,6 +1585,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::RecordActivityTaskHeartbeatRequest>,
     ) -> Result<Response<workflowservice::RecordActivityTaskHeartbeatResponse>, Status> {
+        let bridge = self.activity_task_bridge(&request.get_ref().task_token)?;
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
         // `payload-admission-limits` criterion 2.7.
@@ -1580,6 +1594,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             "RecordActivityTaskHeartbeat",
         ) {
             self.fail_activity_task(
+                bridge,
                 &headers,
                 workflowservice::RespondActivityTaskFailedRequest {
                     namespace: req.namespace,
@@ -1600,19 +1615,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 },
             ));
         }
-        // Standalone-activity heartbeat: validate the worker token at the frontend
-        // boundary (Temporal's generic task-token errors) and route to the bridge.
-        // Deviation: on a standalone-enabled server a non-empty token that is not a
-        // standalone token is reported as a deserialize failure rather than handed to
-        // the inner workflow-activity heartbeat path — the conformance target serves
-        // only standalone activities, and v1.31.0 uses one task-token serializer for
-        // both (`standalone_activity_test.go:4126,4131`).
-        if let Some(bridge) = &self.chasm_activity
-            && bridge.is_enabled()
-        {
-            // Scoped Worker credentials never authorize standalone Activity
-            // tokens. Authenticate and reject that identity before the CHASM
-            // bridge validates or mutates any standalone execution.
+        if let Some(bridge) = bridge {
             let context = self
                 .inner
                 .admit_worker_request(
@@ -1622,30 +1625,24 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                     false,
                 )
                 .await?;
-            if req.task_token.is_empty() {
-                return Err(Status::invalid_argument("Task token not set on request"));
-            }
-            if bridge.owns_task_token(&req.task_token) {
-                self.inner
-                    .authorize_standalone_task_token(
-                        &context,
-                        Action::RecordActivityTaskHeartbeat,
-                        &req.task_token,
-                    )
-                    .await?;
-                let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
-                let details = req.details.map(|p| p.encode_to_vec()).unwrap_or_default();
-                let cancel_requested = bridge
-                    .record_heartbeat(&req.task_token, &namespace_id.0.to_string(), details)
-                    .await?;
-                return Ok(Response::new(
-                    workflowservice::RecordActivityTaskHeartbeatResponse {
-                        cancel_requested,
-                        ..Default::default()
-                    },
-                ));
-            }
-            return Err(Status::invalid_argument("Error deserializing task token"));
+            self.inner
+                .authorize_standalone_task_token(
+                    &context,
+                    Action::RecordActivityTaskHeartbeat,
+                    &req.task_token,
+                )
+                .await?;
+            let namespace_id = context.namespace_id()?.0.to_string();
+            let details = req.details.map(|p| p.encode_to_vec()).unwrap_or_default();
+            let cancel_requested = bridge
+                .record_heartbeat(&req.task_token, &namespace_id, details)
+                .await?;
+            return Ok(Response::new(
+                workflowservice::RecordActivityTaskHeartbeatResponse {
+                    cancel_requested,
+                    ..Default::default()
+                },
+            ));
         }
         let edge_req = translate::record_heartbeat_to_edge(req).map_err(proto_conversion_status)?;
         let edge_resp = self
@@ -1949,6 +1946,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::RespondWorkflowTaskFailedRequest>,
     ) -> Result<Response<workflowservice::RespondWorkflowTaskFailedResponse>, Status> {
+        decode_json_task_token::<tokeira_types::WorkflowTaskToken>(&request.get_ref().task_token)?;
         let headers = metadata_to_header_map(request.metadata());
         // Temporal forwards the original completion/failure to its history
         // owner (service/frontend/workflow_handler.go @ v1.31.0). Keep this
@@ -2167,6 +2165,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         &self,
         request: Request<workflowservice::RespondActivityTaskCanceledRequest>,
     ) -> Result<Response<workflowservice::RespondActivityTaskCanceledResponse>, Status> {
+        let bridge = self.activity_task_bridge(&request.get_ref().task_token)?;
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
         // `payload-admission-limits` criterion 2.5.
@@ -2175,6 +2174,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             "RespondActivityTaskCanceled",
         ) {
             self.fail_activity_task(
+                bridge,
                 &headers,
                 workflowservice::RespondActivityTaskFailedRequest {
                     namespace: req.namespace,
@@ -2192,12 +2192,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 translate::respond_activity_canceled_to_proto(),
             ));
         }
-        // Standalone-activity token: route to the CHASM bridge for token validation
-        // and the CANCEL_REQUESTED → CANCELED transition; a workflow-activity token
-        // falls through unchanged (the two share this RPC).
-        if let Some(bridge) = &self.chasm_activity
-            && bridge.owns_task_token(&req.task_token)
-        {
+        if let Some(bridge) = bridge {
             let context = self
                 .inner
                 .admit_worker_request(
@@ -2430,9 +2425,9 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     }
     async fn respond_query_task_completed(
         &self,
-        _request: Request<workflowservice::RespondQueryTaskCompletedRequest>,
+        request: Request<workflowservice::RespondQueryTaskCompletedRequest>,
     ) -> Result<Response<workflowservice::RespondQueryTaskCompletedResponse>, Status> {
-        let request = _request;
+        query_task_namespace_id(&request.get_ref().task_token)?;
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
         // A result over the blob size limit is delivered as a failed result
@@ -3850,87 +3845,75 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .await?;
         let Some(bridge) = &self.chasm_activity else {
             return Err(Status::unimplemented(
-                "start_activity_execution is not implemented; tracked in spec activity-executions-first-class",
+                "standalone activity service is unavailable",
             ));
         };
+        // The effective switch precedes namespace resolution. Within a namespace
+        // the delay and queue win over every other option, including an invalid id
+        // (chasm/lib/activity/frontend.go:97-108,383-419 and
+        // chasm/lib/activity/validator.go:28-50,91-129,367-415 @ v1.32.0).
+        bridge.ensure_enabled()?;
         let req = request.into_inner();
-        // Validate request_id / identity length before any start work, so a length
-        // violation is InvalidArgument rather than colliding with the id dedup
-        // (`standalone_activity_test.go:447,467`). Same messages/limit as the
-        // cancel/terminate metadata validator.
-        validate_sa_request_metadata(
-            bridge.is_enabled(),
-            bridge.max_id_length(),
-            &req.request_id,
-            &req.identity,
-        )?;
-        // A standalone activity has no parent component, so a queue reserved
-        // for a per-namespace system worker is refused outright, ahead of the
-        // rest of the activity's validation and of its input
-        // (`ValidateAndNormalizeStandaloneActivity`,
-        // chasm/lib/activity/validator.go:28-40;
-        // common/primitives/task_queues.go:57-72 @ v1.32.0).
-        if bridge.is_enabled()
-            && let Some(task_queue) = req.task_queue.as_ref()
-            && tokeira_kernel::is_internal_per_ns_task_queue(&task_queue.name)
-        {
-            return Err(Status::invalid_argument(format!(
-                "cannot use internal per-namespace task queue:{}",
-                task_queue.name
-            )));
-        }
-        // The input, then the search attributes, which close v1.31.0's
-        // validator: un-aliased, then validated and sized
-        // (`chasm/lib/activity/validator.go:248-271, 344-363 @ v1.31.0`;
-        // `payload-admission-limits` criteria 2.3 and 2.9).
-        if bridge.is_enabled()
-            && payload_limits::standalone_blob_exceeds_limit(
-                payload_limits::encoded_size(req.input.as_ref()),
-                "StartActivityExecution",
-            )
-        {
-            return Err(Status::invalid_argument("input exceeds length limit"));
-        }
         let namespace_id = self.resolve_namespace_id(&req.namespace).await?;
-        if bridge.is_enabled() {
-            self.inner
-                .validate_request_search_attributes(
-                    namespace_id,
-                    &req.namespace,
-                    req.search_attributes.as_ref(),
-                )
-                .await?;
-        }
-        // Map the id reuse/conflict policy before minting a run id — an unsupported
-        // policy is rejected with InvalidArgument, mirroring the chasm activity
-        // handler's policy-map lookup (`handler.go:54-61 @ v1.31.0`).
-        let policy =
-            translate::activity_id_policy_to_chasm(req.id_reuse_policy, req.id_conflict_policy)
-                .map_err(proto_conversion_status)?;
-        // The run id names this instance; the start request carries none, so the
-        // server mints it (UUIDv4), mirroring run-id assignment for workflows.
-        let run_id = self.inner.identities().next_uuid().to_string();
-        // Apply Temporal's retry-policy defaults once, here at the edge, and fold the
-        // result into scalar fields on the activity state (the pure crate is
-        // proto-free). Computed before `req.retry_policy` is moved into the opaque
-        // describe-echo bytes below.
+        let start_delay_nanos = translate::standalone_start_delay(req.start_delay.as_ref())
+            .map_err(proto_conversion_status)?;
+        translate::validate_user_task_queue(req.task_queue.as_ref())
+            .map_err(proto_conversion_status)?;
         let [
             schedule_to_close_nanos,
             schedule_to_start_nanos,
             start_to_close_nanos,
             heartbeat_nanos,
-        ] = translate::standalone_activity_durations(&req).map_err(proto_conversion_status)?;
+        ] = translate::standalone_activity_options(&req, bridge.max_id_length())
+            .map_err(proto_conversion_status)?;
+        validate_sa_request_metadata(true, bridge.max_id_length(), &req.request_id, &req.identity)?;
+        // Default the policies here. Unknown enum values fail only after frontend
+        // validation (chasm/lib/activity/validator.go:233-242 and
+        // chasm/lib/activity/handler.go:67-75 @ v1.32.0).
+        let policy =
+            translate::activity_id_policy_to_chasm(req.id_reuse_policy, req.id_conflict_policy);
+        if payload_limits::standalone_blob_exceeds_limit(
+            payload_limits::encoded_size(req.input.as_ref()),
+            "StartActivityExecution",
+        ) {
+            return Err(Status::invalid_argument("input exceeds length limit"));
+        }
+        // Each bound applies to the encoded Payload, including its metadata,
+        // independently of the input limit (chasm/lib/activity/validator.go:416-432
+        // and common/dynamicconfig/constants.go:3550-3559 @ v1.32.0).
+        if let Some(metadata) = &req.user_metadata {
+            for (field, payload, limit) in [
+                ("summary", metadata.summary.as_ref(), 400),
+                ("details", metadata.details.as_ref(), 20_000),
+            ] {
+                let size = payload_limits::encoded_size(payload);
+                if size > limit {
+                    return Err(Status::invalid_argument(format!(
+                        "user_metadata.{field} exceeds size limit. Length={size} Limit={limit}"
+                    )));
+                }
+            }
+        }
+        self.inner
+            .validate_request_search_attributes(
+                namespace_id,
+                &req.namespace,
+                req.search_attributes.as_ref(),
+            )
+            .await?;
+        if !bridge.callbacks_enabled() && !req.completion_callbacks.is_empty() {
+            return Err(Status::invalid_argument(
+                "completion callbacks are not enabled for this namespace",
+            ));
+        }
+        let callbacks = activity_callback_specs(&req.completion_callbacks)?;
+        let policy = policy.map_err(proto_conversion_status)?;
+        let run_id = self.inner.identities().next_uuid().to_string();
         let retry_policy = defaulted_retry_policy(req.retry_policy.as_ref());
         let (retry_initial, retry_coefficient, retry_maximum, retry_max_attempts) =
             retry_policy_fields(&retry_policy);
-        // v1.31.0 ignores this field completely; only the explicit callback gate
-        // admits the v1.32.0 surface (`chasm/lib/activity/frontend.go @ v1.32.0`).
-        let callbacks = if bridge.callbacks_enabled() {
-            activity_callback_specs(&req.completion_callbacks)?
-        } else {
-            Vec::new()
-        };
         let start = crate::chasm_activity::StartActivity {
+            start_delay_nanos,
             callbacks,
             version_target: None,
             namespace_id: namespace_id.0.to_string(),
@@ -4025,10 +4008,9 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             let description = bridge.describe(key.clone()).await?;
             let token = bridge.encode_describe_token(&key, description.execution_vt);
             return Ok(Response::new(chasm_describe_response(
-                req.activity_id,
+                &req,
                 resolved_run_id,
-                req.include_input,
-                req.include_outcome,
+                bridge.now(),
                 description,
                 token,
                 bridge.callbacks_enabled(),
@@ -4067,10 +4049,9 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             Some(description) => {
                 let token = bridge.encode_describe_token(&key, description.execution_vt);
                 Ok(Response::new(chasm_describe_response(
-                    req.activity_id,
+                    &req,
                     resolved_run_id,
-                    req.include_input,
-                    req.include_outcome,
+                    bridge.now(),
                     description,
                     token,
                     bridge.callbacks_enabled(),
@@ -4137,7 +4118,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .map_err(proto_conversion_status)?;
         let edge_resp = self
             .inner
-            .list_activity_executions(&headers, bridge.archetype_id(), edge_req)
+            .list_activity_executions(&headers, bridge, edge_req)
             .await?;
         Ok(Response::new(translate::list_activity_response_to_proto(
             edge_resp,
@@ -4154,11 +4135,9 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             ));
         };
         let headers = metadata_to_header_map(request.metadata());
-        let edge_req = translate::count_activity_request_to_edge(request.into_inner())
-            .map_err(proto_conversion_status)?;
         let edge_resp = self
             .inner
-            .count_activity_executions(&headers, bridge.archetype_id(), edge_req)
+            .count_activity_executions(&headers, bridge, request.into_inner())
             .await?;
         Ok(Response::new(translate::count_activity_response_to_proto(
             edge_resp,
@@ -4563,10 +4542,9 @@ mod tests {
             ..Default::default()
         };
         let response = chasm_describe_response(
-            "act-1".to_owned(),
+            &Default::default(),
             "run-1".to_owned(),
-            false,
-            false,
+            0,
             description,
             vec![7, 7, 7],
             false,
@@ -4597,10 +4575,9 @@ mod tests {
             ..Default::default()
         };
         let response = chasm_describe_response(
-            "act-1".to_owned(),
+            &Default::default(),
             "run-1".to_owned(),
-            false,
-            false,
+            0,
             description,
             vec![9],
             false,
@@ -4625,9 +4602,10 @@ mod tests {
         // persists the request, and buildActivityExecutionInfo returns explicit zero
         // timeout/search-attribute messages (`frontend.go` and `activity.go @ v1.31.0`).
         let info = chasm_activity_info(
-            "act-1".to_owned(),
+            &Default::default(),
             "run-1".to_owned(),
             &crate::chasm_activity::ActivityDescription::default(),
+            0,
         );
 
         for timeout in [
@@ -7520,7 +7498,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scoped_explicit_namespace_preserves_malformed_task_token_status() {
+    async fn scoped_explicit_namespace_rejects_malformed_task_token() {
         let (grpc, _broker, _heartbeat_store, _sessions, _scope) =
             scoped_worker_test_service().await;
         let malformed = grpc
@@ -7532,9 +7510,9 @@ mod tests {
                 },
             ))
             .await
-            .expect_err("malformed token must retain its existing status after preflight");
+            .expect_err("malformed token must fail before scoped worker admission");
         assert_eq!(malformed.code(), tonic::Code::InvalidArgument);
-        assert!(malformed.message().contains("invalid task token"));
+        assert_eq!(malformed.message(), "Error deserializing task token.");
     }
 
     #[tokio::test]

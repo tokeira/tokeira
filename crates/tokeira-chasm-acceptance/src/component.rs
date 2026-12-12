@@ -121,6 +121,7 @@ impl VisibilityContributor for Resource {
             execution_type: Some("acceptance.resource".into()),
             task_queue: Some(state.task_queue.clone()),
             start_time_unix_nanos: None,
+            execution_time_unix_nanos: None,
             close_time_unix_nanos: None,
             search_attributes: tokeira_types::SearchAttributes(
                 [

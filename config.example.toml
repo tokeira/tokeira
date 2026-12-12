@@ -82,7 +82,7 @@
 # @field policy.authorization.jwt.issuers[].worker_scopes[].task_queues | Tokeira native | default=[] | Non-empty exact normal task-queue allowlist; sticky aliases are not configured.
 # @field policy.authorization.principal_attribution | configured parity | default=false | Write the authenticated principal to server-authored history metadata.
 # @field policy.compatibility.enable_activity_eager_execution | configured parity | default=true | Enable eager activity execution for every namespace; on by default.
-# @field policy.compatibility.enable_standalone_activities | configured parity | default=false | Enable the v1.31.0 preview standalone-activity surface.
+# @field policy.compatibility.enable_standalone_activities | configured parity | default=true | Enable standalone activities by default as in chasm/lib/activity/config.go:11-15 @ v1.32.0.
 # @field policy.compatibility.enable_standalone_activity_callbacks | configured parity | default=false | Enable standalone-activity callbacks; requires standalone activities.
 # @field policy.default_retention_days | stock parity | default=30 | Default workflow-history retention for newly created namespaces.
 # @field policy.http_api.additional_forwarded_headers | configured parity | default=[] | Additional exact or trailing-star header rules forwarded to gRPC.
@@ -162,7 +162,7 @@ max_signal_payload_bytes = 4194304
 
 [policy.compatibility]
 enable_activity_eager_execution = true
-enable_standalone_activities = false
+enable_standalone_activities = true
 enable_standalone_activity_callbacks = false
 
 [policy.task_queues]

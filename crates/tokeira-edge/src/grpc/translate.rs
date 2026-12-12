@@ -309,6 +309,68 @@ pub(crate) fn validate_activity_durations(
     Ok(())
 }
 
+/// The original signs matter even when the sum would be positive
+/// (chasm/lib/activity/validator.go:131-136 and common/primitives/timestamp/duration.go:67-85 @ v1.32.0).
+pub(crate) fn standalone_start_delay(
+    delay: Option<&prost_types::Duration>,
+) -> Result<Option<i64>, ProtoConversionError> {
+    delay
+        .map(|value| {
+            validate_and_cap_proto_duration(Some(value))
+                .map(|duration| duration.whole_nanoseconds() as i64)
+                .map_err(|error| {
+                    ProtoConversionError::InvalidArgument(format!("invalid StartDelay: {error}"))
+                })
+        })
+        .transpose()
+}
+
+/// The frontend checks options before any request metadata. A missing id or type
+/// precedes retry validation, but a long one follows it
+/// (chasm/lib/activity/validator.go:91-129,367-410 @ v1.32.0).
+pub(crate) fn standalone_activity_options(
+    request: &workflowservice::StartActivityExecutionRequest,
+    max_id_length: usize,
+) -> Result<[i64; 4], ProtoConversionError> {
+    let activity_type = request
+        .activity_type
+        .as_ref()
+        .map_or("", |value| value.name.as_str());
+    if request.activity_id.is_empty() {
+        return Err(invalid_argument("activityId is not set"));
+    }
+    if activity_type.is_empty() {
+        return Err(invalid_argument("activityType is not set"));
+    }
+    validate_activity_retry_policy(activity_retry_policy_with_defaults(
+        request.retry_policy.as_ref(),
+    ))?;
+    for (field, value) in [
+        ("activityId", request.activity_id.as_str()),
+        ("activityType", activity_type),
+    ] {
+        if value.len() > max_id_length {
+            return Err(ProtoConversionError::InvalidArgument(format!(
+                "{field} exceeds length limit. Length={} Limit={max_id_length}",
+                value.len()
+            )));
+        }
+    }
+    priority_to_edge(request.priority.as_ref()).map_err(|error| {
+        ProtoConversionError::InvalidArgument(format!("invalid priorities: {error}"))
+    })?;
+    let durations = standalone_activity_durations(request)?;
+    if durations[0] == 0 && durations[2] == 0 {
+        return Err(ProtoConversionError::InvalidArgument(
+            tokeira_chasm_activity::validator::missing_timeout_message(
+                &request.activity_id,
+                activity_type,
+            ),
+        ));
+    }
+    Ok(durations)
+}
+
 /// Validate standalone activity timeouts before folding away the wire signs.
 /// Returns schedule-to-close, schedule-to-start, start-to-close and heartbeat
 /// nanoseconds for the durable CHASM fields and their Describe representation.
@@ -2961,15 +3023,10 @@ pub(crate) fn validate_identity_length(identity: &str) -> Result<(), ProtoConver
     Ok(())
 }
 
-/// The task queue a client start names, as
-/// `tqid.NormalizeAndValidateUserDefined(taskQueue, "", "", limit)` judges it
-/// (common/tqid/task_queue_validator.go:76-145;
-/// common/primitives/task_queues.go:30-45 @ v1.31.0). The order is v1.31.0's:
-/// presence, the name, its length, the reserved prefix, a sticky queue's normal
-/// name, and last the internal per-namespace queue, which a start never has a
-/// parent component to justify. An unspecified kind counts as normal, which
-/// changes no check here. These texts are v1.31.0's own: lower case, with no
-/// full stop.
+/// Workflow and standalone starts have no parent queue to authorize an
+/// internal name. Check that restriction last so a malformed name wins
+/// (common/tqid/task_queue_validator.go:74-149 and
+/// common/primitives/task_queues.go:45-72 @ v1.32.0).
 pub(crate) fn validate_user_task_queue(
     task_queue: Option<&taskqueue_proto::TaskQueue>,
 ) -> Result<&taskqueue_proto::TaskQueue, ProtoConversionError> {
@@ -5044,6 +5101,9 @@ fn activity_status_to_proto(status_keyword: &str) -> i32 {
         "Canceled" => Proto::Canceled,
         "Terminated" => Proto::Terminated,
         "TimedOut" => Proto::TimedOut,
+        // A valid filter keyword even when operator commands are disabled
+        // (chasm/lib/activity/activity.go:1753-1777 @ v1.32.0).
+        "Paused" => Proto::Paused,
         _ => Proto::Unspecified,
     };
     proto as i32
@@ -5059,7 +5119,7 @@ fn activity_execution_list_info_from_summary(
         _ => None,
     };
     activity_proto::ActivityExecutionListInfo {
-        execution_time: None,
+        execution_time: value.execution_time.map(to_proto_timestamp),
         activity_id: value.activity_id,
         run_id: value.run_id.0.to_string(),
         activity_type: Some(proto_common::ActivityType {
@@ -5168,7 +5228,9 @@ pub fn namespace_to_proto(
                 workflow_update_callbacks: false,
                 poller_autoscaling_auto_enroll: false,
                 workflow_task_completion_pagination: false,
-                standalone_activity_start_delay: false,
+                // Start delay ships enabled (chasm/lib/activity/config.go:31-35
+                // and service/frontend/namespace_handler.go:906-907 @ v1.32.0).
+                standalone_activity_start_delay: standalone_activities,
                 standalone_activity_batch_operations: false,
                 standalone_activity_operator_commands: false,
             }),
@@ -9640,6 +9702,7 @@ mod tests {
         use enums::ActivityExecutionStatus as P;
         // Collapsed non-terminal -> RUNNING; terminals 1:1; unknown -> UNSPECIFIED.
         assert_eq!(activity_status_to_proto("Running"), P::Running as i32);
+        assert_eq!(activity_status_to_proto("Paused"), P::Paused as i32);
         assert_eq!(activity_status_to_proto("Completed"), P::Completed as i32);
         assert_eq!(activity_status_to_proto("Failed"), P::Failed as i32);
         assert_eq!(activity_status_to_proto("Canceled"), P::Canceled as i32);
@@ -9660,6 +9723,7 @@ mod tests {
             task_queue: "tq".to_string(),
             status_keyword: "Completed".to_string(),
             schedule_time: Some(schedule),
+            execution_time: Some(schedule + time::Duration::seconds(5)),
             close_time: Some(close),
             state_transition_count: 7,
             state_size_bytes: 0,
@@ -9667,6 +9731,7 @@ mod tests {
             search_attributes: Default::default(),
         };
         let info = activity_execution_list_info_from_summary(summary);
+        assert_eq!(info.execution_time.unwrap().seconds, 105);
         assert_eq!(info.activity_id, "act-1");
         assert_eq!(info.run_id, Uuid::from_u128(9).to_string());
         assert_eq!(info.activity_type.unwrap().name, "MyActivity");
@@ -11124,9 +11189,11 @@ mod tests {
         // The capability tracks the server-uniform flag (Req 13.4), not a constant.
         let enabled = describe(true);
         assert!(enabled.standalone_activities);
+        assert!(enabled.standalone_activity_start_delay);
         assert!(enabled.eager_workflow_start);
         let disabled = describe(false);
         assert!(!disabled.standalone_activities);
+        assert!(!disabled.standalone_activity_start_delay);
         assert!(disabled.eager_workflow_start);
     }
 
@@ -11971,10 +12038,7 @@ mod tests {
         )
         .expect("wire translation does not own token admission");
 
-        // Namespace authorization must run before malformed-token disclosure
-        // when the request names a namespace. Keep the bytes opaque here so
-        // `WorkflowService::admit_json_task_token` can enforce that v1.31.0
-        // ordering (`service/frontend/fx.go:256-290 @ v1.31.0`).
+        // Scoped authorization binds the exact bytes issued at pickup.
         assert_eq!(converted.task_token, b"not-json");
     }
 

@@ -92,6 +92,8 @@ pub struct ActivityExecutionSummary {
     pub task_queue: String,
     pub status_keyword: String,
     pub schedule_time: Option<OffsetDateTime>,
+    /// First dispatch time from visibility, absent on rows written without it.
+    pub execution_time: Option<OffsetDateTime>,
     pub close_time: Option<OffsetDateTime>,
     pub state_transition_count: i64,
     pub state_size_bytes: i64,

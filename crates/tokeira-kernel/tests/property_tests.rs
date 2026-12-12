@@ -2586,8 +2586,7 @@ proptest! {
                 Err(Reject::InvalidCommandAttributes {
                     cause: WorkflowTaskFailedCause::BadScheduleActivityAttributes,
                     message: Some(format!(
-                        "a valid StartToClose or ScheduleToCloseTimeout is not set on \
-                         ScheduleActivityTaskCommand. ActivityId={activity_id} \
+                        "a valid StartToCloseTimeout or ScheduleToCloseTimeout must be set on the activity. ActivityId={activity_id} \
                          ActivityType=activity-type"
                     )),
                 })

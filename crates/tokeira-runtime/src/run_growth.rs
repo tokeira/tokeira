@@ -75,6 +75,14 @@ pub(crate) fn stored_activity_failure_limit() -> usize {
     )
 }
 
+/// Apply the workflow activity storage limit to a standalone retry. The
+/// caller must decide to retry first so a closing failure stays intact
+/// (chasm/lib/activity/activity.go:1374-1378,1396-1410 and
+/// common/dynamicconfig/constants.go:457-459 @ v1.32.0).
+pub fn retained_activity_failure(failure: Payload) -> Payload {
+    stored_activity_failure(failure, stored_activity_failure_limit())
+}
+
 /// The failure a retried activity stores: the worker's, or, when its encoded
 /// size is over `limit`, a server failure `Failure exceeds size limit.` not
 /// marked non-retryable, whose cause is the worker's failure cut down so that

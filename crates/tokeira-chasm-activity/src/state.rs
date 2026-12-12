@@ -11,11 +11,12 @@
 //! is ours; only the *behaviour* (states, lifecycle mapping, stamp semantics)
 //! tracks the targeted release.
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
+use prost::Message as _;
 use serde::{Deserialize, Serialize};
 use tokeira_chasm::LifecycleState;
-use tokeira_proto::enums::CallbackState;
+use tokeira_proto::{enums::CallbackState, failure::Failure};
 
 /// The eight activity execution states (`activity_state.proto @ v1.31.0`), plus the
 /// `Unspecified` zero value a freshly constructed state carries before its first
@@ -272,13 +273,8 @@ pub struct ActivityState {
     /// `info.user_metadata`. Empty when unset.
     #[prost(bytes = "vec", tag = "23")]
     pub user_metadata: Vec<u8>,
-    /// Encoded `temporal.api.failure.v1.Failure` recorded on a worker
-    /// `RespondActivityTaskFailed` — the full structured failure (e.g. carrying
-    /// `ApplicationFailureInfo`), stored so `DescribeActivityExecution.outcome`
-    /// round-trips it exactly rather than only the `failure` message (Req 5;
-    /// `standalone_activity_test.go:3047` asserts `ProtoEqual` on the failure).
-    /// Empty for non-failure terminals (Terminated/Canceled build their failure from
-    /// the reason at the edge).
+    /// Explicit outcome failure. Older records also used this field for the
+    /// last failed attempt, so keep it readable until the next failed attempt.
     #[prost(bytes = "vec", tag = "24")]
     pub failure_payload: Vec<u8>,
     /// Encoded `temporal.api.common.v1.Payloads` carrying the worker's last
@@ -337,15 +333,8 @@ pub struct ActivityState {
     /// heartbeat pushes the deadline out.
     #[prost(int64, tag = "32")]
     pub last_heartbeat_time_nanos: i64,
-    /// The current attempt's scheduled-to-start anchor, Unix nanoseconds. On the
-    /// first `Scheduled` this equals [`scheduled_time_nanos`](Self::scheduled_time_nanos);
-    /// on a retry it is the retry's start time (`completeTime + retryInterval`,
-    /// `attemptScheduleTimeForRetry @ v1.31.0`), which is when the delayed dispatch
-    /// fires and from which the schedule-to-start timer is re-anchored
-    /// (`statemachine.go:109,119 @ v1.31.0`). It is distinct from
-    /// `scheduled_time_nanos` because the schedule-to-close budget stays pinned to
-    /// the original schedule time across retries while schedule-to-start tracks each
-    /// attempt.
+    /// Dispatch time of this attempt. The first includes any start delay, while
+    /// retries use the previous completion plus backoff (chasm/lib/activity/activity.go:362-380 @ v1.32.0).
     #[prost(int64, tag = "33")]
     pub attempt_scheduled_time_nanos: i64,
     /// Identity of the client that requested cancellation. The canceled outcome
@@ -374,6 +363,71 @@ pub struct ActivityState {
     /// `Callbacks chasm.Map` is flattened into this root per decision D4.
     #[prost(message, repeated, tag = "40")]
     pub callbacks: Vec<ActivityCallback>,
+    /// Only the first dispatch is deferred. Absence preserves an immediate start.
+    #[prost(int64, optional, tag = "41")]
+    pub start_delay_nanos: Option<i64>,
+    /// Client name on the most recent worker pickup, absent for a headerless poll.
+    #[prost(string, optional, tag = "42")]
+    pub sdk_name: Option<String>,
+    /// Client version from the same poll as the worker identity.
+    #[prost(string, optional, tag = "43")]
+    pub sdk_version: Option<String>,
+    /// Wire RetryState at failure. Older executions have no recorded decision.
+    #[prost(int32, optional, tag = "44")]
+    pub retry_state: Option<i32>,
+    /// Encoded failure of the most recent failed attempt. An explicitly empty
+    /// value distinguishes a schedule timeout before any failed attempt from
+    /// a legacy record that stored its attempt failure in tag 24.
+    #[prost(bytes = "vec", optional, tag = "45")]
+    pub attempt_failure_payload: Option<Vec<u8>>,
+}
+
+impl ActivityState {
+    /// Older records have structured bytes only after close. An in-flight
+    /// retry retained just the message, which must survive the first timeout
+    /// that overwrites it. A present but empty tag 45 rules out either fallback.
+    pub(crate) fn attempt_failure(&self) -> Cow<'_, [u8]> {
+        if let Some(bytes) = &self.attempt_failure_payload {
+            return Cow::Borrowed(bytes);
+        }
+        if self.failure_payload.is_empty()
+            && !self.status().is_terminal()
+            && !self.failure.is_empty()
+        {
+            return Cow::Owned(
+                Failure {
+                    message: self.failure.clone(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            );
+        }
+        Cow::Borrowed(&self.failure_payload)
+    }
+
+    /// An explicit schedule timeout takes precedence over the failed attempt.
+    /// Cancellation and termination have their own outcomes and cannot inherit
+    /// an earlier retry's failure (chasm/lib/activity/activity.go:2011-2022 @ v1.32.0).
+    pub fn outcome_failure(&self) -> &[u8] {
+        if !matches!(
+            self.status(),
+            ActivityStatus::Failed | ActivityStatus::TimedOut
+        ) {
+            return &[];
+        }
+        if self.failure_payload.is_empty() {
+            self.attempt_failure_payload.as_deref().unwrap_or_default()
+        } else {
+            &self.failure_payload
+        }
+    }
+
+    /// Anchor shared by visibility and the entire schedule-to-close budget.
+    /// Retries move only the per-attempt schedule (chasm/lib/activity/activity.go:1494-1505,1669-1675 @ v1.32.0).
+    pub fn first_dispatch_nanos(&self) -> i64 {
+        self.scheduled_time_nanos
+            .saturating_add(self.start_delay_nanos.unwrap_or_default())
+    }
 }
 
 // `status()` and `set_status()` accessors for the `status` enumeration field are
@@ -382,7 +436,6 @@ pub struct ActivityState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prost::Message as _;
     use tokeira_chasm::DeploymentVersionTarget;
 
     #[test]
@@ -392,7 +445,23 @@ mod tests {
         assert_eq!(state.status(), ActivityStatus::Started);
         assert!(state.version_target.is_none());
         assert!(state.callbacks.is_empty());
+        assert_eq!(state.start_delay_nanos, None);
+        assert_eq!(state.sdk_name, None);
+        assert_eq!(state.sdk_version, None);
+        assert_eq!(state.retry_state, None);
+        assert_eq!(state.attempt_failure_payload, None);
+        assert_eq!(state.first_dispatch_nanos(), state.scheduled_time_nanos);
         assert_eq!(state.encode_to_vec(), bytes);
+    }
+
+    #[test]
+    fn legacy_tag_24_supplies_both_failures_without_rewriting_the_record() {
+        let bytes = b"\x08\x05\xc2\x01\x08\x0a\x06legacy";
+        let state = ActivityState::decode(bytes.as_slice()).unwrap();
+        assert_eq!(state.attempt_failure_payload, None);
+        assert_eq!(state.attempt_failure().as_ref(), b"\x0a\x06legacy");
+        assert_eq!(state.outcome_failure(), state.attempt_failure().as_ref());
+        assert_eq!(state.encode_to_vec(), bytes.as_slice());
     }
 
     #[test]

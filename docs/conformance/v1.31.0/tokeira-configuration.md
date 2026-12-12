@@ -17,7 +17,7 @@ An empty TOML document is valid. It selects Tokeira's documented safe defaults: 
 
 | Feature | State | Conformance | Temporal maturity | Temporal default | Empty Configuration | Enablement | Scope / mutability |
 |---|---|---|---|---|---|---|---|
-| `activity-executions` — Activity execution management | experimental | in-surface | public-preview | disabled | disabled | toml: `policy.compatibility.enable_standalone_activities = true` | namespace / startup-static |
+| `activity-executions` — Activity execution management | implemented | in-surface | general-availability | enabled | enabled | toml: `policy.compatibility.enable_standalone_activities = true` | namespace / startup-static |
 | `activity-management` — Workflow-scoped activity management | implemented | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
 | `activity-task-lifecycle` — Activity task lifecycle | partial | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
 | `authorization` — Authentication, authorization, and principal attribution | implemented | in-surface | general-availability | disabled | disabled | toml: `policy.authorization` | cluster / startup-static |
@@ -66,11 +66,11 @@ An empty TOML document is valid. It selects Tokeira's documented safe defaults: 
 
 ### Activity execution management (`activity-executions`)
 
-Standalone (CHASM) activity execution — the first CHASM component. A v1.31.0 feature gated per-namespace by `activity.enableStandalone` (default off); disabled it answers UNIMPLEMENTED (`chasm/lib/activity/frontend.go:36 @ v1.31.0`), enabled it is served, so default conformance is preserved. Tokeira's enable is a server-start config (`policy.compatibility.enable_standalone_activities`), server-uniform and not runtime-injectable: the functional harness's dynamic-config override path is unsupported, so SA functional tests run under the server's start-time setting.
+Standalone activities and delayed starts are enabled by default (chasm/lib/activity/config.go:11-15,31-35 @ v1.32.0). The server-wide policy accepts an explicit opt-out. Disabled requests return UNIMPLEMENTED (chasm/lib/activity/frontend.go:41,97-100 @ v1.32.0).
 
-- Guidance: Set [policy.compatibility].enable_standalone_activities = true and restart tokeirad.
+- Guidance: Standalone activities are enabled by default. To disable them, set [policy.compatibility].enable_standalone_activities = false and restart tokeirad.
 - Prerequisites: none
-- Evidence: manual-review `chasm-foundation spec; ground-truthed to chasm/lib/activity/{frontend.go,statemachine.go,config.go} @ v1.31.0`
+- Evidence: manual-review `chasm/lib/activity/config.go:11-15,31-35 @ v1.32.0`
 
 ### Workflow-scoped activity management (`activity-management`)
 
@@ -497,7 +497,7 @@ All accepted production leaves are listed below. Fields are startup-static; chan
 | `policy.authorization.jwt.issuers[].worker_scopes[].task_queues` | Tokeira native | `[]` | yes | yes | `scoped-worker-authorization` | Non-empty exact normal task-queue allowlist; sticky aliases are not configured. |
 | `policy.authorization.principal_attribution` | configured parity | `false` | no | yes | `authorization` | Write the authenticated principal to server-authored history metadata. |
 | `policy.compatibility.enable_activity_eager_execution` | configured parity | `true` | no | yes | `workflow-task-lifecycle` | Enable eager activity execution for every namespace; on by default. |
-| `policy.compatibility.enable_standalone_activities` | configured parity | `false` | no | yes | `activity-executions` | Enable the v1.31.0 preview standalone-activity surface. |
+| `policy.compatibility.enable_standalone_activities` | configured parity | `true` | no | yes | `activity-executions` | Enable standalone activities by default as in chasm/lib/activity/config.go:11-15 @ v1.32.0. |
 | `policy.compatibility.enable_standalone_activity_callbacks` | configured parity | `false` | no | yes | `activity-executions` | Enable standalone-activity callbacks; requires standalone activities. |
 | `policy.default_retention_days` | stock parity | `30` | no | yes | `namespace-management` | Default workflow-history retention for newly created namespaces. |
 | `policy.http_api.additional_forwarded_headers` | configured parity | `[]` | no | yes | `http-json-api` | Additional exact or trailing-star header rules forwarded to gRPC. |

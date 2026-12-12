@@ -1,0 +1,5 @@
+kind: fixed
+body: Workflow activities can heartbeat by task token while standalone activities are enabled.
+time: 2026-12-12T20:19:57+00:00
+custom:
+    Slice: 305362f5-d018-432d-b10b-e48a330c52bd

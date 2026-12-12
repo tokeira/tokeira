@@ -112,6 +112,8 @@ fn complete(activity: &mut ActivityExecution, terminal: u8, ctx: &mut TestContex
     activity
         .apply(
             ActivityEvent::Started {
+                sdk_name: None,
+                sdk_version: None,
                 started_time_nanos: ctx.now,
                 identity: "worker".into(),
             },
@@ -137,6 +139,7 @@ fn complete(activity: &mut ActivityExecution, terminal: u8, ctx: &mut TestContex
             identity: "worker".into(),
         },
         1 => ActivityEvent::Failed {
+            retry_state: tokeira_proto::enums::RetryState::NonRetryableFailure,
             failure: "failed".into(),
             failure_payload: vec![10],
             identity: "worker".into(),
@@ -149,6 +152,7 @@ fn complete(activity: &mut ActivityExecution, terminal: u8, ctx: &mut TestContex
             request_id: "terminate".into(),
         },
         _ => ActivityEvent::TimedOut {
+            retry_state: tokeira_proto::enums::RetryState::Timeout,
             stamp: state(activity).stamp,
             timeout_type: TimeoutType::StartToClose,
             failure_payload: vec![12],

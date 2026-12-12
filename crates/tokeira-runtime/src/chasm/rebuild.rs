@@ -51,7 +51,7 @@ pub struct RebuildStats {
     pub scanned: usize,
     /// Roots with a pending pure deadline installed in the armed map.
     pub timers_armed: usize,
-    /// Due, valid effects handed to the sink, including idempotent repeats.
+    /// Valid pending effects handed to the sink, including idempotent repeats.
     pub effects_dispatched: usize,
     /// Executions whose root data or task handlers could not be validated.
     pub unserviceable: usize,
@@ -162,9 +162,11 @@ impl OutboxRebuildScanner {
                         .registry()
                         .validate_task(archetype_id, data, task, &ctx)
                     {
+                        // As at commit, enqueue future effects with their original deadline.
+                        // Waiting for the next scan can miss the entire pickup window
+                        // (chasm/lib/activity/statemachine.go:76-83,108-128 @ v1.32.0).
                         Ok(TaskValidity::Valid)
-                            if task.kind == tokeira_chasm::TaskKind::SideEffect
-                                && task.fire_at_unix_nanos.is_none_or(|at| at <= now) =>
+                            if task.kind == tokeira_chasm::TaskKind::SideEffect =>
                         {
                             tasks.push(DispatchableTask {
                                 node_path: ROOT_PATH.to_vec(),
@@ -362,7 +364,7 @@ mod tests {
                 let engine = ts::engine(repo.clone(), now, sink.clone());
                 let scanner = OutboxRebuildScanner { nodes: repo, engine, sink: sink.clone(), page: 2 };
                 let expected: Vec<_> = groups.iter().enumerate().flat_map(|(index, tasks)| tasks.iter().enumerate().filter_map(move |(token, &(deadline, drop_at))| {
-                    ((deadline == 0 || deadline <= time) && ts::valid(drop_at, time)).then_some((ts::key(index), token as u32))
+                    ts::valid(drop_at, time).then_some((ts::key(index), token as u32, (deadline != 0).then_some(deadline)))
                 })).collect();
                 let executor = ts::IdempotentExecutor::default();
                 for _ in 0..2 {
@@ -370,10 +372,18 @@ mod tests {
                     prop_assert_eq!(stats.scanned, groups.len());
                     prop_assert_eq!(stats.effects_dispatched, expected.len());
                     let dispatched = std::mem::take(&mut *sink.dispatched.lock().unwrap());
-                    let actual: Vec<_> = dispatched.iter().map(|(key, task)| (key.clone(), <Work<true> as Task>::decode(&task.task.payload).unwrap().token)).collect();
+                    let actual: Vec<_> = dispatched.iter().map(|(key, task)| {
+                        let work = <Work<true> as Task>::decode(&task.task.payload).unwrap();
+                        (key.clone(), work.token, task.task.fire_at_unix_nanos)
+                    }).collect();
                     prop_assert_eq!(actual, expected.clone());
-                    for (key, task) in dispatched { executor.execute(&key, &task.task).await.unwrap(); }
-                    prop_assert_eq!(executor.effects.lock().unwrap().len(), expected.len());
+                    for (key, task) in dispatched {
+                        if task.task.fire_at_unix_nanos.is_none_or(|at| at <= time) {
+                            executor.execute(&key, &task.task).await.unwrap();
+                        }
+                    }
+                    let due = expected.iter().filter(|(_, _, at)| at.is_none_or(|at| at <= time)).count();
+                    prop_assert_eq!(executor.effects.lock().unwrap().len(), due);
                 }
                 Ok(())
             })?;

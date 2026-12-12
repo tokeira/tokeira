@@ -82,8 +82,8 @@
 //!   engine in `tokeira-runtime`, not the workflow lane model.
 //!   [`chasm_activity::ActivityBridge`] is the thin seam that translates the
 //!   `*ActivityExecution` RPCs to CHASM engine calls; it owns no activity semantics
-//!   (those are in `tokeira-chasm-activity`). Gated off by default — ahead of the
-//!   v1.31.0 baseline (`AGENTS`).
+//!   (those are in `tokeira-chasm-activity`). Enabled by default
+//!   (chasm/lib/activity/config.go:11-15 @ v1.32.0).
 //! - **Nexus endpoints** — [`nexus_endpoint`] is the OperatorService endpoint-admin
 //!   registry CRUD; it reads/writes the neutral `NexusEndpointStore` that runtime
 //!   dispatch also resolves against. Endpoint *operation execution* / task transport

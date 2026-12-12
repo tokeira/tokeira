@@ -465,10 +465,10 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
     field!(
         "policy.compatibility.enable_standalone_activities",
         ConfiguredParity,
-        "false",
+        "true",
         false,
         Some("activity-executions"),
-        "Enable the v1.31.0 preview standalone-activity surface."
+        "Enable standalone activities by default as in chasm/lib/activity/config.go:11-15 @ v1.32.0."
     ),
     field!(
         "policy.compatibility.enable_standalone_activity_callbacks",
@@ -944,7 +944,7 @@ max_signal_payload_bytes = 4194304
 
 [policy.compatibility]
 enable_activity_eager_execution = true
-enable_standalone_activities = false
+enable_standalone_activities = true
 enable_standalone_activity_callbacks = false
 
 [policy.task_queues]

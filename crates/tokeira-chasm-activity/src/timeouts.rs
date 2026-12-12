@@ -1,26 +1,10 @@
 //! Pure derivation of activity timeout deadlines from [`ActivityState`].
 //!
-//! Ground truth: the four timeout tasks in `chasm/lib/activity/activity_tasks.go @
-//! v1.31.0` and the timers armed in `statemachine.go @ v1.31.0`. The engine arms a
-//! physical timer at the earliest pure-task deadline, but the *firing* decision is
-//! re-derived from durable state (not from the disposable timer tasks) so a lost
-//! armed entry self-heals from node state — history is authority, timers are
-//! derived (`crates/tokeira-runtime/AGENTS.md`). These helpers compute, from a
-//! state snapshot and the current clock, which timeout (if any) is due and the next
-//! deadline to re-arm.
-//!
-//! Each timeout's anchor matches the v1.31.0 timer it stands in for:
-//!
-//! - **schedule-to-start**: `attempt_scheduled_time + schedule_to_start`, valid only
-//!   while `SCHEDULED` (re-anchored per attempt, `statemachine.go:109`).
-//! - **schedule-to-close**: `scheduled_time + schedule_to_close`, valid until
-//!   terminal — anchored at the *original* schedule time and never re-armed on
-//!   retry (`statemachine.go:58`; not re-added in `TransitionRescheduled`).
-//! - **start-to-close**: `started_time + start_to_close`, valid only while
-//!   `STARTED`/`CANCEL_REQUESTED` (`statemachine.go:150`).
-//! - **heartbeat**: `max(last_heartbeat, started) + heartbeat`, valid only while
-//!   `STARTED`/`CANCEL_REQUESTED`; a heartbeat pushes the anchor out
-//!   (`activity_tasks.go` heartbeat `Validate`).
+//! The outbox can be rebuilt after loss. Recompute the same deadlines from
+//! durable state as the tasks emitted at transition time. The first dispatch
+//! anchors schedule-to-close across attempts, each dispatch anchors its own
+//! schedule-to-start, and worker pickup starts the other clocks
+//! (chasm/lib/activity/statemachine.go:50-83,140-175 @ v1.32.0).
 //!
 //! Unrepresentable deadlines saturate at the latest date. Admission caps new
 //! client durations, but recovered history can still contain earlier uncapped
@@ -28,7 +12,7 @@
 
 use prost::Message as _;
 use tokeira_proto::{
-    enums::CallbackState,
+    enums::{CallbackState, RetryState},
     failure::{Failure, TimeoutFailureInfo, failure::FailureInfo},
 };
 
@@ -67,44 +51,107 @@ pub fn due_callback_retries(state: &ActivityState, now: i64) -> Vec<String> {
         .collect()
 }
 
-/// Construct the existing evaluator's timeout transition without performing I/O.
-/// Schedule-to-start/close are terminal; start-to-close/heartbeat first use the
-/// retry budget (`chasm/lib/activity/activity_tasks.go @ v1.31.0`). The evaluator
-/// and registered handlers share this decision so they persist identical bytes.
+/// Resolve the timeout and retry decision together for both timer delivery paths.
+/// Schedule timeouts are final. A worker timeout can retry unless the policy
+/// excludes its type (chasm/lib/activity/activity_tasks.go:110-116,156-165,194-220,276-302
+/// and chasm/lib/activity/activity.go:1430-1441,1474-1481 @ v1.32.0).
 pub fn timeout_event(state: &ActivityState, timeout_type: TimeoutType, now: i64) -> ActivityEvent {
-    let timed_out = || ActivityEvent::TimedOut {
+    let retry_state = if state.status() == ActivityStatus::CancelRequested {
+        RetryState::CancelRequested
+    } else if matches!(
+        timeout_type,
+        TimeoutType::ScheduleToStart | TimeoutType::ScheduleToClose
+    ) {
+        RetryState::Timeout
+    } else if tokeira_proto::common::RetryPolicy::decode(state.retry_policy.as_slice()).is_ok_and(
+        |policy| {
+            policy
+                .non_retryable_error_types
+                .iter()
+                .any(|name| name.strip_prefix("TemporalTimeout:") == Some(timeout_type.as_str()))
+        },
+    ) {
+        RetryState::NonRetryableFailure
+    } else {
+        match retry_decision(state, now, 0) {
+            RetryOutcome::Reschedule(interval) => {
+                return ActivityEvent::Rescheduled {
+                    failure_payload: build_timeout_failure(timeout_type),
+                    failure: format!("activity {} timeout", timeout_type.as_str()),
+                    identity: state.last_worker_identity.clone(),
+                    last_heartbeat_details: Vec::new(),
+                    interval_nanos: interval,
+                };
+            }
+            RetryOutcome::Terminal(reason) => reason,
+        }
+    };
+    ActivityEvent::TimedOut {
         stamp: state.stamp,
         timeout_type,
-        failure_payload: build_timeout_failure(timeout_type),
-    };
-    match timeout_type {
-        TimeoutType::ScheduleToStart | TimeoutType::ScheduleToClose => timed_out(),
-        TimeoutType::StartToClose | TimeoutType::Heartbeat => match retry_decision(state, now, 0) {
-            RetryOutcome::Reschedule(interval) => ActivityEvent::Rescheduled {
-                failure: format!("activity {} timeout", timeout_type.as_str()),
-                identity: state.last_worker_identity.clone(),
-                last_heartbeat_details: Vec::new(),
-                interval_nanos: interval,
-            },
-            RetryOutcome::Terminal => timed_out(),
-        },
+        retry_state,
+        failure_payload: closing_timeout_failure(
+            state,
+            timeout_type,
+            format!("activity {} timeout", timeout_type.as_str()),
+        ),
     }
 }
 
-/// Encode the timeout failure exactly as the original evaluator did, keeping
-/// describe/poll failure payloads stable while moving event construction here.
-fn build_timeout_failure(timeout_type: TimeoutType) -> Vec<u8> {
-    let timeout_type_proto = match timeout_type {
+// common/util.go:95-97 @ v1.32.0.
+pub(crate) const RETRY_EXPIRED_MESSAGE: &str = "Not enough time to schedule next retry before activity ScheduleToClose timeout, giving up retrying";
+
+/// While another retry is pending the attempt records only the timeout
+/// (chasm/lib/activity/activity_tasks.go:195-220,278-302 and
+/// chasm/lib/activity/activity.go:1436-1453,1677-1697 @ v1.32.0).
+pub(crate) fn build_timeout_failure(kind: TimeoutType) -> Vec<u8> {
+    timeout_failure(
+        kind,
+        format!("activity {} timeout", kind.as_str()),
+        None,
+        None,
+    )
+}
+
+/// Both the terminal attempt and any overriding schedule outcome use the same
+/// prior failure and heartbeat (chasm/lib/activity/statemachine.go:405-447 and
+/// chasm/lib/activity/activity.go:1325-1351 @ v1.32.0).
+pub(crate) fn closing_timeout_failure(
+    state: &ActivityState,
+    kind: TimeoutType,
+    message: String,
+) -> Vec<u8> {
+    // Decoding an empty protobuf produces a present default message, which
+    // would invent a cause or heartbeat for an activity that never had one.
+    let prior = state.attempt_failure();
+    let cause = (!prior.is_empty())
+        .then(|| Failure::decode(prior.as_ref()).ok())
+        .flatten();
+    let details = state.last_heartbeat_details.as_slice();
+    let heartbeat = (!details.is_empty())
+        .then(|| tokeira_proto::common::Payloads::decode(details).ok())
+        .flatten();
+    timeout_failure(kind, message, cause, heartbeat)
+}
+
+fn timeout_failure(
+    kind: TimeoutType,
+    message: String,
+    cause: Option<Failure>,
+    last_heartbeat_details: Option<tokeira_proto::common::Payloads>,
+) -> Vec<u8> {
+    let timeout_type = match kind {
         TimeoutType::ScheduleToStart => tokeira_proto::enums::TimeoutType::ScheduleToStart,
         TimeoutType::ScheduleToClose => tokeira_proto::enums::TimeoutType::ScheduleToClose,
         TimeoutType::StartToClose => tokeira_proto::enums::TimeoutType::StartToClose,
         TimeoutType::Heartbeat => tokeira_proto::enums::TimeoutType::Heartbeat,
     };
     Failure {
-        message: format!("activity {} timeout", timeout_type.as_str()),
+        message,
+        cause: cause.map(Box::new),
         failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
-            timeout_type: timeout_type_proto as i32,
-            ..Default::default()
+            timeout_type: timeout_type as i32,
+            last_heartbeat_details,
         })),
         ..Default::default()
     }
@@ -128,12 +175,12 @@ fn candidates(state: &ActivityState) -> Vec<Candidate> {
     let mut out = Vec::with_capacity(4);
 
     // schedule-to-close spans attempts and is the only timeout active in every
-    // non-terminal status; anchored at the original schedule time.
+    // non-terminal status; the first dispatch anchors the shared budget.
     if state.schedule_to_close_nanos > 0 {
         out.push(Candidate {
             timeout_type: TimeoutType::ScheduleToClose,
             deadline: crate::timeouts::deadline_after_nanos(
-                state.scheduled_time_nanos,
+                state.first_dispatch_nanos(),
                 state.schedule_to_close_nanos,
             ),
         });
@@ -307,6 +354,50 @@ mod tests {
         // Anchored at last heartbeat (3s) + 2s = 5s, not started (0) + 2s = 2s.
         assert_eq!(due_timeout(&s, 4 * SEC), None);
         assert_eq!(due_timeout(&s, 5 * SEC), Some(TimeoutType::Heartbeat));
+    }
+
+    #[test]
+    fn closing_timeouts_record_why_retries_stopped() {
+        let mut state = scheduled();
+        let reason = |state: &ActivityState, kind| {
+            let ActivityEvent::TimedOut { retry_state, .. } = timeout_event(state, kind, 30 * SEC)
+            else {
+                panic!("expected a terminal timeout")
+            };
+            retry_state
+        };
+        assert_eq!(
+            reason(&state, TimeoutType::ScheduleToStart),
+            RetryState::Timeout
+        );
+        assert_eq!(
+            reason(&state, TimeoutType::ScheduleToClose),
+            RetryState::Timeout
+        );
+        state.set_status(ActivityStatus::Started);
+        assert_eq!(reason(&state, TimeoutType::Heartbeat), RetryState::Timeout);
+        state.maximum_attempts = 1;
+        assert_eq!(
+            reason(&state, TimeoutType::StartToClose),
+            RetryState::MaximumAttemptsReached
+        );
+        state.retry_policy = tokeira_proto::common::RetryPolicy {
+            non_retryable_error_types: vec!["TemporalTimeout:Heartbeat".into()],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert_eq!(
+            reason(&state, TimeoutType::Heartbeat),
+            RetryState::NonRetryableFailure
+        );
+        state.set_status(ActivityStatus::CancelRequested);
+        for kind in [
+            TimeoutType::Heartbeat,
+            TimeoutType::StartToClose,
+            TimeoutType::ScheduleToClose,
+        ] {
+            assert_eq!(reason(&state, kind), RetryState::CancelRequested);
+        }
     }
 
     #[test]

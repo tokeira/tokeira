@@ -45,7 +45,7 @@ use super::ExpectedOutcome;
 /// - `Experimental` with its dynamic-config gate enabled for `namespace` ⟹
 ///   [`ExpectedOutcome::OkWhenEnabled`]; gate disabled with a `FAILED_PRECONDITION`
 ///   disabled-contract ⟹ [`ExpectedOutcome::DisabledPrecondition`]; gate disabled
-///   with an `UNIMPLEMENTED` disabled-contract (e.g. standalone activities) ⟹
+///   with an `UNIMPLEMENTED` disabled-contract ⟹
 ///   [`ExpectedOutcome::Unimplemented`].
 /// - `Stubbed` / `Unsupported` ⟹ [`ExpectedOutcome::Unimplemented`].
 pub fn expected_outcome(

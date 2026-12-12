@@ -36,7 +36,10 @@ pub struct ActivityConfig {
     /// (`chasm/lib/callback/config.go @ v1.32.0`); includes existing ids before upsert.
     #[serde(default = "default_max_callbacks_per_execution")]
     pub max_callbacks_per_execution: usize,
-    /// Admit standalone activities by default (chasm/lib/activity/config.go:11-15 @ v1.32.0).
+    /// Admit standalone activities by default. Tokeira uses one server-wide
+    /// switch for activities and delayed starts because it has no dynamic
+    /// configuration. Temporal sets both independently per namespace
+    /// (chasm/lib/activity/config.go:11-15,31-35 @ v1.32.0).
     #[serde(default = "default_enable_standalone")]
     pub enable_standalone: bool,
     /// Expose standalone completion callbacks (`activity.enableCallbacks`,

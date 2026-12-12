@@ -43,8 +43,12 @@ differs, the observable answer is the same:
 4. **No operator-command or batch gate exists in Tokeira.** `1.32.0` reads two
    namespace settings that default off. Tokeira adopts no dynamic configuration, so
    the refusals are constant code paths and the matching capabilities are constant
-   `false`. Start delay has no switch either: `1.32.0` defaults it on, and Tokeira
-   serves it whenever standalone activities are on.
+   `false`. For the same reason, one server-wide setting,
+   `policy.compatibility.enable_standalone_activities`, controls standalone
+   activities and delayed starts in every namespace. `1.32.0` reads
+   `activity.enableStandalone` and `activity.startDelayEnabled` per namespace
+   and defaults both to `true` (`chasm/lib/activity/config.go:11-15,31-35` and
+   `chasm/lib/activity/frontend.go:97-100,383-388 @ v1.32.0`).
 
 ### Where this touches the three guarded areas
 

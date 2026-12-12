@@ -1346,7 +1346,9 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let mut edge_req = translate::poll_activity_request_to_edge(req.clone())
             .map_err(proto_conversion_status)?;
         edge_req.caller_deadline = caller_deadline;
-        let context = self
+        // The permit holds the poll's place under the emergency poll cap until this
+        // handler returns, across the standalone pickup and the workflow-activity wait.
+        let (context, _permit) = self
             .inner
             .admit_activity_task_queue_poll(&headers, &edge_req)
             .await?;
@@ -7598,6 +7600,14 @@ mod tests {
         cache: Arc<InMemoryNamespaceCache>,
         router: Arc<dyn crate::routing::EdgeRouter>,
     ) -> WorkflowServiceGrpc {
+        blocking_poll_grpc_with_gate(cache, router, LongPollGate::new(None))
+    }
+
+    fn blocking_poll_grpc_with_gate(
+        cache: Arc<InMemoryNamespaceCache>,
+        router: Arc<dyn crate::routing::EdgeRouter>,
+        long_polls: LongPollGate,
+    ) -> WorkflowServiceGrpc {
         let service = WorkflowService::new(
             Arc::new(BlockingPollRuntime {
                 ready: Arc::new(Notify::new()),
@@ -7612,7 +7622,7 @@ mod tests {
             PollerRegistry::default(),
             crate::PendingQueryStore::default(),
             tokeira_runtime::InMemoryBroker::default(),
-            LongPollGate::new(None),
+            long_polls,
             router,
         );
         WorkflowServiceGrpc::new(service)
@@ -7759,10 +7769,25 @@ mod tests {
         task_queue: Option<&str>,
         timeout: Option<&str>,
     ) -> Vec<(&'static str, tonic::Status)> {
+        task_poll_errors_under(LongPollGate::new(None), task_queue, timeout).await
+    }
+
+    /// [`task_poll_errors`], with every poll counted against `long_polls`.
+    async fn task_poll_errors_under(
+        long_polls: LongPollGate,
+        task_queue: Option<&str>,
+        timeout: Option<&str>,
+    ) -> Vec<(&'static str, tonic::Status)> {
         let cache = Arc::new(InMemoryNamespaceCache::new());
         cache.insert(ResolvedNamespace::default()).await.unwrap();
-        let grpc = blocking_poll_grpc(cache);
-        let (nexus, _broker) = nexus_test_service(Arc::new(PollNoneRuntime));
+        let grpc =
+            blocking_poll_grpc_with_gate(cache, Arc::new(LocalOnlyRouter), long_polls.clone());
+        let (nexus, _broker) = nexus_test_service_with_gate(
+            Arc::new(PollNoneRuntime),
+            crate::nexus_http::NexusHttpWaiterRegistry::default(),
+            Arc::new(LocalOnlyRouter),
+            long_polls,
+        );
         vec![
             (
                 "workflow",
@@ -7845,6 +7870,71 @@ mod tests {
                 assert_eq!(error.message(), message, "{poll}");
             }
         }
+    }
+
+    // With the emergency poll cap full, each task poll is refused with the concurrent-limit
+    // refusal before any check of its own, where both releases count a poll: after
+    // authorization, ahead of the handler (`service/frontend/fx.go:265-277 @ v1.31.0`).
+    // A missing or short deadline and a missing task queue therefore go unreported, and a
+    // refused poll keeps no place, so once the held place is freed a poll is admitted.
+    #[tokio::test(start_paused = true)]
+    async fn task_polls_over_the_emergency_cap_are_refused_before_their_own_checks() {
+        let gate = LongPollGate::new(std::num::NonZeroU32::new(1));
+        let held = gate.try_acquire().expect("the cap's one place is free");
+        for (task_queue, timeout) in [
+            (Some("queue"), None),
+            (Some("queue"), Some("1S")),
+            (None, Some("5S")),
+            (Some(""), Some("5S")),
+        ] {
+            for (poll, error) in task_poll_errors_under(gate.clone(), task_queue, timeout).await {
+                assert_eq!(
+                    error.code(),
+                    tonic::Code::ResourceExhausted,
+                    "{poll} {task_queue:?} {timeout:?}"
+                );
+                assert_eq!(
+                    error.message(),
+                    "too many concurrent long polls",
+                    "{poll} {task_queue:?} {timeout:?}"
+                );
+            }
+        }
+
+        drop(held);
+        let cache = Arc::new(InMemoryNamespaceCache::new());
+        cache.insert(ResolvedNamespace::default()).await.unwrap();
+        let service = WorkflowService::new(
+            Arc::new(PollNoneRuntime),
+            Arc::new(NoopResolver),
+            Arc::new(EmptyVisibilityApi),
+            Arc::new(tokeira_storage::InMemoryStore::default()),
+            Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001")),
+            cache.clone(),
+            Arc::new(EdgeInterceptors::permissive(cache)),
+            PollerRegistry::default(),
+            crate::PendingQueryStore::default(),
+            tokeira_runtime::InMemoryBroker::default(),
+            gate,
+            Arc::new(LocalOnlyRouter),
+        );
+        let response = WorkflowServiceGrpc::new(service)
+            .poll_activity_task_queue(with_grpc_timeout(
+                workflowservice::PollActivityTaskQueueRequest {
+                    namespace: "default".to_owned(),
+                    task_queue: named_task_queue(Some("queue")),
+                    identity: "worker-1".to_owned(),
+                    ..Default::default()
+                },
+                "70S",
+            ))
+            .await
+            .expect("with the place freed the poll is admitted")
+            .into_inner();
+        assert_eq!(
+            response,
+            workflowservice::PollActivityTaskQueueResponse::default()
+        );
     }
 
     // A task poll without a deadline is refused, as v1.31.0 refuses it, where a deadline

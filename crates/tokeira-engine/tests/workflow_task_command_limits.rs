@@ -9,12 +9,15 @@
 //! @ v1.31.0`). On a later attempt nothing is persisted. An oversized query
 //! result fails that query.
 
+#[path = "support/limits_engine.rs"]
+mod limits_engine;
+
 use std::{collections::BTreeMap, time::Duration};
 
 use anyhow::{Context as _, Result, ensure};
 use http::{HeaderMap, HeaderValue};
 use proptest::prelude::*;
-use tokeira_engine::{Engine, InProcessGrpcRequest, TemporalEndpoint};
+use tokeira_engine::{InProcessGrpcRequest, TemporalEndpoint};
 use tokeira_proto::{
     common::{Memo, Payload, Payloads, SearchAttributes, WorkflowExecution, WorkflowType},
     enums::{CommandType, QueryResultType, WorkflowTaskFailedCause},
@@ -475,7 +478,7 @@ proptest! {
             .build()
             .expect("test runtime");
         runtime.block_on(async {
-            let engine = Engine::start().await.expect("engine");
+            let engine = limits_engine::start().await.expect("engine");
             let endpoint = engine.endpoint();
             for kind in 0..KINDS {
                 for buffered in [false, true] {
@@ -505,7 +508,7 @@ fn keyword(value: &str) -> Payload {
 /// oversized command persists nothing.
 #[tokio::test]
 async fn a_later_attempt_persists_nothing() -> Result<()> {
-    let engine = Engine::start().await?;
+    let engine = limits_engine::start().await?;
     let endpoint = engine.endpoint();
     let name = "command-limits-later-attempt";
     start(&endpoint, name).await?;
@@ -587,7 +590,7 @@ async fn query(
 /// workflow task and answered in its completion.
 #[tokio::test]
 async fn oversized_query_results_fail_the_query() -> Result<()> {
-    let engine = Engine::start().await?;
+    let engine = limits_engine::start().await?;
     let endpoint = engine.endpoint();
     let name = "command-limits-query";
     start(&endpoint, name).await?;

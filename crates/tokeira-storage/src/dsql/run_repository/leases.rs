@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
+use sqlx::PgConnection;
 use time::OffsetDateTime;
 use tokeira_types::{GenerationCounter, ShardEpoch, ShardId};
 use tracing::instrument;
@@ -360,8 +361,10 @@ impl ControlRepository for DsqlRunRepository {
                 Some((generation,)) => Ok(GenerationAdvanceResult::Advanced(GenerationCounter(
                     convert::u64_from_i64(generation, "routing_generation.generation")?,
                 ))),
+                // Read on the connection this operation holds: see
+                // `read_generation`.
                 None => Ok(GenerationAdvanceResult::Conflict(
-                    self.current_generation().await?,
+                    read_generation(permit.connection()?).await?,
                 )),
             }
         })
@@ -371,16 +374,7 @@ impl ControlRepository for DsqlRunRepository {
     async fn current_generation(&self) -> Result<GenerationCounter> {
         record_dsql_operation!(self, "current_generation", None, {
             let mut permit = self.director.acquire(DbClass::Control).await?;
-            let (generation,) = sqlx::query_as::<_, (i64,)>(
-                "SELECT generation FROM routing_generation WHERE id = 1",
-            )
-            .fetch_one(permit.connection()?)
-            .await
-            .context("failed to read routing generation")?;
-            Ok(GenerationCounter(convert::u64_from_i64(
-                generation,
-                "routing_generation.generation",
-            )?))
+            read_generation(permit.connection()?).await
         })
     }
 
@@ -420,8 +414,10 @@ impl ControlRepository for DsqlRunRepository {
                 Some((version,)) => Ok(BudgetAllocationResult::Allocated {
                     version: convert::u64_from_i64(version, "budget_allocation.version")?,
                 }),
+                // Read on the connection this operation holds: see
+                // `read_generation`.
                 None => Ok(BudgetAllocationResult::Conflict {
-                    current_version: self.current_budget_version().await?,
+                    current_version: read_budget_version(permit.connection()?).await?,
                 }),
             }
         })
@@ -431,14 +427,40 @@ impl ControlRepository for DsqlRunRepository {
     async fn current_budget_version(&self) -> Result<u64> {
         record_dsql_operation!(self, "current_budget_version", None, {
             let mut permit = self.director.acquire(DbClass::Control).await?;
-            let (version,) =
-                sqlx::query_as::<_, (i64,)>("SELECT version FROM budget_allocation WHERE id = 1")
-                    .fetch_one(permit.connection()?)
-                    .await
-                    .context("failed to read budget allocation version")?;
-            convert::u64_from_i64(version, "budget_allocation.version")
+            read_budget_version(permit.connection()?).await
         })
     }
+}
+
+/// Read the routing generation on a connection the caller already holds.
+///
+/// A conditional update that loses its race reports the current value, and it
+/// reads that value here, on its own connection. It must not take a second
+/// control permit for the read: an operation waiting for a second permit while
+/// it holds the first can wait forever. Below a reservoir target of 15 the
+/// `control` class has a single permit, so one conflict was enough, and at any
+/// size enough concurrent conflicts were.
+async fn read_generation(connection: &mut PgConnection) -> Result<GenerationCounter> {
+    let (generation,) =
+        sqlx::query_as::<_, (i64,)>("SELECT generation FROM routing_generation WHERE id = 1")
+            .fetch_one(connection)
+            .await
+            .context("failed to read routing generation")?;
+    Ok(GenerationCounter(convert::u64_from_i64(
+        generation,
+        "routing_generation.generation",
+    )?))
+}
+
+/// Read the budget allocation's version on a connection the caller already
+/// holds, for the reason given on [`read_generation`].
+async fn read_budget_version(connection: &mut PgConnection) -> Result<u64> {
+    let (version,) =
+        sqlx::query_as::<_, (i64,)>("SELECT version FROM budget_allocation WHERE id = 1")
+            .fetch_one(connection)
+            .await
+            .context("failed to read budget allocation version")?;
+    convert::u64_from_i64(version, "budget_allocation.version")
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum RenewDecision {

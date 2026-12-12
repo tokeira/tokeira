@@ -22,6 +22,7 @@
 
 mod acquisition_tracking;
 pub mod activity_timeout;
+pub mod admission;
 pub mod batch;
 pub mod broker;
 pub mod buffered_queries;
@@ -104,6 +105,7 @@ mod workflow_rules;
 
 pub use activity_discovery::ActivityDemandCapacity;
 pub use activity_timeout::*;
+pub use admission::{StartLimit, StartRefusedForLoad};
 pub use batch::*;
 pub use broker::*;
 pub use buffered_queries::*;

@@ -612,10 +612,13 @@ impl SideEffectExecutor for StartActivityExecutor {
         let task_id = encode_task_id(task.id)?;
         let result = async {
             self.validate_metadata(key, &request).await?;
+            // A staged task is the engine's own start: it never asks the
+            // start limit (`load-driven-admission`).
             start_activity(
                 &engine,
                 &self.config,
                 self.max_id_length,
+                None,
                 StartActivity {
                     namespace_id: key.namespace_id.clone(),
                     activity_id: request.activity_id,

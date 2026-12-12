@@ -15,6 +15,7 @@
 # @field emergency.cap_poll_admission | emergency | default=<unset> | Emergency-only cap on concurrent poll admission.
 # @field emergency.disable_stickiness | emergency | default=false | Emergency-only restriction that disables sticky execution.
 # @field emergency.freeze_projection | emergency | default=false | Emergency-only restriction that freezes projection advancement.
+# @field emergency.start_admission | emergency | default="on" | Start admission that follows load: `on` refuses new-run starts while the engine is overloaded, `shadow` only reports the limit it would apply, `off` reads no load signals.
 # @field infrastructure.cluster_name | infrastructure | default="tokeira-local" | Stable cluster label used in operator output and telemetry.
 # @field infrastructure.dsql.admin_role_arn | infrastructure | default=<unset> | Provisioning identity for DSQL administrative operations.
 # @field infrastructure.dsql.conn_lease_table | infrastructure | default=<unset> | No longer used; still accepted so existing configurations load, ignored with a warning at startup.
@@ -202,6 +203,7 @@ burst_capacity = 1000
 [emergency]
 disable_stickiness = false
 freeze_projection = false
+start_admission = "on"
 
 # Optional authorization example (leave commented to preserve no-op parity):
 # [policy.authorization]

@@ -193,7 +193,52 @@ pub const OUTBOUND_PENDING_OBSERVATIONS_TOTAL: &str =
 /// Attempt outcomes: advanced, retrying, blocked_by_data or obsolete only.
 pub const OUTBOUND_ATTEMPTS_TOTAL: &str = "tokeira_runtime_outbound_attempts_total";
 
+/// Each start-admission load signal's value, labelled by `signal`: seconds for a
+/// latency signal, a ratio for `commit_failures`. NaN while the signal has too
+/// few samples in its window to measure, so a dashboard shows a gap rather than
+/// the last measured value.
+pub const ADMISSION_SIGNAL_VALUE: &str = "tokeira_runtime_admission_signal_value";
+/// Each start-admission load signal's target, labelled by `signal`, in the
+/// value's unit.
+pub const ADMISSION_SIGNAL_TARGET: &str = "tokeira_runtime_admission_signal_target";
+/// The start limit in new-run starts a second; 0 while it is open.
+pub const ADMISSION_START_LIMIT: &str = "tokeira_runtime_admission_start_limit";
+/// One per tick, labelled by `decision`: open, set, cut, hold, raise or reopen.
+pub const ADMISSION_DECISIONS_TOTAL: &str = "tokeira_runtime_admission_decisions_total";
+/// New-run starts refused for load, labelled by `call`.
+pub const ADMISSION_STARTS_REFUSED_TOTAL: &str = "tokeira_runtime_admission_starts_refused_total";
+/// New-run starts a shadow limit would have refused, labelled by `call`.
+pub const ADMISSION_STARTS_WOULD_REFUSE_TOTAL: &str =
+    "tokeira_runtime_admission_starts_would_refuse_total";
+
+pub(crate) fn set_admission_signal(signal: &'static str, value: Option<f64>, target: f64) {
+    gauge!(ADMISSION_SIGNAL_VALUE, "signal" => signal).set(value.unwrap_or(f64::NAN));
+    gauge!(ADMISSION_SIGNAL_TARGET, "signal" => signal).set(target);
+}
+
+pub(crate) fn set_admission_start_limit(limit: Option<f64>) {
+    gauge!(ADMISSION_START_LIMIT).set(limit.unwrap_or(0.0));
+}
+
+pub(crate) fn record_admission_decision(decision: crate::admission::Decision) {
+    counter!(ADMISSION_DECISIONS_TOTAL, "decision" => decision.as_str()).increment(1);
+}
+
+pub(crate) fn record_admission_start_refused(call: crate::admission::StartCall) {
+    counter!(ADMISSION_STARTS_REFUSED_TOTAL, "call" => call.as_str()).increment(1);
+}
+
+pub(crate) fn record_admission_start_would_refuse(call: crate::admission::StartCall) {
+    counter!(ADMISSION_STARTS_WOULD_REFUSE_TOTAL, "call" => call.as_str()).increment(1);
+}
+
 pub const METRIC_NAMES: &[(&str, MetricType)] = &[
+    (ADMISSION_SIGNAL_VALUE, MetricType::Gauge),
+    (ADMISSION_SIGNAL_TARGET, MetricType::Gauge),
+    (ADMISSION_START_LIMIT, MetricType::Gauge),
+    (ADMISSION_DECISIONS_TOTAL, MetricType::Counter),
+    (ADMISSION_STARTS_REFUSED_TOTAL, MetricType::Counter),
+    (ADMISSION_STARTS_WOULD_REFUSE_TOTAL, MetricType::Counter),
     (OUTBOUND_PENDING_OBSERVATIONS_TOTAL, MetricType::Counter),
     (OUTBOUND_ATTEMPTS_TOTAL, MetricType::Counter),
     (WORKFLOW_OFFER_ADMISSIONS_TOTAL, MetricType::Counter),

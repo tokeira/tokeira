@@ -39,6 +39,16 @@ spec/
     43_activity_timeouts.cfg
     43_activity_timeouts_no_replays.cfg
     43_activity_timeouts_schedule_to_start.cfg
+    50_connection_turns.tla
+    50_connection_turns_two.cfg
+    50_connection_turns_aging.cfg
+    50_connection_turns_line.cfg
+    51_connection_allocation.tla
+    51_connection_allocation.cfg
+    51_connection_allocation_three.cfg
+    52_connection_line.tla
+    52_connection_line.cfg
+    52_connection_line_short.cfg
     negative/
       30_bundle_lease_*.cfg
       40_dispatch_handoff_*.cfg
@@ -49,6 +59,9 @@ spec/
       42_outbound_discovery_full_sweeps.cfg
       42_outbound_discovery_reset.cfg
       43_activity_timeouts_*.cfg
+      50_connection_turns_*.cfg
+      51_connection_allocation_*.cfg
+      52_connection_line_*.cfg
 ```
 
 ### `refinement/kernel.md`
@@ -373,6 +386,136 @@ TLC 1.7.4 and tla-rs 0.24.11 agree on every configuration.
 | `negative/43_activity_timeouts_start_by_revision_scanner_retry.cfg` | `StartedDeadlineTracked` fails |
 | `negative/43_activity_timeouts_reload_by_revision.cfg` | `StartedDeadlineTracked` fails |
 | `negative/43_activity_timeouts_updates_clear_refresh.cfg` | `StartedDeadlineTracked` fails |
+
+### `tla/50_connection_turns.tla`
+
+This models how nodes take turns booking new DSQL connections from the fleet's rate item, once the burst is spent and every booking waits for the pace.
+Every node asks continuously at one priority and holds one booking at a time.
+A booking takes the next free slot when the slot lies within the node's lead of now.
+Bookings made at one instant are applied by DynamoDB in any order, and the model lets that order be anything.
+Time is discrete and kept relative to now; a node asks exactly when its timer fires.
+
+Three rules decide when a node that could not book asks again:
+
+- `next_ask`: one lead before the next free slot;
+- `aging`: as `next_ask`, but a waiting node's lead grows with how long it has waited, up to a cap, so of two waiting nodes the one that has waited longer asks first for the same slot;
+- `line`: the rate item keeps a line, and only the node at the head of the line may book while anyone is in it, as the ledger does.
+
+It checks that neither node of a pair books three times in a row after waiting while the other waits (`TurnsTaken`), that no node waits longer than one booking by each other node (`BoundedWait`), and that every node that waits books in the end (`EveryWaitEnds`).
+
+`next_ask` holds for two nodes and fails from four.
+A node told to wait asks one lead before the next free slot, but so does a node coming back from its last booking, which is told to wait in the same instant.
+They ask together, the store's order decides, and the returning node can win every time while one node waits for ever.
+
+Aging holds only while the longest wait in a fair rotation fits under its cap; past the cap every waiting node asks at once again.
+The cap must stay under the 900 ms between a refill's lead and a caller's, or a waiting refill would overtake a caller's need.
+A fair rotation outgrows that at about 80 waiting nodes at the learned rate, and at about one at the floor.
+The line holds at any size. Nodes that stop, crash or sit out a pause while in the line are the subject of `52_connection_line.tla`.
+
+| Configuration | What it exercises | Expected |
+|---|---|---|
+| `50_connection_turns_two.cfg` | `next_ask`, two nodes | pass |
+| `50_connection_turns_aging.cfg` | aging, six nodes, a cap covering the rotation | pass |
+| `50_connection_turns_line.cfg` | a line, six nodes | pass |
+| `negative/50_connection_turns_next_ask.cfg` | `next_ask`, four nodes | `EveryWaitEnds` fails |
+| `negative/50_connection_turns_next_ask_turns.cfg` | `next_ask`, four nodes | `TurnsTaken` fails |
+| `negative/50_connection_turns_aging_cap.cfg` | aging, six nodes, a cap shorter than the rotation | `BoundedWait` fails |
+
+TLC 1.7.4 and tla-rs 0.24.11 agree on every configuration.
+
+| Configuration | Both checkers |
+|---|---|
+| `50_connection_turns_two.cfg` | Pass; 20 distinct states |
+| `50_connection_turns_aging.cfg` | Pass; 38,900 distinct states |
+| `50_connection_turns_line.cfg` | Pass; 20,678 distinct states |
+| `negative/50_connection_turns_next_ask.cfg` | `EveryWaitEnds` fails |
+| `negative/50_connection_turns_next_ask_turns.cfg` | `TurnsTaken` fails |
+| `negative/50_connection_turns_aging_cap.cfg` | `BoundedWait` fails |
+
+### `tla/51_connection_allocation.tla`
+
+This models how the fleet allocates DSQL connections under its ceiling.
+The count item holds `unallocated`, the ceiling less every node's allocation.
+Each node keeps an entry with its allocation and an expiry, and holds no more connections than its allocation.
+A node changes its own allocation in two writes: it allocates from the count item before writing its entry, and releases by lowering its entry before the count item.
+An entry not renewed after a stall or a crash lapses, and any node that reads it plans a sweep: one transaction that removes the entry, only while its expiry is the one read, and releases the allocation read.
+
+It checks that every connection under the ceiling is counted in exactly one place: unallocated, in an entry, in transit between a node's two writes, or lost when the second write never came (`AllocationConserved`, with a ghost `lost`).
+It checks that the connections the ledger accounts for fit in what it has allocated (`AccountedWithinAllocation`).
+And it checks that a running node whose entry lapsed during a stall accounts for its connections again (`Reaccounted`).
+
+A node's own moves and its leaving are modelled one at a time, as the `allocating` mutex makes them in the code.
+
+The sweep's expiry check is sound only if every write of an entry writes a new expiry.
+A refresh releases before it renews, so a node that resumes from a stall may lower an entry that has already lapsed.
+Should the lowered entry keep its expiry (`keep_expiry`), a sweep planned from an earlier read still applies and releases the allocation it read, and the node's own write then releases the same connections again.
+The ledger gives the lowered entry a new expiry, as a renewal does (`fresh`), and that holds.
+
+| Configuration | What it exercises | Expected |
+|---|---|---|
+| `51_connection_allocation.cfg` | a release with a new expiry; two nodes, one stall, one crash | pass |
+| `51_connection_allocation_three.cfg` | the same with three nodes | pass |
+| `negative/51_connection_allocation_keep_expiry.cfg` | a release keeping the expiry | `AllocationConserved` fails |
+| `negative/51_connection_allocation_count_first.cfg` | a release that adds to `unallocated` before lowering the entry | `AllocationConserved` fails |
+| `negative/51_connection_allocation_unchecked.cfg` | a sweep that ignores the expiry | `AllocationConserved` fails |
+
+TLC 1.7.4 and tla-rs 0.24.11 agree on every configuration.
+
+| Configuration | Both checkers |
+|---|---|
+| `51_connection_allocation.cfg` | Pass; 7,603 distinct states |
+| `51_connection_allocation_three.cfg` | Pass; 383,217 distinct states |
+| `negative/51_connection_allocation_keep_expiry.cfg` | `AllocationConserved` fails |
+| `negative/51_connection_allocation_count_first.cfg` | `AllocationConserved` fails |
+| `negative/51_connection_allocation_unchecked.cfg` | `AllocationConserved` fails |
+
+### `tla/52_connection_line.tla`
+
+This models the line on the rate item when the nodes in it misbehave: they stop asking, crash, come back, or sit out a pause, while bookings at other priorities push the slot back.
+A node that cannot book takes a place at the end of the line, and only the front place may book while the line has places.
+Every booking or skip that moves the front on also sets the next front's deadline.
+The front lapses once its deadline has passed and, by the slot as it stands, it could have booked for `Grace`; any node in the line may then skip it.
+A node behind the front asks again at its turn, at the front's lapse, or after half a `Grace`, whichever is soonest.
+The write that records the probe's success starts every line afresh.
+Time is discrete and kept relative to now, as in `50_connection_turns.tla`.
+
+It checks that no node holds two places (`OnePlace`), that no node that has kept asking since it took its place is skipped (`NoLiveSkip`), that of two nodes neither books three times in a row after waiting while the other waits, between pauses (`TurnsTaken`), and that every node that waits while it keeps asking books in the end (`EveryWaitEnds`).
+
+Each negative drops one rule:
+
+- `no_skip`: the front never lapses, so a crashed front holds up its line for ever;
+- `second_only`: only the place right behind the front may skip it, so a line stops behind two crashed nodes;
+- `front_clock`: the front lapses at its deadline alone, and a booking at another priority that pushed its slot back gets it skipped;
+- `slot_only`: the front lapses once its slot has been within reach for `Grace`, and a node that skips a stopped front at once skips the live node behind it;
+- `keep_line`: the probe's success leaves the lines, and a node that learns of it late is skipped;
+- `at_lapse`: a node behind waits until its turn or the lapse however far off, and becomes the front with its deadline at the very moment it asks;
+- `short_grace`: the rules as designed, with a `Grace` no longer than the time a front that keeps asking takes to ask.
+
+| Configuration | What it exercises | Expected |
+|---|---|---|
+| `52_connection_line.cfg` | three nodes, a crash, a stop, a booking at another priority, a pause | pass |
+| `52_connection_line_short.cfg` | the same with a lead three intervals long | pass |
+| `negative/52_connection_line_no_skip.cfg` | `no_skip` | `EveryWaitEnds` fails |
+| `negative/52_connection_line_second_only.cfg` | `second_only`, two crashes | `EveryWaitEnds` fails |
+| `negative/52_connection_line_front_clock.cfg` | `front_clock` | `NoLiveSkip` fails |
+| `negative/52_connection_line_slot_only.cfg` | `slot_only` | `NoLiveSkip` fails |
+| `negative/52_connection_line_keep_line.cfg` | `keep_line`, a node that learns of the probe late | `NoLiveSkip` fails |
+| `negative/52_connection_line_at_lapse.cfg` | `at_lapse`, with the short configuration | `NoLiveSkip` fails |
+| `negative/52_connection_line_short_grace.cfg` | the design with a `Grace` of one tick | `NoLiveSkip` fails |
+
+TLC 1.7.4 and tla-rs 0.24.11 agree on every configuration.
+
+| Configuration | Both checkers |
+|---|---|
+| `52_connection_line.cfg` | Pass; 1,587,413 distinct states |
+| `52_connection_line_short.cfg` | Pass; 245,804 distinct states |
+| `negative/52_connection_line_no_skip.cfg` | `EveryWaitEnds` fails |
+| `negative/52_connection_line_second_only.cfg` | `EveryWaitEnds` fails |
+| `negative/52_connection_line_front_clock.cfg` | `NoLiveSkip` fails |
+| `negative/52_connection_line_slot_only.cfg` | `NoLiveSkip` fails |
+| `negative/52_connection_line_keep_line.cfg` | `NoLiveSkip` fails |
+| `negative/52_connection_line_at_lapse.cfg` | `NoLiveSkip` fails |
+| `negative/52_connection_line_short_grace.cfg` | `NoLiveSkip` fails |
 
 ## What this first spec does **not** model
 

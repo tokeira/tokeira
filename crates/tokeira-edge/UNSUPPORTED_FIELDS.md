@@ -75,7 +75,7 @@ does not support or cannot yet populate, along with rationale.
 | Field | Status | Rationale |
 |---|---|---|
 | `BatchOperationSignal.header` | Dropped at translation | Kernel `SignalRequest` has no header field |
-| `BatchOperationUpdateWorkflowExecutionOptions` | Not supported | Workflow execution options update is outside the batch MVP |
+| `BatchOperationUpdateWorkflowExecutionOptions` | Supported | Each workflow is updated as one `UpdateWorkflowExecutionOptions` call would update it; a mask or override fault that call refuses fails that workflow's item rather than the start, as v1.32.0's batch activity does (`service/worker/batcher/activities.go @ v1.32.0`). Mask paths the single call refuses (see `priority`, `time_skipping_config` below) fail every item. |
 | `BatchOperationReset.reset_reapply_type` | Not supported | Reset reapply semantics are not modeled by kernel reset |
 | `BatchOperationReset.options.current_run_only` | Not supported | Batch reset resolves only within the exact execution reference being processed |
 | `BatchOperationReset.options.reset_reapply_exclude_types` | Not supported | Reset reapply exclusion semantics are not modeled by kernel reset |
@@ -110,8 +110,7 @@ pre-resync treatment.
 | `DescribeActivityExecutionRequest.include_last_failure` | Dropped; existing describe rendering retained | `v132-standalone-activities` |
 | `RespondWorkflowTaskCompletedRequest.page_number` | Dropped; no completion pagination | `v132-gated-surfaces` |
 | `RespondWorkflowTaskCompletedRequest.intermediate_page` | Dropped; no completion pagination | `v132-gated-surfaces` |
-| `StartBatchOperationRequest.target_executions` | Dropped; the deprecated `executions` field remains authoritative | `v132-batch-operations-and-workers` |
-| `StartBatchOperationRequest.cancel_activities_operation`, `.terminate_activities_operation`, `.delete_activities_operation` | Same missing-operation error as the old decoder's unknown oneof tags; payloads are not translated | `v132-standalone-activities` |
+| `StartBatchOperationRequest.cancel_activities_operation`, `.terminate_activities_operation`, `.delete_activities_operation` | Refused with v1.32.0's "is not supported for this namespace" answer before any other check; payloads are not translated | `v132-standalone-activities` |
 | `PauseActivityRequest.request_id` | Dropped on the served deprecated RPC | `v132-standalone-activities` |
 | `update.v1.Request.request_id` | Dropped; no attached request-id tracking | `v132-lifecycle-fidelity` |
 | `update.v1.Request.completion_callbacks` | Dropped; no update callback attachment | `v132-lifecycle-fidelity` |

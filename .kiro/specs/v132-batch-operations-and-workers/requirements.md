@@ -235,7 +235,26 @@ request shape works against Tokeira and the targeted release.
    `<parser error>` part is Tokeira's own parser text.
 8. THE checks SHALL run in this order: the batch-API gate, the activity-operation gate,
    criteria 2–6, criterion 7, then the concurrent-batch limit
-   (`workflow_handler.go:5745-5791 @ v1.32.0`).
+   (`workflow_handler.go:5745-5791 @ v1.32.0`). Tokeira has neither the batch-API gate,
+   which `1.32.0` leaves on by default, nor the concurrent-batch limit (criterion 10).
+9. WHEN `visibility_query` holds only whitespace, THE edge SHALL refuse the start with
+   `INVALID_ARGUMENT`, as `1.32.0` does. `1.32.0` counts the blank query as a selector
+   and its syntax check then fails to parse `select * from dummy where` followed by the
+   blanks (`workflow_handler.go:5764-5771`; `common/sqlquery/query.go:14 @ v1.32.0`).
+   Tokeira counts a blank query as no selector, so only the text differs: Tokeira
+   answers "must provide required parameters: BatchType,Reason,Namespace, AND one of
+   (Query OR Executions OR TargetExecutions)" where `1.32.0` answers "invalid visibility
+   query: <parse error>". Example: a terminate start with reason "cleanup", no
+   executions and the query `"   "` is refused on both, with those two texts.
+10. THE edge SHALL NOT limit how many batches run at once in one namespace. This is a
+    deliberate difference: `1.32.0` refuses a start while
+    `frontend.MaxConcurrentBatchOperationPerNamespace` batches are open, 1 by default,
+    with `RESOURCE_EXHAUSTED`, cause `CONCURRENT_LIMIT`, scope `NAMESPACE`, "Max
+    concurrent batch operations is reached" (`workflow_handler.go:5773-5791
+    @ v1.32.0`). Tokeira configures none of `1.32.0`'s dynamic-config limits and refuses
+    work only on its own load signals (`.kiro/specs/load-driven-admission/requirements.md`,
+    introduction). Example: two terminate batches started one after the other in one
+    namespace both start on Tokeira; while the first runs, `1.32.0` refuses the second.
 
 ### Requirement 3: Describe echoes the selector
 
@@ -303,24 +322,31 @@ transient reason, so that a short spell of load does not mark items failed.
    not apply the signal or reset twice, and two batch jobs signalling the same run both
    deliver (`activities.go:608-615, 698-699, 743-744 @ v1.32.0`;
    `tests/workflow_api_batch_signal_test.go:56-85`).
-9. WHEN one attempt is refused with a load refusal of criterion 4, THE batch SHALL retry
-   that call inside the same attempt, as `1.32.0`'s clients retry it, with fixed
+9. WHEN one attempt's call is refused with an answer its `1.32.0` client retries, THE
+   batch SHALL retry that call inside the same attempt, as that client retries it, with fixed
    ground-truth timings and no configuration. The attempt lasts at most 30 seconds
    (`defaultTaskTimeout`, `service/worker/batcher/activities.go:45, 564-575, 634 @ v1.32.0`):
    - a terminate or cancel attempt goes through the Go SDK client
-     (`activities.go:682, 687 @ v1.32.0`), which retries after 200 ms, doubling each
-     time, with no wait longer than one tenth of the time left in the attempt, until the
-     attempt's 30 seconds are spent
+     (`activities.go:682, 687 @ v1.32.0`), which retries any `RESOURCE_EXHAUSTED` or
+     `UNAVAILABLE` answer. It does not retry `INTERNAL`, because `1.32.0` advertises
+     `InternalErrorDifferentiation` (`service/frontend/workflow_handler.go:3488
+     @ v1.32.0`; `internal/internal_workflow_client.go:1607` at sdk v1.44.0). It waits 400 ms before its first retry and doubles each wait,
+     never waiting longer than one tenth of the time the call had left when it began nor
+     less than 200 ms, until the attempt's 30 seconds are spent
      (`go.temporal.io/sdk@v1.44.0/internal/internal_retry.go:12-41`;
      `internal/internal_utils.go:101-103`;
-     `internal/common/retry/interceptor.go:114-145`). Example: a terminate refused with
-     `RESOURCE_EXHAUSTED` `BUSY_WORKFLOW` for 5 seconds is retried after about 200 ms,
-     400 ms, 800 ms and 1.6 s, then after about 2.7 s (one tenth of the time left),
-     succeeds within that one attempt, and counts as
-     complete;
+     `internal/common/retry/interceptor.go:105-165`; the retrier numbers its first retry
+     1, `github.com/grpc-ecosystem/go-grpc-middleware/v2@v2.3.3/interceptors/retry/retry.go:38-39, 255-259`).
+     Example: a terminate refused with `RESOURCE_EXHAUSTED` `BUSY_WORKFLOW` for 5 seconds
+     is retried after about 400 ms, 800 ms and 1.6 s, then after 3 s (one tenth of the
+     30 seconds the call began with), succeeds on its fifth call within that one attempt,
+     and counts as complete;
    - every other workflow operation goes through the frontend client, which retries once
-     after 200 ms (`common/resource/fx.go:292-299`; `common/util.go:42-43, 169-172
-     @ v1.32.0`).
+     after 200 ms, and only an `INTERNAL` or `UNAVAILABLE` answer or a
+     `RESOURCE_EXHAUSTED` answer scoped to the system (`common/resource/fx.go:292-299`; `common/util.go:42-43,
+     169-172, 204-209, 338-374 @ v1.32.0`). A refusal scoped to the namespace, such as a
+     busy workflow, ends that attempt at once. Example: a signal answered `INTERNAL`
+     once and then accepted is sent twice within one attempt and counts as complete.
 
    Only when those calls are spent does the attempt fail and criterion 1 apply.
 

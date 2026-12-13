@@ -33,6 +33,40 @@ use crate::{
     },
 };
 
+// Split each band before adding it to a version. Rates conserve the total,
+// while both count shares round up and both keep the queue's flag
+// (service/matching/task_queue_partition_manager.go:1396-1409,1750-1822 @ v1.32.0).
+pub(super) fn absorb_unversioned_stats(
+    target: &mut tokeira_runtime::PriorityBacklogStats,
+    mut source: tokeira_runtime::PriorityBacklogStats,
+    ramp_percentage: f32,
+    ramping: bool,
+) {
+    if ramping && ramp_percentage == 0.0 {
+        return;
+    }
+    if ramp_percentage > 0.0 {
+        let share = if ramping {
+            ramp_percentage
+        } else {
+            100.0 - ramp_percentage
+        };
+        for band in source.values_mut() {
+            band.count = (band.count as f64 * f64::from(share) / 100.0).ceil() as usize;
+            if band.count == 0 {
+                band.oldest_age = std::time::Duration::ZERO;
+            }
+            let rate_share = |rate: f32| {
+                let ramp_rate = rate * ramp_percentage / 100.0;
+                if ramping { ramp_rate } else { rate - ramp_rate }
+            };
+            band.add_rate = rate_share(band.add_rate);
+            band.dispatch_rate = rate_share(band.dispatch_rate);
+        }
+    }
+    tokeira_runtime::merge_priority_stats(target, source);
+}
+
 #[derive(Clone, Debug)]
 pub struct RuntimeAdapter<R> {
     runtime: Arc<TokeiraRuntime<R>>,
@@ -407,6 +441,13 @@ where
             .has_runnable_backlog(queue)
             .await
             .then_some(1)
+    }
+
+    async fn observe_worker_rate_limit(&self, queue: &QueueKey) {
+        self.runtime
+            .activity_broker()
+            .observe_worker_rate_limit(queue)
+            .await;
     }
 
     async fn task_queue_backlog_stats(
@@ -991,25 +1032,16 @@ where
                         .runtime
                         .task_queue_backlog_stats_by_priority(&unversioned)
                         .await;
-                    for (priority_key, band) in absorbed {
-                        stats_by_priority_key
-                            .entry(priority_key)
-                            .and_modify(|current| {
-                                current.count += band.count;
-                                current.oldest_age = current.oldest_age.max(band.oldest_age);
-                            })
-                            .or_insert(band);
-                    }
+                    absorb_unversioned_stats(
+                        &mut stats_by_priority_key,
+                        absorbed,
+                        membership.ramping_percentage,
+                        view.record.status == WorkerDeploymentVersionStatus::Ramping,
+                    );
                 }
-                let stats = stats_by_priority_key.values().fold(
-                    tokeira_runtime::BrokerBacklogStats::default(),
-                    |mut aggregate, band| {
-                        aggregate.count += band.count;
-                        aggregate.oldest_age = aggregate.oldest_age.max(band.oldest_age);
-                        aggregate
-                    },
-                );
-                membership.stats = Some(stats);
+                membership.stats = Some(tokeira_runtime::aggregate_priority_stats(
+                    &stats_by_priority_key,
+                ));
                 membership.stats_by_priority_key = Some(stats_by_priority_key);
             }
         }

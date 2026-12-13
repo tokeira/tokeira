@@ -2095,6 +2095,50 @@ pub fn signal_request_to_edge(
     })
 }
 
+/// Matching parses a partition before checking the task type, and both
+/// checks precede the stats restriction (common/tqid/task_queue_id.go:186-194,481-503
+/// and service/matching/matching_engine.go:1593-1610 @ v1.32.0). Only recognize
+/// non-root names here. Other queue names keep their existing admission rules.
+pub(crate) fn validate_queue_partition(
+    queue: &taskqueue_proto::TaskQueue,
+    task_type: i32,
+    report_stats: bool,
+) -> Result<(), String> {
+    let partition = queue
+        .name
+        .strip_prefix("/_sys/")
+        .and_then(|name| name.rsplit_once('/'))
+        .filter(|(base, id)| {
+            !base.is_empty()
+                && !base.starts_with("/_sys/")
+                && id.parse::<i64>().is_ok_and(|n| n > 0)
+        });
+    if queue.kind == enums::TaskQueueKind::WorkerCommands as i32 {
+        if let Some((base, _)) = partition {
+            return Err(format!(
+                "worker-commands partitions cannot have non-zero partition ID. base name: {base}"
+            ));
+        }
+        if task_type != enums::TaskQueueType::Nexus as i32 {
+            // Go prints the short name or the unknown enum number
+            // (enums/v1/task_queue.pb.go:146-156 in go.temporal.io/api v1.63.5).
+            let name = match enums::TaskQueueType::try_from(task_type) {
+                Ok(enums::TaskQueueType::Workflow) => "Workflow".to_owned(),
+                Ok(enums::TaskQueueType::Activity) => "Activity".to_owned(),
+                _ => task_type.to_string(),
+            };
+            return Err(format!(
+                "worker-commands partitions must have nexus task type, got: {name}. base name: {}",
+                queue.name
+            ));
+        }
+    }
+    if report_stats && partition.is_some() {
+        return Err("DescribeTaskQueue stats are only supported for the root partition".to_owned());
+    }
+    Ok(())
+}
+
 // v1.62-sync: reads deprecated `PollWorkflowTaskQueueRequest.worker_version_capabilities`
 // for wire-compat with v0.4-era SDK workers. v1.62 replaces it with
 // `deployment_options`; migration is tracked under `runtime-worker-versioning`.
@@ -2104,6 +2148,8 @@ pub fn poll_request_to_edge(
 ) -> Result<PollWorkflowTaskQueueRequest, ProtoConversionError> {
     let task_queue_present = req.task_queue.is_some();
     let task_queue = req.task_queue.clone().unwrap_or_default();
+    validate_queue_partition(&task_queue, enums::TaskQueueType::Workflow as i32, false)
+        .map_err(ProtoConversionError::InvalidArgument)?;
     let versioning_metadata_present = req.deployment_options.is_some()
         || req
             .worker_version_capabilities
@@ -3439,15 +3485,7 @@ fn version_task_queue_from_edge(
 fn broker_backlog_stats_to_proto(
     stats: tokeira_runtime::BrokerBacklogStats,
 ) -> taskqueue_proto::TaskQueueStats {
-    taskqueue_proto::TaskQueueStats {
-        rate_limiting_active: false,
-        approximate_backlog_count: stats.count as i64,
-        approximate_backlog_age: time::Duration::try_from(stats.oldest_age)
-            .ok()
-            .map(to_proto_duration),
-        tasks_add_rate: 0.0,
-        tasks_dispatch_rate: 0.0,
-    }
+    task_queue_stats_to_proto(stats.into())
 }
 
 fn version_task_queue_info_from_edge(
@@ -4426,7 +4464,8 @@ pub fn signal_response_to_proto(
 }
 
 /// Build the proto poll response from the edge DTO.
-// v132-batch-operations-and-workers owns migration of poller_group_infos.
+// Both poller group fields stay at their wire defaults, including the deprecated list
+// (service/frontend/workflow_handler.go:1175-1192 @ v1.32.0).
 #[allow(deprecated)]
 pub fn poll_response_to_proto(
     resp: PollWorkflowTaskQueueResponse,
@@ -5187,7 +5226,8 @@ pub fn system_info_to_proto(resp: SystemInfo) -> workflowservice::GetSystemInfoR
     }
 }
 
-// v132-batch-operations-and-workers owns migration of poller_group_infos.
+// Both poller group fields stay at their wire defaults, including the deprecated list
+// (service/frontend/namespace_handler.go:339-345,368-374 @ v1.32.0).
 #[allow(deprecated)]
 pub fn namespace_to_proto(
     namespace: NamespaceDescription,
@@ -5226,11 +5266,14 @@ pub fn namespace_to_proto(
                 // Ground-truth: `service/frontend/namespace_handler.go:868 @ v1.31.0`.
                 standalone_activities,
                 worker_poll_complete_on_shutdown: false,
-                poller_autoscaling: false,
+                // Workers may opt in even when the namespace does not
+                // enroll them automatically (service/frontend/namespace_handler.go:914-915
+                // and common/dynamicconfig/constants.go:3628-3632 @ v1.32.0).
+                poller_autoscaling: true,
+                poller_autoscaling_auto_enroll: false,
                 worker_commands: false,
                 standalone_nexus_operation: false,
                 workflow_update_callbacks: false,
-                poller_autoscaling_auto_enroll: false,
                 workflow_task_completion_pagination: false,
                 // Start delay ships enabled (chasm/lib/activity/config.go:31-35
                 // and service/frontend/namespace_handler.go:906-907 @ v1.32.0).
@@ -5462,6 +5505,18 @@ pub fn describe_task_queue_request_to_edge(
             "DescribeTaskQueueRequest.task_queue",
         ))?;
 
+    // Enhanced mode uses workflow for the matching request regardless
+    // of the types selected for reporting (service/frontend/workflow_handler.go:3373-3379 @ v1.32.0).
+    let task_type = if req.task_queue_type == enums::TaskQueueType::Unspecified as i32
+        || req.api_mode == enums::DescribeTaskQueueMode::Enhanced as i32
+    {
+        enums::TaskQueueType::Workflow as i32
+    } else {
+        req.task_queue_type
+    };
+    validate_queue_partition(task_queue, task_type, req.report_stats)
+        .map_err(ProtoConversionError::InvalidArgument)?;
+
     let task_kind = match req.task_queue_type {
         x if x == enums::TaskQueueType::Activity as i32 => TaskKind::Activity,
         _ => TaskKind::Workflow,
@@ -5626,13 +5681,13 @@ fn task_queue_stats_to_proto(
     stats: crate::translate::TaskQueueStatsDto,
 ) -> taskqueue_proto::TaskQueueStats {
     taskqueue_proto::TaskQueueStats {
-        rate_limiting_active: false,
+        rate_limiting_active: stats.rate_limiting_active,
         approximate_backlog_count: stats.approximate_backlog_count,
         approximate_backlog_age: time::Duration::try_from(stats.approximate_backlog_age)
             .ok()
             .map(to_proto_duration),
-        tasks_add_rate: 0.0,
-        tasks_dispatch_rate: 0.0,
+        tasks_add_rate: stats.tasks_add_rate,
+        tasks_dispatch_rate: stats.tasks_dispatch_rate,
     }
 }
 
@@ -7546,6 +7601,8 @@ pub fn poll_activity_request_to_edge(
 ) -> Result<crate::translate::PollActivityTaskQueueRequest, ProtoConversionError> {
     let task_queue_present = req.task_queue.is_some();
     let task_queue = req.task_queue.clone().unwrap_or_default();
+    validate_queue_partition(&task_queue, enums::TaskQueueType::Activity as i32, false)
+        .map_err(ProtoConversionError::InvalidArgument)?;
     let versioning_metadata_present = req.deployment_options.is_some()
         || req
             .worker_version_capabilities
@@ -7608,7 +7665,8 @@ pub fn poll_activity_request_to_edge(
     })
 }
 
-// v132-batch-operations-and-workers owns migration of poller_group_infos.
+// Both poller group fields stay at their wire defaults, including the deprecated list
+// (service/frontend/workflow_handler.go:1408-1429 @ v1.32.0).
 #[allow(deprecated)]
 pub fn poll_activity_response_to_proto(
     resp: crate::translate::PollActivityTaskQueueResponse,
@@ -9441,6 +9499,164 @@ mod tests {
         }
     }
 
+    fn generated_bands() -> impl Strategy<Value = tokeira_runtime::PriorityBacklogStats> {
+        prop::collection::btree_map(1i32..=5, (0u16..100, 0u16..100, any::<bool>()), 0..=5)
+            .prop_map(|bands| {
+                bands
+                    .into_iter()
+                    .map(|(key, (adds, dispatches, limited))| {
+                        (
+                            key,
+                            tokeira_runtime::BrokerBacklogStats {
+                                add_rate: f32::from(adds) / 4.0,
+                                dispatch_rate: f32::from(dispatches) / 4.0,
+                                rate_limiting_active: limited,
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect()
+            })
+    }
+
+    proptest! {
+        // Feature: v132-batch-operations-and-workers, Property 10: merging adds rates and ORs the flag
+        // The same events contribute once through either describe response.
+        #[test]
+        fn property_merging_adds_rates_and_ors_the_flag(
+            version in generated_bands(), source in generated_bands(),
+        ) {
+            let expected = |key: Option<i32>| {
+                let mut result = (0.0, 0.0, false);
+                for (&k, band) in version.iter().chain(&source) {
+                    if key.is_none_or(|key| key == k) {
+                        result.0 += band.add_rate;
+                        result.1 += band.dispatch_rate;
+                        result.2 |= band.rate_limiting_active;
+                    }
+                }
+                result
+            };
+            let mut merged = version.clone();
+            crate::grpc::runtime_adapter::absorb_unversioned_stats(&mut merged, source.clone(), 0.0, false);
+            let total = tokeira_runtime::aggregate_priority_stats(&merged);
+            for key in version.keys().chain(source.keys()) {
+                let stats = broker_backlog_stats_to_proto(merged[key]);
+                prop_assert_eq!((stats.tasks_add_rate, stats.tasks_dispatch_rate, stats.rate_limiting_active), expected(Some(*key)));
+            }
+            let stats = task_queue_stats_to_proto(total.into());
+            prop_assert_eq!((stats.tasks_add_rate, stats.tasks_dispatch_rate, stats.rate_limiting_active), expected(None));
+            prop_assert_eq!(stats, broker_backlog_stats_to_proto(total));
+        }
+
+        // Feature: v132-batch-operations-and-workers, Property 11: refusals on partition names and worker-commands queues
+        // A worker-commands partition fails before its task type or stats are checked.
+        #[test]
+        fn property_partition_and_worker_commands_refusals(
+            base in "[a-zA-Z0-9_-]{1,12}(/[a-z0-9]+){0,2}",
+            partition in prop::option::of(1i32..=i32::MAX),
+            kind in 0i32..=4,
+            task_type in 0i32..=3,
+            enhanced in any::<bool>(),
+            report_stats in any::<bool>(),
+        ) {
+            let name = partition.map_or_else(|| base.clone(), |n| format!("/_sys/{base}/{n}"));
+            let queue = taskqueue::TaskQueue { name, kind, ..Default::default() };
+            let expected = |ty: i32, stats: bool| {
+                if kind == 3 {
+                    if partition.is_some() {
+                        return Some(format!("worker-commands partitions cannot have non-zero partition ID. base name: {base}"));
+                    }
+                    if ty != 3 {
+                        let short = if ty == 2 { "Activity" } else { "Workflow" };
+                        return Some(format!("worker-commands partitions must have nexus task type, got: {short}. base name: {base}"));
+                    }
+                }
+                (stats && partition.is_some()).then(|| "DescribeTaskQueue stats are only supported for the root partition".to_owned())
+            };
+            let workflow = poll_request_to_edge(workflowservice::PollWorkflowTaskQueueRequest {
+                task_queue: Some(queue.clone()), ..Default::default()
+            });
+            let activity = poll_activity_request_to_edge(workflowservice::PollActivityTaskQueueRequest {
+                task_queue: Some(queue.clone()), ..Default::default()
+            });
+            let nexus = crate::translate::nexus::poll_request_to_edge(workflowservice::PollNexusTaskQueueRequest {
+                task_queue: Some(queue.clone()), namespace: "ns".into(), ..Default::default()
+            });
+            let describe = describe_task_queue_request_to_edge(workflowservice::DescribeTaskQueueRequest {
+                task_queue: Some(queue), task_queue_type: task_type, report_stats,
+                api_mode: if enhanced { enums::DescribeTaskQueueMode::Enhanced as i32 } else { 0 },
+                ..Default::default()
+            });
+            prop_assert_eq!(workflow.err().map(|e| e.to_string()), expected(1, false));
+            prop_assert_eq!(activity.err().map(|e| e.to_string()), expected(2, false));
+            prop_assert_eq!(nexus.err().map(|e| e.to_string()), expected(3, false));
+            prop_assert_eq!(describe.err().map(|e| e.to_string()), expected(if enhanced { 1 } else { task_type }, report_stats));
+        }
+    }
+
+    #[test]
+    fn ramping_versions_share_rates_and_keep_the_limit_flag() {
+        let source = BTreeMap::from([(
+            2,
+            tokeira_runtime::BrokerBacklogStats {
+                count: 5,
+                add_rate: 10.0,
+                dispatch_rate: 5.0,
+                rate_limiting_active: true,
+                ..Default::default()
+            },
+        )]);
+        for (ramping, expected) in [(false, (4, 7.0, 3.5)), (true, (2, 3.0, 1.5))] {
+            let mut bands = BTreeMap::new();
+            crate::grpc::runtime_adapter::absorb_unversioned_stats(
+                &mut bands,
+                source.clone(),
+                30.0,
+                ramping,
+            );
+            let band = bands[&2];
+            assert_eq!((band.count, band.add_rate, band.dispatch_rate), expected);
+            assert!(band.rate_limiting_active);
+        }
+    }
+
+    #[test]
+    fn poller_group_id_does_not_change_poll_routing() {
+        let queue = Some(taskqueue::TaskQueue {
+            name: "queue".to_owned(),
+            ..Default::default()
+        });
+        let mut workflow = workflowservice::PollWorkflowTaskQueueRequest {
+            task_queue: queue.clone(),
+            ..Default::default()
+        };
+        let mut activity = workflowservice::PollActivityTaskQueueRequest {
+            task_queue: queue.clone(),
+            ..Default::default()
+        };
+        let mut nexus = workflowservice::PollNexusTaskQueueRequest {
+            namespace: "ns".into(),
+            task_queue: queue,
+            ..Default::default()
+        };
+        let workflow_default = poll_request_to_edge(workflow.clone()).unwrap();
+        let activity_default = poll_activity_request_to_edge(activity.clone()).unwrap();
+        let nexus_default = crate::translate::nexus::poll_request_to_edge(nexus.clone()).unwrap();
+        workflow.poller_group_id = "unknown".into();
+        activity.poller_group_id = "unknown".into();
+        nexus.poller_group_id = "unknown".into();
+        assert_eq!(poll_request_to_edge(workflow).unwrap(), workflow_default);
+        assert_eq!(
+            poll_activity_request_to_edge(activity).unwrap(),
+            activity_default
+        );
+        assert_eq!(
+            crate::translate::nexus::poll_request_to_edge(nexus).unwrap(),
+            nexus_default
+        );
+    }
+
     #[test]
     fn describe_task_queue_projects_single_default_priority_band() {
         let response = describe_task_queue_response_to_proto(EdgeDescribeTaskQueueResponse {
@@ -9451,12 +9667,14 @@ mod tests {
             stats: Some(crate::translate::TaskQueueStatsDto {
                 approximate_backlog_count: 7,
                 approximate_backlog_age: std::time::Duration::from_secs(2),
+                ..Default::default()
             }),
             stats_by_priority_key: BTreeMap::from([(
                 3,
                 crate::translate::TaskQueueStatsDto {
                     approximate_backlog_count: 7,
                     approximate_backlog_age: std::time::Duration::from_secs(2),
+                    ..Default::default()
                 },
             )]),
             workflow_stats: None,

@@ -20,7 +20,7 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
     - _Requirements: 1.1–1.3_
     - DONE 2026-12-12. `property_workflow_batch_types_are_total_and_never_legacy` in
       `translate/batch.rs`.
-  - [ ] 1.3 Accept `target_executions` and validate in the `1.32.0` order
+  - [x] 1.3 Accept `target_executions` and validate in the `1.32.0` order
     - One ordered validator in `translate/batch.rs`; bare `1.32.0` texts; Go type-name
       table for the target-type text; query syntax check through the existing visibility
       check that is syntax only (it resolves no search attribute); both execution selectors land in `executions: Option<Vec<WorkflowExecutionRef>>`.
@@ -29,16 +29,17 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       it is the only selector. Exercise both cases in the validation property.
       Apply no concurrent-batch limit.
     - _Requirements: 2.1–2.10_
-    - PARTLY DONE. `validate_start_batch_request` applies the activity-operation
-      gate and the `ValidateBatchOperation` checks. Both execution selectors
-      land in `executions`.
+    - DONE. `validate_start_batch_request` checks query syntax after the selectors
+      and operation. `property_start_validation_agrees_with_the_reference_order`
+      covers both blank-query cases. `batch_query_requires_a_condition_but_does_not_resolve_names`
+      checks malformed SQL and an unregistered name.
   - [x] 1.4 Property test: Property 2 — start validation agrees with the reference order
     - Generated requests over every operation, selector subset and `ExecutionType`.
     - Tag: `// Feature: v132-batch-operations-and-workers, Property 2: start validation agrees with the reference order`
     - _Requirements: 2.1–2.8_
     - DONE 2026-12-12. `property_start_validation_agrees_with_the_reference_order` and
       `an_activity_target_on_a_termination_batch_is_refused` in `translate/batch.rs`; the
-      model covers every check except the syntax check left open under 1.3.
+      model includes the final query syntax check.
   - [x] 1.5 Echo the selector on describe
     - `BatchOperationSnapshot` gains `visibility_query` and `executions`;
       `describe_batch_response_to_proto` renders refs as `EXECUTION_TYPE_WORKFLOW`
@@ -214,44 +215,66 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       (7 pass / 0 fail / 0 skip, Ledger row 8.42).
 
 - [ ] 3. Task-queue statistics and poll refusals
-  - [ ] 3.1 `TaskEventWindow`
+  - [x] 3.1 `TaskEventWindow`
     - Pure ring of seven 5-second buckets over 30 seconds; caller-supplied monotonic
       instants; module docs citing `task_tracker.go` and `matching_engine.go:3820-3822`.
     - _Requirements: 11.1, 11.2, 11.7_
-  - [ ] 3.2 Property test: Property 9 — window arithmetic
+    - DONE. The ring advances on caller-supplied monotonic time.
+      `partial_bucket_counts_until_the_next_boundary` pins the first expiry.
+  - [x] 3.2 Property test: Property 9 — window arithmetic
     - Tag: `// Feature: v132-batch-operations-and-workers, Property 9: window arithmetic`
     - _Requirements: 11.1–11.3, 11.7_
-  - [ ] 3.3 Count adds, dispatches and rate-limited matches in the broker
+    - DONE. `property_window_arithmetic` compares the ring with a timestamped
+      event list, including long idle periods and zero elapsed time.
+  - [x] 3.3 Count adds, dispatches and rate-limited matches in the broker
     - Per-priority `added` and `dispatched`, one `rate_limited` per queue key; count
       dispatches in both the workflow and the activity broker take; increment
       `rate_limited` when a poller waits and `inspect` returns `At` or `Blocked` for a
       ready task, and when the edge's worker-rate limiter holds a poller while the queue
       has a ready task; `BrokerBacklogStats` gains the three fields.
     - _Requirements: 11.3, 11.4, 11.5_
-  - [ ] 3.4 Map the statistics to the wire
+    - DONE. Both brokers count admissions and successful handouts.
+      `a_delayed_activity_match_marks_every_priority`, `zero_activity_rate_unblocks_on_live_config_change`,
+      `worker_pacing_observes_only_delayed_polls` and
+      `worker_rate_limit_requires_ready_work_during_the_wait` pin delayed matches.
+  - [x] 3.4 Map the statistics to the wire
     - Both stats translators copy the fields; version absorption adds rates and ORs the
       flag; no `stats` without `report_stats`.
     - _Requirements: 11.5, 11.6, 11.8_
-  - [ ] 3.5 Property test: Property 10 — merging adds rates and ORs the flag
+    - DONE. The queue and deployment version responses use the same conversion.
+      `workflow_poll_reports_recent_rates_only_when_requested` and
+      `ramping_versions_share_rates_and_keep_the_limit_flag` cover both paths.
+  - [x] 3.5 Property test: Property 10 — merging adds rates and ORs the flag
     - Tag: `// Feature: v132-batch-operations-and-workers, Property 10: merging adds rates and ORs the flag`
     - _Requirements: 11.5, 11.6_
-  - [ ] 3.6 Root-partition refusal and worker-commands refusals
+    - DONE. `property_merging_adds_rates_and_ors_the_flag` checks priority
+      totals and absorption of unversioned statistics.
+  - [x] 3.6 Root-partition refusal and worker-commands refusals
     - One function for the worker-commands branch (non-root partition first, then task
       type, Go short type names), called by the workflow and activity polls and by
       `DescribeTaskQueue`; the Nexus poll calls the partition check only.
     - _Requirements: 12.1, 12.2, 14.1–14.5_
-  - [ ] 3.7 Property test: Property 11 — refusals on partition names and worker-commands queues
+    - DONE. All three polls and describe check the partition before the task type.
+      `worker_commands_and_partition_errors_reach_the_caller_verbatim` pins the wire errors.
+  - [x] 3.7 Property test: Property 11 — refusals on partition names and worker-commands queues
     - Tag: `// Feature: v132-batch-operations-and-workers, Property 11: refusals on partition names and worker-commands queues`
     - _Requirements: 12.1, 12.2, 14.1–14.5_
-  - [ ] 3.8 Poller groups and auto-enroll stay stock
+    - DONE. `property_partition_and_worker_commands_refusals` covers partition
+      and task type precedence, including Nexus and enhanced describes.
+  - [x] 3.8 Poller groups and auto-enroll stay stock
     - Reword the owner comments on `poller_group_infos` to the current contract; a test
       that `poller_group_id` on a poll is ignored; keep `capability_policy.rs`
       assertions; record `frontend.pollerAutoscalingAutoEnroll` in the classification
       ledger.
     - _Requirements: 10.1, 10.2, 13.1–13.3_
-  - [ ] 3.9 Changelog fragments
+    - DONE. The namespace advertises autoscaling with automatic enrollment off.
+      The classification ledger records the default. Covered by
+      `poller_group_id_does_not_change_poll_routing` and `capability_literals_match_policy_table`.
+  - [x] 3.9 Changelog fragments
     - `changed` for the rates and `rate_limiting_active`; `fixed` for the two refusals.
     - _Requirements: 11.1, 12.1, 14.1_
+    - DONE. `changie batch patch --dry-run` includes the rates and limit flag,
+      the queue refusals and the namespace capability.
   - [ ] 3.10 Checkpoint: bar green; `TestTaskQueueSuite`, `TestPollerScalingFunctionalSuite`,
     the active leaves of `TestTaskQueueStats_Pri_Suite`, `TestPrioritySuite`,
     `TestFairnessSuite` and `TestFairnessAutoEnableSuite` clean three times; Ledger rows

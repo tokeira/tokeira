@@ -1734,6 +1734,14 @@ where
                 .await;
         } else {
             self.merge_activity_dispatch_stats(queue, &mut stats).await;
+            // Durable intent can introduce a band the live broker has not
+            // offered yet. The flag belongs to the entire physical queue
+            // (service/matching/physical_task_queue_manager.go:687-701 @ v1.32.0).
+            if stats.values().any(|band| band.rate_limiting_active) {
+                for band in stats.values_mut() {
+                    band.rate_limiting_active = true;
+                }
+            }
         }
         stats
     }

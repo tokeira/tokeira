@@ -869,6 +869,10 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         None
     }
 
+    /// Observe a ready activity while worker pacing holds this poll. The
+    /// limiter cancels the observation when the poll is released or expires.
+    async fn observe_worker_rate_limit(&self, _queue: &tokeira_types::QueueKey) {}
+
     /// Snapshot one physical queue's live matching backlog.
     async fn task_queue_backlog_stats(
         &self,
@@ -883,7 +887,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         queue: &tokeira_types::QueueKey,
     ) -> tokeira_runtime::PriorityBacklogStats {
         let aggregate = self.task_queue_backlog_stats(queue).await;
-        if aggregate.count == 0 {
+        if aggregate == tokeira_runtime::BrokerBacklogStats::default() {
             std::collections::BTreeMap::new()
         } else {
             std::collections::BTreeMap::from([(3, aggregate)])
@@ -1727,14 +1731,13 @@ impl TaskQueueRateLimiter {
         task_queue: TaskQueueName,
         requests_per_second: f64,
         max_wait: Duration,
+        observe_delay: impl std::future::Future<Output = ()> + Send,
     ) -> bool {
-        if requests_per_second <= 0.0 {
-            tokio::time::sleep(max_wait).await;
-            return false;
-        }
-        let interval = Duration::from_secs_f64(1.0 / requests_per_second);
         let now = tokio::time::Instant::now();
-        let wait = {
+        let wait = if requests_per_second <= 0.0 {
+            max_wait
+        } else {
+            let interval = Duration::from_secs_f64(1.0 / requests_per_second);
             let mut next_dispatch = self.next_dispatch.lock().await;
             let next = next_dispatch
                 .entry((namespace_id, task_queue))
@@ -1743,14 +1746,18 @@ impl TaskQueueRateLimiter {
             *next = dispatch_at + interval;
             dispatch_at.saturating_duration_since(now)
         };
-        if wait >= max_wait {
-            tokio::time::sleep(max_wait).await;
-            return false;
+        if !wait.is_zero() && !max_wait.is_zero() {
+            // A ready task can arrive during the wait. Observing it must
+            // neither shorten the reserved interval nor extend the poll.
+            let deadline = now + wait.min(max_wait);
+            if tokio::time::timeout_at(deadline, observe_delay)
+                .await
+                .is_ok()
+            {
+                tokio::time::sleep_until(deadline).await;
+            }
         }
-        if !wait.is_zero() {
-            tokio::time::sleep(wait).await;
-        }
-        true
+        wait < max_wait
     }
 
     async fn clear(&self, namespace_id: tokeira_types::NamespaceId, task_queue: &TaskQueueName) {
@@ -6975,11 +6982,9 @@ impl WorkflowService {
                         .runtime
                         .task_queue_backlog_stats_by_priority(&activity_queue)
                         .await;
-                    // Current and 100%-ramping versions absorb work that was
-                    // queued while the family was still unversioned. Matching's
-                    // adjusted stats include both physical queues
-                    // (`GetPhysicalQueueAdjustedStats`,
-                    // `physical_task_queue_manager.go @ v1.31.0`).
+                    // The family total includes the unversioned source once,
+                    // even when the selected version also has its own backlog
+                    // (service/matching/matching_engine.go:1631-1665 @ v1.32.0).
                     if stats_version.is_some() {
                         let unversioned_workflow = self
                             .runtime
@@ -6991,7 +6996,7 @@ impl WorkflowService {
                                 None,
                             ))
                             .await;
-                        merge_priority_backlog_stats(&mut workflow, unversioned_workflow);
+                        tokeira_runtime::merge_priority_stats(&mut workflow, unversioned_workflow);
                         let unversioned_activity = self
                             .runtime
                             .task_queue_backlog_stats_by_priority(&queue_key_for_poll(
@@ -7002,16 +7007,23 @@ impl WorkflowService {
                                 None,
                             ))
                             .await;
-                        merge_priority_backlog_stats(&mut activity, unversioned_activity);
+                        tokeira_runtime::merge_priority_stats(&mut activity, unversioned_activity);
                     }
                     let selected = match req.task_kind {
                         TaskKind::Activity => &activity,
                         TaskKind::Workflow => &workflow,
                     };
                     (
-                        Some(aggregate_priority_backlog_stats(&workflow)),
-                        Some(aggregate_priority_backlog_stats(&activity)),
-                        priority_backlog_stats_to_edge(selected),
+                        Some(crate::translate::TaskQueueStatsDto::from(
+                            tokeira_runtime::aggregate_priority_stats(&workflow),
+                        )),
+                        Some(crate::translate::TaskQueueStatsDto::from(
+                            tokeira_runtime::aggregate_priority_stats(&activity),
+                        )),
+                        selected
+                            .iter()
+                            .map(|(&key, &band)| (key, band.into()))
+                            .collect(),
                     )
                 } else {
                     (None, None, BTreeMap::new())
@@ -8171,6 +8183,7 @@ impl WorkflowService {
                                 internal.queue.task_queue.clone(),
                                 worker_rate,
                                 deadline.saturating_duration_since(tokio::time::Instant::now()),
+                                self.runtime.observe_worker_rate_limit(&internal.queue),
                             )
                             .await
                         {
@@ -11341,55 +11354,6 @@ fn active_poller_to_edge(poller: ActivePoller) -> crate::translate::PollerInfo {
     }
 }
 
-fn merge_priority_backlog_stats(
-    target: &mut tokeira_runtime::PriorityBacklogStats,
-    source: tokeira_runtime::PriorityBacklogStats,
-) {
-    for (priority_key, band) in source {
-        target
-            .entry(priority_key)
-            .and_modify(|current| {
-                current.count += band.count;
-                current.oldest_age = current.oldest_age.max(band.oldest_age);
-            })
-            .or_insert(band);
-    }
-}
-
-fn aggregate_priority_backlog_stats(
-    stats: &tokeira_runtime::PriorityBacklogStats,
-) -> crate::translate::TaskQueueStatsDto {
-    let aggregate = stats.values().fold(
-        tokeira_runtime::BrokerBacklogStats::default(),
-        |mut aggregate, band| {
-            aggregate.count += band.count;
-            aggregate.oldest_age = aggregate.oldest_age.max(band.oldest_age);
-            aggregate
-        },
-    );
-    crate::translate::TaskQueueStatsDto {
-        approximate_backlog_count: aggregate.count as i64,
-        approximate_backlog_age: aggregate.oldest_age,
-    }
-}
-
-fn priority_backlog_stats_to_edge(
-    stats: &tokeira_runtime::PriorityBacklogStats,
-) -> BTreeMap<i32, crate::translate::TaskQueueStatsDto> {
-    stats
-        .iter()
-        .map(|(priority_key, band)| {
-            (
-                *priority_key,
-                crate::translate::TaskQueueStatsDto {
-                    approximate_backlog_count: band.count as i64,
-                    approximate_backlog_age: band.oldest_age,
-                },
-            )
-        })
-        .collect()
-}
-
 pub(crate) fn task_queue_config_to_edge(entry: TaskQueueConfigEntry) -> TaskQueueConfig {
     TaskQueueConfig {
         queue_rate_limit: entry.queue_rate_limit,
@@ -11586,6 +11550,33 @@ mod tests {
     };
     use prost::Message as _;
     use tokeira_auth::{AuthError, ClaimMapper, Claims, DefaultAuthorizer, WorkerScope};
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_pacing_observes_only_delayed_polls() {
+        let limiter = super::TaskQueueRateLimiter::default();
+        let namespace = NamespaceId::new();
+        let queue = TaskQueueName("q".into());
+        let wait = std::time::Duration::from_secs(2);
+        assert!(
+            limiter
+                .acquire(namespace, queue.clone(), 1.0, wait, async {
+                    panic!("unlimited first poll recorded a delay")
+                })
+                .await
+        );
+        for (rate, admitted) in [(1.0, true), (0.0, false)] {
+            let mut observed = false;
+            let before = tokio::time::Instant::now();
+            let result = limiter
+                .acquire(namespace, queue.clone(), rate, wait, async {
+                    observed = true;
+                })
+                .await;
+            assert!(observed);
+            assert_eq!(result, admitted);
+            assert_eq!(before.elapsed(), if admitted { wait / 2 } else { wait });
+        }
+    }
 
     #[test]
     fn api_queue_rate_limit_suppresses_worker_rate_source() {

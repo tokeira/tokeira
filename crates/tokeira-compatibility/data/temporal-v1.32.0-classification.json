@@ -1418,7 +1418,7 @@
     {
       "temporal_key": "frontend.pollerAutoscalingAutoEnroll",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "Target default false leaves automatic poller-autoscaling enrollment off; the worker API delta owns advertised worker behavior.",
+      "tokeira_treatment": "DescribeNamespace advertises poller autoscaling with automatic enrollment off, the stock default (service/frontend/namespace_handler.go:914-915 @ v1.32.0).",
       "owner": ".kiro/specs/v132-batch-operations-and-workers",
       "conformance_override": "none",
       "evidence": [

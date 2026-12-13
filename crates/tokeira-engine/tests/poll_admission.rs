@@ -16,7 +16,7 @@ use prost::Message as _;
 use tokeira_engine::{Engine, InProcessGrpcRequest, TemporalEndpoint, TokeiraConfig};
 use tokeira_proto::{
     common::WorkflowType,
-    enums::{ResourceExhaustedCause, ResourceExhaustedScope},
+    enums::{ResourceExhaustedCause, ResourceExhaustedScope, TaskQueueKind},
     public::temporal::api::errordetails::v1::ResourceExhaustedFailure,
     taskqueue::TaskQueue,
     workflowservice::{
@@ -255,6 +255,121 @@ async fn without_a_cap_no_poll_is_refused_for_the_number_open() -> Result<()> {
     for poll in polls {
         poll.abort();
     }
+    engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn workflow_poll_reports_recent_rates_only_when_requested() -> Result<()> {
+    let engine = start_engine(None).await?;
+    let endpoint = engine.endpoint();
+    let queue = "rates";
+    let _: StartWorkflowExecutionResponse = try_call(
+        &endpoint,
+        "StartWorkflowExecution",
+        StartWorkflowExecutionRequest {
+            namespace: NAMESPACE.to_owned(),
+            workflow_id: "measure-dispatch".to_owned(),
+            workflow_type: Some(WorkflowType {
+                name: "measure".to_owned(),
+            }),
+            task_queue: task_queue(queue),
+            request_id: "start".to_owned(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let mut poll = workflow_poll(queue, "worker");
+    poll.poller_group_id = "ignored".into();
+    let task: PollWorkflowTaskQueueResponse =
+        tokio::time::timeout(STEP, try_call(&endpoint, "PollWorkflowTaskQueue", poll)).await??;
+    assert!(!task.task_token.is_empty());
+    assert!(task.poller_groups_info.is_none());
+    assert!(task.poller_group_id.is_empty());
+    let mut request = DescribeTaskQueueRequest {
+        namespace: NAMESPACE.to_owned(),
+        task_queue: task_queue(queue),
+        ..Default::default()
+    };
+    let quiet: DescribeTaskQueueResponse =
+        try_call(&endpoint, "DescribeTaskQueue", request.clone()).await?;
+    assert!(quiet.stats.is_none());
+    assert!(quiet.stats_by_priority_key.is_empty());
+    // The deprecated status still requires an explicit request.
+    #[allow(deprecated)]
+    let status = quiet.task_queue_status;
+    assert!(status.is_none());
+    request.report_stats = true;
+    let response: DescribeTaskQueueResponse =
+        try_call(&endpoint, "DescribeTaskQueue", request).await?;
+    let stats = response.stats.context("expected workflow stats")?;
+    assert_eq!(stats.approximate_backlog_count, 0);
+    assert!(stats.tasks_add_rate > 0.0 && stats.tasks_dispatch_rate > 0.0);
+    assert!(!stats.rate_limiting_active);
+    assert_eq!(response.stats_by_priority_key[&3], stats);
+    engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_commands_and_partition_errors_reach_the_caller_verbatim() -> Result<()> {
+    let engine = start_engine(None).await?;
+    let endpoint = engine.endpoint();
+    let commands = |name: &str| {
+        Some(TaskQueue {
+            kind: TaskQueueKind::WorkerCommands as i32,
+            name: name.to_owned(),
+            ..Default::default()
+        })
+    };
+    let err = try_call::<_, PollActivityTaskQueueResponse>(
+        &endpoint,
+        "PollActivityTaskQueue",
+        PollActivityTaskQueueRequest {
+            namespace: NAMESPACE.to_owned(),
+            task_queue: commands("wc"),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert_eq!(
+        err.message(),
+        "worker-commands partitions must have nexus task type, got: Activity. base name: wc"
+    );
+    let err = try_call::<_, PollNexusTaskQueueResponse>(
+        &endpoint,
+        "PollNexusTaskQueue",
+        PollNexusTaskQueueRequest {
+            namespace: NAMESPACE.to_owned(),
+            task_queue: commands("/_sys/wc/2"),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert_eq!(
+        err.message(),
+        "worker-commands partitions cannot have non-zero partition ID. base name: wc"
+    );
+    let mut request = DescribeTaskQueueRequest {
+        namespace: NAMESPACE.to_owned(),
+        task_queue: task_queue("/_sys/foo/1"),
+        ..Default::default()
+    };
+    let _: DescribeTaskQueueResponse =
+        try_call(&endpoint, "DescribeTaskQueue", request.clone()).await?;
+    request.report_stats = true;
+    let err = try_call::<_, DescribeTaskQueueResponse>(&endpoint, "DescribeTaskQueue", request)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert_eq!(
+        err.message(),
+        "DescribeTaskQueue stats are only supported for the root partition"
+    );
     engine.shutdown().await?;
     Ok(())
 }

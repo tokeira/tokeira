@@ -1439,12 +1439,30 @@ pub struct DescribeTaskQueueRequest {
 }
 
 /// Live matching backlog values projected by `DescribeTaskQueue`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TaskQueueStatsDto {
     /// Current runnable broker depth; approximate because the broker is live.
     pub approximate_backlog_count: i64,
     /// Age of the oldest runnable task, or zero when the queue is empty.
     pub approximate_backlog_age: Duration,
+    /// Recent admissions per second, including already dispatched tasks.
+    pub tasks_add_rate: f32,
+    /// Recent handouts per second over the same observation interval.
+    pub tasks_dispatch_rate: f32,
+    /// Whether a rate limit recently delayed a ready match on the queue.
+    pub rate_limiting_active: bool,
+}
+
+impl From<tokeira_runtime::BrokerBacklogStats> for TaskQueueStatsDto {
+    fn from(stats: tokeira_runtime::BrokerBacklogStats) -> Self {
+        Self {
+            approximate_backlog_count: stats.count as i64,
+            approximate_backlog_age: stats.oldest_age,
+            tasks_add_rate: stats.add_rate,
+            tasks_dispatch_rate: stats.dispatch_rate,
+            rate_limiting_active: stats.rate_limiting_active,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

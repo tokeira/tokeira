@@ -593,7 +593,7 @@ the engine's `WallClock` and run on Tokio's paused time.
       permission and the open-file limit. The warnings for the table, the quota read and a process limit
       point to the section.
 
-- [ ] 18. Live tests of the new code
+- [x] 18. Live tests of the new code
   - Under `dsql-integration`, on an ephemeral cluster and a scratch table:
     - the quota reader against a real account: the account's value, and a cluster's own value or
       `NoSuchResourceException`;
@@ -603,6 +603,15 @@ the engine's `WallClock` and run on Tokio's paused time.
     - the statement round trips per workflow at a large target, against a target of 50. The ready stack
       should keep them at the warm count.
   - _Requirements: 2.1, 7.1, 7.2, 7.4, 7.5, 7.6, 10.2, 10.3_
+  - DONE — On a throwaway cluster, the account's quota read 10,000 and the cluster had no value of its own,
+    so the reader took the account's. An aged connection was pinged in about 13 ms before it was handed out.
+    A connection whose caller gave up mid-statement was back in service when the statement ended, and one
+    abandoned mid-transaction within 30 ms, with nothing of either transaction visible. DSQL does not
+    support `pg_backend_pid`, so a session closed under the pool is covered by the fake server only. In the
+    storm both nodes paused at the first `53400`, and only probes went, one at a time, each refusal doubling
+    the pause. DSQL refused new connections for about half a minute after the other client stopped; the
+    fifth probe connected, and the burst reopened from its first step. A node of 500 made as many round
+    trips per workflow as its warm count and prepared no statement once warm.
 
 - [ ] 19. Validation runs on the second PR's build
   - [ ] 19.1 The load rig at 100 and 250 new workflows a second

@@ -177,6 +177,20 @@ can be divided by lifecycle. It releases its homes before it ends.
 cargo nextest run -p tokeira-runtime --features dsql-integration --locked --profile dsql-live --test dsql_statement_budget --test-threads 1
 ```
 
+The same file's second test compares the round trips of a workflow on a node of 50
+connections and on one of 500. It also needs `TOKEIRA_DSQL_TEST_REGION`, because the
+larger node reads the cluster's own connection limit from Service Quotas, and an
+open-file limit above 500. At each target it fills the reservoir, runs the lifecycle ten
+times to warm it, then ten times more while counting the statements each connection
+prepares, which sqlx reports no event for. It asserts that the larger node prepares
+nothing once warm: handing out the connection returned most recently keeps the work on
+the few connections at the top of the ready stack, so a workflow's round trips stay at
+the warm count whatever the node's size. `--no-capture` prints both targets' counts.
+
+```bash
+cargo nextest run -p tokeira-runtime --features dsql-integration --locked --profile dsql-live --test dsql_statement_budget --no-capture -E 'test(dsql_round_trips_at_a_large_target_stay_at_the_warm_count)'
+```
+
 Run the lane-concurrency check against a **separate freshly migrated disposable
 database**, selected through `TOKEIRA_DSQL_TEST_DATABASE_URL`, or in the
 preparation-sensitive order above, before any suite that leaves a lease. It
@@ -436,6 +450,33 @@ they return early otherwise. Each case writes items of its own:
 ```bash
 cargo nextest run -p tokeira-storage --features dsql-integration --locked \
   -E 'test(/ledger::store_tests::dynamodb::/)'
+```
+
+Three more groups run inside the storage crate, gated on the same variables:
+
+- **The quota reader** asks Service Quotas for the account's connection limit and then for
+  the cluster's own, and checks that the reader takes the cluster's value where there is
+  one and the account's otherwise. It needs `servicequotas:GetServiceQuota` and touches
+  nothing on the cluster.
+- **The checkout ping and the settler** run on real connections. A connection idle past a
+  second is pinged before it is handed out. A caller that gives up during a slow statement,
+  or with a transaction open, costs no connection: the settler reads what is owed, rolls
+  back, and the same connection serves the next operation with nothing of the abandoned
+  transaction visible. They create one scratch table, `tokeira_live_settle`.
+- **Two nodes through a storm.** The test starts a second process, the test binary running
+  only its node test, and both nodes book from the table in
+  `TOKEIRA_DSQL_TEST_RATE_LIMITER_TABLE`. Another client spends the cluster's burst
+  outside the ledger, and both nodes refill into the empty bucket. It asserts that a
+  `53400` pauses both nodes, that only probes connect until one connects, one at a time
+  and each refused one followed by a longer pause, and that the burst then reopens from
+  its first step and grows a step at a time. It spends the cluster's connection burst, so
+  run it last and alone.
+
+```bash
+cargo nextest run -p tokeira-storage --features dsql-integration --locked --profile dsql-live \
+  --lib --no-capture -E 'test(/^dsql::quota::live_tests::/) | test(/^dsql::reservoir::live_tests::connection_live_a/)'
+cargo nextest run -p tokeira-storage --features dsql-integration --locked --profile dsql-live \
+  --lib --no-capture -E 'test(/^dsql::reservoir::live_tests::connection_live_two_nodes/)'
 ```
 
 ## Schema-bootstrap recovery

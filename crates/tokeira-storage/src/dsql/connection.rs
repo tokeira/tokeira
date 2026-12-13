@@ -865,6 +865,24 @@ impl DsqlConnectionDirector {
         &self.reservoir
     }
 
+    /// [`Reservoir::filled_for_tests`] for this director's reservoir: the
+    /// connections held once it reached its fill level, or those held when
+    /// `within` ran out.
+    #[cfg(feature = "dsql-integration")]
+    pub async fn filled_for_tests(&self, within: std::time::Duration) -> Result<usize, usize> {
+        self.reservoir.filled_for_tests(within).await
+    }
+
+    /// [`Reservoir::prepared_statements_for_tests`] for this director's
+    /// reservoir.
+    #[cfg(feature = "dsql-integration")]
+    pub async fn prepared_statements_for_tests(
+        &self,
+        within: std::time::Duration,
+    ) -> Result<(usize, usize)> {
+        self.reservoir.prepared_statements_for_tests(within).await
+    }
+
     fn stop_tasks(&self) {
         for task in &self.tasks {
             task.abort();

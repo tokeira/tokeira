@@ -232,24 +232,34 @@ impl QuotaReader for TestQuota {
 #[async_trait]
 impl QuotaReader for ServiceQuotasReader {
     async fn read(&self, endpoint: &str) -> Result<(u32, LimitSource), QuotaReadError> {
-        let cluster = endpoint
-            .split('.')
-            .next()
-            .filter(|label| !label.is_empty())
-            .ok_or_else(|| QuotaReadError::Endpoint {
-                endpoint: endpoint.to_owned(),
-            })?;
+        let cluster = cluster_of(endpoint)?;
         let account = self.calls.account().await?;
-        let (partition, account_id) = partition_and_account(&account.arn)?;
-        let cluster_arn = format!(
-            "arn:{partition}:dsql:{}:{account_id}:cluster/{cluster}",
-            self.region
-        );
+        let cluster_arn = cluster_arn(&account.arn, &self.region, cluster)?;
         match self.calls.cluster(&cluster_arn).await? {
             Some(own) => Ok((limit_of(own.value)?, LimitSource::Cluster)),
             None => Ok((limit_of(account.value)?, LimitSource::Account)),
         }
     }
+}
+
+/// The cluster identifier an endpoint names: its first label.
+fn cluster_of(endpoint: &str) -> Result<&str, QuotaReadError> {
+    endpoint
+        .split('.')
+        .next()
+        .filter(|label| !label.is_empty())
+        .ok_or_else(|| QuotaReadError::Endpoint {
+            endpoint: endpoint.to_owned(),
+        })
+}
+
+/// The ARN of `cluster` in `region`, in the partition and account that the
+/// account's quota ARN names.
+fn cluster_arn(account_arn: &str, region: &str, cluster: &str) -> Result<String, QuotaReadError> {
+    let (partition, account_id) = partition_and_account(account_arn)?;
+    Ok(format!(
+        "arn:{partition}:dsql:{region}:{account_id}:cluster/{cluster}"
+    ))
 }
 
 /// The partition and account an ARN names: its second and fifth fields.
@@ -483,5 +493,75 @@ mod tests {
         assert!(draws.iter().all(|draw| (low..=high).contains(draw)));
         assert!(draws.iter().any(|draw| *draw < QUOTA_READ_INTERVAL));
         assert!(draws.iter().any(|draw| *draw > QUOTA_READ_INTERVAL));
+    }
+}
+
+/// The reader against a real account. Needs `TOKEIRA_DSQL_TEST_ENDPOINT`,
+/// `TOKEIRA_DSQL_TEST_REGION` and credentials allowed
+/// `servicequotas:GetServiceQuota`; an unset gate returns without calling.
+/// Nothing here touches the cluster itself, so any cluster will do. The test
+/// prints values and sources only, never an ARN, which names the account.
+#[cfg(all(test, feature = "dsql-integration"))]
+#[allow(clippy::print_stderr)] // A live test reports what the account answered.
+mod live_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn connection_live_quota_reads_the_account_and_then_the_cluster() {
+        let (Ok(endpoint), Ok(region)) = (
+            std::env::var("TOKEIRA_DSQL_TEST_ENDPOINT"),
+            std::env::var("TOKEIRA_DSQL_TEST_REGION"),
+        ) else {
+            return;
+        };
+        let config = aws_config::defaults(BehaviorVersion::latest())
+            .region(Region::new(region.clone()))
+            .load()
+            .await;
+        let calls = ServiceQuotasCalls {
+            client: Client::new(&config),
+        };
+
+        // The account's value, under the ARN of this Region's DSQL quota.
+        let account = calls.account().await.unwrap();
+        let account_limit = limit_of(account.value).unwrap();
+        let fields: Vec<&str> = account.arn.split(':').collect();
+        assert!(fields.get(2) == Some(&"servicequotas"));
+        assert!(fields.get(3) == Some(&region.as_str()));
+        assert!(
+            account
+                .arn
+                .ends_with(&format!(":{SERVICE_CODE}/{QUOTA_CODE}"))
+        );
+
+        // The cluster's own value, or `NoSuchResourceException` when it has
+        // none: either answer is `Ok`, and any other failure fails the test.
+        let cluster = cluster_of(&endpoint).unwrap();
+        let own = calls
+            .cluster(&cluster_arn(&account.arn, &region, cluster).unwrap())
+            .await
+            .unwrap();
+
+        // The reader makes the same two calls and takes the cluster's value
+        // where there is one.
+        let read = ServiceQuotasReader::new(Client::new(&config), region)
+            .read(&endpoint)
+            .await
+            .unwrap();
+        let expected = match &own {
+            Some(own) => (limit_of(own.value).unwrap(), LimitSource::Cluster),
+            None => (account_limit, LimitSource::Account),
+        };
+        assert_eq!(read, expected);
+        eprintln!(
+            "quota: the account's limit is {account_limit}; the cluster {}; the reader read {} \
+             from the {:?}",
+            match &own {
+                Some(own) => format!("has a value of its own, {}", own.value),
+                None => "has no value of its own (NoSuchResourceException)".to_owned(),
+            },
+            read.0,
+            read.1,
+        );
     }
 }

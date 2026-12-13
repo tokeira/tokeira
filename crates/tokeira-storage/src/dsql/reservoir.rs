@@ -1149,6 +1149,63 @@ impl Reservoir {
         .await
     }
 
+    /// A reservoir that books from `ledger`, holding at most `most`
+    /// connections, for a test that chooses its own ledger.
+    #[cfg(feature = "dsql-integration")]
+    pub(crate) async fn start_on_ledger_for_tests(
+        config: ReservoirConfig,
+        factory: Arc<dyn PhysicalConnectionFactory>,
+        ledger: Ledger,
+        most: usize,
+    ) -> Result<Self> {
+        Self::start(
+            config,
+            factory,
+            ledger,
+            Arc::new(ProcessLimits::capped(
+                u64::try_from(most).unwrap_or(u64::MAX),
+            )),
+            WarmupDeadline::new(Instant::now() + WARMUP_TIMEOUT),
+        )
+        .await
+    }
+
+    /// The statements prepared on this reservoir's connections, and how many
+    /// connections hold them, read at a moment when every connection it holds
+    /// is ready. sqlx reports no round trip it spends preparing a statement,
+    /// so a test counts them from each connection's statement cache. Waits up
+    /// to `within` for the connections in use to come back.
+    #[cfg(feature = "dsql-integration")]
+    pub async fn prepared_statements_for_tests(
+        &self,
+        within: StdDuration,
+    ) -> anyhow::Result<(usize, usize)> {
+        let counted = async {
+            loop {
+                let arrived = self.shared.ready.arrived.notified();
+                tokio::pin!(arrived);
+                // Registered before the look, so a return between the two is
+                // never missed.
+                arrived.as_mut().enable();
+                {
+                    let stack = self.shared.ready.lock();
+                    if stack.entries.len() >= self.shared.live.held() {
+                        let prepared = stack
+                            .entries
+                            .iter()
+                            .map(|entry| entry.connection.cached_statements_size())
+                            .sum();
+                        return (prepared, stack.entries.len());
+                    }
+                }
+                arrived.await;
+            }
+        };
+        tokio::time::timeout(within, counted)
+            .await
+            .map_err(|_| anyhow::anyhow!("connections were still in use after {within:?}"))
+    }
+
     /// Wait up to `within` for the node to fill to what its refiller holds
     /// while no caller waits: `Ok` with the connections held once it has,
     /// `Err` with those held when the time ran out.
@@ -1933,6 +1990,8 @@ fn to_std(value: time::Duration, fallback: StdDuration) -> StdDuration {
 mod fake_server;
 #[cfg(test)]
 mod fleet_tests;
+#[cfg(all(test, feature = "dsql-integration"))]
+mod live_tests;
 #[cfg(test)]
 mod liveness_tests;
 #[cfg(test)]
